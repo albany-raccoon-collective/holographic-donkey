@@ -44,7 +44,13 @@ async function setup(options: { template?: boolean } = {}) {
   const alice = await activeUser(h, "alice", { admin: true });
   const bob = await activeUser(h, "bob");
   h.github.reach.set("alice-gh", [
-    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+    {
+      id: 1001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
   ]);
   const start = await alice.client.req("POST", "/api/github/connect", {});
   const state = new URL(start.body.url).searchParams.get("state") as string;

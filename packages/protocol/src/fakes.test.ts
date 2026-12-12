@@ -3,6 +3,7 @@ import {
   AGENT_EVENTS_CLOSED_REASON,
   type AgentEvent,
   AgentEventSchema,
+  HUSK_PAUSED_REASON,
   type TurnStart,
 } from "./agent-events.ts";
 import { FakeAgentRunner, FakeControlPlane, FakeHostAgent } from "./fakes.ts";
@@ -602,15 +603,13 @@ test("the host agent keeps the last terminal.resize of a terminal channel, and i
   expect(host.terminalSizes.has(events.channelId)).toBe(false);
   expect(host.terminalSizes.size).toBe(1);
 
-  // After the channel closes, a resize changes nothing.
+  // When the channel closes, its entry goes, and a later resize adds nothing.
   terminal.close();
   await settle();
+  expect(host.terminalSizes.has(terminal.channelId)).toBe(false);
   cp.resizeTerminal("chocolate", terminal, 60, 20);
   await settle();
-  expect(host.terminalSizes.get(terminal.channelId)).toEqual({
-    cols: 140,
-    rows: 45,
-  });
+  expect(host.terminalSizes.size).toBe(0);
 });
 
 test("the host agent closes a terminal channel with a reason, and the control plane gets it", async () => {
@@ -630,11 +629,12 @@ test("the host agent closes a terminal channel with a reason, and the control pl
   terminal.onClose = (reason) => reasons.push(reason);
   await settle();
 
-  host.closeStream(terminal.channelId, "The husk paused.");
+  host.closeStream(terminal.channelId, HUSK_PAUSED_REASON);
   await settle();
 
   expect(reasons).toEqual(["The husk paused."]);
   expect(terminal.closed).toBe(true);
+  expect(host.terminalSizes.size).toBe(0);
 });
 
 test("a stream channel stops sending at its window until the peer grants credit", () => {

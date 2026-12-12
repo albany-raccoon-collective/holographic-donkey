@@ -30,9 +30,9 @@ export type HuskState = z.infer<typeof HuskStateSchema>;
  * A husk ID: letters, digits, `-`, and `_`, as in the UUIDs the control
  * plane makes. It has no `.` or `/`, so it cannot be a path. The host agent
  * still never uses an ID as a path (see `stop`). Jobs, job outputs,
- * `register`, `husk.state`, and `stream.open` use it. `token.request` and `env.request` do
- * not, because there `huskId` can hold a build job's ID, and job IDs can
- * contain `:`.
+ * `register`, `husk.state`, and `stream.open` use it. `token.request` and
+ * `env.request` do not, because there `huskId` can hold a build job's ID, and
+ * job IDs can contain `:`.
  */
 export const HuskIdSchema = z
   .string()
@@ -473,6 +473,11 @@ export const ChannelIdSchema = z.int().min(1).max(0xffffffff);
  */
 export const STREAM_INITIAL_WINDOW = 256 * 1024;
 
+/** A terminal's width in columns, in a terminal `stream.open` and in `terminal.resize`. */
+const TerminalColsSchema = z.int().min(1).max(1000);
+/** A terminal's height in rows, in a terminal `stream.open` and in `terminal.resize`. */
+const TerminalRowsSchema = z.int().min(1).max(500);
+
 /**
  * Opens a channel to a husk. Only the control plane opens channels, and it
  * picks the channel ID. Either side may send data straight away. Channels do
@@ -502,8 +507,8 @@ export const StreamOpenSchema = z.discriminatedUnion("kind", [
         /^[A-Za-z0-9_-]{1,32}$/,
         "expected 1 to 32 letters, digits, - and _",
       ),
-    cols: z.int().min(1),
-    rows: z.int().min(1),
+    cols: TerminalColsSchema,
+    rows: TerminalRowsSchema,
   }),
   z.strictObject({
     type: z.literal("stream.open"),
@@ -547,8 +552,8 @@ export type StreamCredit = z.infer<typeof StreamCreditSchema>;
 export const TerminalResizeSchema = z.strictObject({
   type: z.literal("terminal.resize"),
   channelId: ChannelIdSchema,
-  cols: z.int().min(1),
-  rows: z.int().min(1),
+  cols: TerminalColsSchema,
+  rows: TerminalRowsSchema,
 });
 export type TerminalResize = z.infer<typeof TerminalResizeSchema>;
 

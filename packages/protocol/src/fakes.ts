@@ -56,7 +56,11 @@ class Channels {
   /** Every channel ID used on the current connection, open or closed. */
   private readonly used = new Set<number>();
 
-  constructor(private readonly transport: () => Transport | undefined) {}
+  constructor(
+    private readonly transport: () => Transport | undefined,
+    /** Called once when an open channel closes, from either side. */
+    private readonly onClosed?: (channelId: number) => void,
+  ) {}
 
   private send(frame: Frame): void {
     const transport = this.transport();
@@ -75,7 +79,12 @@ class Channels {
     const channel = new StreamChannel(
       channelId,
       (frame) => this.send(frame),
-      (message) => this.send(encodeControl(message)),
+      (message) => {
+        if (message.type === "stream.close" && this.open.delete(channelId)) {
+          this.onClosed?.(channelId);
+        }
+        this.send(encodeControl(message));
+      },
     );
     this.open.set(channelId, channel);
     this.used.add(channelId);
@@ -85,7 +94,7 @@ class Channels {
   /** Refuses an open for a used ID: closes that ID, and any channel open on it. */
   reject(channelId: number, reason: string): void {
     const channel = this.open.get(channelId);
-    this.open.delete(channelId);
+    if (this.open.delete(channelId)) this.onClosed?.(channelId);
     channel?.ended(reason);
     this.send(encodeControl({ type: "stream.close", channelId, reason }));
   }
@@ -104,7 +113,7 @@ class Channels {
     }
     if (frame.type === "stream.close") {
       const channel = this.open.get(frame.channelId);
-      this.open.delete(frame.channelId);
+      if (this.open.delete(frame.channelId)) this.onClosed?.(frame.channelId);
       channel?.ended(frame.reason);
       return true;
     }
@@ -116,6 +125,7 @@ class Channels {
     const channels = [...this.open.values()];
     this.open.clear();
     this.used.clear();
+    for (const channel of channels) this.onClosed?.(channel.channelId);
     for (const channel of channels) channel.ended("connection dropped");
   }
 }
@@ -195,16 +205,19 @@ export class FakeHostAgent {
   /** The rejection, if the control plane refused `register`. */
   rejected?: RegisterRejected;
   /**
-   * The size of each `terminal` channel on this connection, by channel ID:
-   * the size in `stream.open`, then each `terminal.resize` for the open
-   * channel. A resize for any other channel changes nothing.
+   * The size of each open `terminal` channel, by channel ID: the size in
+   * `stream.open`, then each `terminal.resize`. The entry goes when the
+   * channel closes. A resize for any other channel changes nothing.
    */
   readonly terminalSizes = new Map<number, { cols: number; rows: number }>();
   private transport?: Transport;
   private readonly running = new Map<string, JobMessage>();
   private readonly results = new Map<string, JobResult>();
   private readonly unacked = new Set<string>();
-  private readonly channels = new Channels(() => this.transport);
+  private readonly channels = new Channels(
+    () => this.transport,
+    (channelId) => this.terminalSizes.delete(channelId),
+  );
   private readonly tokenRequests = new Map<
     string,
     (response: TokenResponse["response"]) => void
@@ -236,7 +249,6 @@ export class FakeHostAgent {
     transport.onClose = () => {
       if (this.transport === transport) this.transport = undefined;
       this.channels.dropAll();
-      this.terminalSizes.clear();
     };
     const reply = new Promise<RegisterAccepted | RegisterRejected>(
       (resolve) => {
@@ -356,17 +368,12 @@ export class FakeHostAgent {
         this.envRequests.delete(requestId);
         return;
       }
-      case "terminal.resize": {
-        const channel = this.channels.get(message.channelId);
-        if (
-          this.terminalSizes.has(message.channelId) &&
-          channel?.closed === false
-        ) {
+      case "terminal.resize":
+        if (this.terminalSizes.has(message.channelId)) {
           const { cols, rows } = message;
           this.terminalSizes.set(message.channelId, { cols, rows });
         }
         return;
-      }
       case "heartbeat":
         return;
     }
@@ -539,14 +546,14 @@ export class FakeHostAgent {
       return;
     }
     const channel = this.channels.add(open.channelId);
-    if (open.kind === "terminal") {
-      const { cols, rows } = open;
-      this.terminalSizes.set(open.channelId, { cols, rows });
-    }
     const state = this.husks.get(open.huskId);
     if (state !== "running") {
       channel.close(`husk ${open.huskId} is not running`);
       return;
+    }
+    if (open.kind === "terminal") {
+      const { cols, rows } = open;
+      this.terminalSizes.set(open.channelId, { cols, rows });
     }
     if (this.options.onStream) this.options.onStream(open, channel);
     else channel.onData = (data) => channel.write(data);

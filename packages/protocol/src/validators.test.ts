@@ -957,6 +957,31 @@ test("a terminal open takes only a plain tmux session name", () => {
   }
 });
 
+test("a terminal size is at most 1000 columns and 500 rows", () => {
+  const open = (cols: number, rows: number) =>
+    StreamOpenSchema.safeParse({
+      type: "stream.open",
+      kind: "terminal",
+      channelId: 1,
+      huskId: "husk-1",
+      session: "main",
+      cols,
+      rows,
+    }).success;
+  const resize = (cols: number, rows: number) =>
+    TerminalResizeSchema.safeParse({
+      type: "terminal.resize",
+      channelId: 1,
+      cols,
+      rows,
+    }).success;
+  for (const ok of [open, resize]) {
+    expect(ok(1000, 500)).toBe(true);
+    expect(ok(1001, 24)).toBe(false);
+    expect(ok(80, 501)).toBe(false);
+  }
+});
+
 test("a stream open of every kind refuses a path as a husk ID", () => {
   const opens = [
     { kind: "terminal", session: "main", cols: 80, rows: 24 },

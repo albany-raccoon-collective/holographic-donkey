@@ -32,7 +32,7 @@ import {
 import { parseEnvFile } from "./env-file.ts";
 import { TurnLog } from "./turn-log.ts";
 
-/** Claude Code's flags for one turn, without `--settings` and `--resume`. */
+/** Claude Code's flags for one turn, without `--settings`, `--model`, and `--resume`. */
 export const CLAUDE_FLAGS = [
   "-p",
   "--input-format",
@@ -90,7 +90,7 @@ export interface AgentRunnerOptions {
   anthropicBaseUrl: string;
   /** The `apiKeyHelper` command Claude Code runs to get the turn token. */
   apiKeyHelper: string;
-  /** More Claude Code flags, such as `--model` or `--permission-mode`. */
+  /** More Claude Code flags, such as `--permission-mode`. A turn's `model` comes after them. */
   extraArgs?: string[];
   /** The environment for Claude Code. Default: the runner's own. Credentials are removed. */
   env?: Record<string, string | undefined>;
@@ -335,6 +335,8 @@ export class AgentRunner {
       "--settings",
       JSON.stringify({ apiKeyHelper: this.options.apiKeyHelper }),
       ...(this.options.extraArgs ?? []),
+      // After extraArgs, so the turn's model wins over a `--model` there.
+      ...(start.model ? ["--model", start.model] : []),
       ...(start.resumeSessionId ? ["--resume", start.resumeSessionId] : []),
     ];
     const env: Record<string, string | undefined> = {

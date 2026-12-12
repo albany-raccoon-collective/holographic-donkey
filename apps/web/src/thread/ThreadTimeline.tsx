@@ -44,15 +44,30 @@ export function ThreadTimeline({
   notices = [],
   createdAt,
 }: Props) {
-  let next = 0;
-  /** The notices from before `at` that did not show yet. */
-  const noticesBefore = (at: number) => {
-    const start = next;
-    for (const notice of notices.slice(start)) {
-      if (Date.parse(notice.at) >= at) break;
-      next++;
+  // Each notice shows before the first turn created after it, or at the end.
+  // A notice never shows before an older notice.
+  const turnTimes = timeline.turns.map((turn) => {
+    const at = createdAt?.(turn.turnId);
+    return at === undefined ? null : Date.parse(at);
+  });
+  const slots: ThreadNotice[][] = turnTimes.map(() => []);
+  const atEnd: ThreadNotice[] = [];
+  let earliest = 0;
+  for (const notice of notices) {
+    const at = Date.parse(notice.at);
+    const found = turnTimes.findIndex(
+      (time, i) => i >= earliest && time !== null && at < time,
+    );
+    if (found === -1) {
+      earliest = turnTimes.length;
+      atEnd.push(notice);
+    } else {
+      earliest = found;
+      slots[found]?.push(notice);
     }
-    return notices.slice(start, next).map((notice) => (
+  }
+  const noticeViews = (list: ThreadNotice[]) =>
+    list.map((notice) => (
       <p
         key={`${notice.at} ${notice.message}`}
         className="thread-notice"
@@ -64,13 +79,11 @@ export function ThreadTimeline({
         </time>
       </p>
     ));
-  };
   return (
     <div className="timeline">
-      {timeline.turns.map((turn) => {
-        const at = createdAt?.(turn.turnId);
+      {timeline.turns.map((turn, i) => {
         return [
-          ...(at === undefined ? [] : noticesBefore(Date.parse(at))),
+          ...noticeViews(slots[i] ?? []),
           <TurnView
             key={turn.turnId}
             turn={turn}
@@ -80,7 +93,7 @@ export function ThreadTimeline({
           />,
         ];
       })}
-      {noticesBefore(Number.POSITIVE_INFINITY)}
+      {noticeViews(atEnd)}
       {timeline.invalidCount > 0 && (
         <p className="notice" role="status">
           Skipped {timeline.invalidCount} message

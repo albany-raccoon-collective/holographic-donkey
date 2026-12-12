@@ -209,20 +209,21 @@ export function ThreadView({
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
   const [terminalShown, setTerminalShown] = useState(false);
-  // A thread loaded again after Start fresh. A later `thread` frame wins.
+  // A thread loaded again after Start fresh. `streamThreadBefore` is the
+  // stream's thread at the reload, so a later `thread` frame wins.
   const [reloaded, setReloaded] = useState<{
     thread: Thread;
-    frame: Thread | null;
+    streamThreadBefore: Thread | null;
   } | null>(null);
   const thread =
-    reloaded && reloaded.frame === stream.thread
+    reloaded && reloaded.streamThreadBefore === stream.thread
       ? reloaded.thread
       : (stream.thread ?? loadedThread);
   const reload = useCallback(async () => {
     const { thread: latest } = await api.get<{ thread: Thread }>(
       `/api/threads/${encodeURIComponent(loadedThread.id)}`,
     );
-    setReloaded({ thread: latest, frame: stream.thread });
+    setReloaded({ thread: latest, streamThreadBefore: stream.thread });
   }, [loadedThread.id, stream.thread]);
   const turns: Record<string, ApiTurn> = {};
   for (const turn of initialTurns) turns[turn.id] = turn;

@@ -633,6 +633,9 @@ describe("husk lifecycle", () => {
       page.querySelector(`[data-turn-id="${id}"]`)?.textContent ?? "";
     expect(card("t-cap")).toContain("your maximum number of running turns");
     expect(card("t-room")).toContain("no host has room");
+    expect(card("t-room")).toContain(
+      "the host with this thread's saved work is full or offline",
+    );
     expect(card("t-template")).toContain("the template is ready");
     expect(page.querySelector(".thread-head")?.textContent).toContain(
       "Preparing the project",
@@ -721,6 +724,24 @@ describe("failed restore", () => {
     expect(page.textContent).not.toContain("Start fresh?");
     expect(page.querySelector(".husk-callout.failed")).toBeNull();
     expect(page.querySelector(".thread-notice")?.textContent).toContain(notice);
+  });
+
+  test("a thread frame after the reload wins over the loaded thread", async () => {
+    const { page, socket } = await openThread(blocked);
+    net.answer(startFresh, { status: 204 });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread() },
+    });
+    const open = await openDialog(page);
+    await step(() => button(open, confirmLabel).click());
+    await settle();
+    expect(page.querySelector(".husk-callout.failed")).toBeNull();
+
+    // A later restore fails again, and the stream says so.
+    await step(() => socket.send({ type: "thread", thread: blocked }));
+    expect(page.querySelector(".husk-callout.failed")).not.toBeNull();
+    button(page, "Start fresh");
   });
 
   test("shows the error for 502 and 409, and keeps the button", async () => {

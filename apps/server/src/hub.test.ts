@@ -13,7 +13,12 @@ import {
   type Transport,
 } from "@holographic-donkey/protocol";
 import { createTestDb, type Db } from "./db.ts";
-import { HostHub } from "./hub.ts";
+import {
+  HostHub,
+  MAX_PORTAL_CHANNELS,
+  MAX_PORTAL_WAITERS,
+  PortalBusyError,
+} from "./hub.ts";
 import { MemoryKv } from "./kv.ts";
 import { createLogger } from "./log.ts";
 
@@ -41,6 +46,7 @@ beforeEach(async () => {
     huskState: async (_hostId, report) => {
       reports.push(report);
     },
+    huskServices: async () => {},
     registered: async () => {},
     capacity: () => {},
     disconnected: () => {},
@@ -294,10 +300,69 @@ test("the scheduler places a husk on the host with the most free memory and keep
   await big.connect(pair("host-2"));
   await Bun.sleep(1);
   const need = { size: { cpus: 2, memoryMiB: 4096, diskGiB: 20 }, gpus: 0 };
+  // With only, a preferred host without room gets nothing, and no other
+  // host gets it either. host-2 has room for this husk.
+  const large = { ...need, size: { ...need.size, memoryMiB: 7000 } };
+  expect(hub.place(large, "host-1", true)).toBeUndefined();
   expect(hub.place(need)).toBe("host-2");
   // host-2 now has 4904 MiB reserved-free, less than host-1's 6000.
   expect(hub.place(need)).toBe("host-1");
   expect(hub.place(need)).toBe("host-2");
   expect(hub.place(need)).toBeUndefined();
   expect(hub.place({ ...need, gpus: 1 })).toBeUndefined();
+});
+
+test("a portal open waits for a free slot for a limited time, and a limited number of opens wait", async () => {
+  hub = new HostHub(
+    db,
+    new MemoryKv(),
+    createLogger(() => {}),
+    { portalWaitMs: 100 },
+  );
+  hub.handlers = {
+    env: async () => ({ ok: true, entries: [] }),
+    token: async () => ({
+      ok: false,
+      error: { code: "no-active-turn", message: "none" },
+    }),
+    huskState: async () => {},
+    huskServices: async () => {},
+    registered: async () => {},
+    capacity: () => {},
+    disconnected: () => {},
+  };
+  const { agent } = await connect();
+  agent.husks.set("h1", "running");
+  const waits: string[] = [];
+  hub.onPortalWait = (huskId) => waits.push(huskId);
+  const open = (signal?: AbortSignal) =>
+    hub.openPortal("host-1", "h1", 3000, signal);
+  const channels = await Promise.all(
+    Array.from({ length: MAX_PORTAL_CHANNELS }, () => open()),
+  );
+  expect(hub.portalWaiting("h1")).toBe(false);
+
+  // A waiting open fails after the wait limit.
+  const started = Date.now();
+  await expect(open()).rejects.toBeInstanceOf(PortalBusyError);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(90);
+  expect(waits).toEqual(["h1"]);
+  expect(hub.portalWaiting("h1")).toBe(false);
+
+  // Above the waiter limit, an open fails at once.
+  const abort = new AbortController();
+  const waiting = Array.from({ length: MAX_PORTAL_WAITERS }, () =>
+    open(abort.signal).catch((error: Error) => error),
+  );
+  const early = Date.now();
+  await expect(open()).rejects.toThrow("too many portal connections wait");
+  expect(Date.now() - early).toBeLessThan(50);
+  abort.abort();
+  await Promise.all(waiting);
+
+  // A freed slot goes to the next waiter.
+  const next = open();
+  channels[0]?.close();
+  await expect(next).resolves.toBeDefined();
+  for (const channel of channels) channel.close();
 });

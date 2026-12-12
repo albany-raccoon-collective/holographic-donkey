@@ -46,11 +46,34 @@ export const HOST_TIMEOUT_REASON =
 /** The `failed` reason for a turn whose thread was deleted while it ran. */
 export const THREAD_DELETED_REASON =
   "The thread was deleted before the turn finished.";
+
+/**
+ * The `failed` reason for a turn on a thread whose restore failed twice. The
+ * thread's turns fail with it until a member chooses Start fresh.
+ */
+export const restoreFailedReason = (message: string) =>
+  `The husk could not restore the thread's saved work (${message}). A thread member can choose Start fresh to continue without it.`;
+
+/** The longest `restore-failed` message the server stores and shows. */
+export const RESTORE_MESSAGE_MAX = 500;
+
+/** What `startFresh` did. */
+export type StartFreshOutcome = "done" | "not-blocked" | "delete-failed";
+
 /** How long to wait before reopening a closed agent-events channel. */
 const REOPEN_DELAY_MS = 1000;
 
 /** Why a queued turn has not started. */
 export type TurnWaiting = "cap" | "room" | "template";
+
+/** What `ensureHusk` did: the husk runs, it waits, or it failed. */
+type HuskOutcome =
+  | { id: string; hostId: string }
+  | { waiting: "room" | "template" }
+  | { failed: string };
+
+/** What `startHusk` did. */
+export type StartOutcome = "running" | TurnWaiting | { error: string };
 
 export type TurnStatus =
   | "queued"
@@ -153,10 +176,14 @@ export class Turns {
   private readonly senderLocks = new Map<string, Promise<void>>();
   /** Turns of each sender that passed the cap and are not running yet. */
   private readonly starting = new Map<string, number>();
+  /** Threads whose husk a portal starts with no turn. */
+  private readonly portalStarts = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly intervals = new Set<ReturnType<typeof setInterval>>();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
+  /** Called when a husk becomes `deleted` or `failed`. */
+  onHuskGone?: (huskId: string) => void;
 
   constructor(private readonly deps: TurnsDeps) {
     this.husks = new Husks({
@@ -353,6 +380,9 @@ export class Turns {
     );
     if (!row) return;
     const threadId = row.thread_id as string;
+    if (report.state === "deleted" || report.state === "failed") {
+      this.onHuskGone?.(report.huskId);
+    }
     // A husk that is gone, failed, or stopped has no running turn. A
     // stopped husk's runner reports the same outcome when it restarts.
     const reason =
@@ -471,15 +501,17 @@ export class Turns {
       "SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'",
       [request.huskId],
     );
+    // A husk that a portal starts has no turn, so it clones the same way.
     const cloning =
       !running &&
       permission === "read" &&
       husk.state === "creating" &&
-      (await one(
-        this.deps.db,
-        "SELECT 1 FROM turns WHERE thread_id = $1 AND status = 'queued'",
-        [husk.thread_id],
-      ));
+      (this.portalStarts.has(husk.thread_id as string) ||
+        (await one(
+          this.deps.db,
+          "SELECT 1 FROM turns WHERE thread_id = $1 AND status = 'queued'",
+          [husk.thread_id],
+        )));
     if (!running && !cloning) {
       return refuse("no-active-turn", "No turn is running in this husk.");
     }
@@ -593,17 +625,7 @@ export class Turns {
   private async takeSlot(turn: Row): Promise<boolean> {
     const sender = turn.sender_user_id as string;
     return chain(this.senderLocks, sender, async () => {
-      const row = await one(
-        this.deps.db,
-        `SELECT u.max_concurrent_turns,
-           (SELECT count(*) FROM turns WHERE sender_user_id = u.id AND status = 'running')::int AS running
-         FROM users u WHERE u.id = $1`,
-        [sender],
-      );
-      const cap = Number(
-        row?.max_concurrent_turns ?? this.deps.settings.maxConcurrentTurns,
-      );
-      const used = Number(row?.running ?? 0) + (this.starting.get(sender) ?? 0);
+      const { cap, used } = await this.capUse(sender);
       // An older turn of this sender that waits for the cap goes first.
       const older = await one(
         this.deps.db,
@@ -620,6 +642,72 @@ export class Turns {
       }
       this.starting.set(sender, (this.starting.get(sender) ?? 0) + 1);
       return true;
+    });
+  }
+
+  /** The sender's cap, and the slots that running and starting turns use. */
+  private async capUse(sender: string): Promise<{ cap: number; used: number }> {
+    const row = await one(
+      this.deps.db,
+      `SELECT u.max_concurrent_turns,
+         (SELECT count(*) FROM turns WHERE sender_user_id = u.id AND status = 'running')::int AS running
+       FROM users u WHERE u.id = $1`,
+      [sender],
+    );
+    const cap = Number(
+      row?.max_concurrent_turns ?? this.deps.settings.maxConcurrentTurns,
+    );
+    const used = Number(row?.running ?? 0) + (this.starting.get(sender) ?? 0);
+    return { cap, used };
+  }
+
+  /**
+   * Starts the thread's husk with no turn, as a portal page load does. The
+   * start takes a cap slot of `userId` while it runs, as a turn does, and it
+   * does not go before a turn of `userId` that waits for the cap. A paused or
+   * stopped husk is not this method's job: `husks.ensureAwake` wakes it.
+   */
+  async startHusk(threadId: string, userId: string): Promise<StartOutcome> {
+    return this.withThread(threadId, async () => {
+      const thread = await one(
+        this.deps.db,
+        `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity
+         FROM threads t JOIN projects p ON p.id = t.project_id
+         WHERE t.id = $1 AND t.deleted_at IS NULL`,
+        [threadId],
+      );
+      if (!thread) return { error: "The thread was deleted." };
+      // A blocked thread sends no spawn, as for a turn, until Start fresh.
+      if (thread.restore_failed_at) {
+        return {
+          error: restoreFailedReason(thread.restore_failed_message as string),
+        };
+      }
+      const slot = await chain(this.senderLocks, userId, async () => {
+        const { cap, used } = await this.capUse(userId);
+        const waiting = await one(
+          this.deps.db,
+          `SELECT 1 FROM turns
+           WHERE sender_user_id = $1 AND status = 'queued' AND waiting = 'cap'`,
+          [userId],
+        );
+        if (used >= cap || waiting) return false;
+        this.starting.set(userId, (this.starting.get(userId) ?? 0) + 1);
+        return true;
+      });
+      if (!slot) return "cap";
+      this.portalStarts.add(threadId);
+      let outcome: HuskOutcome;
+      try {
+        outcome = await this.ensureHusk(thread, crypto.randomUUID());
+      } finally {
+        this.portalStarts.delete(threadId);
+        this.releaseSlot(userId);
+      }
+      await this.kickSender(userId);
+      if ("waiting" in outcome) return outcome.waiting;
+      if ("failed" in outcome) return { error: outcome.failed };
+      return "running";
     });
   }
 
@@ -708,6 +796,15 @@ export class Turns {
       [threadId],
     );
     if (!next) return;
+    // A blocked thread sends no spawn: its turns fail until Start fresh.
+    if (thread.restore_failed_at) {
+      await this.failQueued(
+        threadId,
+        next.id as string,
+        restoreFailedReason(thread.restore_failed_message as string),
+      );
+      return;
+    }
     const sender = next.sender_user_id as string;
     // The cap comes before a spawn or a wake, so a turn over it holds no room.
     if (!(await this.takeSlot(next))) return;
@@ -725,7 +822,14 @@ export class Turns {
     const threadId = thread.id as string;
     const turnId = next.id as string;
     const husk = await this.ensureHusk(thread, turnId);
-    if (!husk) return;
+    if ("waiting" in husk) {
+      await this.setWaiting(turnId, husk.waiting);
+      return;
+    }
+    if ("failed" in husk) {
+      await this.failQueued(threadId, turnId, husk.failed);
+      return;
+    }
     const token = generateTurnToken();
     const expiresAt = new Date(this.deps.now().getTime() + TURN_TOKEN_TTL_MS);
     const started = await this.deps.db.transaction(async (tx) => {
@@ -762,14 +866,95 @@ export class Turns {
     this.onThreadChanged?.(threadId);
   }
 
-  /**
-   * Makes sure the thread has a running husk. Returns undefined if the turn
-   * must wait for room, or failed. A turn that waits for room records it.
-   */
-  private async ensureHusk(
-    thread: Row,
+  /** Fails a queued turn, and kicks the thread for its next turn. */
+  private async failQueued(
+    threadId: string,
     turnId: string,
-  ): Promise<{ id: string; hostId: string } | undefined> {
+    reason: string,
+  ): Promise<undefined> {
+    const done = await this.deps.db.query(
+      `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
+       WHERE id = $1 AND status = 'queued' RETURNING id`,
+      [turnId, reason, this.deps.now()],
+    );
+    if (done.length === 1) {
+      await this.publishEnded(threadId, turnId, { status: "failed", reason });
+    }
+    this.kick(threadId);
+    return undefined;
+  }
+
+  /**
+   * Start fresh on a thread that a failed restore blocks. Deletes each
+   * backup of the thread on its host, then clears the Claude Code session
+   * and the block, and posts a notice. If a delete fails, the block stays.
+   */
+  startFresh(threadId: string, username: string): Promise<StartFreshOutcome> {
+    return this.withThread(threadId, async () => {
+      const thread = await one(
+        this.deps.db,
+        "SELECT restore_failed_at FROM threads WHERE id = $1",
+        [threadId],
+      );
+      if (!thread?.restore_failed_at) return "not-blocked";
+      const backups = await this.deps.db.query<{
+        id: string;
+        backup_host_id: string;
+      }>(
+        "SELECT id, backup_host_id FROM husks WHERE thread_id = $1 AND backup_host_id IS NOT NULL",
+        [threadId],
+      );
+      for (const backup of backups) {
+        // Without keepBackup, so the host removes the backup. A new job ID
+        // each time, so a retry after a failure sends the delete again.
+        const result = await runJob(
+          this.deps.hub,
+          this.deps.jobTimeoutMs,
+          backup.backup_host_id,
+          `delete:${backup.id}:${crypto.randomUUID()}`,
+          { kind: "delete", huskId: backup.id },
+        );
+        if (result === "timeout" || !result.ok) {
+          this.deps.log.warn("start fresh: backup delete failed", {
+            threadId,
+            huskId: backup.id,
+            error: result === "timeout" ? "timeout" : result.error,
+          });
+          return "delete-failed";
+        }
+        // The host confirmed that this backup is gone.
+        await this.deps.db.query(
+          "UPDATE husks SET backup_host_id = NULL WHERE id = $1",
+          [backup.id],
+        );
+      }
+      await this.deps.db.transaction(async (tx) => {
+        await tx.query(
+          `UPDATE threads SET claude_session_id = NULL, restore_retried_at = NULL,
+             restore_failed_message = NULL, restore_failed_at = NULL
+           WHERE id = $1`,
+          [threadId],
+        );
+        await tx.query(
+          "INSERT INTO thread_notices (thread_id, message, created_at) VALUES ($1, $2, $3)",
+          [
+            threadId,
+            `${username} chose Start fresh. The saved work of the last husk is deleted. The next turn starts a new husk and a new Claude Code session.`,
+            this.deps.now(),
+          ],
+        );
+      });
+      this.onThreadChanged?.(threadId);
+      return "done";
+    });
+  }
+
+  /**
+   * Makes sure the thread has a running husk, or says why it waits or why it
+   * failed. `key` names a wake job, so a retry joins the same wake. Call it
+   * under the thread's lock.
+   */
+  private async ensureHusk(thread: Row, key: string): Promise<HuskOutcome> {
     const threadId = thread.id as string;
     const husk = await one(
       this.deps.db,
@@ -777,22 +962,10 @@ export class Turns {
        ORDER BY created_at DESC LIMIT 1`,
       [threadId],
     );
-    const fail = async (reason: string) => {
-      const done = await this.deps.db.query(
-        `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
-         WHERE id = $1 AND status = 'queued' RETURNING id`,
-        [turnId, reason, this.deps.now()],
-      );
-      if (done.length === 1) {
-        await this.publishEnded(threadId, turnId, { status: "failed", reason });
-      }
-      this.kick(threadId);
-      return undefined;
-    };
-    const waitForRoom = async () => {
-      this.deps.log.info("no host has room; the turn waits", { threadId });
-      await this.setWaiting(turnId, "room");
-      return undefined;
+    const fail = (reason: string): HuskOutcome => ({ failed: reason });
+    const waitForRoom = (): HuskOutcome => {
+      this.deps.log.info("no host has room; the husk waits", { threadId });
+      return { waiting: "room" };
     };
     if (husk?.state === "running" && husk.host_id) {
       return { id: husk.id as string, hostId: husk.host_id as string };
@@ -803,7 +976,7 @@ export class Turns {
         husk.id as string,
         hostId,
         threadId,
-        turnId,
+        key,
       );
       if (outcome === "no-room") return waitForRoom();
       if (outcome === "timeout") return fail(HOST_TIMEOUT_REASON);
@@ -831,12 +1004,22 @@ export class Turns {
     let huskId = husk?.id as string | undefined;
     let hostId = husk?.host_id as string | undefined;
     if (!huskId || !hostId) {
+      const backupHost = (previous?.backup_host_id as string | null) ?? null;
+      // The retry after a failed restore goes only to the backup's host,
+      // also if the failed husk still holds room there. Another host has
+      // no backup to restore, so it would start without the saved work.
+      const retryHost =
+        thread.restore_retried_at && backupHost ? backupHost : undefined;
       hostId = this.deps.hub.place(
         { size, gpus: 0 },
-        (previous?.backup_host_id as string | null) ?? undefined,
+        backupHost ?? undefined,
+        retryHost !== undefined,
       );
       if (!hostId) {
-        await this.husks.evict(this.deps.hub.connectedHostIds(), threadId);
+        await this.husks.evict(
+          retryHost ? [retryHost] : this.deps.hub.connectedHostIds(),
+          threadId,
+        );
         return waitForRoom();
       }
       huskId = crypto.randomUUID();
@@ -859,10 +1042,7 @@ export class Turns {
       githubIdentity: thread.github_identity as Project["githubIdentity"],
     };
     const choice = await this.deps.templates.choose(project.id, hostId);
-    if (choice === "wait") {
-      await this.setWaiting(turnId, "template");
-      return undefined;
-    }
+    if (choice === "wait") return { waiting: "template" };
     // The same job ID on a retry, so the host spawns the husk once.
     const result = await runJob(
       this.deps.hub,
@@ -891,8 +1071,7 @@ export class Turns {
       await this.deps.db.query("DELETE FROM husks WHERE id = $1", [huskId]);
       this.onThreadChanged?.(threadId);
       await this.deps.templates.missing(choice.templateId);
-      await this.setWaiting(turnId, "template");
-      return undefined;
+      return { waiting: "template" };
     }
     if (!result.ok) {
       if (result.error.code === "no-capacity") {
@@ -909,8 +1088,67 @@ export class Turns {
         "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
         [huskId, result.error.message],
       );
+      this.onHuskGone?.(huskId);
+      if (result.error.code === "restore-failed") {
+        // The host keeps the failed husk and the backup. The failed husk
+        // still holds room, so delete it. Without keepBackup is safe: the
+        // backup belongs to the old husk ID, which this does not touch.
+        const deleted = await runJob(
+          this.deps.hub,
+          this.deps.jobTimeoutMs,
+          hostId,
+          `delete:${huskId}`,
+          { kind: "delete", huskId },
+        );
+        if (deleted !== "timeout" && deleted.ok) {
+          await this.huskState(hostId, {
+            type: "husk.state",
+            huskId,
+            state: "deleted",
+            at: this.deps.now().toISOString(),
+          });
+        } else {
+          this.deps.log.warn("failed husk not deleted", { threadId, huskId });
+        }
+        // The message can hold husk paths and git stderr; keep it short.
+        const message = result.error.message.slice(0, RESTORE_MESSAGE_MAX);
+        // The one retry gets a new husk ID and restores the same backup.
+        // A transient fault, such as an Incus exec timeout, passes on it.
+        // The thread row stores the first failure, so the count survives a
+        // wait for room, a timeout, and a server restart.
+        const first = await one(
+          this.deps.db,
+          `UPDATE threads SET restore_retried_at = $2
+           WHERE id = $1 AND restore_retried_at IS NULL RETURNING restore_retried_at`,
+          [threadId, this.deps.now()],
+        );
+        if (first) {
+          this.deps.log.warn("restore failed; spawning one more time", {
+            threadId,
+            huskId,
+          });
+          thread.restore_retried_at = first.restore_retried_at;
+          this.onThreadChanged?.(threadId);
+          return this.ensureHusk(thread, key);
+        }
+        await this.deps.db.query(
+          `UPDATE threads SET restore_failed_message = $2, restore_failed_at = $3,
+             restore_retried_at = NULL
+           WHERE id = $1`,
+          [threadId, message, this.deps.now()],
+        );
+        this.onThreadChanged?.(threadId);
+        return fail(restoreFailedReason(message));
+      }
       this.onThreadChanged?.(threadId);
       return fail(`The husk did not start: ${result.error.message}`);
+    }
+    if (thread.restore_retried_at) {
+      await this.deps.db.query(
+        "UPDATE threads SET restore_retried_at = NULL WHERE id = $1",
+        [threadId],
+      );
+      thread.restore_retried_at = null;
     }
     if (earlier) {
       const restored =

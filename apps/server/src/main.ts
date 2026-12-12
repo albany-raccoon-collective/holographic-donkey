@@ -111,14 +111,25 @@ async function serve(): Promise<void> {
   app.services.templates.startPolling(config.basePollIntervalMs);
   const web = Bun.serve({ ...config.webListen, ...app.web });
   const husk = Bun.serve({ ...config.huskListen, ...app.husk });
+  const internal = Bun.serve({ ...config.internalListen, ...app.internal });
+  await new Promise<void>((resolve) =>
+    app.portal.listen(
+      config.portalListen.port,
+      config.portalListen.hostname,
+      resolve,
+    ),
+  );
   log.info("listening", {
     web: `${web.hostname}:${web.port}`,
     husk: `${husk.hostname}:${husk.port}`,
+    portal: `${config.portalListen.hostname}:${config.portalListen.port}`,
+    internal: `${internal.hostname}:${internal.port}`,
   });
   const stop = async () => {
     app.close();
     web.stop();
     husk.stop();
+    internal.stop();
     kv.close();
     await db.close();
     process.exit(0);

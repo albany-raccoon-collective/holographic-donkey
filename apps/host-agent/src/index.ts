@@ -9,6 +9,7 @@ import {
 } from "./connection.ts";
 import { IncusDriver } from "./incus.ts";
 import { JobStore } from "./job-store.ts";
+import { DEFAULT_BACKUP_LIMIT_BYTES } from "./lifecycle.ts";
 
 export const HOST_AGENT_VERSION = "0.1.0";
 
@@ -19,7 +20,24 @@ const USAGE = `Usage:
 
 The host token file holds the token that hd host add printed, with mode 600.
 --base is the stopped base VM that build-template jobs copy (default husk-base).
-Environment: HD_CONTROL_PLANE_URL, HD_HOST_ID, HD_HOST_TOKEN_FILE, HD_INCUS_PROJECT, HD_STATE_DIR, HD_BASE_VM.`;
+Environment: HD_CONTROL_PLANE_URL, HD_HOST_ID, HD_HOST_TOKEN_FILE, HD_INCUS_PROJECT, HD_STATE_DIR, HD_BASE_VM,
+HD_BACKUP_LIMIT_MIB (the size limit of a stop's backup, 1 to 1024, default 100).`;
+
+/**
+ * Reads HD_BACKUP_LIMIT_MIB as bytes. The upper bound is 1024 because
+ * husk/backup.mjs refuses a restore input over 1 GiB, and the host agent and
+ * the husk both read the whole file into memory.
+ */
+export function backupLimitBytes(value: string | undefined): number {
+  if (value === undefined || value === "") return DEFAULT_BACKUP_LIMIT_BYTES;
+  const mib = /^[0-9]+$/.test(value) ? Number(value) : Number.NaN;
+  if (!(mib >= 1 && mib <= 1024)) {
+    throw new Error(
+      `HD_BACKUP_LIMIT_MIB must be a whole number from 1 to 1024, not '${value}'.`,
+    );
+  }
+  return mib * 1024 * 1024;
+}
 
 function fail(message: string): never {
   console.error(`${message}\n\n${USAGE}`);
@@ -54,6 +72,12 @@ async function main(argv: string[]): Promise<void> {
       if (!url || !hostId || !tokenFile) {
         fail("run needs --url, --host-id, and --host-token-file.");
       }
+      let backupLimit: number;
+      try {
+        backupLimit = backupLimitBytes(env.HD_BACKUP_LIMIT_MIB);
+      } catch (error) {
+        fail((error as Error).message);
+      }
       const token = readHostToken(tokenFile);
       const stateDir =
         values["state-dir"] ??
@@ -65,6 +89,7 @@ async function main(argv: string[]): Promise<void> {
         driver,
         store: new JobStore(join(stateDir, "jobs.json")),
         backupDir: join(stateDir, "backups"),
+        backupLimitBytes: backupLimit,
       });
       await agent.init();
       const connection = keepConnected(agent, {

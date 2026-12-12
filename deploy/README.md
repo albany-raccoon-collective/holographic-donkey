@@ -13,7 +13,7 @@ Runs Holographic Donkey on your own machine with Incus: the control plane, a hos
 ## Install
 
 ```sh
-git clone https://github.com/ceceradio/holographic-donkey.git
+git clone https://github.com/albany-raccoon-collective/holographic-donkey.git
 cd holographic-donkey
 sudo deploy/hd-setup install
 ```
@@ -32,7 +32,7 @@ The default limits fit as many running husks as the free memory of the machine h
 
 It does these steps. Each step first checks the current state, and makes no change if the state is already correct, so you can run `install` again at any time:
 
-1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`).
+1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`). It warns if the Incus server is older than 7.6: older versions do not give the memory that a husk's guest frees back to the host ([#156](https://github.com/ceceradio/holographic-donkey/issues/156)).
 2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks. Give `--net 10.78` if these networks are in use. It also adds a small nftables rule, so husks reach nothing on the machine itself except DHCP and DNS on their own bridge.
 3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet. If UFW is active, it adds the UFW rules that the bridges need; see [UFW](#ufw).
 4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose. The husks' network device has port isolation, so husks do not reach each other.
@@ -89,6 +89,15 @@ git pull && sudo deploy/hd-setup update
 To go back after a bad update, restore the dump that the update made in `hd-control` (`/var/backups/holographic-donkey/pre-update-<old>-<new>.dump`) with `pg_restore --clean`.
 
 `install` and `add-host` record the repo and the branch in the install state: the repo from `HD_REPO_URL` (default: this repo), and the branch from `--branch` (default: `main`). `update` and auto-update use the same repo and branch, so a fork works too.
+
+### Backup size limit
+
+When a husk stops, the host agent keeps a backup of its work in `hd-host`, and a later spawn restores it. Give `install` or `add-host` the flag `--backup-limit-mib <n>` to set the size limit of each backup, from 1 to 1024 MiB. The default is 100 MiB. The flag writes `HD_BACKUP_LIMIT_MIB` in `/etc/holographic-donkey/host-agent.env` in `hd-host`, and restarts `hd-host-agent` if the value changed. Without the flag, the value stays.
+
+- Each kept backup uses host disk up to this size.
+- A husk whose git parts and session are over the limit cannot stop, so it keeps its full memory. The control plane tries the stop again at each pass of its sweeper. To fix it, raise the limit.
+
+[apps/host-agent/README.md](../apps/host-agent/README.md#stop-backup-restore-and-resume) says what a backup holds, and what the host agent drops first.
 
 ## Auto-update
 

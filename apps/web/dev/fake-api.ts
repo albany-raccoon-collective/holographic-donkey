@@ -5,9 +5,17 @@ import {
   HUSK_DELETED_REASON,
   isReservedEnvName,
   recordedAgentEvents,
+  type ServicesReport,
+  servicesReportExamples,
   streamJsonExamples,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
+import type { ServicesView } from "../src/api.ts";
+import {
+  createFakeTerminals,
+  parseTerminalSize,
+  type TerminalSize,
+} from "./fake-terminal.ts";
 
 // An in-memory fake of the browser API spec on #24
 // (https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574320717),
@@ -107,6 +115,14 @@ type FakeThread = {
   createdAt: string;
   updatedAt: string;
   events: { seq: number; event: AgentEvent }[];
+  /** The husk's latest services report (#79 D8). Absent means none yet. */
+  services?: ServicesView | null;
+  /** Set while a failed restore blocks the thread (#132). */
+  restoreFailed?: { message: string; at: string } | null;
+  /** Lines the server posted in the thread, oldest first. */
+  notices?: { message: string; at: string }[];
+  /** True: the next Start fresh fails as if the backup's host is offline. */
+  backupHostOffline?: boolean;
 };
 type FakeProject = {
   id: string;
@@ -140,6 +156,8 @@ export type StreamData = {
   userId: string;
   sid: string;
   afterSeq: number;
+  /** Set for a terminal socket, which is not a thread stream. */
+  terminal: TerminalSize | null;
 };
 type Body = Record<string, unknown>;
 type Ctx = {
@@ -161,6 +179,9 @@ type Route = {
 };
 
 const DAY = 24 * 60 * 60 * 1000;
+/** The server's `failed` reason for a turn on a blocked thread (#132). */
+const restoreFailedReason = (message: string) =>
+  `The husk could not restore the thread's saved work (${message}). A thread member can choose Start fresh to continue without it.`;
 /** The most secrets in one scope (#80 D7). */
 const MAX_SECRETS = 100;
 /** The key of a secrets scope in the fake's store. */
@@ -192,6 +213,10 @@ const REPOS = [
 ];
 
 const iso = (ms = Date.now()) => new Date(ms).toISOString();
+const servicesView = (report: ServicesReport): ServicesView => ({
+  ...report,
+  updatedAt: iso(Date.now() - 60 * 1000),
+});
 const randomHex = (length: number) =>
   Array.from(crypto.getRandomValues(new Uint8Array(length / 2)), (b) =>
     b.toString(16).padStart(2, "0"),
@@ -451,6 +476,7 @@ export function createFakeApi({
     createdAt: iso(Date.now() - 2 * DAY),
     updatedAt: iso(Date.now() - DAY),
     events: recordedAgentEvents.map((event, i) => ({ seq: i + 1, event })),
+    services: servicesView(servicesReportExamples.everyState),
   });
   portals.set("thread-1", [
     { port: 5173, createdBy: "user-alice", createdAt: iso(Date.now() - DAY) },
@@ -501,11 +527,13 @@ export function createFakeApi({
     restored: null,
   });
   // A new husk that could not restore the old one, after two turns ran.
-  seedThread("thread-5", "Speed up the tests", 10 * MIN, {
-    state: "running",
-    lastUsedAt: Date.now() - 10 * MIN,
-    restored: false,
-  });
+  seedThread(
+    "thread-5",
+    "Speed up the tests",
+    10 * MIN,
+    { state: "running", lastUsedAt: Date.now() - 10 * MIN, restored: false },
+    { services: servicesView(servicesReportExamples.configError) },
+  );
   seedTurn(
     "turn-5a",
     "user-alice",
@@ -535,7 +563,11 @@ export function createFakeApi({
     "Bob's long refactor",
     2 * MIN,
     { state: "running", lastUsedAt: Date.now() - 2 * MIN, restored: null },
-    { memberIds: ["user-alice", "user-bob"], activeTurnId: "turn-6" },
+    {
+      memberIds: ["user-alice", "user-bob"],
+      activeTurnId: "turn-6",
+      services: servicesView(servicesReportExamples.none),
+    },
   );
   seedTurn(
     "turn-6",
@@ -581,6 +613,54 @@ export function createFakeApi({
       waiting: "room",
     },
   );
+  // A failed restore blocks this thread (#132). The first Start fresh fails
+  // as if the backup's host is offline; the next one works.
+  const restoreError =
+    "git bundle unbundle: fatal: bad object 3f2a9c1e8d7b6a5f4e3d2c1b0a9f8e7d6c5b4a39";
+  seedThread(
+    "thread-9",
+    "Port the parser to Rust",
+    6 * MIN,
+    { state: "deleted", lastUsedAt: Date.now() - 6 * MIN, restored: null },
+    {
+      restoreFailed: { message: restoreError, at: iso(Date.now() - 6 * MIN) },
+      backupHostOffline: true,
+      // The turn failed before a husk started, so it has no turn.started.
+      events: [
+        {
+          seq: 1,
+          event: {
+            type: "turn.ended",
+            turnId: "turn-9b",
+            outcome: {
+              status: "failed",
+              reason: restoreFailedReason(restoreError),
+            },
+          },
+        },
+      ],
+    },
+  );
+  seedTurn(
+    "turn-9a",
+    "user-alice",
+    "Write the tokenizer first.",
+    "completed",
+    success,
+    { threadId: "thread-9", at: Date.now() - 2 * DAY },
+  );
+  seedTurn(
+    "turn-9b",
+    "user-alice",
+    "Now port the expression parser.",
+    "failed",
+    noUsage(),
+    {
+      threadId: "thread-9",
+      at: Date.now() - 6 * MIN,
+      reason: restoreFailedReason(restoreError),
+    },
+  );
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -618,6 +698,8 @@ export function createFakeApi({
       restored: t.husk.restored,
     },
     activeTurnId: t.activeTurnId,
+    restoreFailed: t.restoreFailed ?? null,
+    notices: (t.notices ?? []).slice(-50),
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
   });
@@ -751,7 +833,7 @@ export function createFakeApi({
   }
   function broadcast(thread: FakeThread, frame: unknown) {
     for (const ws of sockets)
-      if (ws.data.threadId === thread.id) send(ws, frame);
+      if (ws.data.threadId === thread.id && !ws.data.terminal) send(ws, frame);
   }
   function emit(thread: FakeThread, event: AgentEvent) {
     const seq = (thread.events.at(-1)?.seq ?? 0) + 1;
@@ -1902,6 +1984,11 @@ export function createFakeApi({
     all.splice(at, 1);
     return json(204, null);
   });
+  route("GET", "/api/threads/:id/services", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    return json(200, { services: thread.services ?? null });
+  });
   route("GET", "/api/threads/:id/turns", active, (c) => {
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();
@@ -1944,6 +2031,15 @@ export function createFakeApi({
       usage: noUsage(),
     };
     turns.set(turnId, turn);
+    // A blocked thread fails each new turn at once and starts no husk.
+    if (thread.restoreFailed) {
+      broadcast(thread, { type: "turn", turn });
+      finish(thread, turn, {
+        status: "failed",
+        reason: restoreFailedReason(thread.restoreFailed.message),
+      });
+      return json(202, { turn });
+    }
     // A message is an interaction, and wakes a paused or stopped husk.
     if (thread.husk === null) {
       thread.husk = {
@@ -1975,6 +2071,36 @@ export function createFakeApi({
       return fail(409, "turn-ended", "Turn ended.");
     }
     return json(202, { turn });
+  });
+  route("POST", "/api/threads/:id/start-fresh", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (!thread.restoreFailed) {
+      return fail(
+        409,
+        "not-blocked",
+        "This thread has no failed restore to start fresh from.",
+      );
+    }
+    if (thread.backupHostOffline) {
+      // The host comes back before the next try.
+      thread.backupHostOffline = false;
+      return fail(
+        502,
+        "backup-delete-failed",
+        "The host did not delete the saved work. Nothing changed. Try again later.",
+      );
+    }
+    thread.restoreFailed = null;
+    thread.notices = [
+      ...(thread.notices ?? []),
+      {
+        message: `${c.me().user.username} chose Start fresh. The saved work of the last husk is deleted. The next turn starts a new husk and a new Claude Code session.`,
+        at: iso(),
+      },
+    ];
+    touch(thread);
+    return json(204, null);
   });
   route("GET", "/api/threads/:id/events", active, (c) => {
     const thread = memberThread(c, c.params[0]);
@@ -2017,6 +2143,29 @@ export function createFakeApi({
         userId: session.userId,
         sid: session.sid,
         afterSeq,
+        terminal: null,
+      };
+      if (server.upgrade(request, { data })) return undefined;
+      return fail(400, "invalid-request", "Expected a WebSocket upgrade.");
+    }
+
+    const terminal = url.pathname.match(/^\/api\/threads\/([^/]+)\/terminal$/);
+    if (terminal && method === "GET") {
+      if (!originOk(request))
+        return fail(403, "origin-mismatch", "Bad origin.");
+      if (session?.stage !== "active") {
+        return fail(401, "unauthenticated", "Log in.");
+      }
+      const thread = threads.get(terminal[1] ?? "");
+      if (!thread?.memberIds.includes(session.userId)) return notFound();
+      const size = parseTerminalSize(url);
+      if (!size) return fail(400, "invalid-request", "Bad cols or rows.");
+      const data = {
+        threadId: thread.id,
+        userId: session.userId,
+        sid: session.sid,
+        afterSeq: 0,
+        terminal: size,
       };
       if (server.upgrade(request, { data })) return undefined;
       return fail(400, "invalid-request", "Expected a WebSocket upgrade.");
@@ -2090,20 +2239,70 @@ export function createFakeApi({
     return notFound();
   }
 
+  // Terminal sockets are in `sockets` too, so a member removal or a thread
+  // delete closes them with 4403 or 4404.
+  const terminals = createFakeTerminals({
+    wait(threadId, userId) {
+      const thread = threads.get(threadId);
+      const state = thread?.husk?.state;
+      if (!thread || state === "running") return null;
+      if (state === "paused" || state === "stopped") return "wake";
+      if (state === "creating" || state === "failed" || state === "deleted") {
+        return { refuse: "Send a message to start the husk." };
+      }
+      // No husk: a terminal open starts one on the opener's cap, as a turn.
+      const user = userOf(userId);
+      const cap = user.maxConcurrentTurns ?? DEFAULT_MAX_CONCURRENT_TURNS;
+      const running = [...turns.values()].filter(
+        (t) => t.senderUserId === userId && t.status === "running",
+      ).length;
+      if (running >= cap) return "cap";
+      const project = projects.get(thread.projectId);
+      if (
+        project?.template?.state === "building" &&
+        !readyTemplates.has(project.id)
+      ) {
+        return "template";
+      }
+      return "start";
+    },
+    started(threadId) {
+      const thread = threads.get(threadId);
+      if (!thread) return;
+      thread.husk = {
+        state: "running",
+        lastUsedAt: Date.now(),
+        restored: thread.husk?.restored ?? null,
+      };
+      touch(thread);
+    },
+    paused(threadId) {
+      const thread = threads.get(threadId);
+      if (!thread?.husk) return;
+      thread.husk = { ...thread.husk, state: "paused" };
+      touch(thread);
+    },
+  });
+
   const websocket: WebSocketHandler<StreamData> = {
     open(ws) {
       sockets.add(ws);
+      if (ws.data.terminal) return terminals.open(ws);
       const thread = threads.get(ws.data.threadId);
       for (const { seq, event } of thread?.events ?? []) {
         if (seq > ws.data.afterSeq)
           send(ws, { type: "agent-event", seq, event });
       }
+      // As the real server does, after the stored events (#79 D8).
+      send(ws, { type: "services", services: thread?.services ?? null });
     },
     close(ws) {
       sockets.delete(ws);
+      terminals.close(ws);
     },
-    message() {
-      // The browser sends nothing on the socket.
+    message(ws, data) {
+      // The browser sends nothing on the thread stream.
+      if (ws.data.terminal) terminals.message(ws, data);
     },
   };
 

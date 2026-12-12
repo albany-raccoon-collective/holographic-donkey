@@ -30,6 +30,8 @@ The skill is `pr-review`, in [.agents/skills/pr-review](.agents/skills/pr-review
 
 The orchestrator merges with a squash merge once CI passes and `review/agent` is green. Branch protection on `main` requires both, so nothing merges without them.
 
+Merges go through the GitHub merge queue, so a pull request does not have to be up to date with `main`. The orchestrator adds a pull request to the queue with `gh pr merge <n> --squash --match-head-commit <sha>`, after `test-incus` (if it ran) passed on that head. The queue merges the pull request onto the newest `main` and runs `check` on the result. In the queue, the [review gate](.github/workflows/review-gate.yml) job passes only if the pull request's head has `review/agent` = success. A push to the pull request takes it out of the queue.
+
 ## Follow-up work
 
 Work you find outside your issue's scope goes in a new issue, not in your current pull request. Agent threads open these issues themselves. A follow-up links the issue it came from and starts with the `needs-spec` label until its spec is complete. List follow-ups in the pull request description.

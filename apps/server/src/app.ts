@@ -1,3 +1,4 @@
+import type http from "node:http";
 import { join, normalize, sep } from "node:path";
 import { createModelProxy } from "@holographic-donkey/model-proxy";
 import type { Frame, Transport } from "@holographic-donkey/protocol";
@@ -22,12 +23,15 @@ import {
   SESSION_COOKIE,
 } from "./http.ts";
 import { HostHub } from "./hub.ts";
+import { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { PgModelProxyStore } from "./model-proxy-store.ts";
+import { Portals } from "./portals.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
+import { huskServiceRoutes } from "./routes/husk-services.ts";
 import { meRoutes } from "./routes/me.ts";
 import { projectRoutes } from "./routes/projects.ts";
 import { secretRoutes } from "./routes/secrets.ts";
@@ -114,6 +118,10 @@ export interface App {
     ): Promise<Response | undefined>;
     websocket: WebSocketHandler<HostData>;
   };
+  /** Portal pages, through Caddy. Not listening yet: call `listen`. */
+  portal: http.Server;
+  /** `/tls-ask` and `/portal-names`, for Caddy and the machine's mDNS service. */
+  internal: { fetch(req: Request): Promise<Response> };
   close(): void;
 }
 
@@ -172,19 +180,37 @@ export function createApp(deps: AppDeps): App {
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);
+  const portals = new Portals({
+    config,
+    db,
+    kv: deps.kv,
+    log,
+    hub,
+    turns,
+    now,
+  });
   const secrets = new Secrets({
     db,
     box: deps.box,
     audit: partial.audit,
     now,
   });
-  const services: Services = { ...partial, turns, secrets, templates };
+  const huskServices = new HuskServices({ db, events, now });
+  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
+  const services: Services = {
+    ...partial,
+    turns,
+    secrets,
+    templates,
+    huskServices,
+  };
   sessions.onRevoke = (ids) => events.closeSessions(ids, 4401);
   hub.handlers = {
     token: async (hostId, request) =>
       (await templates.token(hostId, request)) ?? turns.token(hostId, request),
     env: (hostId, huskId) => secrets.envFor(hostId, huskId),
     huskState: (hostId, report) => turns.huskState(hostId, report),
+    huskServices: (hostId, report) => huskServices.report(hostId, report),
     registered: async (hostId) => {
       await templates.hostRegistered(hostId);
       await turns.hostRegistered(hostId);
@@ -223,6 +249,8 @@ export function createApp(deps: AppDeps): App {
     ...projectRoutes(services),
     ...secretRoutes(services),
     ...threadRoutes(services),
+    ...huskServiceRoutes(services),
+    ...portals.routes(),
   );
 
   const clientIp = (req: Request, server: Server<unknown>) => {
@@ -424,9 +452,11 @@ export function createApp(deps: AppDeps): App {
       let response: Response | undefined;
       if (
         url.pathname.startsWith("/hosts/") ||
-        url.pathname.startsWith("/model-proxy")
+        url.pathname.startsWith("/model-proxy") ||
+        url.pathname === "/tls-ask" ||
+        url.pathname === "/portal-names"
       ) {
-        // These live only on the husk listener.
+        // These live only on the husk and internal listeners.
         route = "unmatched";
         response = withHeaders(
           new HttpError("not-found", "Not found.").toResponse(),
@@ -486,6 +516,14 @@ export function createApp(deps: AppDeps): App {
           }
           if (page.length < 1000) break;
         }
+        // The current services report follows the stored events. A buffered
+        // report is the same or newer, so the browser ends on the latest.
+        ws.send(
+          JSON.stringify({
+            type: "services",
+            services: await huskServices.forThread(threadId),
+          }),
+        );
         replaying = false;
         for (const message of buffered) {
           // Live agent events already sent in the replay are skipped.
@@ -575,7 +613,10 @@ export function createApp(deps: AppDeps): App {
     modelProxyStore,
     web,
     husk,
+    portal: portals.server,
+    internal: portals.internal,
     close() {
+      portals.close();
       turns.close();
       templates.close();
       hub.closeAll();

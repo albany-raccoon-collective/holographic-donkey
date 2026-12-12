@@ -1,6 +1,7 @@
+import { ServicesReportSchema } from "@holographic-donkey/protocol";
 import { useEffect, useState } from "react";
 import { z } from "zod";
-import type { ApiTurn, StreamFrame, Thread } from "../api.ts";
+import type { ApiTurn, ServicesView, StreamFrame, Thread } from "../api.ts";
 import { applyMessage, emptyTimeline, type Timeline } from "./timeline.ts";
 
 export type StreamState = {
@@ -9,6 +10,8 @@ export type StreamState = {
   turns: Record<string, ApiTurn>;
   /** The latest thread from a `thread` frame. */
   thread: Thread | null;
+  /** The latest report from a `services` frame, or null before the first. */
+  services: ServicesView | null;
   connected: boolean;
   /** Set when the server closed the stream for good. */
   closedReason: string | null;
@@ -73,6 +76,8 @@ export function useThreadStream(
             ...s,
             turns: { ...s.turns, [frame.turn.id]: frame.turn },
           }));
+        } else if (frame.type === "services") {
+          setState((s) => ({ ...s, services: frame.services }));
         } else {
           setState((s) => ({ ...s, thread: frame.thread }));
         }
@@ -112,6 +117,7 @@ function initial(): StreamState {
     timeline: emptyTimeline,
     turns: {},
     thread: null,
+    services: null,
     connected: false,
     closedReason: null,
   };
@@ -147,6 +153,16 @@ const ThreadSchema = z.looseObject({
   members: z.array(UserSchema),
   husk: z.looseObject({ state: z.string() }).nullable(),
   activeTurnId: z.string().nullable(),
+  restoreFailed: z
+    .looseObject({ message: z.string(), at: z.string() })
+    .nullable(),
+  notices: z.array(z.looseObject({ message: z.string(), at: z.string() })),
+});
+
+// The report comes from an untrusted husk, so it gets the full protocol check.
+const ServicesViewSchema = z.looseObject({
+  ...ServicesReportSchema.shape,
+  updatedAt: z.string(),
 });
 
 /**
@@ -161,6 +177,10 @@ const FrameSchema = z.discriminatedUnion("type", [
   }),
   z.looseObject({ type: z.literal("turn"), turn: TurnSchema }),
   z.looseObject({ type: z.literal("thread"), thread: ThreadSchema }),
+  z.looseObject({
+    type: z.literal("services"),
+    services: ServicesViewSchema.nullable(),
+  }),
 ]);
 
 function parseFrame(data: unknown): StreamFrame | null {

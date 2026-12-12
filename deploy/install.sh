@@ -38,7 +38,7 @@ if [[ $(id -u) != 0 ]]; then
 fi
 
 deploy=$(cd "$(dirname "$0")" && pwd)
-repo_url=${HD_REPO_URL:-https://github.com/ceceradio/holographic-donkey.git}
+repo_url=${HD_REPO_URL:-https://github.com/albany-raccoon-collective/holographic-donkey.git}
 branch=${HD_BRANCH:-main}
 rollback=${HD_ROLLBACK:-}
 base=/opt/holographic-donkey

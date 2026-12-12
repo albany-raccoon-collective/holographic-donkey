@@ -40,7 +40,7 @@ ctl_etc=/etc/holographic-donkey
 # The health check after a restart of hd-server: tries, and the wait after.
 health_tries=60
 health_settle=10
-host_agent_env=/etc/holographic-donkey/host-agent.env
+host_env=/etc/holographic-donkey/host-agent.env
 # shellcheck source=auto-update.sh
 . "$deploy/auto-update.sh"
 
@@ -87,6 +87,10 @@ Options:
   --husk-cpu <n>, --husk-memory <size>, --husk-instances <n>, --husk-disk <size>
                          The limits of the project husks. Default: from the
                          projects and the free memory of this machine.
+  --backup-limit-mib <n> install, add-host: the size limit of a husk's backup
+                         at a stop, in MiB, from 1 to 1024. It writes
+                         HD_BACKUP_LIMIT_MIB in hd-host. Default: keep the
+                         current value (100 on a new install).
   --remote-hosts         install: let host agents on other machines connect,
                          on port 8443 of the LAN address.
   --control-address <ip> add-host: the LAN address of the control plane.
@@ -266,6 +270,19 @@ preflight() {
   save_setting ROLE "$1"
 }
 
+# Incus 7.6 and later turn on free-page reporting for each VM, so a husk
+# gives the memory that its guest frees back to the host (#156). Husks work
+# without it, so an older Incus gets a warning, not a stop.
+warn_old_incus() {
+  local version=$1 major minor
+  IFS=. read -r major minor _ <<<"$version"
+  minor=${minor:-0}
+  [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ ]] || return 0
+  if ((major < 7 || (major == 7 && minor < 6))); then
+    say "Warning: Incus $version does not give the freed memory of husk VMs back to the host. Update Incus to 7.6 or later."
+  fi
+}
+
 ensure_incus() {
   step "Incus"
   local tool
@@ -283,7 +300,10 @@ ensure_incus() {
     change "installed Incus"
   fi
   wait_for 30 incus info || die "the Incus daemon does not answer."
-  say "Incus $(incus version | sed -n 's/^Server version: //p')"
+  local version
+  version=$(incus version | sed -n 's/^Server version: //p')
+  say "Incus $version"
+  warn_old_incus "$version"
 
   pool=$(setting POOL)
   if [[ -z $pool ]]; then
@@ -733,6 +753,7 @@ EOF
     change "hd-host: host token"
     in_host systemctl restart hd-host-agent
   fi
+  ensure_backup_limit
   if ! in_host systemctl is-active --quiet hd-host-agent; then
     in_host systemctl restart hd-host-agent
     change "started hd-host-agent"
@@ -743,7 +764,7 @@ EOF
 # build-husk-base.sh gives HD_PORTAL_HOST_SUFFIX to husk/build-base.sh, so
 # Vite in a husk accepts the portal names (#78, D9).
 ensure_portal_suffix() {
-  if in_host bash -c "$(declare -f env_set); env_set \"\$@\"" _ "$host_agent_env" \
+  if in_host bash -c "$(declare -f env_set); env_set \"\$@\"" _ "$host_env" \
     HD_PORTAL_HOST_SUFFIX="$(portal_host_suffix)"; then
     change "hd-host: HD_PORTAL_HOST_SUFFIX=$(portal_host_suffix)"
   fi
@@ -756,6 +777,30 @@ portal_host_suffix() {
   "$PORTALS_OFF") ;;
   *) printf '.%s' "$portal_domain" ;;
   esac
+}
+
+# Checks --backup-limit-mib before any change.
+backup_limit_ok() {
+  if [[ -n $backup_limit_mib ]] && { [[ ! $backup_limit_mib =~ ^[1-9][0-9]{0,3}$ ]] || ((backup_limit_mib > 1024)); }; then
+    die "--backup-limit-mib must be a whole number from 1 to 1024, not '$backup_limit_mib'. Nothing was changed."
+  fi
+  return 0
+}
+
+# Writes --backup-limit-mib as HD_BACKUP_LIMIT_MIB in hd-host, and restarts
+# the host agent if the value changed. Without the flag, the value stays.
+ensure_backup_limit() {
+  [[ -n $backup_limit_mib ]] || return 0
+  local current
+  current=$(in_host sed -n 's/^HD_BACKUP_LIMIT_MIB=//p' "$host_env" | tail -n 1)
+  [[ $current != "$backup_limit_mib" ]] || return 0
+  if [[ -n $current ]]; then
+    in_host sed -i "s/^HD_BACKUP_LIMIT_MIB=.*/HD_BACKUP_LIMIT_MIB=$backup_limit_mib/" "$host_env"
+  else
+    in_host sh -c "echo HD_BACKUP_LIMIT_MIB=$backup_limit_mib >>$host_env"
+  fi
+  in_host systemctl restart hd-host-agent
+  change "hd-host: HD_BACKUP_LIMIT_MIB=$backup_limit_mib, restarted hd-host-agent"
 }
 
 # Writes the host token from stdin to hd-host, mode 600, owner hdhost.
@@ -1030,7 +1075,7 @@ portal_settings() {
 # The repo and the branch that install, update, and auto-update use.
 repo_settings() {
   repo_url=${HD_REPO_URL:-$(setting REPO_URL)}
-  repo_url=${repo_url:-https://github.com/ceceradio/holographic-donkey.git}
+  repo_url=${repo_url:-https://github.com/albany-raccoon-collective/holographic-donkey.git}
   branch=${branch:-$(setting BRANCH)}
   branch=${branch:-main}
   if [[ $branch == -* || $(git check-ref-format --branch "$branch" 2>/dev/null) != "$branch" ]]; then
@@ -1057,6 +1102,7 @@ summary() {
 cmd_install() {
   role=control
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  backup_limit_ok
   plan_limits
   preflight control
   take_lock
@@ -1110,6 +1156,7 @@ cmd_add_host() {
     HD_HOST_TOKEN=$(cat)
     exec </dev/null
   fi
+  backup_limit_ok
   plan_limits
   preflight host
   take_lock
@@ -1363,7 +1410,7 @@ main() {
   fi
   assume_yes=0 remote_hosts=0 purge=0
   commit='' branch='' web_host='' portal_domain='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
-  projects='' husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
+  projects='' husk_cpu='' husk_memory='' husk_instances='' husk_disk='' backup_limit_mib=''
   approvers='' approval_env='' approval_workflow=''
   while (($#)); do
     case "$1" in
@@ -1385,6 +1432,7 @@ main() {
     --husk-memory) husk_memory=${2:?} && shift ;;
     --husk-instances) husk_instances=${2:?} && shift ;;
     --husk-disk) husk_disk=${2:?} && shift ;;
+    --backup-limit-mib) backup_limit_mib=${2:?} && shift ;;
     --approvers) approvers=${2:?} && shift ;;
     --approval-env) approval_env=${2:?} && shift ;;
     --approval-workflow) approval_workflow=${2:?} && shift ;;

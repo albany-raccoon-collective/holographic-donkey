@@ -3,6 +3,7 @@ import {
   type HuskSize,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
+  type ServiceStatus,
 } from "@holographic-donkey/protocol";
 import type {
   PublicKeyCredentialCreationOptionsJSON,
@@ -82,9 +83,17 @@ export type Thread = {
   members: User[];
   husk: Husk | null;
   activeTurnId: string | null;
+  /**
+   * Set while a failed restore blocks the thread (#132). `message` is the
+   * host's error, at most 500 characters. Start fresh clears it.
+   */
+  restoreFailed: { message: string; at: string } | null;
+  /** The last 50 lines the server posted in the thread, oldest first. */
+  notices: ThreadNotice[];
   createdAt: string;
   updatedAt: string;
 };
+export type ThreadNotice = { message: string; at: string };
 export type Husk = {
   state: HuskState;
   /** The later of the last agent work and the last interaction. */
@@ -159,11 +168,23 @@ export type Repo = { repo: string; private: boolean; defaultBranch: string };
 export type PasskeyRequestOptions = PublicKeyCredentialRequestOptionsJSON;
 export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
 
+/**
+ * The latest services report of a thread's husk (#79 D8). Every string in it
+ * comes from the husk, which is untrusted.
+ */
+export type ServicesView = {
+  configError: string | null;
+  services: ServiceStatus[];
+  updatedAt: string;
+};
+
 /** One text frame on the thread stream WebSocket. */
 export type StreamFrame =
   | { type: "agent-event"; seq: number; event: unknown }
   | { type: "turn"; turn: ApiTurn }
-  | { type: "thread"; thread: Thread };
+  | { type: "thread"; thread: Thread }
+  /** `null` means the husk sent no report yet. */
+  | { type: "services"; services: ServicesView | null };
 
 export class ApiError extends Error {
   constructor(
@@ -338,6 +359,10 @@ const errorTexts: Record<string, string> = {
   "invalid-value": `A value must have 1 to ${ENV_VALUE_MAX_BYTES.toLocaleString("en-US")} bytes and no NUL character.`,
   "too-many-secrets": "This scope has 100 secrets. Delete one first.",
   "turn-ended": "This turn already ended.",
+  "not-blocked":
+    "This thread has no failed restore now, so there is nothing to start fresh from.",
+  "backup-delete-failed":
+    "The host did not delete the saved work, so nothing changed. The host can be offline. Try again later.",
   "invalid-port": "A port is a whole number from 1 to 65535.",
   "portal-limit": "This thread has 16 portals, the maximum. Delete one first.",
   "project-has-threads": "Delete the threads of this project first.",

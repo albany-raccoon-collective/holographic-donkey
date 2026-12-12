@@ -49,14 +49,15 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 
 | Status | Codes |
 | --- | --- |
-| 400 | `invalid-request`, `weak-password`, `invalid-name`, `reserved-name`, `invalid-value` |
+| 400 | `invalid-request`, `weak-password`, `invalid-name`, `reserved-name`, `invalid-value`, `invalid-port` |
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets`, `not-blocked`, `portal-limit` |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
+| 502 | `backup-delete-failed` |
 
 ## Shared shapes
 
@@ -95,11 +96,16 @@ type Thread = {
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
     restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns
   } | null;
-  activeTurnId: string | null; createdAt: string; updatedAt: string;
+  activeTurnId: string | null;
+  restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
+  notices: { message: string; at: string }[]; // the last 50 lines the server posted in the thread, oldest first
+  createdAt: string; updatedAt: string;
 };
 ```
 
 **Husk lifecycle.** A running husk pauses when its thread had no agent work for 5 minutes and no interaction for 20 minutes. A message, an open thread stream, the terminal, and a portal are interactions. An open stream keeps a running husk running, but does not wake a paused one; a message wakes it. A husk stops after 1 hour without use, and is deleted after 7 days without use. The server keeps a backup on the host and gives it to the thread's next husk. A husk with a queued or running turn is never paused, stopped, or deleted. To make room for a new husk, the server can stop or delete another user's idle husk, but not one with an interaction in the last 20 minutes. The server settings change these times.
+
+**Failed restore.** A new husk restores the saved work of the thread's earlier husk. If the restore fails, the server tries one more time with a new husk, only on the host that has the saved work; the turn waits for room there if needed. If that fails too, `restoreFailed` is set and the turn fails. While it is set, each new turn fails at once with the same reason and starts no husk. Start fresh clears it.
 
 **Waiting turns.** A queued turn has `waiting`:
 - `cap`: the sender already has their cap of running turns, on any thread. The turn holds no host room. It starts when one of the sender's turns ends.
@@ -244,7 +250,32 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `GET /api/threads/:id/turns` | | `{ turns: Turn[] }` | Oldest first. |
 | `POST /api/threads/:id/messages` | `{ turnId, text }` | 202 `{ turn }` | Starts a turn billed to the sender. `turnId` is a UUID the browser makes, one per message; send the same one on a retry. The same `turnId` again returns the same turn and starts nothing. A `turnId` already used elsewhere gets 409 `conflict`. 409 `anthropic-credential-missing`. Turns on one thread run one at a time, in order. |
 | `POST /api/threads/:id/turns/:turnId/cancel` | `{}` | 202 `{ turn }` | 409 `turn-ended`. A queued turn is cancelled at once; a running turn ends when the runner confirms. |
+| `POST /api/threads/:id/start-fresh` | `{}` | 204 | Any member. 409 `not-blocked` if `restoreFailed` is null. Deletes the saved work of the thread's earlier husks on their hosts, then clears `restoreFailed` and the Claude Code session, and adds a notice. 502 `backup-delete-failed` if a host does not confirm a delete; the thread then stays blocked. |
 | `GET /api/threads/:id/events?afterSeq=0&limit=500` | | `{ events: { seq, event: AgentEvent }[], nextAfterSeq }` | Stored agent events, oldest first. `limit` is at most 1000. |
+| `GET /api/threads/:id/services` | | `{ services: ServicesView \| null }` | The latest services report of the thread's newest husk. `null` means no report yet. See [Husk services](#husk-services). |
+
+### Husk services
+
+A husk runs the entries of the repo's `.amp/services.yaml` (#79). The host agent sends a report when the health of a service changes. The server keeps only the latest report of each husk, in memory. After a server restart, the report is `null` until the host agent sends it again. The server forgets a husk's report when the husk is deleted. The web UI shows health only: no route starts, restarts, or stops a service.
+
+```ts
+type ServicesView = {
+  configError: string | null; // set when .amp/services.yaml is bad; then no unit changed
+  services: ServiceStatus[];  // at most 50
+  updatedAt: string;          // when the server received the report
+};
+type ServiceStatus = {        // ServiceStatusSchema from packages/protocol
+  name: string;               // ^[a-z0-9][a-z0-9-]{0,31}$
+  state: "stopped" | "starting" | "ready" | "unhealthy" | "failed";
+  port: number | null;
+  restarts: number;
+  message: string | null;     // why it is not ready, such as an exit code
+  since: string;              // when it entered state
+  portal: { title: string; description?: string } | null;
+};
+```
+
+A husk is untrusted, so every string in a report comes from the husk. Show each one as text. A report carries no URL.
 
 ## Thread stream (WebSocket)
 
@@ -256,9 +287,35 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | --- | --- | --- |
 | `agent-event` | `seq`, `event` | `event` is an `AgentEvent` (`turn.started`, `turn.event`, or `turn.ended`) from `packages/protocol`, unchanged. Each turn has at most one `turn.ended`. |
 | `turn` | `turn` | A turn is queued, starts, ends, or gets usage. |
-| `thread` | `thread` | The husk state, members, title, or active turn changed. |
+| `thread` | `thread` | The husk state, members, title, active turn, `restoreFailed`, or notices changed. |
+| `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk is deleted (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.
+
+## Portals
+
+A portal opens a web server in the thread's husk, such as a dev server, at `https://<thread id>-p<port>.<PORTAL_DOMAIN>/` (#78). With `PORTAL_DOMAIN=local` (mDNS mode), the name is `<thread id>-p<port>.local`. Every member of the thread can register, delete, and open its portals. A thread has at most 16 portals.
+
+```ts
+type Portal = { port: number; url: string; createdBy: string; createdAt: string }; // createdBy is a user ID
+```
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/threads/:id/portals` | | `{ portals: Portal[] }` | In port order. |
+| `POST /api/threads/:id/portals` | `{ port }` | 201 `{ portal }`, or 200 if it exists | 400 `invalid-port` if `port` is not a whole number from 1 to 65535. 409 `portal-limit` above 16. |
+| `DELETE /api/threads/:id/portals/:port` | | 204 | Also 204 if the port is not registered. Ends the portal's login sessions. |
+| `GET /api/portals/authorize?host=&path=` | | 302 | The portal login step. See below. |
+
+**Portal login.** The portal host is another site, so the browser never sends the web session cookie there:
+
+1. A portal request with no valid portal cookie gets a 302 to `<WEB_ORIGIN>/api/portals/authorize?host=<portal host>&path=<path>`.
+2. `authorize` needs an `active` session. Without one, it redirects to `<WEB_ORIGIN>/?next=<the authorize path and query>`. For a user who is not a member, or a portal that is not registered, it returns 404 `not-found`. Otherwise it makes a one-time code (32 random bytes, kept hashed in Redis for 60 seconds, bound to the user, the session, and the portal host), and redirects to `https://<portal host>/__hd/auth?code=<code>&path=<path>`.
+3. `/__hd/auth` deletes the code as it reads it, and sets `__Host-hd_portal` (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`). It redirects to `path`. A `path` that does not start with one `/`, such as `//evil.example` or `https://evil.example`, becomes `/`.
+
+On each portal request, the portal session, its web session, the membership, and the portal must still be valid. Logout, a session revoke, a member removal, a portal delete, and a thread delete take effect on the next request. The server removes `__Host-hd_portal` from the `Cookie` header and from the husk's `Set-Cookie` headers, so the husk never sees it. Paths that start with `/__hd/` never go to the husk. A request with `Sec-Fetch-Site: same-site` gets 403: only another portal sends it.
+
+**Husk state.** A request to a running husk counts as an interaction, as a message does. A page load (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-Dest`) wakes a paused or stopped husk. For a thread with no husk, a page load starts one and shows a "Starting a husk now…" page that loads again every 2 seconds. The start counts against the cap of the member who loaded the page; at the cap, while no host has room, or while the setup template builds, the page says why it waits. A WebSocket upgrade or another subresource request never starts or wakes a husk: it gets 503. If nothing in the husk answers on the port, the page is a 502.
 
 ## The husk listener is separate
 

@@ -55,6 +55,8 @@ function thread(change: Partial<Thread> = {}): Thread {
       restored: null,
     },
     activeTurnId: null,
+    restoreFailed: null,
+    notices: [],
     createdAt: "2026-12-10T00:00:00Z",
     updatedAt: "2026-12-10T00:00:00Z",
     ...change,
@@ -213,6 +215,42 @@ describe("hostile user content", () => {
     expectNoInjectedMarkup(page);
   });
 
+  test("renders as text in the services report from the husk", async () => {
+    const SCRIPT = "<script>alert(1)</script>";
+    const { page, socket } = await openThread();
+    await step(() =>
+      socket.send({
+        type: "services",
+        services: {
+          configError: `${SCRIPT} ${hostile("config error")}`,
+          services: [
+            {
+              name: "web",
+              state: "failed",
+              port: 5173,
+              restarts: 2,
+              message: `${SCRIPT} ${hostile("message")}`,
+              since: "2026-12-12T15:04:05.000Z",
+              portal: {
+                title: `${SCRIPT} https://evil.example/ ${hostile("title")}`,
+                description: `${SCRIPT} ${hostile("description")}`,
+              },
+            },
+          ],
+          updatedAt: "2026-12-12T15:05:00.000Z",
+        },
+      }),
+    );
+    const text = page.querySelector("[aria-label=Services]")?.textContent ?? "";
+    for (const field of ["config error", "message", "description"])
+      expect(text).toContain(`${SCRIPT} ${hostile(field)}`);
+    expect(text).toContain(
+      `${SCRIPT} https://evil.example/ ${hostile("title")}`,
+    );
+    expectNoInjectedMarkup(page);
+    expect(page.querySelectorAll("[aria-label=Services] a")).toHaveLength(0);
+  });
+
   test("renders as text on the thread list", async () => {
     net.answer("GET /api/threads", {
       status: 200,
@@ -292,6 +330,47 @@ describe("thread stream", () => {
       expect(sessionEnded).toBe(0);
     });
   }
+
+  test("shows the latest services report, and skips one that breaks the schema", async () => {
+    const { page, socket } = await openThread();
+    const panel = () => page.querySelector("[aria-label=Services]");
+    expect(panel()).toBeNull();
+    const service = {
+      name: "web",
+      state: "starting",
+      port: 5173,
+      restarts: 0,
+      message: null,
+      since: "2026-12-12T15:04:05.000Z",
+      portal: null,
+    };
+    const report = (s: object) => ({
+      type: "services",
+      services: {
+        configError: null,
+        services: [s],
+        updatedAt: "2026-12-12T15:05:00.000Z",
+      },
+    });
+    await step(() => socket.send(report(service)));
+    expect(panel()?.textContent).toContain("Starting");
+    await step(() => socket.send(report({ ...service, state: "ready" })));
+    expect(panel()?.textContent).toContain("Ready");
+    // A husk must not send a URL, so a report with one is skipped.
+    await step(() =>
+      socket.send(
+        report({
+          ...service,
+          state: "failed",
+          portal: { title: "App", url: "https://evil.example/" },
+        }),
+      ),
+    );
+    expect(panel()?.textContent).toContain("Ready");
+    expect(panel()?.textContent).not.toContain("Failed");
+    await step(() => socket.send({ type: "services", services: null }));
+    expect(panel()).toBeNull();
+  });
 
   test("skips a malformed thread frame instead of crashing", async () => {
     const { page, socket } = await openThread();
@@ -554,9 +633,167 @@ describe("husk lifecycle", () => {
       page.querySelector(`[data-turn-id="${id}"]`)?.textContent ?? "";
     expect(card("t-cap")).toContain("your maximum number of running turns");
     expect(card("t-room")).toContain("no host has room");
+    expect(card("t-room")).toContain(
+      "the host with this thread's saved work is full or offline",
+    );
     expect(card("t-template")).toContain("the template is ready");
     expect(page.querySelector(".thread-head")?.textContent).toContain(
       "Preparing the project",
     );
+  });
+});
+
+describe("failed restore", () => {
+  const startFresh = "POST /api/threads/thread-1/start-fresh";
+  const blocked = thread({
+    restoreFailed: {
+      message: hostile("restore error"),
+      at: "2026-12-10T00:00:00Z",
+    },
+  });
+  const dialog = (page: Element) => page.querySelector('[role="dialog"]');
+  const confirmLabel = "Delete the saved work and start fresh";
+
+  async function openDialog(page: Element) {
+    await step(() => button(page, "Start fresh").click());
+    const open = dialog(page);
+    if (!open) throw new Error("no dialog");
+    return open;
+  }
+
+  test("shows the banner only while restoreFailed is set", async () => {
+    const plain = await openThread();
+    expect(plain.page.textContent).not.toContain("Start fresh");
+
+    const { page, socket } = await openThread(blocked);
+    expect(page.textContent).toContain(hostile("restore error"));
+    expectNoInjectedMarkup(page);
+    button(page, "Start fresh");
+
+    // The stream clears the block, then sets it again.
+    await step(() => socket.send({ type: "thread", thread: thread() }));
+    expect(page.textContent).not.toContain("Start fresh");
+    await step(() => socket.send({ type: "thread", thread: blocked }));
+    button(page, "Start fresh");
+  });
+
+  test("says what Start fresh deletes, and cancel sends nothing", async () => {
+    const { page } = await openThread(blocked);
+    const open = await openDialog(page);
+    const text = open.textContent ?? "";
+    expect(text).toContain("unpushed commits");
+    expect(text).toContain("uncommitted changes");
+    expect(text).toContain("the Claude Code session");
+    expect(text).toContain("pushed to GitHub are safe");
+    await step(() => button(open, "Cancel").click());
+    await settle();
+    expect(dialog(page)).toBeNull();
+    expect(net.sent(startFresh)).toHaveLength(0);
+    button(page, "Start fresh");
+  });
+
+  test("confirm calls the API once, then loads the thread again", async () => {
+    const { page } = await openThread(blocked);
+    const notice = "alice chose Start fresh. The saved work is deleted.";
+    net.answer(startFresh, { status: 204 });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: {
+        thread: thread({
+          notices: [{ message: notice, at: "2026-12-11T00:00:00Z" }],
+        }),
+      },
+    });
+    // Hold the request open, so a double click lands while it runs.
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      if (String(input).endsWith("/start-fresh")) await gate;
+      return net.fetch(input, init);
+    }) as typeof fetch;
+    const open = await openDialog(page);
+    await step(() => button(open, confirmLabel).click());
+    await step(() => button(open, confirmLabel).click());
+    release();
+    await settle();
+    expect(net.sent(startFresh)).toHaveLength(1);
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(1);
+    expect(dialog(page)).toBeNull();
+    expect(page.textContent).not.toContain("Start fresh?");
+    expect(page.querySelector(".husk-callout.failed")).toBeNull();
+    expect(page.querySelector(".thread-notice")?.textContent).toContain(notice);
+  });
+
+  test("a thread frame after the reload wins over the loaded thread", async () => {
+    const { page, socket } = await openThread(blocked);
+    net.answer(startFresh, { status: 204 });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread() },
+    });
+    const open = await openDialog(page);
+    await step(() => button(open, confirmLabel).click());
+    await settle();
+    expect(page.querySelector(".husk-callout.failed")).toBeNull();
+
+    // A later restore fails again, and the stream says so.
+    await step(() => socket.send({ type: "thread", thread: blocked }));
+    expect(page.querySelector(".husk-callout.failed")).not.toBeNull();
+    button(page, "Start fresh");
+  });
+
+  test("shows the error for 502 and 409, and keeps the button", async () => {
+    const { page } = await openThread(blocked);
+    net.answer(startFresh, {
+      status: 502,
+      body: { error: { code: "backup-delete-failed", message: "x" } },
+    });
+    net.answer(startFresh, {
+      status: 409,
+      body: { error: { code: "not-blocked", message: "x" } },
+    });
+    const open = await openDialog(page);
+    await step(() => button(open, confirmLabel).click());
+    await settle();
+    expect(open.textContent).toContain(
+      "The host did not delete the saved work",
+    );
+    expect(button(open, confirmLabel).disabled).toBe(false);
+
+    await step(() => button(open, confirmLabel).click());
+    await settle();
+    expect(open.textContent).toContain("no failed restore now");
+    expect(net.sent(startFresh)).toHaveLength(2);
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(0);
+    button(page, "Start fresh");
+  });
+
+  test("shows each notice between the turns created before and after it", async () => {
+    const turns = [
+      turn("t-old", { createdAt: "2026-12-01T00:00:00Z", text: "old" }),
+      turn("t-new", { createdAt: "2026-12-03T00:00:00Z", text: "new" }),
+    ];
+    const { page, socket } = await openThread(
+      thread({
+        notices: [
+          { message: "between", at: "2026-12-02T00:00:00Z" },
+          { message: "last", at: "2026-12-04T00:00:00Z" },
+        ],
+      }),
+      turns,
+    );
+    await step(() => {
+      socket.send(started("t-old"));
+      socket.send(started("t-new"));
+    });
+    const order = [...(page.querySelector(".timeline")?.children ?? [])].map(
+      (el) =>
+        el.classList.contains("thread-notice")
+          ? (el.textContent?.split(" ")[0] ?? "")
+          : (el.getAttribute("data-turn-id") ?? ""),
+    );
+    expect(order).toEqual(["t-old", "between", "t-new", "last"]);
   });
 });

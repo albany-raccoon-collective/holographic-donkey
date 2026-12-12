@@ -214,6 +214,111 @@ test("a bad value in the install state stops the run and changes nothing", () =>
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe(before);
 });
 
+test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
+  const warn = (version: string) => {
+    const r = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `set -euo pipefail; . ${hdSetup}; warn_old_incus '${version}'; echo next`,
+      ],
+      { env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
+    );
+    expect(r.exitCode).toBe(0);
+    const out = r.stdout.toString();
+    expect(out.endsWith("next\n")).toBe(true);
+    return out.includes("does not give the freed memory");
+  };
+  expect(warn("7.5")).toBe(true);
+  expect(warn("6.0.4")).toBe(true);
+  expect(warn("7.6")).toBe(false);
+  expect(warn("7.7")).toBe(false);
+  expect(warn("7.10")).toBe(false);
+  expect(warn("8.0")).toBe(false);
+  expect(warn("")).toBe(false);
+});
+
+// Runs backup_limit_ok and ensure_backup_limit as install does, on a stub
+// host-agent.env, with in_host running the command here and recording each
+// restart of hd-host-agent.
+function backupLimit(flag: string) {
+  const body = `
+set -euo pipefail
+. ${hdSetup}
+host_env=${dir}/host-agent.env
+in_host() {
+  if [[ $1 == systemctl ]]; then echo "$*" >>${dir}/restarts; else "$@"; fi
+}
+changes=0 backup_limit_mib='${flag}'
+backup_limit_ok
+ensure_backup_limit
+summary
+`;
+  const r = Bun.spawnSync(["bash", "-c", body], {
+    env: { PATH: process.env.PATH ?? "" },
+    stdin: "ignore",
+  });
+  return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
+}
+
+const ENV = `HD_HOST_ID=chocolate
+HD_BACKUP_LIMIT_MIB=100
+
+HD_HUSK_TEMPLATE=husk-base
+`;
+const restarts = () => {
+  try {
+    return readFileSync(join(dir, "restarts"), "utf8");
+  } catch {
+    return "";
+  }
+};
+
+test("--backup-limit-mib writes HD_BACKUP_LIMIT_MIB and restarts the host agent, and a second run changes nothing", () => {
+  writeFileSync(join(dir, "host-agent.env"), ENV);
+  const first = backupLimit("250");
+  expect(first.code).toBe(0);
+  expect(first.out).toContain(
+    "hd-host: HD_BACKUP_LIMIT_MIB=250, restarted hd-host-agent",
+  );
+  const env = readFileSync(join(dir, "host-agent.env"), "utf8");
+  expect(env).toBe(ENV.replace("=100", "=250"));
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+
+  const again = backupLimit("250");
+  expect(again.code).toBe(0);
+  expect(again.out).toContain("No changes");
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(env);
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+
+  // Without the flag, the value stays.
+  const none = backupLimit("");
+  expect(none.code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(env);
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+});
+
+test("--backup-limit-mib adds the setting to a host-agent.env from before the setting", () => {
+  writeFileSync(join(dir, "host-agent.env"), "HD_HOST_ID=chocolate\n");
+  expect(backupLimit("1").code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(
+    "HD_HOST_ID=chocolate\nHD_BACKUP_LIMIT_MIB=1\n",
+  );
+});
+
+test("--backup-limit-mib refuses 0, 1025, and a value that is not a number, and changes nothing", () => {
+  writeFileSync(join(dir, "host-agent.env"), ENV);
+  for (const flag of ["0", "1025", "ten", "0100", "-5"]) {
+    const r = backupLimit(flag);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      `--backup-limit-mib must be a whole number from 1 to 1024, not '${flag}'. Nothing was changed.`,
+    );
+  }
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(ENV);
+  expect(restarts()).toBe("");
+});
+
 // --- Portals (#160) ---------------------------------------------------------
 
 const lib = join(import.meta.dir, "lib.sh");
@@ -338,9 +443,9 @@ tmpfiles_conf=${dir}/tmpfiles.d/holographic-donkey.conf
 portal_names_dir=${dir}/run/holographic-donkey
 ctl_deploy=${ctl("deploy")} ctl_etc=${ctl("etc")}
 health_tries=2 health_settle=0
-host_agent_env=${dir}/host-agent.env
+host_env=${dir}/host-agent.env
 mkdir -p "$unit_dir" "${dir}/sbin" "${dir}/default" "${dir}/tmpfiles.d"
-touch "$state" "$host_agent_env"
+touch "$state" "$host_env"
 lan_address=192.168.1.20 role=control assume_yes=1 purge=1 web_host=hd-chocolate.local
 log=${dir}/log devices=${dir}/devices
 touch "$devices" "$log"

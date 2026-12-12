@@ -34,7 +34,8 @@ A new connection replaces the old one.
 
 ## Turns
 
-For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --settings {"apiKeyHelper": ...}`, with `--resume <resumeSessionId>` when set, and writes the message to its stdin.
+For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --settings {"apiKeyHelper": ...}`, with `--model <model>` when the turn's `model` is not null, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.
+The `--model` comes after `HD_CLAUDE_EXTRA_ARGS`, so the turn's model wins, and each turn of a resumed session can use a different model.
 It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as `turn.event`, unchanged.
 The `system/init` event carries the session ID for the next turn's `--resume`.
 After `result` it closes stdin.
@@ -97,6 +98,6 @@ Claude Code's Bash tool runs non-interactive shells, which do not read it, and t
 HD_CLAUDE_PATH=/path/to/claude bun run test:claude   # in this directory
 ```
 
-It runs three turns from two senders, a turn that checks that the Bash tool, an MCP server, and `${NAME}` in `.mcp.json` get a value from the env file, a `turn.stop`, and a turn whose sender's credential Anthropic rejects, through the model proxy and `husk/api-key-helper.sh`, with Claude Code 2.1.337 and the subscription token in `HD_TEST_CLAUDE_OAUTH_TOKEN`.
+It runs three turns from two senders, each with `model` in `turn.start` (`HD_TEST_CLAUDE_MODEL`, default `haiku`) and a check that the `system` init event reports that model, a turn that checks that the Bash tool, an MCP server, and `${NAME}` in `.mcp.json` get a value from the env file, a `turn.stop`, and a turn whose sender's credential Anthropic rejects, through the model proxy and `husk/api-key-helper.sh`, with Claude Code 2.1.337 and the subscription token in `HD_TEST_CLAUDE_OAUTH_TOKEN`.
 Without that variable it prints `skipped`.
 CI does not run it.

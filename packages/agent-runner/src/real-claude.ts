@@ -7,7 +7,8 @@
 // Claude Code never gets it: only the model proxy reads it.
 //
 // Set HD_CLAUDE_PATH to the claude executable if it is not on PATH, and
-// HD_TEST_CLAUDE_MODEL to change the model (default: haiku).
+// HD_TEST_CLAUDE_MODEL to change the model (opus, sonnet, or haiku; default:
+// haiku). Each turn.start carries the model, as the control plane sends it.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -29,6 +30,7 @@ import {
   formatEnvFile,
   generateTurnToken,
   LineDecoder,
+  ModelChoiceSchema,
   type TurnEnded,
   type Usage,
 } from "@holographic-donkey/protocol";
@@ -51,7 +53,9 @@ if (!credential) {
 
 const CLAUDE_VERSION = "2.1.337";
 const claudePath = process.env.HD_CLAUDE_PATH ?? "claude";
-const model = process.env.HD_TEST_CLAUDE_MODEL ?? "haiku";
+const model = ModelChoiceSchema.parse(
+  process.env.HD_TEST_CLAUDE_MODEL ?? "haiku",
+);
 const version =
   spawnSync(claudePath, ["--version"], { encoding: "utf8" }).stdout ?? "";
 if (!version.includes(CLAUDE_VERSION)) {
@@ -170,7 +174,7 @@ const runner = new AgentRunner({
     "husk",
     "api-key-helper.sh",
   ),
-  extraArgs: ["--model", model, "--permission-mode", "bypassPermissions"],
+  extraArgs: ["--permission-mode", "bypassPermissions"],
   env,
   envFile,
   log: (message) => console.error(`runner: ${message}`),
@@ -248,7 +252,7 @@ async function runTurn(
     senderUserId,
     text,
     resumeSessionId: sessionId,
-    model: null,
+    model,
   };
   send(start);
   send(start); // A resent turn.start while the turn runs starts nothing.
@@ -300,6 +304,14 @@ try {
   ];
 
   for (const turn of turns) {
+    const init = eventsOf(turn.turnId).find(
+      (e) => e.type === "system" && e.subtype === "init",
+    ) as { model?: string } | undefined;
+    check(
+      `${turn.turnId}: the system init event reports a ${model} model`,
+      init?.model?.toLowerCase().includes(model) === true,
+      init?.model,
+    );
     check(
       `${turn.turnId} completed`,
       turn.ended.outcome.status === "completed",

@@ -425,7 +425,21 @@ test("no value runs as code, and each value reaches Claude Code exactly, also fo
   expect(existsSync(marker)).toBe(false);
   const vars = claudeRuns().at(-1)?.vars ?? {};
   const kept = names.filter((name) => !isReservedEnvName(name));
-  expect(kept.length).toBeGreaterThan(30);
+  // Special variables that every bash since 4.0 has and that are not reserved.
+  expect(kept).toEqual(
+    expect.arrayContaining([
+      "SECONDS",
+      "LINENO",
+      "BASHPID",
+      "DIRSTACK",
+      "GROUPS",
+      "OPTERR",
+      "BASH_SUBSHELL",
+      "BASH_ARGV",
+      "BASH_LINENO",
+      "BASH_SOURCE",
+    ]),
+  );
   expect(
     kept
       .filter((name) => vars[name] !== value)

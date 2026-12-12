@@ -39,6 +39,7 @@ import {
   NO_TERMINAL_REASON,
   NOT_SUPPORTED_REASON,
   TERMINAL_DOWN_REASON,
+  TERMINAL_STALLED_REASON,
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
@@ -2110,6 +2111,85 @@ test("pause, stop, and delete close the husk's terminal channels with a reason b
   expect(deleted.got.reason).toBe("The husk was deleted.");
   expect(other.channel.closed).toBe(false);
   expect(wire.invalid).toEqual([]);
+});
+
+test("a terminal open during a pause, stop, or delete job closes at once with the job's reason, also during the backup", async () => {
+  let cp: FakeControlPlane | undefined;
+  let watch = false;
+  const opened: {
+    at: string;
+    got: ReturnType<typeof openTerminal>["got"];
+  }[] = [];
+  const openAt = (at: string, huskId: string) => {
+    if (watch && cp) opened.push({ at, got: openTerminal(cp, huskId).got });
+  };
+  const driver = new FakeDriver({
+    before: (action, huskId) => openAt(action, huskId),
+    exec: (huskId, command) => {
+      // Every exec of a stop job before the VM stops is part of the backup.
+      if (!command.join(" ").includes("hd-terminal.service")) {
+        openAt(`exec ${command[0]}`, huskId);
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  driver.husks.set("husk-2", {
+    state: "stopped",
+    template: spawn.template,
+    size: project.huskSize,
+    shrunk: true,
+  });
+  const host = await setup({ driver });
+  cp = host.cp;
+  await cp.sendJob("chocolate", spawn);
+  watch = true;
+
+  const reasons = async (job: Job) => {
+    opened.length = 0;
+    await cp?.sendJob("chocolate", job);
+    await settle();
+    return opened.map(({ at, got }) => [at, got.reason]);
+  };
+  const paused = await reasons({ kind: "pause", huskId: "husk-1" });
+  expect(paused).toEqual([
+    ["reclaim", "The husk paused."],
+    ["pause", "The husk paused."],
+  ]);
+  // A stop of a paused husk wakes it and writes the backup while it runs.
+  const stopped = await reasons({ kind: "stop", huskId: "husk-1" });
+  expect(stopped[0]).toEqual(["wake", "The husk stopped."]);
+  expect(stopped.length).toBeGreaterThan(1);
+  for (const [at, reason] of stopped) {
+    expect([at, reason]).toEqual([at, "The husk stopped."]);
+  }
+  expect(await reasons({ kind: "stop", huskId: "husk-2" })).toEqual([
+    ["stop", "The husk stopped."],
+  ]);
+  expect(await reasons({ kind: "delete", huskId: "husk-1" })).toEqual([
+    ["remove", "The husk was deleted."],
+  ]);
+  // No open got as far as a PTY.
+  expect(driver.terminals).toHaveLength(0);
+  expect(host.wire.invalid).toEqual([]);
+});
+
+test("a terminal that ends after a long pause for back pressure closes with a reason that says so", async () => {
+  const { cp, driver } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const stalled = openTerminal(cp);
+  const failed = openTerminal(cp);
+  await settle();
+  const [one, two] = driver.terminals;
+  if (!one || !two) throw new Error("no terminals");
+  one.lastPauseMs = 30_000;
+  one.end(1);
+  two.lastPauseMs = 5_000;
+  two.end(1);
+  await settle();
+  expect(stalled.got.reason).toBe(TERMINAL_STALLED_REASON);
+  expect(failed.got.reason).toBe(
+    "The terminal ended: tmux exited with code 1.",
+  );
 });
 
 test("terminal output over the credit window arrives in order and complete, and the host agent never sends past its credit", async () => {

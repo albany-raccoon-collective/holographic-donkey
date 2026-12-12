@@ -82,6 +82,8 @@ export class FakeProcess implements HuskProcess {
 export class FakeTerminal extends FakeProcess implements HuskTerminal {
   /** The start size, then the size of each `resize`. */
   readonly sizes: TerminalSize[];
+  /** Set it to play a long pause for back pressure. */
+  lastPauseMs = 0;
 
   constructor(huskId: string, command: string[], size: TerminalSize) {
     super(huskId, command);

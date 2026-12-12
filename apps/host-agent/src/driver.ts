@@ -42,6 +42,11 @@ export interface TerminalSize {
 export interface HuskTerminal extends HuskProcess {
   /** Sets the PTY's size, so the process gets SIGWINCH. */
   resize(cols: number, rows: number): void;
+  /**
+   * How long the last pause for back pressure lasted, in ms, or 0 if there
+   * was none. See spawnTerminal.
+   */
+  readonly lastPauseMs: number;
 }
 
 /** A job that fails with one of the contract's error codes. */
@@ -145,9 +150,12 @@ export function spawnTerminal(
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let ended = false;
   let paused = false;
+  let pausedAt = 0;
+  let lastPauseMs = 0;
   const resume = () => {
     if (!paused) return;
     paused = false;
+    lastPauseMs = Date.now() - pausedAt;
     child.kill("SIGCONT");
   };
   const stdout = new ReadableStream<Uint8Array>(
@@ -169,6 +177,7 @@ export function spawnTerminal(
         output.enqueue(data);
         if (!paused && (output.desiredSize ?? 1) <= 0) {
           paused = true;
+          pausedAt = Date.now();
           child.kill("SIGSTOP");
         }
       },
@@ -189,6 +198,9 @@ export function spawnTerminal(
     },
     resize(cols, rows) {
       if (!terminal.closed) terminal.resize(cols, rows);
+    },
+    get lastPauseMs() {
+      return lastPauseMs;
     },
     kill() {
       // A stopped process does not act on SIGTERM until it continues.

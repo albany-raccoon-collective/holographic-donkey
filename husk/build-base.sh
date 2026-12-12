@@ -10,6 +10,9 @@
 # husk/agent-runner.service, both enabled. systemd makes the runner's socket
 # as hd-runner with mode 0600 and passes it to the runner.
 #
+# husk/hd-terminal.service and husk/tmux.conf give each husk its shared
+# terminal: a tmux server that systemd runs as husk (#77). The unit is enabled.
+#
 # husk/husk-env.sh goes in /etc/profile.d, and the top of /etc/bash.bashrc
 # sources it, so login and interactive shells of husk load /home/husk/.env.
 #
@@ -29,7 +32,7 @@ if [ -z "${HD_MODEL_PROXY_URL:-}" ]; then
   echo "Set HD_MODEL_PROXY_URL to the control plane's model proxy URL." >&2
   exit 2
 fi
-for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.socket husk/agent-runner.service; do
+for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.socket husk/agent-runner.service husk/hd-terminal.service husk/tmux.conf; do
   if [ ! -f "$root/$file" ]; then
     echo "$root/$file is missing; the agent track (#26) adds it." >&2
     exit 2
@@ -90,6 +93,8 @@ push "$build/hd-agent-runner" /usr/local/bin/hd-agent-runner 0755
 push "$root/husk/api-key-helper.sh" /usr/local/bin/hd-api-key-helper 0755
 push "$root/husk/agent-runner.socket" /etc/systemd/system/agent-runner.socket 0644
 push "$root/husk/agent-runner.service" /etc/systemd/system/agent-runner.service 0644
+push "$root/husk/hd-terminal.service" /etc/systemd/system/hd-terminal.service 0644
+push "$root/husk/tmux.conf" /etc/holographic-donkey/tmux.conf 0644
 push "$build/agent-runner.env" /etc/holographic-donkey/agent-runner.env 0644
 push "$root/husk/husk-env.sh" /etc/profile.d/holographic-donkey-env.sh 0644
 # At the top, because Ubuntu's bash.bashrc returns at once in a
@@ -99,6 +104,6 @@ incus "${project[@]}" exec "$name" -- sh -euc '
   chmod 644 /etc/bash.bashrc.new
   mv /etc/bash.bashrc.new /etc/bash.bashrc
 '
-incus "${project[@]}" exec "$name" -- systemctl enable agent-runner.socket agent-runner.service
+incus "${project[@]}" exec "$name" -- systemctl enable agent-runner.socket agent-runner.service hd-terminal.service
 
 incus "${project[@]}" stop "$name"

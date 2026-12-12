@@ -32,6 +32,18 @@ export interface HuskProcess {
   readonly exited: Promise<number>;
 }
 
+/** A terminal's size in columns and rows. */
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+/** A process in a PTY in a husk, such as an attached tmux client. */
+export interface HuskTerminal extends HuskProcess {
+  /** Sets the PTY's size, so the process gets SIGWINCH. */
+  resize(cols: number, rows: number): void;
+}
+
 /** A job that fails with one of the contract's error codes. */
 export class JobFailure extends Error {
   constructor(
@@ -73,6 +85,15 @@ export interface HuskDriver {
   ): Promise<ExecOutput>;
   /** Starts a long-lived process with piped stdin and stdout. */
   open(huskId: string, command: string[], user: HuskUser): HuskProcess;
+  /**
+   * Starts a process as `husk` in a PTY of `size`, in the repo, with
+   * `TERM=xterm-256color`. Its stdout is the PTY's output.
+   */
+  openTerminal(
+    huskId: string,
+    command: string[],
+    size: TerminalSize,
+  ): HuskTerminal;
 }
 
 /** Wraps a local process as a HuskProcess. The Incus driver runs `incus exec` with it. */
@@ -89,6 +110,82 @@ export function spawnProcess(argv: string[]): HuskProcess {
       await child.stdin.flush();
     },
     kill() {
+      child.kill();
+    },
+    exited: child.exited,
+  };
+}
+
+/** Output that a terminal holds before it pauses its process. */
+const TERMINAL_HIGH_WATER_BYTES = 64 * 1024;
+
+/**
+ * Runs a local process in a Bun PTY as a HuskTerminal. The Incus driver runs
+ * `incus exec -t` with it, so a resize reaches the PTY in the husk.
+ *
+ * A Bun PTY reads its output at once and cannot stop. So when the reader
+ * falls behind by TERMINAL_HIGH_WATER_BYTES, this stops the process with
+ * SIGSTOP, and continues it with SIGCONT when the reader wants more. A
+ * stopped `incus exec` stops reading from the husk, so tmux in the husk
+ * waits too. After a stop of about 30 s, `incus exec` ends with exit code 1
+ * when it continues (20 s worked), so a very slow reader loses the attach,
+ * not the session.
+ */
+export function spawnTerminal(
+  argv: string[],
+  { cols, rows }: TerminalSize,
+): HuskTerminal {
+  let output!: ReadableStreamDefaultController<Uint8Array>;
+  let ended = false;
+  let paused = false;
+  const resume = () => {
+    if (!paused) return;
+    paused = false;
+    child.kill("SIGCONT");
+  };
+  const stdout = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        output = controller;
+      },
+      pull: resume,
+      cancel: resume,
+    },
+    new ByteLengthQueuingStrategy({ highWaterMark: TERMINAL_HIGH_WATER_BYTES }),
+  );
+  const child = Bun.spawn(argv, {
+    terminal: {
+      cols,
+      rows,
+      data(_terminal, data) {
+        if (ended) return;
+        output.enqueue(data);
+        if (!paused && (output.desiredSize ?? 1) <= 0) {
+          paused = true;
+          child.kill("SIGSTOP");
+        }
+      },
+      // The PTY has no more output, so the stream ends.
+      exit() {
+        if (ended) return;
+        ended = true;
+        output.close();
+      },
+    },
+  });
+  const terminal = child.terminal as Bun.Terminal;
+  return {
+    stdout,
+    async write(data) {
+      if (terminal.closed) throw new Error("the terminal is closed");
+      terminal.write(data);
+    },
+    resize(cols, rows) {
+      if (!terminal.closed) terminal.resize(cols, rows);
+    },
+    kill() {
+      // A stopped process does not act on SIGTERM until it continues.
+      resume();
       child.kill();
     },
     exited: child.exited,

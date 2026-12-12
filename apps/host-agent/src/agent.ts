@@ -10,6 +10,8 @@ import {
   type Frame,
   type HostMessage,
   HUSK_ENV_PATH,
+  HUSK_PAUSED_REASON,
+  HUSK_STOPPED_REASON,
   type HuskState,
   isReservedEnvName,
   type Job,
@@ -22,12 +24,19 @@ import {
   type RegisterRejected,
   StreamChannel,
   type StreamOpen,
+  TERMINAL_TMUX_SOCKET,
   type TokenRequest,
   TokenRequestSchema,
   type TokenResponse,
   type Transport,
 } from "@holographic-donkey/protocol";
-import { type HuskDriver, type HuskProcess, JobFailure } from "./driver.ts";
+import {
+  type HuskDriver,
+  type HuskProcess,
+  type HuskTerminal,
+  JobFailure,
+  type TerminalSize,
+} from "./driver.ts";
 import {
   cloneRepo,
   ENV_FILE_TIMEOUT_MS,
@@ -61,7 +70,21 @@ export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
 /** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
 const BUILD_LOCK = "build:";
 export const NOT_SUPPORTED_REASON =
-  "This host agent does not serve terminal and portal channels until phase 3.";
+  "This host agent does not serve portal channels yet.";
+/** The reason a host agent gives when it closes a husk's terminal before a `delete`. */
+export const HUSK_DELETED_TERMINAL_REASON = "The husk was deleted.";
+export const NO_TERMINAL_REASON =
+  "This husk was made from a template without the terminal. Start a new thread to get a husk with a terminal.";
+export const TERMINAL_DOWN_REASON =
+  "The terminal server in the husk (hd-terminal.service) does not answer.";
+/**
+ * Checks, as husk, that the husk has the terminal unit (exit code 3 if not)
+ * and that its tmux server answers (exit code 4 if not). `-N` never starts a
+ * server, so no tmux server runs outside the unit.
+ */
+const TERMINAL_CHECK = `test -f /etc/systemd/system/hd-terminal.service || exit 3
+tmux -L ${TERMINAL_TMUX_SOCKET} -N list-sessions >/dev/null 2>&1 || exit 4`;
+const TERMINAL_CHECK_TIMEOUT_MS = 10_000;
 
 type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
@@ -90,6 +113,15 @@ export interface HostAgentOptions {
   log?: (message: string) => void;
 }
 
+/** An open `terminal` channel, and its PTY once the check passes. */
+interface TerminalChannel {
+  huskId: string;
+  channel: StreamChannel;
+  /** The open's size, then the size of each `terminal.resize`. */
+  size: TerminalSize;
+  pty?: HuskTerminal;
+}
+
 /** A `token.request` or `env.request` that waits for its answer. */
 interface PendingRequest {
   message: TokenRequest | EnvRequest;
@@ -112,6 +144,7 @@ export class HostAgent {
   private registerReply?: (reply: RegisterReply) => void;
   private channels = new Map<number, StreamChannel>();
   private usedChannelIds = new Set<number>();
+  private readonly terminals = new Map<number, TerminalChannel>();
   private readonly pendingRequests = new Map<string, PendingRequest>();
   private nextRequestId = 1;
   private readonly relays = new Map<string, HuskProcess>();
@@ -264,8 +297,14 @@ export class HostAgent {
         this.answered("env.request", requestId, answer);
         return;
       }
+      case "terminal.resize": {
+        const terminal = this.terminals.get(message.channelId);
+        if (!terminal) return;
+        terminal.size = { cols: message.cols, rows: message.rows };
+        terminal.pty?.resize(message.cols, message.rows);
+        return;
+      }
       case "heartbeat":
-      case "terminal.resize":
         return;
     }
   }
@@ -365,6 +404,7 @@ export class HostAgent {
       case "pause":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running"]);
+          this.closeTerminals(huskId, HUSK_PAUSED_REASON);
           await this.driver.pause(huskId);
           this.setState(huskId, "paused");
           void this.sendCapacity();
@@ -407,6 +447,7 @@ export class HostAgent {
       case "stop":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running", "paused", "stopped"]);
+          this.closeTerminals(huskId, HUSK_STOPPED_REASON);
           let backup: Backup | null = null;
           // A stop of a stopped husk only makes sure of the shrink.
           if (this.husks.get(huskId) !== "stopped") {
@@ -436,6 +477,7 @@ export class HostAgent {
             return { kind: "delete", huskId };
           }
           this.expectState(huskId);
+          this.closeTerminals(huskId, HUSK_DELETED_TERMINAL_REASON);
           this.stopRelay(huskId);
           await this.driver.remove(huskId);
           if (!job.keepBackup) removeBackup(this.backupFile(huskId));
@@ -819,7 +861,7 @@ export class HostAgent {
         this.channels.delete(channelId);
     };
     channel.onClose = forget;
-    if (open.kind !== "agent-events") {
+    if (open.kind === "portal") {
       channel.close(NOT_SUPPORTED_REASON);
       return;
     }
@@ -827,24 +869,122 @@ export class HostAgent {
       channel.close(`husk ${open.huskId} is not running`);
       return;
     }
-    this.serveAgentEvents(open.huskId, channel, forget);
+    if (open.kind === "terminal") {
+      void this.serveTerminal(open, channel, forget);
+      return;
+    }
+    this.serveAgentEvents(open.huskId, channel);
+  }
+
+  /**
+   * Attaches a channel to the session of the husk's shared tmux server, as
+   * `husk`, in a PTY. If the session is gone, tmux makes it again in the
+   * unit's server.
+   */
+  private async serveTerminal(
+    open: Extract<StreamOpen, { kind: "terminal" }>,
+    channel: StreamChannel,
+    forget: () => void,
+  ): Promise<void> {
+    const { huskId, channelId } = open;
+    const terminal: TerminalChannel = {
+      huskId,
+      channel,
+      size: { cols: open.cols, rows: open.rows },
+    };
+    this.terminals.set(channelId, terminal);
+    channel.onClose = () => {
+      forget();
+      this.terminals.delete(channelId);
+    };
+    // Keep input that arrives during the check for the PTY.
+    const early: Uint8Array[] = [];
+    channel.onData = (data) => early.push(data);
+
+    let exitCode: number;
+    try {
+      ({ exitCode } = await this.driver.exec(
+        huskId,
+        ["sh", "-c", TERMINAL_CHECK],
+        { user: "husk", timeoutMs: TERMINAL_CHECK_TIMEOUT_MS },
+      ));
+    } catch (error) {
+      exitCode = -1;
+      this.log(
+        `checking the terminal in husk ${huskId}: ${errorMessage(error)}`,
+      );
+    }
+    // A pause, stop, or delete can close the channel during the check.
+    if (channel.closed) return;
+    if (exitCode !== 0) {
+      channel.close(exitCode === 3 ? NO_TERMINAL_REASON : TERMINAL_DOWN_REASON);
+      return;
+    }
+
+    const pty = this.driver.openTerminal(
+      huskId,
+      [
+        "tmux",
+        "-L",
+        TERMINAL_TMUX_SOCKET,
+        "-N",
+        "new-session",
+        "-A",
+        "-s",
+        open.session,
+        "-c",
+        REPO_DIR,
+      ],
+      terminal.size,
+    );
+    terminal.pty = pty;
+    this.pipe(huskId, channel, pty, async () => {
+      const code = await pty.exited;
+      return `The terminal ended: tmux exited with code ${code}.`;
+    });
+    for (const data of early) channel.onData?.(data);
+  }
+
+  /** Closes each terminal channel of a husk with `reason`. */
+  private closeTerminals(huskId: string, reason: string): void {
+    for (const terminal of [...this.terminals.values()]) {
+      if (terminal.huskId === huskId) terminal.channel.close(reason);
+    }
   }
 
   /** Joins a channel to one connection to the agent runner's socket in the husk. */
-  private serveAgentEvents(
-    huskId: string,
-    channel: StreamChannel,
-    forget: () => void,
-  ): void {
+  private serveAgentEvents(huskId: string, channel: StreamChannel): void {
     const runner = this.driver.open(
       huskId,
       ["node", HUSK_FILES.connect, this.options.runnerSocket ?? RUNNER_SOCKET],
       "root",
     );
+    this.pipe(
+      huskId,
+      channel,
+      runner,
+      () => "The agent runner closed the connection.",
+    );
+  }
+
+  /**
+   * Joins a channel to a child process in a husk. Credit goes back only once
+   * the child has the bytes. Output is read only while the channel has
+   * credit, so the child waits too. When the output ends, the channel closes
+   * with `endReason()` once every byte is sent. When the channel closes, the
+   * child is killed.
+   */
+  private pipe(
+    huskId: string,
+    channel: StreamChannel,
+    child: HuskProcess,
+    endReason: () => string | Promise<string>,
+  ): void {
+    const onClose = channel.onClose;
     const closed = new Promise<void>((resolve) => {
-      channel.onClose = () => {
-        forget();
-        runner.kill();
+      channel.onClose = (reason) => {
+        onClose?.(reason);
+        child.kill();
         resolve();
       };
     });
@@ -853,7 +993,7 @@ export class HostAgent {
     channel.onData = (data) => {
       writes = writes.then(async () => {
         try {
-          await runner.write(data);
+          await child.write(data);
         } catch {
           return;
         }
@@ -862,13 +1002,13 @@ export class HostAgent {
     };
 
     void (async () => {
-      const reader = runner.stdout.getReader();
+      const reader = child.stdout.getReader();
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done || channel.closed) break;
           channel.write(value);
-          // Stop reading at the credit window, so the runner waits too.
+          // Stop reading at the credit window, so the child waits too.
           if (channel.bufferedBytes > 0) {
             await Promise.race([
               new Promise<void>((resolve) => {
@@ -880,11 +1020,12 @@ export class HostAgent {
         }
       } catch (error) {
         this.log(
-          `reading the agent runner in husk ${huskId}: ${errorMessage(error)}`,
+          `reading channel ${channel.channelId} in husk ${huskId}: ${errorMessage(error)}`,
         );
       }
       if (channel.closed) return;
-      const reason = "The agent runner closed the connection.";
+      const reason = await endReason();
+      if (channel.closed) return;
       if (channel.bufferedBytes === 0) channel.close(reason);
       else channel.onDrain = () => channel.close(reason);
     })();

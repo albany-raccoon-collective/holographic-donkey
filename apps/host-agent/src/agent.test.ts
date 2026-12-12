@@ -33,7 +33,12 @@ import {
   type TokenResponse,
   type Transport,
 } from "@holographic-donkey/protocol";
-import { HostAgent, NOT_SUPPORTED_REASON } from "./agent.ts";
+import {
+  HostAgent,
+  NO_TERMINAL_REASON,
+  NOT_SUPPORTED_REASON,
+  TERMINAL_DOWN_REASON,
+} from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
@@ -1843,18 +1848,10 @@ test("the host agent stops sending at the credit window", async () => {
   expect(wire.invalid).toEqual([]);
 });
 
-test("terminal and portal channels close as not supported, and a reused ID is refused", async () => {
+test("portal channels close as not supported, and a reused ID is refused", async () => {
   const { cp, wire } = await setup();
   await cp.sendJob("chocolate", spawn);
   const reasons: (string | undefined)[] = [];
-  const terminal = cp.openStream("chocolate", {
-    kind: "terminal",
-    huskId: "husk-1",
-    session: "main",
-    cols: 80,
-    rows: 24,
-  });
-  terminal.onClose = (reason) => reasons.push(reason);
   const portal = cp.openStream("chocolate", {
     kind: "portal",
     huskId: "husk-1",
@@ -1862,25 +1859,212 @@ test("terminal and portal channels close as not supported, and a reused ID is re
   });
   portal.onClose = (reason) => reasons.push(reason);
   await settle();
-  expect(reasons).toEqual([NOT_SUPPORTED_REASON, NOT_SUPPORTED_REASON]);
+  expect(reasons).toEqual([NOT_SUPPORTED_REASON]);
 
-  // FakeControlPlane never reuses an ID, so send the open by hand.
+  // FakeControlPlane never reuses an ID, so send the opens by hand.
   const before = wire.state.framesFromHost.length;
-  wire.hostEnd.onFrame?.(
-    JSON.stringify({
-      type: "stream.open",
-      kind: "agent-events",
-      channelId: 1,
-      huskId: "husk-1",
-    }),
-  );
+  for (const open of [
+    { kind: "agent-events" },
+    { kind: "terminal", session: "main", cols: 80, rows: 24 },
+  ]) {
+    wire.hostEnd.onFrame?.(
+      JSON.stringify({
+        type: "stream.open",
+        channelId: 1,
+        huskId: "husk-1",
+        ...open,
+      }),
+    );
+  }
   await settle();
   const replies = wire.state.framesFromHost.slice(before).map(String);
   expect(
-    replies.some(
+    replies.filter(
       (f) => f.includes('"stream.close"') && f.includes("already used"),
     ),
-  ).toBe(true);
+  ).toHaveLength(2);
+  expect(wire.invalid).toEqual([]);
+});
+
+const TMUX_ATTACH = [
+  "tmux",
+  "-L",
+  "hd-terminal",
+  "-N",
+  "new-session",
+  "-A",
+  "-s",
+  "main",
+  "-c",
+  REPO_DIR,
+];
+
+function openTerminal(cp: FakeControlPlane, huskId = "husk-1") {
+  const channel = cp.openStream("chocolate", {
+    kind: "terminal",
+    huskId,
+    session: "main",
+    cols: 100,
+    rows: 30,
+  });
+  const got = { text: "", reason: undefined as string | undefined };
+  const text = new TextDecoder();
+  channel.onData = (data) => {
+    got.text += text.decode(data);
+  };
+  channel.onClose = (reason) => {
+    got.reason = reason;
+  };
+  return { channel, got };
+}
+
+test("a terminal channel attaches to the session as husk, echoes input, applies terminal.resize, and closes when tmux exits", async () => {
+  const { cp, driver, wire } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const { channel, got } = openTerminal(cp);
+  // Input sent before the PTY opens still reaches it.
+  channel.write(new TextEncoder().encode("echo one\r"));
+  await settle();
+
+  // It checks the unit and the server as husk, then attaches without -N
+  // ever starting a server.
+  const check = driver.execs.at(-1);
+  expect(check?.options.user).toBe("husk");
+  expect(check?.command.join(" ")).toContain("hd-terminal.service");
+  const [terminal] = driver.terminals;
+  expect(driver.terminals).toHaveLength(1);
+  expect(terminal?.command).toEqual(TMUX_ATTACH);
+  expect(terminal?.sizes).toEqual([{ cols: 100, rows: 30 }]);
+
+  channel.write(new TextEncoder().encode("echo two\r"));
+  await settle();
+  expect(got.text).toBe("echo one\recho two\r");
+
+  cp.resizeTerminal("chocolate", channel, 140, 45);
+  await settle();
+  expect(terminal?.sizes.at(-1)).toEqual({ cols: 140, rows: 45 });
+
+  terminal?.end(0);
+  await settle();
+  expect(got.reason).toBe("The terminal ended: tmux exited with code 0.");
+  expect(channel.closed).toBe(true);
+  // A resize for the closed channel changes nothing.
+  cp.resizeTerminal("chocolate", channel, 60, 20);
+  await settle();
+  expect(terminal?.sizes).toHaveLength(2);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a terminal open closes with a reason on a paused husk, a husk without the unit, and a tmux server that does not answer", async () => {
+  let checkExit = 3;
+  const driver = new FakeDriver({
+    exec: (_huskId, command) => ({
+      exitCode: command.join(" ").includes("hd-terminal.service")
+        ? checkExit
+        : 0,
+      stdout: "",
+      stderr: "",
+    }),
+  });
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+
+  const noUnit = openTerminal(cp);
+  await settle();
+  expect(noUnit.got.reason).toBe(NO_TERMINAL_REASON);
+  expect(noUnit.got.reason).toContain("Start a new thread");
+
+  checkExit = 4;
+  const down = openTerminal(cp);
+  await settle();
+  expect(down.got.reason).toBe(TERMINAL_DOWN_REASON);
+
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const paused = openTerminal(cp);
+  await settle();
+  expect(paused.got.reason).toBe("husk husk-1 is not running");
+  expect(driver.terminals).toHaveLength(0);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("pause, stop, and delete close the husk's terminal channels with a reason before they change the husk", async () => {
+  const killedBefore: Record<string, boolean[]> = {};
+  const driver: FakeDriver = new FakeDriver({
+    before: (action) => {
+      killedBefore[action] = driver.terminals.map((t) => t.killed);
+    },
+  });
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+  const other = openTerminal(cp, "husk-2");
+
+  const first = openTerminal(cp);
+  const second = openTerminal(cp);
+  await settle();
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  // Both PTYs of husk-1 had ended when the VM paused; husk-2's had not.
+  expect(killedBefore.pause).toEqual([false, true, true]);
+  expect(first.got.reason).toBe("The husk paused.");
+  expect(second.got.reason).toBe("The husk paused.");
+  expect(other.channel.closed).toBe(false);
+
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  const stopped = openTerminal(cp);
+  await settle();
+  // The fake driver gives no backup, so the stop job fails after the close.
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await settle();
+  expect(stopped.got.reason).toBe("The husk stopped.");
+
+  const deleted = openTerminal(cp);
+  await settle();
+  await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" });
+  await settle();
+  expect(killedBefore.remove?.at(-1)).toBe(true);
+  expect(deleted.got.reason).toBe("The husk was deleted.");
+  expect(other.channel.closed).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("terminal output over the credit window arrives in order and complete, and the host agent never sends past its credit", async () => {
+  const { cp, driver, wire } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const channel = cp.openStream("chocolate", {
+    kind: "terminal",
+    huskId: "husk-1",
+    session: "main",
+    cols: 80,
+    rows: 24,
+  });
+  const received: Uint8Array[] = [];
+  channel.onData = (data) => received.push(data);
+  await settle();
+  wire.state.holdCredit = true;
+
+  // 300 KiB of bytes that differ by position, in chunks of 7000.
+  const total = 300 * 1024;
+  const sent = new Uint8Array(total);
+  for (let i = 0; i < total; i++) sent[i] = (i * 31 + (i >> 8)) & 0xff;
+  const terminal = driver.terminals[0];
+  for (let at = 0; at < total; at += 7000) {
+    terminal?.emit(sent.slice(at, Math.min(total, at + 7000)));
+  }
+  await settle();
+  const streamBytes = () =>
+    wire.state.framesFromHost
+      .filter((f): f is Uint8Array => f instanceof Uint8Array)
+      .reduce((sum, f) => sum + decodeStreamFrame(f).payload.length, 0);
+  expect(streamBytes()).toBe(STREAM_INITIAL_WINDOW);
+  // It stops reading the PTY while data waits for credit.
+  expect(terminal?.unread).toBeGreaterThan(0);
+
+  wire.releaseCredit();
+  await settle();
+  expect(streamBytes()).toBe(total);
+  expect(Buffer.concat(received).equals(Buffer.from(sent))).toBe(true);
+  expect(channel.closed).toBe(false);
   expect(wire.invalid).toEqual([]);
 });
 

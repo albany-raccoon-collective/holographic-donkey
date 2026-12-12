@@ -161,7 +161,7 @@ flowchart LR
 
 The Claude Code and tooling tracks need no Incus host. The two spike tracks answer the riskiest question: whether Claude Code runs reliably headless inside an Incus VM.
 
-Both spikes passed. The [Claude Code results](https://github.com/ceceradio/holographic-donkey/issues/3#issuecomment-7572670134) and [Incus results](https://github.com/ceceradio/holographic-donkey/issues/2#issuecomment-7572716117) have the full measurements.
+Both spikes passed. The [Claude Code results](https://github.com/albany-raccoon-collective/holographic-donkey/issues/3#issuecomment-7572670134) and [Incus results](https://github.com/albany-raccoon-collective/holographic-donkey/issues/2#issuecomment-7572716117) have the full measurements.
 
 ### Phase 1: Contracts and specs, one thread
 
@@ -237,7 +237,7 @@ Gate: a Claude Code session on another LAN machine starts a thread, reads the ev
 | Credential that never becomes valid | Claude Code keeps rerunning `apiKeyHelper` and retrying a rejected call. In the spike it retried at about 1, 1, 2, 4, 10, and 20 s and never gave up; it was still retrying when the spike killed it at 60 s. The retries probably do not show in stream-json: a single 401 retry did not, but the never-valid run used JSON output | The control plane fails the turn with a clear error when the sender's credential is revoked or invalid, and the agent runner stops that turn's Claude Code process |
 | Subscription usage limits | Several husks working at once use up a Max plan's limits much faster than one interactive session | Cap concurrent agents per user; queue the rest |
 | Subscription terms | A subscription covers Claude Code used by its owner; sharing one account across people is not allowed | Each turn runs on the credentials of the person who sent the message, so nobody's subscription answers someone else |
-| GPUs in VM husks | PCI passthrough gives a whole GPU to one VM, so a host with two GPUs serves two GPU husks at a time. Passthrough is untested; [#19](https://github.com/ceceradio/holographic-donkey/issues/19) will try it, and both RTX 3060s on `chocolate` may go to VMs. It is not a priority, and nothing in phases 1 and 2 depends on it. | Request a GPU per thread and queue the rest; look at SR-IOV or vGPU on cards that support it |
+| GPUs in VM husks | PCI passthrough gives a whole GPU to one VM, so a host with two GPUs serves two GPU husks at a time. Passthrough is untested; [#19](https://github.com/albany-raccoon-collective/holographic-donkey/issues/19) will try it, and both RTX 3060s on `chocolate` may go to VMs. It is not a priority, and nothing in phases 1 and 2 depends on it. | Request a GPU per thread and queue the rest; look at SR-IOV or vGPU on cards that support it |
 | VM overhead | Each VM holds the memory its guest has touched, up to its allocation, and a husk copied from a template takes about 8 s from start to its first `incus exec` | Size husks per project; wake paused husks, which resume in about 0.05 s, instead of booting new ones; keep a few booted VMs warm if the 8 s boot hurts |
 | Pause is not stop | A paused VM frees no host memory, even though pause and resume take only about 0.05 s and keep processes running | Count paused husks against a host's memory; stop husks after a longer idle period; keep only the git state and a small backup folder |
 | Claude Code headless interface changes | Its stream-json events and flags can change between releases | Pin Claude Code 2.1.337, the version the spike tested, in the husk image; one adapter module |

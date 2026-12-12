@@ -1,6 +1,6 @@
 # Browser ↔ thread server API
 
-The HTTP and WebSocket API between the web UI (#27) and the thread server (#24). It follows the [auth spec](https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574233830). The agent event stream uses `AgentEventSchema` from `packages/protocol` unchanged. A change to this API is posted on #24 and #27.
+The HTTP and WebSocket API between the web UI (#27) and the thread server (#24). It follows the [auth spec](https://github.com/albany-raccoon-collective/holographic-donkey/issues/24#issuecomment-7574233830). The agent event stream uses `AgentEventSchema` from `packages/protocol` unchanged. A change to this API is posted on #24 and #27.
 
 ## Rules for every request
 

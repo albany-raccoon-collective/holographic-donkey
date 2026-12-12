@@ -1,6 +1,6 @@
 # Incus spike
 
-Scripts for [#2](https://github.com/ceceradio/holographic-donkey/issues/2), which runs a husk as an Incus VM. The results are in the comment on that issue.
+Scripts for [#2](https://github.com/albany-raccoon-collective/holographic-donkey/issues/2), which runs a husk as an Incus VM. The results are in the comment on that issue.
 
 They run from an orb on the `chocolate-incus` provider, against the restricted `host` remote and its `orb-vms` project. The client config lives in `/opt/incus-client/config`, which `lib.sh` points `INCUS_CONF` at.
 

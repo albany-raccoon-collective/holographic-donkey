@@ -18,7 +18,7 @@ import {
 } from "./fake-terminal.ts";
 
 // An in-memory fake of the browser API spec on #24
-// (https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574320717),
+// (https://github.com/albany-raccoon-collective/holographic-donkey/issues/24#issuecomment-7574320717),
 // for the dev server and the web UI tests. It checks what the real server
 // checks at the edge: Origin, the CSRF header, JSON bodies, session stages,
 // membership, and recent authentication. It is not secure and not for

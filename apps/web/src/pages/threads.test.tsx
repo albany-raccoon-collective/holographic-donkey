@@ -601,7 +601,8 @@ describe("delete", () => {
 
   test("Cancel closes the dialog and deletes nothing", async () => {
     const { page } = await openThread();
-    await step(async () => button(await openDialog(page), "Cancel").click());
+    const confirm = await openDialog(page);
+    await step(() => button(confirm, "Cancel").click());
     expect(dialog(page)).toBeNull();
     expect(net.sent(deletePath)).toHaveLength(0);
   });

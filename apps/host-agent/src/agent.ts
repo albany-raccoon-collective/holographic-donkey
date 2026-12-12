@@ -456,6 +456,8 @@ export class HostAgent {
             this.stopRelay(huskId);
             this.stopWatcher(huskId);
           }
+          // A stopped husk runs no services, so its old report is wrong.
+          this.forgetServices(huskId);
           await this.driver.stop(huskId);
           this.setState(huskId, "stopped");
           void this.sendCapacity();
@@ -472,8 +474,7 @@ export class HostAgent {
           this.expectState(huskId);
           this.stopRelay(huskId);
           this.stopWatcher(huskId);
-          clearTimeout(this.services.get(huskId)?.timer);
-          this.services.delete(huskId);
+          this.forgetServices(huskId);
           await this.driver.remove(huskId);
           if (!job.keepBackup) removeBackup(this.backupFile(huskId));
           this.setState(huskId, "deleted");
@@ -885,11 +886,18 @@ export class HostAgent {
       );
       return;
     }
-    if (!this.husks.has(huskId)) return;
+    // A line that comes after a stop or a delete is old.
+    if (this.husks.get(huskId) !== "running") return;
     const entry = this.services.get(huskId);
     if (entry) entry.report = report;
     else this.services.set(huskId, { report, sentAt: 0 });
     this.sendServices(huskId, true);
+  }
+
+  /** Drops a husk's report, so it is not sent again after a reconnect. */
+  private forgetServices(huskId: string): void {
+    clearTimeout(this.services.get(huskId)?.timer);
+    this.services.delete(huskId);
   }
 
   /**

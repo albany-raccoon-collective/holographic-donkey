@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ServicesReportSchema } from "../../packages/protocol/src/host-protocol.ts";
 import { parseServices, type ServiceSpec } from "./config.ts";
 
 function services(text: string): ServiceSpec[] {
@@ -235,4 +236,69 @@ test("bad names, values, and shapes are config errors", () => {
   ).toContain(".amp/services.yaml");
   expect(error("[1, 2]")).toContain("services key");
   expect(error("services:\n  a: [")).toContain(".amp/services.yaml");
+});
+
+test("an Amp portal folder is flattened to Folder / Title", () => {
+  // Amp's folder example, as the only entry of portals.
+  const [web] = services(`
+services:
+  web:
+    command: x
+    portals:
+      - folder: Admin
+        links:
+          - url: /admin/users
+            title: Users
+            description: Every account.
+          - url: /admin/settings
+            title: Settings
+`);
+  expect(web?.portal).toEqual({
+    title: "Admin / Users",
+    description: "Every account.",
+  });
+  expect(web?.warnings).toEqual([
+    "only the first portal is used; 1 more ignored",
+  ]);
+  // A long folder and title are cut to the schema's 200 characters.
+  const [long] = services(
+    `services:\n  web:\n    command: x\n    portals:\n      - folder: ${"f".repeat(150)}\n        links:\n          - url: /\n            title: ${"t".repeat(150)}\n`,
+  );
+  expect(long?.portal?.title.length).toBe(200);
+  expect(
+    ServicesReportSchema.safeParse({
+      configError: null,
+      services: [
+        {
+          name: "web",
+          state: "stopped",
+          port: null,
+          restarts: 0,
+          message: null,
+          since: new Date().toISOString(),
+          portal: long?.portal,
+        },
+      ],
+    }).success,
+  ).toBe(true);
+  expect(
+    error(
+      "services:\n  web:\n    command: x\n    portals:\n      - folder: A\n",
+    ),
+  ).toContain("folder A needs a list of links");
+});
+
+test("a config error is cut to the 2000 characters the report schema allows", () => {
+  for (const text of [
+    `services:\n  a:\n    command: x\n    cwd: "../${"x".repeat(3000)}"\n`,
+    `services:\n  a:\n    command: x\n    env:\n      B: \${services.${"n".repeat(3000)}.publicURL}\n`,
+  ]) {
+    const message = error(text);
+    expect(message.length).toBe(2000);
+    expect(message.endsWith("...")).toBe(true);
+    expect(
+      ServicesReportSchema.safeParse({ configError: message, services: [] })
+        .success,
+    ).toBe(true);
+  }
 });

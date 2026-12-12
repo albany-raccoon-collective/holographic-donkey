@@ -17,6 +17,10 @@ export const SERVICES_FILE = ".amp/services.yaml";
 export const MAX_FILE_BYTES = 64 * 1024;
 /** The most services a file may declare. */
 export const MAX_SERVICES = 50;
+/** The longest `configError` that `ServicesReportSchema` accepts. */
+export const MAX_CONFIG_ERROR = 2000;
+/** The longest portal title that `ServicesReportSchema` accepts. */
+const MAX_TITLE = 200;
 /** Names that Amp manages, so a service's `env` cannot set them. */
 export const AMP_ENV_NAMES = ["PORT", "PUBLIC_URL", "AMP_THREAD_ID"];
 
@@ -62,6 +66,15 @@ function fail(message: string): never {
   throw new ConfigError(message);
 }
 
+/**
+ * Cuts a text to `max` characters, with "..." at the end when it is cut.
+ * Reports must match ServicesReportSchema, and the file is repo text with
+ * no limit, so every text from it goes through this.
+ */
+export function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
 function isMap(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -78,7 +91,10 @@ export function parseServices(text: string | null): ServicesConfig {
     return { ok: true, services: readServices(text) };
   } catch (error) {
     if (error instanceof ConfigError) {
-      return { ok: false, error: `${SERVICES_FILE}: ${error.message}` };
+      return {
+        ok: false,
+        error: clip(`${SERVICES_FILE}: ${error.message}`, MAX_CONFIG_ERROR),
+      };
     }
     throw error;
   }
@@ -237,6 +253,26 @@ function readService(
   if (entry.portals !== undefined) {
     if (!Array.isArray(entry.portals)) fail(`${where}: portals must be a list`);
     for (const item of entry.portals) {
+      // Amp's folder: `{ folder, links: [...] }`. #79 D6 flattens each link
+      // to the title `Folder / Title`.
+      if (isMap(item) && item.folder !== undefined) {
+        const { folder, links } = item;
+        if (typeof folder !== "string" || folder === "") {
+          fail(`${where}: a folder in portals needs a name`);
+        }
+        if (!Array.isArray(links) || links.length === 0) {
+          fail(`${where}: folder ${folder} needs a list of links`);
+        }
+        for (const link of links) {
+          if (!isMap(link) || typeof link.url !== "string") {
+            fail(
+              `${where}: each link of folder ${folder} needs a url and a title`,
+            );
+          }
+          portals.push(readPortal(where, "portals", link, undefined, folder));
+        }
+        continue;
+      }
       if (!isMap(item) || typeof item.url !== "string") {
         fail(`${where}: each entry of portals needs a url and a title`);
       }
@@ -283,22 +319,28 @@ function readService(
   };
 }
 
-/** A `portal` (true or a mapping) or an entry of `portals`, without its URL. */
+/**
+ * A `portal` (true or a mapping), an entry of `portals`, or a link in a
+ * folder of `portals`, without its URL. A link in a folder gets the title
+ * `Folder / Title`, cut to the schema's limit.
+ */
 function readPortal(
   where: string,
   key: string,
   value: unknown,
   defaultTitle?: string,
+  folder?: string,
 ): NonNullable<ServiceStatus["portal"]> {
   if (value === true && defaultTitle) return { title: defaultTitle };
   if (!isMap(value)) fail(`${where}: ${key} must be true or a mapping`);
   if (value.url !== undefined && typeof value.url !== "string") {
     fail(`${where}: the url of ${key} must be a string`);
   }
-  const title = value.title ?? defaultTitle;
-  if (typeof title !== "string" || title.length < 1 || title.length > 200) {
-    fail(`${where}: the title of ${key} must be 1 to 200 characters`);
+  const own = value.title ?? defaultTitle;
+  if (typeof own !== "string" || own.length < 1 || own.length > MAX_TITLE) {
+    fail(`${where}: the title of ${key} must be 1 to ${MAX_TITLE} characters`);
   }
+  const title = folder ? clip(`${folder} / ${own}`, MAX_TITLE) : own;
   if (value.description === undefined) return { title };
   if (
     typeof value.description !== "string" ||

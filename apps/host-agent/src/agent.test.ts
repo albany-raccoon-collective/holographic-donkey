@@ -2064,7 +2064,7 @@ test("spawn and a start from stopped run hd-services ensure as husk after .agent
     },
   });
   const log: string[] = [];
-  const { cp } = await setup({ driver, log: (m) => log.push(m) });
+  const { cp, agent, wire } = await setup({ driver, log: (m) => log.push(m) });
   const steps = () =>
     driver.execs
       .map((e) =>
@@ -2108,6 +2108,14 @@ test("spawn and a start from stopped run hd-services ensure as husk after .agent
 
   // A start from stopped runs ensure again, after .agents/resume.
   await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  // The stop forgot the report, so a reconnect does not send it again.
+  const before = cp.servicesReports.length;
+  wire.drop();
+  expect((await agent.connect(link(cp).hostEnd)).type).toBe(
+    "register.accepted",
+  );
+  await settle();
+  expect(cp.servicesReports.length).toBe(before);
   const woke = await cp.sendJob("chocolate", {
     kind: "wake",
     huskId: "husk-1",
@@ -2217,3 +2225,28 @@ test("a build deletes hd-svc-* units that .agents/setup wrote before the save", 
   expect(removeUnits).toBeGreaterThan(setupRun);
   expect(driver.execs[removeUnits]?.options.user).toBe("root");
 });
+
+test("the host agent starts hd-services watch again 5 s after it exits", async () => {
+  const log: string[] = [];
+  const { cp, driver } = await setup({ log: (m) => log.push(m) });
+  await cp.sendJob("chocolate", spawn);
+  const watchers = () =>
+    driver.processes.filter((p) =>
+      (p as FakeProcess).command.includes("watch"),
+    ) as FakeProcess[];
+  expect(watchers().length).toBe(1);
+  watchers()[0]?.end(1);
+  await settle();
+  expect(log).toContain("hd-services watch in husk husk-1 exited with code 1");
+  await Bun.sleep(4500);
+  expect(watchers().length).toBe(1);
+  await Bun.sleep(1000);
+  expect(watchers().length).toBe(2);
+  const again = watchers()[1];
+  expect(again?.command).toEqual(["node", HUSK_FILES.hdServices, "watch"]);
+  expect(again?.killed).toBe(false);
+  // A report from the new watcher reaches the control plane.
+  again?.emit(`${JSON.stringify(servicesReportExamples.none)}\n`);
+  await settle();
+  expect(cp.servicesReports.at(-1)).toMatchObject({ huskId: "husk-1" });
+}, 10_000);

@@ -58,7 +58,7 @@ A `spawn` fails with `no-template` if its template does not exist. If a build ma
 | `template.ts` | Builds a project's template from a `build-template` job, and names templates |
 | `lifecycle.ts` | The backup file of a stop, the restore of a spawn with `restoreFrom`, and `.agents/resume` |
 | `husk-files.ts` | Installs the scripts from `husk/` and the managed `CLAUDE.md` in each new husk, turns on linger for `husk`, clones the repo with a throwaway token, and writes the husk's env file |
-| `bundle.ts` | A Bun macro that bundles `husk/services/hd-services.ts` into one Node script when the host agent is built |
+| `bundle.ts` | A Bun macro that bundles `husk/services/cli.ts` (`hd-services`) into one Node script when the host agent is built |
 | `fake-driver.ts` | A driver whose husks live in memory, for tests |
 
 ## In-husk interface
@@ -76,9 +76,9 @@ Each husk runs the services of its repo's `.amp/services.yaml` with `hd-services
 
 - At spawn, the host agent installs `/opt/holographic-donkey/hd-services.mjs`, `/usr/local/bin/hd-services`, and the managed `/etc/claude-code/CLAUDE.md`. It runs `loginctl enable-linger husk`, and waits up to 10 s for husk's user manager. Spawn does this, not `build-base.sh`, so a template from an older base VM also works.
 - After each spawn and each wake of a `stopped` husk, after `~/.env` and `.agents/resume`, it runs `hd-services ensure --boot --json` as `husk`, with a 120 s timeout. `--boot` does not start a service that `hd-services stop` stopped. A failure is logged and does not fail the job. A wake from `paused` runs nothing.
-- It runs `hd-services watch` as `husk` in each running husk, and starts it again 5 s after it exits. Each line is a report. The host agent checks it with `ServicesReportSchema`, and drops a bad line or a line over 256 KiB with a log entry. It sends `husk.services` at most once a second for each husk, with the latest report. It keeps the latest report of each husk, sends it again after each `register.accepted`, and forgets it when the husk is deleted.
-- A unit runs `/bin/bash -l` with a script that sources `~/.env` with `set -a`, as the setup wrapper does, then sets `PORT` and the service's `env`, and runs the command. Units do not use `EnvironmentFile=`.
-- `build-template` deletes `hd-svc-*` units and their links in `/home/husk/.config/systemd/user` before the save, so a husk starts only the services of its own file.
+- It runs `hd-services watch` as `husk` in each running husk, and starts it again 5 s after it exits. Each line is a report. The host agent checks it with `ServicesReportSchema`, and drops a bad line or a line over 256 KiB with a log entry. It sends `husk.services` at most once a second for each husk, with the latest report. It keeps the latest report of each husk, and sends it again after each `register.accepted`. It forgets the report when the husk stops or is deleted, and takes no report from a husk that is not running.
+- A unit runs `/bin/bash -l` with a script that sources `~/.env` with `set -a`, as the setup wrapper does, then sets `PORT` and the service's `env`, and runs the command. Units do not use `EnvironmentFile=`. They have `NoNewPrivileges=yes`, so a service cannot gain privileges through a setuid program.
+- `build-template` deletes `hd-svc-*` units and their links in `/home/husk/.config/systemd/user`, and their start scripts in `/home/husk/.local/state/hd-services`, before the save, so a husk starts only the services of its own file.
 
 ## Secrets
 

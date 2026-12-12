@@ -17,6 +17,8 @@ import type {
   ServicesReport,
 } from "../../packages/protocol/src/host-protocol.ts";
 import {
+  clip,
+  MAX_CONFIG_ERROR,
   parseServices,
   REPO_DIR,
   SERVICES_FILE,
@@ -67,7 +69,7 @@ const scriptPath = (name: string) => join(STATE_DIR, `hd-svc-${name}.sh`);
 /** Quotes a value for bash. */
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
-class UsageError extends Error {}
+export class UsageError extends Error {}
 
 // systemd
 
@@ -97,7 +99,7 @@ const PROPERTIES = [
   "StateChangeTimestamp",
 ];
 
-type UnitProps = Record<string, string>;
+export type UnitProps = Record<string, string>;
 
 /** The properties of each unit, by service name, also for units that do not exist. */
 function showUnits(names: string[]): Map<string, UnitProps> {
@@ -171,7 +173,10 @@ function loadConfig(): ServicesConfig {
   } catch (error) {
     return {
       ok: false,
-      error: `${SERVICES_FILE}: ${(error as Error).message}`,
+      error: clip(
+        `${SERVICES_FILE}: ${(error as Error).message}`,
+        MAX_CONFIG_ERROR,
+      ),
     };
   }
   return parseServices(text);
@@ -260,6 +265,8 @@ StartLimitBurst=10
 ExecStart=/bin/bash -l ${scriptPath(name)}
 Restart=always
 RestartSec=2
+# A service cannot gain privileges, such as through a setuid program.
+NoNewPrivileges=yes
 TimeoutStopSec=10
 
 [Install]
@@ -322,14 +329,20 @@ async function httpOk(port: number, path: string): Promise<boolean> {
 }
 
 /** Keeps what it saw of each service, so `watch` can tell a dead server from a slow start. */
-class Monitor {
+export class Monitor {
   private readonly memory = new Map<string, Memory>();
 
+  /** Tests give their own config and unit properties. */
+  constructor(
+    private readonly load: () => ServicesConfig = loadConfig,
+    private readonly show: typeof showUnits = showUnits,
+  ) {}
+
   async report(): Promise<ServicesReport> {
-    const config = loadConfig();
+    const config = this.load();
     if (!config.ok) return { configError: config.error, services: [] };
     const ports = loadPorts();
-    const units = showUnits(config.services.map((s) => s.name));
+    const units = this.show(config.services.map((s) => s.name));
     const services = await Promise.all(
       config.services.map((spec) =>
         this.status(
@@ -453,8 +466,10 @@ interface ApplyOptions {
 }
 
 /** Writes the units for the file, removes the units it no longer declares, and starts the services. */
-async function apply(options: ApplyOptions): Promise<string | null> {
-  const config = loadConfig();
+export async function apply(
+  options: ApplyOptions,
+  config: ServicesConfig = loadConfig(),
+): Promise<string | null> {
   if (!config.ok) return config.error;
   const specs = pick(config.services, options.names);
   const ports = await assignPorts(specs);
@@ -612,7 +627,7 @@ async function watch(): Promise<never> {
   }
 }
 
-async function main(args: string[]): Promise<void> {
+export async function main(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   const json = rest.includes("--json");
   const boot = rest.includes("--boot");
@@ -666,16 +681,3 @@ async function main(args: string[]): Promise<void> {
       throw new UsageError(`unknown command ${command}\n\n${USAGE}`);
   }
 }
-
-if (process.getuid?.() === 0) {
-  console.error("Run hd-services as husk, not as root.");
-  process.exit(2);
-}
-// Claude Code and `incus exec` do not set it, and systemctl --user needs it.
-process.env.XDG_RUNTIME_DIR ||= `/run/user/${process.getuid?.()}`;
-main(process.argv.slice(2)).catch((error) => {
-  console.error(
-    `hd-services: ${error instanceof Error ? error.message : error}`,
-  );
-  process.exit(error instanceof UsageError ? 2 : 1);
-});

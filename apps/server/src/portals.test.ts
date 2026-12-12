@@ -1045,6 +1045,11 @@ test("a request to a port with nothing on it shows the state of the service on t
   expect(starting.status).toBe(503);
   expect(starting.body).toContain("The service vite is starting");
   expect(starting.body).toContain('http-equiv="refresh"');
+  // A WebSocket upgrade to the port gets the same state.
+  const ws = upgrade(host, cookie);
+  await until(() => ws.text().includes("starts now"));
+  expect(ws.text()).toStartWith("HTTP/1.1 503");
+  ws.socket.destroy();
 
   agent?.agent.reportServices(huskId, {
     configError: null,

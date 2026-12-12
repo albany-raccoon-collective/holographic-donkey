@@ -121,6 +121,8 @@ export class HostAgent {
   private accepted = false;
   private registerReply?: (reply: RegisterReply) => void;
   private channels = new Map<number, StreamChannel>();
+  /** The husk of each open channel. */
+  private readonly channelHusks = new WeakMap<StreamChannel, string>();
   private usedChannelIds = new Set<number>();
   private readonly pendingRequests = new Map<string, PendingRequest>();
   private nextRequestId = 1;
@@ -396,6 +398,7 @@ export class HostAgent {
       case "pause":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running"]);
+          this.closeChannels(huskId, "The husk paused.");
           await this.driver.pause(huskId);
           this.setState(huskId, "paused");
           void this.sendCapacity();
@@ -442,6 +445,7 @@ export class HostAgent {
       case "stop":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running", "paused", "stopped"]);
+          this.closeChannels(huskId, "The husk stopped.");
           let backup: Backup | null = null;
           // A stop of a stopped husk only makes sure of the shrink.
           if (this.husks.get(huskId) !== "stopped") {
@@ -457,6 +461,8 @@ export class HostAgent {
             );
             this.stopRelay(huskId);
             this.stopWatcher(huskId);
+            // The husk ran during the backup, so new channels can be open.
+            this.closeChannels(huskId, "The husk stopped.");
           }
           // A stopped husk runs no services, so its old report is wrong.
           this.forgetServices(huskId);
@@ -474,6 +480,7 @@ export class HostAgent {
             return { kind: "delete", huskId };
           }
           this.expectState(huskId);
+          this.closeChannels(huskId, "The husk was deleted.");
           this.stopRelay(huskId);
           this.stopWatcher(huskId);
           this.forgetServices(huskId);
@@ -1011,6 +1018,7 @@ export class HostAgent {
       true,
     );
     this.channels.set(channelId, channel);
+    this.channelHusks.set(channel, open.huskId);
     const forget = () => {
       if (this.channels.get(channelId) === channel)
         this.channels.delete(channelId);
@@ -1056,6 +1064,17 @@ export class HostAgent {
           ? `Nothing listens on port ${port} in husk ${huskId}.`
           : `The server on port ${port} in husk ${huskId} closed the connection.`,
     });
+  }
+
+  /**
+   * Closes every open channel of a husk with `stream.close` and `reason`, and
+   * kills its process in the husk. Pause, stop, and delete call it before the
+   * driver acts, so no data frame goes out after the husk changes state.
+   */
+  private closeChannels(huskId: string, reason: string): void {
+    for (const channel of [...this.channels.values()]) {
+      if (this.channelHusks.get(channel) === huskId) channel.close(reason);
+    }
   }
 
   /**

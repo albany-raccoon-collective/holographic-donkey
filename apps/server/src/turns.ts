@@ -126,6 +126,9 @@ export const toUsage = (row: Row | undefined) => ({
   cacheReadInputTokens: Number(row?.cache_read_input_tokens ?? 0),
 });
 
+/** A `turns` row's model: null is Claude Code's own default. */
+const turnModel = (row: Row) => (row.model as ModelChoice | null) ?? null;
+
 const iso = (value: unknown) =>
   value ? new Date(value as string).toISOString() : null;
 
@@ -148,7 +151,7 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
     threadId: row.thread_id as string,
     senderUserId: row.sender_user_id as string,
     text: row.text as string,
-    model: (row.model as ModelChoice | null) ?? null,
+    model: turnModel(row),
     status: row.status as TurnStatus,
     reason: (row.reason as string | null) ?? null,
     waiting:
@@ -1262,7 +1265,7 @@ export class Turns {
       senderUserId: turn.sender_user_id as string,
       text: turn.text as string,
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
-      model: (turn.model as ModelChoice | null) ?? null,
+      model: turnModel(turn),
     });
     if (!sent) return;
     clearTimeout(this.startTimers.get(turnId));

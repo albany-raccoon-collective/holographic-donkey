@@ -402,6 +402,48 @@ describe("models", () => {
     ).toEqual(["opus", "sonnet", "haiku", null]);
   });
 
+  test("a turn takes the sender's default when it is sent, not when it starts", async () => {
+    const { alice, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await setDefault(alice, "sonnet");
+    const blocker = await send(alice, threadId, { model: "opus" });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const queued = await send(alice, threadId);
+    expect(queued.body.turn).toMatchObject({
+      status: "queued",
+      model: "sonnet",
+    });
+    await setDefault(alice, "haiku");
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    host.runnerFor(huskId as string).finishTurns();
+    await until(
+      async () => (await turns(alice, threadId))[1]?.status === "running",
+    );
+    const runner = host.runnerFor(huskId as string);
+    expect(runner.models.get(blocker.body.turn.id)).toBe("opus");
+    expect(runner.models.get(queued.body.turn.id)).toBe("sonnet");
+    expect((await turns(alice, threadId))[1].model).toBe("sonnet");
+  });
+
+  test("a retry with the same turn ID keeps the turn's first model", async () => {
+    const { alice, threadId } = await sharedThread();
+    const turnId = crypto.randomUUID();
+    const first = await send(alice, threadId, { turnId, model: "opus" });
+    const retry = await send(alice, threadId, { turnId, model: "haiku" });
+    expect(first.status).toBe(202);
+    expect(retry.status).toBe(202);
+    expect(retry.body.turn).toMatchObject({ id: turnId, model: "opus" });
+    expect(
+      (await turns(alice, threadId)).map(
+        (turn: { model: unknown }) => turn.model,
+      ),
+    ).toEqual(["opus"]);
+  });
+
   test("an unknown model gets 400 and starts no turn", async () => {
     const { alice, threadId } = await sharedThread();
     for (const model of ["gpt-5", "Opus", "claude-opus-4-1", ""]) {

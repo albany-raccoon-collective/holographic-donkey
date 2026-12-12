@@ -65,6 +65,9 @@ async function startHuskServer(seen: Seen[]): Promise<number> {
     );
     socket.on("data", (data) => socket.write(`echo:${data.toString()}`));
   });
+  // Like a dev server, it keeps idle connections open, so only the control
+  // plane frees portal slots.
+  server.keepAliveTimeout = 120_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   huskServer = server;
   return (server.address() as net.AddressInfo).port;
@@ -854,3 +857,52 @@ test("a husk that a portal starts gets a read token for its clone, and nothing m
   });
   expect(later?.ok).toBe(false);
 });
+
+test("a live-reload WebSocket and 40 requests at the same time on one port all get the page", async () => {
+  const { alice, newThread } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  const ws = upgrade(host, cookie);
+  await until(() => ws.text().includes("\r\n\r\n"));
+  expect(ws.text()).toStartWith("HTTP/1.1 101");
+  const started = Date.now();
+  const replies = await Promise.all(
+    Array.from({ length: 40 }, (_, i) => portal(`/slow${i}`, { host, cookie })),
+  );
+  expect(replies.map((r) => r.status)).toEqual(Array(40).fill(200));
+  // Without the shared limit, one request waits 30 seconds and gets 503.
+  expect(Date.now() - started).toBeLessThan(5_000);
+  // The WebSocket still works.
+  ws.socket.write("ping");
+  await until(() => ws.text().endsWith("echo:ping"));
+  ws.socket.destroy();
+}, 30_000);
+
+test("150 requests at the same time over two ports all get the page", async () => {
+  const { alice, newThread } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  await register(alice, threadId, 3001);
+  const hosts = [hostOf(threadId, 3000), hostOf(threadId, 3001)];
+  const cookies = [
+    await login(alice, hosts[0] as string, "/"),
+    await login(alice, hosts[1] as string, "/"),
+  ];
+  const started = Date.now();
+  const replies = await Promise.all(
+    Array.from({ length: 150 }, async (_, i) => {
+      const which = i % 3 === 0 ? 1 : 0;
+      await Bun.sleep(i % 16);
+      return portal(`/slow${i}`, {
+        host: hosts[which] as string,
+        cookie: cookies[which],
+      });
+    }),
+  );
+  expect(replies.filter((r) => r.status !== 200)).toEqual([]);
+  expect(Date.now() - started).toBeLessThan(10_000);
+}, 30_000);

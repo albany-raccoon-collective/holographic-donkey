@@ -33,7 +33,7 @@ export const HEARTBEAT_INTERVAL_MS = 10_000;
 /** The most `portal` channels open to one husk at a time. */
 export const MAX_PORTAL_CHANNELS = 32;
 /** The most opens that wait for a portal slot of one husk. */
-const MAX_PORTAL_WAITERS = 256;
+export const MAX_PORTAL_WAITERS = 256;
 /** An open that waits this long for a portal slot fails. */
 const PORTAL_WAIT_MS = 30_000;
 
@@ -97,6 +97,11 @@ export class HostHub {
   >();
   /** The husk of each open portal channel. */
   private readonly portalChannels = new Map<StreamChannel, string>();
+  /**
+   * Called when a portal open of the husk starts to wait for a slot, so the
+   * owner of idle portal channels can close one.
+   */
+  onPortalWait?: (huskId: string) => void;
 
   constructor(
     private readonly db: Db,
@@ -106,6 +111,8 @@ export class HostHub {
       heartbeatIntervalMs?: number;
       protocolVersion?: number;
       now?: () => number;
+      /** How long an open waits for a portal slot. Default PORTAL_WAIT_MS. */
+      portalWaitMs?: number;
     } = {},
   ) {
     this.jobs = new JobQueue(kv, (hostId, jobId, job) =>
@@ -236,11 +243,12 @@ export class HostHub {
         const aborted = () => leave(new Error("the portal open was aborted"));
         const timer = setTimeout(
           () => leave(new PortalBusyError("no portal slot came free in time")),
-          PORTAL_WAIT_MS,
+          this.options.portalWaitMs ?? PORTAL_WAIT_MS,
         );
         if (signal?.aborted) return aborted();
         signal?.addEventListener("abort", aborted, { once: true });
         queue.push(waiter);
+        this.onPortalWait?.(huskId);
       });
     } else {
       slots.open++;
@@ -264,9 +272,9 @@ export class HostHub {
     }
   }
 
-  /** Whether a new portal open of the husk would wait for a slot. */
-  portalSlotsFull(huskId: string): boolean {
-    return (this.portalSlots.get(huskId)?.open ?? 0) >= MAX_PORTAL_CHANNELS;
+  /** Whether a portal open of the husk waits for a slot. */
+  portalWaiting(huskId: string): boolean {
+    return (this.portalSlots.get(huskId)?.waiting.length ?? 0) > 0;
   }
 
   private openChannel(

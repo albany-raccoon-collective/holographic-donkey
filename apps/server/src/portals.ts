@@ -145,11 +145,16 @@ function responseHeaders(
  * A `portal` channel as a socket for `node:http`. The channel may wait for
  * a free slot (MAX_PORTAL_CHANNELS); writes before it opens are kept. The
  * reader grants the husk credit only as it reads. A keep-alive socket that is
- * free for IDLE_CHANNEL_MS closes its channel.
+ * idle for IDLE_CHANNEL_MS closes its channel.
  */
 class ChannelSocket extends Duplex {
-  /** True while a keep-alive socket waits for its next request. */
-  idle = false;
+  /**
+   * Whether no request has the socket. The agent sets it from its free
+   * list, which changes at the moment it gives the socket to a request.
+   */
+  isIdle: () => boolean = () => false;
+  /** Called after a request ends and the socket may be idle. */
+  onIdle?: () => void;
   private channel?: StreamChannel;
   private readonly abort = new AbortController();
   private owed = 0;
@@ -168,16 +173,13 @@ class ChannelSocket extends Duplex {
     );
     // node:http emits `free` when a keep-alive request ends.
     this.on("free", () => {
-      this.idle = true;
       clearTimeout(this.idleTimer);
-      this.idleTimer = setTimeout(() => this.destroy(), IDLE_CHANNEL_MS);
+      this.idleTimer = setTimeout(() => {
+        if (this.isIdle()) this.destroy();
+      }, IDLE_CHANNEL_MS);
+      // After the agent's own `free` handler, which may give it a request.
+      setImmediate(() => this.onIdle?.());
     });
-  }
-
-  /** A request starts on this socket. */
-  busy(): void {
-    this.idle = false;
-    clearTimeout(this.idleTimer);
   }
 
   private attach(channel: StreamChannel): void {
@@ -287,6 +289,7 @@ export class Portals {
 
   constructor(private readonly deps: PortalsDeps) {
     this.domain = deps.config.portalDomain.replace(/^\*\./, "").toLowerCase();
+    deps.hub.onPortalWait = (huskId) => this.releaseIdle(huskId);
     this.server = http.createServer((req, res) => {
       const started = performance.now();
       res.on("finish", () =>
@@ -628,9 +631,6 @@ export class Portals {
       path: req.url,
       headers: this.forwardHeaders(req, target),
     });
-    proxyReq.on("socket", (socket) => {
-      if (socket instanceof ChannelSocket) socket.busy();
-    });
     proxyReq.on("response", (up) => {
       res.writeHead(
         up.statusCode ?? 502,
@@ -806,6 +806,10 @@ export class Portals {
       entry.agent as unknown as { createConnection: () => Duplex }
     ).createConnection = () => {
       const socket = this.connect(hostId, huskId, port);
+      socket.isIdle = () =>
+        Object.values(entry.agent.freeSockets).some((free) =>
+          free?.includes(socket as never),
+        );
       entry.sockets++;
       socket.on("close", () => {
         entry.sockets--;
@@ -821,23 +825,33 @@ export class Portals {
   }
 
   /**
-   * A new portal socket. If the husk has no free portal slot, an idle
-   * keep-alive socket of the husk (of any port) closes first, so the open
-   * does not wait for its idle timer.
+   * Closes one idle keep-alive socket of the husk, of any port, so that an
+   * open that waits for a portal slot gets its slot.
+   */
+  private releaseIdle(huskId: string): void {
+    for (const socket of this.sockets.get(huskId) ?? []) {
+      if (socket.isIdle()) {
+        socket.destroy();
+        return;
+      }
+    }
+  }
+
+  /**
+   * A new portal socket. The 32 slots of a husk are shared by every port
+   * and WebSocket. While an open waits for a slot, a socket that goes idle
+   * closes at once, and the hub's `onPortalWait` closes one that is idle.
    */
   private connect(hostId: string, huskId: string, port: number): ChannelSocket {
     let set = this.sockets.get(huskId);
-    if (this.deps.hub.portalSlotsFull(huskId)) {
-      for (const other of set ?? []) {
-        if (other.idle) {
-          other.destroy();
-          break;
-        }
-      }
-    }
     const socket = new ChannelSocket((signal) =>
       this.deps.hub.openPortal(hostId, huskId, port, signal),
     );
+    socket.onIdle = () => {
+      if (this.deps.hub.portalWaiting(huskId) && socket.isIdle()) {
+        socket.destroy();
+      }
+    };
     if (!set) {
       set = new Set();
       this.sockets.set(huskId, set);

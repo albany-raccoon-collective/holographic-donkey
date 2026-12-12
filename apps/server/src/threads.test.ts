@@ -419,11 +419,12 @@ describe("models", () => {
     });
     await setDefault(alice, "haiku");
     const [huskId] = [...host.agent.husks.keys()] as string[];
-    host.runnerFor(huskId as string).finishTurns();
-    await until(
-      async () => (await turns(alice, threadId))[1]?.status === "running",
-    );
+    // The pump commits 'running' before it writes turn.start, so wait on
+    // the runner, not on the API status.
     const runner = host.runnerFor(huskId as string);
+    await until(async () => runner.running.has(blocker.body.turn.id));
+    runner.finishTurns();
+    await until(async () => runner.models.has(queued.body.turn.id));
     expect(runner.models.get(blocker.body.turn.id)).toBe("opus");
     expect(runner.models.get(queued.body.turn.id)).toBe("sonnet");
     expect((await turns(alice, threadId))[1].model).toBe("sonnet");

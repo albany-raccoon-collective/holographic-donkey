@@ -86,6 +86,12 @@ export const SERVICES_REPORT_INTERVAL_MS = 1000;
  * `delete`. The protocol's `HUSK_DELETED_REASON` is the text for a failed turn.
  */
 export const HUSK_DELETED_CHANNEL_REASON = "The husk was deleted.";
+/**
+ * The most open stream channels of each husk, of all kinds together (#175).
+ * The control plane has a lower limit; this one is a second line of defense.
+ */
+export const MAX_HUSK_CHANNELS = 64;
+export const TOO_MANY_CHANNELS_REASON = `The husk has too many open channels (limit ${MAX_HUSK_CHANNELS}).`;
 export const NO_TERMINAL_REASON =
   "This husk was made from a template without the terminal. Start a new thread to get a husk with a terminal.";
 export const TERMINAL_DOWN_REASON =
@@ -1093,6 +1099,21 @@ export class HostAgent {
       return;
     }
     this.usedChannelIds.add(channelId);
+    let huskChannels = 0;
+    for (const channel of this.channels.values()) {
+      if (this.channelHusks.get(channel) === open.huskId) huskChannels++;
+    }
+    if (huskChannels >= MAX_HUSK_CHANNELS) {
+      this.log(
+        `warning: refused channel ${channelId} of husk ${open.huskId}: ${huskChannels} channels are open`,
+      );
+      this.send({
+        type: "stream.close",
+        channelId,
+        reason: TOO_MANY_CHANNELS_REASON,
+      });
+      return;
+    }
     const transport = this.transport;
     // Credit goes back only once the data reaches the process in the husk.
     const channel = new StreamChannel(
@@ -1117,15 +1138,21 @@ export class HostAgent {
       channel.close(`husk ${open.huskId} is not running`);
       return;
     }
-    if (open.kind === "terminal") {
-      void this.serveTerminal(open, channel, forget);
-      return;
+    // A process that does not start must close its channel, to free its slot.
+    try {
+      if (open.kind === "terminal") {
+        void this.serveTerminal(open, channel, forget);
+      } else if (open.kind === "portal") {
+        this.servePortal(open.huskId, open.port, channel);
+      } else {
+        this.serveAgentEvents(open.huskId, channel);
+      }
+    } catch (error) {
+      this.log(
+        `starting channel ${channelId} in husk ${open.huskId}: ${errorMessage(error)}`,
+      );
+      channel.close(`could not start a process in husk ${open.huskId}`);
     }
-    if (open.kind === "portal") {
-      this.servePortal(open.huskId, open.port, channel);
-      return;
-    }
-    this.serveAgentEvents(open.huskId, channel);
   }
 
   /**
@@ -1194,22 +1221,31 @@ export class HostAgent {
       return;
     }
 
-    const pty = this.driver.openTerminal(
-      huskId,
-      [
-        "tmux",
-        "-L",
-        TERMINAL_TMUX_SOCKET,
-        "-N",
-        "new-session",
-        "-A",
-        "-s",
-        open.session,
-        "-c",
-        REPO_DIR,
-      ],
-      terminal.size,
-    );
+    let pty: HuskTerminal;
+    try {
+      pty = this.driver.openTerminal(
+        huskId,
+        [
+          "tmux",
+          "-L",
+          TERMINAL_TMUX_SOCKET,
+          "-N",
+          "new-session",
+          "-A",
+          "-s",
+          open.session,
+          "-c",
+          REPO_DIR,
+        ],
+        terminal.size,
+      );
+    } catch (error) {
+      this.log(
+        `starting the terminal in husk ${huskId}: ${errorMessage(error)}`,
+      );
+      channel.close(TERMINAL_DOWN_REASON);
+      return;
+    }
     terminal.pty = pty;
     this.pipe(huskId, channel, pty, async () => {
       const code = await pty.exited;

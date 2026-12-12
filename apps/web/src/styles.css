@@ -644,6 +644,9 @@ tr.total td {
 }
 
 .thread-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
   margin-bottom: 12px;
 }
 

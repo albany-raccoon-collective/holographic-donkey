@@ -8,7 +8,7 @@ import {
   type TokenResponse,
 } from "@holographic-donkey/protocol";
 import { type Db, one, type Row } from "./db.ts";
-import type { GithubApp } from "./github.ts";
+import { type GithubApp, repoAllowed } from "./github.ts";
 import type { HostHub } from "./hub.ts";
 import type { Logger } from "./log.ts";
 
@@ -325,7 +325,7 @@ export class Templates {
   ): Promise<TokenResponse["response"] | undefined> {
     const build = await one(
       this.deps.db,
-      `SELECT tp.host_id, tp.state, tp.expires_at, p.repo, p.installation_id
+      `SELECT tp.host_id, tp.state, tp.expires_at, p.repo, p.previous_repos, p.installation_id
        FROM templates tp JOIN projects p ON p.id = tp.project_id
        WHERE tp.build_job_id = $1`,
       [request.huskId],
@@ -357,7 +357,7 @@ export class Templates {
       );
     }
     const repo = build.repo as string;
-    if (request.request.repo.toLowerCase() !== repo.toLowerCase()) {
+    if (!repoAllowed(build, request.request.repo)) {
       return refuse(
         "repo-not-allowed",
         `This build may only read ${repo}, not ${request.request.repo}.`,

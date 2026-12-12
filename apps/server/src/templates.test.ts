@@ -29,7 +29,13 @@ const NEW_HEAD = "b".repeat(40);
 async function owner(name = "alice"): Promise<ActiveUser> {
   const user = await activeUser(h, name);
   h.github.reach.set(`${name}-gh`, [
-    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
   ]);
   const start = await user.client.req("POST", "/api/github/connect", {});
   const state = new URL(start.body.url).searchParams.get("state");
@@ -77,6 +83,26 @@ const builds = (agent: { runs: Map<string, number> }) =>
   [...agent.runs.keys()].filter((id) => id.startsWith("build:"));
 const spawns = (agent: { runs: Map<string, number> }) =>
   [...agent.runs.keys()].filter((id) => id.startsWith("spawn:"));
+
+/**
+ * Waits until a host has every job that the server started to send it
+ * before this call. A job comes on the host socket after the HTTP reply that
+ * caused it, so a count read directly after the reply can miss it. A probe
+ * job goes through the same job queue and socket after those jobs, so when
+ * the probe arrives, they have arrived too.
+ */
+async function delivered(
+  hostId: string,
+  agent: { runs: Map<string, number> },
+): Promise<void> {
+  const probe = `probe:${crypto.randomUUID()}`;
+  void h.app.services.hub.jobs.run(hostId, probe, {
+    kind: "exec",
+    huskId: "probe",
+    command: ["true"],
+  });
+  await until(() => agent.runs.has(probe));
+}
 
 const getTemplate = async (user: ActiveUser, projectId: string) =>
   (await user.client.req("GET", `/api/projects/${projectId}`)).body.project
@@ -301,6 +327,126 @@ describe("template builds", () => {
       async () => (await getTemplate(alice, projectId))?.state === "ready",
     );
     expect(builds(host.agent)).toHaveLength(1);
+  });
+});
+
+describe("re-point a project (#208)", () => {
+  const MOVED = "new-org/renamed-repo";
+  /** What alice's connection reaches after the repo moved to a new org. */
+  const moved = (id = 9001) => [
+    {
+      id,
+      repo: MOVED,
+      private: true,
+      defaultBranch: "main",
+      installationId: 88,
+    },
+  ];
+  const repoPoint = (user: ActiveUser, projectId: string, repo: string) =>
+    user.client.req("PATCH", `/api/projects/${projectId}`, { repo });
+  const stored = async (projectId: string) =>
+    (
+      await h.db.query(
+        "SELECT repo, installation_id, github_repo_id, previous_repos FROM projects WHERE id = $1",
+        [projectId],
+      )
+    )[0];
+
+  test("the owner re-points to the same repo under a new name: the threads stay, the installation changes, and the template builds again from the new name", async () => {
+    // Builds stay open, so the rebuild below can ask for a token.
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const alice = await owner();
+    const projectId = await project(alice);
+    const threadId = await thread(alice, projectId);
+    await until(() => builds(host.agent).length === 1);
+    host.agent.completeJobs();
+    await until(
+      async () => (await getTemplate(alice, projectId))?.state === "ready",
+    );
+    h.github.reach.set("alice-gh", moved());
+
+    const reply = await repoPoint(alice, projectId, MOVED.toUpperCase());
+    expect(reply.status).toBe(200);
+    expect(reply.body.project.repo).toBe(MOVED);
+    expect(await stored(projectId)).toMatchObject({
+      repo: MOVED,
+      installation_id: 88,
+      github_repo_id: 9001,
+      previous_repos: [REPO],
+    });
+    const threads = await alice.client.req("GET", `/api/threads/${threadId}`);
+    expect(threads.status).toBe(200);
+    expect(threads.body.thread.repo).toBe(MOVED);
+
+    await until(() => builds(host.agent).length === 2);
+    const rebuilt = builds(host.agent)[1] as string;
+    expect(await job(rebuilt)).toMatchObject({
+      kind: "build-template",
+      project: { id: projectId, repo: MOVED },
+    });
+    // A build that clones from the old name gets a token for the new repo.
+    const read = await host.agent.requestGithubToken(rebuilt, {
+      repo: REPO,
+      permission: "read",
+    });
+    expect(read).toMatchObject({ ok: true, kind: "github" });
+    expect(h.github.minted.at(-1)).toEqual({
+      installationId: 88,
+      repo: MOVED,
+      permission: "read",
+    });
+  });
+
+  test("a re-point to another repo ID, by another user, or to a repo out of reach fails and changes nothing", async () => {
+    const host = await connectHost(h, "host-1");
+    const alice = await owner();
+    const bob = await activeUser(h, "bob");
+    const projectId = await project(alice);
+    await until(() => builds(host.agent).length === 1);
+    const before = await stored(projectId);
+
+    h.github.reach.set("alice-gh", moved(4242));
+    const other = await repoPoint(alice, projectId, MOVED);
+    expect(other.status).toBe(409);
+    expect(other.body.error.code).toBe("repo-mismatch");
+
+    h.github.reach.set("alice-gh", moved());
+    const notOwner = await repoPoint(bob, projectId, MOVED);
+    expect(notOwner.status).toBe(404);
+
+    const far = await repoPoint(alice, projectId, "someone/else");
+    expect(far.status).toBe(403);
+    expect(far.body.error.code).toBe("repo-not-reachable");
+
+    expect(await stored(projectId)).toEqual(before);
+    await h.app.services.turns.idle();
+    expect(builds(host.agent)).toHaveLength(1);
+  });
+
+  test("a project without a saved repo ID saves the ID at its first re-point, and holds it after that", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    await h.db.query(
+      "UPDATE projects SET github_repo_id = NULL WHERE id = $1",
+      [projectId],
+    );
+    h.github.reach.set("alice-gh", moved(555));
+    expect((await repoPoint(alice, projectId, MOVED)).status).toBe(200);
+    expect(await stored(projectId)).toMatchObject({ github_repo_id: 555 });
+
+    h.github.reach.set("alice-gh", [
+      {
+        id: 556,
+        repo: "new-org/third",
+        private: true,
+        defaultBranch: "main",
+        installationId: 88,
+      },
+    ]);
+    const again = await repoPoint(alice, projectId, "new-org/third");
+    expect(again.body.error.code).toBe("repo-mismatch");
   });
 });
 
@@ -696,6 +842,9 @@ describe("secrets for setup", () => {
     await readyTemplate(h, projectId, "host-2", "tpl-2");
 
     await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
+    await delivered("host-1", one.agent);
+    await delivered("host-2", two.agent);
+    await delivered("host-3", none.agent);
     expect(builds(one.agent)).toHaveLength(1);
     expect(builds(two.agent)).toHaveLength(1);
     expect(builds(none.agent)).toHaveLength(0);
@@ -712,6 +861,8 @@ describe("secrets for setup", () => {
     });
     // A second change while the builds run starts no second build now.
     await putProject(alice, projectId, "TOKEN", "probe97-second-not-real");
+    await delivered("host-1", one.agent);
+    await delivered("host-2", two.agent);
     expect(builds(one.agent)).toHaveLength(1);
     expect(builds(two.agent)).toHaveLength(1);
   });
@@ -794,11 +945,13 @@ describe("secrets for setup", () => {
     });
     await readyTemplate(h, projectId, "host-1", "tpl-old");
     await putProject(alice, projectId, "TOKEN", "probe97-first-not-real");
+    await delivered("host-1", host.agent);
     expect(builds(host.agent)).toHaveLength(1);
     const first = builds(host.agent)[0] as string;
     expect((await host.agent.requestEnv(first)).ok).toBe(true);
 
     await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
+    await delivered("host-1", host.agent);
     expect(builds(host.agent)).toHaveLength(1);
     host.agent.completeJobs();
     await until(() => builds(host.agent).length === 2);
@@ -836,6 +989,7 @@ describe("secrets for setup", () => {
       template: `template-${projectId}-${DEFAULT_HEAD.slice(0, 12)}-s2`,
     });
     // The second build read the newest secrets: no third build.
+    await delivered("host-1", host.agent);
     expect(builds(host.agent)).toHaveLength(2);
   });
 });

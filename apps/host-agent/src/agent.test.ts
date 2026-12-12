@@ -2219,6 +2219,60 @@ test.each([
   },
 );
 
+test("a husk has at most 64 open channels of all kinds, a close frees a slot, and other husks are not limited", async () => {
+  const logs: string[] = [];
+  const { cp, driver, wire } = await setup({
+    log: (message) => logs.push(message),
+  });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+  const closes = new Map<number, string | undefined>();
+  const open = (huskId: string, i: number) => {
+    const channel =
+      i % 3 === 0
+        ? openTerminal(cp, huskId).channel
+        : i % 3 === 1
+          ? cp.openStream("chocolate", { kind: "agent-events", huskId })
+          : cp.openStream("chocolate", { kind: "portal", huskId, port: 3000 });
+    channel.onClose = (reason) => closes.set(channel.channelId, reason);
+    return channel;
+  };
+  const started = () => driver.processes.length + driver.terminals.length;
+
+  const first = Array.from({ length: 64 }, (_, i) => open("husk-1", i));
+  await settle();
+  expect(closes.size).toBe(0);
+  const startedAt64 = started();
+
+  // The 65th open is refused, starts no process, and the others stay open.
+  const extra = open("husk-1", 64);
+  await settle();
+  expect(Object.fromEntries(closes)).toEqual({
+    [extra.channelId]: "The husk has too many open channels (limit 64).",
+  });
+  expect(started()).toBe(startedAt64);
+  expect(first.every((channel) => !channel.closed)).toBe(true);
+  expect(logs.filter((l) => l.includes("refused"))).toEqual([
+    `warning: refused channel ${extra.channelId} of husk husk-1: 64 channels are open`,
+  ]);
+
+  // The limit is for each husk.
+  const other = open("husk-2", 1);
+  await settle();
+  expect(other.closed).toBe(false);
+
+  // A close frees its slot at once, and the next open over the limit fails.
+  first[5]?.close();
+  const again = open("husk-1", 2);
+  const over = open("husk-1", 2);
+  await settle();
+  expect(again.closed).toBe(false);
+  expect(closes.get(over.channelId)).toBe(
+    "The husk has too many open channels (limit 64).",
+  );
+  expect(wire.invalid).toEqual([]);
+});
+
 test.each(["agent-events", "portal"] as const)(
   "the host agent stops sending at the credit window (%s)",
   async (kind) => {

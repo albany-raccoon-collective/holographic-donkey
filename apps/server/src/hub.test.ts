@@ -41,6 +41,7 @@ beforeEach(async () => {
     huskState: async (_hostId, report) => {
       reports.push(report);
     },
+    huskServices: async () => {},
     registered: async () => {},
     capacity: () => {},
     disconnected: () => {},

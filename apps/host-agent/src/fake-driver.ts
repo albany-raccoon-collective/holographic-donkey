@@ -8,7 +8,9 @@ import type {
   ExecOutput,
   HuskDriver,
   HuskProcess,
+  HuskTerminal,
   HuskUser,
+  TerminalSize,
 } from "./driver.ts";
 import type { TemplateDriver, TemplateState } from "./template.ts";
 
@@ -72,6 +74,28 @@ export class FakeProcess implements HuskProcess {
   }
 }
 
+/**
+ * A process in a fake PTY. It echoes each write to its stdout, as a terminal
+ * in echo mode does, and keeps each size it had. Set `onWrite` to play
+ * another process.
+ */
+export class FakeTerminal extends FakeProcess implements HuskTerminal {
+  /** The start size, then the size of each `resize`. */
+  readonly sizes: TerminalSize[];
+  /** Set it to play a long pause for back pressure. */
+  lastPauseMs = 0;
+
+  constructor(huskId: string, command: string[], size: TerminalSize) {
+    super(huskId, command);
+    this.sizes = [size];
+    this.onWrite = (data) => this.emit(data);
+  }
+
+  resize(cols: number, rows: number): void {
+    this.sizes.push({ cols, rows });
+  }
+}
+
 export interface FakeDriverOptions {
   /** Answers `exec`. Default: exit code 0 and no output. */
   exec?: (
@@ -117,6 +141,8 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
   }[] = [];
   /** Every process started with `open`, in order. */
   readonly processes: HuskProcess[] = [];
+  /** Every terminal started with `openTerminal`, in order. */
+  readonly terminals: FakeTerminal[] = [];
   /** Who each process in `processes` runs as. */
   readonly processUsers: HuskUser[] = [];
   /** How many times each action ran, such as `spawn:husk-1`. */
@@ -203,6 +229,16 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
     this.processes.push(process);
     this.processUsers.push(user);
     return process;
+  }
+
+  openTerminal(
+    huskId: string,
+    command: string[],
+    size: TerminalSize,
+  ): HuskTerminal {
+    const terminal = new FakeTerminal(huskId, command, size);
+    this.terminals.push(terminal);
+    return terminal;
   }
 
   async templateState(template: string): Promise<TemplateState> {

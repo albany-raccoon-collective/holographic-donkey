@@ -1,0 +1,30 @@
+# Owns the husk's shared terminal: one tmux server on the socket name
+# hd-terminal (TERMINAL_TMUX_SOCKET), with the session main (TERMINAL_SESSION).
+# The host agent attaches a terminal channel to it as husk with
+# `tmux -L hd-terminal -N new-session -A`, and never starts a server itself.
+#
+# The server and each shell in it stay in this unit's cgroup, so the
+# cgroup.kill of a turn does not end them (#77 decision 1). The shells are the
+# same husk user as Claude Code, with no sudo. This unit has none of the
+# agent runner's sandbox settings, because husk can do all of it already.
+[Unit]
+Description=Holographic Donkey shared terminal
+After=network-online.target
+
+[Service]
+Type=simple
+User=husk
+Group=husk
+Environment=HOME=/home/husk
+WorkingDirectory=/workspace/repo
+# -D keeps the server in the foreground and turns exit-empty off, so the
+# server stays when a person closes the last shell.
+ExecStart=/usr/bin/tmux -L hd-terminal -f /etc/holographic-donkey/tmux.conf -D
+# Makes the session main once the server answers. -N never starts a second
+# server outside this unit. systemd reads "$$" as "$".
+ExecStartPost=/bin/sh -c 'for i in $$(seq 100); do tmux -L hd-terminal -N new-session -d -s main -c /workspace/repo 2>/dev/null && exit 0; sleep 0.1; done; exit 1'
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

@@ -9,6 +9,7 @@ import {
   encodeControl,
   type Frame,
   type HostMessage,
+  HUSK_DELETED_REASON,
   HUSK_ENV_PATH,
   type HuskState,
   isReservedEnvName,
@@ -480,7 +481,7 @@ export class HostAgent {
             return { kind: "delete", huskId };
           }
           this.expectState(huskId);
-          this.closeChannels(huskId, "The husk was deleted.");
+          this.closeChannels(huskId, HUSK_DELETED_REASON);
           this.stopRelay(huskId);
           this.stopWatcher(huskId);
           this.forgetServices(huskId);

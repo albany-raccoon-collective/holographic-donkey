@@ -25,6 +25,7 @@ import {
   type Frame,
   formatEnvFile,
   HUSK_ENV_PATH,
+  HUSK_DELETED_REASON,
   type HuskState,
   type Job,
   type JobResult,
@@ -1810,7 +1811,7 @@ test("two agent-events channels on one connection keep their data apart", async 
 test.each([
   ["pause", "pause", "The husk paused."],
   ["stop", "stop", "The husk stopped."],
-  ["delete", "remove", "The husk was deleted."],
+  ["delete", "remove", HUSK_DELETED_REASON],
 ] as const)(
   "%s closes the husk's channels before the driver acts, and leaves other husks' channels open",
   async (kind, driverAction, reason) => {

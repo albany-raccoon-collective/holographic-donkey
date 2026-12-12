@@ -157,7 +157,7 @@ export class TerminalSocket {
   }
 
   /** Sends bytes in binary frames of MAX_FRAME_BYTES or less, in order. */
-  private sendBytes(bytes: Uint8Array) {
+  private sendBytes(bytes: Uint8Array<ArrayBuffer>) {
     if (!this.opened || this.stopped) return;
     for (let at = 0; at < bytes.length; at += MAX_FRAME_BYTES) {
       this.socket.send(bytes.subarray(at, at + MAX_FRAME_BYTES));

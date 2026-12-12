@@ -1,0 +1,681 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { connect, createServer } from "node:net";
+import { join } from "node:path";
+import type {
+  ServiceState,
+  ServiceStatus,
+  ServicesReport,
+} from "../../packages/protocol/src/host-protocol.ts";
+import {
+  parseServices,
+  REPO_DIR,
+  SERVICES_FILE,
+  type ServiceSpec,
+  type ServicesConfig,
+} from "./config.ts";
+
+// hd-services runs the entries of the repo's `.amp/services.yaml` as systemd
+// user units of `husk` (#79). Claude Code, a terminal user, and the host
+// agent all use it. The host agent bundles it with its YAML parser into one
+// Node script and installs it in each husk as
+// /opt/holographic-donkey/hd-services.mjs, with /usr/local/bin/hd-services.
+
+const USAGE = `Usage: hd-services <command> [--json] [name...]
+
+Runs the services in ${REPO_DIR}/${SERVICES_FILE} as systemd user units.
+
+  list               The declared services, their ports, and their portals.
+  status             The health of each service.
+  logs <name> [...]  The log of a service. Other options go to journalctl, such as -f.
+  ensure             Start every service, and apply changes to the file.
+                     It waits up to 60 s for the services to be ready.
+  restart [name...]  Restart services (default: all).
+  stop [name...]     Stop services (default: all). They stay stopped when the husk starts again.
+  watch              Print a JSON report line each time the health changes.
+
+--json prints the report as JSON. ensure --boot is what the host agent runs
+when the husk starts: it does not wait, and it does not start a service that
+"hd-services stop" stopped.`;
+
+const HOME = process.env.HOME || "/home/husk";
+const UNIT_DIR = join(HOME, ".config/systemd/user");
+const STATE_DIR = join(HOME, ".local/state/hd-services");
+const PORTS_FILE = join(STATE_DIR, "ports.json");
+const ENV_FILE = join(HOME, ".env");
+const PORT_RANGE = [20000, 29999] as const;
+/** How long a service may take to pass its first check before it is unhealthy. */
+const START_LIMIT_MS = 60_000;
+/** A service with nothing to check is ready after this long. */
+const NO_CHECK_READY_MS = 5_000;
+const CHECK_TIMEOUT_MS = 2_000;
+const WATCH_INTERVAL_MS = 5_000;
+
+const unitName = (name: string) => `hd-svc-${name}.service`;
+const unitPath = (name: string) => join(UNIT_DIR, unitName(name));
+const scriptPath = (name: string) => join(STATE_DIR, `hd-svc-${name}.sh`);
+
+/** Quotes a value for bash. */
+const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+class UsageError extends Error {}
+
+// systemd
+
+function systemctl(args: string[], check = true): string {
+  const result = spawnSync("systemctl", ["--user", ...args], {
+    encoding: "utf8",
+  });
+  if (check && result.status !== 0) {
+    throw new Error(
+      `systemctl --user ${args.join(" ")} failed: ${(result.stderr || result.error?.message || `exit code ${result.status}`).trim()}`,
+    );
+  }
+  return result.stdout ?? "";
+}
+
+const PROPERTIES = [
+  "Id",
+  "ActiveState",
+  "SubState",
+  "UnitFileState",
+  "NRestarts",
+  "ExecMainCode",
+  "ExecMainStatus",
+  "Result",
+  "InvocationID",
+  "ActiveEnterTimestamp",
+  "StateChangeTimestamp",
+];
+
+type UnitProps = Record<string, string>;
+
+/** The properties of each unit, by service name, also for units that do not exist. */
+function showUnits(names: string[]): Map<string, UnitProps> {
+  const units = new Map<string, UnitProps>();
+  if (names.length === 0) return units;
+  const out = systemctl([
+    "show",
+    "--timestamp=unix",
+    `--property=${PROPERTIES.join(",")}`,
+    "--",
+    ...names.map(unitName),
+  ]);
+  for (const block of out.split("\n\n")) {
+    const props: UnitProps = {};
+    for (const line of block.split("\n")) {
+      const at = line.indexOf("=");
+      if (at > 0) props[line.slice(0, at)] = line.slice(at + 1);
+    }
+    const match = /^hd-svc-(.+)\.service$/.exec(props.Id ?? "");
+    if (match?.[1]) units.set(match[1], props);
+  }
+  return units;
+}
+
+/** Milliseconds since the epoch from a `--timestamp=unix` value such as `@1765550000`. */
+function timestampMs(value: string | undefined): number | undefined {
+  const match = /^@(\d+)$/.exec(value ?? "");
+  return match?.[1] ? Number(match[1]) * 1000 : undefined;
+}
+
+/** Why a unit stopped, such as "exited with code 3". */
+function exitMessage(props: UnitProps): string {
+  const status = props.ExecMainStatus ?? "0";
+  // ExecMainCode is a CLD_* code: 1 exited, 2 killed, 3 dumped core.
+  const how =
+    props.ExecMainCode === "1"
+      ? `exited with code ${status}`
+      : props.ExecMainCode === "2" || props.ExecMainCode === "3"
+        ? `was killed by signal ${status}`
+        : "stopped";
+  const result =
+    props.Result && props.Result !== "success" ? ` (${props.Result})` : "";
+  return `${how}${result}`;
+}
+
+// Files
+
+function readText(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** Writes a file through a rename, and returns true if its text changed. */
+function writeIfChanged(path: string, text: string): boolean {
+  if (readText(path) === text) return false;
+  mkdirSync(join(path, ".."), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, text, { mode: 0o644 });
+  renameSync(tmp, path);
+  return true;
+}
+
+function loadConfig(): ServicesConfig {
+  let text: string | null;
+  try {
+    text = readText(join(REPO_DIR, SERVICES_FILE));
+  } catch (error) {
+    return {
+      ok: false,
+      error: `${SERVICES_FILE}: ${(error as Error).message}`,
+    };
+  }
+  return parseServices(text);
+}
+
+function loadPorts(): Record<string, number> {
+  try {
+    const value = JSON.parse(readText(PORTS_FILE) ?? "{}");
+    const ports: Record<string, number> = {};
+    for (const [name, port] of Object.entries(value ?? {})) {
+      if (Number.isInteger(port)) ports[name] = port as number;
+    }
+    return ports;
+  } catch {
+    return {};
+  }
+}
+
+function portIsFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(false));
+    server.listen(port, "0.0.0.0", () => server.close(() => resolve(true)));
+  });
+}
+
+/**
+ * The port of each service: the one in the file, or one the tool picked
+ * before, kept in ports.json so it stays the same across restarts. Picks a
+ * free port for each service that has neither.
+ */
+async function assignPorts(
+  specs: ServiceSpec[],
+): Promise<Record<string, number>> {
+  const ports = loadPorts();
+  const used = new Set([
+    ...Object.values(ports),
+    ...specs.flatMap((s) => (s.port ? [s.port] : [])),
+  ]);
+  let changed = false;
+  for (const spec of specs) {
+    if (spec.port || ports[spec.name]) continue;
+    for (let port = PORT_RANGE[0]; port <= PORT_RANGE[1]; port++) {
+      if (used.has(port) || !(await portIsFree(port))) continue;
+      ports[spec.name] = port;
+      used.add(port);
+      changed = true;
+      break;
+    }
+  }
+  if (changed) writeIfChanged(PORTS_FILE, `${JSON.stringify(ports)}\n`);
+  return ports;
+}
+
+/**
+ * The script the unit runs with `bash -l`. It loads the husk's secrets as
+ * the #80 setup wrapper does, so a value with quotes, `$`, or a backslash
+ * reaches the service unchanged; systemd's EnvironmentFile= would read them
+ * in another way. Then it sets the service's env and runs its command.
+ */
+function renderScript(spec: ServiceSpec, port: number): string {
+  return [
+    "# Written by hd-services from .amp/services.yaml. Do not edit.",
+    "set -a",
+    `if [ -e ${quote(ENV_FILE)} ]; then . ${quote(ENV_FILE)} || exit 1; fi`,
+    "set +a",
+    `export PORT=${port}`,
+    ...Object.entries(spec.env).map(
+      ([key, value]) => `export ${key}=${quote(value)}`,
+    ),
+    `cd -- ${quote(spec.cwd)} || exit 1`,
+    spec.command,
+    "",
+  ].join("\n");
+}
+
+/** The unit, with Amp's restart policy. The Description holds a hash of the spec. */
+function renderUnit(name: string, script: string): string {
+  const hash = createHash("sha256").update(script).digest("hex").slice(0, 16);
+  return `[Unit]
+Description=hd-services ${name} ${hash}
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+ExecStart=/bin/bash -l ${scriptPath(name)}
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+/** The names of the services that have a unit file. */
+function unitsOnDisk(): string[] {
+  if (!existsSync(UNIT_DIR)) return [];
+  return readdirSync(UNIT_DIR).flatMap((file) => {
+    const match = /^hd-svc-(.+)\.service$/.exec(file);
+    return match?.[1] ? [match[1]] : [];
+  });
+}
+
+/** Stops a unit and removes its files. */
+function removeUnit(name: string): void {
+  if (!existsSync(unitPath(name))) return;
+  systemctl(["disable", "--now", "--", unitName(name)], false);
+  rmSync(unitPath(name), { force: true });
+  rmSync(scriptPath(name), { force: true });
+}
+
+// Health
+
+interface Memory {
+  invocation: string;
+  state: ServiceState;
+  since: string;
+  firstSeen: number;
+  wasReady: boolean;
+  failures: number;
+}
+
+function tcpOpens(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: "127.0.0.1", port });
+    const done = (ok: boolean) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(CHECK_TIMEOUT_MS, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+async function httpOk(port: number, path: string): Promise<boolean> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+    });
+    await response.body?.cancel();
+    return response.status >= 200 && response.status < 400;
+  } catch {
+    return false;
+  }
+}
+
+/** Keeps what it saw of each service, so `watch` can tell a dead server from a slow start. */
+class Monitor {
+  private readonly memory = new Map<string, Memory>();
+
+  async report(): Promise<ServicesReport> {
+    const config = loadConfig();
+    if (!config.ok) return { configError: config.error, services: [] };
+    const ports = loadPorts();
+    const units = showUnits(config.services.map((s) => s.name));
+    const services = await Promise.all(
+      config.services.map((spec) =>
+        this.status(
+          spec,
+          spec.port ?? ports[spec.name] ?? null,
+          units.get(spec.name) ?? {},
+        ),
+      ),
+    );
+    for (const name of this.memory.keys()) {
+      if (!config.services.some((s) => s.name === name)) {
+        this.memory.delete(name);
+      }
+    }
+    return { configError: null, services };
+  }
+
+  private async status(
+    spec: ServiceSpec,
+    port: number | null,
+    props: UnitProps,
+  ): Promise<ServiceStatus> {
+    const now = Date.now();
+    const invocation = props.InvocationID ?? "";
+    let memory = this.memory.get(spec.name);
+    const first = !memory;
+    if (!memory || memory.invocation !== invocation) {
+      memory = {
+        invocation,
+        state: memory?.state ?? "stopped",
+        since: memory?.since ?? "",
+        firstSeen: now,
+        wasReady: false,
+        failures: 0,
+      };
+      this.memory.set(spec.name, memory);
+    }
+
+    let state: ServiceState;
+    let problem: string | null = null;
+    const active = props.ActiveState ?? "inactive";
+    if (spec.needsPublicUrl.length > 0) {
+      state = "failed";
+      problem = `env needs the public URL of ${spec.needsPublicUrl.join(", ")}, but this husk has no portal URLs yet`;
+    } else if (active === "failed") {
+      state = "failed";
+      problem = exitMessage(props);
+    } else if (active === "activating" && props.SubState === "auto-restart") {
+      state = "starting";
+      problem = `restarting: it ${exitMessage(props)}`;
+    } else if (["active", "activating", "reloading"].includes(active)) {
+      const activeFor =
+        now - (timestampMs(props.ActiveEnterTimestamp) ?? memory.firstSeen);
+      const ok =
+        active !== "active"
+          ? false
+          : spec.health && port
+            ? await httpOk(port, spec.health)
+            : spec.port || spec.portal
+              ? port !== null && (await tcpOpens(port))
+              : activeFor >= NO_CHECK_READY_MS;
+      if (ok) {
+        memory.wasReady = true;
+        memory.failures = 0;
+        state = "ready";
+      } else if (memory.wasReady) {
+        memory.failures++;
+        state = memory.failures >= 3 ? "unhealthy" : "ready";
+      } else {
+        state = activeFor > START_LIMIT_MS ? "unhealthy" : "starting";
+      }
+      if (state === "unhealthy") {
+        problem = memory.wasReady
+          ? "the health check failed three times in a row"
+          : "the health check did not pass within 60 s";
+      }
+    } else {
+      state = "stopped";
+    }
+
+    if (first || memory.state !== state || !memory.since) {
+      const changed = first
+        ? timestampMs(props.StateChangeTimestamp)
+        : undefined;
+      memory.since = new Date(changed ?? now).toISOString();
+      memory.state = state;
+    }
+    const message = [problem, ...spec.warnings].filter(Boolean).join("; ");
+    return {
+      name: spec.name,
+      state,
+      port,
+      restarts: Number(props.NRestarts) || 0,
+      message: message ? message.slice(0, 500) : null,
+      since: memory.since,
+      portal: spec.portal,
+    };
+  }
+}
+
+// Commands
+
+/** The declared services with these names, or all of them. */
+function pick(specs: ServiceSpec[], names: string[]): ServiceSpec[] {
+  for (const name of names) {
+    if (!specs.some((s) => s.name === name)) {
+      throw new UsageError(`${SERVICES_FILE} declares no service ${name}`);
+    }
+  }
+  return names.length === 0
+    ? specs
+    : specs.filter((s) => names.includes(s.name));
+}
+
+interface ApplyOptions {
+  names: string[];
+  /** Restart each service, changed or not. */
+  restart: boolean;
+  /** Leave a service that `stop` stopped (its unit is disabled) stopped. */
+  keepStopped: boolean;
+}
+
+/** Writes the units for the file, removes the units it no longer declares, and starts the services. */
+async function apply(options: ApplyOptions): Promise<string | null> {
+  const config = loadConfig();
+  if (!config.ok) return config.error;
+  const specs = pick(config.services, options.names);
+  const ports = await assignPorts(specs);
+  let reload = false;
+  if (options.names.length === 0) {
+    for (const name of unitsOnDisk()) {
+      if (config.services.some((s) => s.name === name)) continue;
+      removeUnit(name);
+      reload = true;
+    }
+  }
+  const start: string[] = [];
+  const changed: string[] = [];
+  for (const spec of specs) {
+    if (spec.needsPublicUrl.length > 0) {
+      // It cannot start until the husk has portal URLs; status says why.
+      reload ||= existsSync(unitPath(spec.name));
+      removeUnit(spec.name);
+      continue;
+    }
+    const existed = existsSync(unitPath(spec.name));
+    const stopped =
+      existed &&
+      options.keepStopped &&
+      systemctl(["is-enabled", "--", unitName(spec.name)], false).trim() ===
+        "disabled";
+    const port = spec.port ?? (ports[spec.name] as number);
+    const script = renderScript(spec, port);
+    const scriptChanged = writeIfChanged(scriptPath(spec.name), script);
+    const unitChanged = writeIfChanged(
+      unitPath(spec.name),
+      renderUnit(spec.name, script),
+    );
+    reload ||= unitChanged;
+    if (stopped) continue;
+    start.push(unitName(spec.name));
+    if (existed && (scriptChanged || unitChanged)) {
+      changed.push(unitName(spec.name));
+    }
+  }
+  if (reload) systemctl(["daemon-reload"]);
+  if (start.length === 0) return null;
+  // A unit at its start limit stays failed until reset-failed.
+  systemctl(["reset-failed", "--", ...start], false);
+  systemctl(["enable", "--quiet", "--", ...start]);
+  if (options.restart) {
+    systemctl(["restart", "--no-block", "--", ...start]);
+  } else {
+    if (changed.length > 0) {
+      systemctl(["try-restart", "--no-block", "--", ...changed]);
+    }
+    systemctl(["start", "--no-block", "--", ...start]);
+  }
+  return null;
+}
+
+function stop(names: string[]): string | null {
+  const config = loadConfig();
+  const declared = config.ok ? config.services.map((s) => s.name) : [];
+  for (const name of names) {
+    if (!declared.includes(name) && !unitsOnDisk().includes(name)) {
+      throw new UsageError(`there is no service ${name}`);
+    }
+  }
+  const targets = (names.length > 0 ? names : unitsOnDisk()).filter((name) =>
+    existsSync(unitPath(name)),
+  );
+  if (targets.length > 0) {
+    systemctl(["disable", "--now", "--quiet", "--", ...targets.map(unitName)]);
+  }
+  return config.ok ? null : config.error;
+}
+
+/** Checks until no service in `names` is starting, for up to 60 s. */
+async function waitUntilSettled(
+  monitor: Monitor,
+  names: string[],
+): Promise<ServicesReport> {
+  const deadline = Date.now() + START_LIMIT_MS + CHECK_TIMEOUT_MS;
+  for (;;) {
+    const report = await monitor.report();
+    const waiting = report.services.some(
+      (s) =>
+        (names.length === 0 || names.includes(s.name)) &&
+        s.state === "starting",
+    );
+    if (!waiting || Date.now() > deadline) return report;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+function printTable(report: ServicesReport): void {
+  if (report.configError) console.error(report.configError);
+  if (report.services.length === 0 && !report.configError) {
+    console.log(`No services in ${SERVICES_FILE}.`);
+    return;
+  }
+  const rows = [
+    ["NAME", "STATE", "PORT", "RESTARTS", "MESSAGE"],
+    ...report.services.map((s) => [
+      s.name,
+      s.state,
+      s.port === null ? "-" : String(s.port),
+      String(s.restarts),
+      s.message ?? "",
+    ]),
+  ];
+  const widths = rows[0]?.map((_, i) =>
+    Math.max(...rows.map((row) => row[i]?.length ?? 0)),
+  ) as number[];
+  for (const row of rows) {
+    console.log(
+      row
+        .map((cell, i) => cell.padEnd(widths[i] ?? 0))
+        .join("  ")
+        .trimEnd(),
+    );
+  }
+}
+
+function printList(): void {
+  const config = loadConfig();
+  if (!config.ok) {
+    console.error(config.error);
+    process.exitCode = 1;
+    return;
+  }
+  if (config.services.length === 0) {
+    console.log(`No services in ${SERVICES_FILE}.`);
+    return;
+  }
+  const ports = loadPorts();
+  for (const spec of config.services) {
+    const port = spec.port ?? ports[spec.name] ?? "picked at start";
+    const portal = spec.portal ? `, portal "${spec.portal.title}"` : "";
+    console.log(`${spec.name}: port ${port}${portal}, in ${spec.cwd}`);
+    console.log(`  ${spec.command.trim().replaceAll("\n", "\n  ")}`);
+  }
+}
+
+async function watch(): Promise<never> {
+  const monitor = new Monitor();
+  let last = "";
+  for (;;) {
+    try {
+      const line = JSON.stringify(await monitor.report());
+      if (line !== last) {
+        process.stdout.write(`${line}\n`);
+        last = line;
+      }
+    } catch (error) {
+      console.error(`hd-services watch: ${(error as Error).message}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, WATCH_INTERVAL_MS));
+  }
+}
+
+async function main(args: string[]): Promise<void> {
+  const [command, ...rest] = args;
+  const json = rest.includes("--json");
+  const boot = rest.includes("--boot");
+  const names = rest.filter((a) => !a.startsWith("--"));
+  const monitor = new Monitor();
+  const finish = async (error: string | null, waitFor?: string[]) => {
+    const report = waitFor
+      ? await waitUntilSettled(monitor, waitFor)
+      : await monitor.report();
+    if (error && !report.configError) report.configError = error;
+    if (json) console.log(JSON.stringify(report));
+    else printTable(report);
+    if (report.configError) process.exitCode = 1;
+  };
+  switch (command) {
+    case "list":
+      if (json) return finish(null);
+      return printList();
+    case "status":
+      return finish(null);
+    case "ensure": {
+      const error = await apply({ names, restart: false, keepStopped: boot });
+      return finish(error, boot || error ? undefined : names);
+    }
+    case "restart": {
+      const error = await apply({ names, restart: true, keepStopped: false });
+      return finish(error, error ? undefined : names);
+    }
+    case "stop":
+      return finish(stop(names));
+    case "logs": {
+      const [name, ...more] = rest;
+      if (!name) throw new UsageError("hd-services logs needs a service name");
+      const result = spawnSync(
+        "journalctl",
+        ["--user", "--unit", unitName(name), "--no-pager", ...more],
+        { stdio: "inherit" },
+      );
+      process.exitCode = result.status ?? 1;
+      return;
+    }
+    case "watch":
+      return watch();
+    case undefined:
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(USAGE);
+      return;
+    default:
+      throw new UsageError(`unknown command ${command}\n\n${USAGE}`);
+  }
+}
+
+if (process.getuid?.() === 0) {
+  console.error("Run hd-services as husk, not as root.");
+  process.exit(2);
+}
+// Claude Code and `incus exec` do not set it, and systemctl --user needs it.
+process.env.XDG_RUNTIME_DIR ||= `/run/user/${process.getuid?.()}`;
+main(process.argv.slice(2)).catch((error) => {
+  console.error(
+    `hd-services: ${error instanceof Error ? error.message : error}`,
+  );
+  process.exit(error instanceof UsageError ? 2 : 1);
+});

@@ -8,7 +8,11 @@ import connectScript from "../../../husk/connect.mjs" with { type: "text" };
 import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey.mjs" with {
   type: "text",
 };
+import managedClaudeMd from "../../../husk/managed-claude.md" with {
+  type: "text",
+};
 import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
+import { bundleHdServices } from "./bundle.ts" with { type: "macro" };
 import type { HuskDriver } from "./driver.ts";
 
 // The scripts in husk/ travel inside the host agent's binary, and the host
@@ -24,20 +28,61 @@ export const HUSK_FILES = {
   relayBridge: `${HUSK_FILES_DIR}/relay-bridge.mjs`,
   connect: `${HUSK_FILES_DIR}/connect.mjs`,
   gitCredentialHelper: `${HUSK_FILES_DIR}/git-credential-holographic-donkey.mjs`,
+  hdServices: `${HUSK_FILES_DIR}/hd-services.mjs`,
+  /** The command that Claude Code and a terminal user run. */
+  hdServicesCommand: "/usr/local/bin/hd-services",
+  /**
+   * Claude Code's managed policy CLAUDE.md on Linux. Claude Code loads it in
+   * every session before the user and project files, and
+   * `claudeMdExcludes` cannot skip it. It is root's, mode 0644, so `husk`
+   * cannot change it. Each husk tool adds its own section in
+   * husk/managed-claude.md.
+   */
+  managedClaudeMd: "/etc/claude-code/CLAUDE.md",
 };
 
-const contents: [string, string][] = [
-  [HUSK_FILES.relayBridge, relayBridge],
-  [HUSK_FILES.connect, connectScript],
-  [HUSK_FILES.gitCredentialHelper, gitCredentialHelper],
+/** husk/services/hd-services.ts and its YAML parser in one Node script, made at build time. */
+export const HD_SERVICES_SCRIPT: string = bundleHdServices();
+const HD_SERVICES_WRAPPER = `#!/bin/sh
+exec node ${HUSK_FILES.hdServices} "$@"
+`;
+
+/** Every file installHuskFiles writes, with its text and mode. All are root's. */
+export const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
+  [HUSK_FILES.relayBridge, relayBridge, "755"],
+  [HUSK_FILES.connect, connectScript, "755"],
+  [HUSK_FILES.gitCredentialHelper, gitCredentialHelper, "755"],
+  [HUSK_FILES.hdServices, HD_SERVICES_SCRIPT, "644"],
+  [HUSK_FILES.hdServicesCommand, HD_SERVICES_WRAPPER, "755"],
+  [HUSK_FILES.managedClaudeMd, managedClaudeMd, "644"],
 ];
 
-/** Installs the husk scripts and makes git use the credential helper for github.com. */
+/** How long a spawn waits for husk's systemd user manager after it turns on linger. */
+export const USER_MANAGER_WAIT_SECONDS = 10;
+
+// Turns on linger for husk, so its systemd user manager runs with no login
+// and its service units start at boot. Then waits for the manager.
+const LINGER_SCRIPT = `set -eu
+loginctl enable-linger husk
+unit="user@$(id -u husk).service"
+for _ in $(seq $(($1 * 10))); do
+  if [ "$(systemctl is-active "$unit")" = active ]; then exit 0; fi
+  sleep 0.1
+done
+echo "$unit did not start within $1 s" >&2
+exit 1`;
+
+/**
+ * Installs the husk scripts and the managed CLAUDE.md, makes git use the
+ * credential helper for github.com, and starts husk's systemd user manager
+ * for hd-services. Spawn does this, not build-base.sh, so a template from an
+ * older base VM gets them too.
+ */
 export async function installHuskFiles(
   driver: HuskDriver,
   huskId: string,
 ): Promise<void> {
-  for (const [path, text] of contents) {
+  for (const [path, text, mode] of INSTALLED_FILES) {
     await run(
       driver,
       huskId,
@@ -45,13 +90,21 @@ export async function installHuskFiles(
       [
         "sh",
         "-c",
-        'mkdir -p "$(dirname "$1")" && cat > "$1" && chmod 755 "$1"',
+        'mkdir -p "$(dirname "$1")" && cat > "$1" && chmod "$2" "$1"',
         "sh",
         path,
+        mode,
       ],
       text,
     );
   }
+  await run(driver, huskId, "root", [
+    "bash",
+    "-c",
+    LINGER_SCRIPT,
+    "bash",
+    String(USER_MANAGER_WAIT_SECONDS),
+  ]);
   await run(driver, huskId, "root", [
     "git",
     "config",

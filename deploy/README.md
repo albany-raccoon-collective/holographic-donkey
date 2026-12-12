@@ -36,11 +36,11 @@ It does these steps. Each step first checks the current state, and makes no chan
 2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks. Give `--net 10.78` if these networks are in use. It also adds a small nftables rule, so husks reach nothing on the machine itself except DHCP and DNS on their own bridge.
 3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet. If UFW is active, it adds the UFW rules that the bridges need; see [UFW](#ufw).
 4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose. The husks' network device has port isolation, so husks do not reach each other.
-5. Makes two unprivileged Ubuntu 24.04 containers in `hd`: `hd-control` (`10.77.0.10`, 2 CPU, 6 GiB) and `hd-host` (`10.77.0.11`, 1 CPU, 1 GiB). A proxy device sends port 443 of the LAN address to Caddy in `hd-control`.
+5. Makes two unprivileged Ubuntu 24.04 containers in `hd`: `hd-control` (`10.77.0.10`, 2 CPU, 6 GiB) and `hd-host` (`10.77.0.11`, 1 CPU, 1 GiB). A proxy device sends port 443 of the LAN address to Caddy in `hd-control`. In mDNS portal mode, a second proxy device makes the root-only socket for the portal names; see [Portals](#portals).
 6. In `hd-control`: Postgres and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of the branch (default: `main`), the web UI, and Caddy with its own certificate authority (`tls internal`). It makes the credential key and runs `migrate`.
 7. In `hd-host`: the host agent, with a restricted Incus certificate that works only in the project `husks`, and a host token from the control plane.
-8. On the machine: a nightly database backup, and an mDNS name for the web UI if the name ends in `.local`.
-9. Builds the husk template `husk-base` in `husks` with [`husk/build-base.sh`](../husk/build-base.sh).
+8. On the machine: a nightly database backup, an mDNS name for the web UI if the name ends in `.local`, and in mDNS portal mode `hd-portal-mdns.service`, which announces the portal names.
+9. Builds the husk template `husk-base` in `husks` with [`husk/build-base.sh`](../husk/build-base.sh). It builds it again if the portal domain changed since the last build.
 
 `hd-setup` records each object and file that it makes in `/var/lib/holographic-donkey/setup-state`. It never changes an Incus project, network, profile, or ACL that is not in that file, so it works next to other users of Incus on the same machine. If one of its names is in use, it stops and tells you.
 
@@ -200,9 +200,10 @@ It asks for the token without an echo.
 | Husks | VMs in project `husks`, on `hdhusk0` | The base template `husk-base`, a template for each project, and the husks the host agent copies from them |
 | Backups | `/var/backups/holographic-donkey` on the machine | A nightly `pg_dump`, the 14 newest |
 
-Caddy in `hd-control` serves two sites with `tls internal`:
+Caddy in `hd-control` serves these sites with `tls internal`:
 
 - `https://<web host>`, for browsers. Caddy passes it to `WEB_LISTEN` (`127.0.0.1:3000`).
+- The portals, for browsers, on port 443 too: `*.local` with a certificate for each portal name in mDNS mode, or `*.<PORTAL_DOMAIN>` with one wildcard certificate in DNS mode. Caddy passes them to `PORTAL_LISTEN` (`127.0.0.1:3002`). See [Portals](#portals).
 - `https://hd-control.internal:8443`, for host agents and husks. Caddy passes it to `HUSK_LISTEN` (`127.0.0.1:3001`). The dnsmasq of each bridge maps `hd-control.internal` to the control plane, so the clients send the name in TLS and Caddy gives them the right certificate. The host agent and husks trust Caddy's root certificate through `NODE_EXTRA_CA_CERTS`.
 
 The two network ACLs hold the network rules:
@@ -229,7 +230,7 @@ The credential key is a file, so it is never in the database dumps.
 | `install.sh` | Installs or updates one container: `install.sh control <commit>` or `install.sh host <commit>`. `hd-setup` pushes `deploy/` to `/opt/holographic-donkey/deploy` in each container and runs it there. |
 | `server.env.example`, `host-agent.env.example` | The settings of the server and the host agent |
 | `hd` | The server's CLI in `hd-control`: `hd migrate`, `hd host add <id>`, `hd admin create <name>`. It runs the command as the user `hd`. |
-| `Caddyfile` | The two Caddy sites |
+| `Caddyfile` | The Caddy sites. `render_caddyfile` in `lib.sh` adds the portal site. |
 | `hd-server.service`, `hd-host-agent.service` | The two services in the containers |
 | `build-husk-base.sh` | Builds or rebuilds `husk-base` with `husk/build-base.sh`, and adds Caddy's root certificate. Running husks keep the old template until the new one is ready. |
 | `husks-acl.yaml`, `control-acl.yaml` | The two network ACLs |
@@ -238,6 +239,8 @@ The credential key is a file, so it is never in the database dumps.
 | `backup.sh`, `hd-backup.service`, `hd-backup.timer` | The nightly database backup, on the machine |
 | `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update and its approval gate, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus or GitHub. The gate's workflow is `.github/workflows/deploy-approval.yml`. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
+| `hd-portal-mdns`, `hd-portal-mdns.service` | The mDNS names of the portals, on the machine, in mDNS portal mode |
+| `hd-setup.test.ts` | Tests the husk limits and the portal steps without Incus |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
 ## Names on the LAN
@@ -247,6 +250,31 @@ If the web host name ends in `.local`, Avahi on the machine announces it. macOS,
 A name with three labels, such as `hd.machine.local`, **does not resolve on Linux by default**: the usual `mdns4_minimal` entry in `/etc/nsswitch.conf` resolves only two labels. On a Linux device, add the name with the machine's LAN address to `/etc/hosts`, or put `mdns4` after `mdns4_minimal [NOTFOUND=return]` in `/etc/nsswitch.conf` and write `.local` in `/etc/mdns.allow`. Some Android versions also resolve only two labels.
 
 For a name that does not end in `.local`, add it to your DNS server.
+
+## Portals
+
+A portal opens a web server that runs in a husk, such as a dev server, at its own host name, behind login ([#78](https://github.com/ceceradio/holographic-donkey/issues/78)). Thread members register the ports in the web UI. The server setting `PORTAL_DOMAIN` chooses one of two modes:
+
+| Mode | `PORTAL_DOMAIN` | Portal name | Setup on the LAN |
+| --- | --- | --- | --- |
+| mDNS (default for a `.local` web host) | `local` | `<thread id>-p<port>.local` | None |
+| DNS | A domain, such as `husks.example.lan` | `<thread id>-p<port>.husks.example.lan` | One wildcard record on your DNS server |
+
+For a web host that does not end in `.local`, portals are off until you give `--portal-domain`. To choose a mode, run `install` with `--portal-domain local` or `--portal-domain <domain>`. Later runs keep the choice.
+
+**mDNS mode.** Each portal is a separate browser site. Caddy issues a certificate for a portal name at its first request, but only after the server says that the name is a registered portal (`/tls-ask` on `INTERNAL_LISTEN`, `127.0.0.1:3003`). `hd-portal-mdns.service` on the machine reads the list of portal names every 2 seconds and announces each name at the LAN address with Avahi. It reads the list through `/run/holographic-donkey/portal-names.sock`, a Unix socket that a proxy device of `hd-control` makes. Only root can open the socket (mode 0600), and it connects only to the internal listener. The internal listener listens only on `127.0.0.1` in `hd-control`, and Caddy does not serve it, so husks and the LAN cannot reach it. A new portal resolves a few seconds after its registration.
+
+**DNS mode.** Caddy uses one wildcard certificate. `hd-setup` cannot change your DNS server, so it prints the record to add:
+
+```text
+*.husks.example.lan -> <LAN address>
+```
+
+All portals share one browser site in DNS mode, so the server refuses requests that one portal sends to another (`Sec-Fetch-Site: same-site`).
+
+In both modes, devices trust the portal certificates through the same Caddy root certificate as the web UI. The husk template lets Vite accept the portal names (`HD_PORTAL_HOST_SUFFIX` in `host-agent.env`).
+
+An install from before portals has `PORTAL_DOMAIN=husks.hd-portals.invalid` in `server.env`, and `update` and auto-update keep that value. To turn portals on, run `update` first and then `install`, in that order. `install` does not move the installed commit, and a server from before portals refuses `PORTAL_DOMAIN=local`. So if the installed commit is from before portals, `install` stops before it changes anything and tells you to run `update`. After `install` restarts `hd-server` with the new value, it checks that the server answers. If the server does not answer, `install` puts the old `PORTAL_DOMAIN` back, restarts the server again, and stops with an error.
 
 ## Docker
 
@@ -267,9 +295,17 @@ Husks get nothing else on the machine: `husk-input.nft` drops all other traffic 
 `chocolate` already runs Incus for `orb-vms`, `ci-vms`, and other projects. Run `install` there with the names and limits from #51. Make the [approval gate](#the-approval-gate) on GitHub, and then turn on auto-update with `ceceradio` (user ID `509475`) as the only approver:
 
 ```sh
-sudo deploy/hd-setup install --web-host hd-chocolate.local \
+sudo ~/holographic-donkey/deploy/hd-setup install --web-host hd-chocolate.local \
   --projects 2 --husk-cpu 12 --husk-memory 15GiB --husk-instances 8 --husk-disk 120GiB
-sudo deploy/hd-setup auto-update on --approvers 509475
+sudo ~/holographic-donkey/deploy/hd-setup auto-update on --approvers 509475
+```
+
+Chocolate uses mDNS portal mode, the default for `hd-chocolate.local`. An install from before portals gets them with these three steps, in this order. Pull the clone, run `update` so that the installed commit has portals, and then run `install`. The `install` run adds the socket device and `hd-portal-mdns`, turns on portals in `hd-control`, and builds `husk-base` again one time (10 to 20 minutes):
+
+```sh
+git -C ~/holographic-donkey pull
+sudo ~/holographic-donkey/deploy/hd-setup update
+sudo ~/holographic-donkey/deploy/hd-setup install --yes
 ```
 
 The limits fit these VMs at the same time: the stopped `husk-base`, two project templates, two running 4 GiB husks, two stopped husks, and one template build. The running husks and the build use at most 12 GiB of real memory. The stopped VMs count 3 GiB in the limit, but use no real memory. An install from before these limits (8 CPU, 12 GiB, 4 instances, 70 GiB) does not fit two templates, so run this `install` command again to raise them.

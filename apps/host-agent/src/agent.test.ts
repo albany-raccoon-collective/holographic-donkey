@@ -25,6 +25,8 @@ import {
   type Frame,
   formatEnvFile,
   HUSK_ENV_PATH,
+  HUSK_PAUSED_REASON,
+  HUSK_STOPPED_REASON,
   type HuskState,
   type Job,
   type JobResult,
@@ -37,6 +39,7 @@ import {
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import {
   HostAgent,
+  HUSK_DELETED_CHANNEL_REASON,
   NO_TERMINAL_REASON,
   TERMINAL_DOWN_REASON,
   TERMINAL_STALLED_REASON,
@@ -2101,6 +2104,120 @@ test("two agent-events channels on one connection keep their data apart", async 
   expect(closed).toBe("The agent runner closed the connection.");
   expect(wire.invalid).toEqual([]);
 });
+
+test.each([
+  ["pause", ["reclaim", "pause"], HUSK_PAUSED_REASON],
+  ["stop", ["stop"], HUSK_STOPPED_REASON],
+  ["delete", ["remove"], HUSK_DELETED_CHANNEL_REASON],
+] as const)(
+  "%s closes the husk's channels of each kind before the driver acts, and leaves other husks' channels open",
+  async (kind, driverActions, reason) => {
+    const closes = new Map<string, string | undefined>();
+    let armed = false;
+    let killedAtFirstAction: boolean[] | undefined;
+    // The first driver call for husk-1 after the channels open, such as the
+    // reclaim of a pause or the backup's exec in a stop, sees which channel
+    // processes were killed by then. A close kills its process at once.
+    const firstAction = (huskId: string) => {
+      if (!armed || huskId !== "husk-1" || killedAtFirstAction) return;
+      killedAtFirstAction = processes("husk-1").map((p) => p.killed);
+      if (kind === "stop") {
+        // The husk runs during the backup, so the control plane can open a
+        // channel then. The stop must refuse it too.
+        watch(
+          "backup",
+          cp.openStream("chocolate", { kind: "portal", huskId, port: 4000 }),
+        );
+      }
+    };
+    const driver = new FakeDriver({
+      before: (action, huskId) => {
+        firstAction(huskId);
+        // The state is still running during the reclaim and while the
+        // driver acts, so the control plane can open a channel then. The
+        // job must refuse it.
+        if (
+          armed &&
+          huskId === "husk-1" &&
+          (driverActions as readonly string[]).includes(action)
+        ) {
+          watch(
+            action,
+            cp.openStream("chocolate", { kind: "agent-events", huskId }),
+          );
+        }
+      },
+      exec: (huskId) => {
+        firstAction(huskId);
+        // The backup's answer for a husk with no repo.
+        const stdout = armed ? '{"repo":false}\n' : "";
+        return { exitCode: 0, stdout, stderr: "" };
+      },
+    });
+    // The connect.mjs processes and the terminal PTYs of a husk.
+    const processes = (huskId: string) =>
+      [
+        ...driver.processes.filter(
+          (p): p is FakeProcess =>
+            p instanceof FakeProcess && p.command.includes(HUSK_FILES.connect),
+        ),
+        ...driver.terminals,
+      ].filter((p) => p.huskId === huskId);
+    const { cp, wire } = await setup({ driver });
+    const watch = (
+      name: string,
+      channel: ReturnType<FakeControlPlane["openStream"]>,
+    ) => {
+      channel.onClose = (why) => closes.set(name, why);
+    };
+    await cp.sendJob("chocolate", spawn);
+    await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+    watch(
+      "portal",
+      cp.openStream("chocolate", {
+        kind: "portal",
+        huskId: "husk-1",
+        port: 3000,
+      }),
+    );
+    watch(
+      "events",
+      cp.openStream("chocolate", { kind: "agent-events", huskId: "husk-1" }),
+    );
+    watch("terminal", openTerminal(cp).channel);
+    watch(
+      "other",
+      cp.openStream("chocolate", {
+        kind: "portal",
+        huskId: "husk-2",
+        port: 3000,
+      }),
+    );
+    watch("other terminal", openTerminal(cp, "husk-2").channel);
+    await settle();
+    expect(processes("husk-1")).toHaveLength(3);
+    expect(processes("husk-2")).toHaveLength(2);
+    armed = true;
+
+    const result = await cp.sendJob("chocolate", { kind, huskId: "husk-1" });
+    await settle();
+    if (!result.ok) throw new Error(result.error.message);
+    for (const action of driverActions) {
+      expect(driver.calls.get(`${action}:husk-1`)).toBe(1);
+    }
+    expect(killedAtFirstAction).toEqual([true, true, true]);
+    expect(Object.fromEntries(closes)).toEqual({
+      portal: reason,
+      events: reason,
+      terminal: reason,
+      ...Object.fromEntries(driverActions.map((action) => [action, reason])),
+      ...(kind === "stop" ? { backup: reason } : {}),
+    });
+    expect(processes("husk-1").every((p) => p.killed)).toBe(true);
+    expect(processes("husk-2").map((p) => p.killed)).toEqual([false, false]);
+    expect(wire.invalid).toEqual([]);
+  },
+);
 
 test.each(["agent-events", "portal"] as const)(
   "the host agent stops sending at the credit window (%s)",

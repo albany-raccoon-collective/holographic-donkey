@@ -1,0 +1,74 @@
+@import "@xterm/xterm/css/xterm.css";
+
+/* The thread page's tabs and the Terminal tab. */
+
+.thread-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 16px;
+}
+
+.thread-tabs button {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 6px 12px;
+  color: var(--muted);
+}
+
+.thread-tabs button[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* The Terminal tab hides the conversation, the composer, and the panels. */
+.thread-page.show-terminal > :not(.thread-head, .thread-tabs, .terminal-tab) {
+  display: none;
+}
+
+.terminal-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.terminal-status {
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.terminal-status.closed {
+  border-color: #f1b0b0;
+}
+
+.terminal-host {
+  height: 65vh;
+  min-height: 320px;
+  padding: 6px;
+  background: #1d2329;
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+/*
+ * xterm.js puts the scroll bar colors in a `<style>` element, which the CSP
+ * blocks, so the slider would be invisible. These are the same rules, for the
+ * foreground color of the theme in TerminalTab.tsx.
+ */
+.xterm .xterm-scrollable-element > .scrollbar > .slider {
+  background: #e9ecef33;
+}
+
+.xterm .xterm-scrollable-element > .scrollbar > .slider:hover {
+  background: #e9ecef66;
+}
+
+.xterm .xterm-scrollable-element > .scrollbar > .slider.active {
+  background: #e9ecef80;
+}

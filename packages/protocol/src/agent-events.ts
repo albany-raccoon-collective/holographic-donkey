@@ -180,6 +180,12 @@ export const RUNNER_RESTARTED_REASON =
 export const HUSK_DELETED_REASON =
   "The husk was deleted before the turn finished.";
 
+/** The reason a host agent gives when it closes a husk's channel before a `pause`. */
+export const HUSK_PAUSED_REASON = "The husk paused.";
+
+/** The reason a host agent gives when it closes a husk's channel before a `stop`. */
+export const HUSK_STOPPED_REASON = "The husk stopped.";
+
 /** Starts a turn, unless the runner has already seen `turnId`. */
 export const TurnStartSchema = z.strictObject({
   type: z.literal("turn.start"),

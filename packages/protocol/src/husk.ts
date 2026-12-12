@@ -20,6 +20,16 @@ export const RELAY_SOCKET_PATH = "/run/holographic-donkey/relay.sock";
 export const AGENT_RUNNER_SOCKET_PATH =
   "/run/holographic-donkey/agent-runner.sock";
 
+/**
+ * The tmux socket name (`tmux -L`) of the shared terminal in each husk. The
+ * `hd-terminal.service` unit owns this tmux server and runs it as `husk`. The
+ * host agent attaches a `terminal` channel to it as `husk` (#77).
+ */
+export const TERMINAL_TMUX_SOCKET = "hd-terminal";
+
+/** The one shared tmux session on `TERMINAL_TMUX_SOCKET` in each husk. */
+export const TERMINAL_SESSION = "main";
+
 /** Where the host agent clones the project's repo; Claude Code runs there. */
 export const HUSK_REPO_PATH = "/workspace/repo";
 

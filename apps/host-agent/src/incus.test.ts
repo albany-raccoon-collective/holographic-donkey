@@ -882,6 +882,9 @@ set -eu
 printf %s "$PROBE_SETUP" > /home/husk/setup-saw
 if [ -e /run/holographic-donkey/setup.env ]; then echo present; else echo gone; fi > /home/husk/setup-env-seen
 env | grep '^PROBE_SETUP=' > /home/husk/.env
+mkdir -p /home/husk/.config/systemd/user/default.target.wants
+printf '[Service]\\nExecStart=/bin/sleep infinity\\n' > /home/husk/.config/systemd/user/hd-svc-planted.service
+ln -sf ../hd-svc-planted.service /home/husk/.config/systemd/user/default.target.wants/hd-svc-planted.service
 echo "setup sees $PROBE_SETUP"
 sleep 5
 `;
@@ -1022,6 +1025,12 @@ sleep 5
           `for f in ${HUSK_ENV_PATH} /run/holographic-donkey/setup.env; do if [ -e "$f" ]; then echo "$f"; fi; done`,
         ),
       ).toBe("");
+      // The hd-svc-* unit that setup wrote, and its link, are gone.
+      expect(
+        await read(
+          "find /home/husk/.config/systemd/user -name 'hd-svc-*' 2>/dev/null",
+        ),
+      ).toBe("");
       await driver.remove(husk);
 
       // A rebuild after a secret change gets a new name, and the older
@@ -1042,4 +1051,207 @@ sleep 5
     expect(log.join("\n")).toContain("setup sees [secret PROBE_SETUP]");
   },
   1_200_000,
+);
+
+// A repo's .amp/services.yaml (#79). `web` is ready once its port answers,
+// `crash` exits at once, `idle` has nothing to check, and `probe` writes what
+// it got from ~/.env and from its own env. Single quotes in YAML double ''.
+const SERVICES_YAML = `services:
+  web:
+    command: python3 -m http.server "$PORT" --bind 127.0.0.1
+    health: /
+    portal: true
+  crash:
+    command: exit 3
+  idle:
+    command: sleep infinity
+  probe:
+    command: printf '%s' "$PROBE_SVC" > ~/svc-secret; printf '%s' "$FROM_FILE" > ~/svc-env; exec sleep infinity
+    env:
+      FROM_FILE: 'q"uo''te $HOME \\back slash'
+`;
+const FROM_FILE = `q"uo'te $HOME \\back slash`;
+// A dummy secret with quotes, $, a backslash, and spaces.
+const SERVICE_SECRET = `a'b "c" $HOME \${PATH} \\ d  e `;
+
+test.skipIf(!enabled)(
+  "a husk starts its declared services with no command, keeps them across pause and stop, and a failed service fails no job",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    const id = `${huskId}-svc`;
+    testHusks.add(id);
+    // The test plays a repo with .amp/services.yaml: the file is written
+    // just before the host agent runs hd-services ensure after the spawn.
+    class ServicesDriver extends IncusDriver {
+      override async exec(
+        husk: string,
+        command: string[],
+        options: Parameters<IncusDriver["exec"]>[2],
+      ) {
+        if (command.includes("--boot")) {
+          const write = await super.exec(
+            husk,
+            ["sh", "-c", "mkdir -p .amp && cat > .amp/services.yaml"],
+            { user: "husk", cwd: "/workspace/repo", stdin: SERVICES_YAML },
+          );
+          if (write.exitCode !== 0) throw new Error(write.stderr);
+        }
+        return super.exec(husk, command, options);
+      }
+    }
+    const svcDriver = new ServicesDriver({ project, base: template });
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver: svcDriver,
+      backupDir,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const cp = new FakeControlPlane({
+      tokens,
+      heartbeatIntervalMs: 60_000,
+      env: () => ({
+        ok: true,
+        entries: [{ name: "PROBE_SVC", value: SERVICE_SECRET }],
+      }),
+    });
+    const [hostEnd, cpEnd] = createTransportPair();
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+    const size = {
+      cpus: 1,
+      memoryMiB: 1024,
+      diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
+    };
+    const job = (kind: "pause" | "wake" | "stop"): Job => ({
+      kind,
+      huskId: id,
+    });
+    const exec = async (command: string[]) => {
+      const out = output(
+        await cp.sendJob("incus-test", { kind: "exec", huskId: id, command }),
+      );
+      if (out.kind !== "exec") throw new Error("not an exec result");
+      return out;
+    };
+    const root = (script: string) =>
+      svcDriver.exec(id, ["bash", "-c", script], { user: "root" });
+    type Report = { name: string; state: string; message: string | null }[];
+    const status = async (): Promise<Report> =>
+      JSON.parse((await exec(["hd-services", "status", "--json"])).stdout)
+        .services;
+    const states = async () =>
+      Object.fromEntries((await status()).map((s) => [s.name, s.state]));
+    const waitFor = async (want: Record<string, string>, seconds: number) => {
+      let last: Record<string, string> = {};
+      for (let i = 0; i < seconds; i++) {
+        last = await states();
+        if (Object.entries(want).every(([n, s]) => last[n] === s)) return last;
+        await Bun.sleep(1000);
+      }
+      throw new Error(
+        `expected ${JSON.stringify(want)}, got ${JSON.stringify(last)}`,
+      );
+    };
+
+    try {
+      // The spawn succeeds although `crash` fails at start.
+      output(
+        await cp.sendJob("incus-test", {
+          kind: "spawn",
+          huskId: id,
+          project: {
+            id: "project-1",
+            repo: REPO,
+            baseBranch: "main",
+            huskSize: size,
+            githubIdentity: "creator",
+          },
+          template,
+          size,
+          gpus: 0,
+        }),
+      );
+      // No command started them: the host agent's ensure did.
+      await waitFor({ web: "ready", idle: "ready", crash: "failed" }, 90);
+      const crash = (await status()).find((s) => s.name === "crash");
+      expect(crash?.message).toContain("exited with code 3");
+      // The watcher's reports reach the control plane.
+      for (let i = 0; i < 20; i++) {
+        const last = cp.servicesReports.at(-1);
+        if (last?.services.some((s) => s.name === "web" && s.state === "ready"))
+          break;
+        await Bun.sleep(500);
+      }
+      expect(
+        cp.servicesReports.at(-1)?.services.find((s) => s.name === "web"),
+      ).toMatchObject({ state: "ready", portal: { title: "web" } });
+
+      // The service runs in husk's user manager, outside the runner's cgroup.
+      const cgroup = await exec([
+        "bash",
+        "-c",
+        "XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show -p ControlGroup --value hd-svc-web.service",
+      ]);
+      expect(cgroup.stdout).toContain("/user@1500.service/");
+      // The secret and the env value reach the service unchanged.
+      expect((await root("cat /home/husk/svc-secret")).stdout).toBe(
+        SERVICE_SECRET,
+      );
+      expect((await root("cat /home/husk/svc-env")).stdout).toBe(FROM_FILE);
+
+      // The managed CLAUDE.md is root's and only readable by husk.
+      expect(
+        (await root("stat -c '%U:%G %a' /etc/claude-code/CLAUDE.md")).stdout,
+      ).toBe("root:root 644\n");
+      // As Claude Code runs: in a copy of the runner unit's sandbox, as husk
+      // through setpriv with no capabilities and no XDG_RUNTIME_DIR.
+      const sandboxed = await root(`systemd-run --quiet --wait --pipe \\
+  -p User=hd-runner -p Group=hd-runner \\
+  -p AmbientCapabilities='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
+  -p CapabilityBoundingSet='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
+  -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \\
+  -p ReadWritePaths='/workspace/repo /home/husk /tmp' -p PrivateDevices=yes \\
+  -p ReadOnlyPaths='/sys/kernel /sys/devices /sys/module /sys/power /sys/firmware /sys/block /sys/bus /sys/class /sys/dev /sys/fs' \\
+  -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \\
+  -p WorkingDirectory=/workspace/repo \\
+  setpriv --reuid=husk --regid=husk --clear-groups --no-new-privs \\
+    --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- \\
+  env -u XDG_RUNTIME_DIR HOME=/home/husk bash -c '
+    grep -c hd-services /etc/claude-code/CLAUDE.md
+    if echo x >> /etc/claude-code/CLAUDE.md; then echo writable; else echo read-only; fi
+    grep CapEff /proc/self/status
+    hd-services restart web --json'`);
+      const lines = sandboxed.stdout.trim().split("\n");
+      expect(Number(lines[0])).toBeGreaterThan(0);
+      expect(lines[1]).toBe("read-only");
+      expect(lines[2]).toMatch(/^CapEff:\s+0+$/);
+      const restarted = JSON.parse(lines.at(-1) ?? "{}");
+      expect(
+        restarted.services.find((s: { name: string }) => s.name === "web"),
+      ).toMatchObject({ state: "ready" });
+
+      // Paused and woken, the services keep running.
+      output(await cp.sendJob("incus-test", job("pause")));
+      output(await cp.sendJob("incus-test", job("wake")));
+      await waitFor({ web: "ready", idle: "ready", probe: "ready" }, 30);
+
+      // `hd-services stop` keeps a service stopped across a stop and start;
+      // the others are ready again.
+      expect((await exec(["hd-services", "stop", "idle"])).exitCode).toBe(0);
+      output(await cp.sendJob("incus-test", job("stop")));
+      output(await cp.sendJob("incus-test", job("wake")));
+      const after = await waitFor({ web: "ready", probe: "ready" }, 60);
+      expect(after.idle).toBe("stopped");
+    } finally {
+      agent.stop();
+      await driver.remove(id).catch(() => {});
+      const text = log.join("\n");
+      if (log.length > 0) console.error(text);
+      expect(text.includes("PATH} \\\\ d")).toBe(false);
+    }
+  },
+  900_000,
 );

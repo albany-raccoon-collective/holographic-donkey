@@ -152,7 +152,11 @@ function ItemView({ item }: { item: TimelineItem }) {
             <span className="tool-name">{item.name}</span>{" "}
             <span className="tool-summary">{toolSummary(item.input)}</span>
             {item.result === null ? (
-              <span className="tool-state">running</span>
+              <span className="tool-state">
+                {item.elapsedSeconds === undefined
+                  ? "running"
+                  : `running ${item.elapsedSeconds}s`}
+              </span>
             ) : item.result.isError ? (
               <span className="tool-state tool-error">error</span>
             ) : null}

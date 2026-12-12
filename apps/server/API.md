@@ -245,6 +245,30 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `POST /api/threads/:id/messages` | `{ turnId, text }` | 202 `{ turn }` | Starts a turn billed to the sender. `turnId` is a UUID the browser makes, one per message; send the same one on a retry. The same `turnId` again returns the same turn and starts nothing. A `turnId` already used elsewhere gets 409 `conflict`. 409 `anthropic-credential-missing`. Turns on one thread run one at a time, in order. |
 | `POST /api/threads/:id/turns/:turnId/cancel` | `{}` | 202 `{ turn }` | 409 `turn-ended`. A queued turn is cancelled at once; a running turn ends when the runner confirms. |
 | `GET /api/threads/:id/events?afterSeq=0&limit=500` | | `{ events: { seq, event: AgentEvent }[], nextAfterSeq }` | Stored agent events, oldest first. `limit` is at most 1000. |
+| `GET /api/threads/:id/services` | | `{ services: ServicesView \| null }` | The latest services report of the thread's newest husk. `null` means no report yet. See [Husk services](#husk-services). |
+
+### Husk services
+
+A husk runs the entries of the repo's `.amp/services.yaml` (#79). The host agent sends a report when the health of a service changes. The server keeps only the latest report of each husk, in memory. After a server restart, the report is `null` until the host agent sends it again. The server forgets a husk's report when the husk is deleted. The web UI shows health only: no route starts, restarts, or stops a service.
+
+```ts
+type ServicesView = {
+  configError: string | null; // set when .amp/services.yaml is bad; then no unit changed
+  services: ServiceStatus[];  // at most 50
+  updatedAt: string;          // when the server received the report
+};
+type ServiceStatus = {        // ServiceStatusSchema from packages/protocol
+  name: string;               // ^[a-z0-9][a-z0-9-]{0,31}$
+  state: "stopped" | "starting" | "ready" | "unhealthy" | "failed";
+  port: number | null;
+  restarts: number;
+  message: string | null;     // why it is not ready, such as an exit code
+  since: string;              // when it entered state
+  portal: { title: string; description?: string } | null;
+};
+```
+
+A husk is untrusted, so every string in a report comes from the husk. Show each one as text. A report carries no URL.
 
 ## Thread stream (WebSocket)
 
@@ -257,6 +281,7 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | `agent-event` | `seq`, `event` | `event` is an `AgentEvent` (`turn.started`, `turn.event`, or `turn.ended`) from `packages/protocol`, unchanged. Each turn has at most one `turn.ended`. |
 | `turn` | `turn` | A turn is queued, starts, ends, or gets usage. |
 | `thread` | `thread` | The husk state, members, title, or active turn changed. |
+| `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk is deleted (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.
 

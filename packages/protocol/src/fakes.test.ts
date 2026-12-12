@@ -6,6 +6,7 @@ import {
   type TurnStart,
 } from "./agent-events.ts";
 import { FakeAgentRunner, FakeControlPlane, FakeHostAgent } from "./fakes.ts";
+import { servicesReportExamples } from "./fixtures.ts";
 import type { Job } from "./host-protocol.ts";
 import { STREAM_INITIAL_WINDOW } from "./host-protocol.ts";
 import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
@@ -643,7 +644,32 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(4);
+  expect(PROTOCOL_VERSION).toBe(5);
+});
+
+test("the control plane receives each husk.services report the host agent sends", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  host.reportServices("husk-1", servicesReportExamples.everyState);
+  host.reportServices("husk-2", servicesReportExamples.configError);
+  await settle();
+
+  expect(cp.servicesReports).toEqual([
+    {
+      type: "husk.services",
+      huskId: "husk-1",
+      ...servicesReportExamples.everyState,
+      at: expect.any(String),
+    },
+    {
+      type: "husk.services",
+      huskId: "husk-2",
+      ...servicesReportExamples.configError,
+      at: expect.any(String),
+    },
+  ]);
+  expect(cp.stateReports).toEqual([]);
 });
 
 test("a host agent with an incompatible protocol version is rejected with a clear message", async () => {

@@ -15,6 +15,7 @@ import type {
   EnvRequest,
   EnvResponse,
   HostMessage,
+  HuskServicesReport,
   HuskState,
   HuskStateReport,
   Job,
@@ -24,6 +25,7 @@ import type {
   JobResultMessage,
   RegisterAccepted,
   RegisterRejected,
+  ServicesReport,
   StreamOpen,
   TokenRequest,
   TokenResponse,
@@ -268,6 +270,15 @@ export class FakeHostAgent {
     );
     this.send({ type: "env.request", requestId, huskId });
     return response;
+  }
+
+  /**
+   * Sends `husk.services` with the report a test gives, as the real host
+   * agent does for each line of `hd-services watch`. The fake never sends
+   * it on its own.
+   */
+  reportServices(huskId: string, report: ServicesReport): void {
+    this.send({ type: "husk.services", huskId, ...report, at: now() });
   }
 
   private requestToken(
@@ -526,6 +537,8 @@ export class FakeControlPlane {
   /** Every `job.result` received, including repeats. */
   readonly results: JobResultMessage[] = [];
   readonly stateReports: HuskStateReport[] = [];
+  /** Every `husk.services` received. */
+  readonly servicesReports: HuskServicesReport[] = [];
   readonly capacity = new Map<string, Capacity>();
   /** Every `register.rejected` sent. */
   readonly rejections: RegisterRejected[] = [];
@@ -703,6 +716,9 @@ export class FakeControlPlane {
       }
       case "husk.state":
         this.stateReports.push(message);
+        return;
+      case "husk.services":
+        this.servicesReports.push(message);
         return;
       case "token.request":
         this.send(hostId, {

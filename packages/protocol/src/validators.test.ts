@@ -9,6 +9,7 @@ import {
   TurnStartSchema,
   TurnStopSchema,
 } from "./agent-events.ts";
+import { servicesReportExamples } from "./fixtures.ts";
 import {
   CapacityMessageSchema,
   ControlPlaneMessageSchema,
@@ -16,6 +17,7 @@ import {
   EnvResponseSchema,
   HeartbeatSchema,
   HostMessageSchema,
+  HuskServicesReportSchema,
   HuskStateReportSchema,
   JobAckSchema,
   JobMessageSchema,
@@ -23,6 +25,8 @@ import {
   RegisterAcceptedSchema,
   RegisterRejectedSchema,
   RegisterSchema,
+  ServiceNameSchema,
+  ServicesReportSchema,
   StreamCloseSchema,
   StreamCreditSchema,
   StreamOpenSchema,
@@ -497,6 +501,17 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       at,
     },
     { type: "husk.state", huskId: "husk-1", state: "failed", at },
+  ],
+  [
+    "husk.services",
+    HuskServicesReportSchema,
+    {
+      type: "husk.services",
+      huskId: "husk-1",
+      ...servicesReportExamples.everyState,
+      at,
+    },
+    { type: "husk.services", huskId: "husk-1", services: [], at },
   ],
   // Host protocol: streams
   [
@@ -1005,6 +1020,80 @@ test("turn tokens are random and opaque", () => {
   expect(tokens.size).toBe(100);
   for (const t of tokens)
     expect(TurnTokenSchema.safeParse(t).success).toBe(true);
+});
+
+describe("a husk services report", () => {
+  const service = {
+    name: "web",
+    state: "ready",
+    port: 5173,
+    restarts: 0,
+    message: null,
+    since: at,
+    portal: { title: "App" },
+  };
+  const report = (services: unknown[], huskId = "husk-1") =>
+    HostMessageSchema.safeParse({
+      type: "husk.services",
+      huskId,
+      configError: null,
+      services,
+      at,
+    }).success;
+
+  test("is a host message, and every example fixture is valid", () => {
+    expect(report([service])).toBe(true);
+    for (const example of Object.values(servicesReportExamples)) {
+      expect(ServicesReportSchema.safeParse(example).success).toBe(true);
+    }
+  });
+
+  test("refuses a service name with an upper-case letter or 33 characters", () => {
+    expect(ServiceNameSchema.safeParse("a".repeat(32)).success).toBe(true);
+    expect(ServiceNameSchema.safeParse("a".repeat(33)).success).toBe(false);
+    expect(ServiceNameSchema.safeParse("Web").success).toBe(false);
+    expect(ServiceNameSchema.safeParse("-web").success).toBe(false);
+    expect(report([{ ...service, name: "Web" }])).toBe(false);
+  });
+
+  test("refuses 51 services", () => {
+    const many = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ ...service, name: `s${i}` }));
+    expect(report(many(50))).toBe(true);
+    expect(report(many(51))).toBe(false);
+  });
+
+  test("refuses a message of 501 characters", () => {
+    expect(report([{ ...service, message: "x".repeat(500) }])).toBe(true);
+    expect(report([{ ...service, message: "x".repeat(501) }])).toBe(false);
+  });
+
+  test("refuses a portal with a url field", () => {
+    expect(report([{ ...service, portal: null }])).toBe(true);
+    expect(
+      report([{ ...service, portal: { title: "App", description: "Vite" } }]),
+    ).toBe(true);
+    expect(
+      report([
+        {
+          ...service,
+          portal: { title: "App", url: "https://evil.example/" },
+        },
+      ]),
+    ).toBe(false);
+    expect(
+      report([
+        {
+          ...service,
+          portals: [{ title: "App", url: "https://evil.example/" }],
+        },
+      ]),
+    ).toBe(false);
+  });
+
+  test("refuses a huskId of ../x", () => {
+    expect(report([service], "../x")).toBe(false);
+  });
 });
 
 describe("wire framing rejects malformed input", () => {

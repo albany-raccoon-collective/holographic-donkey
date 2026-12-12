@@ -491,6 +491,33 @@ test("apply_portals keeps portals off when server.env has them off", () => {
   expect(caddyfile()).not.toContain("127.0.0.1:3002");
 });
 
+// Runs apply_portals as hd-setup runs it in hd-control: bash -c, with no
+// set -e, so only the return values stop it.
+const applyPortalsNoErrexit = (deploy: string) =>
+  Bun.spawnSync(["bash", "-c", `. ${lib} && apply_portals ${deploy} local`], {
+    env: { PATH: process.env.PATH ?? "", ...ctlEnv() },
+    stdin: "ignore",
+  });
+
+test("apply_portals fails and keeps the Caddyfile when the Caddyfile template is missing", () => {
+  oldInstall();
+  rmSync(ctl("deploy/Caddyfile"));
+  writeFileSync(ctl("Caddyfile"), "old caddyfile\n");
+  const r = applyPortalsNoErrexit(ctl("deploy"));
+  expect(r.exitCode).toBe(1);
+  expect(caddyfile()).toBe("old caddyfile\n");
+});
+
+test("apply_portals fails and keeps the Caddyfile when server.env is missing", () => {
+  oldInstall();
+  rmSync(ctl("etc/server.env"));
+  writeFileSync(ctl("Caddyfile"), "old caddyfile\n");
+  const r = applyPortalsNoErrexit(ctl("deploy"));
+  expect(r.exitCode).toBe(1);
+  expect(r.stderr.toString()).toContain("were not written");
+  expect(caddyfile()).toBe("old caddyfile\n");
+});
+
 test.each([
   "Husks.example.lan",
   "lan",

@@ -101,7 +101,7 @@ apply_portals() {
     return 1
   fi
   if ((status == 0)); then echo "changed: PORTAL_DOMAIN=$domain in server.env"; fi
-  caddy=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$domain")
+  caddy=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$domain") || return 1
   if [[ $(cat "$caddyfile" 2>/dev/null || true) != "$caddy" ]]; then
     # A new file and mv, so a kill never leaves a partial Caddyfile.
     printf '%s\n' "$caddy" >"$caddyfile.new"

@@ -13,7 +13,7 @@ import managedClaudeMd from "../../../husk/managed-claude.md" with {
 };
 import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
 import { bundleHdServices } from "./bundle.ts" with { type: "macro" };
-import type { HuskDriver } from "./driver.ts";
+import { type HuskDriver, outputError } from "./driver.ts";
 
 // The scripts in husk/ travel inside the host agent's binary, and the host
 // agent installs them in each husk at spawn, so a husk always runs the
@@ -48,7 +48,7 @@ exec node ${HUSK_FILES.hdServices} "$@"
 `;
 
 /** Every file installHuskFiles writes, with its text and mode. All are root's. */
-export const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
+const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.relayBridge, relayBridge, "755"],
   [HUSK_FILES.connect, connectScript, "755"],
   [HUSK_FILES.gitCredentialHelper, gitCredentialHelper, "755"],
@@ -173,9 +173,7 @@ export async function cloneRepo(
     },
   );
   if (output.exitCode !== 0) {
-    throw new Error(
-      `cloning ${project.repo} failed: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
-    );
+    throw new Error(`cloning ${project.repo} failed: ${outputError(output)}`);
   }
 }
 
@@ -192,9 +190,10 @@ chmod 600 "$tmp"
 mv -fT "$tmp" "$1"`;
 
 /**
- * How long writing or removing the env file may take. A hung `incus exec`, or
- * a husk process that stops the script, then fails the step instead of
- * holding the job and the husk's lock.
+ * How long a write or a delete of an env file may take: the husk's
+ * `HUSK_ENV_PATH`, and a build VM's setup env file and its delete before the
+ * save. A hung `incus exec`, or a process in the VM that stops the script,
+ * then fails the step instead of holding the job and the husk's lock.
  */
 export const ENV_FILE_TIMEOUT_MS = 30_000;
 
@@ -219,9 +218,7 @@ export async function writeEnvFile(
     },
   );
   if (output.exitCode !== 0) {
-    throw new Error(
-      `writing ${HUSK_ENV_PATH} failed: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
-    );
+    throw new Error(`writing ${HUSK_ENV_PATH} failed: ${outputError(output)}`);
   }
 }
 
@@ -234,8 +231,6 @@ async function run(
 ): Promise<void> {
   const output = await driver.exec(huskId, command, { user, stdin });
   if (output.exitCode !== 0) {
-    throw new Error(
-      `${command[0]} failed in the husk: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
-    );
+    throw new Error(`${command[0]} failed in the husk: ${outputError(output)}`);
   }
 }

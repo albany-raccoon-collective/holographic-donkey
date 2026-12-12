@@ -9,7 +9,11 @@ import {
 } from "./connection.ts";
 import { IncusDriver } from "./incus.ts";
 import { JobStore } from "./job-store.ts";
-import { DEFAULT_BACKUP_LIMIT_BYTES } from "./lifecycle.ts";
+import {
+  DEFAULT_BACKUP_LIMIT_BYTES,
+  DEFAULT_STATE_DIR,
+  stateBackupDir,
+} from "./lifecycle.ts";
 
 export const HOST_AGENT_VERSION = "0.1.0";
 
@@ -80,15 +84,13 @@ async function main(argv: string[]): Promise<void> {
       }
       const token = readHostToken(tokenFile);
       const stateDir =
-        values["state-dir"] ??
-        env.HD_STATE_DIR ??
-        "/var/lib/holographic-donkey";
+        values["state-dir"] ?? env.HD_STATE_DIR ?? DEFAULT_STATE_DIR;
       const agent = new HostAgent({
         hostId,
         hostAgentVersion: HOST_AGENT_VERSION,
         driver,
         store: new JobStore(join(stateDir, "jobs.json")),
-        backupDir: join(stateDir, "backups"),
+        backupDir: stateBackupDir(stateDir),
         backupLimitBytes: backupLimit,
       });
       await agent.init();

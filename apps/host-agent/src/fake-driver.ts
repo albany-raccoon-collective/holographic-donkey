@@ -12,7 +12,11 @@ import type {
   HuskUser,
   TerminalSize,
 } from "./driver.ts";
-import type { TemplateDriver, TemplateState } from "./template.ts";
+import type {
+  TemplateDriver,
+  TemplateOrigin,
+  TemplateState,
+} from "./template.ts";
 
 /**
  * A process in a fake husk. The test plays the process: `emit` writes to its
@@ -115,10 +119,7 @@ export interface FakeDriverOptions {
 /** A host whose husks and templates exist only in memory. */
 export class FakeDriver implements HuskDriver, TemplateDriver {
   /** Saved templates, with the project and base VM they were made from. */
-  readonly templates = new Map<
-    string,
-    { projectId: string; baseUuid: string }
-  >();
+  readonly templates = new Map<string, TemplateOrigin>();
   /** The IDs of build VMs in `husks`. */
   readonly builds = new Set<string>();
   /** The base VM's `volatile.uuid`. Change it to play a rebuilt base VM. */
@@ -261,7 +262,7 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
   async saveTemplate(
     buildId: string,
     template: string,
-    made: { projectId: string; baseUuid: string },
+    made: TemplateOrigin,
   ): Promise<void> {
     await this.action("saveTemplate", buildId);
     this.husks.delete(buildId);

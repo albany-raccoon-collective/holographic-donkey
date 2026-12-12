@@ -404,6 +404,15 @@ exec '${Bun.which("git")}' "$@"
   };
 }
 
+/** Stops a husk, which writes its backup, and deletes it with keepBackup. */
+async function stopAndKeepBackup(
+  cp: FakeControlPlane,
+  huskId: string,
+): Promise<void> {
+  await cp.sendJob("chocolate", { kind: "stop", huskId });
+  await cp.sendJob("chocolate", { kind: "delete", huskId, keepBackup: true });
+}
+
 async function setupLocal(options: { backupLimitBytes?: number } = {}) {
   const host = localHusks();
   const agent = new HostAgent({
@@ -621,12 +630,7 @@ test("a restore fetches a pushed branch that the template clone lacks, with the 
   writeFileSync(join(repo1, "unpushed.txt"), "unpushed\n");
   host.git(repo1, "add", "unpushed.txt");
   host.git(repo1, "commit", "-qm", "unpushed");
-  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
-  await cp.sendJob("chocolate", {
-    kind: "delete",
-    huskId: "husk-1",
-    keepBackup: true,
-  });
+  await stopAndKeepBackup(cp, "husk-1");
 
   const restoreExec = driver.execs.length;
   expect(
@@ -656,12 +660,7 @@ test("a restore that fails gives restore-failed and keeps the backup", async () 
   const host = await setupLocal();
   const { cp, wire } = host;
   await cp.sendJob("chocolate", spawn);
-  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
-  await cp.sendJob("chocolate", {
-    kind: "delete",
-    huskId: "husk-1",
-    keepBackup: true,
-  });
+  await stopAndKeepBackup(cp, "husk-1");
   const file = backupFile(host.backupDir, "husk-1");
   writeFileSync(file, "not a backup\n");
 
@@ -680,6 +679,37 @@ test("a restore that fails gives restore-failed and keeps the backup", async () 
     state: "failed",
   });
   expect(wire.invalid).toEqual([]);
+});
+
+test("a restore exec that times out gives restore-failed and keeps the backup", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  const backup = readFileSync(file);
+  // As the Incus driver does when the restore runs longer than its timeout.
+  const exec = driver.exec.bind(driver);
+  driver.exec = (huskId, command, options) =>
+    command.includes("restore")
+      ? Promise.reject(
+          new JobFailure("timeout", "node ran longer than 600000 ms"),
+        )
+      : exec(huskId, command, options);
+
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "restore-failed",
+      message: "node ran longer than 600000 ms",
+    },
+  });
+  expect(readFileSync(file)).toEqual(backup);
 });
 
 test("a clone that fails in a spawn with restoreFrom does not give restore-failed", async () => {
@@ -715,12 +745,7 @@ test("delete without keepBackup removes the backup, also for a husk that is gone
 
   // A thread delete after a lifecycle delete removes the kept backup.
   await cp.sendJob("chocolate", spawn);
-  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
-  await cp.sendJob("chocolate", {
-    kind: "delete",
-    huskId: "husk-1",
-    keepBackup: true,
-  });
+  await stopAndKeepBackup(cp, "husk-1");
   expect(existsSync(file)).toBe(true);
   expect(
     await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" }),
@@ -823,6 +848,33 @@ test(".agents/resume runs as husk from the repo after the spawn steps and after 
   Bun.spawnSync(["pkill", "-f", join(repo, ".agents/resume")]);
 }, 30_000);
 
+test("an .agents/resume that does not start is logged, and the spawn and the wake succeed", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) => {
+      if (command.includes(RESUME_LOG)) throw new Error("incus exec broke");
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const log: string[] = [];
+  const { cp, wire } = await setup({ driver, log: (m) => log.push(m) });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(
+    log.filter((m) => m.startsWith(".agents/resume in husk husk-1:")),
+  ).toEqual([
+    ".agents/resume in husk husk-1: incus exec broke",
+    ".agents/resume in husk husk-1: incus exec broke",
+  ]);
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    state: "running",
+  });
+  expect(wire.invalid).toEqual([]);
+});
+
 const build = (
   baseCommit: string,
 ): Extract<Job, { kind: "build-template" }> => ({
@@ -843,7 +895,10 @@ const sha256 = (text: string) =>
  */
 function buildDriver(
   options: {
+    /** A file that differs after setup. */
     changed?: string;
+    /** A file that differs in the base VM, before setup. */
+    changedInBase?: string;
     before?: FakeDriverBefore;
     setup?: { exitCode: number; stdout: string; stderr: string };
     /** Answers the login shell that prints husk's PATH. */
@@ -865,7 +920,9 @@ function buildDriver(
         return { exitCode: 0, stdout: "", stderr: "" };
       }
       const stdout = CHECKED_FILES.map(([path, text]) => {
-        const changed = setupRan.has(huskId) && path === options.changed;
+        const changed =
+          path === options.changedInBase ||
+          (setupRan.has(huskId) && path === options.changed);
         return `${sha256(changed ? `${text}# changed\n` : text)}  ${path}\n`;
       }).join("");
       return { exitCode: 0, stdout, stderr: "" };
@@ -1005,6 +1062,25 @@ test("a setup that changes the runner unit fails the build, names the file, and 
   expect(driver.templates.size).toBe(0);
   expect(driver.calls.get("remove:build-b1")).toBe(1);
   expect(driver.husks.size).toBe(0);
+});
+
+test("a base VM whose husk file differs fails the build before the clone and setup, and names the file", async () => {
+  const path = CHECKED_FILES[0]?.[0] ?? "";
+  const driver = buildDriver({ changedInBase: path });
+  const { cp } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", build(COMMIT_A), "b1");
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: `the base VM's ${path}: it differs from the host agent's husk files`,
+    },
+  });
+  const commands = driver.execs.map((e) => e.command.join(" "));
+  expect(commands.some((c) => c.includes(project.repo))).toBe(false);
+  expect(commands.some((c) => c.includes(".agents/setup"))).toBe(false);
+  expect(driver.templates.size).toBe(0);
+  expect(driver.calls.get("remove:build-b1")).toBe(1);
 });
 
 test("a build records the PATH of husk's login shell as root, and ignores what the rc files print", async () => {
@@ -1351,7 +1427,7 @@ test("a build deletes the build VMs that an earlier build left", async () => {
 });
 
 // Dummy values only. One has many lines, as a private key does.
-const SETUP_SECRETS = [
+const SETUP_SECRETS: [EnvEntry, EnvEntry] = [
   { name: "NPM_TOKEN", value: "npm-token-not-real-0123456789" },
   { name: "DEPLOY_KEY", value: "key-line-1-not-real\nkey-line-2-not-real" },
 ];
@@ -1432,7 +1508,7 @@ test("a build gives setup the project's secrets in a root 0600 file, never in ar
 });
 
 test("setup output that prints a secret reaches the log and the job result only masked", async () => {
-  const [token, key] = SETUP_SECRETS as [EnvEntry, EnvEntry];
+  const [token, key] = SETUP_SECRETS;
   // The token ends 20 characters into the last 2000, so a cut after the
   // mask would leave its end. The key is printed one line at a time.
   const stdout = `token is ${token.value}${"o".repeat(1980)}\n`;
@@ -2277,11 +2353,15 @@ function portalDriver() {
   });
 }
 
-/** Sends one HTTP/1.1 request on a portal channel and reads until it closes. */
+/**
+ * Opens a portal channel, writes `request` on it if there is one, and reads
+ * until the channel closes.
+ */
 async function portalRequest(
   cp: FakeControlPlane,
   huskId: string,
   port: number,
+  request?: string,
 ): Promise<{ response: string; reason?: string }> {
   const channel = cp.openStream("chocolate", { kind: "portal", huskId, port });
   let response = "";
@@ -2289,9 +2369,11 @@ async function portalRequest(
   channel.onData = (data) => {
     response += text.decode(data, { stream: true });
   };
-  const reason = await new Promise<string | undefined>((resolve) => {
+  const closed = new Promise<string | undefined>((resolve) => {
     channel.onClose = resolve;
   });
+  if (request !== undefined) channel.write(new TextEncoder().encode(request));
+  const reason = await closed;
   return { response, reason };
 }
 
@@ -2329,24 +2411,13 @@ test("a portal channel carries HTTP to a server in the husk on 127.0.0.1 or ::1,
       const port = servers[index]?.port;
       if (port === undefined) throw new Error("no port");
       const opened = driver.processes.length;
-      const channel = cp.openStream("chocolate", {
-        kind: "portal",
-        huskId: "husk-1",
+      const { response, reason } = await portalRequest(
+        cp,
+        "husk-1",
         port,
-      });
-      let response = "";
-      channel.onData = (data) => {
-        response += new TextDecoder().decode(data);
-      };
-      const reason = new Promise<string | undefined>((resolve) => {
-        channel.onClose = resolve;
-      });
-      channel.write(
-        new TextEncoder().encode(
-          `GET /hello HTTP/1.1\r\nHost: portal.local\r\nConnection: close\r\n\r\n`,
-        ),
+        `GET /hello HTTP/1.1\r\nHost: portal.local\r\nConnection: close\r\n\r\n`,
       );
-      expect(await reason).toBe(
+      expect(reason).toBe(
         `The server on port ${port} in husk husk-1 closed the connection.`,
       );
       expect(response).toStartWith("HTTP/1.1 200");

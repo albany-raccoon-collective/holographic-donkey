@@ -33,11 +33,13 @@ import {
   type Transport,
 } from "@holographic-donkey/protocol";
 import {
+  errorMessage,
   type HuskDriver,
   type HuskProcess,
   type HuskTerminal,
   JobFailure,
   type TerminalSize,
+  tailText,
 } from "./driver.ts";
 import {
   cloneRepo,
@@ -51,9 +53,11 @@ import { JobStore } from "./job-store.ts";
 import {
   backupFile,
   DEFAULT_BACKUP_LIMIT_BYTES,
+  DEFAULT_STATE_DIR,
   removeBackup,
   restoreBackup,
   runResume,
+  stateBackupDir,
   writeBackup,
 } from "./lifecycle.ts";
 import {
@@ -78,7 +82,7 @@ const BUILD_LOCK = "build:";
 /** How long `hd-services ensure` may run after a spawn or a start. */
 export const SERVICES_ENSURE_TIMEOUT_MS = 120_000;
 /** The longest `hd-services watch` line the host agent reads. */
-export const SERVICES_LINE_MAX_BYTES = 256 * 1024;
+const SERVICES_LINE_MAX_BYTES = 256 * 1024;
 /** The host agent sends at most one `husk.services` per husk in this time. */
 export const SERVICES_REPORT_INTERVAL_MS = 1000;
 /**
@@ -98,6 +102,8 @@ export const TERMINAL_DOWN_REASON =
 const TERMINAL_CHECK = `test -f /etc/systemd/system/hd-terminal.service || exit 3
 tmux -L ${TERMINAL_TMUX_SOCKET} -N list-sessions >/dev/null 2>&1 || exit 4`;
 const TERMINAL_CHECK_TIMEOUT_MS = 10_000;
+/** How much of a command's error text goes into a log line. */
+const LOG_TAIL_CHARS = 500;
 /**
  * A pause for back pressure this long can end `incus exec` when it continues
  * (20 s worked and 30 s did not on orb-vms), so an exit after it is a stall.
@@ -124,7 +130,7 @@ export interface HostAgentOptions {
   driver: HuskDriver & TemplateDriver;
   /** Default: a store in memory only. */
   store?: JobStore;
-  /** Where `stop` writes backups. Default /var/lib/holographic-donkey/backups. */
+  /** Where `stop` writes backups. Default: `stateBackupDir(DEFAULT_STATE_DIR)`. */
   backupDir?: string;
   /** The size limit of one backup file. Default 100 MiB. */
   backupLimitBytes?: number;
@@ -144,10 +150,16 @@ interface TerminalChannel {
   pty?: HuskTerminal;
 }
 
+/** The answer type of each request type that `ask()` sends. */
+interface Answers {
+  "token.request": TokenAnswer;
+  "env.request": EnvAnswer;
+}
+
 /** A `token.request` or `env.request` that waits for its answer. */
 interface PendingRequest {
   message: TokenRequest | EnvRequest;
-  resolve: (answer: TokenAnswer | EnvAnswer) => void;
+  resolve: (answer: Answers[keyof Answers]) => void;
 }
 
 /**
@@ -619,16 +631,18 @@ export class HostAgent {
       if (job.restoreFrom) {
         // Only this step fails with restore-failed, so the control plane
         // can retry the restore (#132). The backup file stays.
-        restored = await restoreBackup(
-          this.driver,
-          huskId,
-          this.backupFile(job.restoreFrom),
-          // The relay does not run yet, so a fetch in the restore needs
-          // the clone's token.
-          answer.token,
-        ).catch((error) => {
+        try {
+          restored = await restoreBackup(
+            this.driver,
+            huskId,
+            this.backupFile(job.restoreFrom),
+            // The relay does not run yet, so a fetch in the restore needs
+            // the clone's token.
+            answer.token,
+          );
+        } catch (error) {
           throw new JobFailure("restore-failed", errorMessage(error));
-        });
+        }
       }
       await this.writeEnv(huskId, await this.huskEnv(huskId));
       this.startRelay(huskId);
@@ -647,7 +661,7 @@ export class HostAgent {
 
   private backupFile(huskId: string): string {
     return backupFile(
-      this.options.backupDir ?? "/var/lib/holographic-donkey/backups",
+      this.options.backupDir ?? stateBackupDir(DEFAULT_STATE_DIR),
       huskId,
     );
   }
@@ -678,10 +692,10 @@ export class HostAgent {
         { user: "husk", cwd: REPO_DIR, timeoutMs: SERVICES_ENSURE_TIMEOUT_MS },
       );
       const report = output.stdout.trim().split("\n").at(-1) ?? "";
-      if (report) this.servicesLine(huskId, report);
+      if (report) this.takeServicesReport(huskId, report);
       if (output.exitCode !== 0) {
         this.log(
-          `hd-services ensure in husk ${huskId} failed: ${tailText(output.stderr) || `exit code ${output.exitCode}`}`,
+          `hd-services ensure in husk ${huskId} failed: ${tailText(output.stderr, LOG_TAIL_CHARS) || `exit code ${output.exitCode}`}`,
         );
       }
     } catch (error) {
@@ -783,7 +797,7 @@ export class HostAgent {
     huskId: string,
     request: TokenAsk,
   ): Promise<TokenAnswer> {
-    return this.ask<TokenAnswer>((requestId) => ({
+    return this.ask((requestId) => ({
       type: "token.request",
       requestId,
       huskId,
@@ -797,7 +811,7 @@ export class HostAgent {
    * The error has the control plane's message, which never contains a value.
    */
   private async huskEnv(huskId: string): Promise<EnvEntry[]> {
-    const answer = await this.ask<EnvAnswer>((requestId) => ({
+    const answer = await this.ask((requestId) => ({
       type: "env.request",
       requestId,
       huskId,
@@ -821,23 +835,25 @@ export class HostAgent {
 
   /**
    * Sends a request now, or once the connection is back, until
-   * `tokenTimeoutMs`. `A` is the answer type of the request's message type;
-   * `answered()` resolves only a request of the answered type.
+   * `tokenTimeoutMs`. The answer has the type that `Answers` gives for the
+   * request's type.
    */
-  private ask<A extends TokenAnswer | EnvAnswer>(
-    message: (requestId: string) => TokenRequest | EnvRequest,
-  ): Promise<A> {
+  private ask<M extends TokenRequest | EnvRequest>(
+    message: (requestId: string) => M,
+  ): Promise<Answers[M["type"]]> {
     const requestId = `request-${this.nextRequestId++}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(requestId);
-        resolve(unavailable("The control plane did not answer in time.") as A);
+        resolve(unavailable("The control plane did not answer in time."));
       }, this.options.tokenTimeoutMs ?? 30_000);
       const pending: PendingRequest = {
         message: message(requestId),
         resolve: (answer) => {
           clearTimeout(timer);
-          resolve(answer as A);
+          // `answered()` resolves only a request of the answered type, so
+          // the answer is of this request's type.
+          resolve(answer as Answers[M["type"]]);
         },
       };
       this.pendingRequests.set(requestId, pending);
@@ -846,10 +862,10 @@ export class HostAgent {
   }
 
   /** Resolves the pending request with this ID if it is of the answered type. */
-  private answered(
-    type: PendingRequest["message"]["type"],
+  private answered<T extends keyof Answers>(
+    type: T,
     requestId: string,
-    answer: TokenAnswer | EnvAnswer,
+    answer: Answers[T],
   ): void {
     const pending = this.pendingRequests.get(requestId);
     if (pending?.message.type !== type) return;
@@ -941,13 +957,11 @@ export class HostAgent {
           const line = buffered.slice(0, end);
           buffered = buffered.slice(end + 1);
           if (skipping) skipping = false;
-          else if (line) this.servicesLine(huskId, line);
+          else if (line) this.takeServicesReport(huskId, line);
         }
         if (Buffer.byteLength(buffered) > SERVICES_LINE_MAX_BYTES) {
           if (!skipping) {
-            this.log(
-              `dropped a services report over ${SERVICES_LINE_MAX_BYTES} bytes from husk ${huskId}`,
-            );
+            this.logLongReport(huskId);
           }
           skipping = true;
           buffered = "";
@@ -960,12 +974,16 @@ export class HostAgent {
     }
   }
 
+  private logLongReport(huskId: string): void {
+    this.log(
+      `dropped a services report over ${SERVICES_LINE_MAX_BYTES} bytes from husk ${huskId}`,
+    );
+  }
+
   /** Checks one report line, keeps it as the husk's latest, and sends it. */
-  private servicesLine(huskId: string, line: string): void {
+  private takeServicesReport(huskId: string, line: string): void {
     if (Buffer.byteLength(line) > SERVICES_LINE_MAX_BYTES) {
-      this.log(
-        `dropped a services report over ${SERVICES_LINE_MAX_BYTES} bytes from husk ${huskId}`,
-      );
+      this.logLongReport(huskId);
       return;
     }
     let report: ServicesReport;
@@ -975,7 +993,7 @@ export class HostAgent {
       report = parsed.data;
     } catch (error) {
       this.log(
-        `dropped a bad services report from husk ${huskId}: ${tailText(errorMessage(error))}`,
+        `dropped a bad services report from husk ${huskId}: ${tailText(errorMessage(error), LOG_TAIL_CHARS)}`,
       );
       return;
     }
@@ -1330,14 +1348,4 @@ function unavailable(message: string): {
   error: { code: "unavailable"; message: string };
 } {
   return { ok: false, error: { code: "unavailable", message } };
-}
-
-/** The end of a text, for the log. */
-function tailText(text: string): string {
-  const trimmed = text.trim();
-  return trimmed.length > 500 ? `...${trimmed.slice(-500)}` : trimmed;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

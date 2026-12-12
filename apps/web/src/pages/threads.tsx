@@ -16,6 +16,7 @@ import {
   type User,
 } from "../api.ts";
 import { Link, navigate } from "../router.tsx";
+import { ServicesPanel } from "../thread/ServicesPanel.tsx";
 import { TerminalTab } from "../thread/TerminalTab.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
@@ -274,6 +275,7 @@ export function ThreadView({
       {terminalShown && <TerminalTab threadId={thread.id} />}
       <SharePanel thread={thread} me={me} />
       <PortalsPanel threadId={thread.id} members={thread.members} me={me} />
+      <ServicesPanel services={stream.services} />
       {stream.closedReason && (
         <p className="error" role="alert">
           {stream.closedReason}

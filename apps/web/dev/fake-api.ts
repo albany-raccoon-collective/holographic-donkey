@@ -5,9 +5,12 @@ import {
   HUSK_DELETED_REASON,
   isReservedEnvName,
   recordedAgentEvents,
+  type ServicesReport,
+  servicesReportExamples,
   streamJsonExamples,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
+import type { ServicesView } from "../src/api.ts";
 import {
   createFakeTerminals,
   parseTerminalSize,
@@ -112,6 +115,8 @@ type FakeThread = {
   createdAt: string;
   updatedAt: string;
   events: { seq: number; event: AgentEvent }[];
+  /** The husk's latest services report (#79 D8). Absent means none yet. */
+  services?: ServicesView | null;
 };
 type FakeProject = {
   id: string;
@@ -199,6 +204,10 @@ const REPOS = [
 ];
 
 const iso = (ms = Date.now()) => new Date(ms).toISOString();
+const servicesView = (report: ServicesReport): ServicesView => ({
+  ...report,
+  updatedAt: iso(Date.now() - 60 * 1000),
+});
 const randomHex = (length: number) =>
   Array.from(crypto.getRandomValues(new Uint8Array(length / 2)), (b) =>
     b.toString(16).padStart(2, "0"),
@@ -458,6 +467,7 @@ export function createFakeApi({
     createdAt: iso(Date.now() - 2 * DAY),
     updatedAt: iso(Date.now() - DAY),
     events: recordedAgentEvents.map((event, i) => ({ seq: i + 1, event })),
+    services: servicesView(servicesReportExamples.everyState),
   });
   portals.set("thread-1", [
     { port: 5173, createdBy: "user-alice", createdAt: iso(Date.now() - DAY) },
@@ -508,11 +518,13 @@ export function createFakeApi({
     restored: null,
   });
   // A new husk that could not restore the old one, after two turns ran.
-  seedThread("thread-5", "Speed up the tests", 10 * MIN, {
-    state: "running",
-    lastUsedAt: Date.now() - 10 * MIN,
-    restored: false,
-  });
+  seedThread(
+    "thread-5",
+    "Speed up the tests",
+    10 * MIN,
+    { state: "running", lastUsedAt: Date.now() - 10 * MIN, restored: false },
+    { services: servicesView(servicesReportExamples.configError) },
+  );
   seedTurn(
     "turn-5a",
     "user-alice",
@@ -542,7 +554,11 @@ export function createFakeApi({
     "Bob's long refactor",
     2 * MIN,
     { state: "running", lastUsedAt: Date.now() - 2 * MIN, restored: null },
-    { memberIds: ["user-alice", "user-bob"], activeTurnId: "turn-6" },
+    {
+      memberIds: ["user-alice", "user-bob"],
+      activeTurnId: "turn-6",
+      services: servicesView(servicesReportExamples.none),
+    },
   );
   seedTurn(
     "turn-6",
@@ -1909,6 +1925,11 @@ export function createFakeApi({
     all.splice(at, 1);
     return json(204, null);
   });
+  route("GET", "/api/threads/:id/services", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    return json(200, { services: thread.services ?? null });
+  });
   route("GET", "/api/threads/:id/turns", active, (c) => {
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();
@@ -2174,6 +2195,8 @@ export function createFakeApi({
         if (seq > ws.data.afterSeq)
           send(ws, { type: "agent-event", seq, event });
       }
+      // As the real server does, after the stored events (#79 D8).
+      send(ws, { type: "services", services: thread?.services ?? null });
     },
     close(ws) {
       sockets.delete(ws);

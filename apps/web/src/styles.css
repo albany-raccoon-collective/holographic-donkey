@@ -774,3 +774,62 @@ button.link:hover:not(:disabled) {
 .cap-input {
   width: 6em;
 }
+
+/* Services (#79) */
+
+.services table {
+  margin-top: 0;
+}
+
+.services td {
+  vertical-align: top;
+}
+
+.service-state {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.service-ready {
+  color: var(--ok);
+}
+
+.service-starting {
+  color: var(--accent);
+}
+
+.service-stopped {
+  color: var(--muted);
+}
+
+.service-unhealthy {
+  color: var(--warn);
+}
+
+.service-failed {
+  color: var(--bad);
+}
+
+.service-message {
+  overflow-wrap: anywhere;
+}
+
+.services-config-error p {
+  margin: 0 0 6px;
+  color: var(--bad);
+}
+
+.services-config-error pre {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #fff5f5;
+  color: var(--bad);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.services > p:last-child {
+  margin: 8px 0 0;
+}

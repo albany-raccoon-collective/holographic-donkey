@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JobFailure } from "./driver.ts";
-import { IncusDriver, vmName } from "./incus.ts";
+import { IncusDriver, reclaimWaitMs, vmName } from "./incus.ts";
 
 // IncusDriver against a stub `incus` that logs its arguments and answers
 // `incus query` with fixed JSON. The real Incus test is incus.test.ts.
@@ -360,5 +360,54 @@ esac
     );
     expect(calls.includes(" start ")).toBe(false);
     expect(calls.includes("config unset")).toBe(false);
+  }
+});
+
+test("the reclaim waits 5 s for each GiB of limits.memory, at most 20 s", () => {
+  expect(reclaimWaitMs("4096MiB")).toBe(20_000);
+  expect(reclaimWaitMs("2GiB")).toBe(10_000);
+  expect(reclaimWaitMs("1024MiB")).toBe(5_000);
+  // MB and GB are powers of 1000, so 1 GB is less than 1 GiB.
+  expect(reclaimWaitMs("1GB")).toBe(4657);
+  expect(reclaimWaitMs("8GiB")).toBe(20_000);
+  expect(reclaimWaitMs(String(512 * MiB))).toBe(2500);
+  expect(reclaimWaitMs("50%")).toBe(20_000);
+  expect(reclaimWaitMs(undefined)).toBe(20_000);
+});
+
+test("a reclaim drops the guest's cache as root, waits, and throws if the drop fails", async () => {
+  const name = vmName("husk-1");
+  for (const exit of [0, 1]) {
+    const path = join(dir, `incus-reclaim-${exit}`);
+    writeFileSync(
+      path,
+      `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/${name}"*) echo '{"name":"${name}","status":"Running","config":{"limits.memory":"200MiB"}}' ;;
+  *" exec "*) echo 'drop broke' >&2; exit ${exit} ;;
+esac
+`,
+    );
+    chmodSync(path, 0o755);
+    writeFileSync(log, "");
+    const driver = new IncusDriver({ project: "p", incus: path });
+    const started = Date.now();
+    const error = await driver.reclaim("husk-1").catch((e) => e);
+    const calls = readFileSync(log, "utf8");
+    expect(calls).toContain(
+      `--project p exec -T -- ${name} -- sh -c sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory`,
+    );
+    // Root: no --user flag.
+    expect(calls.includes("--user")).toBe(false);
+    expect(calls.includes(" pause ")).toBe(false);
+    if (exit === 0) {
+      expect(error).toBeUndefined();
+      // 200 MiB is about 0.98 s of wait.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(970);
+    } else {
+      expect(error.message).toContain("drop broke");
+      expect(Date.now() - started).toBeLessThan(900);
+    }
   }
 });

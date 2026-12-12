@@ -211,6 +211,11 @@ export class FakeHostAgent {
    * channel closes. A resize for any other channel changes nothing.
    */
   readonly terminalSizes = new Map<number, { cols: number; rows: number }>();
+  /**
+   * The `deletedProjectIds` of each `templates.prune` received, oldest
+   * first. The fake only records them; it deletes no template.
+   */
+  readonly templatePrunes: string[][] = [];
   private transport?: Transport;
   private readonly running = new Map<string, JobMessage>();
   private readonly results = new Map<string, JobResult>();
@@ -374,6 +379,9 @@ export class FakeHostAgent {
           const { cols, rows } = message;
           this.terminalSizes.set(message.channelId, { cols, rows });
         }
+        return;
+      case "templates.prune":
+        this.templatePrunes.push(message.deletedProjectIds);
         return;
       case "heartbeat":
         return;
@@ -720,6 +728,14 @@ export class FakeControlPlane {
       cols,
       rows,
     });
+  }
+
+  /**
+   * Sends `templates.prune` with these deleted project IDs. The fake never
+   * sends it on its own, not even after `register.accepted`.
+   */
+  pruneTemplates(hostId: string, deletedProjectIds: string[]): void {
+    this.send(hostId, { type: "templates.prune", deletedProjectIds });
   }
 
   private send(hostId: string, message: ControlPlaneMessage): void {

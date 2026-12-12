@@ -612,6 +612,22 @@ test("the host agent keeps the last terminal.resize of a terminal channel, and i
   expect(host.terminalSizes.size).toBe(0);
 });
 
+test("the control plane sends templates.prune, and the host agent records each list, empty ones too", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await settle();
+  expect(host.templatePrunes).toEqual([]);
+
+  const deleted = [crypto.randomUUID(), crypto.randomUUID()];
+  cp.pruneTemplates("chocolate", deleted);
+  cp.pruneTemplates("chocolate", []);
+  cp.pruneTemplates("chocolate", deleted);
+  await settle();
+
+  expect(host.templatePrunes).toEqual([deleted, [], deleted]);
+});
+
 test("the host agent closes a terminal channel with a reason, and the control plane gets it", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();

@@ -475,8 +475,9 @@ ensure_networks() {
   ensure_acl hd-husks "$deploy/husks-acl.yaml"
   ensure_bridge hdctl0 "$net.0" allow hd-control
   ensure_bridge hdhusk0 "$net.1" reject hd-husks
-  local before=$changes HD_HUSK_GATEWAY=$net.1.1
-  put_text "$(render "$deploy/husk-input.nft" HD_HUSK_GATEWAY)" /etc/hd-husk-input.nft 0644
+  local before=$changes HD_HUSK_GATEWAY=$net.1.1 rules
+  rules=$(render "$deploy/husk-input.nft" HD_HUSK_GATEWAY) || die "cannot read $deploy/husk-input.nft."
+  put_text "$rules" /etc/hd-husk-input.nft 0644
   if ((changes > before)); then systemctl restart hd-husk-input.service 2>/dev/null || true; fi
   put_unit hd-husk-input.service "$deploy/hd-husk-input.service"
   # After the bridges, so the API can listen on the address of hdctl0.
@@ -776,9 +777,16 @@ restart_host_agent() {
   fi
 }
 
-# Runs env_set on host-agent.env in hd-host.
+# Runs env_set on host-agent.env in hd-host. Returns 0 if it changed the
+# file, and 1 if not. Stops if env_set or incus exec fails.
 host_env_set() {
-  in_host bash -c "$(declare -f env_set); env_set \"\$@\"" _ "$host_env" "$@"
+  local out
+  out=$(in_host bash -c "$(declare -f env_set); env_set \"\$@\"; echo \"status=\$?\"" _ "$host_env" "$@") || true
+  case "$out" in
+  status=0) return 0 ;;
+  status=1) return 1 ;;
+  esac
+  die "hd-host: the change of $* in $host_env failed. ${out#status=2}"
 }
 
 # build-husk-base.sh gives HD_PORTAL_HOST_SUFFIX to husk/build-base.sh, so
@@ -1076,7 +1084,7 @@ portal_settings() {
   portal_domain_ok "$portal_domain" ||
     die "--portal-domain must be local or a lowercase domain name, such as husks.example.lan, not '$portal_domain'."
   local shared
-  if [[ $(portal_mode "$portal_domain") == dns && -n $web_host ]] && shared=$(last_two_labels "$web_host") &&
+  if [[ $(portal_mode "$portal_domain") == dns && -n $web_host ]] && shared=$(last_two_labels "${web_host%.}") &&
     [[ $(last_two_labels "$portal_domain") == "$shared" ]]; then
     die "the portal domain $portal_domain and the web host $web_host are both in $shared. The server refuses portals on the registrable domain of the web host. Give a --portal-domain on another domain, such as husks.example-portals.lan."
   fi

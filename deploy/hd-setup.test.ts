@@ -240,9 +240,8 @@ test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
 
 // Runs backup_limit_ok, ensure_backup_limit, and restart_host_agent as
 // install does, on a stub host-agent.env, with in_host running the command
-// here and recording each restart of hd-host-agent. With newToken, the token
-// step of a first install has asked for a restart.
-function backupLimit(flag: string, newToken = false) {
+// here and recording each restart of hd-host-agent.
+function backupLimit(flag: string) {
   const body = `
 set -euo pipefail
 . ${hdSetup}
@@ -252,7 +251,7 @@ in_host() {
     if [[ $2 == restart ]]; then echo "$*" >>${dir}/restarts; fi
   else "$@"; fi
 }
-changes=0 backup_limit_mib='${flag}' restart_agent=${newToken ? 1 : 0}
+changes=0 backup_limit_mib='${flag}' restart_agent=0
 backup_limit_ok
 ensure_backup_limit
 restart_host_agent
@@ -317,11 +316,59 @@ test("--backup-limit-mib adds the setting on a new line when host-agent.env has 
   );
 });
 
-test("a first install with --backup-limit-mib restarts the host agent one time", () => {
+// Runs ensure_host_agent with stubs for Incus, openssl, and the control
+// plane. hd-host has a host token if `token` is true. Each restart of
+// hd-host-agent records the HD_BACKUP_LIMIT_MIB line at that time, so the
+// test sees whether the restart came after the write.
+function hostAgent(token: boolean, flag: string) {
   writeFileSync(join(dir, "host-agent.env"), ENV);
-  const r = backupLimit("250", true);
-  expect(r.code).toBe(0);
-  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+  writeFileSync(join(dir, "ca.crt"), "ca\n");
+  return bash(`
+. ${hdSetup}
+state=${dir}/setup-state host_env=${dir}/host-agent.env ca_file=${dir}/ca.crt
+role=control host_id=chocolate portal_domain=local api_url=https://10.77.0.1:8443
+repo_url=https://example.invalid/repo.git branch=main
+changes=0 backup_limit_mib='${flag}'
+install_app() { :; }
+sync_host_file() { :; }
+exists() { :; }
+openssl() { echo "sha256 Fingerprint=AB:CD"; }
+in_ctl() { if [[ $1 == runuser ]]; then echo 0; else echo hdh_test-token-not-real; fi; }
+in_host() {
+  case "$1 $2" in
+  "systemctl restart") echo "restart $(grep BACKUP "$host_env")" >>${dir}/restarts ;;
+  "systemctl is-active") ;;
+  "test -s") ${token ? ":" : "false"} ;;
+  "test -f") false ;;
+  "bash -c") "$@" ;;
+  "cat "*) echo crt ;;
+  "sh -c") cat >/dev/null ;;
+  *) ;;
+  esac
+}
+ensure_host_agent
+`);
+}
+
+test.each([
+  [false, "250", "restart HD_BACKUP_LIMIT_MIB=250\n"],
+  [false, "", "restart HD_BACKUP_LIMIT_MIB=100\n"],
+  [true, "250", "restart HD_BACKUP_LIMIT_MIB=250\n"],
+  [true, "", ""],
+])(
+  "ensure_host_agent with a token %p and --backup-limit-mib %p restarts the host agent at most one time, after the write",
+  (token, flag, expected) => {
+    const r = hostAgent(token, flag);
+    expect(r.code).toBe(0);
+    expect(restarts()).toBe(expected);
+  },
+);
+
+test("ensure_backup_limit stops when hd-host cannot write host-agent.env", () => {
+  const r = backupLimit("250");
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("hd-host: the change of HD_BACKUP_LIMIT_MIB=250 in");
+  expect(restarts()).toBe("");
 });
 
 test("--backup-limit-mib refuses 0, 1025, and a value that is not a number, and changes nothing", () => {
@@ -335,6 +382,28 @@ test("--backup-limit-mib refuses 0, 1025, and a value that is not a number, and 
   }
   expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(ENV);
   expect(restarts()).toBe("");
+});
+
+test("ensure_networks stops before it writes the husk rules if husk-input.nft cannot be read", () => {
+  const r = Bun.spawnSync(
+    [
+      "bash",
+      "-c",
+      `set -euo pipefail
+. ${hdSetup}
+deploy=${dir} net=10.77 changes=0 state=${dir}/setup-state
+control_ip=10.77.0.10 lan_subnet=192.168.1.0/24 remote_hosts=0
+ip() { :; }; ensure_acl() { :; }; ensure_bridge() { :; }; ensure_api() { :; }
+put_unit() { :; }; put_text() { echo "wrote $2"; }
+ensure_networks`,
+    ],
+    { env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
+  );
+  expect(r.exitCode).toBe(1);
+  expect(r.stderr.toString()).toContain(
+    `hd-setup: cannot read ${dir}/husk-input.nft.`,
+  );
+  expect(r.stdout.toString()).not.toContain("wrote");
 });
 
 // --- Portals (#160) ---------------------------------------------------------
@@ -677,6 +746,7 @@ test.each([
   ["hd.example.lan", "husks.example.lan", false],
   ["hd.example.lan", "example.lan", false],
   ["a.hd.example.lan", "p.example.lan", false],
+  ["hd.example.lan.", "husks.example.lan", false],
   ["hd.example.lan", "husks.example-portals.lan", true],
   ["hd.example.lan", "example.lan.other", true],
   ["hd-chocolate.local", "husks.example.lan", true],

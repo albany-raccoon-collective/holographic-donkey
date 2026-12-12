@@ -19,6 +19,7 @@ import { Link, navigate } from "../router.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
 import { TerminalTab } from "../thread/TerminalTab.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
+import { useFollowLatest } from "../thread/useFollowLatest.ts";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 import { PortalsPanel } from "./portals.tsx";
@@ -209,6 +210,7 @@ export function ThreadView({
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
   const [terminalShown, setTerminalShown] = useState(false);
+  const { following, jumpToLatest } = useFollowLatest(terminalShown);
   const [deleteShown, setDeleteShown] = useState(false);
   // A thread loaded again after Start fresh. `streamThreadBefore` is the
   // stream's thread at the reload, so a later `thread` frame wins.
@@ -365,6 +367,15 @@ export function ThreadView({
       )}
       <ErrorText error={action.error} />
       <div className="composer">
+        {!following && (
+          <button
+            type="button"
+            className="small jump-latest"
+            onClick={jumpToLatest}
+          >
+            Jump to latest
+          </button>
+        )}
         {active && active.status === "running" && (
           <div className="row running-bar">
             <span className="grow">
@@ -402,7 +413,11 @@ export function ThreadView({
             husk gets them back. Send a message to keep the husk.
           </p>
         )}
-        <ReplyBox threadId={thread.id} busy={Boolean(thread.activeTurnId)} />
+        <ReplyBox
+          threadId={thread.id}
+          busy={Boolean(thread.activeTurnId)}
+          onSent={jumpToLatest}
+        />
       </div>
     </div>
   );
@@ -577,7 +592,15 @@ async function cancel(threadId: string, turnId: string) {
   );
 }
 
-function ReplyBox({ threadId, busy }: { threadId: string; busy: boolean }) {
+function ReplyBox({
+  threadId,
+  busy,
+  onSent,
+}: {
+  threadId: string;
+  busy: boolean;
+  onSent: () => void;
+}) {
   const [text, setText] = useState("");
   // One turn ID per message, kept across retries so a resend starts nothing new.
   const turnId = useRef<string | null>(null);
@@ -610,8 +633,9 @@ function ReplyBox({ threadId, busy }: { threadId: string; busy: boolean }) {
       }
       turnId.current = null;
       setText("");
+      onSent();
     });
-  }, [text, threadId, action]);
+  }, [text, threadId, action, onSent]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {

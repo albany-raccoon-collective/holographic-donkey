@@ -333,8 +333,16 @@ The audit log records `terminal.opened` and `terminal.closed` for each socket, w
 A portal opens a web server in the thread's husk, such as a dev server, at `https://<thread id>-p<port>.<PORTAL_DOMAIN>/` (#78). With `PORTAL_DOMAIN=local` (mDNS mode), the name is `<thread id>-p<port>.local`. Every member of the thread can register, delete, and open its portals. A thread has at most 16 portals.
 
 ```ts
-type Portal = { port: number; url: string; createdBy: string; createdAt: string }; // createdBy is a user ID
+type Portal = {
+  port: number;
+  url: string;
+  title: string | null;     // the title of the service on the port, from the husk; show it as text
+  createdBy: string | null; // a user ID, or null when a service registered the port
+  createdAt: string;
+};
 ```
+
+**Portals from services (#161).** When the latest services report of the thread's husk has a service with a `portal` entry and a `port`, the server registers that port, with the service's `portal.title` as `title`. A port that is registered already keeps its `createdBy` and takes the service's title. Above 16 portals, the server does not add the port, and it logs a warning with the service name and the port. A deleted portal comes back with the next report that has the service. The server builds every portal URL; a report carries none.
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
@@ -351,7 +359,7 @@ type Portal = { port: number; url: string; createdBy: string; createdAt: string 
 
 On each portal request, the portal session, its web session, the membership, and the portal must still be valid. Logout, a session revoke, a member removal, a portal delete, and a thread delete take effect on the next request. The server removes `__Host-hd_portal` from the `Cookie` header and from the husk's `Set-Cookie` headers, so the husk never sees it. Paths that start with `/__hd/` never go to the husk. A request with `Sec-Fetch-Site: same-site` gets 403: only another portal sends it.
 
-**Husk state.** A request to a running husk counts as an interaction, as a message does. A page load (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-Dest`) wakes a paused or stopped husk. For a thread with no husk, a page load starts one and shows a "Starting a husk now…" page that loads again every 2 seconds. The start counts against the cap of the member who loaded the page; at the cap, while no host has room, or while the setup template builds, the page says why it waits. A WebSocket upgrade or another subresource request never starts or wakes a husk: it gets 503. If nothing in the husk answers on the port, the page is a 502.
+**Husk state.** A request to a running husk counts as an interaction, as a message does. A page load (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-Dest`) wakes a paused or stopped husk. For a thread with no husk, a page load starts one and shows a "Starting a husk now…" page that loads again every 2 seconds. The start counts against the cap of the member who loaded the page; at the cap, while no host has room, or while the setup template builds, the page says why it waits. A WebSocket upgrade or another subresource request never starts or wakes a husk: it gets 503. If nothing in the husk answers on the port, the page is a 502. If the husk's latest services report has a service on that port, the page shows the service's name, state, and message in place of the plain 502. For a `starting` service, the page is a 503 that loads again every 2 seconds.
 
 ## The husk listener is separate
 

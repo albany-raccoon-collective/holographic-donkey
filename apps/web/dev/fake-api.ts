@@ -117,6 +117,12 @@ type FakeThread = {
   events: { seq: number; event: AgentEvent }[];
   /** The husk's latest services report (#79 D8). Absent means none yet. */
   services?: ServicesView | null;
+  /** Set while a failed restore blocks the thread (#132). */
+  restoreFailed?: { message: string; at: string } | null;
+  /** Lines the server posted in the thread, oldest first. */
+  notices?: { message: string; at: string }[];
+  /** True: the next Start fresh fails as if the backup's host is offline. */
+  backupHostOffline?: boolean;
 };
 type FakeProject = {
   id: string;
@@ -173,6 +179,9 @@ type Route = {
 };
 
 const DAY = 24 * 60 * 60 * 1000;
+/** The server's `failed` reason for a turn on a blocked thread (#132). */
+const restoreFailedReason = (message: string) =>
+  `The husk could not restore the thread's saved work (${message}). A thread member can choose Start fresh to continue without it.`;
 /** The most secrets in one scope (#80 D7). */
 const MAX_SECRETS = 100;
 /** The key of a secrets scope in the fake's store. */
@@ -604,6 +613,54 @@ export function createFakeApi({
       waiting: "room",
     },
   );
+  // A failed restore blocks this thread (#132). The first Start fresh fails
+  // as if the backup's host is offline; the next one works.
+  const restoreError =
+    "git bundle unbundle: fatal: bad object 3f2a9c1e8d7b6a5f4e3d2c1b0a9f8e7d6c5b4a39";
+  seedThread(
+    "thread-9",
+    "Port the parser to Rust",
+    6 * MIN,
+    { state: "deleted", lastUsedAt: Date.now() - 6 * MIN, restored: null },
+    {
+      restoreFailed: { message: restoreError, at: iso(Date.now() - 6 * MIN) },
+      backupHostOffline: true,
+      // The turn failed before a husk started, so it has no turn.started.
+      events: [
+        {
+          seq: 1,
+          event: {
+            type: "turn.ended",
+            turnId: "turn-9b",
+            outcome: {
+              status: "failed",
+              reason: restoreFailedReason(restoreError),
+            },
+          },
+        },
+      ],
+    },
+  );
+  seedTurn(
+    "turn-9a",
+    "user-alice",
+    "Write the tokenizer first.",
+    "completed",
+    success,
+    { threadId: "thread-9", at: Date.now() - 2 * DAY },
+  );
+  seedTurn(
+    "turn-9b",
+    "user-alice",
+    "Now port the expression parser.",
+    "failed",
+    noUsage(),
+    {
+      threadId: "thread-9",
+      at: Date.now() - 6 * MIN,
+      reason: restoreFailedReason(restoreError),
+    },
+  );
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -641,6 +698,8 @@ export function createFakeApi({
       restored: t.husk.restored,
     },
     activeTurnId: t.activeTurnId,
+    restoreFailed: t.restoreFailed ?? null,
+    notices: (t.notices ?? []).slice(-50),
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
   });
@@ -1972,6 +2031,15 @@ export function createFakeApi({
       usage: noUsage(),
     };
     turns.set(turnId, turn);
+    // A blocked thread fails each new turn at once and starts no husk.
+    if (thread.restoreFailed) {
+      broadcast(thread, { type: "turn", turn });
+      finish(thread, turn, {
+        status: "failed",
+        reason: restoreFailedReason(thread.restoreFailed.message),
+      });
+      return json(202, { turn });
+    }
     // A message is an interaction, and wakes a paused or stopped husk.
     if (thread.husk === null) {
       thread.husk = {
@@ -2003,6 +2071,36 @@ export function createFakeApi({
       return fail(409, "turn-ended", "Turn ended.");
     }
     return json(202, { turn });
+  });
+  route("POST", "/api/threads/:id/start-fresh", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (!thread.restoreFailed) {
+      return fail(
+        409,
+        "not-blocked",
+        "This thread has no failed restore to start fresh from.",
+      );
+    }
+    if (thread.backupHostOffline) {
+      // The host comes back before the next try.
+      thread.backupHostOffline = false;
+      return fail(
+        502,
+        "backup-delete-failed",
+        "The host did not delete the saved work. Nothing changed. Try again later.",
+      );
+    }
+    thread.restoreFailed = null;
+    thread.notices = [
+      ...(thread.notices ?? []),
+      {
+        message: `${c.me().user.username} chose Start fresh. The saved work of the last husk is deleted. The next turn starts a new husk and a new Claude Code session.`,
+        at: iso(),
+      },
+    ];
+    touch(thread);
+    return json(204, null);
   });
   route("GET", "/api/threads/:id/events", active, (c) => {
     const thread = memberThread(c, c.params[0]);

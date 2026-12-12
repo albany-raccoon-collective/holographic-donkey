@@ -245,6 +245,19 @@ preflight() {
   save_setting ROLE "$1"
 }
 
+# Incus 7.6 and later turn on free-page reporting for each VM, so a husk
+# gives the memory that its guest frees back to the host (#156). Husks work
+# without it, so an older Incus gets a warning, not a stop.
+warn_old_incus() {
+  local version=$1 major minor
+  IFS=. read -r major minor _ <<<"$version"
+  minor=${minor:-0}
+  [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ ]] || return 0
+  if ((major < 7 || (major == 7 && minor < 6))); then
+    say "Warning: Incus $version does not give the freed memory of husk VMs back to the host. Update Incus to 7.6 or later."
+  fi
+}
+
 ensure_incus() {
   step "Incus"
   local tool
@@ -262,7 +275,10 @@ ensure_incus() {
     change "installed Incus"
   fi
   wait_for 30 incus info || die "the Incus daemon does not answer."
-  say "Incus $(incus version | sed -n 's/^Server version: //p')"
+  local version
+  version=$(incus version | sed -n 's/^Server version: //p')
+  say "Incus $version"
+  warn_old_incus "$version"
 
   pool=$(setting POOL)
   if [[ -z $pool ]]; then

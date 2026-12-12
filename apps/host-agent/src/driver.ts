@@ -66,6 +66,13 @@ export interface HuskDriver {
   capacity(): Promise<Capacity>;
   /** Copies `template`, starts the copy, and resolves once it runs commands. */
   spawn(huskId: string, template: string, size: HuskSize): Promise<void>;
+  /**
+   * Gives the guest's free memory back to the host before a pause (#156):
+   * drops the guest's page cache, compacts its memory, and waits while the
+   * guest reports the free pages through the balloon device. Best effort:
+   * the caller logs a failure and pauses all the same.
+   */
+  reclaim(huskId: string): Promise<void>;
   pause(huskId: string): Promise<void>;
   /** Resumes a paused husk or starts a stopped one, and resolves once it runs commands. */
   wake(huskId: string): Promise<void>;

@@ -43,6 +43,29 @@ const QUOTA_ERROR = /Reached maximum aggregate value/;
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
 const BOOT_TIMEOUT_MS = 120_000;
+/** Drops the guest's page cache and compacts its memory, so the guest can report it free (#156). */
+const RECLAIM_SCRIPT =
+  "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory";
+const RECLAIM_TIMEOUT_MS = 30_000;
+/** The guest reports about 0.25 GiB each second (#156), so wait 5 s for each GiB. */
+const RECLAIM_MS_PER_GIB = 5_000;
+const RECLAIM_MAX_WAIT_MS = 20_000;
+
+/**
+ * How long to wait after the drop for the guest to report its free pages:
+ * 5 s for each GiB of `limits.memory`, at most 20 s. A limit in percent or
+ * one that is missing gets the most.
+ */
+export function reclaimWaitMs(memoryLimit: string | undefined): number {
+  const match = /^([0-9]+(?:\.[0-9]+)?)([kMGTPE]?)(i?)B?$/.exec(
+    memoryLimit ?? "",
+  );
+  if (!match) return RECLAIM_MAX_WAIT_MS;
+  const power = " kMGTPE".indexOf(match[2] || " ");
+  const bytes = Number(match[1]) * (match[3] ? 1024 : 1000) ** power;
+  const ms = Math.ceil((bytes / 1024 ** 3) * RECLAIM_MS_PER_GIB);
+  return Math.min(RECLAIM_MAX_WAIT_MS, ms);
+}
 
 /**
  * Incus's rule for an instance name: letters, digits, and hyphens, starting
@@ -295,6 +318,21 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     }
     await this.run(["start", "--", name]);
     await this.waitForAgent(name);
+  }
+
+  async reclaim(huskId: string): Promise<void> {
+    const { config } = await this.existing(huskId);
+    const { exitCode, stderr } = await this.exec(
+      huskId,
+      ["sh", "-c", RECLAIM_SCRIPT],
+      { user: "root", timeoutMs: RECLAIM_TIMEOUT_MS },
+    );
+    if (exitCode !== 0) {
+      throw new Error(
+        `the cache drop exited with code ${exitCode}: ${stderr.trim()}`,
+      );
+    }
+    await Bun.sleep(reclaimWaitMs(config["limits.memory"]));
   }
 
   async pause(huskId: string): Promise<void> {

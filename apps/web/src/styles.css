@@ -746,6 +746,33 @@ button.link:hover:not(:disabled) {
   background: #fff8ec;
 }
 
+.husk-callout.failed {
+  border-color: var(--bad);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.husk-callout p {
+  margin: 0;
+}
+
+.restore-error {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 6em;
+  overflow-y: auto;
+}
+
+.thread-notice {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--border);
+  font-size: 14px;
+}
+
 .template {
   margin-top: 8px;
   font-size: 14px;

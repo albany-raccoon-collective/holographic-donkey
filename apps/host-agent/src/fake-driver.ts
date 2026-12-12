@@ -104,7 +104,7 @@ export interface FakeDriverOptions {
   /** Starts a long-lived process. Default: a FakeProcess the test drives. */
   open?: (huskId: string, command: string[]) => HuskProcess;
   /**
-   * Runs before each spawn, pause, wake, stop, remove, startBuild,
+   * Runs before each spawn, reclaim, pause, wake, stop, remove, startBuild,
    * saveTemplate, or deleteTemplate; throw to fail it, or wait to slow it.
    */
   before?: (action: string, huskId: string) => void | Promise<void>;
@@ -174,6 +174,11 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
   async spawn(huskId: string, template: string, size: HuskSize): Promise<void> {
     await this.action("spawn", huskId);
     this.husks.set(huskId, { state: "running", template, size });
+  }
+
+  async reclaim(huskId: string): Promise<void> {
+    this.husk(huskId);
+    await this.action("reclaim", huskId);
   }
 
   async pause(huskId: string): Promise<void> {

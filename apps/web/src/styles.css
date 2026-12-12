@@ -666,6 +666,12 @@ tr.total td {
   overflow-wrap: anywhere;
 }
 
+/* A title from a husk can have no spaces. */
+.portal-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .turn-queued {
   border-style: dashed;
   margin-top: 16px;

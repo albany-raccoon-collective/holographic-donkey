@@ -202,22 +202,34 @@ describe("project template", () => {
     expect(() => button(page, "Rebuild")).toThrow();
   });
 
-  test("the owner re-points the project, and a refused re-point shows the server's message", async () => {
+  test("the owner re-points the project, and a refused re-point says why", async () => {
     const page = await openProjects(me.id);
     const input = page.querySelector(
       'input[placeholder="owner/name"]',
     ) as HTMLInputElement;
-    // The UI has its own text for this code, but a re-point shows the server's.
-    const message =
-      "Your GitHub connection cannot reach this repo through the app.";
-    net.answer("PATCH /api/projects/proj-1", {
-      status: 403,
-      body: { error: { code: "repo-not-reachable", message } },
-    });
-    await step(() => typeInto(input, "owner/other"));
-    await step(() => button(page, "Re-point").click());
-    await settle();
-    expect(page.querySelector('[role="alert"]')?.textContent).toBe(message);
+    const refuse = async (code: string, message: string) => {
+      net.answer("PATCH /api/projects/proj-1", {
+        status: code === "repo-mismatch" ? 409 : 403,
+        body: { error: { code, message } },
+      });
+      await step(() => typeInto(input, "owner/other"));
+      await step(() => button(page, "Re-point").click());
+      await settle();
+      return page.querySelector('[role="alert"]')?.textContent;
+    };
+    // The server's message names both repos.
+    const mismatch =
+      "owner/other is another GitHub repo than owner/repo. A project can only follow its own repo to a new name.";
+    expect(await refuse("repo-mismatch", mismatch)).toBe(mismatch);
+    // A repo that moved to another owner needs the GitHub App there.
+    expect(
+      await refuse(
+        "repo-not-reachable",
+        "Your GitHub connection cannot reach this repo through the app.",
+      ),
+    ).toBe(
+      "The GitHub App cannot reach this repository. If it moved to another user or organization, install the GitHub App there, then try again.",
+    );
 
     net.answer("PATCH /api/projects/proj-1", {
       status: 200,
@@ -231,6 +243,7 @@ describe("project template", () => {
     await step(() => button(page, "Re-point").click());
     await settle();
     expect(net.sent("PATCH /api/projects/proj-1").map((r) => r.body)).toEqual([
+      { repo: "owner/other" },
       { repo: "owner/other" },
       { repo: "owner/new-name" },
     ]);

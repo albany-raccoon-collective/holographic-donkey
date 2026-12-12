@@ -220,6 +220,11 @@ describe("fake API re-point (#208)", () => {
     expect(project.repo).toBe("alice-kim/notebook");
     expect(project.template?.state).toBe("building");
 
+    await api.sensitive(() => api.delete("/api/github/connection"));
+    expect(await refused("alice-kim/notes")).toBe(
+      "409 github-not-connected: Connect GitHub first.",
+    );
+
     const bob = setup().api;
     await logIn(bob, "bob");
     expect(

@@ -402,11 +402,11 @@ function RepointProject({
         setRepo("");
         onRepointed();
       },
-      // The server's message names both repos, so it is the clearest one.
+      // A repo that moved to another owner is not reachable until that
+      // owner installs the GitHub App, as in #208.
       (cause) =>
-        cause instanceof ApiError &&
-        (cause.code === "repo-not-reachable" || cause.code === "repo-mismatch")
-          ? cause.message
+        cause instanceof ApiError && cause.code === "repo-not-reachable"
+          ? "The GitHub App cannot reach this repository. If it moved to another user or organization, install the GitHub App there, then try again."
           : errorText(cause),
     );
   };
@@ -420,6 +420,7 @@ function RepointProject({
           and the setup template builds again.
         </p>
         <Field label="New repository name">
+          {/* The pattern is RepoSchema's in packages/protocol. */}
           <input
             required
             pattern="[A-Za-z0-9\-]+/[A-Za-z0-9._\-]+"

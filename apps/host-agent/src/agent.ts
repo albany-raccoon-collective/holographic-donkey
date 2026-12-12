@@ -77,8 +77,6 @@ export const SERVICES_ENSURE_TIMEOUT_MS = 120_000;
 export const SERVICES_LINE_MAX_BYTES = 256 * 1024;
 /** The host agent sends at most one `husk.services` per husk in this time. */
 export const SERVICES_REPORT_INTERVAL_MS = 1000;
-export const NOT_SUPPORTED_REASON =
-  "This host agent does not serve portal channels yet.";
 /** The reason a host agent gives when it closes a husk's terminal before a `delete`. */
 export const HUSK_DELETED_TERMINAL_REASON = "The husk was deleted.";
 export const NO_TERMINAL_REASON =
@@ -100,6 +98,8 @@ const TERMINAL_CHECK_TIMEOUT_MS = 10_000;
 const TERMINAL_STALL_MS = 20_000;
 export const TERMINAL_STALLED_REASON =
   "The terminal stopped because the browser did not read its output for too long. Reconnect to attach to the same session again.";
+/** `husk/connect.mjs --tcp` exits with this code when nothing listens on the port. */
+export const NOTHING_LISTENS_EXIT_CODE = 2;
 
 type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
@@ -1090,10 +1090,6 @@ export class HostAgent {
         this.channels.delete(channelId);
     };
     channel.onClose = forget;
-    if (open.kind === "portal") {
-      channel.close(NOT_SUPPORTED_REASON);
-      return;
-    }
     const closing = this.closingHusks.get(open.huskId);
     if (open.kind === "terminal" && closing) {
       channel.close(closing);
@@ -1107,7 +1103,32 @@ export class HostAgent {
       void this.serveTerminal(open, channel, forget);
       return;
     }
+    if (open.kind === "portal") {
+      this.servePortal(open.huskId, open.port, channel);
+      return;
+    }
     this.serveAgentEvents(open.huskId, channel);
+  }
+
+  /**
+   * Joins a channel to one TCP connection to a port in the husk. Code in the
+   * husk listens on the port, so `connect.mjs` runs as husk.
+   */
+  private servePortal(
+    huskId: string,
+    port: number,
+    channel: StreamChannel,
+  ): void {
+    const connection = this.driver.open(
+      huskId,
+      ["node", HUSK_FILES.connect, "--tcp", String(port)],
+      "husk",
+    );
+    this.pipe(huskId, channel, connection, async () =>
+      (await connection.exited) === NOTHING_LISTENS_EXIT_CODE
+        ? `Nothing listens on port ${port} in husk ${huskId}.`
+        : `The server on port ${port} in husk ${huskId} closed the connection.`,
+    );
   }
 
   /**

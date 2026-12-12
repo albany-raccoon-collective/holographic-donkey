@@ -25,6 +25,7 @@ import {
   formatEnvFile,
   isReservedEnvName,
   LineDecoder,
+  type ModelChoice,
   RUNNER_RESTARTED_REASON,
   type TurnEnded,
 } from "@holographic-donkey/protocol";
@@ -115,6 +116,7 @@ const start = (
   turnId: string,
   text = "hello",
   resumeSessionId: string | null = null,
+  model: ModelChoice | null = null,
 ) =>
   ({
     type: "turn.start",
@@ -123,7 +125,7 @@ const start = (
     senderUserId: "user-a",
     text,
     resumeSessionId,
-    model: null,
+    model,
   }) as const;
 
 async function until(check: () => boolean, ms = 5000): Promise<void> {
@@ -213,6 +215,24 @@ test("a turn with resumeSessionId runs claude with --resume", async () => {
   expect(init).toMatchObject({
     event: { subtype: "init", session_id: "session-abc" },
   });
+});
+
+test("each turn of a thread runs claude with its own model, and a null model adds no --model", async () => {
+  // A --model in extraArgs, such as from HD_CLAUDE_EXTRA_ARGS, does not win over the turn's.
+  const conn = connectTo(makeRunner({ extraArgs: ["--model", "sonnet"] }));
+  conn.send(start("turn-opus", "one", null, "opus"));
+  await until(() => conn.ended("turn-opus").length === 1);
+  conn.send(start("turn-haiku", "two", "session-abc", "haiku"));
+  await until(() => conn.ended("turn-haiku").length === 1);
+  const noExtra = connectTo(makeRunner());
+  noExtra.send(start("turn-default", "three", "session-abc", null));
+  await until(() => noExtra.ended("turn-default").length === 1);
+
+  // Claude Code takes the last --model it gets.
+  const models = claudeRuns().map(({ args }) =>
+    args.flatMap((arg, i) => (args[i - 1] === "--model" ? [arg] : [])),
+  );
+  expect(models).toEqual([["sonnet", "opus"], ["sonnet", "haiku"], []]);
 });
 
 test("each turn loads envFile into Claude Code's environment, and the file cannot change the runner's values", async () => {

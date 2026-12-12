@@ -265,7 +265,7 @@ All portals share one browser site in DNS mode, so the server refuses requests t
 
 In both modes, devices trust the portal certificates through the same Caddy root certificate as the web UI. The husk template lets Vite accept the portal names (`HD_PORTAL_HOST_SUFFIX` in `host-agent.env`).
 
-An install from before portals has `PORTAL_DOMAIN=husks.hd-portals.invalid` in `server.env`, and `update` and auto-update keep that value. Run `install` again to turn portals on.
+An install from before portals has `PORTAL_DOMAIN=husks.hd-portals.invalid` in `server.env`, and `update` and auto-update keep that value. To turn portals on, run `update` first and then `install`, in that order. `install` does not move the installed commit, and a server from before portals refuses `PORTAL_DOMAIN=local`. So if the installed commit is from before portals, `install` stops before it changes anything and tells you to run `update`. After `install` restarts `hd-server` with the new value, it checks that the server answers. If the server does not answer, `install` puts the old `PORTAL_DOMAIN` back, restarts the server again, and stops with an error.
 
 ## Docker
 
@@ -291,10 +291,11 @@ sudo ~/holographic-donkey/deploy/hd-setup install --web-host hd-chocolate.local 
 sudo ~/holographic-donkey/deploy/hd-setup auto-update on --approvers 509475
 ```
 
-Chocolate uses mDNS portal mode, the default for `hd-chocolate.local`. An install from before portals gets them when you pull the clone and run `install` again. That run adds the socket device and `hd-portal-mdns`, and builds `husk-base` again one time (10 to 20 minutes):
+Chocolate uses mDNS portal mode, the default for `hd-chocolate.local`. An install from before portals gets them with these three steps, in this order. Pull the clone, run `update` so that the installed commit has portals, and then run `install`. The `install` run adds the socket device and `hd-portal-mdns`, turns on portals in `hd-control`, and builds `husk-base` again one time (10 to 20 minutes):
 
 ```sh
 git -C ~/holographic-donkey pull
+sudo ~/holographic-donkey/deploy/hd-setup update
 sudo ~/holographic-donkey/deploy/hd-setup install --yes
 ```
 

@@ -36,7 +36,10 @@ portal_mdns_bin=/usr/local/sbin/hd-portal-mdns
 portal_mdns_env=/etc/default/hd-portal-mdns
 tmpfiles_conf=/etc/tmpfiles.d/holographic-donkey.conf
 ctl_deploy=/opt/holographic-donkey/deploy
-ctl_tmp=/run/hd-setup-portals
+ctl_etc=/etc/holographic-donkey
+# The health check after a restart of hd-server: tries, and the wait after.
+health_tries=60
+health_settle=10
 host_agent_env=/etc/holographic-donkey/host-agent.env
 # shellcheck source=auto-update.sh
 . "$deploy/auto-update.sh"
@@ -593,26 +596,56 @@ ensure_control() {
   ensure_portals_control
 }
 
-# The portal settings in server.env and the Caddyfile of hd-control, with
-# apply_portals in lib.sh. install.sh runs the same function on each install
-# and update, from the deploy/ copy of the installed commit. This step
-# applies a new --portal-domain to an install that exists. It uses the same
-# deploy/ copy, so it and an update never write two different Caddyfiles. A
-# copy from before portals has no apply_portals. Then this step pushes lib.sh
-# and the Caddyfile of this clone to a temporary directory, one time; the
-# next update installs a copy with portals.
-ensure_portals_control() {
-  local lib=$ctl_deploy out line restart=0
-  if ! in_ctl grep -qs '^apply_portals()' "$ctl_deploy/lib.sh"; then
-    lib=$ctl_tmp
-    in_ctl rm -rf "$ctl_tmp"
-    in_ctl install -d -m 0700 "$ctl_tmp"
-    incus file push --project hd "$deploy/lib.sh" "$deploy/Caddyfile" "hd-control$ctl_tmp/" >/dev/null
+# Stops if hd-control exists and its deploy/ copy has no apply_portals: that
+# copy and its server are older than portals, and the server refuses
+# PORTAL_DOMAIN=local. install does not move the installed commit, so the
+# operator runs update first. install calls this before it changes anything.
+check_portal_copy() {
+  if [[ $portal_domain == "$PORTALS_OFF" ]] || ! command -v incus >/dev/null ||
+    ! exists --project hd info hd-control || in_ctl grep -qs '^apply_portals()' "$ctl_deploy/lib.sh"; then
+    return 0
   fi
+  die "the installed commit in hd-control is older than portals, so its server refuses PORTAL_DOMAIN=$portal_domain. Nothing was changed. Update first, then install again:
+  sudo ~/holographic-donkey/deploy/hd-setup update
+  sudo ~/holographic-donkey/deploy/hd-setup install"
+}
+
+# Runs apply_portals of the installed deploy/ copy in hd-control for the
+# domain $1, and prints its output.
+apply_portals_ctl() {
   # shellcheck disable=SC2016 # the arguments expand in hd-control
-  out=$(in_ctl bash -c '. "$1/lib.sh" && apply_portals "$1" "$2"' _ "$lib" "$portal_domain") ||
-    die "the portal settings in hd-control failed: $out"
-  if [[ $lib == "$ctl_tmp" ]]; then in_ctl rm -rf "$ctl_tmp"; fi
+  in_ctl env HD_ETC="$ctl_etc" bash -c '. "$1/lib.sh" && apply_portals "$1" "$2"' _ "$ctl_deploy" "$1"
+}
+
+# Reloads Caddy and restarts hd-server after a change of their settings.
+restart_ctl() {
+  in_ctl caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 ||
+    return 1
+  in_ctl systemctl reload-or-restart caddy
+  in_ctl systemctl restart hd-server
+}
+
+# True when hd-server answers, and still does after health_settle seconds.
+server_healthy() {
+  wait_for "$health_tries" server_answers || return
+  sleep "$health_settle"
+  in_ctl systemctl is-active --quiet hd-server && server_answers
+}
+
+# The portal settings in server.env and the Caddyfile of hd-control, with
+# apply_portals in lib.sh. install.sh runs the same function from the same
+# deploy/ copy on each install and update, so the two never write different
+# Caddyfiles. This step applies a new --portal-domain to an install that
+# exists. If hd-server is not healthy after the restart, it puts the old
+# PORTAL_DOMAIN back and stops.
+ensure_portals_control() {
+  local out line old restart=0
+  if ! in_ctl grep -qs '^apply_portals()' "$ctl_deploy/lib.sh"; then
+    check_portal_copy
+    return 0
+  fi
+  old=$(in_ctl sed -n 's/^PORTAL_DOMAIN=//p' "$ctl_etc/server.env")
+  out=$(apply_portals_ctl "$portal_domain") || die "the portal settings in hd-control failed: $out"
   while IFS= read -r line; do
     if [[ $line == "changed: "* ]]; then
       change "hd-control: ${line#changed: }"
@@ -621,12 +654,11 @@ ensure_portals_control() {
       say "$line"
     fi
   done <<<"$out"
-  if ((restart)); then
-    in_ctl caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 ||
-      die "the Caddyfile in hd-control is not valid. Check it with: sudo incus exec --project hd hd-control -- caddy validate --config /etc/caddy/Caddyfile"
-    in_ctl systemctl reload-or-restart caddy
-    in_ctl systemctl restart hd-server
-  fi
+  ((restart)) || return 0
+  if restart_ctl && server_healthy; then return 0; fi
+  apply_portals_ctl "${old:-$PORTALS_OFF}" >/dev/null || true
+  restart_ctl || true
+  die "hd-server did not answer with PORTAL_DOMAIN=$portal_domain, so hd-setup put PORTAL_DOMAIN=${old:-$PORTALS_OFF} back and restarted it. Read the log: sudo incus exec --project hd hd-control -- journalctl -u hd-server -n 50"
 }
 
 ensure_host_agent() {
@@ -1034,6 +1066,7 @@ cmd_install() {
   ask web_host "Host name of the web UI" "hd-$(hostname -s).local"
   save_setting WEB_HOST "$web_host"
   if [[ $web_host == *.local ]]; then portal_settings local; else portal_settings "$PORTALS_OFF"; fi
+  check_portal_copy
   [[ $remote_hosts == 1 ]] && save_setting REMOTE_HOSTS 1
   [[ $(setting REMOTE_HOSTS) == 1 ]] && remote_hosts=1
   control_ip=$net.0.10

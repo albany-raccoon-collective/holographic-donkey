@@ -1,0 +1,130 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+import type { Portal, User } from "../api.ts";
+import {
+  button,
+  type FakeFetch,
+  render,
+  resetNetwork,
+  settle,
+  setupDom,
+  step,
+  typeInto,
+} from "../test-dom.tsx";
+import { PortalsPanel } from "./portals.tsx";
+
+setupDom();
+
+const alice: User = {
+  id: "user-alice",
+  username: "alice",
+  displayName: "Alice",
+  isAdmin: false,
+};
+const bob: User = {
+  id: "user-bob",
+  username: "bob",
+  displayName: "Bob",
+  isAdmin: false,
+};
+const base = "/api/threads/thread-1/portals";
+const portal = (port: number, createdBy = alice.id): Portal => ({
+  port,
+  url: `https://thread-1-p${port}.local/`,
+  createdBy,
+  createdAt: "2026-12-10T00:00:00Z",
+});
+
+let net: FakeFetch;
+beforeEach(() => {
+  net = resetNetwork();
+});
+
+async function openPanel(first: Portal[]) {
+  net.answer(`GET ${base}`, { status: 200, body: { portals: first } });
+  const page = await render(
+    <PortalsPanel threadId="thread-1" members={[alice, bob]} me={alice} />,
+  );
+  await settle();
+  return page;
+}
+
+async function addPort(page: Element, value: string) {
+  const input = page.querySelector('input[aria-label="Port"]');
+  if (!input) throw new Error("no port field");
+  await step(() => typeInto(input, value));
+  await step(() =>
+    page
+      .querySelector("form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+  );
+  await settle();
+}
+
+describe("Portals panel", () => {
+  test("adds a port, shows a link that opens in a new tab, and deletes it", async () => {
+    const page = await openPanel([]);
+    expect(page.textContent).toContain("Portals (0)");
+    expect(page.textContent).toContain("No portals yet");
+
+    net.answer(`POST ${base}`, { status: 201, body: { portal: portal(5173) } });
+    net.answer(`GET ${base}`, {
+      status: 200,
+      body: { portals: [portal(5173), portal(8080, bob.id)] },
+    });
+    await addPort(page, "5173");
+    // The port goes as a number, not as the text of the field.
+    expect(net.sent(`POST ${base}`).map((c) => c.body)).toEqual([
+      { port: 5173 },
+    ]);
+    expect(page.textContent).toContain("Portals (2)");
+    expect(page.textContent).toContain("added by you");
+    expect(page.textContent).toContain("added by Bob");
+    const links = [...page.querySelectorAll("a")];
+    expect(links.map((a) => a.getAttribute("href"))).toEqual([
+      "https://thread-1-p5173.local/",
+      "https://thread-1-p8080.local/",
+    ]);
+    for (const link of links) {
+      expect(link.getAttribute("target")).toBe("_blank");
+      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    }
+    expect(
+      (page.querySelector('input[aria-label="Port"]') as HTMLInputElement)
+        .value,
+    ).toBe("");
+
+    net.answer(`DELETE ${base}/8080`, { status: 204 });
+    net.answer(`GET ${base}`, {
+      status: 200,
+      body: { portals: [portal(5173)] },
+    });
+    const remove = page.querySelector('[aria-label="Delete portal 8080"]');
+    await step(() => (remove as HTMLButtonElement).click());
+    await settle();
+    expect(net.sent(`DELETE ${base}/8080`)).toHaveLength(1);
+    expect(page.querySelectorAll("a")).toHaveLength(1);
+  });
+
+  test("shows the limit error, and hides the form at 16 portals", async () => {
+    const page = await openPanel([portal(3000)]);
+    net.answer(`POST ${base}`, {
+      status: 409,
+      body: { error: { code: "portal-limit", message: "Too many portals." } },
+    });
+    net.answer(`GET ${base}`, {
+      status: 200,
+      body: { portals: [portal(3000)] },
+    });
+    await addPort(page, "4000");
+    expect(page.querySelector("[role=alert]")?.textContent).toContain(
+      "16 portals, the maximum",
+    );
+
+    const full = await openPanel(
+      Array.from({ length: 16 }, (_, i) => portal(3000 + i)),
+    );
+    expect(full.querySelector('input[aria-label="Port"]')).toBeNull();
+    expect(full.textContent).toContain("Delete one to add another");
+    expect(button(full, "Delete").disabled).toBe(false);
+  });
+});

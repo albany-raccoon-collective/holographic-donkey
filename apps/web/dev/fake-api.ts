@@ -123,6 +123,8 @@ type FakeProject = {
     reason: string | null;
   } | null;
 };
+/** A port that a member registered as a portal (#78 D7). */
+type FakePortal = { port: number; createdBy: string; createdAt: string };
 /** The fake keeps the value, as the server keeps it sealed, but never sends it. */
 type FakeSecret = { value: string; updatedAt: string };
 type FakeInvite = {
@@ -169,6 +171,8 @@ const REAUTH_MS = 10 * 60 * 1000;
 const STOP_AFTER_MS = 60 * 60 * 1000;
 const DELETE_AFTER_MS = 7 * DAY;
 const DEFAULT_MAX_CONCURRENT_TURNS = 2;
+/** The most portals in one thread (#78 D7). */
+const MAX_PORTALS = 16;
 /** How long a fake template build takes. */
 const BUILD_MS = 20_000;
 const COMMON_PASSWORDS = new Set([
@@ -251,13 +255,16 @@ function str(body: Body, key: string): string | null {
  * `webOrigin` is the spec's `WEB_ORIGIN`: the only `Origin` that requests
  * which change data, and the stream WebSocket, may have. With
  * `githubApp: false`, the fake acts as a server with no GitHub App.
+ * `portalDomain` is the server's `PORTAL_DOMAIN`: `local` for mDNS names.
  */
 export function createFakeApi({
   webOrigin,
   githubApp = true,
+  portalDomain = "local",
 }: {
   webOrigin: string;
   githubApp?: boolean;
+  portalDomain?: string;
 }) {
   const users = new Map<string, FakeUser>();
   const sessions = new Map<string, FakeSession>();
@@ -271,6 +278,8 @@ export function createFakeApi({
   const projects = new Map<string, FakeProject>();
   const secrets = new Map<string, Map<string, FakeSecret>>();
   const threads = new Map<string, FakeThread>();
+  /** The portals of each thread, by thread ID. */
+  const portals = new Map<string, FakePortal[]>();
   const turns = new Map<string, FakeTurn>();
   const failures = new Map<string, { count: number; until: number }>();
   const sockets = new Set<ServerWebSocket<StreamData>>();
@@ -443,6 +452,10 @@ export function createFakeApi({
     updatedAt: iso(Date.now() - DAY),
     events: recordedAgentEvents.map((event, i) => ({ seq: i + 1, event })),
   });
+  portals.set("thread-1", [
+    { port: 5173, createdBy: "user-alice", createdAt: iso(Date.now() - DAY) },
+    { port: 8080, createdBy: "user-bob", createdAt: iso(Date.now() - DAY / 2) },
+  ]);
   threads.set("thread-2", {
     id: "thread-2",
     projectId: "proj-1",
@@ -1803,6 +1816,7 @@ export function createFakeApi({
       });
     }
     threads.delete(thread.id);
+    portals.delete(thread.id);
     closeSockets((d) => d.threadId === thread.id, 4404);
     return json(204, null);
   });
@@ -1835,6 +1849,57 @@ export function createFakeApi({
     thread.memberIds = thread.memberIds.filter((id) => id !== target);
     closeSockets((d) => d.threadId === thread.id && d.userId === target, 4403);
     touch(thread);
+    return json(204, null);
+  });
+  const portalView = (threadId: string, p: FakePortal) => ({
+    port: p.port,
+    url: `https://${threadId}-p${p.port}.${portalDomain}/`,
+    createdBy: p.createdBy,
+    createdAt: p.createdAt,
+  });
+  const threadPortals = (threadId: string) => {
+    const found = portals.get(threadId) ?? [];
+    portals.set(threadId, found);
+    return found;
+  };
+  route("GET", "/api/threads/:id/portals", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    return json(200, {
+      portals: threadPortals(thread.id)
+        .toSorted((a, b) => a.port - b.port)
+        .map((p) => portalView(thread.id, p)),
+    });
+  });
+  route("POST", "/api/threads/:id/portals", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    const port = c.body.port;
+    if (
+      typeof port !== "number" ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      return fail(400, "invalid-port", "The port is not valid.");
+    }
+    const all = threadPortals(thread.id);
+    const found = all.find((p) => p.port === port);
+    if (found) return json(200, { portal: portalView(thread.id, found) });
+    if (all.length >= MAX_PORTALS) {
+      return fail(409, "portal-limit", "Too many portals.");
+    }
+    const portal = { port, createdBy: c.me().user.id, createdAt: iso() };
+    all.push(portal);
+    return json(201, { portal: portalView(thread.id, portal) });
+  });
+  route("DELETE", "/api/threads/:id/portals/:port", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    const all = threadPortals(thread.id);
+    const at = all.findIndex((p) => String(p.port) === c.params[1]);
+    if (at < 0) return notFound();
+    all.splice(at, 1);
     return json(204, null);
   });
   route("GET", "/api/threads/:id/turns", active, (c) => {

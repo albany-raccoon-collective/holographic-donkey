@@ -1916,6 +1916,7 @@ test("a portal channel carries HTTP to a server in the husk on 127.0.0.1 or ::1,
     for (const [index, family] of ["v4", "v6"].entries()) {
       const port = servers[index]?.port;
       if (port === undefined) throw new Error("no port");
+      const opened = driver.processes.length;
       const channel = cp.openStream("chocolate", {
         kind: "portal",
         huskId: "husk-1",
@@ -1938,9 +1939,9 @@ test("a portal channel carries HTTP to a server in the husk on 127.0.0.1 or ::1,
       );
       expect(response).toStartWith("HTTP/1.1 200");
       expect(response).toEndWith(`\r\n\r\n${family} /hello`);
+      // Code in the husk listens on the port, so the connection runs as husk.
+      expect(driver.processUsers.slice(opened)).toEqual(["husk"]);
     }
-    // Code in the husk listens on the port, so the connection runs as husk.
-    expect(driver.processUsers).toEqual(["root", "husk", "husk"]);
     expect(wire.invalid).toEqual([]);
   } finally {
     for (const server of servers) server.stop(true);

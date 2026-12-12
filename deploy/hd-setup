@@ -28,6 +28,7 @@ key_keep=/var/backups/holographic-donkey-key
 image=images:ubuntu/24.04
 meminfo=/proc/meminfo
 control_internal_name=hd-control.internal
+host_env=/etc/holographic-donkey/host-agent.env
 # shellcheck source=auto-update.sh
 . "$deploy/auto-update.sh"
 
@@ -68,6 +69,10 @@ Options:
   --husk-cpu <n>, --husk-memory <size>, --husk-instances <n>, --husk-disk <size>
                          The limits of the project husks. Default: from the
                          projects and the free memory of this machine.
+  --backup-limit-mib <n> install, add-host: the size limit of a husk's backup
+                         at a stop, in MiB, from 1 to 1024. It writes
+                         HD_BACKUP_LIMIT_MIB in hd-host. Default: keep the
+                         current value (100 on a new install).
   --remote-hosts         install: let host agents on other machines connect,
                          on port 8443 of the LAN address.
   --control-address <ip> add-host: the LAN address of the control plane.
@@ -601,10 +606,35 @@ EOF
     change "hd-host: host token"
     in_host systemctl restart hd-host-agent
   fi
+  ensure_backup_limit
   if ! in_host systemctl is-active --quiet hd-host-agent; then
     in_host systemctl restart hd-host-agent
     change "started hd-host-agent"
   fi
+}
+
+# Checks --backup-limit-mib before any change.
+backup_limit_ok() {
+  if [[ -n $backup_limit_mib ]] && { [[ ! $backup_limit_mib =~ ^[1-9][0-9]{0,3}$ ]] || ((backup_limit_mib > 1024)); }; then
+    die "--backup-limit-mib must be a whole number from 1 to 1024, not '$backup_limit_mib'. Nothing was changed."
+  fi
+  return 0
+}
+
+# Writes --backup-limit-mib as HD_BACKUP_LIMIT_MIB in hd-host, and restarts
+# the host agent if the value changed. Without the flag, the value stays.
+ensure_backup_limit() {
+  [[ -n $backup_limit_mib ]] || return 0
+  local current
+  current=$(in_host sed -n 's/^HD_BACKUP_LIMIT_MIB=//p' "$host_env" | tail -n 1)
+  [[ $current != "$backup_limit_mib" ]] || return 0
+  if [[ -n $current ]]; then
+    in_host sed -i "s/^HD_BACKUP_LIMIT_MIB=.*/HD_BACKUP_LIMIT_MIB=$backup_limit_mib/" "$host_env"
+  else
+    in_host sh -c "echo HD_BACKUP_LIMIT_MIB=$backup_limit_mib >>$host_env"
+  fi
+  in_host systemctl restart hd-host-agent
+  change "hd-host: HD_BACKUP_LIMIT_MIB=$backup_limit_mib, restarted hd-host-agent"
 }
 
 # Writes the host token from stdin to hd-host, mode 600, owner hdhost.
@@ -840,6 +870,7 @@ summary() {
 cmd_install() {
   role=control
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  backup_limit_ok
   plan_limits
   preflight control
   take_lock
@@ -890,6 +921,7 @@ cmd_add_host() {
     HD_HOST_TOKEN=$(cat)
     exec </dev/null
   fi
+  backup_limit_ok
   plan_limits
   preflight host
   take_lock
@@ -1130,7 +1162,7 @@ main() {
   fi
   assume_yes=0 remote_hosts=0 purge=0
   commit='' branch='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
-  projects='' husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
+  projects='' husk_cpu='' husk_memory='' husk_instances='' husk_disk='' backup_limit_mib=''
   approvers='' approval_env='' approval_workflow=''
   while (($#)); do
     case "$1" in
@@ -1151,6 +1183,7 @@ main() {
     --husk-memory) husk_memory=${2:?} && shift ;;
     --husk-instances) husk_instances=${2:?} && shift ;;
     --husk-disk) husk_disk=${2:?} && shift ;;
+    --backup-limit-mib) backup_limit_mib=${2:?} && shift ;;
     --approvers) approvers=${2:?} && shift ;;
     --approval-env) approval_env=${2:?} && shift ;;
     --approval-workflow) approval_workflow=${2:?} && shift ;;

@@ -1091,6 +1091,26 @@ describe("a husk services report", () => {
     ).toBe(false);
   });
 
+  test("refuses a since value over 40 characters", () => {
+    const fraction = (digits: number) =>
+      `2026-12-10T02:15:54.${"4".repeat(digits)}Z`;
+    expect(fraction(19).length).toBe(40);
+    expect(report([{ ...service, since: fraction(19) }])).toBe(true);
+    expect(report([{ ...service, since: fraction(20) }])).toBe(false);
+    expect(report([{ ...service, since: fraction(200_000) }])).toBe(false);
+  });
+
+  test("refuses two services with the same name", () => {
+    expect(report([service, { ...service, name: "api" }])).toBe(true);
+    expect(report([service, { ...service, port: 3000 }])).toBe(false);
+    expect(
+      ServicesReportSchema.safeParse({
+        configError: null,
+        services: [service, service],
+      }).success,
+    ).toBe(false);
+  });
+
   test("refuses a huskId of ../x", () => {
     expect(report([service], "../x")).toBe(false);
   });

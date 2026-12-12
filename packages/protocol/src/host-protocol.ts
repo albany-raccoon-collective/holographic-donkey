@@ -409,8 +409,8 @@ export const ServiceStatusSchema = z.strictObject({
   restarts: z.int().min(0),
   /** Why the service is not `ready`, such as an exit code, or a warning. */
   message: z.string().max(500).nullable(),
-  /** When the service entered `state`. */
-  since: TimestampSchema,
+  /** When the service entered `state`. Bounded, because a husk sends it. */
+  since: TimestampSchema.max(40),
   /**
    * The service's portal, if its entry declares one. It has no URL: the
    * control plane builds each URL, and the web UI never shows a link from a
@@ -431,7 +431,16 @@ export type ServiceStatus = z.infer<typeof ServiceStatusSchema>;
  */
 export const ServicesReportSchema = z.strictObject({
   configError: z.string().max(2000).nullable(),
-  services: z.array(ServiceStatusSchema).max(50),
+  // The refine is on the array, not the object, because Zod cannot extend
+  // an object schema that has a refine.
+  services: z
+    .array(ServiceStatusSchema)
+    .max(50)
+    .refine(
+      (services) =>
+        new Set(services.map((s) => s.name)).size === services.length,
+      "expected each service name at most once",
+    ),
 });
 export type ServicesReport = z.infer<typeof ServicesReportSchema>;
 

@@ -64,6 +64,8 @@ export interface AppDeps {
   heartbeatIntervalMs?: number;
   /** How long a turn waits for a host's job result. */
   jobTimeoutMs?: number;
+  /** How long a turn waits for `turn.started` after each `turn.start`. */
+  turnStartTimeoutMs?: number;
 }
 
 type ThreadStreamData = {
@@ -181,6 +183,7 @@ export function createApp(deps: AppDeps): App {
     settings: config.lifecycle,
     templates,
     jobTimeoutMs: deps.jobTimeoutMs,
+    turnStartTimeoutMs: deps.turnStartTimeoutMs,
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);

@@ -1828,15 +1828,25 @@ test.each([
       killedAtFirstAction = processes("husk-1").map((p) => p.killed);
       if (kind === "stop") {
         // The husk runs during the backup, so the control plane can open a
-        // channel then. The stop must close it too.
+        // channel then. The stop must refuse it too.
         watch(
-          "late",
+          "backup",
           cp.openStream("chocolate", { kind: "portal", huskId, port: 4000 }),
         );
       }
     };
     const driver = new FakeDriver({
-      before: (_action, huskId) => firstAction(huskId),
+      before: (action, huskId) => {
+        firstAction(huskId);
+        // The state is still running while the driver acts, so the control
+        // plane can open a channel then. The job must refuse it.
+        if (armed && huskId === "husk-1" && action === driverAction) {
+          watch(
+            "during",
+            cp.openStream("chocolate", { kind: "agent-events", huskId }),
+          );
+        }
+      },
       exec: (huskId) => {
         firstAction(huskId);
         // The backup's answer for a husk with no repo.
@@ -1884,10 +1894,7 @@ test.each([
     expect(processes("husk-1")).toHaveLength(2);
     armed = true;
 
-    const result = await cp.sendJob("chocolate", {
-      kind,
-      huskId: "husk-1",
-    } as Job);
+    const result = await cp.sendJob("chocolate", { kind, huskId: "husk-1" });
     await settle();
     if (!result.ok) throw new Error(result.error.message);
     expect(driver.calls.get(`${driverAction}:husk-1`)).toBe(1);
@@ -1895,7 +1902,8 @@ test.each([
     expect(Object.fromEntries(closes)).toEqual({
       portal: reason,
       events: reason,
-      ...(kind === "stop" ? { late: reason } : {}),
+      during: reason,
+      ...(kind === "stop" ? { backup: reason } : {}),
     });
     expect(processes("husk-1").every((p) => p.killed)).toBe(true);
     expect(processes("husk-2").map((p) => p.killed)).toEqual([false]);

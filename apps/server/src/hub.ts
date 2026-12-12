@@ -192,6 +192,14 @@ export class HostHub {
       .map((connection) => connection.hostId);
   }
 
+  /** Sends `templates.prune` to a host, if it is connected and registered. */
+  pruneTemplates(hostId: string, deletedProjectIds: string[]): void {
+    const connection = this.connections.get(hostId);
+    if (connection?.registered) {
+      this.send(connection, { type: "templates.prune", deletedProjectIds });
+    }
+  }
+
   capacity(hostId: string): Capacity | undefined {
     return this.connections.get(hostId)?.capacity;
   }
@@ -376,14 +384,16 @@ export class HostHub {
     const old = this.connections.get(connection.hostId);
     this.connections.set(connection.hostId, connection);
     if (old && old !== connection) old.transport.close();
+    // Accept before any await, so no other message to a registered host,
+    // such as `templates.prune`, goes before `register.accepted`.
     connection.registered = true;
-    await this.db.query("UPDATE hosts SET last_seen_at = now() WHERE id = $1", [
-      connection.hostId,
-    ]);
     this.send(connection, {
       type: "register.accepted",
       heartbeatIntervalMs: this.heartbeatMs,
     });
+    await this.db.query("UPDATE hosts SET last_seen_at = now() WHERE id = $1", [
+      connection.hostId,
+    ]);
     connection.timer = setInterval(
       () => this.beat(connection),
       this.heartbeatMs,

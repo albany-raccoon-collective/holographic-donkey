@@ -233,6 +233,7 @@ export function projectRoutes(s: Services): Route[] {
           row.id,
           s.now(),
         ]);
+        s.templates.projectDeleted(row.id as string);
         return noContent();
       },
     },

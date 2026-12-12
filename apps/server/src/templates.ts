@@ -1,10 +1,11 @@
-import type {
-  HuskSize,
-  Job,
-  JobResult,
-  Project,
-  TokenRequest,
-  TokenResponse,
+import {
+  type HuskSize,
+  type Job,
+  type JobResult,
+  type Project,
+  TEMPLATES_PRUNE_MAX_PROJECTS,
+  type TokenRequest,
+  type TokenResponse,
 } from "@holographic-donkey/protocol";
 import { type Db, one, type Row } from "./db.ts";
 import { type GithubApp, repoAllowed } from "./github.ts";
@@ -146,6 +147,16 @@ export class Templates {
   }
 
   /**
+   * A deleted project: tell each connected host to delete its templates. A
+   * host that is offline gets it in the list at its next registration.
+   */
+  projectDeleted(projectId: string): void {
+    for (const hostId of this.deps.hub.connectedHostIds()) {
+      this.deps.hub.pruneTemplates(hostId, [projectId]);
+    }
+  }
+
+  /**
    * The project owner asked for a rebuild: build on each connected host that
    * has a template of the project, or on each connected host if none has.
    */
@@ -280,8 +291,20 @@ export class Templates {
     this.intervals.clear();
   }
 
-  /** After a host registers: wait again for its builds that have no result. */
+  /**
+   * After a host registers: send `templates.prune` with the newest deleted
+   * projects (#209), and wait again for its builds that have no result.
+   */
   async hostRegistered(hostId: string): Promise<void> {
+    const deleted = await this.deps.db.query(
+      `SELECT id FROM projects WHERE deleted_at IS NOT NULL
+       ORDER BY deleted_at DESC, id LIMIT $1`,
+      [TEMPLATES_PRUNE_MAX_PROJECTS],
+    );
+    this.deps.hub.pruneTemplates(
+      hostId,
+      deleted.map((row) => row.id as string),
+    );
     const rows = await this.deps.db.query(
       `SELECT tp.*, p.repo, p.base_branch, p.husk_size, p.github_identity
        FROM templates tp JOIN projects p ON p.id = tp.project_id

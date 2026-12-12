@@ -67,10 +67,13 @@ export async function threadView(
     "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running' LIMIT 1",
     [threadId],
   );
-  const notices = await db.query(
-    "SELECT message, created_at FROM thread_notices WHERE thread_id = $1 ORDER BY id",
-    [threadId],
-  );
+  // The last 50 notices, oldest first.
+  const notices = (
+    await db.query(
+      "SELECT message, created_at FROM thread_notices WHERE thread_id = $1 ORDER BY id DESC LIMIT 50",
+      [threadId],
+    )
+  ).reverse();
   return {
     id: row.id as string,
     projectId: row.project_id as string,

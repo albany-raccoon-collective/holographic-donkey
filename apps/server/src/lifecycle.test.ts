@@ -17,7 +17,7 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
-import { RESTORE_MESSAGE_MAX, restoreFailedReason } from "./turns.ts";
+import { RESTORE_MESSAGE_MAX, restoreFailedReason, Turns } from "./turns.ts";
 
 /** A restore error longer than the server keeps. */
 const RESTORE_ERROR = `test restore broke ${"x".repeat(600)}`;
@@ -850,4 +850,95 @@ test("Start fresh keeps the block and returns 502 when the backup delete fails",
   );
   expect(retry.status).toBe(204);
   expect(fake.agent.backups.has(first)).toBe(false);
+});
+
+/**
+ * A thread whose first husk was deleted with its backup kept. Each restore
+ * then fails, and the first `noRoom` restore spawns after the first failure
+ * fail with no-capacity, so the retry waits for room.
+ */
+async function retryWaitsForRoom(noRoom: number) {
+  const { alice, newThread } = await setup();
+  const state = { broken: false, failures: 0, noRoom: 0 };
+  const fake = await host({
+    fail: (job) => {
+      if (
+        job.kind === "spawn" &&
+        job.restoreFrom &&
+        state.failures > 0 &&
+        state.noRoom > 0
+      ) {
+        state.noRoom--;
+        return { code: "no-capacity", message: "test no-capacity" };
+      }
+      return undefined;
+    },
+    failRestore: () => {
+      if (!state.broken) return undefined;
+      state.failures++;
+      return "test restore broke";
+    },
+  });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  for (const ms of [2_500, 30_000, 60_000]) {
+    h.advance(ms);
+    await sweep();
+  }
+  state.broken = true;
+  state.noRoom = noRoom;
+  await send(alice, threadId);
+  return { alice, fake, threadId, state };
+}
+
+test("a retry that waits for room still counts as the one retry", async () => {
+  const { alice, threadId, state } = await retryWaitsForRoom(1);
+  await until(async () => {
+    h.app.services.turns.kickWaiting();
+    return (await lastTurn(alice, threadId))?.status === "failed";
+  });
+  await h.app.services.turns.idle();
+  expect(state.noRoom).toBe(0);
+  expect(state.failures).toBe(2);
+  expect((await threadOf(alice, threadId)).restoreFailed).toMatchObject({
+    message: "test restore broke",
+  });
+});
+
+test("the first restore failure survives a server restart", async () => {
+  const { alice, threadId, state } = await retryWaitsForRoom(1_000);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.waiting === "room",
+  );
+  const old = h.app.services.turns;
+  await old.idle();
+  expect(state.failures).toBe(1);
+  // The restart: the old server does no more work, and a new one with no
+  // memory of the thread reads the same database.
+  old.kick = () => {};
+  const s = h.app.services;
+  const restarted = new Turns({
+    db: s.db,
+    box: s.box,
+    hub: s.hub,
+    events: s.events,
+    log: s.log,
+    github: s.github,
+    githubConnections: undefined as never,
+    settings: s.config.lifecycle,
+    templates: s.templates,
+    now: s.now,
+  });
+  try {
+    state.noRoom = 0;
+    restarted.kick(threadId);
+    await until(
+      async () => (await lastTurn(alice, threadId))?.status === "failed",
+    );
+    await restarted.idle();
+    expect(state.failures).toBe(2);
+    expect((await threadOf(alice, threadId)).restoreFailed).not.toBeNull();
+  } finally {
+    restarted.close();
+  }
 });

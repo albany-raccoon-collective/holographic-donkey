@@ -854,7 +854,7 @@ export class Turns {
       }
       await this.deps.db.transaction(async (tx) => {
         await tx.query(
-          `UPDATE threads SET claude_session_id = NULL,
+          `UPDATE threads SET claude_session_id = NULL, restore_retried_at = NULL,
              restore_failed_message = NULL, restore_failed_at = NULL
            WHERE id = $1`,
           [threadId],
@@ -876,12 +876,10 @@ export class Turns {
   /**
    * Makes sure the thread has a running husk. Returns undefined if the turn
    * must wait for room, or failed. A turn that waits for room records it.
-   * `retried` is true on the one retry after a `restore-failed` spawn.
    */
   private async ensureHusk(
     thread: Row,
     turnId: string,
-    retried = false,
   ): Promise<{ id: string; hostId: string } | undefined> {
     const threadId = thread.id as string;
     const husk = await one(
@@ -933,12 +931,22 @@ export class Turns {
     let huskId = husk?.id as string | undefined;
     let hostId = husk?.host_id as string | undefined;
     if (!huskId || !hostId) {
+      const backupHost = (previous?.backup_host_id as string | null) ?? null;
+      // The retry after a failed restore goes only to the backup's host,
+      // also if the failed husk still holds room there. Another host has
+      // no backup to restore, so it would start without the saved work.
+      const retryHost =
+        thread.restore_retried_at && backupHost ? backupHost : undefined;
       hostId = this.deps.hub.place(
         { size, gpus: 0 },
-        (previous?.backup_host_id as string | null) ?? undefined,
+        backupHost ?? undefined,
+        retryHost !== undefined,
       );
       if (!hostId) {
-        await this.husks.evict(this.deps.hub.connectedHostIds(), threadId);
+        await this.husks.evict(
+          retryHost ? [retryHost] : this.deps.hub.connectedHostIds(),
+          threadId,
+        );
         return waitForRoom();
       }
       huskId = crypto.randomUUID();
@@ -1037,16 +1045,26 @@ export class Turns {
         const message = result.error.message.slice(0, RESTORE_MESSAGE_MAX);
         // The one retry gets a new husk ID and restores the same backup.
         // A transient fault, such as an Incus exec timeout, passes on it.
-        if (!retried) {
+        // The thread row stores the first failure, so the count survives a
+        // wait for room, a timeout, and a server restart.
+        const first = await one(
+          this.deps.db,
+          `UPDATE threads SET restore_retried_at = $2
+           WHERE id = $1 AND restore_retried_at IS NULL RETURNING restore_retried_at`,
+          [threadId, this.deps.now()],
+        );
+        if (first) {
           this.deps.log.warn("restore failed; spawning one more time", {
             threadId,
             huskId,
           });
+          thread.restore_retried_at = first.restore_retried_at;
           this.onThreadChanged?.(threadId);
-          return this.ensureHusk(thread, turnId, true);
+          return this.ensureHusk(thread, turnId);
         }
         await this.deps.db.query(
-          `UPDATE threads SET restore_failed_message = $2, restore_failed_at = $3
+          `UPDATE threads SET restore_failed_message = $2, restore_failed_at = $3,
+             restore_retried_at = NULL
            WHERE id = $1`,
           [threadId, message, this.deps.now()],
         );
@@ -1055,6 +1073,13 @@ export class Turns {
       }
       this.onThreadChanged?.(threadId);
       return fail(`The husk did not start: ${result.error.message}`);
+    }
+    if (thread.restore_retried_at) {
+      await this.deps.db.query(
+        "UPDATE threads SET restore_retried_at = NULL WHERE id = $1",
+        [threadId],
+      );
+      thread.restore_retried_at = null;
     }
     if (earlier) {
       const restored =

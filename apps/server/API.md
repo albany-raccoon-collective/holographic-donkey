@@ -98,14 +98,14 @@ type Thread = {
   } | null;
   activeTurnId: string | null;
   restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
-  notices: { message: string; at: string }[]; // lines the server posts in the thread, oldest first
+  notices: { message: string; at: string }[]; // the last 50 lines the server posted in the thread, oldest first
   createdAt: string; updatedAt: string;
 };
 ```
 
 **Husk lifecycle.** A running husk pauses when its thread had no agent work for 5 minutes and no interaction for 20 minutes. A message, an open thread stream, the terminal, and a portal are interactions. An open stream keeps a running husk running, but does not wake a paused one; a message wakes it. A husk stops after 1 hour without use, and is deleted after 7 days without use. The server keeps a backup on the host and gives it to the thread's next husk. A husk with a queued or running turn is never paused, stopped, or deleted. To make room for a new husk, the server can stop or delete another user's idle husk, but not one with an interaction in the last 20 minutes. The server settings change these times.
 
-**Failed restore.** A new husk restores the saved work of the thread's earlier husk. If the restore fails, the server tries one more time with a new husk. If that fails too, `restoreFailed` is set and the turn fails. While it is set, each new turn fails at once with the same reason and starts no husk. Start fresh clears it.
+**Failed restore.** A new husk restores the saved work of the thread's earlier husk. If the restore fails, the server tries one more time with a new husk, only on the host that has the saved work; the turn waits for room there if needed. If that fails too, `restoreFailed` is set and the turn fails. While it is set, each new turn fails at once with the same reason and starts no husk. Start fresh clears it.
 
 **Waiting turns.** A queued turn has `waiting`:
 - `cap`: the sender already has their cap of running turns, on any thread. The turn holds no host room. It starts when one of the sender's turns ends.

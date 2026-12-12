@@ -387,10 +387,13 @@ const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN secrets_version int NOT NULL DEFAULT 0;
   ALTER TABLE templates ADD COLUMN secrets_version int NOT NULL DEFAULT 0;
   `,
-  // A failed restore (#132). The thread is blocked while restore_failed_at is
-  // set: its turns fail at once until a member chooses Start fresh. A notice
-  // is a line the server posts in a thread, such as after Start fresh.
+  // A failed restore (#132). restore_retried_at is set after the first
+  // restore-failed spawn, and cleared by a spawn that works. The thread is
+  // blocked while restore_failed_at is set: its turns fail at once until a
+  // member chooses Start fresh. A notice is a line the server posts in a
+  // thread, such as after Start fresh.
   `
+  ALTER TABLE threads ADD COLUMN restore_retried_at timestamptz;
   ALTER TABLE threads ADD COLUMN restore_failed_message text;
   ALTER TABLE threads ADD COLUMN restore_failed_at timestamptz;
   CREATE TABLE thread_notices (

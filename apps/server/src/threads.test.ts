@@ -354,6 +354,141 @@ describe("turns", () => {
   });
 });
 
+describe("models", () => {
+  const send = (
+    user: ActiveUser,
+    threadId: string,
+    extra: Record<string, unknown> = {},
+  ) =>
+    user.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "x",
+      ...extra,
+    });
+  const setDefault = async (user: ActiveUser, defaultModel: unknown) =>
+    user.client.req("PUT", "/api/me/default-model", { defaultModel });
+
+  test("turn.start has the message's model, else the sender's default; null overrides a default", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1");
+    expect((await setDefault(alice, "sonnet")).body).toEqual({
+      defaultModel: "sonnet",
+    });
+    expect((await setDefault(bob, "haiku")).status).toBe(200);
+    const sent = [
+      await send(alice, threadId, { model: "opus" }),
+      await send(alice, threadId),
+      await send(bob, threadId),
+      await send(alice, threadId, { model: null }),
+    ];
+    for (const reply of sent) expect(reply.status).toBe(202);
+    const ids = sent.map((reply) => reply.body.turn.id as string);
+    await until(async () =>
+      (await turns(alice, threadId)).every(
+        (turn: { status: string }) => turn.status === "completed",
+      ),
+    );
+    const runner = [...host.runners.values()][0];
+    expect(ids.map((id) => runner?.models.get(id))).toEqual([
+      "opus",
+      "sonnet",
+      "haiku",
+      null,
+    ]);
+    expect(
+      (await turns(bob, threadId)).map(
+        (turn: { model: unknown }) => turn.model,
+      ),
+    ).toEqual(["opus", "sonnet", "haiku", null]);
+  });
+
+  test("a turn takes the sender's default when it is sent, not when it starts", async () => {
+    const { alice, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await setDefault(alice, "sonnet");
+    const blocker = await send(alice, threadId, { model: "opus" });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const queued = await send(alice, threadId);
+    expect(queued.body.turn).toMatchObject({
+      status: "queued",
+      model: "sonnet",
+    });
+    await setDefault(alice, "haiku");
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    // The pump commits 'running' before it writes turn.start, so wait on
+    // the runner, not on the API status.
+    const runner = host.runnerFor(huskId as string);
+    await until(async () => runner.running.has(blocker.body.turn.id));
+    runner.finishTurns();
+    await until(async () => runner.models.has(queued.body.turn.id));
+    expect(runner.models.get(blocker.body.turn.id)).toBe("opus");
+    expect(runner.models.get(queued.body.turn.id)).toBe("sonnet");
+    expect((await turns(alice, threadId))[1].model).toBe("sonnet");
+  });
+
+  test("a retry with the same turn ID keeps the turn's first model", async () => {
+    const { alice, threadId } = await sharedThread();
+    const turnId = crypto.randomUUID();
+    const first = await send(alice, threadId, { turnId, model: "opus" });
+    const retry = await send(alice, threadId, { turnId, model: "haiku" });
+    expect(first.status).toBe(202);
+    expect(retry.status).toBe(202);
+    expect(retry.body.turn).toMatchObject({ id: turnId, model: "opus" });
+    expect(
+      (await turns(alice, threadId)).map(
+        (turn: { model: unknown }) => turn.model,
+      ),
+    ).toEqual(["opus"]);
+  });
+
+  test("an unknown model gets 400 and starts no turn", async () => {
+    const { alice, threadId } = await sharedThread();
+    for (const model of ["gpt-5", "Opus", "claude-opus-4-1", ""]) {
+      const reply = await send(alice, threadId, { model });
+      expect(reply.status).toBe(400);
+      expect(reply.body.error.code).toBe("invalid-request");
+      expect((await setDefault(alice, model)).status).toBe(400);
+    }
+    expect((await setDefault(alice, undefined)).status).toBe(400);
+    expect(await turns(alice, threadId)).toHaveLength(0);
+    const mine = await alice.client.req("GET", "/api/me/default-model");
+    expect(mine.body).toEqual({ defaultModel: null });
+  });
+
+  test("the default persists, and each user reads and changes only their own", async () => {
+    const alice = await activeUser(h, "alice");
+    const bob = await activeUser(h, "bob");
+    expect(
+      (await alice.client.req("GET", "/api/me/default-model")).body,
+    ).toEqual({ defaultModel: null });
+    await setDefault(alice, "opus");
+    await setDefault(bob, "haiku");
+    // Postgres keeps it, not the session.
+    expect(
+      await h.db.query("SELECT default_model FROM users WHERE id = $1", [
+        alice.id,
+      ]),
+    ).toEqual([{ default_model: "opus" }]);
+    expect(
+      (await alice.client.req("GET", "/api/me/default-model")).body,
+    ).toEqual({ defaultModel: "opus" });
+    expect((await bob.client.req("GET", "/api/me/default-model")).body).toEqual(
+      { defaultModel: "haiku" },
+    );
+    await setDefault(bob, null);
+    expect(
+      (await alice.client.req("GET", "/api/me/default-model")).body,
+    ).toEqual({ defaultModel: "opus" });
+    expect((await bob.client.req("GET", "/api/me/default-model")).body).toEqual(
+      { defaultModel: null },
+    );
+  });
+});
+
 describe("GitHub tokens", () => {
   test("a husk gets a token only for its project's repo, as the thread's creator", async () => {
     const { bob, threadId } = await sharedThread("creator");
@@ -1231,6 +1366,8 @@ describe("turn start timeout", () => {
    */
   async function droppingHost(drop: Set<string>, once = false) {
     const channels: StreamChannel[] = [];
+    /** Every `turn.start` the server sent, also the dropped ones. */
+    const starts: { turnId: string; model: unknown }[] = [];
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
       host: {
@@ -1243,6 +1380,7 @@ describe("turn start timeout", () => {
           channel.onData = (data) => {
             for (const line of lines.push(data)) {
               const message = JSON.parse(line);
+              if (message.type === "turn.start") starts.push(message);
               if (message.type === "turn.start" && drop.has(message.turnId)) {
                 if (once) drop.delete(message.turnId);
                 continue;
@@ -1253,13 +1391,19 @@ describe("turn start timeout", () => {
         },
       },
     });
-    return { host, channels };
+    return { host, channels, starts };
   }
 
-  const send = (user: ActiveUser, threadId: string, turnId: string) =>
+  const send = (
+    user: ActiveUser,
+    threadId: string,
+    turnId: string,
+    model?: string,
+  ) =>
     user.client.req("POST", `/api/threads/${threadId}/messages`, {
       turnId,
       text: "x",
+      model,
     });
 
   test("a dropped turn.start fails the turn, the next turn runs, and a late turn.started changes nothing", async () => {
@@ -1314,8 +1458,8 @@ describe("turn start timeout", () => {
     h = await startServer({ turnStartTimeoutMs: limit });
     const { alice, threadId } = await sharedThread();
     const turnId = crypto.randomUUID();
-    const { channels } = await droppingHost(new Set([turnId]));
-    await send(alice, threadId, turnId);
+    const { channels, starts } = await droppingHost(new Set([turnId]));
+    await send(alice, threadId, turnId, "sonnet");
     await until(
       async () => (await turns(alice, threadId))[0]?.status === "running",
     );
@@ -1327,6 +1471,11 @@ describe("turn start timeout", () => {
     // After the limit from the first send, before the limit from the resend.
     await Bun.sleep(firstSent + limit + 200 - Date.now());
     expect((await turns(alice, threadId))[0].status).toBe("running");
+    // The resend has the turn's model too.
+    expect(starts).toEqual([
+      expect.objectContaining({ turnId, model: "sonnet" }),
+      expect.objectContaining({ turnId, model: "sonnet" }),
+    ]);
     channels[1]?.write(
       encodeLine({
         type: "turn.started",

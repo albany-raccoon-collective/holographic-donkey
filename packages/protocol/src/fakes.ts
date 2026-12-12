@@ -156,6 +156,13 @@ export interface FakeHostAgentOptions {
    * `no-capacity`. Return undefined to run the job. Default: no failures.
    */
   fail?: (job: Job) => JobError | undefined;
+  /**
+   * Fails the restore step of a `spawn` that has a backup to restore. Return
+   * the error message, or undefined to restore. The spawn fails with
+   * `restore-failed`, the husk stays `failed`, and the backup stays.
+   * Default: every restore succeeds.
+   */
+  failRestore?: (job: Extract<Job, { kind: "spawn" }>) => string | undefined;
   /** Serves a channel the control plane opens. Default: echo every byte back. */
   onStream?: (open: StreamOpen, channel: StreamChannel) => void;
 }
@@ -417,6 +424,16 @@ export class FakeHostAgent {
           return fail("no-template", `no template ${job.template}`);
         }
         this.setState(job.huskId, "creating");
+        if (
+          job.restoreFrom !== undefined &&
+          this.backups.has(job.restoreFrom)
+        ) {
+          const message = this.options.failRestore?.(job);
+          if (message !== undefined) {
+            this.setState(job.huskId, "failed", `spawn failed: ${message}`);
+            return fail("restore-failed", message);
+          }
+        }
         this.setState(job.huskId, "running");
         return {
           ok: true,
@@ -479,9 +496,9 @@ export class FakeHostAgent {
     }
   }
 
-  private setState(huskId: string, state: HuskState): void {
+  private setState(huskId: string, state: HuskState, reason?: string): void {
     this.husks.set(huskId, state);
-    this.send({ type: "husk.state", huskId, state, at: now() });
+    this.send({ type: "husk.state", huskId, state, reason, at: now() });
   }
 
   private openStream(open: StreamOpen): void {

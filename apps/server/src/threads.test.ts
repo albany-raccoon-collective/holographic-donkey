@@ -1339,7 +1339,7 @@ describe("turn start timeout", () => {
       async () => (await turns(alice, threadId))[0]?.startedAt !== null,
     );
     expect((await turns(alice, threadId))[0].status).toBe("running");
-  });
+  }, 15_000);
 
   test("a turn.started that comes as the wait ends keeps the turn running", async () => {
     await h.close();

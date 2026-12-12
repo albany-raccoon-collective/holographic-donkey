@@ -1248,7 +1248,7 @@ test("templates.prune deletes every template of each named project, and only tho
   expect([...driver.templates.keys()].sort()).toEqual(["tpl-1", "tpl-4"]);
 });
 
-test("templates.prune logs a failed delete and deletes the other templates", async () => {
+test("templates.prune logs a failed delete or list and deletes the other templates", async () => {
   const driver = buildDriver({
     before: (action, id) => {
       if (action === "deleteTemplate" && id === "tpl-0") {
@@ -1256,19 +1256,34 @@ test("templates.prune logs a failed delete and deletes the other templates", asy
       }
     },
   });
+  // The first list of GONE_2 fails.
+  let listFails = true;
+  const list = driver.projectTemplates.bind(driver);
+  driver.projectTemplates = async (projectId) => {
+    if (projectId === GONE_2 && listFails) {
+      listFails = false;
+      throw new Error("incus is not answering");
+    }
+    return list(projectId);
+  };
+  // GONE_2 comes before GONE_1 in the prune, so a failed list must not stop
+  // the deletes of the next project.
   templatesOf(driver, [GONE_1, GONE_1, GONE_2]);
   const log: string[] = [];
   const { cp } = await setup({ driver, log: (line) => log.push(line) });
-  cp.pruneTemplates("chocolate", [GONE_1, GONE_2]);
-  await until(() => driver.templates.size === 1);
-  expect(driver.templates.has("tpl-0")).toBe(true);
+  cp.pruneTemplates("chocolate", [GONE_2, GONE_1]);
+  await until(() => driver.templates.size === 2);
+  expect([...driver.templates.keys()].sort()).toEqual(["tpl-0", "tpl-2"]);
+  expect(log).toContain(
+    `templates.prune: cannot list the templates of deleted project ${GONE_2}: incus is not answering`,
+  );
   expect(log).toContain(
     `templates.prune: cannot delete template tpl-0 of deleted project ${GONE_1}: the disk is busy`,
   );
 
-  // The next prune tries again.
-  cp.pruneTemplates("chocolate", [GONE_1]);
-  await settle();
+  // The next prune tries again, and the list of GONE_2 works now.
+  cp.pruneTemplates("chocolate", [GONE_2, GONE_1]);
+  await until(() => !driver.templates.has("tpl-2"));
   expect(driver.calls.get("deleteTemplate:tpl-0")).toBe(2);
 });
 

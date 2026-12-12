@@ -24,8 +24,10 @@ import {
   FakeControlPlane,
   type Frame,
   formatEnvFile,
-  HUSK_ENV_PATH,
   HUSK_DELETED_REASON,
+  HUSK_ENV_PATH,
+  HUSK_PAUSED_REASON,
+  HUSK_STOPPED_REASON,
   type HuskState,
   type Job,
   type JobResult,
@@ -1809,8 +1811,8 @@ test("two agent-events channels on one connection keep their data apart", async 
 });
 
 test.each([
-  ["pause", "pause", "The husk paused."],
-  ["stop", "stop", "The husk stopped."],
+  ["pause", "pause", HUSK_PAUSED_REASON],
+  ["stop", "stop", HUSK_STOPPED_REASON],
   ["delete", "remove", HUSK_DELETED_REASON],
 ] as const)(
   "%s closes the husk's channels before the driver acts, and leaves other husks' channels open",

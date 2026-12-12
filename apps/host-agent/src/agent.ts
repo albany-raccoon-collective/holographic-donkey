@@ -11,6 +11,8 @@ import {
   type HostMessage,
   HUSK_DELETED_REASON,
   HUSK_ENV_PATH,
+  HUSK_PAUSED_REASON,
+  HUSK_STOPPED_REASON,
   type HuskState,
   isReservedEnvName,
   type Job,
@@ -399,7 +401,7 @@ export class HostAgent {
       case "pause":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running"]);
-          this.closeChannels(huskId, "The husk paused.");
+          this.closeChannels(huskId, HUSK_PAUSED_REASON);
           await this.driver.pause(huskId);
           this.setState(huskId, "paused");
           void this.sendCapacity();
@@ -446,7 +448,7 @@ export class HostAgent {
       case "stop":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running", "paused", "stopped"]);
-          this.closeChannels(huskId, "The husk stopped.");
+          this.closeChannels(huskId, HUSK_STOPPED_REASON);
           let backup: Backup | null = null;
           // A stop of a stopped husk only makes sure of the shrink.
           if (this.husks.get(huskId) !== "stopped") {
@@ -463,7 +465,7 @@ export class HostAgent {
             this.stopRelay(huskId);
             this.stopWatcher(huskId);
             // The husk ran during the backup, so new channels can be open.
-            this.closeChannels(huskId, "The husk stopped.");
+            this.closeChannels(huskId, HUSK_STOPPED_REASON);
           }
           // A stopped husk runs no services, so its old report is wrong.
           this.forgetServices(huskId);

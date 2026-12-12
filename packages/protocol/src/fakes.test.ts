@@ -251,6 +251,49 @@ test("a stopped husk's backup comes back in the next husk of its thread", async 
   });
 });
 
+test("a failed restore fails the spawn with restore-failed and keeps the backup", async () => {
+  let failures = 1;
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    failRestore: () =>
+      failures-- > 0 ? "git fetch origin failed: exit code 128" : undefined,
+  });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+
+  const restore = { ...spawn, huskId: "husk-2", restoreFrom: "husk-1" };
+  expect(await cp.sendJob("chocolate", restore)).toEqual({
+    ok: false,
+    error: {
+      code: "restore-failed",
+      message: "git fetch origin failed: exit code 128",
+    },
+  });
+  expect(host.backups.has("husk-1")).toBe(true);
+  expect(host.husks.get("husk-2")).toBe("failed");
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-2",
+    state: "failed",
+    reason: "spawn failed: git fetch origin failed: exit code 128",
+  });
+
+  // A retry with a new husk ID restores the kept backup.
+  expect(
+    await cp.sendJob("chocolate", { ...restore, huskId: "husk-3" }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-3", restored: true },
+  });
+  expect(host.backups.has("husk-1")).toBe(false);
+});
+
 test("a thread delete removes the backup, and a stopped husk cannot stop again", async () => {
   const host = new FakeHostAgent({
     hostId: "chocolate",
@@ -644,7 +687,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(5);
+  expect(PROTOCOL_VERSION).toBe(6);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

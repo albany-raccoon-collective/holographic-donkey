@@ -15,6 +15,10 @@ Owned by the **control plane** track (`track:control-plane`). See [PLAN.md](../.
 
 Husks run code that agents write. Let husks reach only the husk port with a firewall, never the web, portal, or internal port.
 
+## Terminal
+
+A thread member opens the husk's shared tmux session in the browser (#77, #86). `terminals.ts` serves `GET /api/threads/:id/terminal` on the web listener, and sends bytes and resizes over a `terminal` stream channel through the host hub, with credit for back pressure. It wakes a paused or stopped husk, or starts a husk for a thread with none, and opens the channel under the thread's lock, so no terminal opens while a pause, stop, or lifecycle delete runs. [API.md](API.md#thread-terminal-websocket) has the frames, the limits, and the close codes.
+
 ## Portals
 
 A portal is a port of a thread's husk that the thread's members open in a browser (#78). `portals.ts` has the portals API, the portal login, and the proxy. The proxy sends each request over `portal` stream channels through the host hub, with one keep-alive agent for each husk and port. Each husk has at most 32 open portal channels; an idle channel closes after 30 seconds. `/tls-ask` answers 200 only for a registered portal name, so Caddy issues on-demand certificates only for portals. `/portal-names` lists one registered name on each line, for the service that announces them with Avahi. API.md has the login rules. A service with a `portal` entry in the husk's services report registers its port by itself (#161), and when nothing answers on a port, the page shows the health of the service on that port.
@@ -47,7 +51,7 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 
 ## Setup templates
 
-`templates.ts` keeps one setup template for each project on each host (#81 part E). It sends `build-template` jobs, and polls GitHub for base branch moves with `If-None-Match`, because GitHub cannot reach the control plane on the LAN. One build runs for each project on each host at a time. A build gets a read token for its repo with `token.request`, with the build job's ID in `huskId`, only while it runs, and only on the host that runs it. It gets the project's secrets (never personal secrets) with `env.request` by the same rules, and the server saves the project's secrets version on the template at that time (#97). Each project secret change increments `projects.secrets_version`. A template with a lower version is out of date: a spawn never copies it, and the server builds it again.
+`templates.ts` keeps one setup template for each project on each host (#81 part E). It sends `build-template` jobs, and polls GitHub for base branch moves with `If-None-Match`, because GitHub cannot reach the control plane on the LAN. One build runs for each project on each host at a time. A build gets a read token for its repo with `token.request`, with the build job's ID in `huskId`, only while it runs, and only on the host that runs it. It gets the project's secrets (never personal secrets) with `env.request` by the same rules, and the server saves the project's secrets version on the template at that time (#97). Each project secret change increments `projects.secrets_version`. A template with a lower version is out of date: a spawn never copies it, and the server builds it again. After each host registers, the server sends `templates.prune` with the newest 10000 deleted projects, and it sends `templates.prune` with one project to each connected host when that project is deleted (#209). The list never holds a live project.
 
 ## Commands
 

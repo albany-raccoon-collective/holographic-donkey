@@ -201,7 +201,7 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }`, `creator`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
 | `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
-| `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. |
+| `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. Each host deletes the project's setup templates: a connected host at once, an offline host when it connects again. |
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
 
 **Setup templates.** Each host keeps a template of each project: a stopped VM after the repo's `.agents/setup` ran. A new husk copies the newest ready template on its host, also while a newer build runs. The server builds a template when the project is made, when a husk needs one on a host that has none, when the base branch moves, and on `rebuild`. It reads the base branch every 5 minutes for projects with a thread used in the last 7 days. While a project has no ready template on the husk's host, its turn stays `queued` with `waiting: "template"`. If the newest build failed and no template is ready, the husk starts without setup, and `template.reason` says why the build failed.
@@ -293,6 +293,40 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk is deleted (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.
+
+## Thread terminal (WebSocket)
+
+`GET /api/threads/:id/terminal?cols=<1-1000>&rows=<1-500>` with a WebSocket upgrade (#77, #86). It attaches to the shared tmux session of the thread's husk, as the user `husk`. Every member can open it and type in it. Before it opens, the server checks the same things as the thread stream: `Origin` (403), an `active` session (401), and membership (404). A `cols` or `rows` that is missing or out of range gets 400 `invalid-request`.
+
+**Husk state.** If the husk runs, the terminal connects at once. If it is paused or stopped, the server wakes it first. If the thread has no husk, the server starts one on the cap of the member who opened the terminal, the same as a portal page load. While the terminal waits, the server sends `waiting` frames. A terminal never opens while a pause, stop, or delete of the husk runs.
+
+**Frames from the server.** Text frames are JSON. Binary frames are terminal bytes, and come only after `ready`.
+
+| Frame | When |
+| --- | --- |
+| `{"type":"waiting","reason":"start"\|"wake"\|"cap"\|"room"\|"template"}` | The terminal waits for the husk: it starts, it wakes, the member has their cap of running turns, no host has room, or the project's setup template builds. The server sends it again when the reason changes. |
+| `{"type":"ready"}` | One time, when the terminal channel to the husk is open. |
+| Binary | Terminal output. |
+
+**Frames from the browser.** Binary frames are terminal input, at most 64 KiB each. The only text frame is `{"type":"resize","cols":n,"rows":n}`, with the same limits as the query. A resize before `ready` is kept and sent when the channel opens. Input before `ready` is kept too. Any other text frame, or a larger binary frame, closes the socket with 1008. Input counts as an interaction for the husk's idle timers; an open terminal with no input does not.
+
+**Flow control.** The server takes more output from the husk only while the socket has less than 1 MiB that the browser did not read. If more than 1 MiB of input waits for the husk, the server closes the socket with 1008.
+
+**Limits.** A user can have 4 terminal sockets open on one thread. The fifth closes with 4429.
+
+**Close codes.** The close reason is text to show, at most 123 bytes.
+
+| Code | Means |
+| --- | --- |
+| 1008 | The browser sent a frame that the server does not accept, or too much input waits. |
+| 4401 | The session ended. |
+| 4403 | The user is no longer a member. |
+| 4404 | The thread was deleted. |
+| 4409 | The husk cannot start or wake, such as after a failed restore. The reason says why. |
+| 4410 | The terminal channel closed. The reason comes from the host, such as "The husk paused.", "The husk stopped.", or "The husk was deleted." Open a new socket to reconnect. |
+| 4429 | The user has 4 terminal sockets open on this thread. |
+
+The audit log records `terminal.opened` and `terminal.closed` for each socket, with the thread, the husk, and for a close, the close code and the duration. The server never logs or stores terminal bytes.
 
 ## Portals
 

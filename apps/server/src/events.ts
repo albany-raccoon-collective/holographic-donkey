@@ -12,7 +12,11 @@ export type StreamMessage =
 export interface Subscriber {
   userId: string;
   sessionId: string;
-  send(message: StreamMessage): void;
+  /**
+   * Gets thread updates. A terminal socket has none: it only closes on a
+   * lost access, and it does not keep the husk running.
+   */
+  send?(message: StreamMessage): void;
   close(code: number, reason: string): void;
 }
 
@@ -35,12 +39,14 @@ export class ThreadEvents {
 
   /** The threads that have at least one open stream. Only members open one. */
   watched(): string[] {
-    return [...this.subscribers.keys()];
+    return [...this.subscribers]
+      .filter(([, set]) => [...set].some((subscriber) => subscriber.send))
+      .map(([threadId]) => threadId);
   }
 
   publish(threadId: string, message: StreamMessage): void {
     for (const subscriber of this.subscribers.get(threadId) ?? []) {
-      subscriber.send(message);
+      subscriber.send?.(message);
     }
   }
 

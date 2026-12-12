@@ -4,6 +4,17 @@ import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
 /** The most portals in one thread (#78 D7). */
 export const MAX_PORTALS = 16;
+/** The most characters of a portal title that the list shows (#230). */
+export const MAX_TITLE_LENGTH = 80;
+
+/** Cuts a title to MAX_TITLE_LENGTH characters, with an ellipsis. */
+function shortTitle(title: string) {
+  // By code point, so the cut never splits a surrogate pair.
+  const chars = Array.from(title);
+  return chars.length > MAX_TITLE_LENGTH
+    ? `${chars.slice(0, MAX_TITLE_LENGTH - 1).join("")}…`
+    : title;
+}
 
 /**
  * The thread's portals: links to web servers that run in its husk (#78 D7).
@@ -27,8 +38,12 @@ export function PortalsPanel({
   const portals = loaded.data?.portals ?? [];
   const full = portals.length >= MAX_PORTALS;
   const names = new Map(members.map((m) => [m.id, m.displayName]));
-  const addedBy = (id: string) =>
-    id === me.id ? "you" : (names.get(id) ?? "a former member");
+  const addedBy = (id: string | null) =>
+    id === null
+      ? "a service"
+      : id === me.id
+        ? "you"
+        : (names.get(id) ?? "a former member");
 
   const add = (event: FormEvent) => {
     event.preventDefault();
@@ -70,6 +85,10 @@ export function PortalsPanel({
         {portals.map((portal) => (
           <li key={portal.port}>
             <div className="grow">
+              {/* The husk sends the title, so it shows only as text. */}
+              {portal.title && (
+                <div className="portal-title">{shortTitle(portal.title)}</div>
+              )}
               <a
                 className="portal-link"
                 href={portal.url}

@@ -47,6 +47,10 @@ export const TURN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 export const HOST_TIMEOUT_REASON =
   "The husk's host did not answer in time. Try again.";
 
+/** The `failed` reason for a turn whose runner sent no `turn.started` in time. */
+export const RUNNER_NO_START_REASON =
+  "The husk's agent runner did not start the turn. It may be too old. Use Start fresh.";
+
 /** The `failed` reason for a turn whose thread was deleted while it ran. */
 export const THREAD_DELETED_REASON =
   "The thread was deleted before the turn finished.";
@@ -98,6 +102,11 @@ export interface TurnsDeps {
   templates: Templates;
   /** How long a turn waits for a job result before it fails. Default 10 minutes. */
   jobTimeoutMs?: number;
+  /**
+   * How long a turn waits for `turn.started` after each `turn.start` before
+   * it fails. An old runner drops a `turn.start` it cannot parse. Default 60 s.
+   */
+  turnStartTimeoutMs?: number;
   now: () => Date;
 }
 
@@ -184,6 +193,11 @@ export class Turns {
   private readonly portalStarts = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly intervals = new Set<ReturnType<typeof setInterval>>();
+  /** The `turn.started` wait of each turn, from its last `turn.start`. */
+  private readonly startTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
   /** Called when a husk becomes `deleted` or `failed`. */
@@ -598,6 +612,8 @@ export class Turns {
     this.intervals.clear();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    for (const timer of this.startTimers.values()) clearTimeout(timer);
+    this.startTimers.clear();
   }
 
   /** Waits until every queued pump of every thread has run. For tests. */
@@ -1227,15 +1243,47 @@ export class Turns {
     };
   }
 
+  /**
+   * Sends `turn.start`, and fails the turn if no `turn.started` comes in
+   * time. Each send starts the wait again. After a server restart, the pump
+   * sends `turn.start` again, so the wait starts again too.
+   */
   private sendStart(huskId: string, thread: Row, turn: Row): void {
-    this.write(huskId, {
+    const threadId = thread.id as string;
+    const turnId = turn.id as string;
+    const sent = this.write(huskId, {
       type: "turn.start",
-      threadId: thread.id as string,
-      turnId: turn.id as string,
+      threadId,
+      turnId,
       senderUserId: turn.sender_user_id as string,
       text: turn.text as string,
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
     });
+    if (!sent) return;
+    clearTimeout(this.startTimers.get(turnId));
+    const timer = setTimeout(() => {
+      this.startTimers.delete(turnId);
+      void this.startTimedOut(threadId, turnId).catch((error) =>
+        this.deps.log.error("turn start timeout failed", { turnId, error }),
+      );
+    }, this.deps.turnStartTimeoutMs ?? 60_000);
+    this.startTimers.set(turnId, timer);
+  }
+
+  /** Fails a running turn that has no `turn.started`. The husk stays. */
+  private async startTimedOut(threadId: string, turnId: string): Promise<void> {
+    const waiting = await one(
+      this.deps.db,
+      "SELECT 1 FROM turns WHERE id = $1 AND status = 'running' AND started_at IS NULL",
+      [turnId],
+    );
+    if (!waiting) return;
+    this.deps.log.warn("the runner did not start the turn", { turnId });
+    await this.end(threadId, turnId, {
+      status: "failed",
+      reason: RUNNER_NO_START_REASON,
+    });
+    this.kick(threadId);
   }
 
   /**
@@ -1344,6 +1392,8 @@ export class Turns {
       return true;
     });
     if (!ended) return;
+    clearTimeout(this.startTimers.get(turnId));
+    this.startTimers.delete(turnId);
     await this.husks.worked(threadId);
     await this.store(threadId, { type: "turn.ended", turnId, outcome });
     await this.publishTurn(turnId);

@@ -53,10 +53,11 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets`, `not-blocked` |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
+| 502 | `backup-delete-failed` |
 
 ## Shared shapes
 
@@ -95,11 +96,16 @@ type Thread = {
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
     restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns
   } | null;
-  activeTurnId: string | null; createdAt: string; updatedAt: string;
+  activeTurnId: string | null;
+  restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread
+  notices: { message: string; at: string }[]; // lines the server posts in the thread, oldest first
+  createdAt: string; updatedAt: string;
 };
 ```
 
 **Husk lifecycle.** A running husk pauses when its thread had no agent work for 5 minutes and no interaction for 20 minutes. A message, an open thread stream, the terminal, and a portal are interactions. An open stream keeps a running husk running, but does not wake a paused one; a message wakes it. A husk stops after 1 hour without use, and is deleted after 7 days without use. The server keeps a backup on the host and gives it to the thread's next husk. A husk with a queued or running turn is never paused, stopped, or deleted. To make room for a new husk, the server can stop or delete another user's idle husk, but not one with an interaction in the last 20 minutes. The server settings change these times.
+
+**Failed restore.** A new husk restores the saved work of the thread's earlier husk. If the restore fails, the server tries one more time with a new husk. If that fails too, `restoreFailed` is set and the turn fails. While it is set, each new turn fails at once with the same reason and starts no husk. Start fresh clears it.
 
 **Waiting turns.** A queued turn has `waiting`:
 - `cap`: the sender already has their cap of running turns, on any thread. The turn holds no host room. It starts when one of the sender's turns ends.
@@ -244,6 +250,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `GET /api/threads/:id/turns` | | `{ turns: Turn[] }` | Oldest first. |
 | `POST /api/threads/:id/messages` | `{ turnId, text }` | 202 `{ turn }` | Starts a turn billed to the sender. `turnId` is a UUID the browser makes, one per message; send the same one on a retry. The same `turnId` again returns the same turn and starts nothing. A `turnId` already used elsewhere gets 409 `conflict`. 409 `anthropic-credential-missing`. Turns on one thread run one at a time, in order. |
 | `POST /api/threads/:id/turns/:turnId/cancel` | `{}` | 202 `{ turn }` | 409 `turn-ended`. A queued turn is cancelled at once; a running turn ends when the runner confirms. |
+| `POST /api/threads/:id/start-fresh` | `{}` | 204 | Any member. 409 `not-blocked` if `restoreFailed` is null. Deletes the saved work of the thread's earlier husks on their hosts, then clears `restoreFailed` and the Claude Code session, and adds a notice. 502 `backup-delete-failed` if a host does not confirm a delete; the thread then stays blocked. |
 | `GET /api/threads/:id/events?afterSeq=0&limit=500` | | `{ events: { seq, event: AgentEvent }[], nextAfterSeq }` | Stored agent events, oldest first. `limit` is at most 1000. |
 | `GET /api/threads/:id/services` | | `{ services: ServicesView \| null }` | The latest services report of the thread's newest husk. `null` means no report yet. See [Husk services](#husk-services). |
 
@@ -280,7 +287,7 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | --- | --- | --- |
 | `agent-event` | `seq`, `event` | `event` is an `AgentEvent` (`turn.started`, `turn.event`, or `turn.ended`) from `packages/protocol`, unchanged. Each turn has at most one `turn.ended`. |
 | `turn` | `turn` | A turn is queued, starts, ends, or gets usage. |
-| `thread` | `thread` | The husk state, members, title, or active turn changed. |
+| `thread` | `thread` | The husk state, members, title, active turn, `restoreFailed`, or notices changed. |
 | `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk is deleted (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.

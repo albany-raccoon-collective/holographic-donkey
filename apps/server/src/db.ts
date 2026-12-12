@@ -387,6 +387,20 @@ const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN secrets_version int NOT NULL DEFAULT 0;
   ALTER TABLE templates ADD COLUMN secrets_version int NOT NULL DEFAULT 0;
   `,
+  // A failed restore (#132). The thread is blocked while restore_failed_at is
+  // set: its turns fail at once until a member chooses Start fresh. A notice
+  // is a line the server posts in a thread, such as after Start fresh.
+  `
+  ALTER TABLE threads ADD COLUMN restore_failed_message text;
+  ALTER TABLE threads ADD COLUMN restore_failed_at timestamptz;
+  CREATE TABLE thread_notices (
+    id bigserial PRIMARY KEY,
+    thread_id text NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    message text NOT NULL,
+    created_at timestamptz NOT NULL
+  );
+  CREATE INDEX thread_notices_thread ON thread_notices(thread_id, id);
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

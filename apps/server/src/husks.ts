@@ -179,7 +179,7 @@ export class Husks {
     const running =
       !result.ok &&
       result.error.code === "invalid-state" &&
-      result.error.message.endsWith(" is running");
+      result.error.message === `husk ${huskId} is running`;
     if (!result.ok && !running) {
       if (result.error.code === "no-capacity") {
         await this.evict([hostId], threadId);

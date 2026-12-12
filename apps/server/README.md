@@ -15,6 +15,10 @@ Owned by the **control plane** track (`track:control-plane`). See [PLAN.md](../.
 
 Husks run code that agents write. Let husks reach only the husk port with a firewall, never the web, portal, or internal port.
 
+## Terminal
+
+A thread member opens the husk's shared tmux session in the browser (#77, #86). `terminals.ts` serves `GET /api/threads/:id/terminal` on the web listener, and sends bytes and resizes over a `terminal` stream channel through the host hub, with credit for back pressure. It wakes a paused or stopped husk, or starts a husk for a thread with none, and opens the channel under the thread's lock, so no terminal opens while a pause, stop, or lifecycle delete runs. [API.md](API.md#thread-terminal-websocket) has the frames, the limits, and the close codes.
+
 ## Portals
 
 A portal is a port of a thread's husk that the thread's members open in a browser (#78). `portals.ts` has the portals API, the portal login, and the proxy. The proxy sends each request over `portal` stream channels through the host hub, with one keep-alive agent for each husk and port. Each husk has at most 32 open portal channels; an idle channel closes after 30 seconds. `/tls-ask` answers 200 only for a registered portal name, so Caddy issues on-demand certificates only for portals. `/portal-names` lists one registered name on each line, for the service that announces them with Avahi. API.md has the login rules.

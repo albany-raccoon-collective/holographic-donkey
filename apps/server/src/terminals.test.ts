@@ -61,11 +61,14 @@ async function setup(options: { template?: boolean } = {}) {
   });
   const jobs: Job[] = [];
   const terminals: HostTerminal[] = [];
+  /** Each job the host finishes and each terminal open, in order. */
+  const order: string[] = [];
   let connected: Awaited<ReturnType<typeof connectHost>> | undefined;
   connected = await connectHost(h, "host-1", {
     host: {
       fail: (job) => {
         jobs.push(job);
+        order.push(`job:${job.kind}`);
         return undefined;
       },
       onStream: (open, channel) => {
@@ -75,6 +78,7 @@ async function setup(options: { template?: boolean } = {}) {
         }
         if (open.kind !== "terminal") return channel.close("not supported");
         terminals.push({ huskId: open.huskId, session: open.session, channel });
+        order.push("terminal.open");
         channel.onData = (data) => channel.write(data);
       },
     },
@@ -95,6 +99,7 @@ async function setup(options: { template?: boolean } = {}) {
     threadId,
     jobs,
     terminals,
+    order,
     agent: (connected as NonNullable<typeof connected>).agent,
   };
 }
@@ -397,6 +402,20 @@ test("a large binary frame and an unknown text frame get 1008, and the fifth soc
   }
   const fifth = openTerminal(alice, threadId);
   expect((await fifth.closed).code).toBe(4429);
+  await until(
+    async () =>
+      (
+        await h.db.query(
+          "SELECT 1 FROM audit_log WHERE action = 'terminal.closed' AND details->>'code' = '4429'",
+        )
+      ).length === 1,
+  );
+  // The refused socket's open entry has no husk; every other socket's has one.
+  expect(
+    await h.db.query(
+      "SELECT 1 FROM audit_log WHERE action = 'terminal.opened' AND details->>'huskId' IS NULL",
+    ),
+  ).toHaveLength(1);
   four[0]?.ws.close();
   await four[0]?.closed;
   const again = openTerminal(alice, threadId);
@@ -522,4 +541,75 @@ test("a browser that reads nothing gets at most 1 MiB plus one credit window, an
   ws.data.terminal?.drain();
   await until(() => received > stalled);
   expect(closes).toEqual([]);
+});
+
+test("input over 1 MiB that waits for the husk to run closes the socket with 1008", async () => {
+  // Before ready: the terminal waits for the setup template, so it keeps input.
+  const { alice, threadId, terminals } = await setup({ template: false });
+  const waiting = openTerminal(alice, threadId);
+  await until(() => waiting.texts.some((t) => t.reason === "template"));
+  const frame = new Uint8Array(MAX_INPUT_FRAME);
+  for (let i = 0; i < MAX_BUFFERED / MAX_INPUT_FRAME; i++)
+    waiting.ws.send(frame);
+  // Exactly 1 MiB is kept: a resize after it still gets through to the server.
+  waiting.ws.send(JSON.stringify({ type: "resize", cols: 90, rows: 20 }));
+  await Bun.sleep(200);
+  expect(waiting.ws.readyState).toBe(WebSocket.OPEN);
+  waiting.ws.send(new Uint8Array(1));
+  expect(await waiting.closed).toEqual({
+    code: 1008,
+    reason: "Too much terminal input waits for the husk.",
+  });
+  expect(terminals).toHaveLength(0);
+});
+
+test("input over 1 MiB that waits for the host's credit closes the socket with 1008", async () => {
+  const { alice, threadId, terminals } = await setup();
+  await runTurn(alice, threadId);
+  const term = openTerminal(alice, threadId);
+  await term.ready();
+  // The host reads input but never credits it, and echoes nothing.
+  const host = terminals[0]?.channel as StreamChannel;
+  host.onData = undefined;
+  host.credit = () => {};
+  const frame = new Uint8Array(MAX_INPUT_FRAME);
+  const frames = (STREAM_INITIAL_WINDOW + MAX_BUFFERED) / MAX_INPUT_FRAME;
+  for (let i = 0; i < frames; i++) term.ws.send(frame);
+  await Bun.sleep(300);
+  // One credit window reached the host, and exactly 1 MiB waits: still open.
+  expect(term.ws.readyState).toBe(WebSocket.OPEN);
+  term.ws.send(new Uint8Array(1));
+  expect(await term.closed).toEqual({
+    code: 1008,
+    reason: "Too much terminal input waits for the husk.",
+  });
+  await until(() => host.closed);
+});
+
+test("no terminal opens while a pause runs for the husk; it opens after a wake", async () => {
+  const { alice, threadId, terminals, order, agent } = await setup();
+  await runTurn(alice, threadId);
+  // Jobs now wait for completeJobs(), so the pause holds the thread's lock.
+  (
+    agent as unknown as { options: { autoComplete?: boolean } }
+  ).options.autoComplete = false;
+  h.advance(30 * 60_000);
+  void h.app.services.turns.husks.sweep();
+  await until(() => agent.runningJobIds.some((id) => id.startsWith("pause:")));
+  const term = openTerminal(alice, threadId);
+  await term.opened;
+  await Bun.sleep(300);
+  expect(term.texts).toEqual([]);
+  expect(terminals).toHaveLength(0);
+  // The pause finishes; the terminal then wakes the husk and opens.
+  await until(() => {
+    agent.completeJobs();
+    return term.texts.some((t) => t.type === "ready");
+  });
+  expect(order.slice(order.lastIndexOf("job:pause"))).toEqual([
+    "job:pause",
+    "job:wake",
+    "terminal.open",
+  ]);
+  expect(term.texts).toEqual([{ type: "ready" }]);
 });

@@ -99,6 +99,23 @@ export class Terminals {
         4429,
         `You have ${MAX_TERMINALS} terminals open on this thread. Close one first.`,
       );
+      // A refused socket is audited too, with no husk and no duration.
+      const { threadId, userId, ip } = ws.data;
+      const record = (action: "terminal.opened" | "terminal.closed") =>
+        this.deps.audit.record({
+          action,
+          actorUserId: userId,
+          ip,
+          details:
+            action === "terminal.opened"
+              ? { threadId, huskId: null }
+              : { threadId, huskId: null, code: 4429, durationMs: 0 },
+        });
+      void record("terminal.opened")
+        .then(() => record("terminal.closed"))
+        .catch((error) =>
+          this.deps.log.error("terminal audit failed", { threadId, error }),
+        );
       return;
     }
     this.sockets.set(key, set);

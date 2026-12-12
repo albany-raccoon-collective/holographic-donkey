@@ -674,6 +674,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
           senderUserId: "user-1",
           text: "which bun",
           resumeSessionId: null,
+          model: null,
         }),
       );
       const ended = () =>

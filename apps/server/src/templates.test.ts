@@ -833,3 +833,91 @@ describe("secrets for setup", () => {
     expect(builds(host.agent)).toHaveLength(2);
   });
 });
+
+describe("templates.prune", () => {
+  const remove = async (user: ActiveUser, projectId: string) => {
+    const reply = await user.client.req("DELETE", `/api/projects/${projectId}`);
+    expect(reply.status).toBe(204);
+  };
+
+  test("a host that registers gets every deleted project, newest first, after register.accepted", async () => {
+    const alice = await owner();
+    const live = await project(alice);
+    const older = await project(alice);
+    const newer = await project(alice);
+    await remove(alice, older);
+    h.advance(1000);
+    await remove(alice, newer);
+
+    const host = await connectHost(h, "host-1");
+    expect(host.reply.type).toBe("register.accepted");
+    // Each frame is a separate WebSocket message, so a prune sent before
+    // register.accepted would already be recorded here.
+    expect(host.agent.templatePrunes).toEqual([]);
+    await until(() => host.agent.templatePrunes.length === 1);
+    expect(host.agent.templatePrunes).toEqual([[newer, older]]);
+    expect(host.agent.templatePrunes.flat()).not.toContain(live);
+  });
+
+  test("a delete goes to each connected host, and an offline host gets it at its next registration", async () => {
+    const alice = await owner();
+    const live = await project(alice);
+    const gone = await project(alice);
+    const online = await connectHost(h, "host-1");
+    const offline = await connectHost(h, "host-2");
+    await until(
+      () =>
+        online.agent.templatePrunes.length === 1 &&
+        offline.agent.templatePrunes.length === 1,
+    );
+    expect(online.agent.templatePrunes).toEqual([[]]);
+    offline.agent.disconnect();
+    await until(() => !h.app.services.hub.isConnected("host-2"));
+
+    await remove(alice, gone);
+    await until(() => online.agent.templatePrunes.length === 2);
+    expect(online.agent.templatePrunes).toEqual([[], [gone]]);
+    expect(offline.agent.templatePrunes).toEqual([[]]);
+
+    await offline.connect();
+    await until(() => offline.agent.templatePrunes.length === 2);
+    expect(offline.agent.templatePrunes).toEqual([[], [gone]]);
+    expect(online.agent.templatePrunes).toHaveLength(2);
+    expect(
+      [...online.agent.templatePrunes, ...offline.agent.templatePrunes].flat(),
+    ).not.toContain(live);
+  });
+
+  test("with more than 10000 deleted projects, a host gets the newest 10000", async () => {
+    const alice = await activeUser(h, "alice");
+    const insert = (deletedAt: Date | null, count: number) =>
+      h.db.query(
+        `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, deleted_at)
+         SELECT gen_random_uuid()::text, $1, 'o/r', 'main', '{}'::jsonb, 'creator',
+                $2::timestamptz - make_interval(secs => g)
+         FROM generate_series(1, $3::int) g`,
+        [alice.id, deletedAt, count],
+      );
+    await insert(new Date(h.clock.t), 10_001);
+    await insert(null, 1);
+    const ids = async (sql: string) =>
+      (await h.db.query(sql)).map((row) => row.id as string);
+    const [live] = await ids(
+      "SELECT id FROM projects WHERE deleted_at IS NULL",
+    );
+    const [newest] = await ids(
+      "SELECT id FROM projects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 1",
+    );
+    const [oldest] = await ids(
+      "SELECT id FROM projects WHERE deleted_at IS NOT NULL ORDER BY deleted_at LIMIT 1",
+    );
+
+    const host = await connectHost(h, "host-1");
+    await until(() => host.agent.templatePrunes.length === 1);
+    const [list] = host.agent.templatePrunes;
+    expect(list).toHaveLength(10_000);
+    expect(list?.[0]).toBe(newest as string);
+    expect(list).not.toContain(oldest as string);
+    expect(list).not.toContain(live as string);
+  });
+});

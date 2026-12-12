@@ -827,18 +827,7 @@ export class Turns {
       return;
     }
     if ("failed" in husk) {
-      const done = await this.deps.db.query(
-        `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
-         WHERE id = $1 AND status = 'queued' RETURNING id`,
-        [turnId, husk.failed, this.deps.now()],
-      );
-      if (done.length === 1) {
-        await this.publishEnded(threadId, turnId, {
-          status: "failed",
-          reason: husk.failed,
-        });
-      }
-      this.kick(threadId);
+      await this.failQueued(threadId, turnId, husk.failed);
       return;
     }
     const token = generateTurnToken();

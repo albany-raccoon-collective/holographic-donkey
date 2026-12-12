@@ -906,3 +906,22 @@ test("150 requests at the same time over two ports all get the page", async () =
   expect(replies.filter((r) => r.status !== 200)).toEqual([]);
   expect(Date.now() - started).toBeLessThan(10_000);
 }, 30_000);
+
+test("a page load on a thread that a failed restore blocks gets the reason, and sends no spawn", async () => {
+  const { alice, newThread, jobs } = await setup();
+  const threadId = await newThread();
+  await register(alice, threadId, 3000);
+  await h.db.query(
+    `UPDATE threads SET restore_failed_message = 'test-restore-broken',
+       restore_failed_at = now() WHERE id = $1`,
+    [threadId],
+  );
+  const host = hostOf(threadId, 3000);
+  const page = await portal("/", { host, cookie: await login(alice, host) });
+  expect(page.status).toBe(502);
+  expect(page.body).toContain("The husk did not start");
+  expect(page.body).toContain("test-restore-broken");
+  expect(page.body).toContain("Start fresh");
+  expect(jobs.filter((job) => job.kind === "spawn")).toHaveLength(0);
+  expect(await huskOf(threadId)).toBeUndefined();
+});

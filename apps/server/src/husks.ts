@@ -73,7 +73,7 @@ export const lastUsed = (husk: Row) =>
 const IDLE = `NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = h.thread_id AND q.status IN ('queued', 'running'))`;
 
 /** The thread's newest husk that is not deleted or failed. */
-const CURRENT = `SELECT id FROM husks WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed') ORDER BY created_at DESC LIMIT 1`;
+export const CURRENT = `SELECT id FROM husks WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed') ORDER BY created_at DESC LIMIT 1`;
 
 export class Husks {
   /**

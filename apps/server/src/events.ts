@@ -1,10 +1,12 @@
 import type { AgentEvent } from "@holographic-donkey/protocol";
+import type { ServicesView } from "./husk-services.ts";
 
 /** One message on the browser's thread WebSocket (see API.md). */
 export type StreamMessage =
   | { type: "agent-event"; seq: number; event: AgentEvent }
   | { type: "turn"; turn: unknown }
-  | { type: "thread"; thread: unknown };
+  | { type: "thread"; thread: unknown }
+  | { type: "services"; services: ServicesView | null };
 
 /** A browser watching a thread. */
 export interface Subscriber {

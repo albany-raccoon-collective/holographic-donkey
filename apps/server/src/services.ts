@@ -8,6 +8,7 @@ import type { Db } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import type { HostHub } from "./hub.ts";
+import type { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import type { Secrets } from "./secrets.ts";
@@ -33,5 +34,6 @@ export interface Services {
   secrets: Secrets;
   templates: Templates;
   events: ThreadEvents;
+  huskServices: HuskServices;
   now: () => Date;
 }

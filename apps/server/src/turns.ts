@@ -9,6 +9,7 @@ import {
   type HuskSize,
   type HuskStateReport,
   LineDecoder,
+  type ModelChoice,
   type Project,
   RUNNER_RESTARTED_REASON,
   type StreamChannel,
@@ -147,6 +148,7 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
     threadId: row.thread_id as string,
     senderUserId: row.sender_user_id as string,
     text: row.text as string,
+    model: (row.model as ModelChoice | null) ?? null,
     status: row.status as TurnStatus,
     reason: (row.reason as string | null) ?? null,
     waiting:
@@ -221,13 +223,15 @@ export class Turns {
 
   /**
    * Queues the turn for a message. The turn ID is the idempotency key: the
-   * same turn ID again returns the same turn and starts nothing.
+   * same turn ID again returns the same turn and starts nothing, and keeps
+   * the turn's first model.
    */
   async send(
     threadId: string,
     senderUserId: string,
     turnId: string,
     text: string,
+    model: ModelChoice | null,
   ) {
     await this.deps.db.transaction(async (tx) => {
       const inserted = await tx.query(
@@ -237,9 +241,9 @@ export class Turns {
       );
       if (inserted.length === 1) {
         await tx.query(
-          `INSERT INTO turns (id, thread_id, sender_user_id, status)
-           VALUES ($1, $2, $3, 'queued')`,
-          [turnId, threadId, senderUserId],
+          `INSERT INTO turns (id, thread_id, sender_user_id, status, model)
+           VALUES ($1, $2, $3, 'queued', $4)`,
+          [turnId, threadId, senderUserId, model],
         );
       }
     });
@@ -1258,7 +1262,7 @@ export class Turns {
       senderUserId: turn.sender_user_id as string,
       text: turn.text as string,
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
-      model: null,
+      model: (turn.model as ModelChoice | null) ?? null,
     });
     if (!sent) return;
     clearTimeout(this.startTimers.get(turnId));

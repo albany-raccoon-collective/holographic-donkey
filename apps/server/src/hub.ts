@@ -30,6 +30,8 @@ import { type Candidate, type Need, pickHost, reserve } from "./scheduler.ts";
 // validated with ControlPlaneMessageSchema before it is encoded.
 
 export const HEARTBEAT_INTERVAL_MS = 10_000;
+/** The most `portal` channels open to one husk at a time. */
+export const MAX_PORTAL_CHANNELS = 32;
 /** Three missed heartbeats mean the connection is dead. */
 const MISSED_HEARTBEATS = 3;
 
@@ -74,6 +76,13 @@ export class HostHub {
   private readonly connections = new Map<string, Connection>();
   /** Room reserved for husks placed since a host's last capacity report. */
   private readonly reserved = new Map<string, Capacity>();
+  /** Open portal channels of each husk, and the opens that wait for a slot. */
+  private readonly portalSlots = new Map<
+    string,
+    { open: number; waiting: (() => void)[] }
+  >();
+  /** The husk of each open portal channel. */
+  private readonly portalChannels = new Map<StreamChannel, string>();
 
   constructor(
     private readonly db: Db,
@@ -167,25 +176,91 @@ export class HostHub {
 
   /** Opens an `agent-events` channel to a husk. Throws if the host is not connected. */
   openAgentEvents(hostId: string, huskId: string): StreamChannel {
+    return this.openChannel(hostId, { kind: "agent-events", huskId });
+  }
+
+  /**
+   * Opens a `portal` channel to a TCP port in a husk. Each husk has at most
+   * MAX_PORTAL_CHANNELS open; above that, the open waits for a free one. The
+   * channel credits the host only when its reader calls `credit`. Rejects if
+   * the host is not connected.
+   */
+  async openPortal(
+    hostId: string,
+    huskId: string,
+    port: number,
+  ): Promise<StreamChannel> {
+    let slots = this.portalSlots.get(huskId);
+    if (!slots) {
+      slots = { open: 0, waiting: [] };
+      this.portalSlots.set(huskId, slots);
+    }
+    if (slots.open >= MAX_PORTAL_CHANNELS) {
+      const queue = slots.waiting;
+      await new Promise<void>((resolve) => queue.push(resolve));
+    } else {
+      slots.open++;
+    }
+    try {
+      const channel = this.openChannel(
+        hostId,
+        { kind: "portal", huskId, port },
+        true,
+      );
+      this.portalChannels.set(channel, huskId);
+      return channel;
+    } catch (error) {
+      this.freePortalSlot(huskId);
+      throw error;
+    }
+  }
+
+  private openChannel(
+    hostId: string,
+    open:
+      | { kind: "agent-events"; huskId: string }
+      | { kind: "portal"; huskId: string; port: number },
+    manualCredit = false,
+  ): StreamChannel {
     const connection = this.connections.get(hostId);
     if (!connection?.registered) {
       throw new Error(`host ${hostId} is not connected`);
     }
     // Channel IDs are never reused on a connection.
     const channelId = connection.nextChannelId++;
-    const channel = new StreamChannel(
+    const channel: StreamChannel = new StreamChannel(
       channelId,
       (frame) => this.sendFrame(connection, frame),
-      (message) => this.send(connection, message),
+      (message) => {
+        if (message.type === "stream.close") this.channelEnded(channel);
+        this.send(connection, message);
+      },
+      manualCredit,
     );
     connection.channels.set(channelId, channel);
-    this.send(connection, {
-      type: "stream.open",
-      kind: "agent-events",
-      channelId,
-      huskId,
-    });
+    this.send(connection, { type: "stream.open", channelId, ...open });
     return channel;
+  }
+
+  /** Frees the portal slot of a channel that closed, once. */
+  private channelEnded(channel: StreamChannel): void {
+    const huskId = this.portalChannels.get(channel);
+    if (huskId === undefined) return;
+    this.portalChannels.delete(channel);
+    this.freePortalSlot(huskId);
+  }
+
+  /** Gives the slot to the next waiting open, or frees it. */
+  private freePortalSlot(huskId: string): void {
+    const slots = this.portalSlots.get(huskId);
+    if (!slots) return;
+    const next = slots.waiting.shift();
+    if (next) {
+      next();
+      return;
+    }
+    slots.open--;
+    if (slots.open === 0) this.portalSlots.delete(huskId);
   }
 
   /** Closes every connection, as at shutdown. */
@@ -379,6 +454,7 @@ export class HostHub {
       case "stream.close": {
         const channel = connection.channels.get(message.channelId);
         connection.channels.delete(message.channelId);
+        if (channel) this.channelEnded(channel);
         channel?.ended(message.reason);
         return;
       }
@@ -493,7 +569,10 @@ export class HostHub {
     if (connection.timer) clearInterval(connection.timer);
     const channels = [...connection.channels.values()];
     connection.channels.clear();
-    for (const channel of channels) channel.ended("connection dropped");
+    for (const channel of channels) {
+      this.channelEnded(channel);
+      channel.ended("connection dropped");
+    }
     if (this.connections.get(connection.hostId) !== connection) return;
     this.connections.delete(connection.hostId);
     this.reserved.delete(connection.hostId);

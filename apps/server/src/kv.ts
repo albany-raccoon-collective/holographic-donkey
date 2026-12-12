@@ -6,6 +6,8 @@ import { RedisClient } from "bun";
  */
 export interface Kv {
   get(key: string): Promise<string | null>;
+  /** Gets and deletes `key` in one step, so only one caller gets its value. */
+  take(key: string): Promise<string | null>;
   /** Sets `key`, expiring after `ttlSeconds` when given. */
   set(key: string, value: string, ttlSeconds?: number): Promise<void>;
   del(key: string): Promise<void>;
@@ -18,6 +20,7 @@ export function connectRedis(url: string): Kv & { close(): void } {
   const redis = new RedisClient(url);
   return {
     get: (key) => redis.get(key),
+    take: (key) => redis.getdel(key),
     set: async (key, value, ttlSeconds) => {
       if (ttlSeconds) await redis.set(key, value, "EX", Math.ceil(ttlSeconds));
       else await redis.set(key, value);
@@ -53,6 +56,12 @@ export class MemoryKv implements Kv {
       return null;
     }
     return entry.value;
+  }
+
+  async take(key: string): Promise<string | null> {
+    const value = await this.get(key);
+    this.values.delete(key);
+    return value;
   }
 
   async set(key: string, value: string, ttlSeconds?: number): Promise<void> {

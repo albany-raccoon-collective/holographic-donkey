@@ -14,12 +14,20 @@ export interface GithubAppConfig {
 export interface Config {
   /** The web UI and browser API origin, such as `https://hd.example.lan`. */
   webOrigin: string;
-  /** Portals live under this domain in phase 3, such as `husks.example-portals.lan`. */
+  /**
+   * Portal names end in this domain. `local` is mDNS mode: each portal is
+   * `<thread id>-p<port>.local`. Any other value is DNS mode, such as
+   * `husks.example-portals.lan`, with a wildcard DNS record.
+   */
   portalDomain: string;
   /** Where the web UI and browser API listen. */
   webListen: { hostname: string; port: number };
   /** Where host agents and the model proxy listen. Husks reach only this one. */
   huskListen: { hostname: string; port: number };
+  /** Where Caddy sends portal requests. */
+  portalListen: { hostname: string; port: number };
+  /** `/tls-ask` and `/portal-names`, for Caddy and the machine's mDNS service. */
+  internalListen: { hostname: string; port: number };
   /** Take the client IP from the last `X-Forwarded-For` entry (behind Caddy). */
   trustProxy: boolean;
   /**
@@ -111,9 +119,13 @@ export class ConfigError extends Error {
   override name = "ConfigError";
 }
 
+/** The `PORTAL_DOMAIN` of mDNS mode. */
+export const MDNS_PORTAL_DOMAIN = "local";
+
 /**
  * Refuses a portal domain that shares a registrable domain with the web UI,
- * so a portal page can never set or read the web UI's cookies.
+ * so a portal page can never set or read the web UI's cookies. In mDNS mode,
+ * each portal name is a registrable domain of its own.
  */
 export function checkDomains(webOrigin: string, portalDomain: string): void {
   const url = new URL(webOrigin);
@@ -125,6 +137,7 @@ export function checkDomains(webOrigin: string, portalDomain: string): void {
       `WEB_ORIGIN must be an origin with no path, such as ${url.origin}.`,
     );
   }
+  if (portalDomain === MDNS_PORTAL_DOMAIN) return;
   const web = getDomain(url.hostname, { allowPrivateDomains: true });
   const portal = getDomain(portalDomain.replace(/^\*\./, ""), {
     allowPrivateDomains: true,
@@ -165,8 +178,15 @@ export async function loadConfig(
   checkDomains(webOrigin, portalDomain);
   const webListen = listen(env.WEB_LISTEN, "127.0.0.1:3000");
   const huskListen = listen(env.HUSK_LISTEN, "0.0.0.0:3001");
-  if (webListen.port === huskListen.port) {
-    throw new ConfigError("WEB_LISTEN and HUSK_LISTEN need different ports.");
+  const portalListen = listen(env.PORTAL_LISTEN, "127.0.0.1:3002");
+  const internalListen = listen(env.INTERNAL_LISTEN, "127.0.0.1:3003");
+  const ports = [webListen, huskListen, portalListen, internalListen].map(
+    (l) => l.port,
+  );
+  if (new Set(ports).size !== ports.length) {
+    throw new ConfigError(
+      "WEB_LISTEN, HUSK_LISTEN, PORTAL_LISTEN, and INTERNAL_LISTEN need different ports.",
+    );
   }
   let github: GithubAppConfig | undefined;
   if (env.GITHUB_APP_ID) {
@@ -195,6 +215,8 @@ export async function loadConfig(
     portalDomain,
     webListen,
     huskListen,
+    portalListen,
+    internalListen,
     trustProxy: env.TRUST_PROXY === "1",
     huskTemplate: env.HUSK_TEMPLATE ?? "husk-template",
     basePollIntervalMs: pollMinutes * 60 * 1000,

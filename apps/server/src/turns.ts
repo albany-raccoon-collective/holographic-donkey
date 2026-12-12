@@ -52,6 +52,15 @@ const REOPEN_DELAY_MS = 1000;
 /** Why a queued turn has not started. */
 export type TurnWaiting = "cap" | "room" | "template";
 
+/** What `ensureHusk` did: the husk runs, it waits, or it failed. */
+type HuskOutcome =
+  | { id: string; hostId: string }
+  | { waiting: "room" | "template" }
+  | { failed: string };
+
+/** What `startHusk` did. */
+export type StartOutcome = "running" | TurnWaiting | { error: string };
+
 export type TurnStatus =
   | "queued"
   | "running"
@@ -153,6 +162,8 @@ export class Turns {
   private readonly senderLocks = new Map<string, Promise<void>>();
   /** Turns of each sender that passed the cap and are not running yet. */
   private readonly starting = new Map<string, number>();
+  /** Threads whose husk a portal starts with no turn. */
+  private readonly portalStarts = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly intervals = new Set<ReturnType<typeof setInterval>>();
   /** Called when a thread's husk or active turn changes. */
@@ -476,15 +487,17 @@ export class Turns {
       "SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'",
       [request.huskId],
     );
+    // A husk that a portal starts has no turn, so it clones the same way.
     const cloning =
       !running &&
       permission === "read" &&
       husk.state === "creating" &&
-      (await one(
-        this.deps.db,
-        "SELECT 1 FROM turns WHERE thread_id = $1 AND status = 'queued'",
-        [husk.thread_id],
-      ));
+      (this.portalStarts.has(husk.thread_id as string) ||
+        (await one(
+          this.deps.db,
+          "SELECT 1 FROM turns WHERE thread_id = $1 AND status = 'queued'",
+          [husk.thread_id],
+        )));
     if (!running && !cloning) {
       return refuse("no-active-turn", "No turn is running in this husk.");
     }
@@ -598,17 +611,7 @@ export class Turns {
   private async takeSlot(turn: Row): Promise<boolean> {
     const sender = turn.sender_user_id as string;
     return chain(this.senderLocks, sender, async () => {
-      const row = await one(
-        this.deps.db,
-        `SELECT u.max_concurrent_turns,
-           (SELECT count(*) FROM turns WHERE sender_user_id = u.id AND status = 'running')::int AS running
-         FROM users u WHERE u.id = $1`,
-        [sender],
-      );
-      const cap = Number(
-        row?.max_concurrent_turns ?? this.deps.settings.maxConcurrentTurns,
-      );
-      const used = Number(row?.running ?? 0) + (this.starting.get(sender) ?? 0);
+      const { cap, used } = await this.capUse(sender);
       // An older turn of this sender that waits for the cap goes first.
       const older = await one(
         this.deps.db,
@@ -625,6 +628,66 @@ export class Turns {
       }
       this.starting.set(sender, (this.starting.get(sender) ?? 0) + 1);
       return true;
+    });
+  }
+
+  /** The sender's cap, and the slots that running and starting turns use. */
+  private async capUse(sender: string): Promise<{ cap: number; used: number }> {
+    const row = await one(
+      this.deps.db,
+      `SELECT u.max_concurrent_turns,
+         (SELECT count(*) FROM turns WHERE sender_user_id = u.id AND status = 'running')::int AS running
+       FROM users u WHERE u.id = $1`,
+      [sender],
+    );
+    const cap = Number(
+      row?.max_concurrent_turns ?? this.deps.settings.maxConcurrentTurns,
+    );
+    const used = Number(row?.running ?? 0) + (this.starting.get(sender) ?? 0);
+    return { cap, used };
+  }
+
+  /**
+   * Starts the thread's husk with no turn, as a portal page load does. The
+   * start takes a cap slot of `userId` while it runs, as a turn does, and it
+   * does not go before a turn of `userId` that waits for the cap. A paused or
+   * stopped husk is not this method's job: `husks.ensureAwake` wakes it.
+   */
+  async startHusk(threadId: string, userId: string): Promise<StartOutcome> {
+    return this.withThread(threadId, async () => {
+      const thread = await one(
+        this.deps.db,
+        `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity
+         FROM threads t JOIN projects p ON p.id = t.project_id
+         WHERE t.id = $1 AND t.deleted_at IS NULL`,
+        [threadId],
+      );
+      if (!thread) return { error: "The thread was deleted." };
+      const slot = await chain(this.senderLocks, userId, async () => {
+        const { cap, used } = await this.capUse(userId);
+        const waiting = await one(
+          this.deps.db,
+          `SELECT 1 FROM turns
+           WHERE sender_user_id = $1 AND status = 'queued' AND waiting = 'cap'`,
+          [userId],
+        );
+        if (used >= cap || waiting) return false;
+        this.starting.set(userId, (this.starting.get(userId) ?? 0) + 1);
+        return true;
+      });
+      if (!slot) return "cap";
+      this.portalStarts.add(threadId);
+      let outcome: HuskOutcome;
+      try {
+        outcome = await this.ensureHusk(thread, crypto.randomUUID());
+      } finally {
+        this.portalStarts.delete(threadId);
+        this.releaseSlot(userId);
+      }
+      await this.kickSender(userId);
+      if ("waiting" in outcome) return outcome.waiting;
+      if ("failed" in outcome) return { error: outcome.failed };
+      return "running";
     });
   }
 
@@ -730,7 +793,25 @@ export class Turns {
     const threadId = thread.id as string;
     const turnId = next.id as string;
     const husk = await this.ensureHusk(thread, turnId);
-    if (!husk) return;
+    if ("waiting" in husk) {
+      await this.setWaiting(turnId, husk.waiting);
+      return;
+    }
+    if ("failed" in husk) {
+      const done = await this.deps.db.query(
+        `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
+         WHERE id = $1 AND status = 'queued' RETURNING id`,
+        [turnId, husk.failed, this.deps.now()],
+      );
+      if (done.length === 1) {
+        await this.publishEnded(threadId, turnId, {
+          status: "failed",
+          reason: husk.failed,
+        });
+      }
+      this.kick(threadId);
+      return;
+    }
     const token = generateTurnToken();
     const expiresAt = new Date(this.deps.now().getTime() + TURN_TOKEN_TTL_MS);
     const started = await this.deps.db.transaction(async (tx) => {
@@ -768,13 +849,11 @@ export class Turns {
   }
 
   /**
-   * Makes sure the thread has a running husk. Returns undefined if the turn
-   * must wait for room, or failed. A turn that waits for room records it.
+   * Makes sure the thread has a running husk, or says why it waits or why it
+   * failed. `key` names a wake job, so a retry joins the same wake. Call it
+   * under the thread's lock.
    */
-  private async ensureHusk(
-    thread: Row,
-    turnId: string,
-  ): Promise<{ id: string; hostId: string } | undefined> {
+  private async ensureHusk(thread: Row, key: string): Promise<HuskOutcome> {
     const threadId = thread.id as string;
     const husk = await one(
       this.deps.db,
@@ -782,22 +861,10 @@ export class Turns {
        ORDER BY created_at DESC LIMIT 1`,
       [threadId],
     );
-    const fail = async (reason: string) => {
-      const done = await this.deps.db.query(
-        `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
-         WHERE id = $1 AND status = 'queued' RETURNING id`,
-        [turnId, reason, this.deps.now()],
-      );
-      if (done.length === 1) {
-        await this.publishEnded(threadId, turnId, { status: "failed", reason });
-      }
-      this.kick(threadId);
-      return undefined;
-    };
-    const waitForRoom = async () => {
-      this.deps.log.info("no host has room; the turn waits", { threadId });
-      await this.setWaiting(turnId, "room");
-      return undefined;
+    const fail = (reason: string): HuskOutcome => ({ failed: reason });
+    const waitForRoom = (): HuskOutcome => {
+      this.deps.log.info("no host has room; the husk waits", { threadId });
+      return { waiting: "room" };
     };
     if (husk?.state === "running" && husk.host_id) {
       return { id: husk.id as string, hostId: husk.host_id as string };
@@ -808,7 +875,7 @@ export class Turns {
         husk.id as string,
         hostId,
         threadId,
-        turnId,
+        key,
       );
       if (outcome === "no-room") return waitForRoom();
       if (outcome === "timeout") return fail(HOST_TIMEOUT_REASON);
@@ -864,10 +931,7 @@ export class Turns {
       githubIdentity: thread.github_identity as Project["githubIdentity"],
     };
     const choice = await this.deps.templates.choose(project.id, hostId);
-    if (choice === "wait") {
-      await this.setWaiting(turnId, "template");
-      return undefined;
-    }
+    if (choice === "wait") return { waiting: "template" };
     // The same job ID on a retry, so the host spawns the husk once.
     const result = await runJob(
       this.deps.hub,
@@ -896,8 +960,7 @@ export class Turns {
       await this.deps.db.query("DELETE FROM husks WHERE id = $1", [huskId]);
       this.onThreadChanged?.(threadId);
       await this.deps.templates.missing(choice.templateId);
-      await this.setWaiting(turnId, "template");
-      return undefined;
+      return { waiting: "template" };
     }
     if (!result.ok) {
       if (result.error.code === "no-capacity") {

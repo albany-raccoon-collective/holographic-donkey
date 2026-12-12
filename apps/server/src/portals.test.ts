@@ -1,0 +1,654 @@
+import { afterEach, expect, test } from "bun:test";
+import http from "node:http";
+import net from "node:net";
+import type { Job } from "@holographic-donkey/protocol";
+import type { LifecycleSettings } from "./config.ts";
+import {
+  type ActiveUser,
+  activeUser,
+  Client,
+  connectHost,
+  type Harness,
+  PASSWORD,
+  readyTemplate,
+  startServer,
+  totp,
+  until,
+  WEB_ORIGIN,
+} from "./test/harness.ts";
+
+// Portals (#158) against FakeHostAgent. Each `portal` channel connects to a
+// real HTTP server, the "husk server", except port 4999, where nothing
+// listens. Each rule of #78 D5 has a case that fails without the rule.
+
+const REPO = "scratch-org/scratch-repo";
+const DOMAIN = "husks.example-portals.lan";
+const NOTHING_LISTENS = 4999;
+const SHORT: Partial<LifecycleSettings> = {
+  pauseAfterWorkMs: 1_000,
+  pauseAfterInteractionMs: 2_000,
+  stopAfterMs: 30_000,
+  deleteAfterMs: 60_000,
+  evictionWindowMs: 5_000,
+};
+
+let h: Harness;
+let huskServer: http.Server | undefined;
+afterEach(async () => {
+  huskServer?.closeAllConnections();
+  huskServer?.close();
+  huskServer = undefined;
+  await h?.close();
+});
+
+interface Seen {
+  url: string;
+  headers: http.IncomingHttpHeaders;
+}
+
+/** The web server in the husk. It sets the portal cookie, which must not reach the browser. */
+async function startHuskServer(seen: Seen[]): Promise<number> {
+  const server = http.createServer((req, res) => {
+    seen.push({ url: req.url ?? "", headers: req.headers });
+    res.setHeader("set-cookie", [
+      "__Host-hd_portal=from-husk; Path=/; Secure",
+      "app=2; Path=/",
+    ]);
+    res.end(`hello ${req.url}`);
+  });
+  server.on("upgrade", (req, socket) => {
+    seen.push({ url: req.url ?? "", headers: req.headers });
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    );
+    socket.on("data", (data) => socket.write(`echo:${data.toString()}`));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  huskServer = server;
+  return (server.address() as net.AddressInfo).port;
+}
+
+async function setup(
+  options: {
+    lifecycle?: Partial<LifecycleSettings>;
+    /** When false, jobs wait for `agent.completeJobs()`. */
+    hostAutoComplete?: boolean;
+    /** When false, turns run until `finishTurns()`. */
+    runnerAutoComplete?: boolean;
+  } = {},
+) {
+  h = await startServer({ lifecycle: options.lifecycle });
+  const seen: Seen[] = [];
+  const huskPort = await startHuskServer(seen);
+  const alice = await activeUser(h, "alice", { admin: true });
+  h.github.reach.set("alice-gh", [
+    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+  ]);
+  const start = await alice.client.req("POST", "/api/github/connect", {});
+  const state = new URL(start.body.url).searchParams.get("state") as string;
+  await alice.client.req(
+    "GET",
+    `/api/github/callback?code=alice-gh-oauthcode&state=${state}`,
+  );
+  await alice.client.req("PUT", "/api/me/anthropic-credential", {
+    kind: "api-key",
+    value: "sk-ant-api03-test-token-not-real",
+  });
+  const project = await alice.client.req("POST", "/api/projects", {
+    repo: REPO,
+  });
+  expect(project.status).toBe(201);
+  const jobs: Job[] = [];
+  /** The port of each `portal` channel the host got. */
+  const portalOpens: number[] = [];
+  let connected: Awaited<ReturnType<typeof connectHost>> | undefined;
+  connected = await connectHost(h, "host-1", {
+    runner: { autoComplete: options.runnerAutoComplete },
+    host: {
+      autoComplete: options.hostAutoComplete,
+      fail: (job) => {
+        jobs.push(job);
+        return undefined;
+      },
+      onStream: (open, channel) => {
+        if (open.kind === "agent-events") {
+          connected?.runnerFor(open.huskId).attach(channel);
+          return;
+        }
+        if (open.kind !== "portal") return channel.close("not supported");
+        portalOpens.push(open.port);
+        if (open.port === NOTHING_LISTENS) {
+          channel.close(`nothing listens on port ${open.port}`);
+          return;
+        }
+        const socket = net.connect(huskPort, "127.0.0.1");
+        channel.onData = (data) => socket.write(data);
+        channel.onClose = () => socket.destroy();
+        socket.on("data", (data: Buffer) => {
+          if (!channel.closed) channel.write(new Uint8Array(data));
+        });
+        socket.on("close", () => channel.close());
+        socket.on("error", () => channel.close("connect failed"));
+      },
+    },
+  });
+  await readyTemplate(h, project.body.project.id, "host-1");
+  const newThread = async () => {
+    const reply = await alice.client.req("POST", "/api/threads", {
+      projectId: project.body.project.id,
+    });
+    return reply.body.thread.id as string;
+  };
+  return { alice, newThread, jobs, portalOpens, seen, agent: connected };
+}
+
+const hostOf = (threadId: string, port: number) =>
+  `${threadId}-p${port}.${DOMAIN}`;
+
+async function register(user: ActiveUser, threadId: string, port: number) {
+  const reply = await user.client.req(
+    "POST",
+    `/api/threads/${threadId}/portals`,
+    { port },
+  );
+  expect([200, 201]).toContain(reply.status);
+}
+
+/** Runs one turn to its end, so the thread has a running husk. */
+async function runningHusk(user: ActiveUser, threadId: string) {
+  await user.client.req("POST", `/api/threads/${threadId}/messages`, {
+    turnId: crypto.randomUUID(),
+    text: "Go",
+  });
+  await until(async () => {
+    const turns = (
+      await user.client.req("GET", `/api/threads/${threadId}/turns`)
+    ).body.turns;
+    return turns.at(-1)?.status === "completed";
+  });
+}
+
+const huskOf = async (threadId: string) =>
+  (
+    await h.db.query(
+      "SELECT * FROM husks WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
+      [threadId],
+    )
+  )[0];
+
+interface PortalReply {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+/** A browser request to the portal listener, as Caddy sends it. */
+function portal(
+  path: string,
+  options: {
+    host: string;
+    cookie?: string;
+    headers?: Record<string, string>;
+    agent?: http.Agent;
+  },
+): Promise<PortalReply> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: h.portalPort,
+        path,
+        agent: options.agent ?? false,
+        headers: {
+          host: options.host,
+          ...(options.cookie ? { cookie: options.cookie } : {}),
+          ...options.headers,
+        },
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (data) => {
+          body += data;
+        });
+        res.on("end", () =>
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** The /__hd/auth URL that `authorize` gives the user, on the portal host. */
+async function authorize(
+  user: ActiveUser,
+  host: string,
+  path = "/",
+): Promise<{ status: number; next?: URL }> {
+  const reply = await user.client.req(
+    "GET",
+    `/api/portals/authorize?host=${encodeURIComponent(host)}&path=${encodeURIComponent(path)}`,
+  );
+  const location = reply.headers.get("location");
+  return {
+    status: reply.status,
+    next: location ? new URL(location) : undefined,
+  };
+}
+
+/** The whole login: portal → authorize → /__hd/auth. Returns the portal cookie. */
+async function login(user: ActiveUser, host: string, path = "/page?x=1") {
+  const first = await portal(path, { host });
+  expect(first.status).toBe(302);
+  const to = new URL(first.headers.location as string);
+  expect(to.origin).toBe(WEB_ORIGIN);
+  expect(to.pathname).toBe("/api/portals/authorize");
+  const auth = await user.client.req("GET", `${to.pathname}${to.search}`);
+  expect(auth.status).toBe(302);
+  const next = new URL(auth.headers.get("location") as string);
+  expect(next.host).toBe(host);
+  expect(next.pathname).toBe("/__hd/auth");
+  const done = await portal(`${next.pathname}${next.search}`, { host });
+  expect(done.status).toBe(302);
+  expect(done.headers.location).toBe(`https://${host}${path}`);
+  const set = (done.headers["set-cookie"] ?? [])[0] as string;
+  expect(set).toMatch(
+    /^__Host-hd_portal=[^;]+; Secure; HttpOnly; SameSite=Lax; Path=\/$/,
+  );
+  return set.split(";")[0] as string;
+}
+
+/** A raw WebSocket upgrade to the portal listener. */
+function upgrade(host: string, cookie?: string) {
+  const socket = net.connect(h.portalPort, "127.0.0.1");
+  let text = "";
+  socket.on("data", (data) => {
+    text += data.toString();
+  });
+  socket.write(
+    `GET /live HTTP/1.1\r\nHost: ${host}\r\n${cookie ? `Cookie: ${cookie}\r\n` : ""}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`,
+  );
+  return { socket, text: () => text };
+}
+
+test("the portals API registers up to 16 ports of a thread, in port order", async () => {
+  const { alice, newThread } = await setup();
+  const eve = await activeUser(h, "eve");
+  const threadId = await newThread();
+  const base = `/api/threads/${threadId}/portals`;
+  for (const port of [0, 65536, 1.5, "8080", null]) {
+    const reply = await alice.client.req("POST", base, { port });
+    expect(reply.status).toBe(400);
+    expect(reply.body.error.code).toBe("invalid-port");
+  }
+  const created = await alice.client.req("POST", base, { port: 8080 });
+  expect(created.status).toBe(201);
+  expect(created.body.portal).toMatchObject({
+    port: 8080,
+    url: `https://${hostOf(threadId, 8080)}/`,
+    createdBy: alice.id,
+  });
+  expect((await alice.client.req("POST", base, { port: 8080 })).status).toBe(
+    200,
+  );
+  for (let port = 3000; port < 3015; port++)
+    await register(alice, threadId, port);
+  const limit = await alice.client.req("POST", base, { port: 9000 });
+  expect(limit.status).toBe(409);
+  expect(limit.body.error.code).toBe("portal-limit");
+  const list = (await alice.client.req("GET", base)).body.portals;
+  expect(list.map((p: { port: number }) => p.port)).toEqual([
+    3000, 3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008, 3009, 3010, 3011,
+    3012, 3013, 3014, 8080,
+  ]);
+  expect((await alice.client.req("DELETE", `${base}/3000`)).status).toBe(204);
+  // A port that is not registered is already gone.
+  expect((await alice.client.req("DELETE", `${base}/3000`)).status).toBe(204);
+  expect((await alice.client.req("POST", base, { port: 9000 })).status).toBe(
+    201,
+  );
+  // A user who is not a member sees nothing and changes nothing.
+  expect((await eve.client.req("GET", base)).status).toBe(404);
+  expect((await eve.client.req("POST", base, { port: 1 })).status).toBe(404);
+  expect((await eve.client.req("DELETE", `${base}/8080`)).status).toBe(404);
+}, 30_000);
+
+test("after the login, the request reaches the husk without the portal cookie or its Set-Cookie", async () => {
+  const { alice, newThread, seen } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  // The login sent nothing to the husk: not the code, not the cookie.
+  expect(seen).toEqual([]);
+
+  const page = await portal("/page?x=1", {
+    host,
+    cookie: `app=1; ${cookie}; other=3`,
+    headers: { "x-forwarded-host": "evil.example" },
+  });
+  expect(page.status).toBe(200);
+  expect(page.body).toBe("hello /page?x=1");
+  expect(page.headers["set-cookie"]).toEqual(["app=2; Path=/"]);
+  const got = seen.at(-1) as Seen;
+  expect(got.headers.cookie).toBe("app=1; other=3");
+  expect(got.headers.host).toBe(host);
+  expect(got.headers["x-forwarded-host"]).toBe(host);
+  expect(got.headers["x-forwarded-proto"]).toBe("https");
+
+  // /__hd/ belongs to the portal: it never goes to the husk.
+  const before = seen.length;
+  for (const path of ["/__hd/auth?code=x", "/__hd/other", "/__hd"]) {
+    const reply = await portal(path, { host, cookie });
+    expect(reply.status).not.toBe(200);
+  }
+  expect(seen.length).toBe(before);
+
+  // Another portal page (DNS mode) is same-site: refused. Same-origin works.
+  const sameSite = await portal("/", {
+    host,
+    cookie,
+    headers: { "sec-fetch-site": "same-site" },
+  });
+  expect(sameSite.status).toBe(403);
+  expect(seen.length).toBe(before);
+  const sameOrigin = await portal("/", {
+    host,
+    cookie,
+    headers: { "sec-fetch-site": "same-origin" },
+  });
+  expect(sameOrigin.status).toBe(200);
+
+  // The cookie of one portal does not open another.
+  await register(alice, threadId, NOTHING_LISTENS);
+  const other = hostOf(threadId, NOTHING_LISTENS);
+  expect((await portal("/", { host: other, cookie })).status).toBe(302);
+  const nothing = await portal("/", {
+    host: other,
+    cookie: await login(alice, other, "/"),
+  });
+  expect(nothing.status).toBe(502);
+  expect(nothing.body).toContain("Nothing answers on this port");
+});
+
+test("a code works one time, for 60 seconds, for its host and its session only, and the path stays on the portal", async () => {
+  const { alice, newThread } = await setup();
+  const threadId = await newThread();
+  await register(alice, threadId, 3000);
+  await register(alice, threadId, 3001);
+  const host = hostOf(threadId, 3000);
+  const exchange = (next: URL, on = host) =>
+    portal(`${next.pathname}${next.search}`, { host: on });
+
+  const once = (await authorize(alice, host)).next as URL;
+  expect((await exchange(once)).status).toBe(302);
+  expect((await exchange(once)).status).toBe(400);
+
+  const late = (await authorize(alice, host)).next as URL;
+  h.advance(61_000);
+  expect((await exchange(late)).status).toBe(400);
+
+  const elsewhere = (await authorize(alice, host)).next as URL;
+  expect((await exchange(elsewhere, hostOf(threadId, 3001))).status).toBe(400);
+
+  // An unregistered portal gets no code.
+  expect((await authorize(alice, hostOf(threadId, 3002))).status).toBe(404);
+
+  // The path cannot leave the portal host, in authorize or in /__hd/auth.
+  for (const path of [
+    "//evil.example",
+    "https://evil.example",
+    "/\\evil.example",
+  ]) {
+    const next = (await authorize(alice, host, path)).next as URL;
+    expect(next.searchParams.get("path")).toBe("/");
+    next.searchParams.set("path", path);
+    expect((await exchange(next)).headers.location).toBe(`https://${host}/`);
+  }
+
+  // A code made for a session that then logs out does not work, even while
+  // the same user has another live session.
+  const other = new Client(h);
+  await other.req("GET", "/api/auth/csrf");
+  await other.req("POST", "/api/auth/login", {
+    username: "alice",
+    password: PASSWORD,
+  });
+  h.advance(30_000);
+  const second = await other.req("POST", "/api/auth/second-factor/totp", {
+    code: await totp(h, alice.totpSecret),
+  });
+  expect(second.body.stage).toBe("active");
+  const revoked = (await authorize(alice, host)).next as URL;
+  await alice.client.req("POST", "/api/auth/logout", {});
+  expect((await exchange(revoked)).status).toBe(400);
+  // Without a web session, authorize sends the person to log in.
+  const out = await alice.client.req(
+    "GET",
+    `/api/portals/authorize?host=${host}&path=/`,
+  );
+  expect(out.status).toBe(302);
+  expect(out.headers.get("location")).toStartWith(`${WEB_ORIGIN}/?next=`);
+});
+
+test("a user who is not a member gets 404, and a removed member or ended session loses the portal on the next request", async () => {
+  const { alice, newThread, seen } = await setup();
+  const bob = await activeUser(h, "bob");
+  const eve = await activeUser(h, "eve");
+  const threadId = await newThread();
+  await alice.client.req("POST", `/api/threads/${threadId}/members`, {
+    username: "bob",
+  });
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  expect((await authorize(eve, host)).status).toBe(404);
+
+  const bobCookie = await login(bob, host);
+  expect((await portal("/", { host, cookie: bobCookie })).status).toBe(200);
+  await alice.client.req(
+    "DELETE",
+    `/api/threads/${threadId}/members/${bob.id}`,
+  );
+  const before = seen.length;
+  const removed = await portal("/", { host, cookie: bobCookie });
+  expect(removed.status).toBe(302);
+  expect(seen.length).toBe(before);
+  expect((await authorize(bob, host)).status).toBe(404);
+
+  const aliceCookie = await login(alice, host);
+  expect((await portal("/", { host, cookie: aliceCookie })).status).toBe(200);
+  await alice.client.req("POST", "/api/auth/logout", {});
+  expect((await portal("/", { host, cookie: aliceCookie })).status).toBe(302);
+});
+
+test("one browser connection keeps one portal channel, and a WebSocket goes both ways", async () => {
+  const { alice, newThread, portalOpens } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  for (let i = 0; i < 3; i++) {
+    const reply = await portal(`/r${i}`, { host, cookie, agent });
+    expect(reply.body).toBe(`hello /r${i}`);
+  }
+  agent.destroy();
+  expect(portalOpens).toEqual([3000]);
+
+  const ws = upgrade(host, cookie);
+  await until(() => ws.text().includes("\r\n\r\n"));
+  expect(ws.text()).toStartWith("HTTP/1.1 101");
+  ws.socket.write("ping");
+  await until(() => ws.text().endsWith("echo:ping"));
+  ws.socket.destroy();
+
+  const anonymous = upgrade(host);
+  await until(() => anonymous.text().includes("\r\n\r\n"));
+  expect(anonymous.text()).toStartWith("HTTP/1.1 401");
+});
+
+test("a page load wakes a paused husk with one wake job; a WebSocket or a subresource does not", async () => {
+  const { alice, newThread, jobs } = await setup({ lifecycle: SHORT });
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  h.advance(3_000);
+  await h.app.services.turns.husks.sweep();
+  expect((await huskOf(threadId))?.state).toBe("paused");
+  const wakes = () => jobs.filter((job) => job.kind === "wake").length;
+
+  const ws = upgrade(host, cookie);
+  await until(() => ws.text().includes("\r\n\r\n"));
+  expect(ws.text()).toStartWith("HTTP/1.1 503");
+  ws.socket.destroy();
+  const script = await portal("/app.js", {
+    host,
+    cookie,
+    headers: { "sec-fetch-dest": "script" },
+  });
+  expect(script.status).toBe(503);
+  expect(wakes()).toBe(0);
+
+  const page = await portal("/", {
+    host,
+    cookie,
+    headers: { "sec-fetch-dest": "document" },
+  });
+  expect(page.status).toBe(200);
+  expect(page.body).toBe("hello /");
+  expect(wakes()).toBe(1);
+});
+
+test("a page load starts a husk for a thread with none, once; a WebSocket or a subresource does not", async () => {
+  const { alice, newThread, agent } = await setup({
+    hostAutoComplete: false,
+  });
+  const threadId = await newThread();
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  // Jobs that started: the fake runs `fail` only when a job finishes.
+  const spawns = () =>
+    [...(agent?.agent.runs.keys() ?? [])].filter((id) =>
+      id.startsWith("spawn:"),
+    ).length;
+
+  const ws = upgrade(host, cookie);
+  await until(() => ws.text().includes("\r\n\r\n"));
+  expect(ws.text()).toStartWith("HTTP/1.1 503");
+  ws.socket.destroy();
+  const image = await portal("/a.png", {
+    host,
+    cookie,
+    headers: { "sec-fetch-dest": "image" },
+  });
+  expect(image.status).toBe(503);
+  expect(spawns()).toBe(0);
+
+  for (let i = 0; i < 2; i++) {
+    const waiting = await portal("/", { host, cookie });
+    expect(waiting.status).toBe(503);
+    expect(waiting.body).toContain("Starting a husk now…");
+    expect(waiting.body).toContain('http-equiv="refresh"');
+  }
+  expect(spawns()).toBe(1);
+  agent?.agent.completeJobs();
+  await until(async () => (await huskOf(threadId))?.state === "running");
+  const page = await portal("/", { host, cookie });
+  expect(page.status).toBe(200);
+  expect(spawns()).toBe(1);
+});
+
+test("a member at the cap gets the waiting page with the reason, and no spawn", async () => {
+  const { alice, newThread, jobs, agent } = await setup({
+    runnerAutoComplete: false,
+  });
+  await h.db.query("UPDATE users SET max_concurrent_turns = 1 WHERE id = $1", [
+    alice.id,
+  ]);
+  const busy = await newThread();
+  await alice.client.req("POST", `/api/threads/${busy}/messages`, {
+    turnId: crypto.randomUUID(),
+    text: "Go",
+  });
+  await until(async () => {
+    const turns = (await alice.client.req("GET", `/api/threads/${busy}/turns`))
+      .body.turns;
+    return turns.at(-1)?.status === "running";
+  });
+  const threadId = await newThread();
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  const spawns = () => jobs.filter((job) => job.kind === "spawn").length;
+  expect(spawns()).toBe(1);
+
+  const waiting = await portal("/", { host, cookie });
+  expect(waiting.status).toBe(503);
+  expect(waiting.body).toContain("cap of running turns");
+  expect(spawns()).toBe(1);
+  expect(await huskOf(threadId)).toBeUndefined();
+
+  // When the turn ends, the slot is free, and the page loads.
+  for (const runner of agent?.runners.values() ?? []) runner.finishTurns();
+  await until(async () => (await portal("/", { host, cookie })).status === 200);
+  expect(spawns()).toBe(2);
+});
+
+test("portal requests to a running husk keep it from the idle pause", async () => {
+  const { alice, newThread } = await setup({ lifecycle: SHORT });
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  for (let i = 0; i < 3; i++) {
+    h.advance(1_500);
+    expect((await portal("/", { host, cookie })).status).toBe(200);
+    await h.app.services.turns.husks.sweep();
+    expect((await huskOf(threadId))?.state).toBe("running");
+  }
+  const husk = await huskOf(threadId);
+  expect(new Date(husk?.last_portal_at as string).getTime()).toBe(h.clock.t);
+  // Control: with no portal request, the same timers pause it.
+  h.advance(2_500);
+  await h.app.services.turns.husks.sweep();
+  expect((await huskOf(threadId))?.state).toBe("paused");
+});
+
+test("/tls-ask and /portal-names answer only for registered portals, and only on the internal listener", async () => {
+  const { alice, newThread } = await setup();
+  const threadId = await newThread();
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const ask = async (domain: string) =>
+    (await fetch(`${h.internalBase}/tls-ask?domain=${domain}`)).status;
+  expect(await ask(host)).toBe(200);
+  expect(await ask(hostOf(threadId, 3001))).toBe(404);
+  expect(await ask(hostOf(crypto.randomUUID(), 3000))).toBe(404);
+  expect(await ask("evil.local")).toBe(404);
+  expect(await ask(`${host}.evil.example`)).toBe(404);
+  const names = await fetch(`${h.internalBase}/portal-names`);
+  expect(await names.text()).toBe(`${host}\n`);
+
+  for (const base of [h.base, h.huskBase]) {
+    for (const path of [`/tls-ask?domain=${host}`, "/portal-names"]) {
+      expect((await fetch(`${base}${path}`)).status).toBe(404);
+    }
+  }
+  for (const path of [`/tls-ask?domain=${host}`, "/portal-names"]) {
+    expect((await portal(path, { host })).status).toBe(302);
+    expect((await portal(path, { host: "127.0.0.1" })).status).toBe(404);
+  }
+
+  await alice.client.req("DELETE", `/api/threads/${threadId}`);
+  expect(await ask(host)).toBe(404);
+  expect(await (await fetch(`${h.internalBase}/portal-names`)).text()).toBe("");
+});

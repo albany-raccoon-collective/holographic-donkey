@@ -4,14 +4,20 @@ The control plane: thread server, job queue, scheduler, host hub, and the GitHub
 
 Owned by the **control plane** track (`track:control-plane`). See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks). The browser API is in [API.md](API.md).
 
-## Two listeners
+## Four listeners
 
 | Listener | Setting | Serves | Who reaches it |
 | --- | --- | --- | --- |
 | Web | `WEB_LISTEN` (default `127.0.0.1:3000`) | The web UI and `/api/*` | Browsers, through Caddy |
 | Husk | `HUSK_LISTEN` (default `0.0.0.0:3001`) | `/hosts/connect` and `/model-proxy/*` | Host agents and husks |
+| Portal | `PORTAL_LISTEN` (default `127.0.0.1:3002`) | Portal pages, by `Host` | Browsers, through Caddy |
+| Internal | `INTERNAL_LISTEN` (default `127.0.0.1:3003`) | `GET /tls-ask?domain=` and `GET /portal-names` | Caddy, and the machine's mDNS service through a proxy device |
 
-Husks run code that agents write. Let husks reach only the husk port with a firewall, never the web port.
+Husks run code that agents write. Let husks reach only the husk port with a firewall, never the web, portal, or internal port.
+
+## Portals
+
+A portal is a port of a thread's husk that the thread's members open in a browser (#78). `portals.ts` has the portals API, the portal login, and the proxy. The proxy sends each request over `portal` stream channels through the host hub, with one keep-alive agent for each husk and port. Each husk has at most 32 open portal channels; an idle channel closes after 30 seconds. `/tls-ask` answers 200 only for a registered portal name, so Caddy issues on-demand certificates only for portals. `/portal-names` lists one registered name on each line, for the service that announces them with Avahi. API.md has the login rules.
 
 The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the husk listener. Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-proxy`.
 
@@ -20,7 +26,8 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 | Variable | Meaning |
 | --- | --- |
 | `WEB_ORIGIN` | The web UI's origin, such as `https://hd.example.lan`. Must use https. |
-| `PORTAL_DOMAIN` | The portal domain for phase 3, such as `husks.example-portals.lan`. The server refuses to start if it shares a registrable domain with `WEB_ORIGIN`. |
+| `PORTAL_DOMAIN` | `local` for mDNS mode, where each portal is `<thread id>-p<port>.local`. Any other value is DNS mode, such as `husks.example-portals.lan`, with a wildcard DNS record. In DNS mode, the server refuses to start if the domain shares a registrable domain with `WEB_ORIGIN`. |
+| `PORTAL_LISTEN`, `INTERNAL_LISTEN` | See [Four listeners](#four-listeners). |
 | `DATABASE_URL` | Postgres. |
 | `REDIS_URL` | Redis, for the job queue and login rate limits. |
 | `CREDENTIAL_KEY_FILE` | The key that encrypts credentials, GitHub tokens, and secrets for husks at rest. Make it with `hd key create`. Keep it out of Postgres and its backups. |

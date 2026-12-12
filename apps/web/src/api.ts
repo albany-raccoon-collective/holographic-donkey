@@ -3,6 +3,7 @@ import {
   type HuskSize,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
+  type ServiceStatus,
 } from "@holographic-donkey/protocol";
 import type {
   PublicKeyCredentialCreationOptionsJSON,
@@ -159,11 +160,23 @@ export type Repo = { repo: string; private: boolean; defaultBranch: string };
 export type PasskeyRequestOptions = PublicKeyCredentialRequestOptionsJSON;
 export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
 
+/**
+ * The latest services report of a thread's husk (#79 D8). Every string in it
+ * comes from the husk, which is untrusted.
+ */
+export type ServicesView = {
+  configError: string | null;
+  services: ServiceStatus[];
+  updatedAt: string;
+};
+
 /** One text frame on the thread stream WebSocket. */
 export type StreamFrame =
   | { type: "agent-event"; seq: number; event: unknown }
   | { type: "turn"; turn: ApiTurn }
-  | { type: "thread"; thread: Thread };
+  | { type: "thread"; thread: Thread }
+  /** `null` means the husk sent no report yet. */
+  | { type: "services"; services: ServicesView | null };
 
 export class ApiError extends Error {
   constructor(

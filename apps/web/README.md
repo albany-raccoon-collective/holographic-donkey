@@ -20,6 +20,8 @@ The fake accepts any 6-digit authenticator code except `000000`, one time in eac
 
 Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try a Bun upgrade" is stopped and is deleted in less than 3 days, "Speed up the tests" has a new husk that could not restore the earlier one, and the turn on "Find the flaky test" waits for room. The fake has no hosts, so that turn waits until someone cancels it. A new project, or a rebuild of `alice-kim/notes`, builds a template for 20 seconds. In that time, a message on a thread of the project waits for the template.
 
+The Services panel (#79) shows the husk's services report from the stream. "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services. The other threads have no report yet, so they show no panel.
+
 `bun run build` writes the production files to `dist/`.
 
 ## Layout

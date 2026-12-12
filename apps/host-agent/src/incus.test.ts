@@ -567,37 +567,42 @@ test.skipIf(!enabled)(
       expect(await driver.templateState(first)).toBe("missing");
       expect(await driver.templateState(secondName)).toBe("current");
 
-      // templates.prune (#212) deletes the templates of a deleted project
-      // only. A spawn that copies the template at the same time succeeds,
-      // because the delete waits for the copy. A copy of the second template
-      // with another project ID plays the deleted project's template.
+      // After the base VM is rebuilt, a spawn from an older template fails
+      // with no-template and deletes it. A copy of the second template with
+      // a changed UUID plays the rebuild. The spawn copies nothing, so the
+      // test still keeps at most three VMs with the base VM.
+      const stale = `tpl-stale-${stamp}`;
+      made.templates.add(stale);
+      await Bun.$`incus --project ${project} copy --instance-only -c ${BASE_UUID_KEY}=00000000-0000-0000-0000-000000000000 -- ${secondName} ${stale}`;
+      const husk3 = `${huskId}-c`;
+      const refused = await spawnFrom(husk3, stale);
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error.code).toBe("no-template");
+      expect(await driver.templateState(stale)).toBe("missing");
+      expect(await driver.templateState(secondName)).toBe("current");
+
+      // templates.prune (#212) deletes the templates of a deleted project.
+      // A spawn that copies the template at the same time succeeds, because
+      // the delete waits for the copy. The husk keeps the template's project
+      // key, but it is not a template, so the prune does not delete it. A
+      // new project ID on the second template plays the deleted project.
       const deletedProject = crypto.randomUUID();
-      const pruned = `tpl-prune-${stamp}`;
-      made.templates.add(pruned);
-      await Bun.$`incus --project ${project} copy --instance-only -c ${TEMPLATE_PROJECT_KEY}=${deletedProject} -- ${secondName} ${pruned}`;
+      await Bun.$`incus --project ${project} config set -- ${secondName} ${TEMPLATE_PROJECT_KEY}=${deletedProject}`;
       const husk2 = `${huskId}-b`;
-      const spawned = spawnFrom(husk2, pruned);
+      const spawned = spawnFrom(husk2, secondName);
       cp.pruneTemplates("incus-test", [deletedProject]);
       output(await spawned);
       for (
         let i = 0;
-        i < 120 && (await driver.templateState(pruned)) !== "missing";
+        i < 120 && (await driver.templateState(secondName)) !== "missing";
         i++
       ) {
         await Bun.sleep(500);
       }
-      expect(await driver.templateState(pruned)).toBe("missing");
-      expect(await driver.templateState(secondName)).toBe("current");
-      await driver.remove(husk2);
-
-      // After the base VM is rebuilt, a spawn from an older template fails
-      // with no-template and deletes it. A changed UUID plays the rebuild.
-      await Bun.$`incus --project ${project} config set -- ${secondName} ${BASE_UUID_KEY}=00000000-0000-0000-0000-000000000000`;
-      const husk3 = `${huskId}-c`;
-      const refused = await spawnFrom(husk3, secondName);
-      expect(refused.ok).toBe(false);
-      if (!refused.ok) expect(refused.error.code).toBe("no-template");
       expect(await driver.templateState(secondName)).toBe("missing");
+      const alive = await driver.exec(husk2, ["true"], { user: "husk" });
+      expect(alive.exitCode).toBe(0);
+      await driver.remove(husk2);
 
       // No build VM is left.
       const left = (

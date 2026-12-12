@@ -30,7 +30,7 @@ HD_BACKUP_LIMIT_MIB (the size limit of a stop's backup, 1 to 1024, default 100).
  */
 export function backupLimitBytes(value: string | undefined): number {
   if (value === undefined || value === "") return DEFAULT_BACKUP_LIMIT_BYTES;
-  const mib = /^[0-9]+$/.test(value) ? Number(value) : Number.NaN;
+  const mib = /^[1-9][0-9]*$/.test(value) ? Number(value) : Number.NaN;
   if (!(mib >= 1 && mib <= 1024)) {
     throw new Error(
       `HD_BACKUP_LIMIT_MIB must be a whole number from 1 to 1024, not '${value}'.`,

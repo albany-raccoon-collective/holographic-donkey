@@ -180,6 +180,8 @@ export function createApp(deps: AppDeps): App {
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);
+  const huskServices = new HuskServices({ db, events, now });
+  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
   const portals = new Portals({
     config,
     db,
@@ -187,16 +189,17 @@ export function createApp(deps: AppDeps): App {
     log,
     hub,
     turns,
+    huskServices,
     now,
   });
+  huskServices.onReport = (threadId, reported) =>
+    portals.registerServices(threadId, reported);
   const secrets = new Secrets({
     db,
     box: deps.box,
     audit: partial.audit,
     now,
   });
-  const huskServices = new HuskServices({ db, events, now });
-  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
   const services: Services = {
     ...partial,
     turns,

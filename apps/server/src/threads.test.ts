@@ -32,7 +32,13 @@ const REPO = "scratch-org/scratch-repo";
 
 async function connectGithub(user: ActiveUser, login: string) {
   h.github.reach.set(login, [
-    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
   ]);
   const start = await user.client.req("POST", "/api/github/connect", {});
   const state = new URL(start.body.url).searchParams.get("state") as string;
@@ -409,6 +415,60 @@ describe("GitHub tokens", () => {
       ok: false,
       error: { code: "no-active-turn" },
     });
+  });
+
+  test("after a re-point, a husk that asks with the old name gets a token for the new repo; a name the project never had is refused", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Push it",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const MOVED = "new-org/renamed-repo";
+    h.github.reach.set("alice-gh", [
+      {
+        id: 9001,
+        repo: MOVED,
+        private: true,
+        defaultBranch: "main",
+        installationId: 88,
+      },
+    ]);
+    const moved = await alice.client.req(
+      "PATCH",
+      `/api/projects/${projectId}`,
+      {
+        repo: MOVED,
+      },
+    );
+    expect(moved.status).toBe(200);
+
+    for (const repo of [REPO, MOVED]) {
+      const ok = await host.agent.requestGithubToken(huskId as string, {
+        repo,
+        permission: "write",
+      });
+      expect(ok).toMatchObject({ ok: true, kind: "github" });
+      expect(h.github.scoped.at(-1)).toMatchObject({
+        repo: MOVED,
+        permission: "write",
+      });
+    }
+    const never = await host.agent.requestGithubToken(huskId as string, {
+      repo: "scratch-org/other-repo",
+      permission: "read",
+    });
+    expect(never).toMatchObject({
+      ok: false,
+      error: { code: "repo-not-allowed" },
+    });
+    expect(h.github.scoped).toHaveLength(2);
   });
 
   test("while a spawn runs, a creating husk gets only a read token for its project's repo", async () => {

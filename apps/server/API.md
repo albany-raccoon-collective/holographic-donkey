@@ -53,7 +53,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets`, `not-blocked`, `portal-limit` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit` |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
@@ -200,11 +200,13 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `GET /api/projects` | | `{ projects: Project[] }` | |
 | `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }`, `creator`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
-| `PATCH /api/projects/:id` | `{ baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | |
+| `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. |
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
 
 **Setup templates.** Each host keeps a template of each project: a stopped VM after the repo's `.agents/setup` ran. A new husk copies the newest ready template on its host, also while a newer build runs. The server builds a template when the project is made, when a husk needs one on a host that has none, when the base branch moves, and on `rebuild`. It reads the base branch every 5 minutes for projects with a thread used in the last 7 days. While a project has no ready template on the husk's host, its turn stays `queued` with `waiting: "template"`. If the newest build failed and no template is ready, the husk starts without setup, and `template.reason` says why the build failed.
+
+**Re-point.** The project saves GitHub's numeric repo ID, which stays the same when a repo moves or is renamed. A `repo` in `PATCH` must be a repo that the owner's GitHub connection reaches, with the saved ID; another repo fails with `repo-mismatch`. A project made before repo IDs takes the ID of the repo at its first re-point. The server saves the new name and app installation, keeps the threads, and builds the setup template again. Husks cloned before the re-point keep the old remote URL, which GitHub redirects: their token requests with an earlier name of the project get a token for the current repo.
 
 **Secrets in setup.** `.agents/setup` gets the project's secrets as environment variables, never personal secrets. Each add, replace, or delete of a project secret makes the project's templates out of date, and the server builds them again on each connected host that has one. A new husk never copies an out-of-date template: its turn stays `queued` with `waiting: "template"` until the new build is ready. While that build runs, `template.reason` is `secrets-changed`. If the build fails, the husk starts without setup. A personal secret change rebuilds nothing.
 
@@ -297,8 +299,16 @@ The browser sends nothing on the socket. To reconnect, open a new socket with th
 A portal opens a web server in the thread's husk, such as a dev server, at `https://<thread id>-p<port>.<PORTAL_DOMAIN>/` (#78). With `PORTAL_DOMAIN=local` (mDNS mode), the name is `<thread id>-p<port>.local`. Every member of the thread can register, delete, and open its portals. A thread has at most 16 portals.
 
 ```ts
-type Portal = { port: number; url: string; createdBy: string; createdAt: string }; // createdBy is a user ID
+type Portal = {
+  port: number;
+  url: string;
+  title: string | null;     // the title of the service on the port, from the husk; show it as text
+  createdBy: string | null; // a user ID, or null when a service registered the port
+  createdAt: string;
+};
 ```
+
+**Portals from services (#161).** When the latest services report of the thread's husk has a service with a `portal` entry and a `port`, the server registers that port, with the service's `portal.title` as `title`. A port that is registered already keeps its `createdBy` and takes the service's title. Above 16 portals, the server does not add the port, and it logs a warning with the service name and the port. A deleted portal comes back with the next report that has the service. The server builds every portal URL; a report carries none.
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
@@ -315,7 +325,7 @@ type Portal = { port: number; url: string; createdBy: string; createdAt: string 
 
 On each portal request, the portal session, its web session, the membership, and the portal must still be valid. Logout, a session revoke, a member removal, a portal delete, and a thread delete take effect on the next request. The server removes `__Host-hd_portal` from the `Cookie` header and from the husk's `Set-Cookie` headers, so the husk never sees it. Paths that start with `/__hd/` never go to the husk. A request with `Sec-Fetch-Site: same-site` gets 403: only another portal sends it.
 
-**Husk state.** A request to a running husk counts as an interaction, as a message does. A page load (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-Dest`) wakes a paused or stopped husk. For a thread with no husk, a page load starts one and shows a "Starting a husk now…" page that loads again every 2 seconds. The start counts against the cap of the member who loaded the page; at the cap, while no host has room, or while the setup template builds, the page says why it waits. A WebSocket upgrade or another subresource request never starts or wakes a husk: it gets 503. If nothing in the husk answers on the port, the page is a 502.
+**Husk state.** A request to a running husk counts as an interaction, as a message does. A page load (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-Dest`) wakes a paused or stopped husk. For a thread with no husk, a page load starts one and shows a "Starting a husk now…" page that loads again every 2 seconds. The start counts against the cap of the member who loaded the page; at the cap, while no host has room, or while the setup template builds, the page says why it waits. A WebSocket upgrade or another subresource request never starts or wakes a husk: it gets 503. If nothing in the husk answers on the port, the page is a 502. If the husk's latest services report has a service on that port, the page shows the service's name, state, and message in place of the plain 502. For a `starting` service, the page is a 503 that loads again every 2 seconds.
 
 ## The husk listener is separate
 

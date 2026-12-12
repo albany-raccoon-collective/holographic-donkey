@@ -29,7 +29,13 @@ const BOB_VALUE = "probe-bob-value-not-real";
 
 async function project(user: ActiveUser) {
   h.github.reach.set(`${user.id}-gh`, [
-    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
   ]);
   const start = await user.client.req("POST", "/api/github/connect", {});
   const state = new URL(start.body.url).searchParams.get("state") as string;

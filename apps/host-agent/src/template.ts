@@ -18,7 +18,11 @@ import connectScript from "../../../husk/connect.mjs" with { type: "text" };
 import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey.mjs" with {
   type: "text",
 };
+import terminalUnit from "../../../husk/hd-terminal.service" with {
+  type: "text",
+};
 import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
+import tmuxConf from "../../../husk/tmux.conf" with { type: "text" };
 import type { HuskDriver } from "./driver.ts";
 import {
   cloneRepo,
@@ -96,14 +100,16 @@ export function templateName(job: BuildTemplateJob): string {
 }
 
 /**
- * The files that the agent runner and the token relay depend on, and the
- * text they must have. `.agents/setup` runs as root, so the build checks
- * that it did not change them.
+ * The files that the agent runner, the token relay, and the terminal depend
+ * on, and the text they must have. `.agents/setup` runs as root, so the
+ * build checks that it did not change them.
  */
 export const CHECKED_FILES: [path: string, text: string][] = [
   ["/etc/systemd/system/agent-runner.service", runnerUnit],
   ["/etc/systemd/system/agent-runner.socket", socketUnit],
   ["/usr/local/bin/hd-api-key-helper", apiKeyHelper],
+  ["/etc/systemd/system/hd-terminal.service", terminalUnit],
+  ["/etc/holographic-donkey/tmux.conf", tmuxConf],
   [HUSK_FILES.relayBridge, relayBridge],
   [HUSK_FILES.connect, connectScript],
   [HUSK_FILES.gitCredentialHelper, gitCredentialHelper],

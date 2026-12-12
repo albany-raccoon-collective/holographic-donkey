@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ApiTurn, Thread, User } from "../api.ts";
 import {
   button,
@@ -376,6 +376,142 @@ describe("thread stream", () => {
     const { page, socket } = await openThread();
     await step(() => socket.send({ type: "thread", thread: { id: "x" } }));
     expect(page.querySelector("h1")?.textContent).toBe(hostile("thread title"));
+  });
+});
+
+describe("follow the newest content", () => {
+  // happy-dom has no layout, so the page height here grows with its text, and
+  // window.scrollTo clamps and fires "scroll" as a browser does.
+  const VIEW = 600;
+  const pageHeight = () => 10 * (document.body.textContent?.length ?? 0);
+  const root = () => document.documentElement;
+  const gap = () => pageHeight() - (window.scrollY + VIEW);
+  const scrollTo = (top: number) => {
+    root().scrollTop = Math.max(0, Math.min(top, pageHeight() - VIEW));
+    window.dispatchEvent(new Event("scroll"));
+  };
+  const userScroll = (top: number) => step(() => scrollTo(top));
+  let original: typeof window.scrollTo;
+  beforeEach(() => {
+    original = window.scrollTo;
+    Object.defineProperty(root(), "scrollHeight", {
+      configurable: true,
+      get: pageHeight,
+    });
+    window.innerHeight = VIEW;
+    root().scrollTop = 0;
+    window.scrollTo = ((options: ScrollToOptions) =>
+      scrollTo(options.top ?? 0)) as typeof window.scrollTo;
+  });
+  afterEach(() => {
+    delete (root() as { scrollHeight?: number }).scrollHeight;
+    window.scrollTo = original;
+  });
+
+  const delta = (turnId: string, text: string) =>
+    claude(turnId, {
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text },
+      },
+    });
+  async function streaming() {
+    const opened = await openThread();
+    // A long thread: the stream replays its turns at once.
+    await step(() => {
+      for (let i = 0; i < 20; i++) {
+        opened.socket.send(started(`old-${i}`));
+        opened.socket.send(
+          claude(
+            `old-${i}`,
+            assistant([{ type: "text", text: "x".repeat(200) }]),
+          ),
+        );
+      }
+      opened.socket.send(started("turn-1"));
+      opened.socket.send(
+        claude("turn-1", {
+          type: "stream_event",
+          event: { type: "message_start", message: { id: "msg_live" } },
+        }),
+      );
+    });
+    return opened;
+  }
+  const jump = (page: Element) =>
+    [...page.querySelectorAll("button")].find(
+      (b) => b.textContent === "Jump to latest",
+    );
+
+  test("opens at the bottom, and stays there when an item grows or is added", async () => {
+    const { page, socket } = await streaming();
+    expect(pageHeight()).toBeGreaterThan(10 * VIEW);
+    expect(gap()).toBe(0);
+
+    const before = pageHeight();
+    await step(() => socket.send(delta("turn-1", "y".repeat(100))));
+    expect(pageHeight()).toBeGreaterThan(before);
+    expect(gap()).toBe(0);
+
+    await step(() =>
+      socket.send(claude("turn-1", assistant([{ type: "text", text: "new" }]))),
+    );
+    expect(gap()).toBe(0);
+
+    // Up by less than 40 px still counts as the bottom.
+    await userScroll(window.scrollY - 30);
+    await step(() => socket.send(delta("turn-1", "z".repeat(100))));
+    expect(gap()).toBe(0);
+    expect(jump(page)).toBeUndefined();
+  });
+
+  test("scrolled up, new content does not move the view, and Jump to latest goes to the bottom", async () => {
+    const { page, socket } = await streaming();
+    expect(jump(page)).toBeUndefined();
+    await userScroll(window.scrollY - 1000);
+    const y = window.scrollY;
+    expect(jump(page)).toBeDefined();
+
+    await step(() => socket.send(delta("turn-1", "y".repeat(100))));
+    await step(() =>
+      socket.send(claude("turn-1", assistant([{ type: "text", text: "new" }]))),
+    );
+    expect(window.scrollY).toBe(y);
+    expect(gap()).toBeGreaterThan(1000);
+
+    await step(() => jump(page)?.click());
+    expect(gap()).toBe(0);
+    expect(jump(page)).toBeUndefined();
+    await step(() => socket.send(started("turn-2")));
+    expect(gap()).toBe(0);
+  });
+
+  test("scrolling back down to the bottom follows again", async () => {
+    const { page, socket } = await streaming();
+    await userScroll(0);
+    expect(jump(page)).toBeDefined();
+    await userScroll(pageHeight());
+    expect(jump(page)).toBeUndefined();
+    await step(() => socket.send(delta("turn-1", "y".repeat(100))));
+    expect(gap()).toBe(0);
+  });
+
+  test("sending a message goes to the bottom", async () => {
+    const { page } = await streaming();
+    await userScroll(0);
+    const box = page.querySelector("textarea");
+    if (!box) throw new Error("no reply box");
+    net.answer("POST /api/threads/thread-1/messages", {
+      status: 202,
+      body: { turn: turn("turn-2") },
+    });
+    await step(() => typeInto(box, "Next step"));
+    await step(() => button(page, "Send").click());
+    await settle();
+    expect(gap()).toBe(0);
+    expect(jump(page)).toBeUndefined();
   });
 });
 

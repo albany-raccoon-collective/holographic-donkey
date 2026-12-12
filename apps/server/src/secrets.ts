@@ -56,7 +56,7 @@ export class Secrets {
   /** Names, update times, and reserved marks. Never values. */
   async list(scope: SecretScope, ownerId: string): Promise<SecretListItem[]> {
     const rows = await this.deps.db.query<{ name: string; updated_at: Date }>(
-      "SELECT name, updated_at FROM secrets WHERE scope = $1 AND owner_id = $2 ORDER BY name",
+      `SELECT name, updated_at FROM secrets WHERE scope = $1 AND owner_id = $2 ORDER BY name COLLATE "C"`,
       [scope, ownerId],
     );
     return rows.map((row) => ({
@@ -183,7 +183,7 @@ export class Secrets {
     }>(
       `SELECT scope, owner_id, name, value_sealed FROM secrets
        WHERE (scope = 'project' AND owner_id = $1) OR (scope = 'user' AND owner_id = $2)
-       ORDER BY name, scope`,
+       ORDER BY name COLLATE "C", scope`,
       [husk.project_id, husk.creator_user_id],
     );
     const values = new Map<string, EnvEntry>();
@@ -234,7 +234,7 @@ export class Secrets {
       if (!build) return HUSK_NOT_FOUND;
       const rows = await tx.query<{ name: string; value_sealed: string }>(
         `SELECT name, value_sealed FROM secrets
-         WHERE scope = 'project' AND owner_id = $1 ORDER BY name`,
+         WHERE scope = 'project' AND owner_id = $1 ORDER BY name COLLATE "C"`,
         [build.project_id],
       );
       const entries: EnvEntry[] = [];

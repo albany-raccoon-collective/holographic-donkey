@@ -22,6 +22,9 @@ ca=/etc/holographic-donkey/control-plane-ca.crt
 template=$HD_HUSK_TEMPLATE
 next=$template-next
 project=(--project "$HD_INCUS_PROJECT")
+# The host name suffix of the portals, such as .local, from host-agent.env.
+# husk/build-base.sh gives it to Vite in the husk (#78, D9). hd-setup sets it.
+export HD_PORTAL_HOST_SUFFIX=${HD_PORTAL_HOST_SUFFIX:-}
 
 if incus "${project[@]}" info -- "$next" >/dev/null 2>&1; then
   echo "Deleting $next from a build that did not finish"

@@ -355,6 +355,31 @@ export const JobAckSchema = z.strictObject({
 });
 export type JobAck = z.infer<typeof JobAckSchema>;
 
+// Templates of deleted projects (#209)
+
+/** The most project IDs one `templates.prune` holds. */
+export const TEMPLATES_PRUNE_MAX_PROJECTS = 10_000;
+
+/**
+ * Control plane to host agent: delete the husk templates of these deleted
+ * projects. It is a message, not a job, so it has no result and no
+ * `job.ack`. The control plane sends it after `register.accepted` with every
+ * deleted project, and to each connected host when a project is deleted. The
+ * list can be empty.
+ *
+ * The host agent deletes the templates of the named projects only. It never
+ * deletes a template because its project is missing from the list. Sending
+ * the same message again does the same thing again, so it is safe to repeat.
+ * The host agent logs a failed delete, and the next `templates.prune` tries
+ * again.
+ */
+export const TemplatesPruneSchema = z.strictObject({
+  type: z.literal("templates.prune"),
+  /** Project UUIDs. */
+  deletedProjectIds: z.array(z.uuid()).max(TEMPLATES_PRUNE_MAX_PROJECTS),
+});
+export type TemplatesPrune = z.infer<typeof TemplatesPruneSchema>;
+
 // Husk state
 
 /** Sent whenever a husk's state changes. `reason` is required for `failed`. */
@@ -691,6 +716,7 @@ export const ControlPlaneMessageSchema = z.union([
   HeartbeatSchema,
   JobMessageSchema,
   JobAckSchema,
+  TemplatesPruneSchema,
   StreamOpenSchema,
   StreamCloseSchema,
   StreamCreditSchema,

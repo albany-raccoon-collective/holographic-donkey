@@ -23,7 +23,28 @@ test("the server refuses portals on the web UI's registrable domain", () => {
   );
 });
 
-test("the web and husk listeners need different ports", async () => {
+test("PORTAL_DOMAIN=local is mDNS mode, where each portal is its own site", async () => {
+  // tldts gives no registrable domain for `local`, so without the mDNS rule
+  // the server would refuse it.
+  expect(() =>
+    checkDomains("https://hd-chocolate.local", "local"),
+  ).not.toThrow();
+  expect(() => checkDomains("http://hd-chocolate.local", "local")).toThrow(
+    "https",
+  );
+  // Only the exact value: another .local domain is DNS mode and is checked.
+  expect(() =>
+    checkDomains("https://hd.chocolate.local", "husks.chocolate.local"),
+  ).toThrow(ConfigError);
+  const config = await loadConfig({
+    WEB_ORIGIN: "https://hd-chocolate.local",
+    PORTAL_DOMAIN: "local",
+  });
+  expect(config.portalListen).toEqual({ hostname: "127.0.0.1", port: 3002 });
+  expect(config.internalListen).toEqual({ hostname: "127.0.0.1", port: 3003 });
+});
+
+test("the four listeners need different ports", async () => {
   const env = {
     WEB_ORIGIN: "https://hd.example.lan",
     PORTAL_DOMAIN: "husks.example-portals.lan",
@@ -36,6 +57,9 @@ test("the web and husk listeners need different ports", async () => {
       WEB_LISTEN: "0.0.0.0:3000",
       HUSK_LISTEN: "0.0.0.0:3000",
     }),
+  ).rejects.toThrow(ConfigError);
+  await expect(
+    loadConfig({ ...env, INTERNAL_LISTEN: "127.0.0.1:3002" }),
   ).rejects.toThrow(ConfigError);
   await expect(
     loadConfig({ ...env, PORTAL_DOMAIN: "portals.example.lan" }),

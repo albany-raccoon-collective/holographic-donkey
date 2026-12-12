@@ -612,6 +612,22 @@ test("the host agent keeps the last terminal.resize of a terminal channel, and i
   expect(host.terminalSizes.size).toBe(0);
 });
 
+test("the control plane sends templates.prune, and the host agent records each list, empty ones too", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await settle();
+  expect(host.templatePrunes).toEqual([]);
+
+  const deleted = [crypto.randomUUID(), crypto.randomUUID()];
+  cp.pruneTemplates("chocolate", deleted);
+  cp.pruneTemplates("chocolate", []);
+  cp.pruneTemplates("chocolate", deleted);
+  await settle();
+
+  expect(host.templatePrunes).toEqual([deleted, [], deleted]);
+});
+
 test("the host agent closes a terminal channel with a reason, and the control plane gets it", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();
@@ -757,7 +773,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(7);
+  expect(PROTOCOL_VERSION).toBe(8);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

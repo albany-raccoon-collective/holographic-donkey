@@ -49,11 +49,11 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 
 | Status | Codes |
 | --- | --- |
-| 400 | `invalid-request`, `weak-password`, `invalid-name`, `reserved-name`, `invalid-value` |
+| 400 | `invalid-request`, `weak-password`, `invalid-name`, `reserved-name`, `invalid-value`, `invalid-port` |
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets`, `not-blocked` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit` |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
@@ -200,11 +200,13 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `GET /api/projects` | | `{ projects: Project[] }` | |
 | `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }`, `creator`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
-| `PATCH /api/projects/:id` | `{ baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | |
+| `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. |
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
 
 **Setup templates.** Each host keeps a template of each project: a stopped VM after the repo's `.agents/setup` ran. A new husk copies the newest ready template on its host, also while a newer build runs. The server builds a template when the project is made, when a husk needs one on a host that has none, when the base branch moves, and on `rebuild`. It reads the base branch every 5 minutes for projects with a thread used in the last 7 days. While a project has no ready template on the husk's host, its turn stays `queued` with `waiting: "template"`. If the newest build failed and no template is ready, the husk starts without setup, and `template.reason` says why the build failed.
+
+**Re-point.** The project saves GitHub's numeric repo ID, which stays the same when a repo moves or is renamed. A `repo` in `PATCH` must be a repo that the owner's GitHub connection reaches, with the saved ID; another repo fails with `repo-mismatch`. A project made before repo IDs takes the ID of the repo at its first re-point. The server saves the new name and app installation, keeps the threads, and builds the setup template again. Husks cloned before the re-point keep the old remote URL, which GitHub redirects: their token requests with an earlier name of the project get a token for the current repo.
 
 **Secrets in setup.** `.agents/setup` gets the project's secrets as environment variables, never personal secrets. Each add, replace, or delete of a project secret makes the project's templates out of date, and the server builds them again on each connected host that has one. A new husk never copies an out-of-date template: its turn stays `queued` with `waiting: "template"` until the new build is ready. While that build runs, `template.reason` is `secrets-changed`. If the build fails, the husk starts without setup. A personal secret change rebuilds nothing.
 
@@ -291,6 +293,31 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk is deleted (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.
+
+## Portals
+
+A portal opens a web server in the thread's husk, such as a dev server, at `https://<thread id>-p<port>.<PORTAL_DOMAIN>/` (#78). With `PORTAL_DOMAIN=local` (mDNS mode), the name is `<thread id>-p<port>.local`. Every member of the thread can register, delete, and open its portals. A thread has at most 16 portals.
+
+```ts
+type Portal = { port: number; url: string; createdBy: string; createdAt: string }; // createdBy is a user ID
+```
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/threads/:id/portals` | | `{ portals: Portal[] }` | In port order. |
+| `POST /api/threads/:id/portals` | `{ port }` | 201 `{ portal }`, or 200 if it exists | 400 `invalid-port` if `port` is not a whole number from 1 to 65535. 409 `portal-limit` above 16. |
+| `DELETE /api/threads/:id/portals/:port` | | 204 | Also 204 if the port is not registered. Ends the portal's login sessions. |
+| `GET /api/portals/authorize?host=&path=` | | 302 | The portal login step. See below. |
+
+**Portal login.** The portal host is another site, so the browser never sends the web session cookie there:
+
+1. A portal request with no valid portal cookie gets a 302 to `<WEB_ORIGIN>/api/portals/authorize?host=<portal host>&path=<path>`.
+2. `authorize` needs an `active` session. Without one, it redirects to `<WEB_ORIGIN>/?next=<the authorize path and query>`. For a user who is not a member, or a portal that is not registered, it returns 404 `not-found`. Otherwise it makes a one-time code (32 random bytes, kept hashed in Redis for 60 seconds, bound to the user, the session, and the portal host), and redirects to `https://<portal host>/__hd/auth?code=<code>&path=<path>`.
+3. `/__hd/auth` deletes the code as it reads it, and sets `__Host-hd_portal` (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`). It redirects to `path`. A `path` that does not start with one `/`, such as `//evil.example` or `https://evil.example`, becomes `/`.
+
+On each portal request, the portal session, its web session, the membership, and the portal must still be valid. Logout, a session revoke, a member removal, a portal delete, and a thread delete take effect on the next request. The server removes `__Host-hd_portal` from the `Cookie` header and from the husk's `Set-Cookie` headers, so the husk never sees it. Paths that start with `/__hd/` never go to the husk. A request with `Sec-Fetch-Site: same-site` gets 403: only another portal sends it.
+
+**Husk state.** A request to a running husk counts as an interaction, as a message does. A page load (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-Dest`) wakes a paused or stopped husk. For a thread with no husk, a page load starts one and shows a "Starting a husk now…" page that loads again every 2 seconds. The start counts against the cap of the member who loaded the page; at the cap, while no host has room, or while the setup template builds, the page says why it waits. A WebSocket upgrade or another subresource request never starts or wakes a husk: it gets 503. If nothing in the husk answers on the port, the page is a 502.
 
 ## The husk listener is separate
 

@@ -265,7 +265,7 @@ All portals share one browser site in DNS mode, so the server refuses requests t
 
 In both modes, devices trust the portal certificates through the same Caddy root certificate as the web UI. The husk template lets Vite accept the portal names (`HD_PORTAL_HOST_SUFFIX` in `host-agent.env`).
 
-A server from before portals (#158) refuses `PORTAL_DOMAIN=local`. So `install.sh` writes the chosen mode to `/etc/holographic-donkey/portal-domain` in `hd-control`, and keeps `PORTAL_DOMAIN` off in `server.env` until the installed commit has the portal listeners. The next `update` or auto-update then turns portals on.
+An install from before portals has `PORTAL_DOMAIN=husks.hd-portals.invalid` in `server.env`, and `update` and auto-update keep that value. Run `install` again to turn portals on.
 
 ## Docker
 

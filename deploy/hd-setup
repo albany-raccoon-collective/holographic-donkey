@@ -30,6 +30,14 @@ meminfo=/proc/meminfo
 control_internal_name=hd-control.internal
 portal_names_device=hd-portal-names
 portal_names_dir=/run/holographic-donkey
+# Paths on this machine, and in the containers, that the tests replace.
+unit_dir=/etc/systemd/system
+portal_mdns_bin=/usr/local/sbin/hd-portal-mdns
+portal_mdns_env=/etc/default/hd-portal-mdns
+tmpfiles_conf=/etc/tmpfiles.d/holographic-donkey.conf
+ctl_deploy=/opt/holographic-donkey/deploy
+ctl_tmp=/run/hd-setup-portals
+host_agent_env=/etc/holographic-donkey/host-agent.env
 # shellcheck source=auto-update.sh
 . "$deploy/auto-update.sh"
 
@@ -222,8 +230,8 @@ put_file() {
 
 put_unit() {
   local unit=$1 src=$2
-  if ! cmp -s "$src" "/etc/systemd/system/$unit"; then
-    install -m 0644 "$src" "/etc/systemd/system/$unit"
+  if ! cmp -s "$src" "$unit_dir/$unit"; then
+    install -m 0644 "$src" "$unit_dir/$unit"
     systemctl daemon-reload
     change "unit $unit"
   fi
@@ -520,7 +528,7 @@ ensure_portal_names_device() {
       unmade "$record"
       change "hd-control: removed device $portal_names_device"
     fi
-    drop_file /etc/tmpfiles.d/holographic-donkey.conf
+    drop_file "$tmpfiles_conf"
     if ours "dir $portal_names_dir"; then
       rm -rf "$portal_names_dir"
       unmade "dir $portal_names_dir"
@@ -530,11 +538,11 @@ ensure_portal_names_device() {
   local tmp
   tmp=$(mktemp)
   printf 'd %s 0700 root root -\n' "$portal_names_dir" >"$tmp"
-  put_file "$tmp" /etc/tmpfiles.d/holographic-donkey.conf 0644
+  put_file "$tmp" "$tmpfiles_conf" 0644
   rm -f "$tmp"
   made "dir $portal_names_dir"
   if [[ ! -d $portal_names_dir ]]; then
-    systemd-tmpfiles --create /etc/tmpfiles.d/holographic-donkey.conf
+    systemd-tmpfiles --create "$tmpfiles_conf"
     change "directory $portal_names_dir"
   fi
   made "$record"
@@ -587,18 +595,24 @@ ensure_control() {
 
 # The portal settings in server.env and the Caddyfile of hd-control, with
 # apply_portals in lib.sh. install.sh runs the same function on each install
-# and update. This step applies a new --portal-domain to an install that
-# exists. It pushes lib.sh and the Caddyfile of this clone to a temporary
-# directory, so the deploy/ files of the installed commit stay as they are.
+# and update, from the deploy/ copy of the installed commit. This step
+# applies a new --portal-domain to an install that exists. It uses the same
+# deploy/ copy, so it and an update never write two different Caddyfiles. A
+# copy from before portals has no apply_portals. Then this step pushes lib.sh
+# and the Caddyfile of this clone to a temporary directory, one time; the
+# next update installs a copy with portals.
 ensure_portals_control() {
-  local tmp=/run/hd-setup-portals out line restart=0
-  in_ctl rm -rf "$tmp"
-  in_ctl install -d -m 0700 "$tmp"
-  incus file push --project hd "$deploy/lib.sh" "$deploy/Caddyfile" "hd-control$tmp/" >/dev/null
+  local lib=$ctl_deploy out line restart=0
+  if ! in_ctl grep -qs '^apply_portals()' "$ctl_deploy/lib.sh"; then
+    lib=$ctl_tmp
+    in_ctl rm -rf "$ctl_tmp"
+    in_ctl install -d -m 0700 "$ctl_tmp"
+    incus file push --project hd "$deploy/lib.sh" "$deploy/Caddyfile" "hd-control$ctl_tmp/" >/dev/null
+  fi
   # shellcheck disable=SC2016 # the arguments expand in hd-control
-  out=$(in_ctl bash -c '. "$1/lib.sh" && apply_portals "$@"' _ "$tmp" /opt/holographic-donkey/app \
-    /etc/holographic-donkey "$web_host" "$portal_domain") || die "the portal settings in hd-control failed: $out"
-  in_ctl rm -rf "$tmp"
+  out=$(in_ctl bash -c '. "$1/lib.sh" && apply_portals "$1" "$2"' _ "$lib" "$portal_domain") ||
+    die "the portal settings in hd-control failed: $out"
+  if [[ $lib == "$ctl_tmp" ]]; then in_ctl rm -rf "$ctl_tmp"; fi
   while IFS= read -r line; do
     if [[ $line == "changed: "* ]]; then
       change "hd-control: ${line#changed: }"
@@ -691,10 +705,13 @@ EOF
     in_host systemctl restart hd-host-agent
     change "started hd-host-agent"
   fi
+  ensure_portal_suffix
+}
 
-  # build-husk-base.sh gives this to husk/build-base.sh, so Vite in a husk
-  # accepts the portal names (#78, D9).
-  if in_host bash -c "$(declare -f env_set); env_set \"\$@\"" _ "$etc/host-agent.env" \
+# build-husk-base.sh gives HD_PORTAL_HOST_SUFFIX to husk/build-base.sh, so
+# Vite in a husk accepts the portal names (#78, D9).
+ensure_portal_suffix() {
+  if in_host bash -c "$(declare -f env_set); env_set \"\$@\"" _ "$host_agent_env" \
     HD_PORTAL_HOST_SUFFIX="$(portal_host_suffix)"; then
     change "hd-host: HD_PORTAL_HOST_SUFFIX=$(portal_host_suffix)"
   fi
@@ -730,8 +747,8 @@ ensure_host_services() {
   put_file "$deploy/backup.sh" /usr/local/sbin/hd-backup 0755
   local unit
   for unit in hd-backup.service hd-backup.timer; do
-    if ! cmp -s "$deploy/$unit" "/etc/systemd/system/$unit"; then
-      install -m 0644 "$deploy/$unit" "/etc/systemd/system/$unit"
+    if ! cmp -s "$deploy/$unit" "$unit_dir/$unit"; then
+      install -m 0644 "$deploy/$unit" "$unit_dir/$unit"
       systemctl daemon-reload
       change "unit $unit"
     fi
@@ -766,17 +783,17 @@ ensure_portals_host() {
     local before=$changes
     tmp=$(mktemp)
     printf 'HD_MDNS_ADDRESS=%s\n' "$lan_address" >"$tmp"
-    put_file "$tmp" /etc/default/hd-portal-mdns 0644
+    put_file "$tmp" "$portal_mdns_env" 0644
     rm -f "$tmp"
-    put_file "$deploy/hd-portal-mdns" /usr/local/sbin/hd-portal-mdns 0755
+    put_file "$deploy/hd-portal-mdns" "$portal_mdns_bin" 0755
     if ((changes > before)); then systemctl try-restart hd-portal-mdns.service 2>/dev/null || true; fi
     put_unit hd-portal-mdns.service "$deploy/hd-portal-mdns.service"
     say "mDNS mode: each portal is <thread id>-p<port>.local, announced at $lan_address."
     ;;
   *)
     drop_unit hd-portal-mdns.service
-    drop_file /usr/local/sbin/hd-portal-mdns
-    drop_file /etc/default/hd-portal-mdns
+    drop_file "$portal_mdns_bin"
+    drop_file "$portal_mdns_env"
     if [[ $portal_domain == "$PORTALS_OFF" ]]; then
       say "No portals. Give --portal-domain to turn them on."
     else
@@ -800,7 +817,7 @@ ensure_avahi() {
 drop_unit() {
   ours "unit $1" || return 0
   systemctl disable --now --quiet "$1" 2>/dev/null || true
-  rm -f "/etc/systemd/system/$1"
+  rm -f "$unit_dir/$1"
   systemctl daemon-reload
   unmade "unit $1"
   change "removed unit $1"
@@ -1207,9 +1224,9 @@ cmd_uninstall() {
   while read -r kind name; do
     case "$kind" in
     unit)
-      if [[ -f /etc/systemd/system/$name ]]; then
+      if [[ -f $unit_dir/$name ]]; then
         systemctl disable --now --quiet "$name" 2>/dev/null || true
-        rm -f "/etc/systemd/system/$name"
+        rm -f "$unit_dir/$name"
         say "  - unit $name"
       fi
       ;;

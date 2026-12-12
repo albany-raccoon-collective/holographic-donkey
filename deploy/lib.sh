@@ -68,44 +68,30 @@ render_caddyfile() {
 # Applies the portal domain in hd-control (#78): PORTAL_DOMAIN,
 # PORTAL_LISTEN, and INTERNAL_LISTEN in server.env, and the Caddyfile.
 #
-#   apply_portals <deploy dir> <app checkout> <etc dir> <web host> [domain]
+#   apply_portals <deploy dir> [domain]
 #
-# The wanted domain is [domain], else the one in <etc>/portal-domain from an
-# earlier run, else local for a web host that ends in .local, else no portals.
-# It keeps the wanted domain in <etc>/portal-domain. The server before #158
-# refuses PORTAL_DOMAIN=local, so server.env gets PORTALS_OFF until the
-# checkout has the portal listeners; the next update then turns portals on.
-# The Caddyfile always gets the portal site of the wanted domain. It prints
-# "changed: <what>" for each change, and changes nothing else.
+# The domain is [domain], else the PORTAL_DOMAIN in server.env, so an update
+# keeps it. The web host comes from WEB_ORIGIN in server.env. It prints
+# "changed: <what>" for each change, and changes nothing else. The tests set
+# HD_ETC and HD_CADDYFILE.
 apply_portals() {
-  local deploy=$1 app=$2 etc=$3 web_host=$4 wanted=${5:-} effective site
+  local deploy=$1 domain=${2:-} etc=${HD_ETC:-/etc/holographic-donkey} caddy web_host
   local caddyfile=${HD_CADDYFILE:-/etc/caddy/Caddyfile}
-  wanted=${wanted:-$(cat "$etc/portal-domain" 2>/dev/null || true)}
-  if [[ -z $wanted ]]; then
-    wanted=$PORTALS_OFF
-    if [[ $web_host == *.local ]]; then wanted=local; fi
-  fi
-  if ! portal_domain_ok "$wanted"; then
-    echo "The portal domain '$wanted' is not local or a domain name." >&2
+  web_host=$(sed -n 's|^WEB_ORIGIN=https://||p' "$etc/server.env")
+  domain=${domain:-$(sed -n 's/^PORTAL_DOMAIN=//p' "$etc/server.env")}
+  domain=${domain:-$PORTALS_OFF}
+  if ! portal_domain_ok "$domain"; then
+    echo "The portal domain '$domain' is not local or a domain name." >&2
     return 1
   fi
-  if [[ $(cat "$etc/portal-domain" 2>/dev/null || true) != "$wanted" ]]; then
-    printf '%s\n' "$wanted" >"$etc/portal-domain"
-    echo "changed: portal domain $wanted"
-  fi
-  effective=$wanted
-  if [[ $wanted != "$PORTALS_OFF" ]] && ! grep -rqs INTERNAL_LISTEN "$app/apps/server/src"; then
-    effective=$PORTALS_OFF
-    echo "The server of this commit has no portals yet (#158). Portals stay off until an update to a commit with them."
-  fi
-  if env_set "$etc/server.env" PORTAL_DOMAIN="$effective" \
+  if env_set "$etc/server.env" PORTAL_DOMAIN="$domain" \
     PORTAL_LISTEN="$PORTAL_LISTEN" INTERNAL_LISTEN="$INTERNAL_LISTEN"; then
-    echo "changed: PORTAL_DOMAIN=$effective in server.env"
+    echo "changed: PORTAL_DOMAIN=$domain in server.env"
   fi
-  site=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$wanted")
-  if [[ $(cat "$caddyfile" 2>/dev/null || true) != "$site" ]]; then
-    printf '%s\n' "$site" >"$caddyfile"
-    echo "changed: Caddyfile with the portals of $wanted"
+  caddy=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$domain")
+  if [[ $(cat "$caddyfile" 2>/dev/null || true) != "$caddy" ]]; then
+    printf '%s\n' "$caddy" >"$caddyfile"
+    echo "changed: Caddyfile with the portals of $domain"
   fi
 }
 

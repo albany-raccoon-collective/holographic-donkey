@@ -8,7 +8,9 @@
 # server's internal listener, through the root-only Unix socket of the proxy
 # device hd-portal-names. It starts one `avahi-publish --address` for each
 # new name, and stops the one for each name that is not in the list. If the
-# server does not answer, it keeps the names that it announces.
+# server does not answer, it keeps the names that it announces. It announces
+# at most HD_PORTAL_MDNS_MAX names (default 256), so a bad list cannot start
+# a process for each of many names.
 #
 # hd-setup installs it as /usr/local/sbin/hd-portal-mdns, and writes
 # HD_MDNS_ADDRESS in /etc/default/hd-portal-mdns. The tests set
@@ -17,10 +19,13 @@ set -uo pipefail
 
 sock=${HD_PORTAL_NAMES_SOCK:-/run/holographic-donkey/portal-names.sock}
 interval=${HD_PORTAL_MDNS_INTERVAL:-2}
+max=${HD_PORTAL_MDNS_MAX:-256}
 address=${HD_MDNS_ADDRESS:?Set HD_MDNS_ADDRESS}
 # Only portal names. The list comes from the server, and a name goes to
 # avahi-publish as an argument, so the script accepts nothing else.
-name_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-p[0-9]{1,5}\.local$'
+# The port is 1 to 65535, with no leading 0.
+port_re='([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])'
+name_re="^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-p$port_re\\.local\$"
 
 # The socket is root only, so the script runs as root. avahi-publish needs no
 # privileges, so it runs as nobody, as hd-mdns.service does.
@@ -33,8 +38,16 @@ trap 'kill "${pids[@]}" 2>/dev/null; exit 0' TERM INT
 while true; do
   if list=$(curl -fsS --max-time 5 --unix-socket "$sock" http://hd-control/portal-names); then
     declare -A want=()
+    count=0
     while read -r name; do
-      if [[ $name =~ $name_re ]]; then want[$name]=1; fi
+      if [[ $name =~ $name_re && -z ${want[$name]:-} ]]; then
+        if ((count >= max)); then
+          echo "more than $max portal names: announced only the first $max"
+          break
+        fi
+        want[$name]=1
+        count=$((count + 1))
+      fi
     done <<<"$list"
     # Stop the names that are gone, and forget each avahi-publish that
     # stopped, for example after a name conflict, so it starts again.

@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -218,6 +219,7 @@ test("a bad value in the install state stops the run and changes nothing", () =>
 const lib = join(import.meta.dir, "lib.sh");
 const deployDir = import.meta.dir;
 const THREAD = "0f6e2b1c-1111-4222-8333-444455556666";
+const OFF = "husks.hd-portals.invalid";
 
 function bash(body: string, env: Record<string, string> = {}) {
   const r = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${body}`], {
@@ -227,88 +229,74 @@ function bash(body: string, env: Record<string, string> = {}) {
   return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
 }
 
-// Runs apply_portals as install.sh does in hd-control, with the server.env,
-// the Caddyfile, and the app checkout in `dir`. `portals` says whether the
-// server of the checkout has the portal listeners (#158).
-function applyPortals(webHost: string, domain = "", portals = true) {
-  const app = join(dir, "app/apps/server/src");
-  Bun.spawnSync(["mkdir", "-p", app, join(dir, "etc")]);
+// hd-control as a directory: its server.env, its Caddyfile, and its copy of
+// deploy/.
+const ctl = (path = "") => join(dir, "ctl", path);
+const ctlEnv = () => ({ HD_ETC: ctl("etc"), HD_CADDYFILE: ctl("Caddyfile") });
+const serverEnv = () => readFileSync(ctl("etc/server.env"), "utf8");
+const caddyfile = () => readFileSync(ctl("Caddyfile"), "utf8");
+// An install from before portals, with web host `webHost`. `deployLib` is
+// the lib.sh of the installed deploy/ copy.
+function oldInstall(webHost = "hd-chocolate.local", deployLib?: string) {
+  mkdirSync(ctl("etc"), { recursive: true });
+  mkdirSync(ctl("deploy"), { recursive: true });
   writeFileSync(
-    join(app, "config.ts"),
-    portals ? 'env.INTERNAL_LISTEN ?? "127.0.0.1:3003"\n' : "PORTAL_DOMAIN\n",
+    ctl("etc/server.env"),
+    `WEB_ORIGIN=https://${webHost}\nPORTAL_DOMAIN=${OFF}\nWEB_LISTEN=127.0.0.1:3000\n`,
   );
-  return bash(
-    `. ${lib}; apply_portals ${deployDir} ${dir}/app ${dir}/etc ${webHost} '${domain}'`,
-    { HD_CADDYFILE: join(dir, "Caddyfile") },
+  writeFileSync(ctl("deploy/lib.sh"), deployLib ?? readFileSync(lib, "utf8"));
+  writeFileSync(
+    ctl("deploy/Caddyfile"),
+    readFileSync(join(deployDir, "Caddyfile"), "utf8"),
   );
 }
 
-const serverEnv = () => readFileSync(join(dir, "etc/server.env"), "utf8");
-const writeServerEnv = (text: string) => {
-  Bun.spawnSync(["mkdir", "-p", join(dir, "etc")]);
-  writeFileSync(join(dir, "etc/server.env"), text);
-};
+// Runs apply_portals as install.sh does in hd-control.
+const applyPortals = (domain = "") =>
+  bash(`. ${lib}; apply_portals ${deployDir} '${domain}'`, ctlEnv());
 
-test("a .local web host gets mDNS portals, and a second run changes nothing", () => {
-  // A server.env from before portals, with the old placeholder.
-  writeServerEnv(
-    "WEB_ORIGIN=https://hd-chocolate.local\nPORTAL_DOMAIN=husks.hd-portals.invalid\nWEB_LISTEN=127.0.0.1:3000\n",
-  );
-  const first = applyPortals("hd-chocolate.local");
+test("apply_portals turns on mDNS portals in a server.env from before portals, and a second run changes nothing", () => {
+  oldInstall();
+  const first = applyPortals("local");
   expect(first.code).toBe(0);
   expect(first.out).toContain("changed: PORTAL_DOMAIN=local in server.env");
   const env = serverEnv();
   expect(env).toContain("\nPORTAL_DOMAIN=local\n");
   expect(env).toContain("\nPORTAL_LISTEN=127.0.0.1:3002\n");
   expect(env).toContain("\nINTERNAL_LISTEN=127.0.0.1:3003\n");
-  expect(env).not.toContain("hd-portals.invalid");
+  expect(env).not.toContain(OFF);
   expect(env.match(/^PORTAL_DOMAIN=/gm)).toHaveLength(1);
-  const caddy = readFileSync(join(dir, "Caddyfile"), "utf8");
+  const caddy = caddyfile();
   expect(caddy).toContain("ask http://127.0.0.1:3003/tls-ask");
   expect(caddy).toMatch(
     /\*\.local \{\n\ttls internal \{\n\t\ton_demand\n\t\}\n\treverse_proxy 127\.0\.0\.1:3002\n\}/,
   );
-  // The web host stays its own site, ahead of the portal site.
+  // The web host stays its own site.
   expect(caddy).toContain("hd-chocolate.local {\n\ttls internal");
 
-  const again = applyPortals("hd-chocolate.local");
+  // An update passes no domain: the value in server.env stays.
+  const again = applyPortals();
   expect(again.code).toBe(0);
   expect(again.out).not.toContain("changed:");
 });
 
-test("--portal-domain writes the wildcard site, and a later run without it keeps it", () => {
-  writeServerEnv("PORTAL_DOMAIN=husks.hd-portals.invalid\n");
-  expect(applyPortals("hd-chocolate.local", "husks.example.lan").code).toBe(0);
+test("apply_portals with a domain writes the wildcard site, and a later run without it keeps it", () => {
+  oldInstall();
+  expect(applyPortals("husks.example.lan").code).toBe(0);
   expect(serverEnv()).toContain("PORTAL_DOMAIN=husks.example.lan\n");
-  const caddy = readFileSync(join(dir, "Caddyfile"), "utf8");
-  expect(caddy).toContain(
+  expect(caddyfile()).toContain(
     "*.husks.example.lan {\n\ttls internal\n\treverse_proxy 127.0.0.1:3002\n}",
   );
-  expect(caddy).not.toContain("*.local");
-  // An update passes no domain: the earlier choice stays.
-  const update = applyPortals("hd-chocolate.local");
-  expect(update.out).not.toContain("changed:");
+  expect(caddyfile()).not.toContain("*.local");
+  expect(applyPortals().out).not.toContain("changed:");
   expect(serverEnv()).toContain("PORTAL_DOMAIN=husks.example.lan\n");
 });
 
-test("a server without portals keeps PORTAL_DOMAIN off, and an update to one with portals turns them on", () => {
-  writeServerEnv("PORTAL_DOMAIN=husks.hd-portals.invalid\n");
-  const old = applyPortals("hd-chocolate.local", "", false);
-  expect(old.code).toBe(0);
-  expect(old.out).toContain("has no portals yet (#158)");
-  // The server on main refuses PORTAL_DOMAIN=local, so it must not get it.
-  expect(serverEnv()).toContain("PORTAL_DOMAIN=husks.hd-portals.invalid\n");
-  const update = applyPortals("hd-chocolate.local", "", true);
-  expect(update.out).toContain("changed: PORTAL_DOMAIN=local in server.env");
-});
-
-test("a web host that does not end in .local gets no portals by default", () => {
-  writeServerEnv("PORTAL_DOMAIN=husks.hd-portals.invalid\n");
-  expect(applyPortals("hd.example.lan").code).toBe(0);
-  expect(serverEnv()).toContain("PORTAL_DOMAIN=husks.hd-portals.invalid\n");
-  expect(readFileSync(join(dir, "Caddyfile"), "utf8")).not.toContain(
-    "127.0.0.1:3002",
-  );
+test("apply_portals keeps portals off when server.env has them off", () => {
+  oldInstall("hd.example.lan");
+  expect(applyPortals().code).toBe(0);
+  expect(serverEnv()).toContain(`PORTAL_DOMAIN=${OFF}\n`);
+  expect(caddyfile()).not.toContain("127.0.0.1:3002");
 });
 
 test.each([
@@ -319,32 +307,56 @@ test.each([
   "x.lan; rm -rf /",
   "x.lan/evil",
 ])("the portal domain %p stops the run", (domain) => {
-  writeServerEnv("PORTAL_DOMAIN=husks.hd-portals.invalid\n");
-  const r = applyPortals("hd-chocolate.local", domain);
+  oldInstall();
+  const before = serverEnv();
+  const r = applyPortals(domain);
   expect(r.code).toBe(1);
   expect(r.out).toContain("is not local or a domain name");
-  expect(serverEnv()).toBe("PORTAL_DOMAIN=husks.hd-portals.invalid\n");
+  expect(serverEnv()).toBe(before);
 });
 
-// Runs the portal steps of hd-setup on the machine, with stubs for Incus,
-// systemd, and the files in /etc. The stub of incus keeps the devices of
-// hd-control in `devices`, one "<device> <key>=<value>" line each. Files that
-// put_file writes go under `root`.
+// Runs steps of hd-setup with every path in the test directory, and with
+// stubs for Incus and systemd. The real put_file, put_unit, drop_unit,
+// drop_file, and cmd_uninstall run. The stub of incus keeps the devices of
+// hd-control in `devices`, one "<device> <key>=<value>" line each, and logs
+// file pushes and template builds in `log`. in_ctl and in_host run their
+// commands here, except caddy, systemctl, and runuser, which they log. The
+// husk-base VM exists while the file `husk-base` exists.
 function hostSteps(body: string) {
   const state = join(dir, "state");
-  Bun.spawnSync(["mkdir", "-p", state, join(dir, "root")]);
-  return bash(`
+  mkdirSync(state, { recursive: true });
+  return bash(
+    `
+# These steps delete files. Never run them as the real root.
+if ((EUID == 0)); then echo "refusing to run as root" >&2; exit 3; fi
 . ${join(deployDir, "hd-setup")}
 state_dir=${state} state=${state}/setup-state deploy=${deployDir}
+backups=${dir}/backups key_keep=${dir}/backups-key
+unit_dir=${dir}/units portal_mdns_bin=${dir}/sbin/hd-portal-mdns
+portal_mdns_env=${dir}/default/hd-portal-mdns
+tmpfiles_conf=${dir}/tmpfiles.d/holographic-donkey.conf
 portal_names_dir=${dir}/run/holographic-donkey
-touch "$state"
-lan_address=192.168.1.20 role=control assume_yes=1 purge=1
-devices=${dir}/devices
-touch "$devices"
+ctl_deploy=${ctl("deploy")} ctl_tmp=${ctl("tmp")}
+host_agent_env=${dir}/host-agent.env
+mkdir -p "$unit_dir" "${dir}/sbin" "${dir}/default" "${dir}/tmpfiles.d"
+touch "$state" "$host_agent_env"
+lan_address=192.168.1.20 role=control assume_yes=1 purge=1 web_host=hd-chocolate.local
+log=${dir}/log devices=${dir}/devices
+touch "$devices" "$log"
 incus() {
+  if [[ $1 == file && $2 == push ]]; then
+    shift 2
+    [[ $1 == --project ]] && shift 2
+    local dest=\${*: -1}
+    printf 'push %s\\n' "$dest" >>"$log"
+    cp "\${@:1:$#-1}" "\${dest#hd-control}"
+    return
+  fi
+  if [[ $1 == query ]]; then printf '{"environment":{"driver":"qemu"}}'; return; fi
   [[ $1 == --project ]] && shift 2
+  if [[ $1 == info ]]; then [[ $2 == husk-base && -f ${dir}/husk-base ]]; return; fi
   [[ $1 == config && $2 == device ]] || return 1
-  local verb=$3 inst=$4 dev=$5
+  local verb=$3 dev=$5
   case $verb in
   add) printf '%s type=%s\\n' "$dev" "$6" >>"$devices"
     for kv in "\${@:7}"; do printf '%s %s\\n' "$dev" "$kv" >>"$devices"; done ;;
@@ -353,37 +365,44 @@ incus() {
   remove) sed -i "/^$dev /d" "$devices" ;;
   esac
 }
-put_file() {
-  local f=${dir}/root$2
-  if ! cmp -s "$1" "$f"; then mkdir -p "$(dirname "$f")"; cp "$1" "$f"; change "file $2"; fi
-  made "file $2"
+in_ctl() {
+  case $1 in caddy | systemctl) printf 'ctl %s\\n' "$*" >>"$log"; return ;; esac
+  "$@"
 }
-put_unit() {
-  if [[ ! -f ${dir}/root/unit-$1 ]]; then touch "${dir}/root/unit-$1"; change "unit $1"; fi
-  made "unit $1"
+in_host() {
+  if [[ $1 == runuser ]]; then printf 'build husk-base\\n' >>"$log"; touch ${dir}/husk-base; return; fi
+  "$@"
 }
-drop_unit() { ours "unit $1" || return 0; unmade "unit $1"; change "removed unit $1"; }
 systemctl() { :; }
 systemd-tmpfiles() { mkdir -p "$portal_names_dir"; }
 ensure_avahi() { :; }
 take_lock() { :; }
 id() { echo 0; }
 ${body}
-`);
+`,
+    ctlEnv(),
+  );
 }
 
-// hd-setup install with --portal-domain `flag`, or with none.
+// hd-setup install, with --portal-domain `flag` or with none: the portal
+// steps on the machine and in the two containers, and the template.
 const install = (flag = "") => `
 portal_domain='${flag}' ; portal_settings local
 ensure_portal_names_device
+ensure_portals_control
+ensure_portal_suffix
 ensure_portals_host
+ensure_template
 echo "changes=$changes"
 `;
+const log = () => readFileSync(join(dir, "log"), "utf8");
+const clearLog = () => writeFileSync(join(dir, "log"), "");
+const recorded = () => readFileSync(join(dir, "state/setup-state"), "utf8");
 
-test("install in mDNS mode makes the root-only socket device and hd-portal-mdns, and a second install changes nothing", () => {
+test("install in mDNS mode makes the root-only socket device and hd-portal-mdns, a second install changes nothing, and uninstall removes them", () => {
+  oldInstall();
   const first = hostSteps(install());
   expect(first.code).toBe(0);
-  expect(first.out).toContain("device hd-portal-names");
   expect(first.out).not.toContain("changes=0");
   const devices = readFileSync(join(dir, "devices"), "utf8");
   for (const kv of [
@@ -399,69 +418,152 @@ test("install in mDNS mode makes the root-only socket device and hd-portal-mdns,
     expect(devices).toContain(`hd-portal-names ${kv}\n`);
   }
   expect(
-    readFileSync(
-      join(dir, "root/etc/tmpfiles.d/holographic-donkey.conf"),
-      "utf8",
-    ),
+    readFileSync(join(dir, "tmpfiles.d/holographic-donkey.conf"), "utf8"),
   ).toBe(`d ${dir}/run/holographic-donkey 0700 root root -\n`);
-  expect(
-    readFileSync(join(dir, "root/etc/default/hd-portal-mdns"), "utf8"),
-  ).toBe("HD_MDNS_ADDRESS=192.168.1.20\n");
-  const recorded = readFileSync(join(dir, "state/setup-state"), "utf8");
+  expect(readFileSync(join(dir, "default/hd-portal-mdns"), "utf8")).toBe(
+    "HD_MDNS_ADDRESS=192.168.1.20\n",
+  );
+  expect(readFileSync(join(dir, "sbin/hd-portal-mdns"), "utf8")).toBe(
+    readFileSync(join(deployDir, "hd-portal-mdns"), "utf8"),
+  );
+  expect(existsSync(join(dir, "units/hd-portal-mdns.service"))).toBe(true);
   for (const line of [
     "device hd/hd-control/hd-portal-names",
     `dir ${dir}/run/holographic-donkey`,
     "unit hd-portal-mdns.service",
-    "file /usr/local/sbin/hd-portal-mdns",
+    `file ${dir}/sbin/hd-portal-mdns`,
+    `file ${dir}/default/hd-portal-mdns`,
+    `file ${dir}/tmpfiles.d/holographic-donkey.conf`,
     "set PORTAL_DOMAIN=local",
   ]) {
-    expect(recorded).toContain(`${line}\n`);
+    expect(recorded()).toContain(`${line}\n`);
   }
 
+  clearLog();
   const second = hostSteps(install());
   expect(second.code).toBe(0);
   expect(second.out).toContain("changes=0");
+  expect(log()).toBe("");
 
-  // uninstall removes the device and the directory that install made.
   const removed = hostSteps("main uninstall --yes --purge");
   expect(removed.code).toBe(0);
   expect(removed.out).toContain("- device hd/hd-control/hd-portal-names");
   expect(readFileSync(join(dir, "devices"), "utf8")).toBe("");
-  expect(existsSync(join(dir, "run/holographic-donkey"))).toBe(false);
+  for (const path of [
+    "run/holographic-donkey",
+    "units/hd-portal-mdns.service",
+    "sbin/hd-portal-mdns",
+    "default/hd-portal-mdns",
+    "tmpfiles.d/holographic-donkey.conf",
+    "state",
+  ]) {
+    expect(existsSync(join(dir, path))).toBe(false);
+  }
 });
 
 test("a change to DNS mode removes the device and hd-portal-mdns, and prints the wildcard record", () => {
+  oldInstall();
   expect(hostSteps(install()).code).toBe(0);
   const r = hostSteps(install("husks.example.lan"));
   expect(r.code).toBe(0);
   expect(r.out).toContain("  *.husks.example.lan -> 192.168.1.20");
-  expect(r.out).toContain("removed unit hd-portal-mdns.service");
   expect(readFileSync(join(dir, "devices"), "utf8")).toBe("");
-  const recorded = readFileSync(join(dir, "state/setup-state"), "utf8");
-  expect(recorded).not.toContain("hd-portal-names");
-  expect(recorded).not.toContain("hd-portal-mdns");
-  expect(recorded).toContain("set PORTAL_DOMAIN=husks.example.lan\n");
+  for (const path of [
+    "run/holographic-donkey",
+    "units/hd-portal-mdns.service",
+    "sbin/hd-portal-mdns",
+    "default/hd-portal-mdns",
+    "tmpfiles.d/holographic-donkey.conf",
+  ]) {
+    expect(existsSync(join(dir, path))).toBe(false);
+  }
+  expect(recorded()).not.toContain("hd-portal-names");
+  expect(recorded()).not.toContain("hd-portal-mdns");
+  expect(recorded()).toContain("set PORTAL_DOMAIN=husks.example.lan\n");
+  expect(serverEnv()).toContain("PORTAL_DOMAIN=husks.example.lan\n");
+  expect(caddyfile()).toContain("*.husks.example.lan {");
 });
 
-test("hd-portal-mdns announces each listed portal name and stops the ones that go away", async () => {
+test("on an install from before portals, install applies them in hd-control with its own deploy/ copy, and restarts Caddy and hd-server one time", () => {
+  oldInstall();
+  const r = hostSteps(install());
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("+ hd-control: PORTAL_DOMAIN=local in server.env");
+  expect(serverEnv()).toContain("\nPORTAL_DOMAIN=local\n");
+  expect(caddyfile()).toContain("*.local {");
+  // The installed copy has apply_portals, so nothing is pushed.
+  expect(log()).not.toContain("push");
+  expect(log()).toContain(
+    "ctl caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile\nctl systemctl reload-or-restart caddy\nctl systemctl restart hd-server\n",
+  );
+});
+
+test("when the deploy/ copy in hd-control has no apply_portals, install pushes the clone's lib.sh and Caddyfile one time and removes them", () => {
+  oldInstall("hd-chocolate.local", "# lib.sh from before portals\n");
+  const r = hostSteps(install());
+  expect(r.code).toBe(0);
+  expect(log()).toContain(`push hd-control${ctl("tmp")}/\n`);
+  expect(existsSync(ctl("tmp"))).toBe(false);
+  expect(serverEnv()).toContain("\nPORTAL_DOMAIN=local\n");
+  expect(caddyfile()).toContain("*.local {");
+  expect(log()).toContain("ctl systemctl restart hd-server\n");
+});
+
+test("install writes HD_PORTAL_HOST_SUFFIX for the template, and builds husk-base again only when the suffix changes", () => {
+  oldInstall();
+  // husk-base from before portals: no suffix was recorded.
+  writeFileSync(join(dir, "husk-base"), "");
+  writeFileSync(
+    join(dir, "host-agent.env"),
+    "HD_HOST_ID=chocolate\nHD_HUSK_TEMPLATE=husk-base\n",
+  );
+  expect(hostSteps(install()).code).toBe(0);
+  const env = readFileSync(join(dir, "host-agent.env"), "utf8");
+  expect(env).toContain("HD_PORTAL_HOST_SUFFIX=.local\n");
+  expect(env).toContain("HD_HOST_ID=chocolate\n");
+  expect(log().match(/build husk-base/g)).toHaveLength(1);
+  expect(recorded()).toContain("set TEMPLATE_PORTAL_SUFFIX=.local\n");
+
+  clearLog();
+  const same = hostSteps(install());
+  expect(same.out).toContain("husk-base exists.");
+  expect(log()).not.toContain("build");
+
+  const dns = hostSteps(install("husks.example.lan"));
+  expect(dns.code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toContain(
+    "HD_PORTAL_HOST_SUFFIX=.husks.example.lan\n",
+  );
+  expect(log().match(/build husk-base/g)).toHaveLength(1);
+  expect(recorded()).toContain(
+    "set TEMPLATE_PORTAL_SUFFIX=.husks.example.lan\n",
+  );
+});
+
+test("hd-portal-mdns announces portal names up to its cap, and stops the ones that go away", async () => {
   const sock = join(dir, "names.sock");
-  const log = join(dir, "avahi.log");
+  const avahiLog = join(dir, "avahi.log");
   const bin = join(dir, "bin");
-  Bun.spawnSync(["mkdir", "-p", bin]);
+  mkdirSync(bin, { recursive: true });
   // The fake avahi-publish logs its start and its stop.
   writeFileSync(
     join(bin, "avahi-publish"),
-    `#!/usr/bin/env bash\necho "start $*" >>${log}\ntrap 'echo "stop $3" >>${log}; exit 0' TERM\nwhile :; do sleep 0.05; done\n`,
+    `#!/usr/bin/env bash\necho "start $*" >>${avahiLog}\ntrap 'echo "stop $3" >>${avahiLog}; exit 0' TERM\nwhile :; do sleep 0.05; done\n`,
     { mode: 0o755 },
   );
-  let names = [`${THREAD}-p3000.local`, `${THREAD}-p5173.local`];
+  let names = [
+    `${THREAD}-p3000.local`,
+    `${THREAD}-p65535.local`,
+    // Over the cap of 2.
+    `${THREAD}-p5173.local`,
+  ];
   const server = Bun.serve({
     unix: sock,
     fetch: (req) =>
       new URL(req.url).pathname === "/portal-names"
         ? new Response(
-            // A name that is not a portal name must never reach avahi-publish.
-            `${names.join("\n")}\nhd-chocolate.local\n--help\n`,
+            // Names that are not portal names never reach avahi-publish.
+            `${THREAD}-p65536.local\n${THREAD}-p0.local\n${THREAD}-p01.local\nhd-chocolate.local\n--help\n${names.join("\n")}\n`,
           )
         : new Response("no", { status: 404 }),
   });
@@ -470,11 +572,14 @@ test("hd-portal-mdns announces each listed portal name and stops the ones that g
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       HD_PORTAL_NAMES_SOCK: sock,
       HD_PORTAL_MDNS_INTERVAL: "0.2",
+      HD_PORTAL_MDNS_MAX: "2",
       HD_MDNS_ADDRESS: "192.168.1.20",
     },
     stdout: "ignore",
     stderr: "ignore",
   });
+  const read = () =>
+    existsSync(avahiLog) ? readFileSync(avahiLog, "utf8") : "";
   const until = async (want: string) => {
     for (let i = 0; i < 100; i++) {
       if (read().includes(want)) return;
@@ -482,23 +587,32 @@ test("hd-portal-mdns announces each listed portal name and stops the ones that g
     }
     throw new Error(`no "${want}" in:\n${read()}`);
   };
-  const read = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
   try {
-    await until(
-      `start --address --no-reverse ${THREAD}-p5173.local 192.168.1.20`,
-    );
     await until(
       `start --address --no-reverse ${THREAD}-p3000.local 192.168.1.20`,
     );
-    names = [`${THREAD}-p5173.local`];
+    await until(
+      `start --address --no-reverse ${THREAD}-p65535.local 192.168.1.20`,
+    );
+    // Two more polls: the cap holds, and no name starts twice.
+    await Bun.sleep(500);
+    expect(read().match(/start/g)).toHaveLength(2);
+    names = [`${THREAD}-p65535.local`];
     await until(`stop ${THREAD}-p3000.local`);
-    // Two more polls: no name starts twice, and p5173 keeps running.
     await Bun.sleep(500);
     const text = read();
     expect(text.match(/start/g)).toHaveLength(2);
-    expect(text).not.toContain(`stop ${THREAD}-p5173.local`);
-    expect(text).not.toContain("hd-chocolate.local");
-    expect(text).not.toContain("--help");
+    expect(text).not.toContain(`stop ${THREAD}-p65535.local`);
+    for (const bad of [
+      "p5173",
+      "p65536",
+      "p0.",
+      "p01",
+      "hd-chocolate",
+      "--help",
+    ]) {
+      expect(text).not.toContain(bad);
+    }
   } finally {
     proc.kill();
     await proc.exited;
@@ -506,5 +620,5 @@ test("hd-portal-mdns announces each listed portal name and stops the ones that g
   }
   // A stop of the service stops each avahi-publish.
   await Bun.sleep(200);
-  expect(read()).toContain(`stop ${THREAD}-p5173.local`);
+  expect(read()).toContain(`stop ${THREAD}-p65535.local`);
 });

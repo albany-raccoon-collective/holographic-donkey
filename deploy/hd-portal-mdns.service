@@ -8,12 +8,34 @@ Requires=avahi-daemon.service
 
 [Service]
 EnvironmentFile=/etc/default/hd-portal-mdns
-# Root, only to read the root-only socket of the proxy device. The script
-# starts avahi-publish as nobody.
 ExecStart=/usr/local/sbin/hd-portal-mdns
 Restart=always
 RestartSec=5
+# Root, only to read the root-only socket of the proxy device. The script
+# starts avahi-publish as nobody (CAP_SETUID, CAP_SETGID) and stops it
+# (CAP_KILL). Both the socket and Avahi's D-Bus socket are Unix sockets with
+# a path, so the service needs no network.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL
 NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

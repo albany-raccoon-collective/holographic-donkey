@@ -206,3 +206,27 @@ test("a bad value in the install state stops the run and changes nothing", () =>
   expect(r.out).toContain("--husk-cpu must be a whole number");
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe(before);
 });
+
+test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
+  const warn = (version: string) => {
+    const r = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `set -euo pipefail; . ${hdSetup}; warn_old_incus '${version}'; echo next`,
+      ],
+      { env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
+    );
+    expect(r.exitCode).toBe(0);
+    const out = r.stdout.toString();
+    expect(out.endsWith("next\n")).toBe(true);
+    return out.includes("does not give the freed memory");
+  };
+  expect(warn("7.5")).toBe(true);
+  expect(warn("6.0.4")).toBe(true);
+  expect(warn("7.6")).toBe(false);
+  expect(warn("7.7")).toBe(false);
+  expect(warn("7.10")).toBe(false);
+  expect(warn("8.0")).toBe(false);
+  expect(warn("")).toBe(false);
+});

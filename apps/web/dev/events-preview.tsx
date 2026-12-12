@@ -8,8 +8,9 @@ import { ThreadTimeline } from "../src/thread/ThreadTimeline.tsx";
 import { applyMessage, emptyTimeline } from "../src/thread/timeline.ts";
 
 // Replays the recorded agent events one at a time, then a fourth turn with an
-// unknown event, an unknown content block, and text that streams in and stays
-// running. For checking the renderer in a browser without a server.
+// unknown event, an unknown content block, a Bash call with its elapsed time,
+// and text that streams in and stays running. For checking the renderer in a
+// browser without a server.
 
 const names: Record<string, string> = {
   "user-alice": "Alice",
@@ -62,8 +63,25 @@ const extra: unknown[] = [
           name: "web_search",
           input: { query: "weather" },
         },
+        {
+          type: "tool_use",
+          id: "toolu_sleep",
+          name: "Bash",
+          input: { command: "sleep 30" },
+        },
       ],
     },
+  }),
+  // A heartbeat line as Claude Code 2.1.337 sends it for a slow tool.
+  turn4({
+    type: "tool_progress",
+    tool_use_id: "toolu_sleep-heartbeat-0",
+    tool_name: "Bash",
+    parent_tool_use_id: "toolu_sleep",
+    elapsed_time_seconds: 30,
+    heartbeat: true,
+    session_id: "session-4",
+    uuid: "7126b2ef-893d-4f01-9c51-3ac083b9014f",
   }),
   delta("notes.txt holds one word: "),
   delta("apple. I will"),

@@ -132,6 +132,91 @@ describe("ThreadTimeline", () => {
     expect(done).not.toContain("streaming");
   });
 
+  describe("tool_progress", () => {
+    const toolUse = turnEvent("turn-1", {
+      type: "assistant",
+      message: {
+        id: "msg_1",
+        model: "claude-sonnet-5-5",
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_1",
+            name: "Bash",
+            input: { command: "sleep 30" },
+          },
+        ],
+      },
+      parent_tool_use_id: null,
+    });
+    // The shape of a heartbeat line from Claude Code 2.1.337.
+    const heartbeat = (fields: object) =>
+      turnEvent("turn-1", {
+        type: "tool_progress",
+        tool_use_id: "toolu_1-heartbeat-0",
+        tool_name: "Bash",
+        parent_tool_use_id: "toolu_1",
+        elapsed_time_seconds: 30,
+        heartbeat: true,
+        session_id: "session-1",
+        uuid: "7126b2ef-893d-4f01-9c51-3ac083b9014f",
+        ...fields,
+      });
+    const toolState = (messages: unknown[]) => {
+      const turn = buildTimeline(messages).turns[0];
+      const item = turn?.items.find((i) => i.kind === "tool");
+      return { turn, item };
+    };
+
+    test("shows the elapsed time on the matching running tool", () => {
+      const messages = [started("turn-1"), toolUse, heartbeat({})];
+      const turn = render(messages).turns[0] ?? "";
+      expect(turn).toContain("running 30s");
+      expect(turn).not.toContain("Unsupported");
+      // A Bash progress event carries the tool's own ID.
+      const bashProgress = heartbeat({
+        tool_use_id: "toolu_1",
+        parent_tool_use_id: null,
+        elapsed_time_seconds: 45,
+        heartbeat: undefined,
+      });
+      expect(render([...messages, bashProgress]).turns[0]).toContain(
+        "running 45s",
+      );
+    });
+
+    test("ignores an event with no match or with missing fields", () => {
+      const base = [started("turn-1"), toolUse];
+      const before = toolState(base);
+      for (const event of [
+        heartbeat({ parent_tool_use_id: "toolu_other" }),
+        // A hook heartbeat is named after its hook, not the tool.
+        heartbeat({ tool_name: "PreToolUse" }),
+        heartbeat({ elapsed_time_seconds: undefined }),
+        heartbeat({ tool_name: undefined }),
+      ]) {
+        const { turn, item } = toolState([...base, event]);
+        expect(item).toEqual(before.item);
+        expect(turn?.items).toHaveLength(1);
+      }
+      // An event that comes after the tool result changes nothing.
+      const result = turnEvent("turn-1", {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "toolu_1", content: "1" },
+          ],
+        },
+        parent_tool_use_id: null,
+      });
+      const done = toolState([...base, result]);
+      expect(toolState([...base, result, heartbeat({})]).item).toEqual(
+        done.item,
+      );
+    });
+  });
+
   test("never renders agent output as HTML", () => {
     const { markup } = render([
       started("turn-1"),

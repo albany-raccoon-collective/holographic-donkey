@@ -153,6 +153,10 @@ const ThreadSchema = z.looseObject({
   members: z.array(UserSchema),
   husk: z.looseObject({ state: z.string() }).nullable(),
   activeTurnId: z.string().nullable(),
+  restoreFailed: z
+    .looseObject({ message: z.string(), at: z.string() })
+    .nullable(),
+  notices: z.array(z.looseObject({ message: z.string(), at: z.string() })),
 });
 
 // The report comes from an untrusted husk, so it gets the full protocol check.

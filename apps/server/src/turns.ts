@@ -21,7 +21,11 @@ import type { LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one, type Row } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
-import type { GithubApp, GithubConnections } from "./github.ts";
+import {
+  type GithubApp,
+  type GithubConnections,
+  repoAllowed,
+} from "./github.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import { Husks, runJob } from "./husks.ts";
@@ -443,7 +447,7 @@ export class Turns {
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     const husk = await one(
       this.deps.db,
-      `SELECT h.thread_id, h.state, h.host_id, t.creator_user_id, p.repo, p.github_identity, p.installation_id
+      `SELECT h.thread_id, h.state, h.host_id, t.creator_user_id, p.repo, p.previous_repos, p.github_identity, p.installation_id
        FROM husks h JOIN threads t ON t.id = h.thread_id JOIN projects p ON p.id = t.project_id
        WHERE h.id = $1 AND h.state <> 'deleted'`,
       [request.huskId],
@@ -502,7 +506,7 @@ export class Turns {
     if (!running && !cloning) {
       return refuse("no-active-turn", "No turn is running in this husk.");
     }
-    if (repo.toLowerCase() !== (husk.repo as string).toLowerCase()) {
+    if (!repoAllowed(husk, repo)) {
       return refuse(
         "repo-not-allowed",
         `This husk may only use ${husk.repo}, not ${repo}.`,

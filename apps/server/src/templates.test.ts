@@ -23,7 +23,13 @@ const NEW_HEAD = "b".repeat(40);
 async function owner(name = "alice"): Promise<ActiveUser> {
   const user = await activeUser(h, name);
   h.github.reach.set(`${name}-gh`, [
-    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
   ]);
   const start = await user.client.req("POST", "/api/github/connect", {});
   const state = new URL(start.body.url).searchParams.get("state");
@@ -295,6 +301,126 @@ describe("template builds", () => {
       async () => (await getTemplate(alice, projectId))?.state === "ready",
     );
     expect(builds(host.agent)).toHaveLength(1);
+  });
+});
+
+describe("re-point a project (#208)", () => {
+  const MOVED = "new-org/renamed-repo";
+  /** What alice's connection reaches after the repo moved to a new org. */
+  const moved = (id = 9001) => [
+    {
+      id,
+      repo: MOVED,
+      private: true,
+      defaultBranch: "main",
+      installationId: 88,
+    },
+  ];
+  const repoPoint = (user: ActiveUser, projectId: string, repo: string) =>
+    user.client.req("PATCH", `/api/projects/${projectId}`, { repo });
+  const stored = async (projectId: string) =>
+    (
+      await h.db.query(
+        "SELECT repo, installation_id, github_repo_id, previous_repos FROM projects WHERE id = $1",
+        [projectId],
+      )
+    )[0];
+
+  test("the owner re-points to the same repo under a new name: the threads stay, the installation changes, and the template builds again from the new name", async () => {
+    // Builds stay open, so the rebuild below can ask for a token.
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const alice = await owner();
+    const projectId = await project(alice);
+    const threadId = await thread(alice, projectId);
+    await until(() => builds(host.agent).length === 1);
+    host.agent.completeJobs();
+    await until(
+      async () => (await getTemplate(alice, projectId))?.state === "ready",
+    );
+    h.github.reach.set("alice-gh", moved());
+
+    const reply = await repoPoint(alice, projectId, MOVED.toUpperCase());
+    expect(reply.status).toBe(200);
+    expect(reply.body.project.repo).toBe(MOVED);
+    expect(await stored(projectId)).toMatchObject({
+      repo: MOVED,
+      installation_id: 88,
+      github_repo_id: 9001,
+      previous_repos: [REPO],
+    });
+    const threads = await alice.client.req("GET", `/api/threads/${threadId}`);
+    expect(threads.status).toBe(200);
+    expect(threads.body.thread.repo).toBe(MOVED);
+
+    await until(() => builds(host.agent).length === 2);
+    const rebuilt = builds(host.agent)[1] as string;
+    expect(await job(rebuilt)).toMatchObject({
+      kind: "build-template",
+      project: { id: projectId, repo: MOVED },
+    });
+    // A build that clones from the old name gets a token for the new repo.
+    const read = await host.agent.requestGithubToken(rebuilt, {
+      repo: REPO,
+      permission: "read",
+    });
+    expect(read).toMatchObject({ ok: true, kind: "github" });
+    expect(h.github.minted.at(-1)).toEqual({
+      installationId: 88,
+      repo: MOVED,
+      permission: "read",
+    });
+  });
+
+  test("a re-point to another repo ID, by another user, or to a repo out of reach fails and changes nothing", async () => {
+    const host = await connectHost(h, "host-1");
+    const alice = await owner();
+    const bob = await activeUser(h, "bob");
+    const projectId = await project(alice);
+    await until(() => builds(host.agent).length === 1);
+    const before = await stored(projectId);
+
+    h.github.reach.set("alice-gh", moved(4242));
+    const other = await repoPoint(alice, projectId, MOVED);
+    expect(other.status).toBe(409);
+    expect(other.body.error.code).toBe("repo-mismatch");
+
+    h.github.reach.set("alice-gh", moved());
+    const notOwner = await repoPoint(bob, projectId, MOVED);
+    expect(notOwner.status).toBe(404);
+
+    const far = await repoPoint(alice, projectId, "someone/else");
+    expect(far.status).toBe(403);
+    expect(far.body.error.code).toBe("repo-not-reachable");
+
+    expect(await stored(projectId)).toEqual(before);
+    await h.app.services.turns.idle();
+    expect(builds(host.agent)).toHaveLength(1);
+  });
+
+  test("a project without a saved repo ID saves the ID at its first re-point, and holds it after that", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    await h.db.query(
+      "UPDATE projects SET github_repo_id = NULL WHERE id = $1",
+      [projectId],
+    );
+    h.github.reach.set("alice-gh", moved(555));
+    expect((await repoPoint(alice, projectId, MOVED)).status).toBe(200);
+    expect(await stored(projectId)).toMatchObject({ github_repo_id: 555 });
+
+    h.github.reach.set("alice-gh", [
+      {
+        id: 556,
+        repo: "new-org/third",
+        private: true,
+        defaultBranch: "main",
+        installationId: 88,
+      },
+    ]);
+    const again = await repoPoint(alice, projectId, "new-org/third");
+    expect(again.body.error.code).toBe("repo-mismatch");
   });
 });
 

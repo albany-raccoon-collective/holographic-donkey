@@ -53,7 +53,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `too-many-secrets`, `not-blocked` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked` |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
@@ -200,11 +200,13 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `GET /api/projects` | | `{ projects: Project[] }` | |
 | `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }`, `creator`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
-| `PATCH /api/projects/:id` | `{ baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | |
+| `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. |
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
 
 **Setup templates.** Each host keeps a template of each project: a stopped VM after the repo's `.agents/setup` ran. A new husk copies the newest ready template on its host, also while a newer build runs. The server builds a template when the project is made, when a husk needs one on a host that has none, when the base branch moves, and on `rebuild`. It reads the base branch every 5 minutes for projects with a thread used in the last 7 days. While a project has no ready template on the husk's host, its turn stays `queued` with `waiting: "template"`. If the newest build failed and no template is ready, the husk starts without setup, and `template.reason` says why the build failed.
+
+**Re-point.** The project saves GitHub's numeric repo ID, which stays the same when a repo moves or is renamed. A `repo` in `PATCH` must be a repo that the owner's GitHub connection reaches, with the saved ID; another repo fails with `repo-mismatch`. A project made before repo IDs takes the ID of the repo at its first re-point. The server saves the new name and app installation, keeps the threads, and builds the setup template again. Husks cloned before the re-point keep the old remote URL, which GitHub redirects: their token requests with an earlier name of the project get a token for the current repo.
 
 **Secrets in setup.** `.agents/setup` gets the project's secrets as environment variables, never personal secrets. Each add, replace, or delete of a project secret makes the project's templates out of date, and the server builds them again on each connected host that has one. A new husk never copies an out-of-date template: its turn stays `queued` with `waiting: "template"` until the new build is ready. While that build runs, `template.reason` is `secrets-changed`. If the build fails, the husk starts without setup. A personal secret change rebuilds nothing.
 

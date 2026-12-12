@@ -40,6 +40,7 @@ export type ErrorCode =
   | "anthropic-credential-missing"
   | "turn-ended"
   | "project-has-threads"
+  | "repo-mismatch"
   | "too-many-secrets"
   | "not-blocked"
   | "unsupported-media-type"
@@ -71,6 +72,7 @@ const STATUS: Record<ErrorCode, number> = {
   "anthropic-credential-missing": 409,
   "turn-ended": 409,
   "project-has-threads": 409,
+  "repo-mismatch": 409,
   "too-many-secrets": 409,
   "not-blocked": 409,
   "unsupported-media-type": 415,

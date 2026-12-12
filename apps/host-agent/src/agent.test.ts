@@ -34,6 +34,7 @@ import {
   type TokenResponse,
   type Transport,
 } from "@holographic-donkey/protocol";
+import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import {
   HostAgent,
   NO_TERMINAL_REASON,
@@ -48,7 +49,12 @@ import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
 import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
 import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
-import { CHECKED_FILES, type TemplateState, templateName } from "./template.ts";
+import {
+  AGENT_PATH_TIMEOUT_MS,
+  CHECKED_FILES,
+  type TemplateState,
+  templateName,
+} from "./template.ts";
 
 const HUSK_DIR = join(import.meta.dir, "../../../husk");
 
@@ -838,12 +844,17 @@ function buildDriver(
     changed?: string;
     before?: FakeDriverBefore;
     setup?: { exitCode: number; stdout: string; stderr: string };
+    /** Answers the login shell that prints husk's PATH. */
+    loginShell?: () => { exitCode: number; stdout: string; stderr: string };
   } = {},
 ) {
   const setupRan = new Set<string>();
   return new FakeDriver({
     before: options.before,
     exec: (huskId, command) => {
+      if (command[1] === "-ilc" && options.loginShell) {
+        return options.loginShell();
+      }
       if (command[0] === "bash" && command[2]?.includes(".agents/setup")) {
         setupRan.add(huskId);
         if (options.setup) return options.setup;
@@ -992,6 +1003,83 @@ test("a setup that changes the runner unit fails the build, names the file, and 
   expect(driver.templates.size).toBe(0);
   expect(driver.calls.get("remove:build-b1")).toBe(1);
   expect(driver.husks.size).toBe(0);
+});
+
+test("a build records the PATH of husk's login shell as root, and ignores what the rc files print", async () => {
+  const recorded = "/home/husk/.bun/bin:/usr/local/bin:/usr/bin:/bin";
+  const log: string[] = [];
+  const driver = buildDriver({
+    loginShell: () => ({
+      exitCode: 0,
+      // Text from ~/.bashrc, also a marked line before the command's own.
+      stdout: `welcome\n__HD_AGENT_PATH__/planted__HD_AGENT_PATH__\n\n__HD_AGENT_PATH__${recorded}__HD_AGENT_PATH__\n`,
+      stderr: "bash: no job control in this shell\n",
+    }),
+  });
+  const { cp } = await setup({ driver, log: (m) => log.push(m) });
+  expect((await cp.sendJob("chocolate", build(COMMIT_A), "b1")).ok).toBe(true);
+
+  const steps = driver.execs.map((e) => e.command.join(" "));
+  const shell = steps.findIndex((c) => c.startsWith("bash -ilc"));
+  const write = steps.findIndex((c) => c.endsWith(AGENT_PATH_FILE));
+  expect(driver.execs[shell]?.options).toMatchObject({
+    user: "husk",
+    timeoutMs: AGENT_PATH_TIMEOUT_MS,
+  });
+  expect(driver.execs[write]?.options).toMatchObject({
+    user: "root",
+    stdin: recorded,
+  });
+  // After setup, before the save.
+  expect(shell).toBeGreaterThan(
+    steps.findIndex((c) => c.includes("./.agents/setup")),
+  );
+  expect(write).toBe(shell + 1);
+  expect(log).toContain(`build b1: recorded PATH for Claude Code: ${recorded}`);
+});
+
+test("a login shell that hangs, fails, or prints no valid PATH does not fail the build, and deletes the recorded PATH", async () => {
+  const answers: Record<
+    string,
+    () => { exitCode: number; stdout: string; stderr: string }
+  > = {
+    hangs: () => {
+      throw new JobFailure(
+        "timeout",
+        `bash ran longer than ${AGENT_PATH_TIMEOUT_MS} ms`,
+      );
+    },
+    fails: () => ({
+      exitCode: 1,
+      stdout: "__HD_AGENT_PATH__/usr/bin__HD_AGENT_PATH__\n",
+      stderr: "",
+    }),
+    relative: () => ({
+      exitCode: 0,
+      stdout: "__HD_AGENT_PATH__bin:/usr/bin__HD_AGENT_PATH__\n",
+      stderr: "",
+    }),
+    unmarked: () => ({ exitCode: 0, stdout: "/usr/bin\n", stderr: "" }),
+  };
+  for (const [name, loginShell] of Object.entries(answers)) {
+    const log: string[] = [];
+    const driver = buildDriver({ loginShell });
+    const { cp } = await setup({ driver, log: (m) => log.push(m) });
+    const result = await cp.sendJob("chocolate", build(COMMIT_A), `b-${name}`);
+    expect([name, result.ok]).toEqual([name, true]);
+    const write = driver.execs.find(
+      (e) => e.command.at(-1) === AGENT_PATH_FILE,
+    );
+    // Empty stdin: the script only deletes the file, so the runner uses its fallback.
+    expect([name, write?.options.stdin]).toEqual([name, ""]);
+    expect(
+      log.some((m) =>
+        m.startsWith(
+          `build b-${name}: cannot record PATH for Claude Code from a login shell`,
+        ),
+      ),
+    ).toBe(true);
+  }
 });
 
 test("two build-template jobs on one host run one after the other", async () => {

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { HUSK_ENV_PATH } from "@holographic-donkey/protocol";
+import { AGENT_PATH_FILE } from "./agent-path.ts";
 import { AgentRunner, ownCgroupDir } from "./runner.ts";
 import { AGENT_RUNNER_SOCKET, listenAgentRunner } from "./server.ts";
 
@@ -55,6 +56,8 @@ const runner = new AgentRunner({
   apiKeyHelper: env.HD_API_KEY_HELPER ?? "/usr/local/bin/hd-api-key-helper",
   // The host agent writes the husk's secrets here at each spawn and wake.
   envFile: HUSK_ENV_PATH,
+  // The host agent records Claude Code's PATH here at each template build.
+  pathFile: AGENT_PATH_FILE,
   extraArgs: (env.HD_CLAUDE_EXTRA_ARGS ?? "--permission-mode bypassPermissions")
     .split(" ")
     .filter(Boolean),

@@ -9,7 +9,7 @@ ZABBLY_FINGERPRINT=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
 # A file from deploy/ with each @NAME@ replaced by the value of $NAME.
 render() {
   local text name
-  text=$(<"$1")
+  text=$(<"$1") || return 1
   for name in "${@:2}"; do text=${text//@$name@/${!name}}; done
   printf '%s\n' "$text"
 }
@@ -30,12 +30,21 @@ portal_domain_ok() {
   [[ $1 == local || $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
 }
 
+# The mode of PORTAL_DOMAIN $1: off, mdns, or dns.
+portal_mode() {
+  case "$1" in
+  "$PORTALS_OFF") echo off ;;
+  local) echo mdns ;;
+  *) echo dns ;;
+  esac
+}
+
 # The Caddy site for the portals of PORTAL_DOMAIN $1, or nothing if portals
 # are off.
 portal_site() {
-  case "$1" in
-  "$PORTALS_OFF") ;;
-  local)
+  case "$(portal_mode "$1")" in
+  off) ;;
+  mdns)
     # A certificate for each portal name, when its first request comes. The
     # global on_demand_tls option asks the server first.
     printf '%s\n' \
@@ -47,7 +56,7 @@ portal_site() {
       "	reverse_proxy $PORTAL_LISTEN" \
       '}'
     ;;
-  *)
+  dns)
     printf '%s\n' \
       '# The portals, in DNS mode: one wildcard certificate.' \
       "*.$1 {" \
@@ -84,28 +93,39 @@ apply_portals() {
     echo "The portal domain '$domain' is not local or a domain name." >&2
     return 1
   fi
-  if env_set "$etc/server.env" PORTAL_DOMAIN="$domain" \
-    PORTAL_LISTEN="$PORTAL_LISTEN" INTERNAL_LISTEN="$INTERNAL_LISTEN"; then
-    echo "changed: PORTAL_DOMAIN=$domain in server.env"
+  local status=0
+  env_set "$etc/server.env" PORTAL_DOMAIN="$domain" \
+    PORTAL_LISTEN="$PORTAL_LISTEN" INTERNAL_LISTEN="$INTERNAL_LISTEN" || status=$?
+  if ((status == 2)); then
+    echo "The portal settings in $etc/server.env were not written." >&2
+    return 1
   fi
-  caddy=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$domain")
+  if ((status == 0)); then echo "changed: PORTAL_DOMAIN=$domain in server.env"; fi
+  caddy=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$domain") || return 1
   if [[ $(cat "$caddyfile" 2>/dev/null || true) != "$caddy" ]]; then
-    printf '%s\n' "$caddy" >"$caddyfile"
+    # A new file and mv, so a kill never leaves a partial Caddyfile.
+    printf '%s\n' "$caddy" >"$caddyfile.new"
+    chmod 0644 "$caddyfile.new"
+    mv "$caddyfile.new" "$caddyfile"
     echo "changed: Caddyfile with the portals of $domain"
   fi
 }
 
 # Sets KEY=value in the env file $1 for each KEY=value after it. Returns 0 if
-# it changed the file, and 1 if each value was already correct.
+# it changed the file, 1 if each value was already correct, and 2 if the file
+# is missing or a write failed.
 env_set() {
   local file=$1 kv changed=1
   shift
+  [[ -f $file ]] || return 2
   for kv in "$@"; do
     if grep -qxF -- "$kv" "$file"; then continue; fi
     if grep -q "^${kv%%=*}=" "$file"; then
-      sed -i "s|^${kv%%=*}=.*|$kv|" "$file"
+      sed -i "s|^${kv%%=*}=.*|$kv|" "$file" || return 2
     else
-      printf '%s\n' "$kv" >>"$file"
+      # After a manual edit, the file can have no final newline.
+      if [[ -s $file && -n $(tail -c 1 "$file") ]]; then printf '\n' >>"$file" || return 2; fi
+      printf '%s\n' "$kv" >>"$file" || return 2
     fi
     changed=0
   done

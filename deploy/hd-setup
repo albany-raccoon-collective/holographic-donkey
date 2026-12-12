@@ -212,6 +212,15 @@ device_exists() {
   exists --project "$project" config device get "$instance" "$device" type
 }
 
+# Removes the device <project>/<instance>/<device>. Fails if it is missing.
+remove_device() {
+  device_exists "$1" || return 1
+  local project instance device
+  IFS=/ read -r project instance device <<<"$1"
+  incus --project "$project" config device remove "$instance" "$device" >/dev/null ||
+    die "Incus did not remove the device $1."
+}
+
 in_ctl() { incus exec --project hd hd-control -- "$@"; }
 in_host() { incus exec --project hd hd-host -- "$@"; }
 
@@ -233,6 +242,15 @@ put_file() {
     change "file $dst"
   fi
   made "file $dst"
+}
+
+# Installs a host file with the text $1 and a final newline, if it differs.
+put_text() {
+  local tmp
+  tmp=$(mktemp)
+  printf '%s\n' "$1" >"$tmp"
+  put_file "$tmp" "$2" "$3"
+  rm -f "$tmp"
 }
 
 put_unit() {
@@ -457,11 +475,9 @@ ensure_networks() {
   ensure_acl hd-husks "$deploy/husks-acl.yaml"
   ensure_bridge hdctl0 "$net.0" allow hd-control
   ensure_bridge hdhusk0 "$net.1" reject hd-husks
-  local tmp before=$changes HD_HUSK_GATEWAY=$net.1.1
-  tmp=$(mktemp)
-  render "$deploy/husk-input.nft" HD_HUSK_GATEWAY >"$tmp"
-  put_file "$tmp" /etc/hd-husk-input.nft 0644
-  rm -f "$tmp"
+  local before=$changes HD_HUSK_GATEWAY=$net.1.1 rules
+  rules=$(render "$deploy/husk-input.nft" HD_HUSK_GATEWAY) || die "cannot read $deploy/husk-input.nft."
+  put_text "$rules" /etc/hd-husk-input.nft 0644
   if ((changes > before)); then systemctl restart hd-husk-input.service 2>/dev/null || true; fi
   put_unit hd-husk-input.service "$deploy/hd-husk-input.service"
   # After the bridges, so the API can listen on the address of hdctl0.
@@ -543,11 +559,9 @@ proxy_device() {
 # again at each boot, before Incus starts hd-control.
 ensure_portal_names_device() {
   local record="device hd/hd-control/$portal_names_device"
-  if [[ $portal_domain != local ]]; then
+  if [[ $(portal_mode "$portal_domain") != mdns ]]; then
     if ours "$record"; then
-      if exists --project hd config device get hd-control "$portal_names_device" type; then
-        incus --project hd config device remove hd-control "$portal_names_device" >/dev/null
-      fi
+      remove_device "hd/hd-control/$portal_names_device" || true
       unmade "$record"
       change "hd-control: removed device $portal_names_device"
     fi
@@ -558,11 +572,7 @@ ensure_portal_names_device() {
     fi
     return
   fi
-  local tmp
-  tmp=$(mktemp)
-  printf 'd %s 0700 root root -\n' "$portal_names_dir" >"$tmp"
-  put_file "$tmp" "$tmpfiles_conf" 0644
-  rm -f "$tmp"
+  put_text "d $portal_names_dir 0700 root root -" "$tmpfiles_conf" 0644
   made "dir $portal_names_dir"
   if [[ ! -d $portal_names_dir ]]; then
     systemd-tmpfiles --create "$tmpfiles_conf"
@@ -621,7 +631,7 @@ ensure_control() {
 # PORTAL_DOMAIN=local. install does not move the installed commit, so the
 # operator runs update first. install calls this before it changes anything.
 check_portal_copy() {
-  if [[ $portal_domain == "$PORTALS_OFF" ]] || ! command -v incus >/dev/null ||
+  if [[ $(portal_mode "$portal_domain") == off ]] || ! command -v incus >/dev/null ||
     ! exists --project hd info hd-control || in_ctl grep -qs '^apply_portals()' "$ctl_deploy/lib.sh"; then
     return 0
   fi
@@ -684,7 +694,7 @@ ensure_portals_control() {
 ensure_host_agent() {
   step "Host agent in hd-host"
   install_app hd-host host HD_HOST_ID="$host_id" HD_REPO_URL="$repo_url" HD_BRANCH="$branch"
-  local etc=/etc/holographic-donkey crt fingerprint
+  local etc=/etc/holographic-donkey crt fingerprint restart_agent=0
   if ! in_host test -f "$etc/incus/client.key"; then
     in_host runuser -u hdhost -- openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
       -nodes -days 3650 -subj /CN=hd-host -keyout "$etc/incus/client.key" -out "$etc/incus/client.crt" 2>/dev/null
@@ -751,31 +761,48 @@ EOF
       printf '%s\n' "$token" | write_host_token
     fi
     change "hd-host: host token"
-    in_host systemctl restart hd-host-agent
+    restart_agent=1
   fi
   ensure_backup_limit
-  if ! in_host systemctl is-active --quiet hd-host-agent; then
-    in_host systemctl restart hd-host-agent
-    change "started hd-host-agent"
-  fi
+  restart_host_agent
   ensure_portal_suffix
+}
+
+# Restarts hd-host-agent one time if a step set restart_agent=1, or starts
+# it if it does not run.
+restart_host_agent() {
+  if ((restart_agent)) || ! in_host systemctl is-active --quiet hd-host-agent; then
+    in_host systemctl restart hd-host-agent
+    change "restarted hd-host-agent"
+  fi
+}
+
+# Runs env_set on host-agent.env in hd-host. Returns 0 if it changed the
+# file, and 1 if not. Stops if env_set or incus exec fails.
+host_env_set() {
+  local out
+  out=$(in_host bash -c "$(declare -f env_set); env_set \"\$@\"; echo \"status=\$?\"" _ "$host_env" "$@") || true
+  case "$out" in
+  status=0) return 0 ;;
+  status=1) return 1 ;;
+  esac
+  die "hd-host: the change of $* in $host_env failed. ${out#status=2}"
 }
 
 # build-husk-base.sh gives HD_PORTAL_HOST_SUFFIX to husk/build-base.sh, so
 # Vite in a husk accepts the portal names (#78, D9).
 ensure_portal_suffix() {
-  if in_host bash -c "$(declare -f env_set); env_set \"\$@\"" _ "$host_env" \
-    HD_PORTAL_HOST_SUFFIX="$(portal_host_suffix)"; then
+  if host_env_set HD_PORTAL_HOST_SUFFIX="$(portal_host_suffix)"; then
     change "hd-host: HD_PORTAL_HOST_SUFFIX=$(portal_host_suffix)"
   fi
 }
 
 # The host name suffix of the portals: .local, .<domain>, or nothing.
 portal_host_suffix() {
-  case "$portal_domain" in
-  local) printf .local ;;
-  "$PORTALS_OFF") ;;
-  *) printf '.%s' "$portal_domain" ;;
+  case "$(portal_mode "$portal_domain")" in
+  mdns) printf .local ;;
+  off) ;;
+  dns) printf '.%s' "$portal_domain" ;;
   esac
 }
 
@@ -787,20 +814,14 @@ backup_limit_ok() {
   return 0
 }
 
-# Writes --backup-limit-mib as HD_BACKUP_LIMIT_MIB in hd-host, and restarts
-# the host agent if the value changed. Without the flag, the value stays.
+# Writes --backup-limit-mib as HD_BACKUP_LIMIT_MIB in hd-host, and sets
+# restart_agent=1 if the value changed. Without the flag, the value stays.
 ensure_backup_limit() {
   [[ -n $backup_limit_mib ]] || return 0
-  local current
-  current=$(in_host sed -n 's/^HD_BACKUP_LIMIT_MIB=//p' "$host_env" | tail -n 1)
-  [[ $current != "$backup_limit_mib" ]] || return 0
-  if [[ -n $current ]]; then
-    in_host sed -i "s/^HD_BACKUP_LIMIT_MIB=.*/HD_BACKUP_LIMIT_MIB=$backup_limit_mib/" "$host_env"
-  else
-    in_host sh -c "echo HD_BACKUP_LIMIT_MIB=$backup_limit_mib >>$host_env"
+  if host_env_set HD_BACKUP_LIMIT_MIB="$backup_limit_mib"; then
+    change "hd-host: HD_BACKUP_LIMIT_MIB=$backup_limit_mib"
+    restart_agent=1
   fi
-  in_host systemctl restart hd-host-agent
-  change "hd-host: HD_BACKUP_LIMIT_MIB=$backup_limit_mib, restarted hd-host-agent"
 }
 
 # Writes the host token from stdin to hd-host, mode 600, owner hdhost.
@@ -836,13 +857,10 @@ ensure_host_services() {
     change "started hd-backup.timer"
   fi
 
-  local tmp
   if [[ $web_host == *.local ]]; then
     ensure_avahi
-    tmp=$(mktemp)
-    printf 'HD_MDNS_NAME=%s\nHD_MDNS_ADDRESS=%s\n' "$web_host" "$lan_address" >"$tmp"
-    put_file "$tmp" /etc/default/hd-mdns 0644
-    rm -f "$tmp"
+    put_text "HD_MDNS_NAME=$web_host
+HD_MDNS_ADDRESS=$lan_address" /etc/default/hd-mdns 0644
     put_unit hd-mdns.service "$deploy/hd-mdns.service"
   else
     say "$web_host does not end in .local, so no mDNS alias. Add it to your DNS: $web_host -> $lan_address."
@@ -853,15 +871,11 @@ ensure_host_services() {
 # admin adds a wildcard record, which hd-setup cannot do, so it prints it.
 ensure_portals_host() {
   step "Portals"
-  local tmp
-  case "$portal_domain" in
-  local)
+  case "$(portal_mode "$portal_domain")" in
+  mdns)
     ensure_avahi
     local before=$changes
-    tmp=$(mktemp)
-    printf 'HD_MDNS_ADDRESS=%s\n' "$lan_address" >"$tmp"
-    put_file "$tmp" "$portal_mdns_env" 0644
-    rm -f "$tmp"
+    put_text "HD_MDNS_ADDRESS=$lan_address" "$portal_mdns_env" 0644
     put_file "$deploy/hd-portal-mdns" "$portal_mdns_bin" 0755
     if ((changes > before)); then systemctl try-restart hd-portal-mdns.service 2>/dev/null || true; fi
     put_unit hd-portal-mdns.service "$deploy/hd-portal-mdns.service"
@@ -871,7 +885,7 @@ ensure_portals_host() {
     drop_unit hd-portal-mdns.service
     drop_file "$portal_mdns_bin"
     drop_file "$portal_mdns_env"
-    if [[ $portal_domain == "$PORTALS_OFF" ]]; then
+    if [[ $(portal_mode "$portal_domain") == off ]]; then
       say "No portals. Give --portal-domain to turn them on."
     else
       say "DNS mode. Add this wildcard record to your LAN's DNS server, because hd-setup cannot:"
@@ -1069,7 +1083,21 @@ portal_settings() {
   portal_domain=${portal_domain:-$1}
   portal_domain_ok "$portal_domain" ||
     die "--portal-domain must be local or a lowercase domain name, such as husks.example.lan, not '$portal_domain'."
+  local shared
+  if [[ $(portal_mode "$portal_domain") == dns && -n $web_host ]] && shared=$(last_two_labels "${web_host%.}") &&
+    [[ $(last_two_labels "$portal_domain") == "$shared" ]]; then
+    die "the portal domain $portal_domain and the web host $web_host are both in $shared. The server refuses portals on the registrable domain of the web host. Give a --portal-domain on another domain, such as husks.example-portals.lan."
+  fi
   save_setting PORTAL_DOMAIN "$portal_domain"
+}
+
+# The last two labels of the name $1, such as example.lan. Fails if $1 has
+# one label. The server's checkDomains refuses a portal domain on the
+# registrable domain of the web host. Names with the same registrable domain
+# have the same last two labels. This check is stricter for a public suffix
+# with two labels, such as co.uk.
+last_two_labels() {
+  [[ $1 =~ [^.]+\.[^.]+$ ]] && printf '%s' "${BASH_REMATCH[0]}"
 }
 
 # The repo and the branch that install, update, and auto-update use.
@@ -1189,6 +1217,8 @@ cmd_update() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   role=$(setting ROLE)
   [[ -n $role ]] || die "nothing is installed. Run install or add-host first."
+  [[ -z $backup_limit_mib ]] ||
+    die "update does not take --backup-limit-mib. Give it to install or add-host. Nothing was changed."
   take_lock
   repo_settings
   commit=${commit:-origin/$branch}
@@ -1300,7 +1330,7 @@ cmd_uninstall() {
   step "Remove"
   # hd-setup records an object before it makes it, so an object in the state
   # file may not exist after a kill. Skip it.
-  local kind name item instance device packages=()
+  local kind name instance fingerprint packages=()
   while read -r kind name; do
     case "$kind" in
     unit)
@@ -1314,11 +1344,7 @@ cmd_uninstall() {
       if [[ -e $name ]]; then rm -f "$name" && say "  - file $name"; fi
       ;;
     device)
-      if device_exists "$name"; then
-        IFS=/ read -r item instance device <<<"$name"
-        incus --project "$item" config device remove "$instance" "$device" >/dev/null
-        say "  - device $name"
-      fi
+      if remove_device "$name"; then say "  - device $name"; fi
       ;;
     dir)
       if [[ -d $name ]]; then rm -rf "$name" && say "  - directory $name"; fi
@@ -1337,11 +1363,11 @@ cmd_uninstall() {
       ;;
     project)
       if exists project show "$name"; then
-        for item in $(incus list --project "$name" -f csv -c n); do
-          incus delete --project "$name" --force "$item"
+        for instance in $(incus list --project "$name" -f csv -c n); do
+          incus delete --project "$name" --force "$instance"
         done
-        for item in $(incus image list --project "$name" -f csv -c F); do
-          incus image delete --project "$name" "$item"
+        for fingerprint in $(incus image list --project "$name" -f csv -c F); do
+          incus image delete --project "$name" "$fingerprint"
         done
         incus project delete "$name" >/dev/null
         say "  - project $name, with its instances and images"

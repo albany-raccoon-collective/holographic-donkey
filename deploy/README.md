@@ -1,6 +1,6 @@
 # Deploy
 
-Runs Holographic Donkey on your own machine with Incus: the control plane, a host agent, and the husk VMs ([#51](https://github.com/ceceradio/holographic-donkey/issues/51)). One script, `hd-setup`, does the setup. Owned by the **tooling** track (`track:tooling`).
+Runs Holographic Donkey on your own machine with Incus: the control plane, a host agent, and the husk VMs ([#51](https://github.com/albany-raccoon-collective/holographic-donkey/issues/51)). One script, `hd-setup`, does the setup. Owned by the **tooling** track (`track:tooling`).
 
 ## What you need
 
@@ -13,10 +13,11 @@ Runs Holographic Donkey on your own machine with Incus: the control plane, a hos
 ## Install
 
 ```sh
-git clone https://github.com/albany-raccoon-collective/holographic-donkey.git
-cd holographic-donkey
-sudo deploy/hd-setup install
+git clone https://github.com/albany-raccoon-collective/holographic-donkey.git ~/holographic-donkey
+sudo ~/holographic-donkey/deploy/hd-setup install
 ```
+
+The commands in this file use the clone in `~/holographic-donkey`. For a clone in another directory, change the path.
 
 `install` asks for the web UI's host name, the number of projects to plan for (default 2, or `--projects <n>`), and the husk limits, and shows a default for each. Give `--yes` to take the defaults. Incus counts stopped VMs in the limits of a project, so the limits plan for these VMs in the project `husks`:
 
@@ -32,7 +33,7 @@ The default limits fit as many running husks as the free memory of the machine h
 
 It does these steps. Each step first checks the current state, and makes no change if the state is already correct, so you can run `install` again at any time:
 
-1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`). It warns if the Incus server is older than 7.6: older versions do not give the memory that a husk's guest frees back to the host ([#156](https://github.com/ceceradio/holographic-donkey/issues/156)).
+1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`). It warns if the Incus server is older than 7.6: older versions do not give the memory that a husk's guest frees back to the host ([#156](https://github.com/albany-raccoon-collective/holographic-donkey/issues/156)).
 2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks. Give `--net 10.78` if these networks are in use. It also adds a small nftables rule, so husks reach nothing on the machine itself except DHCP and DNS on their own bridge.
 3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet. If UFW is active, it adds the UFW rules that the bridges need; see [UFW](#ufw).
 4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose. The husks' network device has port isolation, so husks do not reach each other.
@@ -83,16 +84,34 @@ Run `hd-setup` with no command to see every option.
 To update, pull the clone first, so the new `deploy/` files are used:
 
 ```sh
-git pull && sudo deploy/hd-setup update
+git -C ~/holographic-donkey pull && sudo ~/holographic-donkey/deploy/hd-setup update
 ```
 
 To go back after a bad update, restore the dump that the update made in `hd-control` (`/var/backups/holographic-donkey/pre-update-<old>-<new>.dump`) with `pg_restore --clean`.
 
 `install` and `add-host` record the repo and the branch in the install state: the repo from `HD_REPO_URL` (default: this repo), and the branch from `--branch` (default: `main`). `update` and auto-update use the same repo and branch, so a fork works too.
 
+To change the repo URL, for example after the repo moves, do these steps. Only `install` saves the URL; `update` does not.
+
+1. Run `install` with the new URL:
+
+   ```sh
+   sudo env HD_REPO_URL=<new URL> ~/holographic-donkey/deploy/hd-setup install
+   ```
+
+2. If auto-update is on, run `sudo ~/holographic-donkey/deploy/hd-setup auto-update on`. It sets `origin` of the timer's checkout in `/var/lib/holographic-donkey/src` to the new URL, and clears the approvals that it found before.
+3. Set `origin` of the checkouts in the containers. `install.sh` clones each checkout one time and does not change its `origin` later:
+
+   ```sh
+   sudo incus exec --project hd hd-control -- git -C /opt/holographic-donkey/app remote set-url origin <new URL>
+   sudo incus exec --project hd hd-host -- git -C /opt/holographic-donkey/app remote set-url origin <new URL>
+   ```
+
+If you do not do step 3 after a move on GitHub, the old URL works only through GitHub's redirect. The redirect stops if someone makes a new repo at the old name.
+
 ### Backup size limit
 
-When a husk stops, the host agent keeps a backup of its work in `hd-host`, and a later spawn restores it. Give `install` or `add-host` the flag `--backup-limit-mib <n>` to set the size limit of each backup, from 1 to 1024 MiB. The default is 100 MiB. The flag writes `HD_BACKUP_LIMIT_MIB` in `/etc/holographic-donkey/host-agent.env` in `hd-host`, and restarts `hd-host-agent` if the value changed. Without the flag, the value stays.
+When a husk stops, the host agent keeps a backup of its work in `hd-host`, and a later spawn restores it. Give `install` or `add-host` the flag `--backup-limit-mib <n>` to set the size limit of each backup, from 1 to 1024 MiB. The default is 100 MiB. The flag writes `HD_BACKUP_LIMIT_MIB` in `/etc/holographic-donkey/host-agent.env` in `hd-host`, and restarts `hd-host-agent` if the value changed. Without the flag, the value stays. `update` refuses the flag.
 
 - Each kept backup uses host disk up to this size.
 - A husk whose git parts and session are over the limit cannot stop, so it keeps its full memory. The control plane tries the stop again at each pass of its sweeper. To fix it, raise the limit.
@@ -104,8 +123,8 @@ When a husk stops, the host agent keeps a backup of its work in `hd-host`, and a
 Auto-update updates the control plane's machine by itself when a person approves a new commit on the branch on GitHub and the commit passes CI. It is **off by default**: `install` does not turn it on. First make the [approval gate](#the-approval-gate) on GitHub. Then turn auto-update on or off on the control plane's machine:
 
 ```sh
-sudo deploy/hd-setup auto-update on --approvers 509475
-sudo deploy/hd-setup auto-update off
+sudo ~/holographic-donkey/deploy/hd-setup auto-update on --approvers 509475
+sudo ~/holographic-donkey/deploy/hd-setup auto-update off
 ```
 
 Both commands are idempotent. `on` stops with a message in each of these cases, before it changes anything:
@@ -132,9 +151,9 @@ A lock stops two updates at the same time. `install`, `add-host`, `update`, `uni
 
 If the install of the new commit fails, or the services do not answer after the restart, auto-update **rolls back**: it installs the old commit again and starts the old server. If the update made a pre-update dump, it first restores that dump into a new database. If the update stopped before the dump, the new code did not touch the database, so it does not restore anything. Then it turns itself off, so a broken commit does not try again in a loop. If a reboot stops an update in the middle, the next check does not try again: it turns auto-update off, names the pre-update dump of that update, and tells you to check the install by hand. `hd-setup status` shows the reason. If you turn auto-update on and the same update runs again, it renames that dump to `pre-update-<old>-<new>-<epoch>.dump` and keeps it. To turn auto-update on again after a rollback:
 
-1. Read the reason in `sudo deploy/hd-setup status` and the steps in `journalctl -u hd-auto-update`.
+1. Read the reason in `sudo ~/holographic-donkey/deploy/hd-setup status` and the steps in `journalctl -u hd-auto-update`.
 2. Fix the cause, usually with a new commit on the branch.
-3. Run `sudo deploy/hd-setup auto-update on`. This clears the reason, and the next check updates to the newest approved commit that passes CI.
+3. Run `sudo ~/holographic-donkey/deploy/hd-setup auto-update on`. This clears the reason, and the next check updates to the newest approved commit that passes CI.
 
 `hd-setup status` shows whether auto-update is on, the gate settings, the deployed commit, the newest approved commit, the newest commit that waits for approval with the link to approve it, the last check time, the last result, and any wait for idle. `journalctl -u hd-auto-update` shows each step of each check.
 
@@ -171,7 +190,7 @@ The gate settings are per install, so a fork can use the gate with its own revie
 
 The approval endpoints answer without a token for a public repo, so the timer uses no token. Without a token, GitHub allows 60 calls each hour for each IP, and CI on the same machine uses the same IP. So the timer makes at most 30 calls each hour. It reads a review record only for a run that is not waiting and that it did not read before, and it keeps the approvals that it found. If it used its 30 calls, a check does nothing, and a later check goes on.
 
-Auto-update runs only on the control plane's machine, because it reads the running turns from the database. **A second machine (`add-host`) does not update by itself.** After each auto-update, run `sudo deploy/hd-setup update` on each second machine, so its host agent runs the same commit as the control plane.
+Auto-update runs only on the control plane's machine, because it reads the running turns from the database. **A second machine (`add-host`) does not update by itself.** After each auto-update, run `sudo ~/holographic-donkey/deploy/hd-setup update` on each second machine, so its host agent runs the same commit as the control plane.
 
 ## A second machine
 
@@ -186,7 +205,7 @@ The second machine needs at least 10 GiB of free memory: 2 GiB for `hd-host` and
 On the second machine, copy `/var/lib/holographic-donkey/caddy-root.crt` from the control plane's machine, and run:
 
 ```sh
-sudo deploy/hd-setup add-host --control-address <control plane LAN address> --ca-file caddy-root.crt
+sudo ~/holographic-donkey/deploy/hd-setup add-host --control-address <control plane LAN address> --ca-file caddy-root.crt
 ```
 
 It asks for the token without an echo.
@@ -253,7 +272,7 @@ For a name that does not end in `.local`, add it to your DNS server.
 
 ## Portals
 
-A portal opens a web server that runs in a husk, such as a dev server, at its own host name, behind login ([#78](https://github.com/ceceradio/holographic-donkey/issues/78)). Thread members register the ports in the web UI. The server setting `PORTAL_DOMAIN` chooses one of two modes:
+A portal opens a web server that runs in a husk, such as a dev server, at its own host name, behind login ([#78](https://github.com/albany-raccoon-collective/holographic-donkey/issues/78)). Thread members register the ports in the web UI. The server setting `PORTAL_DOMAIN` chooses one of two modes:
 
 | Mode | `PORTAL_DOMAIN` | Portal name | Setup on the LAN |
 | --- | --- | --- | --- |
@@ -274,7 +293,11 @@ All portals share one browser site in DNS mode, so the server refuses requests t
 
 In both modes, devices trust the portal certificates through the same Caddy root certificate as the web UI. The husk template lets Vite accept the portal names (`HD_PORTAL_HOST_SUFFIX` in `host-agent.env`).
 
-An install from before portals has `PORTAL_DOMAIN=husks.hd-portals.invalid` in `server.env`, and `update` and auto-update keep that value. To turn portals on, run `update` first and then `install`, in that order. `install` does not move the installed commit, and a server from before portals refuses `PORTAL_DOMAIN=local`. So if the installed commit is from before portals, `install` stops before it changes anything and tells you to run `update`. After `install` restarts `hd-server` with the new value, it checks that the server answers. If the server does not answer, `install` puts the old `PORTAL_DOMAIN` back, restarts the server again, and stops with an error.
+An install from before portals has `PORTAL_DOMAIN=husks.hd-portals.invalid` in `server.env`, and `update` and auto-update keep that value. To turn portals on, run `update` first and then `install`, in that order. `install` does not move the installed commit, and a server from before portals refuses `PORTAL_DOMAIN=local`. So if the installed commit is from before portals, `install` stops before it changes anything and tells you to run `update`. After `install` restarts `hd-server` with the new value, it checks that the server answers. If the server does not answer, `install` puts the old `PORTAL_DOMAIN` back, restarts the server again, and stops with an error. In mDNS mode, the socket device and the tmpfiles.d entry for `/run/holographic-donkey` stay after this stop. They do no harm: the install state records them, so `uninstall` removes them, and the next `install` uses them again. After this stop, the install state still has the new `PORTAL_DOMAIN`, and `server.env` has the old one. So the next `install` without `--portal-domain` tries the new value again; give the old value with `--portal-domain` to keep it. A change from mDNS mode to DNS mode removes the `hd-portal-names` device before the health check. If the health check fails, `PORTAL_DOMAIN=local` comes back, but the device stays removed, so no portal name is announced until the next `install` in mDNS mode.
+
+The server refuses a portal domain on the registrable domain of the web host, such as `husks.example.lan` for `hd.example.lan`. `install` stops before it saves such a portal domain. It compares the last two labels of the two names, so it also refuses two names that share a public suffix with two labels, such as `co.uk`.
+
+Caddy 2.8 and later deprecate `ask` in `on_demand_tls`. Ubuntu 24.04 has Caddy 2.6.2, which does not have the replacement. Before you upgrade Caddy, change the `Caddyfile` to the `permission http` module, and test again that Caddy issues no certificate when `/tls-ask` does not answer.
 
 ## Docker
 

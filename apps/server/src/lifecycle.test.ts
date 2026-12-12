@@ -17,6 +17,11 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
+import { RESTORE_MESSAGE_MAX, restoreFailedReason, Turns } from "./turns.ts";
+
+/** A restore error longer than the server keeps. */
+const RESTORE_ERROR = `test restore broke ${"x".repeat(600)}`;
+const STORED_ERROR = RESTORE_ERROR.slice(0, RESTORE_MESSAGE_MAX);
 
 // The husk lifecycle (#115) against FakeHostAgent, with short timers. The
 // clock is the harness clock, so a test moves time with h.advance().
@@ -95,6 +100,8 @@ async function host(
     autoComplete?: boolean;
     /** Fails a job, as FakeHostAgent's `fail` does. The job is still recorded. */
     fail?: (job: Job) => JobError | undefined;
+    /** Fails a spawn's restore, as FakeHostAgent's `failRestore` does. */
+    failRestore?: (job: Extract<Job, { kind: "spawn" }>) => string | undefined;
   } = {},
 ) {
   const jobs: Job[] = [];
@@ -141,6 +148,7 @@ async function host(
         jobs.push(job);
         return options.fail?.(job);
       },
+      failRestore: options.failRestore,
     },
   });
   husks = connected.agent.husks;
@@ -672,4 +680,265 @@ test("ensureAwake wakes a paused husk, and a wake with no-capacity evicts and re
     hostId: "host-1",
   });
   expect(fake.jobs.length).toBe(jobs);
+});
+
+/**
+ * A thread whose first husk was deleted with its backup kept, and whose next
+ * turn failed to restore it twice.
+ */
+async function blockedThread(
+  options: { fail?: (job: Job) => JobError | undefined } = {},
+) {
+  const { alice, newThread } = await setup();
+  let restoreBroken = false;
+  const fake = await host({
+    fail: options.fail,
+    failRestore: () => (restoreBroken ? RESTORE_ERROR : undefined),
+  });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: first } = await huskOf(threadId);
+  for (const ms of [2_500, 30_000, 60_000]) {
+    h.advance(ms);
+    await sweep();
+  }
+  expect(fake.agent.husks.get(first)).toBe("deleted");
+  restoreBroken = true;
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  return { alice, fake, threadId, first };
+}
+
+test("a failed restore spawns one more time with a new husk, then blocks the thread, and the next turn fails with no spawn", async () => {
+  const { alice, fake, threadId, first } = await blockedThread();
+  const reason = restoreFailedReason(STORED_ERROR);
+  const spawns = fake.jobs.filter((job) => job.kind === "spawn");
+  // The first husk's spawn, then the restore and its one retry.
+  expect(spawns).toHaveLength(3);
+  expect(spawns[1]).toMatchObject({ restoreFrom: first });
+  expect(spawns[2]).toMatchObject({ restoreFrom: first });
+  const [, retryA, retryB] = spawns as Extract<Job, { kind: "spawn" }>[];
+  expect(retryA?.huskId).not.toBe(retryB?.huskId);
+  // Each failed husk is deleted, so it holds no room; the backup stays.
+  for (const spawn of [retryA, retryB]) {
+    expect(fake.agent.husks.get(spawn?.huskId as string)).toBe("deleted");
+    expect(fake.jobs).toContainEqual({
+      kind: "delete",
+      huskId: spawn?.huskId as string,
+    });
+  }
+  expect(fake.agent.backups.has(first)).toBe(true);
+  expect((await lastTurn(alice, threadId)).reason).toBe(reason);
+  const thread = await threadOf(alice, threadId);
+  expect(thread.restoreFailed).toEqual({
+    message: STORED_ERROR,
+    at: new Date(h.clock.t).toISOString(),
+  });
+  expect(thread.notices).toEqual([]);
+
+  // The host remembers each husk ID, so a retry with the same husk ID could
+  // not work: it fails with invalid-state, and the backup stays.
+  const again = await h.app.services.hub.jobs.run(
+    "host-1",
+    `test-spawn-again:${retryA?.huskId}`,
+    retryA as Job,
+  );
+  expect(again).toMatchObject({
+    ok: false,
+    error: { code: "invalid-state" },
+  });
+  expect(fake.agent.backups.has(first)).toBe(true);
+
+  // While the thread is blocked, a turn fails at once and sends no spawn.
+  const jobs = fake.jobs.length;
+  await send(alice, threadId);
+  await until(async () => {
+    const turns = await turnsOf(alice, threadId);
+    return turns.length === 3 && turns[2].status === "failed";
+  });
+  expect((await lastTurn(alice, threadId)).reason).toBe(reason);
+  await h.app.services.turns.idle();
+  expect(fake.jobs.length).toBe(jobs);
+});
+
+test("Start fresh by any member deletes the backup, clears the block and the session, and the next turn spawns with no restore", async () => {
+  const { alice, fake, threadId, first } = await blockedThread();
+  const bob = await activeUser(h, "bob");
+  const carol = await activeUser(h, "carol");
+  await alice.client.req("POST", `/api/threads/${threadId}/members`, {
+    username: "bob",
+  });
+  const startFresh = (user: ActiveUser, options = {}) =>
+    user.client.req(
+      "POST",
+      `/api/threads/${threadId}/start-fresh`,
+      {},
+      options,
+    );
+
+  // Not a member: 404, as on other thread routes. No CSRF token: 403.
+  const outsider = await startFresh(carol);
+  expect(outsider.status).toBe(404);
+  expect((await startFresh(bob, { csrf: null })).body.error.code).toBe(
+    "csrf-invalid",
+  );
+  expect(fake.agent.backups.has(first)).toBe(true);
+
+  h.advance(1_000);
+  expect((await startFresh(bob)).status).toBe(204);
+  expect(fake.jobs.filter((job) => job.kind === "delete").at(-1)).toEqual({
+    kind: "delete",
+    huskId: first,
+  });
+  expect(fake.agent.backups.has(first)).toBe(false);
+  const thread = await threadOf(alice, threadId);
+  expect(thread.restoreFailed).toBeNull();
+  expect(thread.notices).toEqual([
+    {
+      message: expect.stringContaining("bob chose Start fresh"),
+      at: new Date(h.clock.t).toISOString(),
+    },
+  ]);
+  const [row] = await h.db.query(
+    "SELECT claude_session_id FROM threads WHERE id = $1",
+    [threadId],
+  );
+  expect(row?.claude_session_id).toBeNull();
+
+  const second = await startFresh(alice);
+  expect(second.status).toBe(409);
+  expect(second.body.error.code).toBe("not-blocked");
+
+  // The next turn spawns a new husk with no restore and a new session.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  const spawn = fake.jobs.filter((job) => job.kind === "spawn").at(-1);
+  expect(spawn).not.toHaveProperty("restoreFrom");
+  expect(fake.resumed.at(-1)).toBeNull();
+});
+
+test("Start fresh keeps the block and returns 502 when the backup delete fails", async () => {
+  let failNext: ((job: Job) => JobError | undefined) | undefined;
+  const { alice, fake, threadId, first } = await blockedThread({
+    fail: (job) => failNext?.(job),
+  });
+  failNext = failOnce("internal", (job) => job.kind === "delete");
+  const reply = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/start-fresh`,
+    {},
+  );
+  expect(reply.status).toBe(502);
+  expect(reply.body.error.code).toBe("backup-delete-failed");
+  expect(fake.agent.backups.has(first)).toBe(true);
+  expect((await threadOf(alice, threadId)).restoreFailed).not.toBeNull();
+  const [row] = await h.db.query(
+    "SELECT backup_host_id FROM husks WHERE id = $1",
+    [first],
+  );
+  expect(row?.backup_host_id).toBe("host-1");
+
+  // A second try sends the delete again, and works.
+  const retry = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/start-fresh`,
+    {},
+  );
+  expect(retry.status).toBe(204);
+  expect(fake.agent.backups.has(first)).toBe(false);
+});
+
+/**
+ * A thread whose first husk was deleted with its backup kept. Each restore
+ * then fails, and the first `noRoom` restore spawns after the first failure
+ * fail with no-capacity, so the retry waits for room.
+ */
+async function retryWaitsForRoom(noRoom: number) {
+  const { alice, newThread } = await setup();
+  const state = { broken: false, failures: 0, noRoom: 0 };
+  const fake = await host({
+    fail: (job) => {
+      if (
+        job.kind === "spawn" &&
+        job.restoreFrom &&
+        state.failures > 0 &&
+        state.noRoom > 0
+      ) {
+        state.noRoom--;
+        return { code: "no-capacity", message: "test no-capacity" };
+      }
+      return undefined;
+    },
+    failRestore: () => {
+      if (!state.broken) return undefined;
+      state.failures++;
+      return "test restore broke";
+    },
+  });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  for (const ms of [2_500, 30_000, 60_000]) {
+    h.advance(ms);
+    await sweep();
+  }
+  state.broken = true;
+  state.noRoom = noRoom;
+  await send(alice, threadId);
+  return { alice, fake, threadId, state };
+}
+
+test("a retry that waits for room still counts as the one retry", async () => {
+  const { alice, threadId, state } = await retryWaitsForRoom(1);
+  await until(async () => {
+    h.app.services.turns.kickWaiting();
+    return (await lastTurn(alice, threadId))?.status === "failed";
+  });
+  await h.app.services.turns.idle();
+  expect(state.noRoom).toBe(0);
+  expect(state.failures).toBe(2);
+  expect((await threadOf(alice, threadId)).restoreFailed).toMatchObject({
+    message: "test restore broke",
+  });
+});
+
+test("the first restore failure survives a server restart", async () => {
+  const { alice, threadId, state } = await retryWaitsForRoom(1_000);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.waiting === "room",
+  );
+  const old = h.app.services.turns;
+  await old.idle();
+  expect(state.failures).toBe(1);
+  // The restart: the old server does no more work, and a new one with no
+  // memory of the thread reads the same database.
+  old.kick = () => {};
+  const s = h.app.services;
+  const restarted = new Turns({
+    db: s.db,
+    box: s.box,
+    hub: s.hub,
+    events: s.events,
+    log: s.log,
+    github: s.github,
+    githubConnections: undefined as never,
+    settings: s.config.lifecycle,
+    templates: s.templates,
+    now: s.now,
+  });
+  try {
+    state.noRoom = 0;
+    restarted.kick(threadId);
+    await until(
+      async () => (await lastTurn(alice, threadId))?.status === "failed",
+    );
+    await restarted.idle();
+    expect(state.failures).toBe(2);
+    expect((await threadOf(alice, threadId)).restoreFailed).not.toBeNull();
+  } finally {
+    restarted.close();
+  }
 });

@@ -156,8 +156,9 @@ export class HostHub {
   /**
    * Picks a connected host with room for `need`, and reserves the room.
    * `prefer` gets the husk if it has room, such as the host with a backup.
+   * With `only`, no other host gets it.
    */
-  place(need: Need, prefer?: string): string | undefined {
+  place(need: Need, prefer?: string, only = false): string | undefined {
     const candidates: Candidate[] = [];
     for (const connection of this.connections.values()) {
       const capacity =
@@ -169,7 +170,7 @@ export class HostHub {
     const preferred = candidates.filter((c) => c.hostId === prefer);
     const hostId =
       (preferred.length > 0 ? pickHost(preferred, need) : undefined) ??
-      pickHost(candidates, need);
+      (only ? undefined : pickHost(candidates, need));
     if (hostId) {
       const current = candidates.find((c) => c.hostId === hostId)?.capacity;
       if (current) this.reserved.set(hostId, reserve(current, need));

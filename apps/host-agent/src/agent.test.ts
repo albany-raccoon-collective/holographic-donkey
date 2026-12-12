@@ -29,6 +29,7 @@ import {
   type Job,
   type JobResult,
   STREAM_INITIAL_WINDOW,
+  servicesReportExamples,
   type TokenRequest,
   type TokenResponse,
   type Transport,
@@ -38,6 +39,7 @@ import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
 import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
+import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
 import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
 import { CHECKED_FILES, type TemplateState, templateName } from "./template.ts";
@@ -528,12 +530,19 @@ test("stop backs up and shrinks a husk, and a spawn with restoreFrom restores al
   expect(wire.invalid).toEqual([]);
 });
 
-test("a backup over the limit drops untracked files, then orb-backup, and keeps git and the session", async () => {
-  const host = await setupLocal({ backupLimitBytes: 64 * 1024 });
+test("a backup over the configured limit drops untracked files, then orb-backup, and keeps git and the session", async () => {
+  // HD_BACKUP_LIMIT_MIB=1, as hd-setup install --backup-limit-mib 1 writes it.
+  const host = await setupLocal({ backupLimitBytes: backupLimitBytes("1") });
   const { cp } = host;
   await cp.sendJob("chocolate", spawn);
   makeWork(host);
-  const big = Buffer.from(crypto.getRandomValues(new Uint8Array(70 * 1024)));
+  // Under the default limit of 100 MiB, but over 1 MiB. getRandomValues
+  // fills at most 64 KiB at a time.
+  const big = Buffer.concat(
+    Array.from({ length: 17 }, () =>
+      crypto.getRandomValues(new Uint8Array(64 * 1024)),
+    ),
+  );
   writeFileSync(join(host.repo("husk-1"), "big-untracked.bin"), big);
   let stopped = await cp.sendJob("chocolate", {
     kind: "stop",
@@ -542,7 +551,7 @@ test("a backup over the limit drops untracked files, then orb-backup, and keeps 
   if (!stopped.ok || stopped.output.kind !== "stop")
     throw new Error("stop failed");
   expect(stopped.output.backup?.dropped).toEqual(["untracked"]);
-  expect(stopped.output.backup?.bytes).toBeLessThanOrEqual(64 * 1024);
+  expect(stopped.output.backup?.bytes).toBeLessThanOrEqual(1024 * 1024);
 
   await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
   writeFileSync(join(host.repo("husk-1"), ".amp/in/orb-backup/big.bin"), big);
@@ -2039,3 +2048,213 @@ test("keepConnected stops when the control plane rejects the protocol version", 
   expect(opens).toBe(1);
   expect(cp.rejections[0]?.requiredProtocolVersion).toBe(99);
 });
+
+const isEnsure = (command: string[]) =>
+  command.includes(HUSK_FILES.hdServices) && command.includes("ensure");
+
+test("spawn and a start from stopped run hd-services ensure as husk after .agents/resume, and its failure fails no job", async () => {
+  const report = servicesReportExamples.everyState;
+  const driver = new FakeDriver({
+    exec: (_husk, command) => {
+      if (isEnsure(command)) {
+        // A service that fails at start: ensure prints the report and fails.
+        return {
+          exitCode: 1,
+          stdout: `${JSON.stringify(report)}\n`,
+          stderr: "worker failed",
+        };
+      }
+      // The backup of a stop finds no repo.
+      if (command.includes("--input-type=module")) {
+        return { exitCode: 0, stdout: '{"repo":false}\n', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const log: string[] = [];
+  const { cp, agent, wire } = await setup({ driver, log: (m) => log.push(m) });
+  const steps = () =>
+    driver.execs
+      .map((e) =>
+        isEnsure(e.command)
+          ? "ensure"
+          : e.command.includes(RESUME_LOG)
+            ? "resume"
+            : e.command.includes(HUSK_ENV_PATH)
+              ? "env"
+              : "other",
+      )
+      .filter((s) => s !== "other");
+
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  expect(steps()).toEqual(["env", "resume", "ensure"]);
+  const ensure = driver.execs.find((e) => isEnsure(e.command));
+  expect(ensure?.command).toEqual([
+    "node",
+    HUSK_FILES.hdServices,
+    "ensure",
+    "--boot",
+    "--json",
+  ]);
+  expect(ensure?.options).toMatchObject({
+    user: "husk",
+    cwd: REPO_DIR,
+    timeoutMs: 120_000,
+  });
+  expect(log.join("\n")).toContain("hd-services ensure in husk husk-1 failed");
+  // The report that ensure printed reaches the control plane.
+  await settle();
+  expect(cp.servicesReports.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    ...report,
+  });
+
+  // A wake from paused needs nothing: the units keep running.
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  expect(steps()).toEqual(["env", "resume", "ensure", "env", "resume"]);
+
+  // A start from stopped runs ensure again, after .agents/resume.
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  // The stop forgot the report, so a reconnect does not send it again.
+  const before = cp.servicesReports.length;
+  wire.drop();
+  expect((await agent.connect(link(cp).hostEnd)).type).toBe(
+    "register.accepted",
+  );
+  await settle();
+  expect(cp.servicesReports.length).toBe(before);
+  const woke = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  expect(woke.ok).toBe(true);
+  expect(steps()).toEqual([
+    "env",
+    "resume",
+    "ensure",
+    "env",
+    "resume",
+    "env",
+    "resume",
+    "ensure",
+  ]);
+
+  // An ensure that throws, such as at its timeout, fails no job either.
+  const throwing = new FakeDriver({
+    exec: (_husk, command) => {
+      if (isEnsure(command)) throw new JobFailure("timeout", "timed out");
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const second = await setup({ driver: throwing });
+  expect((await second.cp.sendJob("chocolate", spawn)).ok).toBe(true);
+}, 30_000);
+
+test("the host agent forwards hd-services watch reports: bad lines dropped, at most one a second, and again after a reconnect", async () => {
+  const log: string[] = [];
+  const { cp, driver, wire, agent } = await setup({
+    log: (m) => log.push(m),
+  });
+  await cp.sendJob("chocolate", spawn);
+  const index = driver.processes.findIndex((p) =>
+    (p as FakeProcess).command.includes("watch"),
+  );
+  const watcher = driver.processes[index] as FakeProcess;
+  expect(watcher.command).toEqual(["node", HUSK_FILES.hdServices, "watch"]);
+  expect(driver.processUsers[index]).toBe("husk");
+
+  const { everyState, configError, none: noServices } = servicesReportExamples;
+  // Not JSON, a portal with a URL (the report carries none), and a line over
+  // 256 KiB, in pieces with no newline yet: each is dropped.
+  const withUrl = structuredClone(everyState) as {
+    services: { portal: unknown }[];
+  };
+  if (withUrl.services[0]) {
+    withUrl.services[0].portal = { title: "App", url: "https://evil.example" };
+  }
+  watcher.emit("not json\n");
+  watcher.emit(`${JSON.stringify(withUrl)}\n`);
+  for (let i = 0; i < 5; i++) watcher.emit("x".repeat(64 * 1024));
+  watcher.emit(`${"y".repeat(10)}\n`);
+  await settle();
+  expect(cp.servicesReports).toEqual([]);
+  expect(log.filter((m) => m.includes("services report")).length).toBe(3);
+
+  // The first good report goes at once; two more within the second are
+  // held, and only the latest is sent once the second ends.
+  watcher.emit(`${JSON.stringify(everyState)}\n`);
+  watcher.emit(`${JSON.stringify(configError)}\n`);
+  watcher.emit(`${JSON.stringify(noServices)}\n`);
+  await settle();
+  expect(cp.servicesReports.length).toBe(1);
+  expect(cp.servicesReports[0]).toMatchObject({
+    huskId: "husk-1",
+    ...everyState,
+  });
+  await Bun.sleep(1100);
+  expect(cp.servicesReports.length).toBe(2);
+  expect(cp.servicesReports[1]).toMatchObject(noServices);
+  const sentAt = cp.servicesReports.map((r) => Date.parse(r.at));
+  expect((sentAt[1] ?? 0) - (sentAt[0] ?? 0)).toBeGreaterThanOrEqual(990);
+
+  // After a reconnect, the latest report is sent again.
+  wire.drop();
+  const next = link(cp);
+  expect((await agent.connect(next.hostEnd)).type).toBe("register.accepted");
+  await settle();
+  expect(cp.servicesReports.length).toBe(3);
+  expect(cp.servicesReports[2]).toMatchObject({
+    huskId: "husk-1",
+    ...noServices,
+  });
+  expect([...wire.invalid, ...next.invalid]).toEqual([]);
+
+  // Delete stops the watcher and forgets the report.
+  await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" });
+  expect(watcher.killed).toBe(true);
+  next.drop();
+  expect((await agent.connect(link(cp).hostEnd)).type).toBe(
+    "register.accepted",
+  );
+  await settle();
+  expect(cp.servicesReports.length).toBe(3);
+}, 10_000);
+
+test("a build deletes hd-svc-* units that .agents/setup wrote before the save", async () => {
+  const driver = buildDriver();
+  const { cp } = await setup({ driver });
+  expect((await cp.sendJob("chocolate", build(COMMIT_A))).ok).toBe(true);
+  const commands = driver.execs.map((e) => e.command.join(" "));
+  const removeUnits = commands.findIndex((c) =>
+    c.includes(".config/systemd/user"),
+  );
+  const setupRun = commands.findIndex((c) => c.includes("./.agents/setup"));
+  expect(removeUnits).toBeGreaterThan(setupRun);
+  expect(driver.execs[removeUnits]?.options.user).toBe("root");
+});
+
+test("the host agent starts hd-services watch again 5 s after it exits", async () => {
+  const log: string[] = [];
+  const { cp, driver } = await setup({ log: (m) => log.push(m) });
+  await cp.sendJob("chocolate", spawn);
+  const watchers = () =>
+    driver.processes.filter((p) =>
+      (p as FakeProcess).command.includes("watch"),
+    ) as FakeProcess[];
+  expect(watchers().length).toBe(1);
+  watchers()[0]?.end(1);
+  await settle();
+  expect(log).toContain("hd-services watch in husk husk-1 exited with code 1");
+  await Bun.sleep(4500);
+  expect(watchers().length).toBe(1);
+  await Bun.sleep(1000);
+  expect(watchers().length).toBe(2);
+  const again = watchers()[1];
+  expect(again?.command).toEqual(["node", HUSK_FILES.hdServices, "watch"]);
+  expect(again?.killed).toBe(false);
+  // A report from the new watcher reaches the control plane.
+  again?.emit(`${JSON.stringify(servicesReportExamples.none)}\n`);
+  await settle();
+  expect(cp.servicesReports.at(-1)).toMatchObject({ huskId: "husk-1" });
+}, 10_000);

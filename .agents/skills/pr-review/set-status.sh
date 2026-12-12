@@ -14,7 +14,7 @@ sha="${1:-}"
 state="${2:-}"
 description="${3:-}"
 target_url="${4:-}"
-repo="ceceradio/holographic-donkey"
+repo="albany-raccoon-collective/holographic-donkey"
 
 if [[ ! "$sha" =~ ^[0-9a-f]{40}$ || ! "$state" =~ ^(success|failure)$ || -z "$description" ]]; then
   echo "usage: set-status.sh <40-char sha> <success|failure> <description> [target_url]" >&2

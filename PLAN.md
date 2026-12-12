@@ -20,6 +20,7 @@ Amp already runs self-hosted orbs and accepts a Claude subscription. What it sti
 - Pause when idle, wake on a new message, without losing running processes
 - The work leaves the husk as a git branch
 - Read Amp's repo files (`.agents/setup`, `.agents/resume`, `.amp/services.yaml`) as they are, so one repo works in both systems
+- Control from MCP clients, such as Claude Code or another agent, with no more rights than the web UI (phase 4)
 
 **Not in scope (for now)**
 
@@ -118,6 +119,7 @@ The thread server and web UI are the largest pieces. The host agent is new work,
 | Model proxy | Mint one token per turn, naming the turn and its sender; accept it for every call in that turn, including retries, and reject it once the turn ends; forward each call with the sender's API key, or with a subscription token as `Authorization: Bearer` with `oauth-2025-04-20` added to `anthropic-beta`; when the sender's credential is revoked or invalid, have the control plane fail the turn with a clear error and the agent runner stop that turn's Claude Code process, since Claude Code keeps retrying a rejected call; record usage per user and per turn; start one turn per turn ID | `ANTHROPIC_BASE_URL` pointed at the control plane, `apiKeyHelper` in Claude Code's settings that fetches the current turn's token from the host agent |
 | GitHub | GitHub App registration; each user connects their account; projects from the repos they can reach; clone at spawn; a credential helper for git and `gh` that fetches a short-lived token per command, as the thread's creator or the project's bot; polling for base branch moves and CI; the UI links pushed branches and pull requests | GitHub App, git credential helpers |
 | Users and auth | Accounts, login for the web UI and portals, thread sharing, each user's Anthropic credentials, usage per user | Session login |
+| MCP server | Tools to list projects and threads, read a thread's events and status, list its portals, start a thread, send a message, and cancel a turn; personal MCP tokens with a scope, an expiry, and revoke | MCP Streamable HTTP on the web listener |
 
 ## Build order
 
@@ -146,6 +148,7 @@ flowchart LR
     sv --> g3
     se --> g3
     lc --> g3
+    g3 --> mcp["MCP control"]
 ```
 
 ### Phase 0: Spike and tooling, three tracks
@@ -205,6 +208,24 @@ Gate: **used for a real task from the web UI**, by two users on one shared threa
 
 Gates: a dev server opens through a portal, then **a week of work off ampcode.com**. Amp keeps running the current orbs until that last gate passes.
 
+### Phase 4: Control over MCP
+
+An MCP client, such as Claude Code, Claude Desktop, or another agent, can control Holographic Donkey as a person does in the web UI. The control plane serves an MCP server over Streamable HTTP at `/mcp` on the web listener. Like the web UI, it is LAN only. Each call acts as one user, goes through the same checks as the web UI, and gets no more rights than that user has in the web UI.
+
+| Part | Builds |
+| --- | --- |
+| Read tools | List projects and threads; read a thread's events after a sequence number; read a thread's status (running turn, husk state, and why it waits); list a thread's portals |
+| Send tools | Start a thread; send a message; cancel a turn |
+| Turn events | The client reads a turn's events with repeated calls, each after the last sequence number. MCP resource subscriptions for thread events can come later, if clients support them well. |
+| Access | Thread tools see only the threads where the user is a member, as in the web UI. Any member can cancel a turn on a shared thread, as in the web UI. |
+| Tokens | A user makes personal MCP tokens in the web UI. Each token has a name, an expiry, and a scope: `read` allows only the read tools, and `send` allows the read tools and the send tools. To make a token, the user needs a second factor and a recent authentication, as for admin actions. The web UI shows the token one time. The server keeps only a hash. The user can revoke a token, and the web UI shows when each token was last used. The server revokes all tokens of a user when an admin removes the user or the user resets the password. OAuth from the MCP authorization spec can come later if clients need it. |
+| Transport | `/mcp` accepts only an MCP token in the `Authorization: Bearer` header. It never accepts the session cookie, so CSRF does not apply. It refuses a request with an `Origin` or `Host` header that is not the web host, as the MCP spec requires against DNS rebinding. |
+| Limits | A turn that an MCP call starts is billed to the token's user and counts against that user's cap on concurrent agents. Each token has a rate limit. No tool reads secret values, opens a terminal, changes a project's settings, or changes the deploy. |
+
+The MCP tools call the same server code as the web API, so the two always give the same result. This track starts after the phase 3 gate, when the thread API changes less often.
+
+Gate: a Claude Code session on another LAN machine starts a thread, reads the events of its turn to the end, and replies, with each turn billed to the token's owner.
+
 ## Risks and decisions
 
 **Risks**
@@ -220,6 +241,8 @@ Gates: a dev server opens through a portal, then **a week of work off ampcode.co
 | VM overhead | Each VM holds the memory its guest has touched, up to its allocation, and a husk copied from a template takes about 8 s from start to its first `incus exec` | Size husks per project; wake paused husks, which resume in about 0.05 s, instead of booting new ones; keep a few booted VMs warm if the 8 s boot hurts |
 | Pause is not stop | A paused VM frees no host memory, even though pause and resume take only about 0.05 s and keep processes running | Count paused husks against a host's memory; stop husks after a longer idle period; keep only the git state and a small backup folder |
 | Claude Code headless interface changes | Its stream-json events and flags can change between releases | Pin Claude Code 2.1.337, the version the spike tested, in the husk image; one adapter module |
+| MCP token leak | An MCP client keeps its token in a config file. Anyone who reads that file can start turns billed to the token's owner until the token expires or is revoked | Scopes, expiry, revoke, a per-token rate limit, the per-user agent cap, and the last-used time in the web UI |
+| Untrusted text through MCP | An agent that reads a thread's events over MCP gets text that another agent, or a repo, wrote. That text can try to steer the reading agent | Tool descriptions say that event text is data, not instructions; no tool runs or follows event content |
 | Wildcard DNS on the LAN | mDNS cannot serve `*.husks.<domain>` | dnsmasq or Pi-hole, or path-based portals as a fallback |
 
 **Decided**

@@ -135,7 +135,8 @@ export const SpawnJobSchema = z.strictObject({
    * finds the backup file from a hash of this ID (see `stop`), restores it
    * as the `husk` user after the clone, and then deletes the backup. The
    * output's `restored` says if it did. If the host has no backup for that
-   * husk, the spawn still succeeds, with `restored: false`.
+   * husk, the spawn still succeeds, with `restored: false`. If the restore
+   * step fails, the spawn fails with `restore-failed` and keeps the backup.
    */
   restoreFrom: HuskIdSchema.optional(),
 });
@@ -315,12 +316,17 @@ export const JobErrorSchema = z.strictObject({
    * `no-template`: a `spawn`'s template does not exist on the host, or the
    * host agent made it from another base VM and deleted it. The control
    * plane then builds a new template with `build-template`.
+   * `restore-failed`: a `spawn` with `restoreFrom` failed while it restored
+   * the backup. The host keeps the backup file, and the husk stays `failed`,
+   * so a retry needs a new husk ID. Other spawn failures, such as no token
+   * to clone, keep their codes.
    */
   code: z.enum([
     "husk-not-found",
     "invalid-state",
     "no-capacity",
     "no-template",
+    "restore-failed",
     "timeout",
     "internal",
   ]),

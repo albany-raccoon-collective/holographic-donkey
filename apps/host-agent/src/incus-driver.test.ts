@@ -163,7 +163,7 @@ esac
 const size = { cpus: 1, memoryMiB: 1024, diskGiB: 10 };
 const base = { name: "base", config: { "volatile.uuid": "uuid-new" } };
 
-test("a spawn from a template of an older base VM fails with no-template and deletes it", async () => {
+test("a spawn from a stale template fails with no-template, says why, and deletes it", async () => {
   const incus = templateStub("stale", [
     base,
     { name: "tpl-old", config: { "user.hd.base-uuid": "uuid-old" } },
@@ -174,6 +174,7 @@ test("a spawn from a template of an older base VM fails with no-template and del
   const error = await driver.spawn("husk-1", "tpl-old", size).catch((e) => e);
   expect(error).toBeInstanceOf(JobFailure);
   expect(error.code).toBe("no-template");
+  expect(error.message).toContain("or its save did not end");
   const lines = readFileSync(log, "utf8").split("\n");
   expect(lines.some((l) => l.includes(" copy "))).toBe(false);
   expect(lines).toContain("--project p delete -f -- tpl-old");

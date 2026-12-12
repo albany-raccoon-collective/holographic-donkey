@@ -6,7 +6,9 @@ Owned by the **host** track (`track:host`), except the `apiKeyHelper` script, wh
 
 | File | Does |
 | --- | --- |
-| `build-base.sh` | Builds the stopped base VM: Ubuntu 24.04, git, Node 22, tmux, Claude Code 2.1.337, the `husk` and `hd-runner` users, util-linux for setpriv, and the agent runner with its socket and service units |
+| `build-base.sh` | Builds the stopped base VM: Ubuntu 24.04, git, Node 22, tmux, Claude Code 2.1.337, the `husk` and `hd-runner` users, util-linux for setpriv, the agent runner with its socket and service units, and the terminal unit with its tmux configuration |
+| `hd-terminal.service` | The husk's shared terminal: one tmux server, `tmux -L hd-terminal -D`, as `husk` with `HOME=/home/husk`. After the start it makes the session `main` with its first window in `/workspace/repo`. The server and its shells stay in this unit's cgroup, so a turn's `cgroup.kill` does not end them. It has none of the runner unit's sandbox settings and no sudo. `build-base.sh` installs it in `/etc/systemd/system` and enables it. |
+| `tmux.conf` | The terminal's tmux settings: `mouse on`, `history-limit 50000`, and `default-terminal tmux-256color`. `build-base.sh` installs it as `/etc/holographic-donkey/tmux.conf`. |
 | `relay-bridge.mjs` | The token relay endpoint on `/run/holographic-donkey/relay.sock`. The host agent runs it and answers its requests. |
 | `git-credential-holographic-donkey.mjs` | The git credential helper for github.com. It asks the relay for a token for the repo in each command. |
 | `connect.mjs` | Joins stdin and stdout to the agent runner's socket, for one `agent-events` channel |

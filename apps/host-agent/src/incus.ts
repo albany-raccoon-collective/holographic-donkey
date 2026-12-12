@@ -1,16 +1,20 @@
-import type {
-  Capacity,
-  HuskSize,
-  HuskState,
+import {
+  type Capacity,
+  HUSK_REPO_PATH,
+  type HuskSize,
+  type HuskState,
 } from "@holographic-donkey/protocol";
 import {
   type ExecOptions,
   type ExecOutput,
   type HuskDriver,
   type HuskProcess,
+  type HuskTerminal,
   type HuskUser,
   JobFailure,
   spawnProcess,
+  spawnTerminal,
+  type TerminalSize,
 } from "./driver.ts";
 import {
   DEFAULT_BASE,
@@ -431,6 +435,22 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     ]);
   }
 
+  openTerminal(
+    huskId: string,
+    command: string[],
+    size: TerminalSize,
+  ): HuskTerminal {
+    const options = {
+      user: "husk" as const,
+      cwd: HUSK_REPO_PATH,
+      env: { TERM: "xterm-256color" },
+    };
+    return spawnTerminal(
+      [this.incus, ...this.execArgs(vmName(huskId), command, options, "-t")],
+      size,
+    );
+  }
+
   async templateState(template: string): Promise<TemplateState> {
     checkInstanceName(template, "the template");
     const instance = await this.instance(template);
@@ -565,8 +585,10 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     name: string,
     command: string[],
     options: Pick<ExecOptions, "user" | "cwd" | "env">,
+    /** `-T` for pipes, or `-t` for a PTY in the husk. */
+    terminal: "-T" | "-t" = "-T",
   ): string[] {
-    const args = ["--project", this.options.project, "exec", "-T"];
+    const args = ["--project", this.options.project, "exec", terminal];
     if (options.user === "husk") {
       args.push("--user", String(HUSK_UID), "--group", String(HUSK_UID));
       for (const env of HUSK_ENV) args.push("--env", env);

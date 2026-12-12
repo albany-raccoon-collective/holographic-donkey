@@ -213,6 +213,42 @@ describe("hostile user content", () => {
     expectNoInjectedMarkup(page);
   });
 
+  test("renders as text in the services report from the husk", async () => {
+    const SCRIPT = "<script>alert(1)</script>";
+    const { page, socket } = await openThread();
+    await step(() =>
+      socket.send({
+        type: "services",
+        services: {
+          configError: `${SCRIPT} ${hostile("config error")}`,
+          services: [
+            {
+              name: "web",
+              state: "failed",
+              port: 5173,
+              restarts: 2,
+              message: `${SCRIPT} ${hostile("message")}`,
+              since: "2026-12-12T15:04:05.000Z",
+              portal: {
+                title: `${SCRIPT} https://evil.example/ ${hostile("title")}`,
+                description: `${SCRIPT} ${hostile("description")}`,
+              },
+            },
+          ],
+          updatedAt: "2026-12-12T15:05:00.000Z",
+        },
+      }),
+    );
+    const text = page.querySelector("[aria-label=Services]")?.textContent ?? "";
+    for (const field of ["config error", "message", "description"])
+      expect(text).toContain(`${SCRIPT} ${hostile(field)}`);
+    expect(text).toContain(
+      `${SCRIPT} https://evil.example/ ${hostile("title")}`,
+    );
+    expectNoInjectedMarkup(page);
+    expect(page.querySelectorAll("[aria-label=Services] a")).toHaveLength(0);
+  });
+
   test("renders as text on the thread list", async () => {
     net.answer("GET /api/threads", {
       status: 200,
@@ -292,6 +328,47 @@ describe("thread stream", () => {
       expect(sessionEnded).toBe(0);
     });
   }
+
+  test("shows the latest services report, and skips one that breaks the schema", async () => {
+    const { page, socket } = await openThread();
+    const panel = () => page.querySelector("[aria-label=Services]");
+    expect(panel()).toBeNull();
+    const service = {
+      name: "web",
+      state: "starting",
+      port: 5173,
+      restarts: 0,
+      message: null,
+      since: "2026-12-12T15:04:05.000Z",
+      portal: null,
+    };
+    const report = (s: object) => ({
+      type: "services",
+      services: {
+        configError: null,
+        services: [s],
+        updatedAt: "2026-12-12T15:05:00.000Z",
+      },
+    });
+    await step(() => socket.send(report(service)));
+    expect(panel()?.textContent).toContain("Starting");
+    await step(() => socket.send(report({ ...service, state: "ready" })));
+    expect(panel()?.textContent).toContain("Ready");
+    // A husk must not send a URL, so a report with one is skipped.
+    await step(() =>
+      socket.send(
+        report({
+          ...service,
+          state: "failed",
+          portal: { title: "App", url: "https://evil.example/" },
+        }),
+      ),
+    );
+    expect(panel()?.textContent).toContain("Ready");
+    expect(panel()?.textContent).not.toContain("Failed");
+    await step(() => socket.send({ type: "services", services: null }));
+    expect(panel()).toBeNull();
+  });
 
   test("skips a malformed thread frame instead of crashing", async () => {
     const { page, socket } = await openThread();

@@ -11,7 +11,7 @@ test("HD_BACKUP_LIMIT_MIB sets the backup limit in MiB, with 100 MiB when it is 
 });
 
 test("HD_BACKUP_LIMIT_MIB refuses a value that is not a whole number from 1 to 1024", () => {
-  for (const value of ["0", "1025", "ten", "1.5", "-1", "1e2", " 5"]) {
+  for (const value of ["0", "1025", "ten", "1.5", "-1", "1e2", " 5", "0100"]) {
     expect(() => backupLimitBytes(value)).toThrow(
       `HD_BACKUP_LIMIT_MIB must be a whole number from 1 to 1024, not '${value}'.`,
     );

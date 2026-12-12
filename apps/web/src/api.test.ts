@@ -5,6 +5,7 @@ import {
   Api,
   ApiError,
   type AuthResult,
+  type Project,
 } from "./api.ts";
 
 const ORIGIN = "http://localhost";
@@ -194,6 +195,36 @@ describe("fake API secrets", () => {
     expect(await outcome(api.delete(`${base}/NPM_TOKEN`))).toBe(
       "404 not-found",
     );
+  });
+});
+
+describe("fake API re-point (#208)", () => {
+  test("follows the same repo to a new name, and refuses like the server", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const path = "/api/projects/proj-2";
+    const refused = (repo: string) =>
+      api.patch(path, { repo }).then(
+        () => null,
+        (error: ApiError) => `${error.status} ${error.code}: ${error.message}`,
+      );
+    expect(await refused("ceceradio/holographic-donkey")).toBe(
+      "409 repo-mismatch: ceceradio/holographic-donkey is another GitHub repo than alice-kim/notes. A project can only follow its own repo to a new name.",
+    );
+    expect(await refused("someone/else")).toBe(
+      "403 repo-not-reachable: Your GitHub connection cannot reach this repo through the app.",
+    );
+    const { project } = await api.patch<{ project: Project }>(path, {
+      repo: "Alice-Kim/Notebook",
+    });
+    expect(project.repo).toBe("alice-kim/notebook");
+    expect(project.template?.state).toBe("building");
+
+    const bob = setup().api;
+    await logIn(bob, "bob");
+    expect(
+      await bob.patch(path, { repo: "alice-kim/notes" }).catch((e) => e.code),
+    ).toBe("not-found");
   });
 });
 

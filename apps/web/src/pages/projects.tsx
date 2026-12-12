@@ -285,6 +285,9 @@ export function ProjectsPage({ me }: { me: User }) {
               onRebuilt={projects.reload}
             />
             <ProjectSecrets projectId={project.id} />
+            {project.ownerUserId === me.id && (
+              <RepointProject project={project} onRepointed={projects.reload} />
+            )}
           </li>
         ))}
       </ul>
@@ -375,6 +378,64 @@ function ProjectSecrets({ projectId }: { projectId: string }) {
           }
         />
       )}
+    </details>
+  );
+}
+
+/** The owner's form to follow the project's GitHub repo to a new name (#208). */
+function RepointProject({
+  project,
+  onRepointed,
+}: {
+  project: Project;
+  onRepointed: () => void;
+}) {
+  const [repo, setRepo] = useState("");
+  const action = useAction();
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    action.run(
+      async () => {
+        await api.patch(`/api/projects/${encodeURIComponent(project.id)}`, {
+          repo,
+        });
+        setRepo("");
+        onRepointed();
+      },
+      // The server's message names both repos, so it is the clearest one.
+      (cause) =>
+        cause instanceof ApiError &&
+        (cause.code === "repo-not-reachable" || cause.code === "repo-mismatch")
+          ? cause.message
+          : errorText(cause),
+    );
+  };
+  return (
+    <details className="secrets">
+      <summary>Repository moved or renamed</summary>
+      <form className="stack" onSubmit={submit}>
+        <p className="muted small">
+          If {project.repo} moved or has a new name on GitHub, enter the new
+          name. It must be the same GitHub repo. The project keeps its threads,
+          and the setup template builds again.
+        </p>
+        <Field label="New repository name">
+          <input
+            required
+            pattern="[A-Za-z0-9\-]+/[A-Za-z0-9._\-]+"
+            title="owner/name"
+            placeholder="owner/name"
+            value={repo}
+            onChange={(event) => setRepo(event.target.value)}
+          />
+        </Field>
+        <ErrorText error={action.error} />
+        <div>
+          <button type="submit" disabled={action.busy}>
+            Re-point
+          </button>
+        </div>
+      </form>
     </details>
   );
 }

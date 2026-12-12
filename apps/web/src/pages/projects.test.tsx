@@ -7,6 +7,7 @@ import {
   settle,
   setupDom,
   step,
+  typeInto,
 } from "../test-dom.tsx";
 import {
   GithubPage,
@@ -199,5 +200,48 @@ describe("project template", () => {
   test("has no rebuild button for a user who is not the owner", async () => {
     const page = await openProjects("user-bob");
     expect(() => button(page, "Rebuild")).toThrow();
+  });
+
+  test("the owner re-points the project, and a refused re-point shows the server's message", async () => {
+    const page = await openProjects(me.id);
+    const input = page.querySelector(
+      'input[placeholder="owner/name"]',
+    ) as HTMLInputElement;
+    // The UI has its own text for this code, but a re-point shows the server's.
+    const message =
+      "Your GitHub connection cannot reach this repo through the app.";
+    net.answer("PATCH /api/projects/proj-1", {
+      status: 403,
+      body: { error: { code: "repo-not-reachable", message } },
+    });
+    await step(() => typeInto(input, "owner/other"));
+    await step(() => button(page, "Re-point").click());
+    await settle();
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(message);
+
+    net.answer("PATCH /api/projects/proj-1", {
+      status: 200,
+      body: { project: { ...project(me.id), repo: "owner/new-name" } },
+    });
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: { projects: [{ ...project(me.id), repo: "owner/new-name" }] },
+    });
+    await step(() => typeInto(input, "owner/new-name"));
+    await step(() => button(page, "Re-point").click());
+    await settle();
+    expect(net.sent("PATCH /api/projects/proj-1").map((r) => r.body)).toEqual([
+      { repo: "owner/other" },
+      { repo: "owner/new-name" },
+    ]);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+    expect(input.value).toBe("");
+    expect(page.querySelector("strong")?.textContent).toBe("owner/new-name");
+  });
+
+  test("has no re-point control for a user who is not the owner", async () => {
+    const page = await openProjects("user-bob");
+    expect(page.textContent).not.toContain("Repository moved or renamed");
+    expect(() => button(page, "Re-point")).toThrow();
   });
 });

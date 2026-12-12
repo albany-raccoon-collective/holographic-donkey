@@ -217,22 +217,22 @@ test("a turn with resumeSessionId runs claude with --resume", async () => {
   });
 });
 
-test("each turn of a thread runs claude with its own model, and a null model adds no --model", async () => {
+test("each turn of a thread runs claude with its own model, and a null model adds no --model of its own", async () => {
   // A --model in extraArgs, such as from HD_CLAUDE_EXTRA_ARGS, does not win over the turn's.
   const conn = connectTo(makeRunner({ extraArgs: ["--model", "sonnet"] }));
   conn.send(start("turn-opus", "one", null, "opus"));
   await until(() => conn.ended("turn-opus").length === 1);
   conn.send(start("turn-haiku", "two", "session-abc", "haiku"));
   await until(() => conn.ended("turn-haiku").length === 1);
-  const noExtra = connectTo(makeRunner());
-  noExtra.send(start("turn-default", "three", "session-abc", null));
-  await until(() => noExtra.ended("turn-default").length === 1);
+  // A null model on the same runner gets no model from an earlier turn.
+  conn.send(start("turn-default", "three", "session-abc", null));
+  await until(() => conn.ended("turn-default").length === 1);
 
   // Claude Code takes the last --model it gets.
   const models = claudeRuns().map(({ args }) =>
     args.flatMap((arg, i) => (args[i - 1] === "--model" ? [arg] : [])),
   );
-  expect(models).toEqual([["sonnet", "opus"], ["sonnet", "haiku"], []]);
+  expect(models).toEqual([["sonnet", "opus"], ["sonnet", "haiku"], ["sonnet"]]);
 });
 
 test("each turn loads envFile into Claude Code's environment, and the file cannot change the runner's values", async () => {

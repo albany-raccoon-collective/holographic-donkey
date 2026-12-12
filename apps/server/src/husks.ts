@@ -91,9 +91,10 @@ export class Husks {
    * Records an interaction with the thread's husk, such as a message, a
    * terminal keystroke, or a portal request. It wakes nothing.
    */
-  async touch(threadId: string): Promise<void> {
+  async touch(threadId: string, portal = false): Promise<void> {
     await this.deps.db.query(
-      `UPDATE husks SET last_interaction_at = $2 WHERE id = (${CURRENT})`,
+      `UPDATE husks SET last_interaction_at = $2${portal ? ", last_portal_at = $2" : ""}
+       WHERE id = (${CURRENT})`,
       [threadId, this.deps.now()],
     );
   }

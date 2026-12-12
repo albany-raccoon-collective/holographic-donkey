@@ -189,6 +189,9 @@ export interface Harness {
   anthropic: FakeAnthropic;
   base: string;
   huskBase: string;
+  /** The portal listener's port. Send the portal name in `Host`. */
+  portalPort: number;
+  internalBase: string;
   advance(ms: number): void;
   close(): Promise<void>;
 }
@@ -222,6 +225,8 @@ export async function startServer(
     portalDomain: "husks.example-portals.lan",
     webListen: { hostname: "127.0.0.1", port: 0 },
     huskListen: { hostname: "127.0.0.1", port: 0 },
+    portalListen: { hostname: "127.0.0.1", port: 0 },
+    internalListen: { hostname: "127.0.0.1", port: 0 },
     trustProxy: false,
     huskTemplate: "husk-template",
     lifecycle: { ...DEFAULT_LIFECYCLE, ...options.lifecycle },
@@ -245,6 +250,15 @@ export async function startServer(
   });
   const web = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.web });
   const husk = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.husk });
+  const internal = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    ...app.internal,
+  });
+  await new Promise<void>((resolve) =>
+    app.portal.listen(0, "127.0.0.1", resolve),
+  );
+  const portalAddress = app.portal.address();
   return {
     app,
     db,
@@ -255,6 +269,11 @@ export async function startServer(
     anthropic,
     base: `http://127.0.0.1:${web.port}`,
     huskBase: `http://127.0.0.1:${husk.port}`,
+    portalPort:
+      typeof portalAddress === "object" && portalAddress
+        ? portalAddress.port
+        : 0,
+    internalBase: `http://127.0.0.1:${internal.port}`,
     advance: (ms) => {
       clock.t += ms;
     },
@@ -262,6 +281,7 @@ export async function startServer(
       app.close();
       web.stop(true);
       husk.stop(true);
+      internal.stop(true);
       await db.close();
     },
   };

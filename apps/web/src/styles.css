@@ -683,6 +683,17 @@ tr.total td {
   background: var(--bg);
 }
 
+/* Shows above the composer while the user reads earlier output. */
+.jump-latest {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  margin-bottom: 8px;
+  border-radius: 999px;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 15%);
+}
+
 .running-bar {
   background: #edf2ff;
   border-radius: 6px;

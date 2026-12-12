@@ -366,6 +366,96 @@ export const HuskStateReportSchema = z
   });
 export type HuskStateReport = z.infer<typeof HuskStateReportSchema>;
 
+// Husk services (#79). The in-husk tool `hd-services` runs each entry of the
+// repo's `.amp/services.yaml` as a systemd user unit of `husk`, and prints a
+// report when the health of a service changes. The host agent forwards each
+// report. A husk is untrusted: a report carries no URL, and the control plane
+// builds every portal URL itself.
+
+/**
+ * A service name, as Amp allows it: lowercase letters, digits, and `-`,
+ * starting with a letter or digit, up to 32 characters. It is also a safe
+ * part of a systemd unit name.
+ */
+export const ServiceNameSchema = z
+  .string()
+  .regex(
+    /^[a-z0-9][a-z0-9-]{0,31}$/,
+    "expected up to 32 lowercase letters, digits, and -",
+  );
+
+/**
+ * `stopped`: declared, but its unit does not run. `starting`: the unit is
+ * active, and the readiness check has not passed yet. `ready`: the check
+ * passed. `unhealthy`: the unit is active, but the check failed three times
+ * in a row after `ready`, or did not pass within 60 s. `failed`: systemd
+ * stopped the restarts, such as at the start limit.
+ */
+export const ServiceStateSchema = z.enum([
+  "stopped",
+  "starting",
+  "ready",
+  "unhealthy",
+  "failed",
+]);
+export type ServiceState = z.infer<typeof ServiceStateSchema>;
+
+/** One service in a report. */
+export const ServiceStatusSchema = z.strictObject({
+  name: ServiceNameSchema,
+  state: ServiceStateSchema,
+  /** The port the service gets in `PORT`, or null if it has none. */
+  port: z.int().min(1).max(65535).nullable(),
+  restarts: z.int().min(0),
+  /** Why the service is not `ready`, such as an exit code, or a warning. */
+  message: z.string().max(500).nullable(),
+  /** When the service entered `state`. Bounded, because a husk sends it. */
+  since: TimestampSchema.max(40),
+  /**
+   * The service's portal, if its entry declares one. It has no URL: the
+   * control plane builds each URL, and the web UI never shows a link from a
+   * husk.
+   */
+  portal: z
+    .strictObject({
+      title: z.string().min(1).max(200),
+      description: z.string().max(1000).optional(),
+    })
+    .nullable(),
+});
+export type ServiceStatus = z.infer<typeof ServiceStatusSchema>;
+
+/**
+ * One line of `hd-services watch`. `configError` is set when the file is bad;
+ * then the tool changes no unit.
+ */
+export const ServicesReportSchema = z.strictObject({
+  configError: z.string().max(2000).nullable(),
+  // The refine is on the array, not the object, because Zod cannot extend
+  // an object schema that has a refine.
+  services: z
+    .array(ServiceStatusSchema)
+    .max(50)
+    .refine(
+      (services) =>
+        new Set(services.map((s) => s.name)).size === services.length,
+      "expected each service name at most once",
+    ),
+});
+export type ServicesReport = z.infer<typeof ServicesReportSchema>;
+
+/**
+ * Host agent to control plane: a husk's services report. Sent when the
+ * report changes, and again after `register.accepted`. The control plane
+ * accepts it only for a husk on the sending host.
+ */
+export const HuskServicesReportSchema = ServicesReportSchema.extend({
+  type: z.literal("husk.services"),
+  huskId: HuskIdSchema,
+  at: TimestampSchema,
+});
+export type HuskServicesReport = z.infer<typeof HuskServicesReportSchema>;
+
 // Stream channels
 
 /** Channel IDs fit in the binary frame header's 4 bytes. */
@@ -562,6 +652,7 @@ export const HostMessageSchema = z.union([
   CapacityMessageSchema,
   JobResultMessageSchema,
   HuskStateReportSchema,
+  HuskServicesReportSchema,
   StreamCloseSchema,
   StreamCreditSchema,
   TokenRequestSchema,

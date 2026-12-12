@@ -1,4 +1,5 @@
 import type { AgentEvent } from "./agent-events.ts";
+import type { ServicesReport } from "./host-protocol.ts";
 
 // Claude Code 2.1.337 stream-json events from the spike #3 results comment
 // (https://github.com/ceceradio/holographic-donkey/issues/3#issuecomment-7572670134),
@@ -420,3 +421,70 @@ export const recordedAgentEvents: AgentEvent[] = [
     },
   },
 ];
+
+// Husk services reports (#79), as `hd-services watch` prints them. The web UI
+// and control plane tracks use them as test data.
+
+const SERVICES_AT = "2026-12-12T15:04:05.000Z";
+
+export const servicesReportExamples = {
+  /** One service in each state. Only `web` declares a portal. */
+  everyState: {
+    configError: null,
+    services: [
+      {
+        name: "web",
+        state: "ready",
+        port: 5173,
+        restarts: 0,
+        message: null,
+        since: SERVICES_AT,
+        portal: { title: "App", description: "The Vite dev server" },
+      },
+      {
+        name: "api",
+        state: "starting",
+        port: 3000,
+        restarts: 1,
+        message: null,
+        since: SERVICES_AT,
+        portal: null,
+      },
+      {
+        name: "worker",
+        state: "failed",
+        port: null,
+        restarts: 10,
+        message: "The command exited with status 3.",
+        since: SERVICES_AT,
+        portal: null,
+      },
+      {
+        name: "docs",
+        state: "stopped",
+        port: 20417,
+        restarts: 0,
+        message: null,
+        since: SERVICES_AT,
+        portal: { title: "Docs" },
+      },
+      {
+        name: "db-admin",
+        state: "unhealthy",
+        port: 8080,
+        restarts: 0,
+        message: "GET /healthz returned 503 three times in a row.",
+        since: SERVICES_AT,
+        portal: null,
+      },
+    ],
+  },
+  /** The file is bad, so the tool changed no unit. */
+  configError: {
+    configError:
+      ".amp/services.yaml: services.Web: expected up to 32 lowercase letters, digits, and -",
+    services: [],
+  },
+  /** The repo declares no services. */
+  none: { configError: null, services: [] },
+} satisfies Record<string, ServicesReport>;

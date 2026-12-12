@@ -21,7 +21,13 @@ import {
   type TokenResponse,
 } from "@holographic-donkey/protocol";
 import { HostAgent } from "./agent.ts";
-import { BASE_UUID_KEY, IncusDriver, SIZE_KEY, vmName } from "./incus.ts";
+import {
+  BASE_UUID_KEY,
+  IncusDriver,
+  SIZE_KEY,
+  TEMPLATE_PROJECT_KEY,
+  vmName,
+} from "./incus.ts";
 import { backupFile, RESUME_LOG } from "./lifecycle.ts";
 
 // Runs the host agent against a real Incus host, with FakeControlPlane in
@@ -560,6 +566,29 @@ test.skipIf(!enabled)(
       expect(secondName).not.toBe(first);
       expect(await driver.templateState(first)).toBe("missing");
       expect(await driver.templateState(secondName)).toBe("current");
+
+      // templates.prune (#212) deletes the templates of a deleted project
+      // only. A spawn that copies the template at the same time succeeds,
+      // because the delete waits for the copy. A copy of the second template
+      // with another project ID plays the deleted project's template.
+      const deletedProject = crypto.randomUUID();
+      const pruned = `tpl-prune-${stamp}`;
+      made.templates.add(pruned);
+      await Bun.$`incus --project ${project} copy --instance-only -c ${TEMPLATE_PROJECT_KEY}=${deletedProject} -- ${secondName} ${pruned}`;
+      const husk2 = `${huskId}-b`;
+      const spawned = spawnFrom(husk2, pruned);
+      cp.pruneTemplates("incus-test", [deletedProject]);
+      output(await spawned);
+      for (
+        let i = 0;
+        i < 120 && (await driver.templateState(pruned)) !== "missing";
+        i++
+      ) {
+        await Bun.sleep(500);
+      }
+      expect(await driver.templateState(pruned)).toBe("missing");
+      expect(await driver.templateState(secondName)).toBe("current");
+      await driver.remove(husk2);
 
       // After the base VM is rebuilt, a spawn from an older template fails
       // with no-template and deletes it. A changed UUID plays the rebuild.

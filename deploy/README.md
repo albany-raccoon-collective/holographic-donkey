@@ -32,7 +32,7 @@ The default limits fit as many running husks as the free memory of the machine h
 
 It does these steps. Each step first checks the current state, and makes no change if the state is already correct, so you can run `install` again at any time:
 
-1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`).
+1. Installs Incus from the Zabbly packages, if it is missing. It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh). If Incus has no storage pool, it makes the pool `hd` (driver `dir`). It warns if the Incus server is older than 7.6: older versions do not give the memory that a husk's guest frees back to the host ([#156](https://github.com/ceceradio/holographic-donkey/issues/156)).
 2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks. Give `--net 10.78` if these networks are in use. It also adds a small nftables rule, so husks reach nothing on the machine itself except DHCP and DNS on their own bridge.
 3. Lets the Incus API listen on `10.77.0.1:8443`, if it does not listen yet. If UFW is active, it adds the UFW rules that the bridges need; see [UFW](#ufw).
 4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose. The husks' network device has port isolation, so husks do not reach each other.

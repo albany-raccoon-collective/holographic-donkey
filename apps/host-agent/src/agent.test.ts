@@ -638,6 +638,57 @@ test("a restore fetches a pushed branch that the template clone lacks, with the 
   expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
 });
 
+test("a restore that fails gives restore-failed and keeps the backup", async () => {
+  const host = await setupLocal();
+  const { cp, wire } = host;
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  const file = backupFile(host.backupDir, "husk-1");
+  writeFileSync(file, "not a backup\n");
+
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("the restore failed in the husk");
+  expect(readFileSync(file, "utf8")).toBe("not a backup\n");
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-2",
+    state: "failed",
+  });
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a clone that fails in a spawn with restoreFrom does not give restore-failed", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      command.includes(project.repo)
+        ? { exitCode: 128, stdout: "", stderr: "fatal: clone failed" }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    restoreFrom: "husk-0",
+  });
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: expect.stringContaining("fatal: clone failed"),
+    },
+  });
+});
+
 test("delete without keepBackup removes the backup, also for a husk that is gone", async () => {
   const host = await setupLocal();
   const { cp } = host;
@@ -1533,7 +1584,39 @@ test("a wake whose env file write fails removes the old file, or pauses or stops
     expect(remove?.command).toEqual(["rm", "-f", "--", HUSK_ENV_PATH]);
     expect(remove?.options.user).toBe("root");
     expect(driver.husks.get("husk-1")?.state).toBe(state);
+    // Only the pause job reclaims; the fallback pause stays fast.
+    expect(driver.calls.get("reclaim:husk-1")).toBe(1);
     expect(wire.invalid).toEqual([]);
+    for (const agent of agents.splice(0)) agent.stop();
+  }
+});
+
+test("a pause job reclaims the guest's memory first, and pauses also if the reclaim fails", async () => {
+  for (const fails of [false, true]) {
+    const actions: string[] = [];
+    const driver = new FakeDriver({
+      before: (action) => {
+        actions.push(action);
+        if (fails && action === "reclaim") throw new Error("drop timed out");
+      },
+    });
+    const cp = new FakeControlPlane({ tokens: projectTokens });
+    const log: string[] = [];
+    await setup({ driver, cp, log: (message) => log.push(message) });
+    await cp.sendJob("chocolate", spawn);
+    const result = await cp.sendJob("chocolate", {
+      kind: "pause",
+      huskId: "husk-1",
+    });
+    expect(result).toEqual({
+      ok: true,
+      output: { kind: "pause", huskId: "husk-1" },
+    });
+    expect(actions.slice(-2)).toEqual(["reclaim", "pause"]);
+    expect(driver.husks.get("husk-1")?.state).toBe("paused");
+    const warned = log.filter((m) => m.includes("could not reclaim"));
+    expect(warned.length).toBe(fails ? 1 : 0);
+    if (fails) expect(warned[0]).toContain("drop timed out");
     for (const agent of agents.splice(0)) agent.stop();
   }
 });

@@ -394,6 +394,13 @@ export class HostAgent {
       case "pause":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running"]);
+          // Give the guest's file cache back to the host first (#156). A
+          // failure only means the paused husk holds more memory.
+          await this.driver.reclaim(huskId).catch((error) => {
+            this.log(
+              `could not reclaim the memory of husk ${huskId} before the pause, so it pauses with its cache: ${errorMessage(error)}`,
+            );
+          });
           await this.driver.pause(huskId);
           this.setState(huskId, "paused");
           void this.sendCapacity();
@@ -528,6 +535,8 @@ export class HostAgent {
       }
       await cloneRepo(this.driver, huskId, job.project, answer.token);
       if (job.restoreFrom) {
+        // Only this step fails with restore-failed, so the control plane
+        // can retry the restore (#132). The backup file stays.
         restored = await restoreBackup(
           this.driver,
           huskId,
@@ -535,7 +544,9 @@ export class HostAgent {
           // The relay does not run yet, so a fetch in the restore needs
           // the clone's token.
           answer.token,
-        );
+        ).catch((error) => {
+          throw new JobFailure("restore-failed", errorMessage(error));
+        });
       }
       await this.writeEnv(huskId, await this.huskEnv(huskId));
       this.startRelay(huskId);

@@ -22,6 +22,7 @@ export type ErrorCode =
   | "invalid-name"
   | "reserved-name"
   | "invalid-value"
+  | "invalid-port"
   | "unauthenticated"
   | "invalid-credentials"
   | "origin-mismatch"
@@ -42,6 +43,7 @@ export type ErrorCode =
   | "project-has-threads"
   | "repo-mismatch"
   | "too-many-secrets"
+  | "portal-limit"
   | "not-blocked"
   | "unsupported-media-type"
   | "rate-limited"
@@ -54,6 +56,7 @@ const STATUS: Record<ErrorCode, number> = {
   "invalid-name": 400,
   "reserved-name": 400,
   "invalid-value": 400,
+  "invalid-port": 400,
   unauthenticated: 401,
   "invalid-credentials": 401,
   "origin-mismatch": 403,
@@ -74,6 +77,7 @@ const STATUS: Record<ErrorCode, number> = {
   "project-has-threads": 409,
   "repo-mismatch": 409,
   "too-many-secrets": 409,
+  "portal-limit": 409,
   "not-blocked": 409,
   "unsupported-media-type": 415,
   "rate-limited": 429,

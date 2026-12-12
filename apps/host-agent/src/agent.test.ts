@@ -1798,44 +1798,167 @@ test("two agent-events channels on one connection keep their data apart", async 
   expect(wire.invalid).toEqual([]);
 });
 
-test("the host agent stops sending at the credit window", async () => {
-  const { driver, runners } = runnerDriver();
+test.each(["agent-events", "portal"] as const)(
+  "the host agent stops sending at the credit window (%s)",
+  async (kind) => {
+    const { driver, runners } = runnerDriver();
+    const { cp, wire } = await setup({ driver });
+    await cp.sendJob("chocolate", spawn);
+    const channel =
+      kind === "portal"
+        ? cp.openStream("chocolate", { kind, huskId: "husk-1", port: 3000 })
+        : cp.openStream("chocolate", { kind, huskId: "husk-1" });
+    let received = 0;
+    channel.onData = (data) => {
+      received += data.length;
+    };
+    await settle();
+    wire.state.holdCredit = true;
+
+    const total = STREAM_INITIAL_WINDOW + 100_000;
+    const chunk = new Uint8Array(50_000);
+    for (let sent = 0; sent < total; sent += chunk.length) {
+      runners[0]?.emit(chunk.subarray(0, Math.min(chunk.length, total - sent)));
+    }
+    await settle();
+    const streamBytes = () =>
+      wire.state.framesFromHost
+        .filter((f): f is Uint8Array => f instanceof Uint8Array)
+        .reduce((sum, f) => sum + decodeStreamFrame(f).payload.length, 0);
+    expect(streamBytes()).toBe(STREAM_INITIAL_WINDOW);
+    expect(received).toBe(STREAM_INITIAL_WINDOW);
+    // It also stops reading from the runner, so the runner waits too.
+    expect(runners[0]?.unread).toBeGreaterThan(0);
+
+    wire.releaseCredit();
+    await settle();
+    expect(received).toBe(total);
+    expect(runners[0]?.unread).toBe(0);
+    expect(wire.invalid).toEqual([]);
+  },
+);
+
+/**
+ * A driver whose portal connections run the real husk/connect.mjs on this
+ * machine, so a local server plays the server in the husk.
+ */
+function portalDriver() {
+  return new FakeDriver({
+    open: (huskId, command) => {
+      const tcp = command.indexOf("--tcp");
+      if (tcp < 0) return new FakeProcess(huskId, command);
+      return spawnProcess([
+        process.execPath,
+        join(HUSK_DIR, "connect.mjs"),
+        ...command.slice(tcp),
+      ]);
+    },
+  });
+}
+
+/** Sends one HTTP/1.1 request on a portal channel and reads until it closes. */
+async function portalRequest(
+  cp: FakeControlPlane,
+  huskId: string,
+  port: number,
+): Promise<{ response: string; reason?: string }> {
+  const channel = cp.openStream("chocolate", { kind: "portal", huskId, port });
+  let response = "";
+  const text = new TextDecoder();
+  channel.onData = (data) => {
+    response += text.decode(data, { stream: true });
+  };
+  const reason = await new Promise<string | undefined>((resolve) => {
+    channel.onClose = resolve;
+  });
+  return { response, reason };
+}
+
+/** A port on which nothing listens now. */
+function freePort(): number {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(),
+  });
+  const { port } = server;
+  server.stop(true);
+  if (port === undefined) throw new Error("no port");
+  return port;
+}
+
+test("a portal channel carries HTTP to a server in the husk on 127.0.0.1 or ::1, as husk", async () => {
+  const servers = [
+    Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) => new Response(`v4 ${new URL(request.url).pathname}`),
+    }),
+    Bun.serve({
+      hostname: "::1",
+      port: 0,
+      fetch: (request) => new Response(`v6 ${new URL(request.url).pathname}`),
+    }),
+  ];
+  try {
+    const driver = portalDriver();
+    const { cp, wire } = await setup({ driver });
+    await cp.sendJob("chocolate", spawn);
+    for (const [index, family] of ["v4", "v6"].entries()) {
+      const port = servers[index]?.port;
+      if (port === undefined) throw new Error("no port");
+      const channel = cp.openStream("chocolate", {
+        kind: "portal",
+        huskId: "husk-1",
+        port,
+      });
+      let response = "";
+      channel.onData = (data) => {
+        response += new TextDecoder().decode(data);
+      };
+      const reason = new Promise<string | undefined>((resolve) => {
+        channel.onClose = resolve;
+      });
+      channel.write(
+        new TextEncoder().encode(
+          `GET /hello HTTP/1.1\r\nHost: portal.local\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      expect(await reason).toBe(
+        `The server on port ${port} in husk husk-1 closed the connection.`,
+      );
+      expect(response).toStartWith("HTTP/1.1 200");
+      expect(response).toEndWith(`\r\n\r\n${family} /hello`);
+    }
+    // Code in the husk listens on the port, so the connection runs as husk.
+    expect(driver.processUsers).toEqual(["root", "husk", "husk"]);
+    expect(wire.invalid).toEqual([]);
+  } finally {
+    for (const server of servers) server.stop(true);
+  }
+});
+
+test("a portal channel to a port where nothing listens, or to a husk that is not running, closes with a reason", async () => {
+  const driver = portalDriver();
   const { cp, wire } = await setup({ driver });
   await cp.sendJob("chocolate", spawn);
-  const channel = cp.openStream("chocolate", {
-    kind: "agent-events",
-    huskId: "husk-1",
+  const port = freePort();
+  const nothing = await portalRequest(cp, "husk-1", port);
+  expect(nothing).toEqual({
+    response: "",
+    reason: `Nothing listens on port ${port} in husk husk-1.`,
   });
-  let received = 0;
-  channel.onData = (data) => {
-    received += data.length;
-  };
-  await settle();
-  wire.state.holdCredit = true;
 
-  const total = STREAM_INITIAL_WINDOW + 100_000;
-  const chunk = new Uint8Array(50_000);
-  for (let sent = 0; sent < total; sent += chunk.length) {
-    runners[0]?.emit(chunk.subarray(0, Math.min(chunk.length, total - sent)));
-  }
-  await settle();
-  const streamBytes = () =>
-    wire.state.framesFromHost
-      .filter((f): f is Uint8Array => f instanceof Uint8Array)
-      .reduce((sum, f) => sum + decodeStreamFrame(f).payload.length, 0);
-  expect(streamBytes()).toBe(STREAM_INITIAL_WINDOW);
-  expect(received).toBe(STREAM_INITIAL_WINDOW);
-  // It also stops reading from the runner, so the runner waits too.
-  expect(runners[0]?.unread).toBeGreaterThan(0);
-
-  wire.releaseCredit();
-  await settle();
-  expect(received).toBe(total);
-  expect(runners[0]?.unread).toBe(0);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const opened = driver.processes.length;
+  const paused = await portalRequest(cp, "husk-1", port);
+  expect(paused.reason).toBe("husk husk-1 is not running");
+  // The host agent starts no process for a husk that is not running.
+  expect(driver.processes.length).toBe(opened);
   expect(wire.invalid).toEqual([]);
 });
 
-test("terminal and portal channels close as not supported, and a reused ID is refused", async () => {
+test("terminal channels close as not supported, and a reused ID is refused", async () => {
   const { cp, wire } = await setup();
   await cp.sendJob("chocolate", spawn);
   const reasons: (string | undefined)[] = [];
@@ -1847,14 +1970,8 @@ test("terminal and portal channels close as not supported, and a reused ID is re
     rows: 24,
   });
   terminal.onClose = (reason) => reasons.push(reason);
-  const portal = cp.openStream("chocolate", {
-    kind: "portal",
-    huskId: "husk-1",
-    port: 3000,
-  });
-  portal.onClose = (reason) => reasons.push(reason);
   await settle();
-  expect(reasons).toEqual([NOT_SUPPORTED_REASON, NOT_SUPPORTED_REASON]);
+  expect(reasons).toEqual([NOT_SUPPORTED_REASON]);
 
   // FakeControlPlane never reuses an ID, so send the open by hand.
   const before = wire.state.framesFromHost.length;

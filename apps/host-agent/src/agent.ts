@@ -61,7 +61,9 @@ export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
 /** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
 const BUILD_LOCK = "build:";
 export const NOT_SUPPORTED_REASON =
-  "This host agent does not serve terminal and portal channels until phase 3.";
+  "This host agent does not serve terminal channels yet.";
+/** `husk/connect.mjs --tcp` exits with this code when nothing listens on the port. */
+export const NOTHING_LISTENS_EXIT_CODE = 2;
 
 type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
@@ -819,32 +821,65 @@ export class HostAgent {
         this.channels.delete(channelId);
     };
     channel.onClose = forget;
-    if (open.kind !== "agent-events") {
+    if (open.kind === "terminal") {
       channel.close(NOT_SUPPORTED_REASON);
       return;
     }
-    if (this.husks.get(open.huskId) !== "running") {
-      channel.close(`husk ${open.huskId} is not running`);
+    const { huskId } = open;
+    if (this.husks.get(huskId) !== "running") {
+      channel.close(`husk ${huskId} is not running`);
       return;
     }
-    this.serveAgentEvents(open.huskId, channel, forget);
+    if (open.kind === "agent-events") {
+      // The runner socket belongs to hd-runner, so connect as root.
+      const runner = this.driver.open(
+        huskId,
+        [
+          "node",
+          HUSK_FILES.connect,
+          this.options.runnerSocket ?? RUNNER_SOCKET,
+        ],
+        "root",
+      );
+      this.serveProcess(channel, forget, runner, {
+        name: `the agent runner in husk ${huskId}`,
+        closeReason: () => "The agent runner closed the connection.",
+      });
+      return;
+    }
+    // A portal reaches code that the husk runs, so connect as husk.
+    const { port } = open;
+    const connection = this.driver.open(
+      huskId,
+      ["node", HUSK_FILES.connect, "--tcp", String(port)],
+      "husk",
+    );
+    this.serveProcess(channel, forget, connection, {
+      name: `port ${port} in husk ${huskId}`,
+      closeReason: (exitCode) =>
+        exitCode === NOTHING_LISTENS_EXIT_CODE
+          ? `Nothing listens on port ${port} in husk ${huskId}.`
+          : `The server on port ${port} in husk ${huskId} closed the connection.`,
+    });
   }
 
-  /** Joins a channel to one connection to the agent runner's socket in the husk. */
-  private serveAgentEvents(
-    huskId: string,
+  /**
+   * Joins a channel to a `connect.mjs` process in a husk, byte for byte.
+   * Data from the channel gets credit back only once it reaches the process,
+   * and the process's output is read only as fast as the channel's credit
+   * allows. When the process ends, the channel closes with
+   * `closeReason(exitCode)`; when the channel closes, the process is killed.
+   */
+  private serveProcess(
     channel: StreamChannel,
     forget: () => void,
+    child: HuskProcess,
+    what: { name: string; closeReason: (exitCode: number) => string },
   ): void {
-    const runner = this.driver.open(
-      huskId,
-      ["node", HUSK_FILES.connect, this.options.runnerSocket ?? RUNNER_SOCKET],
-      "root",
-    );
     const closed = new Promise<void>((resolve) => {
       channel.onClose = () => {
         forget();
-        runner.kill();
+        child.kill();
         resolve();
       };
     });
@@ -853,7 +888,7 @@ export class HostAgent {
     channel.onData = (data) => {
       writes = writes.then(async () => {
         try {
-          await runner.write(data);
+          await child.write(data);
         } catch {
           return;
         }
@@ -862,13 +897,13 @@ export class HostAgent {
     };
 
     void (async () => {
-      const reader = runner.stdout.getReader();
+      const reader = child.stdout.getReader();
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done || channel.closed) break;
           channel.write(value);
-          // Stop reading at the credit window, so the runner waits too.
+          // Stop reading at the credit window, so the process waits too.
           if (channel.bufferedBytes > 0) {
             await Promise.race([
               new Promise<void>((resolve) => {
@@ -879,12 +914,12 @@ export class HostAgent {
           }
         }
       } catch (error) {
-        this.log(
-          `reading the agent runner in husk ${huskId}: ${errorMessage(error)}`,
-        );
+        this.log(`reading ${what.name}: ${errorMessage(error)}`);
       }
       if (channel.closed) return;
-      const reason = "The agent runner closed the connection.";
+      const exitCode = await Promise.race([child.exited, closed]);
+      if (channel.closed) return;
+      const reason = what.closeReason(exitCode ?? -1);
       if (channel.bufferedBytes === 0) channel.close(reason);
       else channel.onDrain = () => channel.close(reason);
     })();

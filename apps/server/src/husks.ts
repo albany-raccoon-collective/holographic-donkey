@@ -17,7 +17,7 @@ import type { Logger } from "./log.ts";
 // a queued or running turn. Each action runs under the thread's lock, so it
 // never runs at the same time as the thread's turn pump.
 
-const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 /** An eviction that got no `capacity` report in this time stops blocking the next one. */
 const EVICTION_SETTLE_MS = 60 * 1000;
 
@@ -116,6 +116,22 @@ export class Husks {
   async ensureAwake(
     threadId: string,
   ): Promise<{ huskId: string; hostId: string } | undefined> {
+    const awake = await this.whenAwake(threadId, (target) => target);
+    return awake && "value" in awake ? awake.value : undefined;
+  }
+
+  /**
+   * Touches the thread's husk, wakes it if it is paused or stopped, and
+   * then calls `use` with the running husk, all under the thread's lock.
+   * A pause, stop, or delete of the husk takes the same lock, so `use` never
+   * runs while one of them runs. Returns `use`'s value, the outcome of a
+   * wake that did not end with a running husk, or undefined if the thread
+   * has no husk that can wake.
+   */
+  async whenAwake<T>(
+    threadId: string,
+    use: (target: { huskId: string; hostId: string }) => T,
+  ): Promise<{ value: T } | { wake: WakeOutcome } | undefined> {
     await this.touch(threadId);
     return this.deps.lock(threadId, async () => {
       const husk = await one(
@@ -129,10 +145,13 @@ export class Husks {
         huskId: husk.id as string,
         hostId: husk.host_id as string,
       };
-      if (husk.state === "running") return target;
-      if (husk.state !== "paused" && husk.state !== "stopped") return undefined;
-      const outcome = await this.wake(target.huskId, target.hostId, threadId);
-      return outcome === "running" ? target : undefined;
+      if (husk.state === "paused" || husk.state === "stopped") {
+        const outcome = await this.wake(target.huskId, target.hostId, threadId);
+        if (outcome !== "running") return { wake: outcome };
+      } else if (husk.state !== "running") {
+        return undefined;
+      }
+      return { value: use(target) };
     });
   }
 
@@ -155,7 +174,13 @@ export class Husks {
       { kind: "wake", huskId },
     );
     if (result === "timeout") return "timeout";
-    if (!result.ok) {
+    // A husk that already runs needs no wake, as when another wake for it
+    // finished first. The host agent names the state in the message.
+    const running =
+      !result.ok &&
+      result.error.code === "invalid-state" &&
+      result.error.message.endsWith(" is running");
+    if (!result.ok && !running) {
       if (result.error.code === "no-capacity") {
         await this.evict([hostId], threadId);
         return "no-room";

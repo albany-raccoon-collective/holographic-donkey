@@ -261,7 +261,9 @@ test("a paused husk stops, a stopped one is deleted with its backup kept, and th
     fake.jobs.find((job) => job.kind === "spawn" && job.huskId === second),
   ).toMatchObject({ restoreFrom: first });
   expect((await threadOf(alice, threadId)).husk.restored).toBe(true);
-  // The restored husk has the session files, so the turn resumes it.
+  // The restored husk has the session files, so the turn resumes it. The
+  // turn.start comes on the host socket after the turn shows running.
+  await until(() => fake.resumed.length === 2);
   expect(fake.resumed).toEqual([null, "session-abc"]);
 });
 
@@ -296,6 +298,7 @@ test("a spawn that does not restore the backup clears the Claude Code session, a
   expect((await threadOf(alice, threadId)).husk.restored).toBe(false);
   // The session ID was cleared before the turn started, so the turn starts
   // a new session. (Its init event then records the new one.)
+  await until(() => fake.resumed.length === 2);
   expect(fake.resumed).toEqual([null, null]);
 });
 
@@ -600,6 +603,7 @@ test("a failed spawn does not hide the thread's backup from the next spawn", asy
   expect(spawns[1]).toMatchObject({ restoreFrom: first });
   expect(spawns[2]).toMatchObject({ restoreFrom: first });
   expect((await threadOf(alice, threadId)).husk.restored).toBe(true);
+  await until(() => fake.resumed.length === 2);
   expect(fake.resumed).toEqual([null, "session-abc"]);
 });
 

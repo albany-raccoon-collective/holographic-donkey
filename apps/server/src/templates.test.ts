@@ -690,8 +690,10 @@ describe("secrets for setup", () => {
     await readyTemplate(h, projectId, "host-2", "tpl-2");
 
     await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
-    expect(builds(one.agent)).toHaveLength(1);
-    expect(builds(two.agent)).toHaveLength(1);
+    // The build jobs come on the host sockets, after the HTTP reply.
+    await until(
+      () => builds(one.agent).length === 1 && builds(two.agent).length === 1,
+    );
     expect(builds(none.agent)).toHaveLength(0);
     for (const agent of [one.agent, two.agent]) {
       expect(await job(builds(agent)[0] as string)).toMatchObject({
@@ -788,7 +790,8 @@ describe("secrets for setup", () => {
     });
     await readyTemplate(h, projectId, "host-1", "tpl-old");
     await putProject(alice, projectId, "TOKEN", "probe97-first-not-real");
-    expect(builds(host.agent)).toHaveLength(1);
+    // The build job comes on the host socket, after the HTTP reply.
+    await until(() => builds(host.agent).length === 1);
     const first = builds(host.agent)[0] as string;
     expect((await host.agent.requestEnv(first)).ok).toBe(true);
 

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { button, render, setupDom, step } from "../test-dom.tsx";
 import {
+  MAX_FRAME_BYTES,
   RESIZE_INTERVAL_MS,
   TerminalSocket,
   type TerminalStatus,
@@ -70,6 +71,16 @@ describe("terminalUrl", () => {
       terminalUrl({ protocol: "http:", host: "localhost:5173" }, "t-1", 80, 24),
     ).toBe("ws://localhost:5173/api/threads/t-1/terminal?cols=80&rows=24");
   });
+
+  test("clamps cols to 1-1000 and rows to 1-500", () => {
+    const at = { protocol: "http:", host: "h" };
+    expect(terminalUrl(at, "t", 1500, 700)).toBe(
+      "ws://h/api/threads/t/terminal?cols=1000&rows=500",
+    );
+    expect(terminalUrl(at, "t", 0, -3)).toBe(
+      "ws://h/api/threads/t/terminal?cols=1&rows=1",
+    );
+  });
 });
 
 describe("TerminalSocket", () => {
@@ -81,6 +92,44 @@ describe("TerminalSocket", () => {
     expect(fake.sent).toEqual([new TextEncoder().encode("ls\r")]);
     fake.onmessage?.({ data: new Uint8Array([104, 105]).buffer });
     expect(data).toEqual([new Uint8Array([104, 105])]);
+  });
+
+  test("a paste larger than 64 KiB goes in frames of 64 KiB or less, in order", () => {
+    const { socket, fake } = open();
+    fake.onopen?.();
+    // 70,000 characters, with a 3-byte character so a frame edge can cut it.
+    const paste = `${"abcdefghij".repeat(6999)}€${"x".repeat(9)}`;
+    socket.send(paste);
+    const frames = fake.sent as Uint8Array[];
+    expect(frames.length).toBe(2);
+    for (const frame of frames) {
+      expect(frame.byteLength).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+    }
+    const joined = new Uint8Array(frames.reduce((n, f) => n + f.length, 0));
+    let at = 0;
+    for (const frame of frames) {
+      joined.set(frame, at);
+      at += frame.length;
+    }
+    expect(joined).toEqual(new TextEncoder().encode(paste));
+  });
+
+  test("onBinary data goes as one byte for each character", () => {
+    const { socket, fake } = open();
+    fake.onopen?.();
+    // An X10 mouse report for column 200: the bytes 0x80-0xFF stay one byte.
+    socket.sendBinary("\x1b[M \xe8\x8a");
+    expect(fake.sent).toEqual([
+      new Uint8Array([0x1b, 0x5b, 0x4d, 0x20, 0xe8, 0x8a]),
+    ]);
+  });
+
+  test("the status stays connecting after the socket opens, until ready", () => {
+    const { fake, statuses } = open();
+    fake.onopen?.();
+    expect(statuses).toEqual([{ kind: "connecting" }]);
+    fake.onmessage?.({ data: '{"type":"ready"}' });
+    expect(statuses).toEqual([{ kind: "connecting" }, { kind: "connected" }]);
   });
 
   test("a resize sends one frame per change, at most one in each 100 ms", async () => {
@@ -109,6 +158,14 @@ describe("TerminalSocket", () => {
     await sleep(RESIZE_INTERVAL_MS);
     socket.resize(100, 30);
     expect(fake.resizes()).toHaveLength(3);
+    // A size out of the limits is clamped.
+    await sleep(RESIZE_INTERVAL_MS);
+    socket.resize(1200, 600);
+    expect(fake.resizes().at(-1)).toEqual({
+      type: "resize",
+      cols: 1000,
+      rows: 500,
+    });
   });
 
   test("a resize that waits is not sent after the socket closed", async () => {
@@ -132,7 +189,6 @@ describe("TerminalSocket", () => {
     fake.onmessage?.({ data: '{"type":"ready"}' });
     expect(statuses).toEqual([
       { kind: "connecting" },
-      { kind: "connected" },
       { kind: "waiting", text: "Starting a husk now…" },
       {
         kind: "waiting",

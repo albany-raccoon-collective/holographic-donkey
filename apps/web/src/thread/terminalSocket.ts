@@ -12,6 +12,18 @@ export type TerminalStatus =
 
 /** The least time between two resize frames. */
 export const RESIZE_INTERVAL_MS = 100;
+/** The largest binary frame the server accepts. A larger one closes with 1008. */
+export const MAX_FRAME_BYTES = 64 * 1024;
+
+/** Keeps a size in the limits of the server: cols 1-1000, rows 1-500. */
+export function clampSize(
+  cols: number,
+  rows: number,
+): { cols: number; rows: number } {
+  const clamp = (n: number, max: number) =>
+    Math.min(Math.max(Math.floor(n) || 1, 1), max);
+  return { cols: clamp(cols, 1000), rows: clamp(rows, 500) };
+}
 
 export function terminalUrl(
   location: { protocol: string; host: string },
@@ -20,7 +32,8 @@ export function terminalUrl(
   rows: number,
 ): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${scheme}//${location.host}/api/threads/${encodeURIComponent(threadId)}/terminal?cols=${cols}&rows=${rows}`;
+  const size = clampSize(cols, rows);
+  return `${scheme}//${location.host}/api/threads/${encodeURIComponent(threadId)}/terminal?cols=${size.cols}&rows=${size.rows}`;
 }
 
 const waitTexts: Record<string, string> = {
@@ -96,14 +109,15 @@ export class TerminalSocket {
       onStatus: (status: TerminalStatus) => void;
     },
   ) {
-    this.sentSize = { ...size };
-    this.wantedSize = { ...size };
+    this.sentSize = clampSize(size.cols, size.rows);
+    this.wantedSize = this.sentSize;
     this.socket = new WebSocket(url);
     this.socket.binaryType = "arraybuffer";
     handlers.onStatus({ kind: "connecting" });
+    // The status stays "connecting" until the server sends `waiting` or
+    // `ready`. Terminal bytes come only after `ready`.
     this.socket.onopen = () => {
       this.opened = true;
-      handlers.onStatus({ kind: "connected" });
       this.flushResize();
     };
     this.socket.onmessage = (event: MessageEvent) => {
@@ -129,10 +143,24 @@ export class TerminalSocket {
     };
   }
 
-  /** Sends what the user typed, as a binary frame. */
+  /** Sends what the user typed (xterm.js `onData`), as UTF-8. */
   send(data: string) {
-    if (this.opened && !this.stopped) {
-      this.socket.send(this.encoder.encode(data));
+    this.sendBytes(this.encoder.encode(data));
+  }
+
+  /**
+   * Sends a binary string from xterm.js `onBinary`, such as an X10 mouse
+   * report: each character is one byte, so 0x80-0xFF stay one byte.
+   */
+  sendBinary(data: string) {
+    this.sendBytes(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff));
+  }
+
+  /** Sends bytes in binary frames of MAX_FRAME_BYTES or less, in order. */
+  private sendBytes(bytes: Uint8Array) {
+    if (!this.opened || this.stopped) return;
+    for (let at = 0; at < bytes.length; at += MAX_FRAME_BYTES) {
+      this.socket.send(bytes.subarray(at, at + MAX_FRAME_BYTES));
     }
   }
 
@@ -142,7 +170,7 @@ export class TerminalSocket {
    * already has.
    */
   resize(cols: number, rows: number) {
-    this.wantedSize = { cols, rows };
+    this.wantedSize = clampSize(cols, rows);
     this.flushResize();
   }
 

@@ -68,7 +68,8 @@ function TerminalView({
     });
     const fit = new FitAddon();
     terminal.loadAddon(fit);
-    terminal.open(element);
+    // Load the WebGL addon before open(): then xterm.js never makes the DOM
+    // renderer, and its <style> elements, which the CSP blocks.
     try {
       const webgl = new WebglAddon();
       webgl.onContextLoss(() => onWebglLost(true));
@@ -78,9 +79,17 @@ function TerminalView({
       onWebglLost(true);
       return;
     }
+    terminal.open(element);
+    // If the WebGL renderer fails in open(), xterm.js catches the error and
+    // uses the DOM renderer, which draws an empty box under the CSP.
+    if (element.querySelector(".xterm-rows")) {
+      terminal.dispose();
+      onWebglLost(true);
+      return;
+    }
     fit.fit();
     terminal.onData((data) => socket.current?.send(data));
-    terminal.onBinary((data) => socket.current?.send(data));
+    terminal.onBinary((data) => socket.current?.sendBinary(data));
     terminal.onResize(({ cols, rows }) => socket.current?.resize(cols, rows));
     const observer = new ResizeObserver(() => fit.fit());
     observer.observe(element);

@@ -6,7 +6,7 @@ Owned by the **web UI** track (`track:web`). See [PLAN.md](../../PLAN.md#phase-2
 
 ## Run it
 
-`bun run dev` in this directory builds the UI and serves it on port 5173 with an in-memory fake of the [browser API spec](https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574320717). The server sends the spec's strict Content-Security-Policy, so an inline script or inline style fails here too. Like the real server, the fake accepts requests that change data only from `WEB_ORIGIN`, which defaults to `http://localhost:5173`. Set it to the URL in the browser when a proxy is in front of the server.
+`bun run dev` in this directory builds the UI and serves it on port 5173 with an in-memory fake of the [browser API spec](https://github.com/albany-raccoon-collective/holographic-donkey/issues/24#issuecomment-7574320717). The server sends the spec's strict Content-Security-Policy, so an inline script or inline style fails here too. Like the real server, the fake accepts requests that change data only from `WEB_ORIGIN`, which defaults to `http://localhost:5173`. Set it to the URL in the browser when a proxy is in front of the server.
 
 The fake has three accounts, each with the password `periwinkle-notes-2026`:
 

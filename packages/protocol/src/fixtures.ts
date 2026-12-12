@@ -2,7 +2,7 @@ import type { AgentEvent } from "./agent-events.ts";
 import type { ServicesReport } from "./host-protocol.ts";
 
 // Claude Code 2.1.337 stream-json events from the spike #3 results comment
-// (https://github.com/ceceradio/holographic-donkey/issues/3#issuecomment-7572670134),
+// (https://github.com/albany-raccoon-collective/holographic-donkey/issues/3#issuecomment-7572670134),
 // copied field for field, including the comment's trimming: long strings are
 // cut with "…", and some objects stand in "…" for fields it left out.
 

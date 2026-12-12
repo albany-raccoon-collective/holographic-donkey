@@ -11,7 +11,7 @@ import type {
 } from "@simplewebauthn/browser";
 
 // Types and a client for the browser ↔ thread server API spec on #24
-// (https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574320717).
+// (https://github.com/albany-raccoon-collective/holographic-donkey/issues/24#issuecomment-7574320717).
 //
 // The client keeps the CSRF token in memory only. It never reads cookies and
 // never puts a token in browser storage: the session lives in the server's

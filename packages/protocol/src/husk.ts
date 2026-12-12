@@ -3,7 +3,7 @@ import { TokenRequestSchema, TokenResponseSchema } from "./host-protocol.ts";
 
 // The interfaces inside a husk between the host track and the agent track,
 // as #25 proposed them
-// (https://github.com/ceceradio/holographic-donkey/issues/25#issuecomment-7574248226).
+// (https://github.com/albany-raccoon-collective/holographic-donkey/issues/25#issuecomment-7574248226).
 
 /**
  * The token relay's Unix socket in each husk. The host agent serves it; the

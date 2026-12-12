@@ -10,7 +10,9 @@
 # by root.
 #
 # The first control install needs HD_WEB_HOST, such as hd-chocolate.local.
-# Later runs take it from server.env. The first host install needs HD_HOST_ID.
+# Later runs take it from server.env. HD_PORTAL_DOMAIN sets the portal domain
+# (#78); apply_portals in lib.sh says how. The first host install needs
+# HD_HOST_ID.
 # HD_BRANCH is the branch to follow (default: main).
 #
 # The same command updates: it refuses to move to an older commit, dumps the
@@ -118,8 +120,11 @@ if [[ $role == control ]]; then
   else
     : "${HD_WEB_HOST:?Set HD_WEB_HOST for the first install}"
     DB_PASSWORD=$(openssl rand -hex 24)
+    # apply_portals below sets the real portal values.
+    HD_PORTAL_DOMAIN_FIRST=$PORTALS_OFF HD_PORTAL_LISTEN=$PORTAL_LISTEN HD_INTERNAL_LISTEN=$INTERNAL_LISTEN
     umask 077
-    render "$deploy/server.env.example" DB_PASSWORD HD_WEB_HOST >"$etc/server.env"
+    render "$deploy/server.env.example" DB_PASSWORD HD_WEB_HOST HD_PORTAL_DOMAIN_FIRST \
+      HD_PORTAL_LISTEN HD_INTERNAL_LISTEN >"$etc/server.env"
     umask 022
     # The password goes on stdin, so it is not in the process list.
     runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 \
@@ -160,7 +165,9 @@ if [[ $role == control ]]; then
   hd migrate
 
   step "Caddy"
-  render "$deploy/Caddyfile" HD_WEB_HOST >/etc/caddy/Caddyfile
+  # The portal settings in server.env and the Caddyfile. The restart below
+  # gives them to hd-server.
+  apply_portals "$deploy" "$app" "$etc" "$HD_WEB_HOST" "${HD_PORTAL_DOMAIN:-}" | sed 's/^changed: //'
   caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
   systemctl enable caddy
   systemctl reload-or-restart caddy

@@ -28,6 +28,8 @@ key_keep=/var/backups/holographic-donkey-key
 image=images:ubuntu/24.04
 meminfo=/proc/meminfo
 control_internal_name=hd-control.internal
+portal_names_device=hd-portal-names
+portal_names_dir=/run/holographic-donkey
 # shellcheck source=auto-update.sh
 . "$deploy/auto-update.sh"
 
@@ -57,6 +59,12 @@ Options:
                          from. Default: main. HD_REPO_URL sets the repo.
   --web-host <name>      install: the web UI's host name.
                          Default: hd-<this host's name>.local.
+  --portal-domain <domain>
+                         install: the domain of the portals, for DNS mode with
+                         a wildcard record, such as husks.example.lan. local
+                         is mDNS mode. Default: local if the web host ends in
+                         .local, else no portals. add-host: the domain of the
+                         control plane, for the husk template.
   --lan-address <ip>     This machine's LAN address. Default: the address of
                          the default route.
   --lan-subnet <cidr>    The LAN that may reach the web UI (and port 8443 with
@@ -180,6 +188,13 @@ ensure_device() {
       change "$noun $name ($project): $device.$key=$value"
     fi
   done
+}
+
+# True if the device <project>/<instance>/<device> exists.
+device_exists() {
+  local project instance device
+  IFS=/ read -r project instance device <<<"$1"
+  exists --project "$project" config device get "$instance" "$device" type
 }
 
 in_ctl() { incus exec --project hd hd-control -- "$@"; }
@@ -490,12 +505,51 @@ proxy_device() {
     listen="tcp:$lan_address:$port" connect="tcp:$control_ip:$port" nat=true
 }
 
+# In mDNS portal mode, hd-portal-mdns on this machine reads the portal names
+# from the server's internal listener through this Unix socket. Only root
+# can open it, and it connects only to the internal listener, which Caddy
+# does not serve. The directory is in /run, so a tmpfiles.d entry makes it
+# again at each boot, before Incus starts hd-control.
+ensure_portal_names_device() {
+  local record="device hd/hd-control/$portal_names_device"
+  if [[ $portal_domain != local ]]; then
+    if ours "$record"; then
+      if exists --project hd config device get hd-control "$portal_names_device" type; then
+        incus --project hd config device remove hd-control "$portal_names_device" >/dev/null
+      fi
+      unmade "$record"
+      change "hd-control: removed device $portal_names_device"
+    fi
+    drop_file /etc/tmpfiles.d/holographic-donkey.conf
+    if ours "dir $portal_names_dir"; then
+      rm -rf "$portal_names_dir"
+      unmade "dir $portal_names_dir"
+    fi
+    return
+  fi
+  local tmp
+  tmp=$(mktemp)
+  printf 'd %s 0700 root root -\n' "$portal_names_dir" >"$tmp"
+  put_file "$tmp" /etc/tmpfiles.d/holographic-donkey.conf 0644
+  rm -f "$tmp"
+  made "dir $portal_names_dir"
+  if [[ ! -d $portal_names_dir ]]; then
+    systemd-tmpfiles --create /etc/tmpfiles.d/holographic-donkey.conf
+    change "directory $portal_names_dir"
+  fi
+  made "$record"
+  ensure_device hd config hd-control "$portal_names_device" proxy \
+    listen="unix:$portal_names_dir/portal-names.sock" connect="tcp:$INTERNAL_LISTEN" \
+    bind=host uid=0 gid=0 mode=0600
+}
+
 ensure_containers() {
   step "Containers"
   if [[ $role == control ]]; then
     ensure_container hd-control "$net.0.10" 2 6GiB
     proxy_device hd-web 443
     if [[ $remote_hosts == 1 ]]; then proxy_device hd-husk 8443; fi
+    ensure_portal_names_device
   fi
   ensure_container hd-host "$net.0.11" 1 1GiB
 }
@@ -516,7 +570,8 @@ install_app() {
 
 ensure_control() {
   step "Control plane in hd-control"
-  install_app hd-control control HD_WEB_HOST="$web_host" HD_REPO_URL="$repo_url" HD_BRANCH="$branch"
+  install_app hd-control control HD_WEB_HOST="$web_host" HD_PORTAL_DOMAIN="$portal_domain" \
+    HD_REPO_URL="$repo_url" HD_BRANCH="$branch"
   local root=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
   wait_for 30 in_ctl test -f "$root" || die "Caddy made no root certificate."
   local tmp
@@ -527,6 +582,37 @@ ensure_control() {
     change "Caddy root certificate in $state_dir/caddy-root.crt"
   fi
   rm -f "$tmp"
+  ensure_portals_control
+}
+
+# The portal settings in server.env and the Caddyfile of hd-control, with
+# apply_portals in lib.sh. install.sh runs the same function on each install
+# and update. This step applies a new --portal-domain to an install that
+# exists. It pushes lib.sh and the Caddyfile of this clone to a temporary
+# directory, so the deploy/ files of the installed commit stay as they are.
+ensure_portals_control() {
+  local tmp=/run/hd-setup-portals out line restart=0
+  in_ctl rm -rf "$tmp"
+  in_ctl install -d -m 0700 "$tmp"
+  incus file push --project hd "$deploy/lib.sh" "$deploy/Caddyfile" "hd-control$tmp/" >/dev/null
+  # shellcheck disable=SC2016 # the arguments expand in hd-control
+  out=$(in_ctl bash -c '. "$1/lib.sh" && apply_portals "$@"' _ "$tmp" /opt/holographic-donkey/app \
+    /etc/holographic-donkey "$web_host" "$portal_domain") || die "the portal settings in hd-control failed: $out"
+  in_ctl rm -rf "$tmp"
+  while IFS= read -r line; do
+    if [[ $line == "changed: "* ]]; then
+      change "hd-control: ${line#changed: }"
+      restart=1
+    elif [[ -n $line ]]; then
+      say "$line"
+    fi
+  done <<<"$out"
+  if ((restart)); then
+    in_ctl caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 ||
+      die "the Caddyfile in hd-control is not valid. Check it with: sudo incus exec --project hd hd-control -- caddy validate --config /etc/caddy/Caddyfile"
+    in_ctl systemctl reload-or-restart caddy
+    in_ctl systemctl restart hd-server
+  fi
 }
 
 ensure_host_agent() {
@@ -605,6 +691,22 @@ EOF
     in_host systemctl restart hd-host-agent
     change "started hd-host-agent"
   fi
+
+  # build-husk-base.sh gives this to husk/build-base.sh, so Vite in a husk
+  # accepts the portal names (#78, D9).
+  if in_host bash -c "$(declare -f env_set); env_set \"\$@\"" _ "$etc/host-agent.env" \
+    HD_PORTAL_HOST_SUFFIX="$(portal_host_suffix)"; then
+    change "hd-host: HD_PORTAL_HOST_SUFFIX=$(portal_host_suffix)"
+  fi
+}
+
+# The host name suffix of the portals: .local, .<domain>, or nothing.
+portal_host_suffix() {
+  case "$portal_domain" in
+  local) printf .local ;;
+  "$PORTALS_OFF") ;;
+  *) printf '.%s' "$portal_domain" ;;
+  esac
 }
 
 # Writes the host token from stdin to hd-host, mode 600, owner hdhost.
@@ -624,7 +726,7 @@ sync_host_file() {
 }
 
 ensure_host_services() {
-  step "Backups and name on this machine"
+  step "Backups and names on this machine"
   put_file "$deploy/backup.sh" /usr/local/sbin/hd-backup 0755
   local unit
   for unit in hd-backup.service hd-backup.timer; do
@@ -640,13 +742,9 @@ ensure_host_services() {
     change "started hd-backup.timer"
   fi
 
+  local tmp
   if [[ $web_host == *.local ]]; then
-    if ! command -v avahi-publish >/dev/null || ! systemctl is-active --quiet avahi-daemon; then
-      apt-get install -yq avahi-daemon avahi-utils
-      made "package avahi-utils"
-      change "installed Avahi"
-    fi
-    local tmp
+    ensure_avahi
     tmp=$(mktemp)
     printf 'HD_MDNS_NAME=%s\nHD_MDNS_ADDRESS=%s\n' "$web_host" "$lan_address" >"$tmp"
     put_file "$tmp" /etc/default/hd-mdns 0644
@@ -655,6 +753,63 @@ ensure_host_services() {
   else
     say "$web_host does not end in .local, so no mDNS alias. Add it to your DNS: $web_host -> $lan_address."
   fi
+}
+
+# In mDNS mode, hd-portal-mdns announces the portal names. In DNS mode, the
+# admin adds a wildcard record, which hd-setup cannot do, so it prints it.
+ensure_portals_host() {
+  step "Portals"
+  local tmp
+  case "$portal_domain" in
+  local)
+    ensure_avahi
+    local before=$changes
+    tmp=$(mktemp)
+    printf 'HD_MDNS_ADDRESS=%s\n' "$lan_address" >"$tmp"
+    put_file "$tmp" /etc/default/hd-portal-mdns 0644
+    rm -f "$tmp"
+    put_file "$deploy/hd-portal-mdns" /usr/local/sbin/hd-portal-mdns 0755
+    if ((changes > before)); then systemctl try-restart hd-portal-mdns.service 2>/dev/null || true; fi
+    put_unit hd-portal-mdns.service "$deploy/hd-portal-mdns.service"
+    say "mDNS mode: each portal is <thread id>-p<port>.local, announced at $lan_address."
+    ;;
+  *)
+    drop_unit hd-portal-mdns.service
+    drop_file /usr/local/sbin/hd-portal-mdns
+    drop_file /etc/default/hd-portal-mdns
+    if [[ $portal_domain == "$PORTALS_OFF" ]]; then
+      say "No portals. Give --portal-domain to turn them on."
+    else
+      say "DNS mode. Add this wildcard record to your LAN's DNS server, because hd-setup cannot:"
+      say "  *.$portal_domain -> $lan_address"
+    fi
+    ;;
+  esac
+}
+
+ensure_avahi() {
+  if ! command -v avahi-publish >/dev/null || ! systemctl is-active --quiet avahi-daemon; then
+    apt-get install -yq avahi-daemon avahi-utils
+    made "package avahi-utils"
+    change "installed Avahi"
+  fi
+}
+
+# Removes a unit or a file that an earlier run made and this run does not
+# want, such as hd-portal-mdns after a change from mDNS to DNS mode.
+drop_unit() {
+  ours "unit $1" || return 0
+  systemctl disable --now --quiet "$1" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$1"
+  systemctl daemon-reload
+  unmade "unit $1"
+  change "removed unit $1"
+}
+drop_file() {
+  ours "file $1" || return 0
+  rm -f "$1"
+  unmade "file $1"
+  change "removed file $1"
 }
 
 # Docker sets the iptables FORWARD policy to DROP, which stops the traffic
@@ -669,7 +824,9 @@ ensure_docker_forward() {
 
 ensure_template() {
   step "Husk template"
-  if exists --project husks info husk-base; then
+  # A template from a run with another portal suffix is built again. The
+  # build makes husk-base-next first, so running husks keep the old one.
+  if exists --project husks info husk-base && [[ $(setting TEMPLATE_PORTAL_SUFFIX) == "$(portal_host_suffix)" ]]; then
     say "husk-base exists."
     return
   fi
@@ -677,6 +834,7 @@ ensure_template() {
     die "this machine cannot run VMs (no QEMU driver in Incus), so husks cannot run here."
   fi
   in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
+  save_setting TEMPLATE_PORTAL_SUFFIX "$(portal_host_suffix)"
   change "built husk-base"
 }
 
@@ -810,6 +968,16 @@ common_settings() {
   commit=${commit:-origin/$branch}
 }
 
+# The portal domain: from --portal-domain, from an earlier run, or the
+# default $1. PORTALS_OFF in lib.sh means no portals.
+portal_settings() {
+  portal_domain=${portal_domain:-$(setting PORTAL_DOMAIN)}
+  portal_domain=${portal_domain:-$1}
+  portal_domain_ok "$portal_domain" ||
+    die "--portal-domain must be local or a lowercase domain name, such as husks.example.lan, not '$portal_domain'."
+  save_setting PORTAL_DOMAIN "$portal_domain"
+}
+
 # The repo and the branch that install, update, and auto-update use.
 repo_settings() {
   repo_url=${HD_REPO_URL:-$(setting REPO_URL)}
@@ -848,6 +1016,7 @@ cmd_install() {
   web_host=${web_host:-$(setting WEB_HOST)}
   ask web_host "Host name of the web UI" "hd-$(hostname -s).local"
   save_setting WEB_HOST "$web_host"
+  if [[ $web_host == *.local ]]; then portal_settings local; else portal_settings "$PORTALS_OFF"; fi
   [[ $remote_hosts == 1 ]] && save_setting REMOTE_HOSTS 1
   [[ $(setting REMOTE_HOSTS) == 1 ]] && remote_hosts=1
   control_ip=$net.0.10
@@ -862,6 +1031,7 @@ cmd_install() {
   ensure_control
   ensure_host_agent
   ensure_host_services
+  ensure_portals_host
   ensure_template
   summary
   local first=0
@@ -905,6 +1075,7 @@ cmd_add_host() {
   ca_file=$state_dir/caddy-root.crt
   [[ -s $ca_file ]] || die "give the control plane's Caddy root certificate with --ca-file."
   web_host=
+  portal_settings "$PORTALS_OFF"
 
   ensure_incus
   ensure_networks
@@ -974,6 +1145,8 @@ cmd_status() {
     project) exists project show "$name" && say "ok  project $name" || say "MISSING project $name" ;;
     trust) exists config trust show "$name" && say "ok  trusted certificate ${name:0:12}" || say "MISSING certificate ${name:0:12}" ;;
     instance) exists --project "${name%%/*}" info "${name#*/}" && say "ok  container ${name#*/}" || say "MISSING container ${name#*/}" ;;
+    device) device_exists "$name" && say "ok  device $name" || say "MISSING device $name" ;;
+    dir) [[ -d $name ]] && say "ok  directory $name" || say "MISSING directory $name" ;;
     unit) say "$(systemctl is-active "$name")  unit $name" ;;
     ufw) ufw_has "$name" && say "ok  UFW rule $name" || say "MISSING UFW rule $name" ;;
     esac
@@ -1030,7 +1203,7 @@ cmd_uninstall() {
   step "Remove"
   # hd-setup records an object before it makes it, so an object in the state
   # file may not exist after a kill. Skip it.
-  local kind name item packages=()
+  local kind name item instance device packages=()
   while read -r kind name; do
     case "$kind" in
     unit)
@@ -1042,6 +1215,16 @@ cmd_uninstall() {
       ;;
     file)
       if [[ -e $name ]]; then rm -f "$name" && say "  - file $name"; fi
+      ;;
+    device)
+      if device_exists "$name"; then
+        IFS=/ read -r item instance device <<<"$name"
+        incus --project "$item" config device remove "$instance" "$device" >/dev/null
+        say "  - device $name"
+      fi
+      ;;
+    dir)
+      if [[ -d $name ]]; then rm -rf "$name" && say "  - directory $name"; fi
       ;;
     instance)
       if exists --project "${name%%/*}" info "${name#*/}"; then
@@ -1129,7 +1312,7 @@ main() {
     shift
   fi
   assume_yes=0 remote_hosts=0 purge=0
-  commit='' branch='' web_host='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
+  commit='' branch='' web_host='' portal_domain='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
   projects='' husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
   approvers='' approval_env='' approval_workflow=''
   while (($#)); do
@@ -1140,6 +1323,7 @@ main() {
     --commit) commit=${2:?} && shift ;;
     --branch) branch=${2:?} && shift ;;
     --web-host) web_host=${2:?} && shift ;;
+    --portal-domain) portal_domain=${2:?} && shift ;;
     --lan-address) lan_address=${2:?} && shift ;;
     --lan-subnet) lan_subnet=${2:?} && shift ;;
     --net) net=${2:?} && shift ;;

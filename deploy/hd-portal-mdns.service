@@ -1,0 +1,19 @@
+# On the control plane's machine, in mDNS portal mode: announces each
+# registered portal name over mDNS (hd-portal-mdns explains how). hd-setup
+# writes HD_MDNS_ADDRESS in /etc/default/hd-portal-mdns.
+[Unit]
+Description=mDNS names for Holographic Donkey portals
+After=avahi-daemon.service
+Requires=avahi-daemon.service
+
+[Service]
+EnvironmentFile=/etc/default/hd-portal-mdns
+# Root, only to read the root-only socket of the proxy device. The script
+# starts avahi-publish as nobody.
+ExecStart=/usr/local/sbin/hd-portal-mdns
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

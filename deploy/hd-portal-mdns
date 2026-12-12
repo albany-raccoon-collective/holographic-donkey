@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# On the control plane's machine, in mDNS portal mode (#78, D8): announces
+# each registered portal name, such as <thread id>-p3000.local, as an alias
+# for the machine's LAN address, where the proxy device of hd-control sends
+# port 443 to Caddy.
+#
+# Every 2 seconds it reads GET /portal-names (one name on each line) from the
+# server's internal listener, through the root-only Unix socket of the proxy
+# device hd-portal-names. It starts one `avahi-publish --address` for each
+# new name, and stops the one for each name that is not in the list. If the
+# server does not answer, it keeps the names that it announces.
+#
+# hd-setup installs it as /usr/local/sbin/hd-portal-mdns, and writes
+# HD_MDNS_ADDRESS in /etc/default/hd-portal-mdns. The tests set
+# HD_PORTAL_NAMES_SOCK and HD_PORTAL_MDNS_INTERVAL.
+set -uo pipefail
+
+sock=${HD_PORTAL_NAMES_SOCK:-/run/holographic-donkey/portal-names.sock}
+interval=${HD_PORTAL_MDNS_INTERVAL:-2}
+address=${HD_MDNS_ADDRESS:?Set HD_MDNS_ADDRESS}
+# Only portal names. The list comes from the server, and a name goes to
+# avahi-publish as an argument, so the script accepts nothing else.
+name_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-p[0-9]{1,5}\.local$'
+
+# The socket is root only, so the script runs as root. avahi-publish needs no
+# privileges, so it runs as nobody, as hd-mdns.service does.
+publish=(avahi-publish --address --no-reverse)
+if ((EUID == 0)); then publish=(setpriv --reuid=nobody --regid=nogroup --clear-groups -- "${publish[@]}"); fi
+
+declare -A pids=()
+trap 'kill "${pids[@]}" 2>/dev/null; exit 0' TERM INT
+
+while true; do
+  if list=$(curl -fsS --max-time 5 --unix-socket "$sock" http://hd-control/portal-names); then
+    declare -A want=()
+    while read -r name; do
+      if [[ $name =~ $name_re ]]; then want[$name]=1; fi
+    done <<<"$list"
+    # Stop the names that are gone, and forget each avahi-publish that
+    # stopped, for example after a name conflict, so it starts again.
+    for name in "${!pids[@]}"; do
+      if [[ -z ${want[$name]:-} ]] || ! kill -0 "${pids[$name]}" 2>/dev/null; then
+        kill "${pids[$name]}" 2>/dev/null
+        unset "pids[$name]"
+        if [[ -z ${want[$name]:-} ]]; then echo "removed $name"; fi
+      fi
+    done
+    for name in "${!want[@]}"; do
+      if [[ -z ${pids[$name]:-} ]]; then
+        "${publish[@]}" "$name" "$address" &
+        pids[$name]=$!
+        echo "announced $name at $address"
+      fi
+    done
+    unset want
+  fi
+  sleep "$interval" &
+  wait $!
+done

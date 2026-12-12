@@ -108,6 +108,10 @@ beforeEach(() => {
 });
 
 async function openThread(t = thread(), turns: ApiTurn[] = []) {
+  net.answer(`GET /api/threads/${t.id}/portals`, {
+    status: 200,
+    body: { portals: [] },
+  });
   const page = await render(
     <ThreadView
       thread={t}

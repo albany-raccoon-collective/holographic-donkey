@@ -77,8 +77,11 @@ export const SERVICES_ENSURE_TIMEOUT_MS = 120_000;
 export const SERVICES_LINE_MAX_BYTES = 256 * 1024;
 /** The host agent sends at most one `husk.services` per husk in this time. */
 export const SERVICES_REPORT_INTERVAL_MS = 1000;
-/** The reason a host agent gives when it closes a husk's terminal before a `delete`. */
-export const HUSK_DELETED_TERMINAL_REASON = "The husk was deleted.";
+/**
+ * The reason a host agent gives when it closes a husk's channels for a
+ * `delete`. The protocol's `HUSK_DELETED_REASON` is the text for a failed turn.
+ */
+export const HUSK_DELETED_CHANNEL_REASON = "The husk was deleted.";
 export const NO_TERMINAL_REASON =
   "This husk was made from a template without the terminal. Start a new thread to get a husk with a terminal.";
 export const TERMINAL_DOWN_REASON =
@@ -159,10 +162,12 @@ export class HostAgent {
   private registerReply?: (reply: RegisterReply) => void;
   private channels = new Map<number, StreamChannel>();
   private usedChannelIds = new Set<number>();
+  /** The husk of each open channel. */
+  private readonly channelHusks = new WeakMap<StreamChannel, string>();
   private readonly terminals = new Map<number, TerminalChannel>();
   /**
    * Husks in a pause, stop, or delete job, with the close reason of the job.
-   * A terminal open for one of them closes at once with that reason.
+   * A channel open for one of them closes at once with that reason.
    */
   private readonly closingHusks = new Map<string, string>();
   private readonly pendingRequests = new Map<string, PendingRequest>();
@@ -445,7 +450,7 @@ export class HostAgent {
       case "pause":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running"]);
-          return this.closingTerminals(huskId, HUSK_PAUSED_REASON, async () => {
+          return this.closingChannels(huskId, HUSK_PAUSED_REASON, async () => {
             // Give the guest's file cache back to the host first (#156). A
             // failure only means the paused husk holds more memory.
             await this.driver.reclaim(huskId).catch((error) => {
@@ -500,34 +505,30 @@ export class HostAgent {
       case "stop":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running", "paused", "stopped"]);
-          return this.closingTerminals(
-            huskId,
-            HUSK_STOPPED_REASON,
-            async () => {
-              let backup: Backup | null = null;
-              // A stop of a stopped husk only makes sure of the shrink.
-              if (this.husks.get(huskId) !== "stopped") {
-                if (this.husks.get(huskId) === "paused") {
-                  await this.driver.wake(huskId);
-                  this.setState(huskId, "running");
-                }
-                backup = await writeBackup(
-                  this.driver,
-                  huskId,
-                  this.backupFile(huskId),
-                  this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
-                );
-                this.stopRelay(huskId);
-                this.stopWatcher(huskId);
+          return this.closingChannels(huskId, HUSK_STOPPED_REASON, async () => {
+            let backup: Backup | null = null;
+            // A stop of a stopped husk only makes sure of the shrink.
+            if (this.husks.get(huskId) !== "stopped") {
+              if (this.husks.get(huskId) === "paused") {
+                await this.driver.wake(huskId);
+                this.setState(huskId, "running");
               }
-              // A stopped husk runs no services, so its old report is wrong.
-              this.forgetServices(huskId);
-              await this.driver.stop(huskId);
-              this.setState(huskId, "stopped");
-              void this.sendCapacity();
-              return { kind: "stop", huskId, backup };
-            },
-          );
+              backup = await writeBackup(
+                this.driver,
+                huskId,
+                this.backupFile(huskId),
+                this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
+              );
+              this.stopRelay(huskId);
+              this.stopWatcher(huskId);
+            }
+            // A stopped husk runs no services, so its old report is wrong.
+            this.forgetServices(huskId);
+            await this.driver.stop(huskId);
+            this.setState(huskId, "stopped");
+            void this.sendCapacity();
+            return { kind: "stop", huskId, backup };
+          });
         });
       case "delete":
         return this.withLock(huskId, async () => {
@@ -538,9 +539,9 @@ export class HostAgent {
             return { kind: "delete", huskId };
           }
           this.expectState(huskId);
-          return this.closingTerminals(
+          return this.closingChannels(
             huskId,
-            HUSK_DELETED_TERMINAL_REASON,
+            HUSK_DELETED_CHANNEL_REASON,
             async () => {
               this.stopRelay(huskId);
               this.stopWatcher(huskId);
@@ -1085,13 +1086,14 @@ export class HostAgent {
       true,
     );
     this.channels.set(channelId, channel);
+    this.channelHusks.set(channel, open.huskId);
     const forget = () => {
       if (this.channels.get(channelId) === channel)
         this.channels.delete(channelId);
     };
     channel.onClose = forget;
     const closing = this.closingHusks.get(open.huskId);
-    if (open.kind === "terminal" && closing) {
+    if (closing) {
       channel.close(closing);
       return;
     }
@@ -1204,21 +1206,22 @@ export class HostAgent {
   }
 
   /**
-   * Runs a pause, stop, or delete job body. First it closes each terminal
-   * channel of the husk with `reason`, which kills its PTY. Until the body
-   * ends, a new terminal open for the husk closes at once with `reason`. So
-   * no terminal is attached while the backup runs or the driver acts. #174
-   * adds the same rule for every channel kind.
+   * Runs a pause, stop, or delete job body. First it closes every open
+   * channel of the husk (agent-events, portal, and terminal) with
+   * `stream.close` and `reason`, which kills its process or PTY in the husk.
+   * Until the body ends, a new channel for the husk closes at once with
+   * `reason`. So no channel is open while a reclaim or the backup runs or the
+   * driver acts, and no data frame goes out after the husk changes state.
    */
-  private async closingTerminals<T>(
+  private async closingChannels<T>(
     huskId: string,
     reason: string,
     body: () => Promise<T>,
   ): Promise<T> {
     this.closingHusks.set(huskId, reason);
     try {
-      for (const terminal of [...this.terminals.values()]) {
-        if (terminal.huskId === huskId) terminal.channel.close(reason);
+      for (const channel of [...this.channels.values()]) {
+        if (this.channelHusks.get(channel) === huskId) channel.close(reason);
       }
       return await body();
     } finally {

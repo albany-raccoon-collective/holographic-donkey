@@ -238,20 +238,23 @@ test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
   expect(warn("")).toBe(false);
 });
 
-// Runs backup_limit_ok and ensure_backup_limit as install does, on a stub
-// host-agent.env, with in_host running the command here and recording each
-// restart of hd-host-agent.
+// Runs backup_limit_ok, ensure_backup_limit, and restart_host_agent as
+// install does, on a stub host-agent.env, with in_host running the command
+// here and recording each restart of hd-host-agent.
 function backupLimit(flag: string) {
   const body = `
 set -euo pipefail
 . ${hdSetup}
 host_env=${dir}/host-agent.env
 in_host() {
-  if [[ $1 == systemctl ]]; then echo "$*" >>${dir}/restarts; else "$@"; fi
+  if [[ $1 == systemctl ]]; then
+    if [[ $2 == restart ]]; then echo "$*" >>${dir}/restarts; fi
+  else "$@"; fi
 }
-changes=0 backup_limit_mib='${flag}'
+changes=0 backup_limit_mib='${flag}' restart_agent=0
 backup_limit_ok
 ensure_backup_limit
+restart_host_agent
 summary
 `;
   const r = Bun.spawnSync(["bash", "-c", body], {
@@ -278,9 +281,8 @@ test("--backup-limit-mib writes HD_BACKUP_LIMIT_MIB and restarts the host agent,
   writeFileSync(join(dir, "host-agent.env"), ENV);
   const first = backupLimit("250");
   expect(first.code).toBe(0);
-  expect(first.out).toContain(
-    "hd-host: HD_BACKUP_LIMIT_MIB=250, restarted hd-host-agent",
-  );
+  expect(first.out).toContain("hd-host: HD_BACKUP_LIMIT_MIB=250\n");
+  expect(first.out).toContain("restarted hd-host-agent");
   const env = readFileSync(join(dir, "host-agent.env"), "utf8");
   expect(env).toBe(ENV.replace("=100", "=250"));
   expect(restarts()).toBe("systemctl restart hd-host-agent\n");
@@ -306,6 +308,69 @@ test("--backup-limit-mib adds the setting to a host-agent.env from before the se
   );
 });
 
+test("--backup-limit-mib adds the setting on a new line when host-agent.env has no final newline", () => {
+  writeFileSync(join(dir, "host-agent.env"), "HD_HOST_ID=chocolate");
+  expect(backupLimit("7").code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(
+    "HD_HOST_ID=chocolate\nHD_BACKUP_LIMIT_MIB=7\n",
+  );
+});
+
+// Runs ensure_host_agent with stubs for Incus, openssl, and the control
+// plane. hd-host has a host token if `token` is true. Each restart of
+// hd-host-agent records the HD_BACKUP_LIMIT_MIB line at that time, so the
+// test sees whether the restart came after the write.
+function hostAgent(token: boolean, flag: string) {
+  writeFileSync(join(dir, "host-agent.env"), ENV);
+  writeFileSync(join(dir, "ca.crt"), "ca\n");
+  return bash(`
+. ${hdSetup}
+state=${dir}/setup-state host_env=${dir}/host-agent.env ca_file=${dir}/ca.crt
+role=control host_id=chocolate portal_domain=local api_url=https://10.77.0.1:8443
+repo_url=https://example.invalid/repo.git branch=main
+changes=0 backup_limit_mib='${flag}'
+install_app() { :; }
+sync_host_file() { :; }
+exists() { :; }
+openssl() { echo "sha256 Fingerprint=AB:CD"; }
+in_ctl() { if [[ $1 == runuser ]]; then echo 0; else echo hdh_test-token-not-real; fi; }
+in_host() {
+  case "$1 $2" in
+  "systemctl restart") echo "restart $(grep BACKUP "$host_env")" >>${dir}/restarts ;;
+  "systemctl is-active") ;;
+  "test -s") ${token ? ":" : "false"} ;;
+  "test -f") false ;;
+  "bash -c") "$@" ;;
+  "cat "*) echo crt ;;
+  "sh -c") cat >/dev/null ;;
+  *) ;;
+  esac
+}
+ensure_host_agent
+`);
+}
+
+test.each([
+  [false, "250", "restart HD_BACKUP_LIMIT_MIB=250\n"],
+  [false, "", "restart HD_BACKUP_LIMIT_MIB=100\n"],
+  [true, "250", "restart HD_BACKUP_LIMIT_MIB=250\n"],
+  [true, "", ""],
+])(
+  "ensure_host_agent with a token %p and --backup-limit-mib %p restarts the host agent at most one time, after the write",
+  (token, flag, expected) => {
+    const r = hostAgent(token, flag);
+    expect(r.code).toBe(0);
+    expect(restarts()).toBe(expected);
+  },
+);
+
+test("ensure_backup_limit stops when hd-host cannot write host-agent.env", () => {
+  const r = backupLimit("250");
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("hd-host: the change of HD_BACKUP_LIMIT_MIB=250 in");
+  expect(restarts()).toBe("");
+});
+
 test("--backup-limit-mib refuses 0, 1025, and a value that is not a number, and changes nothing", () => {
   writeFileSync(join(dir, "host-agent.env"), ENV);
   for (const flag of ["0", "1025", "ten", "0100", "-5"]) {
@@ -317,6 +382,28 @@ test("--backup-limit-mib refuses 0, 1025, and a value that is not a number, and 
   }
   expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(ENV);
   expect(restarts()).toBe("");
+});
+
+test("ensure_networks stops before it writes the husk rules if husk-input.nft cannot be read", () => {
+  const r = Bun.spawnSync(
+    [
+      "bash",
+      "-c",
+      `set -euo pipefail
+. ${hdSetup}
+deploy=${dir} net=10.77 changes=0 state=${dir}/setup-state
+control_ip=10.77.0.10 lan_subnet=192.168.1.0/24 remote_hosts=0
+ip() { :; }; ensure_acl() { :; }; ensure_bridge() { :; }; ensure_api() { :; }
+put_unit() { :; }; put_text() { echo "wrote $2"; }
+ensure_networks`,
+    ],
+    { env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
+  );
+  expect(r.exitCode).toBe(1);
+  expect(r.stderr.toString()).toContain(
+    `hd-setup: cannot read ${dir}/husk-input.nft.`,
+  );
+  expect(r.stdout.toString()).not.toContain("wrote");
 });
 
 // --- Portals (#160) ---------------------------------------------------------
@@ -402,6 +489,33 @@ test("apply_portals keeps portals off when server.env has them off", () => {
   expect(applyPortals().code).toBe(0);
   expect(serverEnv()).toContain(`PORTAL_DOMAIN=${OFF}\n`);
   expect(caddyfile()).not.toContain("127.0.0.1:3002");
+});
+
+// Runs apply_portals as hd-setup runs it in hd-control: bash -c, with no
+// set -e, so only the return values stop it.
+const applyPortalsNoErrexit = (deploy: string) =>
+  Bun.spawnSync(["bash", "-c", `. ${lib} && apply_portals ${deploy} local`], {
+    env: { PATH: process.env.PATH ?? "", ...ctlEnv() },
+    stdin: "ignore",
+  });
+
+test("apply_portals fails and keeps the Caddyfile when the Caddyfile template is missing", () => {
+  oldInstall();
+  rmSync(ctl("deploy/Caddyfile"));
+  writeFileSync(ctl("Caddyfile"), "old caddyfile\n");
+  const r = applyPortalsNoErrexit(ctl("deploy"));
+  expect(r.exitCode).toBe(1);
+  expect(caddyfile()).toBe("old caddyfile\n");
+});
+
+test("apply_portals fails and keeps the Caddyfile when server.env is missing", () => {
+  oldInstall();
+  rmSync(ctl("etc/server.env"));
+  writeFileSync(ctl("Caddyfile"), "old caddyfile\n");
+  const r = applyPortalsNoErrexit(ctl("deploy"));
+  expect(r.exitCode).toBe(1);
+  expect(r.stderr.toString()).toContain("were not written");
+  expect(caddyfile()).toBe("old caddyfile\n");
 });
 
 test.each([
@@ -626,6 +740,58 @@ test("when the installed commit is older than portals, install stops before it c
   expect(readFileSync(join(dir, "devices"), "utf8")).toBe("");
   expect(existsSync(join(dir, "units/hd-portal-mdns.service"))).toBe(false);
 });
+
+test.each(["install", "add-host"])(
+  "%s checks --backup-limit-mib before its first change",
+  (command) => {
+    // Room for the husk limits, so only the flag can stop the run.
+    writeFileSync(join(dir, "meminfo"), `MemAvailable: ${24 * 1048576} kB\n`);
+    const r = hostSteps(
+      `meminfo=${dir}/meminfo; main ${command} --yes --backup-limit-mib 0`,
+    );
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      "--backup-limit-mib must be a whole number from 1 to 1024, not '0'. Nothing was changed.",
+    );
+    expect(recorded()).toBe("");
+  },
+);
+
+test("update refuses --backup-limit-mib and changes nothing", () => {
+  const r = hostSteps(
+    "save_setting ROLE control; main update --backup-limit-mib 5",
+  );
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(
+    "update does not take --backup-limit-mib. Give it to install or add-host. Nothing was changed.",
+  );
+  expect(recorded()).toBe("set ROLE=control\n");
+  expect(log()).toBe("");
+});
+
+test.each([
+  ["hd.example.lan", "husks.example.lan", false],
+  ["hd.example.lan", "example.lan", false],
+  ["a.hd.example.lan", "p.example.lan", false],
+  ["hd.example.lan.", "husks.example.lan", false],
+  ["hd.example.lan", "husks.example-portals.lan", true],
+  ["hd.example.lan", "example.lan.other", true],
+  ["hd-chocolate.local", "husks.example.lan", true],
+])(
+  "with the web host %p, the portal domain %p is accepted: %p",
+  (webHost, domain, ok) => {
+    const r = hostSteps(
+      `web_host=${webHost} portal_domain=${domain}; portal_settings local`,
+    );
+    expect(r.code).toBe(ok ? 0 : 1);
+    if (!ok) {
+      expect(r.out).toContain(
+        `the portal domain ${domain} and the web host ${webHost} are both in example.lan.`,
+      );
+      expect(recorded()).not.toContain("PORTAL_DOMAIN");
+    }
+  },
+);
 
 test("when hd-server does not answer after the restart, install puts the old PORTAL_DOMAIN back, restarts it again, and fails", () => {
   oldInstall();

@@ -5,8 +5,12 @@ import { join } from "node:path";
 import {
   AgentEventSchema,
   type ClaudeCodeEvent,
+  encodeLine,
   HUSK_DELETED_REASON,
+  LineDecoder,
+  type StreamChannel,
 } from "@holographic-donkey/protocol";
+import { githubConnections } from "./routes/github.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -20,7 +24,7 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
-import { HOST_TIMEOUT_REASON } from "./turns.ts";
+import { HOST_TIMEOUT_REASON, RUNNER_NO_START_REASON, Turns } from "./turns.ts";
 
 let h: Harness;
 beforeEach(async () => {
@@ -32,7 +36,13 @@ const REPO = "scratch-org/scratch-repo";
 
 async function connectGithub(user: ActiveUser, login: string) {
   h.github.reach.set(login, [
-    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
   ]);
   const start = await user.client.req("POST", "/api/github/connect", {});
   const state = new URL(start.body.url).searchParams.get("state") as string;
@@ -409,6 +419,60 @@ describe("GitHub tokens", () => {
       ok: false,
       error: { code: "no-active-turn" },
     });
+  });
+
+  test("after a re-point, a husk that asks with the old name gets a token for the new repo; a name the project never had is refused", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Push it",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const MOVED = "new-org/renamed-repo";
+    h.github.reach.set("alice-gh", [
+      {
+        id: 9001,
+        repo: MOVED,
+        private: true,
+        defaultBranch: "main",
+        installationId: 88,
+      },
+    ]);
+    const moved = await alice.client.req(
+      "PATCH",
+      `/api/projects/${projectId}`,
+      {
+        repo: MOVED,
+      },
+    );
+    expect(moved.status).toBe(200);
+
+    for (const repo of [REPO, MOVED]) {
+      const ok = await host.agent.requestGithubToken(huskId as string, {
+        repo,
+        permission: "write",
+      });
+      expect(ok).toMatchObject({ ok: true, kind: "github" });
+      expect(h.github.scoped.at(-1)).toMatchObject({
+        repo: MOVED,
+        permission: "write",
+      });
+    }
+    const never = await host.agent.requestGithubToken(huskId as string, {
+      repo: "scratch-org/other-repo",
+      permission: "read",
+    });
+    expect(never).toMatchObject({
+      ok: false,
+      error: { code: "repo-not-allowed" },
+    });
+    expect(h.github.scoped).toHaveLength(2);
   });
 
   test("while a spawn runs, a creating husk gets only a read token for its project's repo", async () => {
@@ -1157,6 +1221,196 @@ describe("job timeout", () => {
       async () => (await turns(alice, threadId))[0]?.status === "failed",
     );
     expect((await turns(alice, threadId))[0].reason).toBe(HOST_TIMEOUT_REASON);
+  });
+});
+
+describe("turn start timeout", () => {
+  /**
+   * A host whose runners drop `turn.start` for each turn ID in `drop`, as an
+   * old runner drops a frame that it cannot parse. `once` drops it one time.
+   */
+  async function droppingHost(drop: Set<string>, once = false) {
+    const channels: StreamChannel[] = [];
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+      host: {
+        onStream: (open, channel) => {
+          if (open.kind !== "agent-events") return channel.close("no");
+          channels.push(channel);
+          host.runnerFor(open.huskId).attach(channel);
+          const deliver = channel.onData;
+          const lines = new LineDecoder();
+          channel.onData = (data) => {
+            for (const line of lines.push(data)) {
+              const message = JSON.parse(line);
+              if (message.type === "turn.start" && drop.has(message.turnId)) {
+                if (once) drop.delete(message.turnId);
+                continue;
+              }
+              deliver?.(encodeLine(message));
+            }
+          };
+        },
+      },
+    });
+    return { host, channels };
+  }
+
+  const send = (user: ActiveUser, threadId: string, turnId: string) =>
+    user.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "x",
+    });
+
+  test("a dropped turn.start fails the turn, the next turn runs, and a late turn.started changes nothing", async () => {
+    await h.close();
+    h = await startServer({ turnStartTimeoutMs: 200 });
+    const { alice, threadId } = await sharedThread();
+    const dropped = crypto.randomUUID();
+    const next = crypto.randomUUID();
+    const { host, channels } = await droppingHost(new Set([dropped]));
+    await send(alice, threadId, dropped);
+    await send(alice, threadId, next);
+    await until(
+      async () => (await turns(alice, threadId))[1]?.startedAt !== null,
+    );
+    const [first] = await turns(alice, threadId);
+    expect(first).toMatchObject({
+      id: dropped,
+      status: "failed",
+      reason: RUNNER_NO_START_REASON,
+    });
+    // The husk stays.
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    expect(host.agent.husks.get(huskId as string)).toBe("running");
+    // The next turn answered in time, so it runs past the limit.
+    await Bun.sleep(400);
+    expect((await turns(alice, threadId))[1].status).toBe("running");
+    // A late turn.started, then the next turn's end on the same channel.
+    channels[0]?.write(
+      encodeLine({
+        type: "turn.started",
+        turnId: dropped,
+        threadId,
+        senderUserId: alice.id,
+      }),
+    );
+    host.runnerFor(huskId as string).finishTurns();
+    await until(
+      async () => (await turns(alice, threadId))[1]?.status === "completed",
+    );
+    expect((await turns(alice, threadId))[0]).toMatchObject({
+      status: "failed",
+      reason: RUNNER_NO_START_REASON,
+      startedAt: null,
+    });
+  });
+
+  test("turn.start sent again after a reconnect waits the full limit again", async () => {
+    await h.close();
+    // Longer than the 1 s reopen delay, so the resend comes before the
+    // first wait ends.
+    const limit = 1500;
+    h = await startServer({ turnStartTimeoutMs: limit });
+    const { alice, threadId } = await sharedThread();
+    const turnId = crypto.randomUUID();
+    const { channels } = await droppingHost(new Set([turnId]));
+    await send(alice, threadId, turnId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    // The first send was before this time, and the resend comes at least
+    // 1 s later, after the reopen delay.
+    const firstSent = Date.now();
+    channels[0]?.close("test drop");
+    await until(() => channels.length === 2);
+    // After the limit from the first send, before the limit from the resend.
+    await Bun.sleep(firstSent + limit + 200 - Date.now());
+    expect((await turns(alice, threadId))[0].status).toBe("running");
+    channels[1]?.write(
+      encodeLine({
+        type: "turn.started",
+        turnId,
+        threadId,
+        senderUserId: alice.id,
+      }),
+    );
+    await until(
+      async () => (await turns(alice, threadId))[0]?.startedAt !== null,
+    );
+    expect((await turns(alice, threadId))[0].status).toBe("running");
+  }, 15_000);
+
+  test("a turn.started that comes as the wait ends keeps the turn running", async () => {
+    await h.close();
+    h = await startServer({ turnStartTimeoutMs: 200 });
+    const { alice, threadId } = await sharedThread();
+    const turnId = crypto.randomUUID();
+    await droppingHost(new Set([turnId]));
+    await send(alice, threadId, turnId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    // The next transaction is the one that would end the turn. Just before
+    // it, the turn gets its turn.started, as if it came in at that time.
+    const db = h.app.services.db;
+    const transaction = db.transaction;
+    let started = false;
+    db.transaction = async (fn) => {
+      db.transaction = transaction;
+      await db.query("UPDATE turns SET started_at = $2 WHERE id = $1", [
+        turnId,
+        new Date(h.clock.t),
+      ]);
+      started = true;
+      return transaction(fn);
+    };
+    await until(() => started);
+    await h.app.services.turns.idle();
+    expect((await turns(alice, threadId))[0]).toMatchObject({
+      status: "running",
+      reason: null,
+    });
+  });
+
+  test("a server restart during the wait still fails the turn", async () => {
+    const { alice, threadId } = await sharedThread();
+    const turnId = crypto.randomUUID();
+    await droppingHost(new Set([turnId]));
+    await send(alice, threadId, turnId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    // The restart: the old server stops, with its 60 s timer, and a new one
+    // with no memory of the turn reads the same database.
+    const old = h.app.services.turns;
+    old.kick = () => {};
+    old.close();
+    const s = h.app.services;
+    const restarted = new Turns({
+      db: s.db,
+      box: s.box,
+      hub: s.hub,
+      events: s.events,
+      log: s.log,
+      github: s.github,
+      githubConnections: githubConnections(s),
+      settings: s.config.lifecycle,
+      templates: s.templates,
+      turnStartTimeoutMs: 200,
+      now: s.now,
+    });
+    try {
+      restarted.kick(threadId);
+      await until(
+        async () => (await turns(alice, threadId))[0]?.status === "failed",
+      );
+      expect((await turns(alice, threadId))[0].reason).toBe(
+        RUNNER_NO_START_REASON,
+      );
+    } finally {
+      restarted.close();
+    }
   });
 });
 

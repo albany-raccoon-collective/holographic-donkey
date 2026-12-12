@@ -644,6 +644,9 @@ tr.total td {
 }
 
 .thread-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
   margin-bottom: 12px;
 }
 
@@ -663,6 +666,12 @@ tr.total td {
   overflow-wrap: anywhere;
 }
 
+/* A title from a husk can have no spaces. */
+.portal-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .turn-queued {
   border-style: dashed;
   margin-top: 16px;
@@ -678,6 +687,17 @@ tr.total td {
   margin-top: 16px;
   padding: 12px 0 8px;
   background: var(--bg);
+}
+
+/* Shows above the composer while the user reads earlier output. */
+.jump-latest {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  margin-bottom: 8px;
+  border-radius: 999px;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 15%);
 }
 
 .running-bar {
@@ -839,6 +859,82 @@ button.link:hover:not(:disabled) {
 
 .service-message {
   overflow-wrap: anywhere;
+}
+
+/* A service name can have 32 characters, and a portal title 200 (#242).
+   The max-width also limits how wide a title makes the Service column. */
+.services .mono {
+  overflow-wrap: anywhere;
+}
+
+.service-portal {
+  max-width: 20em;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* On a phone, each service is a card with one labeled line for each column.
+   The labels repeat the table's header cells. Above 640 px, the table fits
+   with a cut portal title. */
+@media (max-width: 640px) {
+  .services table,
+  .services tbody,
+  .services tr {
+    display: block;
+  }
+
+  .services thead {
+    display: none;
+  }
+
+  .services tr {
+    margin-top: 8px;
+    padding: 4px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+
+  .services td {
+    display: grid;
+    grid-template-columns: 5.5rem minmax(0, 1fr);
+    column-gap: 8px;
+    align-items: baseline;
+    padding: 4px 0;
+    border-top: none;
+    text-align: left;
+  }
+
+  .services td::before {
+    font-size: 13px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+
+  .services td:nth-child(1)::before {
+    content: "Service";
+  }
+
+  .services td:nth-child(2)::before {
+    content: "State";
+  }
+
+  .services td:nth-child(3)::before {
+    content: "Port";
+  }
+
+  .services td:nth-child(4)::before {
+    content: "Restarts";
+  }
+
+  .services td:nth-child(5)::before {
+    content: "Message";
+  }
+
+  .service-portal {
+    grid-column: 2;
+    max-width: none;
+  }
 }
 
 .services-config-error p {

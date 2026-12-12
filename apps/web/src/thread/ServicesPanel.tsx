@@ -10,6 +10,11 @@ const stateLabels: Record<ServiceState, string> = {
   failed: "Failed",
 };
 
+type Portal = NonNullable<ServicesView["services"][number]["portal"]>;
+
+const portalText = ({ title, description }: Portal) =>
+  `Portal: ${title}${description ? ` (${description})` : ""}`;
+
 /**
  * The health of the services in the repo's `.amp/services.yaml` (#79). It
  * only shows health: the agent or a terminal user starts services. A husk is
@@ -51,10 +56,13 @@ export function ServicesPanel({ services }: { services: ServicesView | null }) {
                 <td>
                   <span className="mono">{service.name}</span>
                   {service.portal && (
-                    <div className="muted small">
-                      Portal: {service.portal.title}
-                      {service.portal.description &&
-                        ` (${service.portal.description})`}
+                    // A title can have 200 characters: CSS cuts it to one
+                    // line, and the tooltip shows all of it.
+                    <div
+                      className="service-portal muted small"
+                      title={portalText(service.portal)}
+                    >
+                      {portalText(service.portal)}
                     </div>
                   )}
                 </td>

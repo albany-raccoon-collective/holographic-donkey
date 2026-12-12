@@ -199,6 +199,7 @@ export interface Harness {
 export async function startServer(
   options: {
     jobTimeoutMs?: number;
+    turnStartTimeoutMs?: number;
     webDistDir?: string;
     lifecycle?: Partial<LifecycleSettings>;
   } = {},
@@ -246,6 +247,7 @@ export async function startServer(
     now,
     heartbeatIntervalMs: 3_600_000,
     jobTimeoutMs: options.jobTimeoutMs,
+    turnStartTimeoutMs: options.turnStartTimeoutMs,
     anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
   });
   const web = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.web });

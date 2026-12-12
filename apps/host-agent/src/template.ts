@@ -18,7 +18,15 @@ import connectScript from "../../../husk/connect.mjs" with { type: "text" };
 import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey.mjs" with {
   type: "text",
 };
+import terminalUnit from "../../../husk/hd-terminal.service" with {
+  type: "text",
+};
 import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
+import tmuxConf from "../../../husk/tmux.conf" with { type: "text" };
+import {
+  AGENT_PATH_FILE,
+  parseAgentPath,
+} from "../../../packages/agent-runner/src/agent-path.ts";
 import type { HuskDriver } from "./driver.ts";
 import {
   cloneRepo,
@@ -96,14 +104,16 @@ export function templateName(job: BuildTemplateJob): string {
 }
 
 /**
- * The files that the agent runner and the token relay depend on, and the
- * text they must have. `.agents/setup` runs as root, so the build checks
- * that it did not change them.
+ * The files that the agent runner, the token relay, and the terminal depend
+ * on, and the text they must have. `.agents/setup` runs as root, so the
+ * build checks that it did not change them.
  */
 export const CHECKED_FILES: [path: string, text: string][] = [
   ["/etc/systemd/system/agent-runner.service", runnerUnit],
   ["/etc/systemd/system/agent-runner.socket", socketUnit],
   ["/usr/local/bin/hd-api-key-helper", apiKeyHelper],
+  ["/etc/systemd/system/hd-terminal.service", terminalUnit],
+  ["/etc/holographic-donkey/tmux.conf", tmuxConf],
   [HUSK_FILES.relayBridge, relayBridge],
   [HUSK_FILES.connect, connectScript],
   [HUSK_FILES.gitCredentialHelper, gitCredentialHelper],
@@ -166,6 +176,7 @@ export async function buildProjectTemplate(
       buildId,
       (path) => `.agents/setup changed ${path}`,
     );
+    await recordAgentPath(driver, buildId, entries, log);
     await removeServiceUnits(driver, buildId);
     await removeEnvFiles(driver, buildId);
     await driver.saveTemplate(buildId, template, {
@@ -292,6 +303,79 @@ async function runSetup(
   if (chown.exitCode !== 0) {
     throw new Error(`chown after setup failed: ${tail(chown.stderr)}`);
   }
+}
+
+/** How long the login shell that prints husk's PATH can take. */
+export const AGENT_PATH_TIMEOUT_MS = 30_000;
+
+// The line around the PATH, so the text that the rc files print is ignored.
+const PATH_MARK = "__HD_AGENT_PATH__";
+
+// Writes AGENT_PATH_FILE as root, 0644, in a root-owned folder, so husk
+// cannot change it. It first deletes what is there, which setup could have
+// made. With no text on stdin, it only deletes.
+const WRITE_AGENT_PATH_SCRIPT = `set -eu
+install -d -o root -g root -m 755 -- "$(dirname -- "$1")"
+rm -rf -- "$1" "$1.new"
+text=$(cat)
+[ -n "$text" ] || exit 0
+umask 022
+printf %s "$text" > "$1.new"
+mv -f -- "$1.new" "$1"`;
+
+/**
+ * Records the PATH of an interactive login shell of `husk` in
+ * AGENT_PATH_FILE, which the agent runner gives to Claude Code (#226). Setup
+ * often adds a tool's folder to PATH only in `~/.bashrc`. If the shell fails,
+ * times out, or prints no valid PATH, it logs that and deletes the file, so
+ * the runner uses its fallback. It fails the build only if the write fails.
+ */
+async function recordAgentPath(
+  driver: HuskDriver,
+  buildId: string,
+  entries: readonly EnvEntry[],
+  log: (message: string) => void,
+): Promise<void> {
+  let path: string | undefined;
+  let reason = "it printed no valid PATH";
+  try {
+    const shell = await driver.exec(
+      buildId,
+      ["bash", "-ilc", `printf '\\n${PATH_MARK}%s${PATH_MARK}\\n' "$PATH"`],
+      { user: "husk", cwd: REPO_DIR, timeoutMs: AGENT_PATH_TIMEOUT_MS },
+    );
+    const marked = [
+      ...shell.stdout.matchAll(
+        new RegExp(`^${PATH_MARK}(.*)${PATH_MARK}$`, "gm"),
+      ),
+    ];
+    // The last one: rc files run before the command.
+    path = parseAgentPath(marked.at(-1)?.[1] ?? "");
+    if (shell.exitCode !== 0) {
+      path = undefined;
+      reason = `it exited with code ${shell.exitCode}`;
+    }
+  } catch (error) {
+    reason = errorMessage(error);
+  }
+  const write = await driver.exec(
+    buildId,
+    ["bash", "-c", WRITE_AGENT_PATH_SCRIPT, "bash", AGENT_PATH_FILE],
+    { user: "root", stdin: path ?? "" },
+  );
+  if (write.exitCode !== 0) {
+    throw new Error(
+      `writing ${AGENT_PATH_FILE} failed: ${tail(write.stderr) || `exit code ${write.exitCode}`}`,
+    );
+  }
+  log(
+    maskSecrets(
+      path
+        ? `recorded PATH for Claude Code: ${path}`
+        : `cannot record PATH for Claude Code from a login shell of husk (${reason}); the agent runner uses its fallback PATH`,
+      entries,
+    ),
+  );
 }
 
 /**

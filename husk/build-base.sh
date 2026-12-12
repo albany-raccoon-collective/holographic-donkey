@@ -10,12 +10,23 @@
 # husk/agent-runner.service, both enabled. systemd makes the runner's socket
 # as hd-runner with mode 0600 and passes it to the runner.
 #
+# husk/hd-terminal.service and husk/tmux.conf give each husk its shared
+# terminal: a tmux server that systemd runs as husk (#77). The unit is enabled.
+#
 # husk/husk-env.sh goes in /etc/profile.d, and the top of /etc/bash.bashrc
 # sources it, so login and interactive shells of husk load /home/husk/.env.
 #
-# Usage: HD_MODEL_PROXY_URL=<url> husk/build-base.sh [name]   (default: husk-base)
+# Usage: HD_MODEL_PROXY_URL=<url> [HD_PORTAL_HOST_SUFFIX=<suffix>] husk/build-base.sh [name]
+# (default name: husk-base)
 # HD_MODEL_PROXY_URL is the model proxy on the control plane's HUSK_LISTEN
 # port, not the web origin. It goes in /etc/holographic-donkey/agent-runner.env.
+#
+# HD_PORTAL_HOST_SUFFIX (default .local) is the end of every portal host name:
+# .local in mDNS mode, or .<PORTAL_DOMAIN> in DNS mode (#78 D9). It becomes
+# __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS, so Vite accepts the portal name in
+# Host. It goes in agent-runner.env, which the runner passes to Claude Code,
+# and in /etc/holographic-donkey/portal.env, which husk-env.sh loads for
+# shells of husk.
 # Set INCUS_PROJECT to use a project other than the remote's current one.
 set -euo pipefail
 
@@ -29,7 +40,12 @@ if [ -z "${HD_MODEL_PROXY_URL:-}" ]; then
   echo "Set HD_MODEL_PROXY_URL to the control plane's model proxy URL." >&2
   exit 2
 fi
-for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.socket husk/agent-runner.service; do
+portal_suffix=${HD_PORTAL_HOST_SUFFIX:-.local}
+if ! [[ $portal_suffix =~ ^\.[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || [[ $portal_suffix == *..* ]]; then
+  echo "HD_PORTAL_HOST_SUFFIX must be a DNS suffix that starts with a dot, such as .local" >&2
+  exit 2
+fi
+for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.socket husk/agent-runner.service husk/hd-terminal.service husk/tmux.conf; do
   if [ ! -f "$root/$file" ]; then
     echo "$root/$file is missing; the agent track (#26) adds it." >&2
     exit 2
@@ -39,7 +55,8 @@ build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 bun build --compile "$root/packages/agent-runner/src/main.ts" \
   --outfile "$build/hd-agent-runner" >/dev/null
-printf 'HD_MODEL_PROXY_URL=%s\n' "$HD_MODEL_PROXY_URL" > "$build/agent-runner.env"
+printf '__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=%s\n' "$portal_suffix" > "$build/portal.env"
+{ printf 'HD_MODEL_PROXY_URL=%s\n' "$HD_MODEL_PROXY_URL"; cat "$build/portal.env"; } > "$build/agent-runner.env"
 
 incus "${project[@]}" launch "$image" "$name" --vm \
   -c limits.cpu=2 -c limits.memory=2GiB -d root,size=10GiB
@@ -90,7 +107,10 @@ push "$build/hd-agent-runner" /usr/local/bin/hd-agent-runner 0755
 push "$root/husk/api-key-helper.sh" /usr/local/bin/hd-api-key-helper 0755
 push "$root/husk/agent-runner.socket" /etc/systemd/system/agent-runner.socket 0644
 push "$root/husk/agent-runner.service" /etc/systemd/system/agent-runner.service 0644
+push "$root/husk/hd-terminal.service" /etc/systemd/system/hd-terminal.service 0644
+push "$root/husk/tmux.conf" /etc/holographic-donkey/tmux.conf 0644
 push "$build/agent-runner.env" /etc/holographic-donkey/agent-runner.env 0644
+push "$build/portal.env" /etc/holographic-donkey/portal.env 0644
 push "$root/husk/husk-env.sh" /etc/profile.d/holographic-donkey-env.sh 0644
 # At the top, because Ubuntu's bash.bashrc returns at once in a
 # non-interactive shell.
@@ -99,6 +119,6 @@ incus "${project[@]}" exec "$name" -- sh -euc '
   chmod 644 /etc/bash.bashrc.new
   mv /etc/bash.bashrc.new /etc/bash.bashrc
 '
-incus "${project[@]}" exec "$name" -- systemctl enable agent-runner.socket agent-runner.service
+incus "${project[@]}" exec "$name" -- systemctl enable agent-runner.socket agent-runner.service hd-terminal.service
 
 incus "${project[@]}" stop "$name"

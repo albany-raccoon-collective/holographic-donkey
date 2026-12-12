@@ -21,7 +21,11 @@ import type { LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one, type Row } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
-import type { GithubApp, GithubConnections } from "./github.ts";
+import {
+  type GithubApp,
+  type GithubConnections,
+  repoAllowed,
+} from "./github.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import { Husks, runJob } from "./husks.ts";
@@ -42,6 +46,10 @@ export const TURN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 /** The `failed` reason for a turn whose host did not answer in time. */
 export const HOST_TIMEOUT_REASON =
   "The husk's host did not answer in time. Try again.";
+
+/** The `failed` reason for a turn whose runner sent no `turn.started` in time. */
+export const RUNNER_NO_START_REASON =
+  "The husk's agent runner did not start the turn. It may be too old. Use Start fresh.";
 
 /** The `failed` reason for a turn whose thread was deleted while it ran. */
 export const THREAD_DELETED_REASON =
@@ -94,6 +102,11 @@ export interface TurnsDeps {
   templates: Templates;
   /** How long a turn waits for a job result before it fails. Default 10 minutes. */
   jobTimeoutMs?: number;
+  /**
+   * How long a turn waits for `turn.started` after each `turn.start` before
+   * it fails. An old runner drops a `turn.start` it cannot parse. Default 60 s.
+   */
+  turnStartTimeoutMs?: number;
   now: () => Date;
 }
 
@@ -180,6 +193,11 @@ export class Turns {
   private readonly portalStarts = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly intervals = new Set<ReturnType<typeof setInterval>>();
+  /** The `turn.started` wait of each turn, from its last `turn.start`. */
+  private readonly startTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
   /** Called when a husk becomes `deleted` or `failed`. */
@@ -454,7 +472,7 @@ export class Turns {
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     const husk = await one(
       this.deps.db,
-      `SELECT h.thread_id, h.state, h.host_id, t.creator_user_id, p.repo, p.github_identity, p.installation_id
+      `SELECT h.thread_id, h.state, h.host_id, t.creator_user_id, p.repo, p.previous_repos, p.github_identity, p.installation_id
        FROM husks h JOIN threads t ON t.id = h.thread_id JOIN projects p ON p.id = t.project_id
        WHERE h.id = $1 AND h.state <> 'deleted'`,
       [request.huskId],
@@ -515,7 +533,7 @@ export class Turns {
     if (!running && !cloning) {
       return refuse("no-active-turn", "No turn is running in this husk.");
     }
-    if (repo.toLowerCase() !== (husk.repo as string).toLowerCase()) {
+    if (!repoAllowed(husk, repo)) {
       return refuse(
         "repo-not-allowed",
         `This husk may only use ${husk.repo}, not ${repo}.`,
@@ -594,6 +612,8 @@ export class Turns {
     this.intervals.clear();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    for (const timer of this.startTimers.values()) clearTimeout(timer);
+    this.startTimers.clear();
   }
 
   /** Waits until every queued pump of every thread has run. For tests. */
@@ -1223,16 +1243,44 @@ export class Turns {
     };
   }
 
+  /**
+   * Sends `turn.start`, and fails the turn if no `turn.started` comes in
+   * time. Each send starts the wait again. After a server restart, the pump
+   * sends `turn.start` again, so the wait starts again too.
+   */
   private sendStart(huskId: string, thread: Row, turn: Row): void {
-    this.write(huskId, {
+    const threadId = thread.id as string;
+    const turnId = turn.id as string;
+    const sent = this.write(huskId, {
       type: "turn.start",
-      threadId: thread.id as string,
-      turnId: turn.id as string,
+      threadId,
+      turnId,
       senderUserId: turn.sender_user_id as string,
       text: turn.text as string,
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
       model: null,
     });
+    if (!sent) return;
+    clearTimeout(this.startTimers.get(turnId));
+    const timer = setTimeout(() => {
+      this.startTimers.delete(turnId);
+      void this.startTimedOut(threadId, turnId).catch((error) =>
+        this.deps.log.error("turn start timeout failed", { turnId, error }),
+      );
+    }, this.deps.turnStartTimeoutMs ?? 60_000);
+    this.startTimers.set(turnId, timer);
+  }
+
+  /** Fails a running turn that has no `turn.started`. The husk stays. */
+  private async startTimedOut(threadId: string, turnId: string): Promise<void> {
+    const outcome = {
+      status: "failed" as const,
+      reason: RUNNER_NO_START_REASON,
+    };
+    if (await this.end(threadId, turnId, outcome, true)) {
+      this.deps.log.warn("the runner did not start the turn", { turnId });
+      this.kick(threadId);
+    }
   }
 
   /**
@@ -1316,16 +1364,22 @@ export class Turns {
     entry.channel.write(encodeLine(AgentRunnerInputSchema.parse(ack)));
   }
 
-  /** Ends a turn with its first outcome, revokes its token, and tells browsers. */
+  /**
+   * Ends a turn with its first outcome, revokes its token, and tells browsers.
+   * With `unstarted`, only a turn with no `turn.started` ends. Returns
+   * whether the turn ended.
+   */
   private async end(
     threadId: string,
     turnId: string,
     outcome: TurnOutcome,
-  ): Promise<void> {
+    unstarted = false,
+  ): Promise<boolean> {
     const ended = await this.deps.db.transaction(async (tx) => {
       const rows = await tx.query(
         `UPDATE turns SET status = $2, reason = $3, ended_at = $4
-         WHERE id = $1 AND status IN ('queued', 'running') RETURNING id`,
+         WHERE id = $1 AND status IN ('queued', 'running')
+           ${unstarted ? "AND started_at IS NULL" : ""} RETURNING id`,
         [
           turnId,
           outcome.status,
@@ -1340,7 +1394,9 @@ export class Turns {
       );
       return true;
     });
-    if (!ended) return;
+    if (!ended) return false;
+    clearTimeout(this.startTimers.get(turnId));
+    this.startTimers.delete(turnId);
     await this.husks.worked(threadId);
     await this.store(threadId, { type: "turn.ended", turnId, outcome });
     await this.publishTurn(turnId);
@@ -1351,6 +1407,7 @@ export class Turns {
       [turnId],
     );
     if (turn) await this.kickSender(turn.sender_user_id as string);
+    return true;
   }
 
   private async publishEnded(

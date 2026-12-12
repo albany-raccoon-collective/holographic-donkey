@@ -280,6 +280,71 @@ test("each turn loads envFile into Claude Code's environment, and the file canno
   ]);
 });
 
+test("each turn gives Claude Code the PATH in pathFile, and the runner does not use it to find its own commands", async () => {
+  const pathFile = join(dir, "agent-path");
+  // A folder that husk could write, first in the recorded PATH. Its `perl`
+  // must not run: the runner starts perl with its capabilities.
+  const planted = join(dir, "planted");
+  mkdirSync(planted);
+  const ran = join(dir, "planted-perl-ran");
+  writeFileSync(join(planted, "perl"), `#!/bin/sh\ntouch '${ran}'\n`, {
+    mode: 0o755,
+  });
+  const bunDir = join(process.execPath, "..");
+  const recorded = `${planted}:${bunDir}:/usr/bin:/bin`;
+  writeFileSync(pathFile, recorded);
+  const diagnostics: string[] = [];
+  const conn = connectTo(
+    makeRunner({
+      pathFile,
+      log: (m) => {
+        if (m.includes(pathFile)) diagnostics.push(m);
+      },
+    }),
+  );
+  conn.send(start("turn-path"));
+  await until(() => conn.ended("turn-path").length === 1);
+  expect(conn.ended("turn-path")[0]?.outcome).toEqual({ status: "completed" });
+  expect(claudeRuns().at(-1)?.vars.PATH).toBe(recorded);
+  expect(existsSync(ran)).toBe(false);
+  expect(diagnostics).toEqual([]);
+});
+
+test("a pathFile that is missing or not valid gives Claude Code the runner's PATH and the fallback folders", async () => {
+  const pathFile = join(dir, "agent-path");
+  const diagnostics: string[] = [];
+  const conn = connectTo(
+    makeRunner({
+      pathFile,
+      log: (m) => {
+        if (m.includes(pathFile)) diagnostics.push(m);
+      },
+    }),
+  );
+  const fallback = `${process.env.PATH}:${process.env.HOME}/.local/bin:${process.env.HOME}/.bun/bin:${process.env.HOME}/.cargo/bin:${process.env.HOME}/go/bin`;
+  const turn = async (turnId: string) => {
+    conn.send(start(turnId));
+    await until(() => conn.ended(turnId).length === 1);
+    expect(conn.ended(turnId)[0]?.outcome).toEqual({ status: "completed" });
+    return claudeRuns().at(-1)?.vars.PATH;
+  };
+  expect(await turn("turn-missing")).toBe(fallback);
+  // Text that an rc file printed, and a relative folder.
+  writeFileSync(pathFile, "welcome\n/usr/bin");
+  expect(await turn("turn-text")).toBe(fallback);
+  writeFileSync(pathFile, `bin:${process.env.PATH}`);
+  expect(await turn("turn-relative")).toBe(fallback);
+  rmSync(pathFile);
+  mkdirSync(pathFile);
+  expect(await turn("turn-dir")).toBe(fallback);
+  expect(diagnostics).toEqual([
+    `turn turn-missing: Claude Code gets the fallback PATH, not ${pathFile}: it does not exist`,
+    `turn turn-text: Claude Code gets the fallback PATH, not ${pathFile}: it is not a list of absolute folders`,
+    `turn turn-relative: Claude Code gets the fallback PATH, not ${pathFile}: it is not a list of absolute folders`,
+    `turn turn-dir: Claude Code gets the fallback PATH, not ${pathFile}: it is not a regular file`,
+  ]);
+});
+
 test("a file that is not UTF-8 or is too large gives no entries, with a diagnostic", async () => {
   const envFile = join(dir, "husk.env");
   const diagnostics: string[] = [];

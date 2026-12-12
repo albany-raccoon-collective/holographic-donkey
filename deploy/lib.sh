@@ -14,6 +14,104 @@ render() {
   printf '%s\n' "$text"
 }
 
+# Portals (#78). PORTAL_DOMAIN=local is mDNS mode: each portal has its own
+# name, <thread id>-p<port>.local. Another domain is DNS mode, with one
+# wildcard name. PORTALS_OFF is the value that turns portals off: it is on
+# another registrable domain, so the server starts, and .invalid never
+# resolves. Caddy sends portal requests to PORTAL_LISTEN, and asks
+# INTERNAL_LISTEN before it issues a certificate. Only Caddy and the proxy
+# device of hd-setup reach these two listeners.
+PORTALS_OFF=husks.hd-portals.invalid
+PORTAL_LISTEN=127.0.0.1:3002
+INTERNAL_LISTEN=127.0.0.1:3003
+
+# Fails unless $1 is local or a lowercase domain name with two labels or more.
+portal_domain_ok() {
+  [[ $1 == local || $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+
+# The Caddy site for the portals of PORTAL_DOMAIN $1, or nothing if portals
+# are off.
+portal_site() {
+  case "$1" in
+  "$PORTALS_OFF") ;;
+  local)
+    # A certificate for each portal name, when its first request comes. The
+    # global on_demand_tls option asks the server first.
+    printf '%s\n' \
+      '# The portals, in mDNS mode: one certificate for each portal name.' \
+      '*.local {' \
+      '	tls internal {' \
+      '		on_demand' \
+      '	}' \
+      "	reverse_proxy $PORTAL_LISTEN" \
+      '}'
+    ;;
+  *)
+    printf '%s\n' \
+      '# The portals, in DNS mode: one wildcard certificate.' \
+      "*.$1 {" \
+      '	tls internal' \
+      "	reverse_proxy $PORTAL_LISTEN" \
+      '}'
+    ;;
+  esac
+}
+
+# The Caddyfile for web host $2 and PORTAL_DOMAIN $3, from the template $1.
+render_caddyfile() {
+  local HD_WEB_HOST=$2 HD_PORTAL_SITE HD_INTERNAL_LISTEN=$INTERNAL_LISTEN
+  HD_PORTAL_SITE=$(portal_site "$3")
+  render "$1" HD_WEB_HOST HD_INTERNAL_LISTEN HD_PORTAL_SITE
+}
+
+# Applies the portal domain in hd-control (#78): PORTAL_DOMAIN,
+# PORTAL_LISTEN, and INTERNAL_LISTEN in server.env, and the Caddyfile.
+#
+#   apply_portals <deploy dir> [domain]
+#
+# The domain is [domain], else the PORTAL_DOMAIN in server.env, so an update
+# keeps it. The web host comes from WEB_ORIGIN in server.env. It prints
+# "changed: <what>" for each change, and changes nothing else. The tests set
+# HD_ETC and HD_CADDYFILE.
+apply_portals() {
+  local deploy=$1 domain=${2:-} etc=${HD_ETC:-/etc/holographic-donkey} caddy web_host
+  local caddyfile=${HD_CADDYFILE:-/etc/caddy/Caddyfile}
+  web_host=$(sed -n 's|^WEB_ORIGIN=https://||p' "$etc/server.env")
+  domain=${domain:-$(sed -n 's/^PORTAL_DOMAIN=//p' "$etc/server.env")}
+  domain=${domain:-$PORTALS_OFF}
+  if ! portal_domain_ok "$domain"; then
+    echo "The portal domain '$domain' is not local or a domain name." >&2
+    return 1
+  fi
+  if env_set "$etc/server.env" PORTAL_DOMAIN="$domain" \
+    PORTAL_LISTEN="$PORTAL_LISTEN" INTERNAL_LISTEN="$INTERNAL_LISTEN"; then
+    echo "changed: PORTAL_DOMAIN=$domain in server.env"
+  fi
+  caddy=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$domain")
+  if [[ $(cat "$caddyfile" 2>/dev/null || true) != "$caddy" ]]; then
+    printf '%s\n' "$caddy" >"$caddyfile"
+    echo "changed: Caddyfile with the portals of $domain"
+  fi
+}
+
+# Sets KEY=value in the env file $1 for each KEY=value after it. Returns 0 if
+# it changed the file, and 1 if each value was already correct.
+env_set() {
+  local file=$1 kv changed=1
+  shift
+  for kv in "$@"; do
+    if grep -qxF -- "$kv" "$file"; then continue; fi
+    if grep -q "^${kv%%=*}=" "$file"; then
+      sed -i "s|^${kv%%=*}=.*|$kv|" "$file"
+    else
+      printf '%s\n' "$kv" >>"$file"
+    fi
+    changed=0
+  done
+  return "$changed"
+}
+
 # Adds the Zabbly Incus repository, after a check of its key.
 add_zabbly_repo() {
   if [[ -f /etc/apt/sources.list.d/zabbly-incus-stable.sources ]]; then return; fi

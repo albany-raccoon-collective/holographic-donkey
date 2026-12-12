@@ -48,6 +48,19 @@ export async function ownedProject(s: Services, userId: string, id: string) {
   return row;
 }
 
+/** The repo as the user's GitHub connection reaches it, or 403 repo-not-reachable. */
+async function reachable(s: Services, userId: string, repo: string) {
+  const repos = await reachableRepos(s, userId);
+  const found = repos.find((r) => r.repo.toLowerCase() === repo.toLowerCase());
+  if (!found) {
+    throw new HttpError(
+      "repo-not-reachable",
+      "Your GitHub connection cannot reach this repo through the app.",
+    );
+  }
+  return found;
+}
+
 export function projectRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
   return [
@@ -79,20 +92,11 @@ export function projectRoutes(s: Services): Route[] {
             githubIdentity: GithubIdentityKindSchema.optional(),
           }),
         );
-        const repos = await reachableRepos(s, user(ctx).id);
-        const found = repos.find(
-          (repo) => repo.repo.toLowerCase() === input.repo.toLowerCase(),
-        );
-        if (!found) {
-          throw new HttpError(
-            "repo-not-reachable",
-            "Your GitHub connection cannot reach this repo through the app.",
-          );
-        }
+        const found = await reachable(s, user(ctx).id, input.repo);
         const row = await one(
           s.db,
-          `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at)
-           VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8) RETURNING *`,
+          `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at, github_repo_id)
+           VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9) RETURNING *`,
           [
             crypto.randomUUID(),
             user(ctx).id,
@@ -102,6 +106,7 @@ export function projectRoutes(s: Services): Route[] {
             input.githubIdentity ?? "creator",
             found.installationId,
             s.now(),
+            found.id,
           ],
         );
         await s.templates.projectCreated(row?.id as string);
@@ -128,6 +133,7 @@ export function projectRoutes(s: Services): Route[] {
         const input = await body(
           ctx,
           z.object({
+            repo: RepoSchema.optional(),
             baseBranch: BRANCH.optional(),
             huskSize: HuskSizeSchema.optional(),
             githubIdentity: GithubIdentityKindSchema.optional(),
@@ -138,17 +144,53 @@ export function projectRoutes(s: Services): Route[] {
           user(ctx).id,
           ctx.params.id as string,
         );
+        // A re-point (#208): the same GitHub repo under a new name, or in a
+        // new installation. A project from before repo IDs saves its ID here.
+        const oldRepo = row.repo as string;
+        const moved = input.repo
+          ? await reachable(s, user(ctx).id, input.repo)
+          : undefined;
+        if (
+          moved &&
+          row.github_repo_id !== null &&
+          Number(row.github_repo_id) !== moved.id
+        ) {
+          throw new HttpError(
+            "repo-mismatch",
+            `${moved.repo} is another GitHub repo than ${oldRepo}. A project can only follow its own repo to a new name.`,
+          );
+        }
+        const repo = moved?.repo ?? oldRepo;
+        const same = (a: string, b: string) =>
+          a.toLowerCase() === b.toLowerCase();
+        // Husks cloned from an earlier name still ask for tokens with it.
+        const previous = (row.previous_repos as string[]).filter(
+          (name) => !same(name, repo),
+        );
+        if (!same(oldRepo, repo)) previous.push(oldRepo);
         const updated = await one(
           s.db,
-          `UPDATE projects SET base_branch = $2, husk_size = $3::text::jsonb, github_identity = $4
+          `UPDATE projects SET base_branch = $2, husk_size = $3::text::jsonb, github_identity = $4,
+             repo = $5, installation_id = $6, github_repo_id = $7, previous_repos = $8::text::jsonb
            WHERE id = $1 RETURNING *`,
           [
             row.id,
             input.baseBranch ?? row.base_branch,
             JSON.stringify(input.huskSize ?? row.husk_size),
             input.githubIdentity ?? row.github_identity,
+            repo,
+            moved?.installationId ?? row.installation_id,
+            moved?.id ?? row.github_repo_id,
+            JSON.stringify(previous),
           ],
         );
+        if (
+          moved &&
+          (moved.repo !== oldRepo ||
+            moved.installationId !== Number(row.installation_id))
+        ) {
+          await s.templates.rebuild(row.id as string);
+        }
         return json({ project: await projectView(s, updated as Row) });
       },
     },
@@ -191,6 +233,7 @@ export function projectRoutes(s: Services): Route[] {
           row.id,
           s.now(),
         ]);
+        s.templates.projectDeleted(row.id as string);
         return noContent();
       },
     },

@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
-import type { Usage } from "../api.ts";
-import { formatTokens } from "../ui.tsx";
+import type { ThreadNotice, Usage } from "../api.ts";
+import { formatTime, formatTokens } from "../ui.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -27,20 +27,60 @@ type Props = {
    * started.
    */
   sender?: (turnId: string) => string | undefined;
+  /** Lines the server posted in the thread, oldest first. */
+  notices?: ThreadNotice[];
+  /**
+   * When a turn was created, from its `Turn`. A notice shows before the
+   * first turn created after it.
+   */
+  createdAt?: (turnId: string) => string | undefined;
 };
 
-export function ThreadTimeline({ timeline, userName, billed, sender }: Props) {
+export function ThreadTimeline({
+  timeline,
+  userName,
+  billed,
+  sender,
+  notices = [],
+  createdAt,
+}: Props) {
+  let next = 0;
+  /** The notices from before `at` that did not show yet. */
+  const noticesBefore = (at: number) => {
+    const start = next;
+    for (const notice of notices.slice(start)) {
+      if (Date.parse(notice.at) >= at) break;
+      next++;
+    }
+    return notices.slice(start, next).map((notice) => (
+      <p
+        key={`${notice.at} ${notice.message}`}
+        className="thread-notice"
+        role="note"
+      >
+        {notice.message}{" "}
+        <time className="muted" dateTime={notice.at}>
+          {formatTime(notice.at)}
+        </time>
+      </p>
+    ));
+  };
   return (
     <div className="timeline">
-      {timeline.turns.map((turn) => (
-        <TurnView
-          key={turn.turnId}
-          turn={turn}
-          userName={userName}
-          billed={billed}
-          senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
-        />
-      ))}
+      {timeline.turns.map((turn) => {
+        const at = createdAt?.(turn.turnId);
+        return [
+          ...(at === undefined ? [] : noticesBefore(Date.parse(at))),
+          <TurnView
+            key={turn.turnId}
+            turn={turn}
+            userName={userName}
+            billed={billed}
+            senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
+          />,
+        ];
+      })}
+      {noticesBefore(Number.POSITIVE_INFINITY)}
       {timeline.invalidCount > 0 && (
         <p className="notice" role="status">
           Skipped {timeline.invalidCount} message

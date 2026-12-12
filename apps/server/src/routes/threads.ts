@@ -67,6 +67,13 @@ export async function threadView(
     "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running' LIMIT 1",
     [threadId],
   );
+  // The last 50 notices, oldest first.
+  const notices = (
+    await db.query(
+      "SELECT message, created_at FROM thread_notices WHERE thread_id = $1 ORDER BY id DESC LIMIT 50",
+      [threadId],
+    )
+  ).reverse();
   return {
     id: row.id as string,
     projectId: row.project_id as string,
@@ -84,6 +91,16 @@ export async function threadView(
         }
       : null,
     activeTurnId: active?.id ?? null,
+    restoreFailed: row.restore_failed_at
+      ? {
+          message: row.restore_failed_message as string,
+          at: new Date(row.restore_failed_at as string).toISOString(),
+        }
+      : null,
+    notices: notices.map((notice) => ({
+      message: notice.message as string,
+      at: new Date(notice.created_at as string).toISOString(),
+    })),
     createdAt: new Date(row.created_at as string).toISOString(),
     updatedAt: new Date(row.updated_at as string).toISOString(),
   };
@@ -349,6 +366,33 @@ export function threadRoutes(s: Services): Route[] {
           ctx.params.turnId as string,
         );
         return json({ turn }, 202);
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/api/threads/:id/start-fresh",
+      access: ["active"],
+      handler: async (ctx) => {
+        await body(ctx, z.object({}));
+        const me = user(ctx);
+        const thread = await memberThread(s.db, me.id, ctx.params.id as string);
+        const outcome = await s.turns.startFresh(
+          thread.id as string,
+          me.username,
+        );
+        if (outcome === "not-blocked") {
+          throw new HttpError(
+            "not-blocked",
+            "This thread has no failed restore to start fresh from.",
+          );
+        }
+        if (outcome === "delete-failed") {
+          throw new HttpError(
+            "backup-delete-failed",
+            "The host did not delete the saved work. Nothing changed. Try again later.",
+          );
+        }
+        return noContent();
       },
     },
     {

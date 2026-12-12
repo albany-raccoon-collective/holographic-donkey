@@ -14,6 +14,16 @@ Both axes run as parallel subagents with fresh context, so neither masks the oth
 
 The input is a pull request number. If the user gave none, ask for it.
 
+## Review depth
+
+The brief names a depth. If it names none, use standard.
+
+- **Quick**: docs, comments, renames, one-line or mechanical changes, and a re-review of a push that only merged `main` or changed one small fix. Do steps 1 to 3 and 6 yourself, with no subagents. Read the diff, run `bun run check`, and for a merge use `git show --remerge-diff` to confirm that only the conflict resolution changed.
+- **Standard**: the full process below.
+- **Deep**: `deploy/`, `husk/`, auth, credentials, network rules, `packages/protocol`, and concurrency. The full process, and the brief's risk areas get extra probes.
+
+Match the cost of a check to the risk. Do not build toolchains or extra environments unless a named risk needs them.
+
 ## 1. Pin the pull request
 
 ```bash
@@ -40,7 +50,7 @@ These checks are mechanical, so do them before starting the subagents and pass t
 
 Start both Task calls in the same turn and wait for both reports. Tell both subagents not to edit files, and give both the diff command, the commit list, the reviewed SHA, and `git show <reviewed SHA>:<path>` for reading whole files.
 
-**Standards subagent.** Give it the standards sources: `AGENTS.md`, `CONTRIBUTING.md`, the `AGENTS.md` and `README.md` of every directory the diff touches, and `biome.json`, `tsconfig.json`, and `package.json`. Paste in the smell baseline below in full. Brief: "Report, per file or hunk, (a) every place the diff breaks a documented standard, citing the file and rule, and (b) any baseline smell, named, with the hunk quoted. Mark each finding blocking or non-blocking. A documented-standard breach can be blocking; a baseline smell is always non-blocking, and a documented repo standard overrides the baseline. Skip what `bun run check` already enforces. Under 400 words."
+**Standards subagent.** Give it the standards sources: `AGENTS.md`, `CONTRIBUTING.md`, the `AGENTS.md` and `README.md` of every directory the diff touches, and `biome.json`, `tsconfig.json`, and `package.json`. Paste in the smell baseline below in full. Brief: "Report, per file or hunk, (a) every place the diff breaks a documented standard, citing the file and rule, and (b) any baseline smell, named, with the hunk quoted. Mark each finding blocking or non-blocking. A documented-standard breach can be blocking; a baseline smell is always non-blocking, and a documented repo standard overrides the baseline. Skip what `bun run check` already enforces. Report at most three non-blocking smells, one line each, and only those that make a bug likely or the code hard to change; skip naming and style taste. Under 300 words."
 
 **Spec subagent.** Give it the full issue (body and labels) and your scope findings from step 3. Brief: "Report (a) acceptance criteria that are missing or partial, (b) behavior the diff adds that the issue did not ask for, (c) criteria that look implemented but wrong, and (d) behavior the diff changes without a test that covers it. Documentation-only and config-only changes need no tests. Quote the issue line for each finding and mark each blocking or non-blocking: (a), (c), (d), and out-of-scope paths are blocking; small scope creep inside the named directories is non-blocking. Under 400 words."
 
@@ -81,6 +91,8 @@ Then post exactly one review comment with the normal token, using `gh pr review 
 Keep the two axes in separate sections, as the subagents reported them. Do not merge or rerank findings across axes.
 
 Finish by telling the user the verdict, the status that was set, and the comment's URL.
+
+If the brief names an author thread and the verdict is "Changes needed", send the author thread the blocking findings, each with its smallest fix, with `send_thread_message`. Do not send it findings that need a person to decide. Send the orchestrator thread a short message: the verdict, the reviewed SHA, the status, the comment URL, and any finding that needs a decision. When the author reports a new head, review it again and report to both threads the same way. If the brief names no author thread, send all findings to the orchestrator.
 
 ## After a new push
 

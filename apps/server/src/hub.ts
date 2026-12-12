@@ -15,6 +15,9 @@ import {
   PROTOCOL_VERSION,
   type Register,
   StreamChannel,
+  type StreamOpen,
+  StreamOpenSchema,
+  TERMINAL_SESSION,
   type TokenRequest,
   type TokenResponse,
   type Transport,
@@ -46,6 +49,10 @@ interface PortalWaiter {
   grant(): void;
   fail(error: Error): void;
 }
+/** A `stream.open` without the fields that the hub fills in. */
+type ChannelOpen<T = StreamOpen> = T extends unknown
+  ? Omit<T, "type" | "channelId">
+  : never;
 /** Three missed heartbeats mean the connection is dead. */
 const MISSED_HEARTBEATS = 3;
 
@@ -285,19 +292,61 @@ export class HostHub {
     return (this.portalSlots.get(huskId)?.waiting.length ?? 0) > 0;
   }
 
+  /**
+   * Opens a `terminal` channel to the shared tmux session of a husk. The
+   * channel credits the host only when its reader calls `credit`. Throws if
+   * the host is not connected.
+   */
+  openTerminal(
+    hostId: string,
+    huskId: string,
+    size: { cols: number; rows: number },
+  ): StreamChannel {
+    return this.openChannel(
+      hostId,
+      { kind: "terminal", huskId, session: TERMINAL_SESSION, ...size },
+      true,
+    );
+  }
+
+  /** Sends `terminal.resize` for an open terminal channel. */
+  resizeTerminal(
+    hostId: string,
+    channel: StreamChannel,
+    size: { cols: number; rows: number },
+  ): void {
+    const connection = this.connections.get(hostId);
+    if (
+      channel.closed ||
+      connection?.channels.get(channel.channelId) !== channel
+    )
+      return;
+    this.send(connection, {
+      type: "terminal.resize",
+      channelId: channel.channelId,
+      ...size,
+    });
+  }
+
   private openChannel(
     hostId: string,
-    open:
-      | { kind: "agent-events"; huskId: string }
-      | { kind: "portal"; huskId: string; port: number },
+    open: ChannelOpen,
     manualCredit = false,
   ): StreamChannel {
     const connection = this.connections.get(hostId);
     if (!connection?.registered) {
       throw new Error(`host ${hostId} is not connected`);
     }
-    // Channel IDs are never reused on a connection.
-    const channelId = connection.nextChannelId++;
+    // Channel IDs are never reused on a connection. The open is checked
+    // before the channel exists: a host agent drops an invalid open with
+    // only a log line, and the channel would never close.
+    const channelId = connection.nextChannelId;
+    const message = StreamOpenSchema.parse({
+      type: "stream.open",
+      channelId,
+      ...open,
+    });
+    connection.nextChannelId++;
     const channel: StreamChannel = new StreamChannel(
       channelId,
       (frame) => this.sendFrame(connection, frame),
@@ -308,7 +357,7 @@ export class HostHub {
       manualCredit,
     );
     connection.channels.set(channelId, channel);
-    this.send(connection, { type: "stream.open", channelId, ...open });
+    this.send(connection, message);
     return channel;
   }
 

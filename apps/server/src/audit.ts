@@ -23,7 +23,9 @@ export type AuditAction =
   | "thread.member-removed"
   | "admin.created"
   | "user.cap-changed"
-  | "host.added";
+  | "host.added"
+  | "terminal.opened"
+  | "terminal.closed";
 
 export interface AuditEntry {
   action: AuditAction;

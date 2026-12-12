@@ -1138,15 +1138,21 @@ export class HostAgent {
       channel.close(`husk ${open.huskId} is not running`);
       return;
     }
-    if (open.kind === "terminal") {
-      void this.serveTerminal(open, channel, forget);
-      return;
+    // A process that does not start must close its channel, to free its slot.
+    try {
+      if (open.kind === "terminal") {
+        void this.serveTerminal(open, channel, forget);
+      } else if (open.kind === "portal") {
+        this.servePortal(open.huskId, open.port, channel);
+      } else {
+        this.serveAgentEvents(open.huskId, channel);
+      }
+    } catch (error) {
+      this.log(
+        `starting channel ${channelId} in husk ${open.huskId}: ${errorMessage(error)}`,
+      );
+      channel.close(`could not start a process in husk ${open.huskId}`);
     }
-    if (open.kind === "portal") {
-      this.servePortal(open.huskId, open.port, channel);
-      return;
-    }
-    this.serveAgentEvents(open.huskId, channel);
   }
 
   /**
@@ -1215,22 +1221,31 @@ export class HostAgent {
       return;
     }
 
-    const pty = this.driver.openTerminal(
-      huskId,
-      [
-        "tmux",
-        "-L",
-        TERMINAL_TMUX_SOCKET,
-        "-N",
-        "new-session",
-        "-A",
-        "-s",
-        open.session,
-        "-c",
-        REPO_DIR,
-      ],
-      terminal.size,
-    );
+    let pty: HuskTerminal;
+    try {
+      pty = this.driver.openTerminal(
+        huskId,
+        [
+          "tmux",
+          "-L",
+          TERMINAL_TMUX_SOCKET,
+          "-N",
+          "new-session",
+          "-A",
+          "-s",
+          open.session,
+          "-c",
+          REPO_DIR,
+        ],
+        terminal.size,
+      );
+    } catch (error) {
+      this.log(
+        `starting the terminal in husk ${huskId}: ${errorMessage(error)}`,
+      );
+      channel.close(TERMINAL_DOWN_REASON);
+      return;
+    }
     terminal.pty = pty;
     this.pipe(huskId, channel, pty, async () => {
       const code = await pty.exited;

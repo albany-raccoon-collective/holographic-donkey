@@ -2270,6 +2270,64 @@ test("a husk has at most 64 open channels of all kinds, a close frees a slot, an
   expect(closes.get(over.channelId)).toBe(
     "The husk has too many open channels (limit 64).",
   );
+
+  // A process that ends in the husk frees its slot too.
+  (driver.processes.at(-1) as FakeProcess).end();
+  await settle();
+  const afterEnd = open("husk-1", 1);
+  await settle();
+  expect(afterEnd.closed).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a channel whose process does not start closes and frees its slot", async () => {
+  let fail = false;
+  const driver = new FakeDriver({
+    open: (huskId, command) => {
+      if (fail && command.includes(HUSK_FILES.connect)) {
+        throw new Error("spawn EMFILE");
+      }
+      return new FakeProcess(huskId, command);
+    },
+  });
+  const openTerminalOk = driver.openTerminal.bind(driver);
+  driver.openTerminal = (...args) => {
+    if (fail) throw new Error("spawn ENOENT");
+    return openTerminalOk(...args);
+  };
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  const open = (i: number) =>
+    i % 3 === 0
+      ? openTerminal(cp).channel
+      : i % 3 === 1
+        ? cp.openStream("chocolate", { kind: "agent-events", huskId: "husk-1" })
+        : cp.openStream("chocolate", {
+            kind: "portal",
+            huskId: "husk-1",
+            port: 3000,
+          });
+
+  // 64 failed starts each get stream.close from the host agent.
+  fail = true;
+  const failed = Array.from({ length: 64 }, (_, i) => {
+    const channel = open(i);
+    let reason: string | undefined;
+    channel.onClose = (why) => {
+      reason = why;
+    };
+    return { channel, reason: () => reason };
+  });
+  await settle();
+  expect(new Set(failed.map((f) => f.reason()))).toEqual(
+    new Set(["could not start a process in husk husk-1", TERMINAL_DOWN_REASON]),
+  );
+
+  // They hold no slot, so 64 new channels open.
+  fail = false;
+  const next = Array.from({ length: 64 }, (_, i) => open(i));
+  await settle();
+  expect(next.every((channel) => !channel.closed)).toBe(true);
   expect(wire.invalid).toEqual([]);
 });
 

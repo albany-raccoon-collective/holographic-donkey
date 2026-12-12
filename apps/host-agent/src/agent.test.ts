@@ -38,6 +38,7 @@ import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
 import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
+import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
 import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
 import { CHECKED_FILES, type TemplateState, templateName } from "./template.ts";
@@ -528,12 +529,19 @@ test("stop backs up and shrinks a husk, and a spawn with restoreFrom restores al
   expect(wire.invalid).toEqual([]);
 });
 
-test("a backup over the limit drops untracked files, then orb-backup, and keeps git and the session", async () => {
-  const host = await setupLocal({ backupLimitBytes: 64 * 1024 });
+test("a backup over the configured limit drops untracked files, then orb-backup, and keeps git and the session", async () => {
+  // HD_BACKUP_LIMIT_MIB=1, as hd-setup install --backup-limit-mib 1 writes it.
+  const host = await setupLocal({ backupLimitBytes: backupLimitBytes("1") });
   const { cp } = host;
   await cp.sendJob("chocolate", spawn);
   makeWork(host);
-  const big = Buffer.from(crypto.getRandomValues(new Uint8Array(70 * 1024)));
+  // Under the default limit of 100 MiB, but over 1 MiB. getRandomValues
+  // fills at most 64 KiB at a time.
+  const big = Buffer.concat(
+    Array.from({ length: 17 }, () =>
+      crypto.getRandomValues(new Uint8Array(64 * 1024)),
+    ),
+  );
   writeFileSync(join(host.repo("husk-1"), "big-untracked.bin"), big);
   let stopped = await cp.sendJob("chocolate", {
     kind: "stop",
@@ -542,7 +550,7 @@ test("a backup over the limit drops untracked files, then orb-backup, and keeps 
   if (!stopped.ok || stopped.output.kind !== "stop")
     throw new Error("stop failed");
   expect(stopped.output.backup?.dropped).toEqual(["untracked"]);
-  expect(stopped.output.backup?.bytes).toBeLessThanOrEqual(64 * 1024);
+  expect(stopped.output.backup?.bytes).toBeLessThanOrEqual(1024 * 1024);
 
   await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
   writeFileSync(join(host.repo("husk-1"), ".amp/in/orb-backup/big.bin"), big);

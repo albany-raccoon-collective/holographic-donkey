@@ -42,7 +42,13 @@ async function setup(lifecycle: Partial<LifecycleSettings> = SHORT) {
   h = await startServer({ lifecycle });
   const alice = await activeUser(h, "alice", { admin: true });
   h.github.reach.set("alice-gh", [
-    { repo: REPO, private: true, defaultBranch: "main", installationId: 77 },
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
   ]);
   const start = await alice.client.req("POST", "/api/github/connect", {});
   const state = new URL(start.body.url).searchParams.get("state") as string;

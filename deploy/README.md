@@ -13,7 +13,7 @@ Runs Holographic Donkey on your own machine with Incus: the control plane, a hos
 ## Install
 
 ```sh
-git clone https://github.com/ceceradio/holographic-donkey.git
+git clone https://github.com/albany-raccoon-collective/holographic-donkey.git
 cd holographic-donkey
 sudo deploy/hd-setup install
 ```

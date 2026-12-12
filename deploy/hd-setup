@@ -813,7 +813,7 @@ common_settings() {
 # The repo and the branch that install, update, and auto-update use.
 repo_settings() {
   repo_url=${HD_REPO_URL:-$(setting REPO_URL)}
-  repo_url=${repo_url:-https://github.com/ceceradio/holographic-donkey.git}
+  repo_url=${repo_url:-https://github.com/albany-raccoon-collective/holographic-donkey.git}
   branch=${branch:-$(setting BRANCH)}
   branch=${branch:-main}
   if [[ $branch == -* || $(git check-ref-format --branch "$branch" 2>/dev/null) != "$branch" ]]; then

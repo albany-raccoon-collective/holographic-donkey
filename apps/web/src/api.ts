@@ -96,6 +96,14 @@ export type Husk = {
   /** False: the husk could not restore the thread's earlier husk. */
   restored: boolean | null;
 };
+/** A port of the thread's husk that members open at `url` (#78 D7). */
+export type Portal = {
+  port: number;
+  url: string;
+  /** The ID of the user who added the portal. */
+  createdBy: string;
+  createdAt: string;
+};
 export type Passkey = {
   id: string;
   name: string;
@@ -330,6 +338,8 @@ const errorTexts: Record<string, string> = {
   "invalid-value": `A value must have 1 to ${ENV_VALUE_MAX_BYTES.toLocaleString("en-US")} bytes and no NUL character.`,
   "too-many-secrets": "This scope has 100 secrets. Delete one first.",
   "turn-ended": "This turn already ended.",
+  "invalid-port": "A port is a whole number from 1 to 65535.",
+  "portal-limit": "This thread has 16 portals, the maximum. Delete one first.",
   "project-has-threads": "Delete the threads of this project first.",
   "reauth-required": "You must confirm your identity to do this.",
   "user-not-found": "No user has that username.",

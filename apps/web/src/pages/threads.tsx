@@ -19,6 +19,7 @@ import { Link, navigate } from "../router.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
+import { PortalsPanel } from "./portals.tsx";
 
 const huskLabels: Record<string, string> = {
   pending: "Husk pending",
@@ -251,6 +252,7 @@ export function ThreadView({
         </div>
       </header>
       <SharePanel thread={thread} me={me} />
+      <PortalsPanel threadId={thread.id} members={thread.members} me={me} />
       {stream.closedReason && (
         <p className="error" role="alert">
           {stream.closedReason}

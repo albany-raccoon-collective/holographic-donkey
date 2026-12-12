@@ -648,6 +648,7 @@ tr.total td {
 }
 
 .share summary,
+.portals summary,
 .secrets summary {
   cursor: pointer;
   font-weight: 600;
@@ -655,6 +656,11 @@ tr.total td {
 
 .secrets {
   margin-top: 8px;
+}
+
+/* A portal URL has about 50 characters and no spaces. */
+.portal-link {
+  overflow-wrap: anywhere;
 }
 
 .turn-queued {

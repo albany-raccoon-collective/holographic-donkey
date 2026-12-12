@@ -1272,18 +1272,14 @@ export class Turns {
 
   /** Fails a running turn that has no `turn.started`. The husk stays. */
   private async startTimedOut(threadId: string, turnId: string): Promise<void> {
-    const waiting = await one(
-      this.deps.db,
-      "SELECT 1 FROM turns WHERE id = $1 AND status = 'running' AND started_at IS NULL",
-      [turnId],
-    );
-    if (!waiting) return;
-    this.deps.log.warn("the runner did not start the turn", { turnId });
-    await this.end(threadId, turnId, {
-      status: "failed",
+    const outcome = {
+      status: "failed" as const,
       reason: RUNNER_NO_START_REASON,
-    });
-    this.kick(threadId);
+    };
+    if (await this.end(threadId, turnId, outcome, true)) {
+      this.deps.log.warn("the runner did not start the turn", { turnId });
+      this.kick(threadId);
+    }
   }
 
   /**
@@ -1367,16 +1363,22 @@ export class Turns {
     entry.channel.write(encodeLine(AgentRunnerInputSchema.parse(ack)));
   }
 
-  /** Ends a turn with its first outcome, revokes its token, and tells browsers. */
+  /**
+   * Ends a turn with its first outcome, revokes its token, and tells browsers.
+   * With `unstarted`, only a turn with no `turn.started` ends. Returns
+   * whether the turn ended.
+   */
   private async end(
     threadId: string,
     turnId: string,
     outcome: TurnOutcome,
-  ): Promise<void> {
+    unstarted = false,
+  ): Promise<boolean> {
     const ended = await this.deps.db.transaction(async (tx) => {
       const rows = await tx.query(
         `UPDATE turns SET status = $2, reason = $3, ended_at = $4
-         WHERE id = $1 AND status IN ('queued', 'running') RETURNING id`,
+         WHERE id = $1 AND status IN ('queued', 'running')
+           ${unstarted ? "AND started_at IS NULL" : ""} RETURNING id`,
         [
           turnId,
           outcome.status,
@@ -1391,7 +1393,7 @@ export class Turns {
       );
       return true;
     });
-    if (!ended) return;
+    if (!ended) return false;
     clearTimeout(this.startTimers.get(turnId));
     this.startTimers.delete(turnId);
     await this.husks.worked(threadId);
@@ -1404,6 +1406,7 @@ export class Turns {
       [turnId],
     );
     if (turn) await this.kickSender(turn.sender_user_id as string);
+    return true;
   }
 
   private async publishEnded(

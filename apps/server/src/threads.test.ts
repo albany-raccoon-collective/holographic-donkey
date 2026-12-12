@@ -10,6 +10,7 @@ import {
   LineDecoder,
   type StreamChannel,
 } from "@holographic-donkey/protocol";
+import { githubConnections } from "./routes/github.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -1307,24 +1308,69 @@ describe("turn start timeout", () => {
 
   test("turn.start sent again after a reconnect waits the full limit again", async () => {
     await h.close();
-    // Longer than the 1 s reopen delay, so the second send must answer.
-    h = await startServer({ turnStartTimeoutMs: 1200 });
+    // Longer than the 1 s reopen delay, so the resend comes before the
+    // first wait ends.
+    const limit = 1500;
+    h = await startServer({ turnStartTimeoutMs: limit });
     const { alice, threadId } = await sharedThread();
     const turnId = crypto.randomUUID();
-    const { channels } = await droppingHost(new Set([turnId]), true);
+    const { channels } = await droppingHost(new Set([turnId]));
     await send(alice, threadId, turnId);
-    await until(() => channels.length === 1);
     await until(
       async () => (await turns(alice, threadId))[0]?.status === "running",
     );
+    // The first send was before this time, and the resend comes at least
+    // 1 s later, after the reopen delay.
+    const firstSent = Date.now();
     channels[0]?.close("test drop");
+    await until(() => channels.length === 2);
+    // After the limit from the first send, before the limit from the resend.
+    await Bun.sleep(firstSent + limit + 200 - Date.now());
+    expect((await turns(alice, threadId))[0].status).toBe("running");
+    channels[1]?.write(
+      encodeLine({
+        type: "turn.started",
+        turnId,
+        threadId,
+        senderUserId: alice.id,
+      }),
+    );
     await until(
       async () => (await turns(alice, threadId))[0]?.startedAt !== null,
     );
-    expect(channels.length).toBe(2);
-    // Past the limit from the first send: the turn still runs.
-    await Bun.sleep(1400);
     expect((await turns(alice, threadId))[0].status).toBe("running");
+  });
+
+  test("a turn.started that comes as the wait ends keeps the turn running", async () => {
+    await h.close();
+    h = await startServer({ turnStartTimeoutMs: 200 });
+    const { alice, threadId } = await sharedThread();
+    const turnId = crypto.randomUUID();
+    await droppingHost(new Set([turnId]));
+    await send(alice, threadId, turnId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    // The next transaction is the one that would end the turn. Just before
+    // it, the turn gets its turn.started, as if it came in at that time.
+    const db = h.app.services.db;
+    const transaction = db.transaction;
+    let started = false;
+    db.transaction = async (fn) => {
+      db.transaction = transaction;
+      await db.query("UPDATE turns SET started_at = $2 WHERE id = $1", [
+        turnId,
+        new Date(h.clock.t),
+      ]);
+      started = true;
+      return transaction(fn);
+    };
+    await until(() => started);
+    await h.app.services.turns.idle();
+    expect((await turns(alice, threadId))[0]).toMatchObject({
+      status: "running",
+      reason: null,
+    });
   });
 
   test("a server restart during the wait still fails the turn", async () => {
@@ -1348,7 +1394,7 @@ describe("turn start timeout", () => {
       events: s.events,
       log: s.log,
       github: s.github,
-      githubConnections: undefined as never,
+      githubConnections: githubConnections(s),
       settings: s.config.lifecycle,
       templates: s.templates,
       turnStartTimeoutMs: 200,

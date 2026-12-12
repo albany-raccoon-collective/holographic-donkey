@@ -1,0 +1,172 @@
+// The terminal WebSocket of a thread (#86, #77 decision 5):
+// `GET /api/threads/:id/terminal?cols=&rows=`. Binary frames carry terminal
+// bytes both ways. The browser sends text frames only to resize. Before the
+// husk runs, the server sends text frames that say why the terminal waits.
+
+/** What the Terminal tab shows above the terminal. */
+export type TerminalStatus =
+  | { kind: "connecting" }
+  | { kind: "connected" }
+  | { kind: "waiting"; text: string }
+  | { kind: "closed"; text: string };
+
+/** The least time between two resize frames. */
+export const RESIZE_INTERVAL_MS = 100;
+
+export function terminalUrl(
+  location: { protocol: string; host: string },
+  threadId: string,
+  cols: number,
+  rows: number,
+): string {
+  const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${scheme}//${location.host}/api/threads/${encodeURIComponent(threadId)}/terminal?cols=${cols}&rows=${rows}`;
+}
+
+const waitTexts: Record<string, string> = {
+  start: "Starting a husk now…",
+  wake: "Waking the husk…",
+  cap: "Waits: you already have your maximum number of running turns. The terminal connects when one of your turns ends.",
+  room: "Waits: no host has room for a husk now. The terminal connects when room comes back.",
+  template:
+    "Waits: the project's setup script runs in a new template. The terminal connects when the template is ready. This can take some minutes.",
+};
+
+/** Why the terminal waits, in words. */
+export function waitText(reason: string): string {
+  return waitTexts[reason] ?? "Waiting for the husk…";
+}
+
+const closeTexts: Record<number, string> = {
+  1008: "The server closed the terminal because it did not accept a frame.",
+  4401: "Your session ended. Log in again.",
+  4403: "You are no longer a member of this thread.",
+  4404: "This thread was deleted.",
+  4409: "The husk cannot start now.",
+  4410: "The terminal closed.",
+  4429: "You have the maximum number of terminals open on this thread. Close one, then reconnect.",
+};
+
+/**
+ * Why the terminal closed. The reason in the close frame comes first, such
+ * as "The husk paused." It is shown as text only.
+ */
+export function closeText(code: number, reason: string): string {
+  if (reason.trim() !== "") return reason;
+  return closeTexts[code] ?? "The terminal connection was lost.";
+}
+
+type ServerFrame = { type: "waiting"; reason: string } | { type: "ready" };
+
+function parseServerFrame(data: string): ServerFrame | null {
+  try {
+    const value: unknown = JSON.parse(data);
+    if (typeof value !== "object" || value === null) return null;
+    const frame = value as Record<string, unknown>;
+    if (frame.type === "ready") return { type: "ready" };
+    if (frame.type === "waiting" && typeof frame.reason === "string") {
+      return { type: "waiting", reason: frame.reason };
+    }
+  } catch {
+    // A frame that is not JSON is skipped.
+  }
+  return null;
+}
+
+/**
+ * One terminal socket. It never reconnects by itself: after a close, the
+ * Terminal tab shows the reason and a Reconnect button.
+ */
+export class TerminalSocket {
+  private socket: WebSocket;
+  private encoder = new TextEncoder();
+  private opened = false;
+  private stopped = false;
+  /** The size the server knows: from the URL, then from each resize frame. */
+  private sentSize: { cols: number; rows: number };
+  private wantedSize: { cols: number; rows: number };
+  private lastResizeAt = Number.NEGATIVE_INFINITY;
+  private resizeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(
+    url: string,
+    size: { cols: number; rows: number },
+    handlers: {
+      onData: (bytes: Uint8Array) => void;
+      onStatus: (status: TerminalStatus) => void;
+    },
+  ) {
+    this.sentSize = { ...size };
+    this.wantedSize = { ...size };
+    this.socket = new WebSocket(url);
+    this.socket.binaryType = "arraybuffer";
+    handlers.onStatus({ kind: "connecting" });
+    this.socket.onopen = () => {
+      this.opened = true;
+      handlers.onStatus({ kind: "connected" });
+      this.flushResize();
+    };
+    this.socket.onmessage = (event: MessageEvent) => {
+      if (typeof event.data === "string") {
+        const frame = parseServerFrame(event.data);
+        if (frame?.type === "waiting") {
+          handlers.onStatus({ kind: "waiting", text: waitText(frame.reason) });
+        } else if (frame?.type === "ready") {
+          handlers.onStatus({ kind: "connected" });
+        }
+        return;
+      }
+      handlers.onData(new Uint8Array(event.data as ArrayBuffer));
+    };
+    this.socket.onclose = (event: CloseEvent) => {
+      clearTimeout(this.resizeTimer);
+      if (this.stopped) return;
+      this.stopped = true;
+      handlers.onStatus({
+        kind: "closed",
+        text: closeText(event.code, event.reason ?? ""),
+      });
+    };
+  }
+
+  /** Sends what the user typed, as a binary frame. */
+  send(data: string) {
+    if (this.opened && !this.stopped) {
+      this.socket.send(this.encoder.encode(data));
+    }
+  }
+
+  /**
+   * Asks for a new size. The server gets at most one resize frame in each
+   * RESIZE_INTERVAL_MS, with the latest size, and no frame for the size it
+   * already has.
+   */
+  resize(cols: number, rows: number) {
+    this.wantedSize = { cols, rows };
+    this.flushResize();
+  }
+
+  private flushResize() {
+    if (!this.opened || this.stopped || this.resizeTimer !== undefined) return;
+    const wait = this.lastResizeAt + RESIZE_INTERVAL_MS - Date.now();
+    if (wait > 0) {
+      this.resizeTimer = setTimeout(() => {
+        this.resizeTimer = undefined;
+        this.flushResize();
+      }, wait);
+      return;
+    }
+    const { cols, rows } = this.wantedSize;
+    if (cols === this.sentSize.cols && rows === this.sentSize.rows) return;
+    this.socket.send(JSON.stringify({ type: "resize", cols, rows }));
+    this.sentSize = { cols, rows };
+    this.lastResizeAt = Date.now();
+  }
+
+  /** Closes the socket, for example when the tab or the page closes. */
+  close() {
+    this.stopped = true;
+    clearTimeout(this.resizeTimer);
+    this.socket.close();
+  }
+}

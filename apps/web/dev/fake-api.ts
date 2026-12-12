@@ -8,6 +8,11 @@ import {
   streamJsonExamples,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
+import {
+  createFakeTerminals,
+  parseTerminalSize,
+  type TerminalSize,
+} from "./fake-terminal.ts";
 
 // An in-memory fake of the browser API spec on #24
 // (https://github.com/ceceradio/holographic-donkey/issues/24#issuecomment-7574320717),
@@ -140,6 +145,8 @@ export type StreamData = {
   userId: string;
   sid: string;
   afterSeq: number;
+  /** Set for a terminal socket, which is not a thread stream. */
+  terminal: TerminalSize | null;
 };
 type Body = Record<string, unknown>;
 type Ctx = {
@@ -751,7 +758,7 @@ export function createFakeApi({
   }
   function broadcast(thread: FakeThread, frame: unknown) {
     for (const ws of sockets)
-      if (ws.data.threadId === thread.id) send(ws, frame);
+      if (ws.data.threadId === thread.id && !ws.data.terminal) send(ws, frame);
   }
   function emit(thread: FakeThread, event: AgentEvent) {
     const seq = (thread.events.at(-1)?.seq ?? 0) + 1;
@@ -2017,6 +2024,29 @@ export function createFakeApi({
         userId: session.userId,
         sid: session.sid,
         afterSeq,
+        terminal: null,
+      };
+      if (server.upgrade(request, { data })) return undefined;
+      return fail(400, "invalid-request", "Expected a WebSocket upgrade.");
+    }
+
+    const terminal = url.pathname.match(/^\/api\/threads\/([^/]+)\/terminal$/);
+    if (terminal && method === "GET") {
+      if (!originOk(request))
+        return fail(403, "origin-mismatch", "Bad origin.");
+      if (session?.stage !== "active") {
+        return fail(401, "unauthenticated", "Log in.");
+      }
+      const thread = threads.get(terminal[1] ?? "");
+      if (!thread?.memberIds.includes(session.userId)) return notFound();
+      const size = parseTerminalSize(url);
+      if (!size) return fail(400, "invalid-request", "Bad cols or rows.");
+      const data = {
+        threadId: thread.id,
+        userId: session.userId,
+        sid: session.sid,
+        afterSeq: 0,
+        terminal: size,
       };
       if (server.upgrade(request, { data })) return undefined;
       return fail(400, "invalid-request", "Expected a WebSocket upgrade.");
@@ -2090,9 +2120,55 @@ export function createFakeApi({
     return notFound();
   }
 
+  // Terminal sockets are in `sockets` too, so a member removal or a thread
+  // delete closes them with 4403 or 4404.
+  const terminals = createFakeTerminals({
+    wait(threadId, userId) {
+      const thread = threads.get(threadId);
+      const state = thread?.husk?.state;
+      if (!thread || state === "running") return null;
+      if (state === "paused" || state === "stopped") return "wake";
+      if (state === "creating" || state === "failed" || state === "deleted") {
+        return { refuse: "Send a message to start the husk." };
+      }
+      // No husk: a terminal open starts one on the opener's cap, as a turn.
+      const user = userOf(userId);
+      const cap = user.maxConcurrentTurns ?? DEFAULT_MAX_CONCURRENT_TURNS;
+      const running = [...turns.values()].filter(
+        (t) => t.senderUserId === userId && t.status === "running",
+      ).length;
+      if (running >= cap) return "cap";
+      const project = projects.get(thread.projectId);
+      if (
+        project?.template?.state === "building" &&
+        !readyTemplates.has(project.id)
+      ) {
+        return "template";
+      }
+      return "start";
+    },
+    started(threadId) {
+      const thread = threads.get(threadId);
+      if (!thread) return;
+      thread.husk = {
+        state: "running",
+        lastUsedAt: Date.now(),
+        restored: thread.husk?.restored ?? null,
+      };
+      touch(thread);
+    },
+    paused(threadId) {
+      const thread = threads.get(threadId);
+      if (!thread?.husk) return;
+      thread.husk = { ...thread.husk, state: "paused" };
+      touch(thread);
+    },
+  });
+
   const websocket: WebSocketHandler<StreamData> = {
     open(ws) {
       sockets.add(ws);
+      if (ws.data.terminal) return terminals.open(ws);
       const thread = threads.get(ws.data.threadId);
       for (const { seq, event } of thread?.events ?? []) {
         if (seq > ws.data.afterSeq)
@@ -2101,9 +2177,11 @@ export function createFakeApi({
     },
     close(ws) {
       sockets.delete(ws);
+      terminals.close(ws);
     },
-    message() {
-      // The browser sends nothing on the socket.
+    message(ws, data) {
+      // The browser sends nothing on the thread stream.
+      if (ws.data.terminal) terminals.message(ws, data);
     },
   };
 

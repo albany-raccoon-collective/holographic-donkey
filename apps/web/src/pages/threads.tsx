@@ -16,6 +16,7 @@ import {
   type User,
 } from "../api.ts";
 import { Link, navigate } from "../router.tsx";
+import { TerminalTab } from "../thread/TerminalTab.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
@@ -206,6 +207,7 @@ export function ThreadView({
 }) {
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
+  const [terminalShown, setTerminalShown] = useState(false);
   const thread = stream.thread ?? loadedThread;
   const turns: Record<string, ApiTurn> = {};
   for (const turn of initialTurns) turns[turn.id] = turn;
@@ -235,7 +237,7 @@ export function ThreadView({
   const forgot = husk?.restored === false;
 
   return (
-    <div className="thread-page">
+    <div className={`thread-page${terminalShown ? " show-terminal" : ""}`}>
       <header className="thread-head">
         <div className="grow">
           <h1>{thread.title}</h1>
@@ -251,6 +253,25 @@ export function ThreadView({
           <HuskNote husk={husk} preparing={preparing} />
         </div>
       </header>
+      <div className="thread-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={!terminalShown}
+          onClick={() => setTerminalShown(false)}
+        >
+          Conversation
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={terminalShown}
+          onClick={() => setTerminalShown(true)}
+        >
+          Terminal
+        </button>
+      </div>
+      {terminalShown && <TerminalTab threadId={thread.id} />}
       <SharePanel thread={thread} me={me} />
       <PortalsPanel threadId={thread.id} members={thread.members} me={me} />
       {stream.closedReason && (

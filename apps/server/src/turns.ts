@@ -54,6 +54,9 @@ export const THREAD_DELETED_REASON =
 export const restoreFailedReason = (message: string) =>
   `The husk could not restore the thread's saved work (${message}). A thread member can choose Start fresh to continue without it.`;
 
+/** The longest `restore-failed` message the server stores and shows. */
+export const RESTORE_MESSAGE_MAX = 500;
+
 /** What `startFresh` did. */
 export type StartFreshOutcome = "done" | "not-blocked" | "delete-failed";
 
@@ -1010,8 +1013,30 @@ export class Turns {
       );
       this.onHuskGone?.(huskId);
       if (result.error.code === "restore-failed") {
-        // The host keeps the failed husk and the backup. The one retry gets
-        // a new husk ID and restores the same backup.
+        // The host keeps the failed husk and the backup. The failed husk
+        // still holds room, so delete it. Without keepBackup is safe: the
+        // backup belongs to the old husk ID, which this does not touch.
+        const deleted = await runJob(
+          this.deps.hub,
+          this.deps.jobTimeoutMs,
+          hostId,
+          `delete:${huskId}`,
+          { kind: "delete", huskId },
+        );
+        if (deleted !== "timeout" && deleted.ok) {
+          await this.huskState(hostId, {
+            type: "husk.state",
+            huskId,
+            state: "deleted",
+            at: this.deps.now().toISOString(),
+          });
+        } else {
+          this.deps.log.warn("failed husk not deleted", { threadId, huskId });
+        }
+        // The message can hold husk paths and git stderr; keep it short.
+        const message = result.error.message.slice(0, RESTORE_MESSAGE_MAX);
+        // The one retry gets a new husk ID and restores the same backup.
+        // A transient fault, such as an Incus exec timeout, passes on it.
         if (!retried) {
           this.deps.log.warn("restore failed; spawning one more time", {
             threadId,
@@ -1023,10 +1048,10 @@ export class Turns {
         await this.deps.db.query(
           `UPDATE threads SET restore_failed_message = $2, restore_failed_at = $3
            WHERE id = $1`,
-          [threadId, result.error.message, this.deps.now()],
+          [threadId, message, this.deps.now()],
         );
         this.onThreadChanged?.(threadId);
-        return fail(restoreFailedReason(result.error.message));
+        return fail(restoreFailedReason(message));
       }
       this.onThreadChanged?.(threadId);
       return fail(`The husk did not start: ${result.error.message}`);

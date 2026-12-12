@@ -17,7 +17,11 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
-import { restoreFailedReason } from "./turns.ts";
+import { RESTORE_MESSAGE_MAX, restoreFailedReason } from "./turns.ts";
+
+/** A restore error longer than the server keeps. */
+const RESTORE_ERROR = `test restore broke ${"x".repeat(600)}`;
+const STORED_ERROR = RESTORE_ERROR.slice(0, RESTORE_MESSAGE_MAX);
 
 // The husk lifecycle (#115) against FakeHostAgent, with short timers. The
 // clock is the harness clock, so a test moves time with h.advance().
@@ -689,7 +693,7 @@ async function blockedThread(
   let restoreBroken = false;
   const fake = await host({
     fail: options.fail,
-    failRestore: () => (restoreBroken ? "test restore broke" : undefined),
+    failRestore: () => (restoreBroken ? RESTORE_ERROR : undefined),
   });
   const threadId = await newThread();
   await pausedThread(alice, threadId, fake);
@@ -709,7 +713,7 @@ async function blockedThread(
 
 test("a failed restore spawns one more time with a new husk, then blocks the thread, and the next turn fails with no spawn", async () => {
   const { alice, fake, threadId, first } = await blockedThread();
-  const reason = restoreFailedReason("test restore broke");
+  const reason = restoreFailedReason(STORED_ERROR);
   const spawns = fake.jobs.filter((job) => job.kind === "spawn");
   // The first husk's spawn, then the restore and its one retry.
   expect(spawns).toHaveLength(3);
@@ -717,19 +721,25 @@ test("a failed restore spawns one more time with a new husk, then blocks the thr
   expect(spawns[2]).toMatchObject({ restoreFrom: first });
   const [, retryA, retryB] = spawns as Extract<Job, { kind: "spawn" }>[];
   expect(retryA?.huskId).not.toBe(retryB?.huskId);
-  expect(fake.agent.husks.get(retryA?.huskId as string)).toBe("failed");
-  expect(fake.agent.husks.get(retryB?.huskId as string)).toBe("failed");
+  // Each failed husk is deleted, so it holds no room; the backup stays.
+  for (const spawn of [retryA, retryB]) {
+    expect(fake.agent.husks.get(spawn?.huskId as string)).toBe("deleted");
+    expect(fake.jobs).toContainEqual({
+      kind: "delete",
+      huskId: spawn?.huskId as string,
+    });
+  }
   expect(fake.agent.backups.has(first)).toBe(true);
   expect((await lastTurn(alice, threadId)).reason).toBe(reason);
   const thread = await threadOf(alice, threadId);
   expect(thread.restoreFailed).toEqual({
-    message: "test restore broke",
+    message: STORED_ERROR,
     at: new Date(h.clock.t).toISOString(),
   });
   expect(thread.notices).toEqual([]);
 
-  // The host keeps a failed husk, so a retry with the same husk ID could not
-  // work: it fails with invalid-state, and the backup stays.
+  // The host remembers each husk ID, so a retry with the same husk ID could
+  // not work: it fails with invalid-state, and the backup stays.
   const again = await h.app.services.hub.jobs.run(
     "host-1",
     `test-spawn-again:${retryA?.huskId}`,

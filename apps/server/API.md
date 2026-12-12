@@ -97,7 +97,7 @@ type Thread = {
     restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns
   } | null;
   activeTurnId: string | null;
-  restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread
+  restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
   notices: { message: string; at: string }[]; // lines the server posts in the thread, oldest first
   createdAt: string; updatedAt: string;
 };

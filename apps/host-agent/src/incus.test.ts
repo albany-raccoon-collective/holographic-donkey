@@ -42,7 +42,9 @@ const huskId = `incus-test-${Date.now()}`;
 // The stop, backup, and restore test spawns two husks of one thread.
 const stopId = `${huskId}-stop`;
 const restoreId = `${huskId}-restore`;
-const testHusks = new Set([huskId, stopId, restoreId]);
+// The memory test (#156) spawns its own 4 GiB husk.
+const memoryId = `${huskId}-memory`;
+const testHusks = new Set([huskId, stopId, restoreId, memoryId]);
 
 const driver = new IncusDriver({ project, base: template });
 const backupDir = mkdtempSync(join(tmpdir(), "hd-backups-"));
@@ -1051,6 +1053,130 @@ sleep 5
     expect(log.join("\n")).toContain("setup sees [secret PROBE_SETUP]");
   },
   1_200_000,
+);
+
+/**
+ * The memory of a husk's VM, in MiB, as Incus reports it. While the VM is
+ * paused, the guest agent does not answer, so Incus reports the memory that
+ * the QEMU process holds on the host.
+ */
+async function vmMemoryMiB(id: string): Promise<number> {
+  const proc = Bun.spawnSync([
+    "incus",
+    "query",
+    `/1.0/instances/${vmName(id)}/state?project=${project}`,
+  ]);
+  const state = JSON.parse(proc.stdout.toString());
+  return Math.round(state.memory.usage / 1024 / 1024);
+}
+
+test.skipIf(!enabled)(
+  "a real 4 GiB husk gives its file cache back to the host before a pause, and the first typecheck after the wake is measured",
+  async () => {
+    const root = async (script: string) => {
+      const out = await driver.exec(memoryId, ["bash", "-c", script], {
+        user: "root",
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    const husk = async (script: string) => {
+      const out = await driver.exec(memoryId, ["bash", "-c", script], {
+        user: "husk",
+        cwd: "/home/husk/repo",
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    const memFreeMiB = async () =>
+      Math.round(
+        Number(
+          (await root("awk '/^MemFree:/ {print $2}' /proc/meminfo")).trim(),
+        ) / 1024,
+      );
+    const typecheck = async () => {
+      const started = Date.now();
+      await husk("bun run typecheck >/dev/null");
+      return Date.now() - started;
+    };
+    // Fills the guest's page cache with a 3000 MiB file.
+    const fill = () =>
+      root(
+        "test -f /var/tmp/fill || dd if=/dev/zero of=/var/tmp/fill bs=1M count=3000 status=none; sync; cat /var/tmp/fill >/dev/null",
+      );
+    const pausedMiB = async () => {
+      await driver.pause(memoryId);
+      await Bun.sleep(5000);
+      return vmMemoryMiB(memoryId);
+    };
+
+    await driver.spawn(memoryId, template, {
+      cpus: 2,
+      memoryMiB: 4096,
+      diskGiB: 10,
+    });
+    // Incus 7.6 and later give the guest free-page reporting: bit 5
+    // (VIRTIO_BALLOON_F_REPORTING) of the balloon driver's features.
+    const features = await root(
+      "cat /sys/bus/virtio/drivers/virtio_balloon/virtio*/features",
+    );
+    expect(features[5]).toBe("1");
+
+    // A real workload: this repo's typecheck, with the runner's own bun.
+    await Bun.$`incus --project ${project} file push --mode 0755 -- ${process.execPath} ${vmName(memoryId)}/usr/local/bin/bun`.quiet();
+    await driver.exec(
+      memoryId,
+      [
+        "git",
+        "clone",
+        "--quiet",
+        "--depth",
+        "1",
+        `https://github.com/${REPO}`,
+        "/home/husk/repo",
+      ],
+      { user: "husk", cwd: "/home/husk" },
+    );
+    await husk("bun install --frozen-lockfile >/dev/null");
+    await typecheck();
+    const warm = await typecheck();
+
+    // Before #156: a pause with a full cache.
+    await fill();
+    const fullCacheFreeMiB = await memFreeMiB();
+    const pausedFull = await pausedMiB();
+    await driver.wake(memoryId);
+    const afterWakeWithCache = await typecheck();
+
+    // After #156: the pause job reclaims, then pauses.
+    await fill();
+    const started = Date.now();
+    await driver.reclaim(memoryId);
+    const reclaimMs = Date.now() - started;
+    const reclaimedFreeMiB = await memFreeMiB();
+    const pausedReclaimed = await pausedMiB();
+    await driver.wake(memoryId);
+    const cold = await typecheck();
+    const warmAgain = await typecheck();
+
+    console.error(
+      JSON.stringify({
+        features,
+        fullCacheFreeMiB,
+        reclaimedFreeMiB,
+        reclaimMs,
+        pausedFullMiB: pausedFull,
+        pausedReclaimedMiB: pausedReclaimed,
+        typecheckMs: { warm, afterWakeWithCache, cold, warmAgain },
+        coldOverWarm: Number((cold / warmAgain).toFixed(2)),
+      }),
+    );
+    expect(reclaimedFreeMiB).toBeGreaterThan(3072);
+    expect(pausedReclaimed).toBeLessThan(2048);
+    expect(pausedReclaimed).toBeLessThan(pausedFull - 1024);
+    await driver.remove(memoryId);
+  },
+  900_000,
 );
 
 // A repo's .amp/services.yaml (#79). `web` is ready once its port answers,

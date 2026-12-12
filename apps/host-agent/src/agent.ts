@@ -396,6 +396,13 @@ export class HostAgent {
       case "pause":
         return this.withLock(huskId, async () => {
           this.expectState(huskId, ["running"]);
+          // Give the guest's file cache back to the host first (#156). A
+          // failure only means the paused husk holds more memory.
+          await this.driver.reclaim(huskId).catch((error) => {
+            this.log(
+              `could not reclaim the memory of husk ${huskId} before the pause, so it pauses with its cache: ${errorMessage(error)}`,
+            );
+          });
           await this.driver.pause(huskId);
           this.setState(huskId, "paused");
           void this.sendCapacity();

@@ -1533,7 +1533,39 @@ test("a wake whose env file write fails removes the old file, or pauses or stops
     expect(remove?.command).toEqual(["rm", "-f", "--", HUSK_ENV_PATH]);
     expect(remove?.options.user).toBe("root");
     expect(driver.husks.get("husk-1")?.state).toBe(state);
+    // Only the pause job reclaims; the fallback pause stays fast.
+    expect(driver.calls.get("reclaim:husk-1")).toBe(1);
     expect(wire.invalid).toEqual([]);
+    for (const agent of agents.splice(0)) agent.stop();
+  }
+});
+
+test("a pause job reclaims the guest's memory first, and pauses also if the reclaim fails", async () => {
+  for (const fails of [false, true]) {
+    const actions: string[] = [];
+    const driver = new FakeDriver({
+      before: (action) => {
+        actions.push(action);
+        if (fails && action === "reclaim") throw new Error("drop timed out");
+      },
+    });
+    const cp = new FakeControlPlane({ tokens: projectTokens });
+    const log: string[] = [];
+    await setup({ driver, cp, log: (message) => log.push(message) });
+    await cp.sendJob("chocolate", spawn);
+    const result = await cp.sendJob("chocolate", {
+      kind: "pause",
+      huskId: "husk-1",
+    });
+    expect(result).toEqual({
+      ok: true,
+      output: { kind: "pause", huskId: "husk-1" },
+    });
+    expect(actions.slice(-2)).toEqual(["reclaim", "pause"]);
+    expect(driver.husks.get("husk-1")?.state).toBe("paused");
+    const warned = log.filter((m) => m.includes("could not reclaim"));
+    expect(warned.length).toBe(fails ? 1 : 0);
+    if (fails) expect(warned[0]).toContain("drop timed out");
     for (const agent of agents.splice(0)) agent.stop();
   }
 });

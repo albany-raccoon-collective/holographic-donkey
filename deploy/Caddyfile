@@ -1,8 +1,14 @@
-# Caddy in hd-control. install.sh replaces @HD_WEB_HOST@.
+# Caddy in hd-control. render_caddyfile in lib.sh fills in the web host, the
+# internal listener, and the portal site.
 {
 	# Only TCP reaches this container, so no HTTP/3.
 	servers {
 		protocols h1 h2
+	}
+	# Before Caddy issues a certificate on demand, the server must answer 200
+	# for the name: only registered portals get one.
+	on_demand_tls {
+		ask http://@HD_INTERNAL_LISTEN@/tls-ask
 	}
 }
 
@@ -19,3 +25,5 @@ hd-control.internal:8443 {
 	tls internal
 	reverse_proxy 127.0.0.1:3001
 }
+
+@HD_PORTAL_SITE@

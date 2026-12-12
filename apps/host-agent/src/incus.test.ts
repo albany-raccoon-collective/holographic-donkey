@@ -10,16 +10,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createTransportPair,
+  decodeStreamFrame,
   type EnvEntry,
   encodeLine,
   FakeControlPlane,
+  type Frame,
   HUSK_ENV_PATH,
   type Job,
   type JobResult,
   LineDecoder,
+  STREAM_INITIAL_WINDOW,
+  type StreamChannel,
   type TokenRequest,
   type TokenResponse,
 } from "@holographic-donkey/protocol";
+import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import { HostAgent } from "./agent.ts";
 import { BASE_UUID_KEY, IncusDriver, SIZE_KEY, vmName } from "./incus.ts";
 import { backupFile, RESUME_LOG } from "./lifecycle.ts";
@@ -42,7 +47,10 @@ const huskId = `incus-test-${Date.now()}`;
 // The stop, backup, and restore test spawns two husks of one thread.
 const stopId = `${huskId}-stop`;
 const restoreId = `${huskId}-restore`;
-const testHusks = new Set([huskId, stopId, restoreId]);
+// The memory test (#156) spawns its own 4 GiB husk.
+const memoryId = `${huskId}-memory`;
+const terminalId = `${huskId}-term`;
+const testHusks = new Set([huskId, stopId, restoreId, memoryId, terminalId]);
 
 const driver = new IncusDriver({ project, base: template });
 const backupDir = mkdtempSync(join(tmpdir(), "hd-backups-"));
@@ -607,6 +615,77 @@ test.skipIf(!enabled)(
         { user: "husk" },
       );
       expect(bun.stdout.trim()).toBe("husk");
+
+      // #226: setup adds ~/.bun/bin to PATH only in ~/.bashrc. The build
+      // recorded the login shell's PATH in a file that husk cannot change.
+      const asRoot = (script: string) =>
+        driver.exec(husk1, ["bash", "-c", script], { user: "root" });
+      expect(
+        (
+          await asRoot(
+            `stat -c '%U:%G %a' -- ${AGENT_PATH_FILE} "$(dirname ${AGENT_PATH_FILE})"`,
+          )
+        ).stdout,
+      ).toBe("root:root 644\nroot:root 755\n");
+      expect((await asRoot(`cat ${AGENT_PATH_FILE}`)).stdout).toContain(
+        "/home/husk/.bun/bin:",
+      );
+      const change = await driver.exec(
+        husk1,
+        [
+          "sh",
+          "-c",
+          `echo /tmp >> ${AGENT_PATH_FILE} || rm -f ${AGENT_PATH_FILE} || mv ${AGENT_PATH_FILE} /tmp/x`,
+        ],
+        { user: "husk" },
+      );
+      expect(change.exitCode).not.toBe(0);
+      // A stand-in for Claude Code runs a non-interactive shell, as the Bash
+      // tool does, and finds bun by name.
+      const probe = `#!/bin/sh
+bash -c 'command -v bun && bun --version' > /tmp/path-probe 2>&1
+IFS= read -r line
+echo '{"type":"system","subtype":"init","session_id":"session-sh","model":"fake"}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"session-sh","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`;
+      const install = await driver.exec(
+        husk1,
+        [
+          "bash",
+          "-c",
+          "cat > /usr/local/bin/hd-path-probe && chmod 755 /usr/local/bin/hd-path-probe && echo HD_CLAUDE_PATH=/usr/local/bin/hd-path-probe >> /etc/holographic-donkey/agent-runner.env && systemctl restart agent-runner.service",
+        ],
+        { user: "root", stdin: probe },
+      );
+      expect(install.stderr).toBe("");
+      const channel = cp.openStream("incus-test", {
+        kind: "agent-events",
+        huskId: husk1,
+      });
+      const lines = new LineDecoder();
+      const fromRunner: string[] = [];
+      channel.onData = (data) => fromRunner.push(...lines.push(data));
+      channel.write(
+        encodeLine({
+          type: "turn.start",
+          threadId: "thread-path",
+          turnId: "turn-path",
+          senderUserId: "user-1",
+          text: "which bun",
+          resumeSessionId: null,
+        }),
+      );
+      const ended = () =>
+        fromRunner
+          .map((line) => JSON.parse(line))
+          .find((m) => m.type === "turn.ended");
+      for (let i = 0; i < 100 && !ended(); i++) await Bun.sleep(100);
+      expect(ended()?.outcome).toEqual({ status: "completed" });
+      channel.close();
+      expect((await asRoot("cat /tmp/path-probe")).stdout).toMatch(
+        /^\/home\/husk\/\.bun\/bin\/bun\n\d+\.\d+\.\d+\n$/,
+      );
+
       const parent = (
         await driver.exec(husk1, ["git", "rev-parse", `${head}~1`], {
           user: "husk",
@@ -1053,6 +1132,130 @@ sleep 5
   1_200_000,
 );
 
+/**
+ * The memory of a husk's VM, in MiB, as Incus reports it. While the VM is
+ * paused, the guest agent does not answer, so Incus reports the memory that
+ * the QEMU process holds on the host.
+ */
+async function vmMemoryMiB(id: string): Promise<number> {
+  const proc = Bun.spawnSync([
+    "incus",
+    "query",
+    `/1.0/instances/${vmName(id)}/state?project=${project}`,
+  ]);
+  const state = JSON.parse(proc.stdout.toString());
+  return Math.round(state.memory.usage / 1024 / 1024);
+}
+
+test.skipIf(!enabled)(
+  "a real 4 GiB husk gives its file cache back to the host before a pause, and the first typecheck after the wake is measured",
+  async () => {
+    const root = async (script: string) => {
+      const out = await driver.exec(memoryId, ["bash", "-c", script], {
+        user: "root",
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    const husk = async (script: string) => {
+      const out = await driver.exec(memoryId, ["bash", "-c", script], {
+        user: "husk",
+        cwd: "/home/husk/repo",
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    const memFreeMiB = async () =>
+      Math.round(
+        Number(
+          (await root("awk '/^MemFree:/ {print $2}' /proc/meminfo")).trim(),
+        ) / 1024,
+      );
+    const typecheck = async () => {
+      const started = Date.now();
+      await husk("bun run typecheck >/dev/null");
+      return Date.now() - started;
+    };
+    // Fills the guest's page cache with a 3000 MiB file.
+    const fill = () =>
+      root(
+        "test -f /var/tmp/fill || dd if=/dev/zero of=/var/tmp/fill bs=1M count=3000 status=none; sync; cat /var/tmp/fill >/dev/null",
+      );
+    const pausedMiB = async () => {
+      await driver.pause(memoryId);
+      await Bun.sleep(5000);
+      return vmMemoryMiB(memoryId);
+    };
+
+    await driver.spawn(memoryId, template, {
+      cpus: 2,
+      memoryMiB: 4096,
+      diskGiB: 10,
+    });
+    // Incus 7.6 and later give the guest free-page reporting: bit 5
+    // (VIRTIO_BALLOON_F_REPORTING) of the balloon driver's features.
+    const features = await root(
+      "cat /sys/bus/virtio/drivers/virtio_balloon/virtio*/features",
+    );
+    expect(features[5]).toBe("1");
+
+    // A real workload: this repo's typecheck, with the runner's own bun.
+    await Bun.$`incus --project ${project} file push --mode 0755 -- ${process.execPath} ${vmName(memoryId)}/usr/local/bin/bun`.quiet();
+    await driver.exec(
+      memoryId,
+      [
+        "git",
+        "clone",
+        "--quiet",
+        "--depth",
+        "1",
+        `https://github.com/${REPO}`,
+        "/home/husk/repo",
+      ],
+      { user: "husk", cwd: "/home/husk" },
+    );
+    await husk("bun install --frozen-lockfile >/dev/null");
+    await typecheck();
+    const warm = await typecheck();
+
+    // Before #156: a pause with a full cache.
+    await fill();
+    const fullCacheFreeMiB = await memFreeMiB();
+    const pausedFull = await pausedMiB();
+    await driver.wake(memoryId);
+    const afterWakeWithCache = await typecheck();
+
+    // After #156: the pause job reclaims, then pauses.
+    await fill();
+    const started = Date.now();
+    await driver.reclaim(memoryId);
+    const reclaimMs = Date.now() - started;
+    const reclaimedFreeMiB = await memFreeMiB();
+    const pausedReclaimed = await pausedMiB();
+    await driver.wake(memoryId);
+    const cold = await typecheck();
+    const warmAgain = await typecheck();
+
+    console.error(
+      JSON.stringify({
+        features,
+        fullCacheFreeMiB,
+        reclaimedFreeMiB,
+        reclaimMs,
+        pausedFullMiB: pausedFull,
+        pausedReclaimedMiB: pausedReclaimed,
+        typecheckMs: { warm, afterWakeWithCache, cold, warmAgain },
+        coldOverWarm: Number((cold / warmAgain).toFixed(2)),
+      }),
+    );
+    expect(reclaimedFreeMiB).toBeGreaterThan(3072);
+    expect(pausedReclaimed).toBeLessThan(2048);
+    expect(pausedReclaimed).toBeLessThan(pausedFull - 1024);
+    await driver.remove(memoryId);
+  },
+  900_000,
+);
+
 // A repo's .amp/services.yaml (#79). `web` is ready once its port answers,
 // `crash` exits at once, `idle` has nothing to check, and `probe` writes what
 // it got from ~/.env and from its own env. Single quotes in YAML double ''.
@@ -1254,4 +1457,213 @@ test.skipIf(!enabled)(
     }
   },
   900_000,
+);
+
+test.skipIf(!enabled)(
+  "a real husk serves terminal channels from the shared tmux session of hd-terminal.service",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const cp = new FakeControlPlane({
+      tokens,
+      heartbeatIntervalMs: 60_000,
+      env: () => ({ ok: true, entries: [] }),
+    });
+    // A middle link that can hold back stream.credit, to make the host
+    // agent wait for credit.
+    const [hostEnd, toHost] = createTransportPair();
+    const [toCp, cpEnd] = createTransportPair();
+    const wire = { holdCredit: false, held: [] as Frame[] };
+    /** Stream bytes the host agent sent, by channel ID. */
+    const sent = new Map<number, number>();
+    toHost.onFrame = (frame) => {
+      if (frame instanceof Uint8Array) {
+        const { channelId, payload } = decodeStreamFrame(frame);
+        sent.set(channelId, (sent.get(channelId) ?? 0) + payload.length);
+      }
+      if (!toCp.closed) toCp.send(frame);
+    };
+    toCp.onFrame = (frame) => {
+      if (
+        wire.holdCredit &&
+        typeof frame === "string" &&
+        frame.includes('"stream.credit"')
+      ) {
+        wire.held.push(frame);
+      } else if (!toHost.closed) toHost.send(frame);
+    };
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+
+    const job = async (body: Job) =>
+      output(await cp.sendJob("incus-test", body));
+    const asHusk = async (script: string) =>
+      (await driver.exec(terminalId, ["sh", "-c", script], { user: "husk" }))
+        .stdout;
+    const until = async (
+      what: string,
+      check: () => boolean | Promise<boolean>,
+    ) => {
+      for (let i = 0; i < 150; i++) {
+        if (await check()) return;
+        await Bun.sleep(100);
+      }
+      throw new Error(`timed out: ${what}`);
+    };
+    const open = (cols: number, rows: number) => {
+      const channel = cp.openStream("incus-test", {
+        kind: "terminal",
+        huskId: terminalId,
+        session: "main",
+        cols,
+        rows,
+      });
+      const got = { text: "", reason: undefined as string | undefined };
+      const decoder = new TextDecoder();
+      channel.onData = (data) => {
+        got.text += decoder.decode(data, { stream: true });
+      };
+      channel.onClose = (reason) => {
+        got.reason = reason;
+      };
+      return { channel, got };
+    };
+    const type = (channel: StreamChannel, text: string) =>
+      channel.write(new TextEncoder().encode(text));
+    const clients = () =>
+      asHusk(
+        "tmux -L hd-terminal list-clients -F '#{client_width}x#{client_height}'",
+      );
+    // Each pane's process: its cgroup and its user.
+    const panes = () =>
+      asHusk(
+        `for p in $(tmux -L hd-terminal list-panes -a -F '#{pane_pid}'); do echo "$(stat -c %U /proc/$p) $(cat /proc/$p/cgroup)"; done`,
+      );
+
+    try {
+      await job({
+        kind: "spawn",
+        huskId: terminalId,
+        project: {
+          id: "project-1",
+          repo: REPO,
+          baseBranch: "main",
+          huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
+          githubIdentity: "creator",
+        },
+        template,
+        size: {
+          cpus: 1,
+          memoryMiB: 1024,
+          diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
+        },
+        gpus: 0,
+      });
+
+      // Typed input runs in the shell, and the output comes back.
+      const a = open(100, 30);
+      type(a.channel, "echo T$((40+2))\r");
+      await until("the echo", () => a.got.text.includes("T42"));
+
+      // The tmux client has the open's size, then the resize's size.
+      expect((await clients()).trim()).toBe("100x30");
+      cp.resizeTerminal("incus-test", a.channel, 140, 45);
+      await until(
+        "the resize",
+        async () => (await clients()).trim() === "140x45",
+      );
+
+      // Each pane is husk's, in the unit's cgroup.
+      const first = (await panes()).trim().split("\n");
+      expect(first.length).toBeGreaterThan(0);
+      for (const pane of first) {
+        expect(pane).toBe("husk 0::/system.slice/hd-terminal.service");
+      }
+
+      // Two channels attach to the same session; input on one shows on both.
+      const b = open(80, 24);
+      await until(
+        "two clients",
+        async () => (await clients()).trim().split("\n").length === 2,
+      );
+      type(b.channel, "echo SHARED$((1+1))\r");
+      await until(
+        "input on both",
+        () => a.got.text.includes("SHARED2") && b.got.text.includes("SHARED2"),
+      );
+
+      // Output past the credit window waits for credit, and then arrives
+      // complete: the host agent pauses `incus exec` meanwhile.
+      wire.holdCredit = true;
+      const bytes = (channel: StreamChannel) =>
+        sent.get(channel.channelId) ?? 0;
+      const before = [bytes(a.channel), bytes(b.channel)];
+      type(a.channel, "clear; seq 1 2000000; echo SEQ$((6*7))DONE\r");
+      await Bun.sleep(5000);
+      // tmux sends only screen updates, so the output must be large to fill
+      // the window. Both channels show the session; each stops at its window.
+      expect([
+        bytes(a.channel) - (before[0] ?? 0),
+        bytes(b.channel) - (before[1] ?? 0),
+      ]).toEqual([STREAM_INITIAL_WINDOW, STREAM_INITIAL_WINDOW]);
+      expect(a.got.text.includes("SEQ42DONE")).toBe(false);
+      wire.holdCredit = false;
+      for (const frame of wire.held.splice(0)) toHost.send(frame);
+      await until("the output after the credit", () =>
+        a.got.text.includes("SEQ42DONE"),
+      );
+      type(a.channel, "echo AFTER$((2+2))\r");
+      await until("input after the pause", () => a.got.text.includes("AFTER4"));
+
+      // After `exit` in the last window, both channels close, and a new
+      // open gets a new main session in the unit's cgroup.
+      const oldSession = await asHusk(
+        "tmux -L hd-terminal display -p -t main '#{session_id}'",
+      );
+      type(a.channel, "exit\r");
+      await until(
+        "both channels close",
+        () => a.channel.closed && b.channel.closed,
+      );
+      expect(a.got.reason).toBe("The terminal ended: tmux exited with code 0.");
+      const c = open(90, 25);
+      type(c.channel, "echo NEW$((3+3))\r");
+      await until("the new session", () => c.got.text.includes("NEW6"));
+      const newSession = await asHusk(
+        "tmux -L hd-terminal display -p -t main '#{session_id}'",
+      );
+      expect(newSession).not.toBe(oldSession);
+      for (const pane of (await panes()).trim().split("\n")) {
+        expect(pane).toBe("husk 0::/system.slice/hd-terminal.service");
+      }
+
+      // A pause closes the channel. After the wake, a new open shows the
+      // windows from before the pause.
+      await asHusk("tmux -L hd-terminal new-window -d -t main -n keepme");
+      await job({ kind: "pause", huskId: terminalId });
+      expect(c.channel.closed).toBe(true);
+      await until("the pause reason", () => c.got.reason !== undefined);
+      expect(c.got.reason).toBe("The husk paused.");
+      await job({ kind: "wake", huskId: terminalId });
+      const d = open(100, 30);
+      await until("the windows after the wake", () =>
+        d.got.text.includes("keepme"),
+      );
+
+      await job({ kind: "delete", huskId: terminalId });
+      await until("the delete reason", () => d.got.reason !== undefined);
+      expect(d.got.reason).toBe("The husk was deleted.");
+    } finally {
+      agent.stop();
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  300_000,
 );

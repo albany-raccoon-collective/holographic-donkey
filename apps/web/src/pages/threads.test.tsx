@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ApiTurn, Thread, User } from "../api.ts";
 import {
   button,
@@ -55,6 +55,8 @@ function thread(change: Partial<Thread> = {}): Thread {
       restored: null,
     },
     activeTurnId: null,
+    restoreFailed: null,
+    notices: [],
     createdAt: "2026-12-10T00:00:00Z",
     updatedAt: "2026-12-10T00:00:00Z",
     ...change,
@@ -377,6 +379,142 @@ describe("thread stream", () => {
   });
 });
 
+describe("follow the newest content", () => {
+  // happy-dom has no layout, so the page height here grows with its text, and
+  // window.scrollTo clamps and fires "scroll" as a browser does.
+  const VIEW = 600;
+  const pageHeight = () => 10 * (document.body.textContent?.length ?? 0);
+  const root = () => document.documentElement;
+  const gap = () => pageHeight() - (window.scrollY + VIEW);
+  const scrollTo = (top: number) => {
+    root().scrollTop = Math.max(0, Math.min(top, pageHeight() - VIEW));
+    window.dispatchEvent(new Event("scroll"));
+  };
+  const userScroll = (top: number) => step(() => scrollTo(top));
+  let original: typeof window.scrollTo;
+  beforeEach(() => {
+    original = window.scrollTo;
+    Object.defineProperty(root(), "scrollHeight", {
+      configurable: true,
+      get: pageHeight,
+    });
+    window.innerHeight = VIEW;
+    root().scrollTop = 0;
+    window.scrollTo = ((options: ScrollToOptions) =>
+      scrollTo(options.top ?? 0)) as typeof window.scrollTo;
+  });
+  afterEach(() => {
+    delete (root() as { scrollHeight?: number }).scrollHeight;
+    window.scrollTo = original;
+  });
+
+  const delta = (turnId: string, text: string) =>
+    claude(turnId, {
+      type: "stream_event",
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text },
+      },
+    });
+  async function streaming() {
+    const opened = await openThread();
+    // A long thread: the stream replays its turns at once.
+    await step(() => {
+      for (let i = 0; i < 20; i++) {
+        opened.socket.send(started(`old-${i}`));
+        opened.socket.send(
+          claude(
+            `old-${i}`,
+            assistant([{ type: "text", text: "x".repeat(200) }]),
+          ),
+        );
+      }
+      opened.socket.send(started("turn-1"));
+      opened.socket.send(
+        claude("turn-1", {
+          type: "stream_event",
+          event: { type: "message_start", message: { id: "msg_live" } },
+        }),
+      );
+    });
+    return opened;
+  }
+  const jump = (page: Element) =>
+    [...page.querySelectorAll("button")].find(
+      (b) => b.textContent === "Jump to latest",
+    );
+
+  test("opens at the bottom, and stays there when an item grows or is added", async () => {
+    const { page, socket } = await streaming();
+    expect(pageHeight()).toBeGreaterThan(10 * VIEW);
+    expect(gap()).toBe(0);
+
+    const before = pageHeight();
+    await step(() => socket.send(delta("turn-1", "y".repeat(100))));
+    expect(pageHeight()).toBeGreaterThan(before);
+    expect(gap()).toBe(0);
+
+    await step(() =>
+      socket.send(claude("turn-1", assistant([{ type: "text", text: "new" }]))),
+    );
+    expect(gap()).toBe(0);
+
+    // Up by less than 40 px still counts as the bottom.
+    await userScroll(window.scrollY - 30);
+    await step(() => socket.send(delta("turn-1", "z".repeat(100))));
+    expect(gap()).toBe(0);
+    expect(jump(page)).toBeUndefined();
+  });
+
+  test("scrolled up, new content does not move the view, and Jump to latest goes to the bottom", async () => {
+    const { page, socket } = await streaming();
+    expect(jump(page)).toBeUndefined();
+    await userScroll(window.scrollY - 1000);
+    const y = window.scrollY;
+    expect(jump(page)).toBeDefined();
+
+    await step(() => socket.send(delta("turn-1", "y".repeat(100))));
+    await step(() =>
+      socket.send(claude("turn-1", assistant([{ type: "text", text: "new" }]))),
+    );
+    expect(window.scrollY).toBe(y);
+    expect(gap()).toBeGreaterThan(1000);
+
+    await step(() => jump(page)?.click());
+    expect(gap()).toBe(0);
+    expect(jump(page)).toBeUndefined();
+    await step(() => socket.send(started("turn-2")));
+    expect(gap()).toBe(0);
+  });
+
+  test("scrolling back down to the bottom follows again", async () => {
+    const { page, socket } = await streaming();
+    await userScroll(0);
+    expect(jump(page)).toBeDefined();
+    await userScroll(pageHeight());
+    expect(jump(page)).toBeUndefined();
+    await step(() => socket.send(delta("turn-1", "y".repeat(100))));
+    expect(gap()).toBe(0);
+  });
+
+  test("sending a message goes to the bottom", async () => {
+    const { page } = await streaming();
+    await userScroll(0);
+    const box = page.querySelector("textarea");
+    if (!box) throw new Error("no reply box");
+    net.answer("POST /api/threads/thread-1/messages", {
+      status: 202,
+      body: { turn: turn("turn-2") },
+    });
+    await step(() => typeInto(box, "Next step"));
+    await step(() => button(page, "Send").click());
+    await settle();
+    expect(gap()).toBe(0);
+    expect(jump(page)).toBeUndefined();
+  });
+});
+
 describe("reply box", () => {
   const messages = "POST /api/threads/thread-1/messages";
   const sentIds = () =>
@@ -565,6 +703,63 @@ describe("cancel", () => {
   });
 });
 
+describe("delete", () => {
+  const deletePath = "DELETE /api/threads/thread-1";
+  const dialog = (page: Element) => page.querySelector('[role="dialog"]');
+  const openDialog = async (page: Element) => {
+    await step(() => button(page, "Delete thread").click());
+    const found = dialog(page);
+    if (!found) throw new Error("no dialog");
+    return found;
+  };
+
+  test("shows the delete action to the creator only", async () => {
+    const mine = await openThread();
+    expect(button(mine.page, "Delete thread")).toBeDefined();
+    const theirs = await openThread(thread({ creatorUserId: mallory.id }));
+    expect(() => button(theirs.page, "Delete thread")).toThrow();
+  });
+
+  test("deletes after confirmation, then opens the thread list", async () => {
+    history.replaceState(null, "", "/threads/thread-1");
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    expect(confirm.textContent).toContain(
+      "A running turn stops. The husk, its files, and its backup are deleted.",
+    );
+    expect(net.sent(deletePath)).toHaveLength(0);
+    net.answer(deletePath, { status: 204 });
+    await step(() => button(confirm, "Delete thread").click());
+    await settle();
+    expect(net.sent(deletePath)).toHaveLength(1);
+    expect(location.pathname).toBe("/");
+  });
+
+  test("Cancel closes the dialog and deletes nothing", async () => {
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    await step(() => button(confirm, "Cancel").click());
+    expect(dialog(page)).toBeNull();
+    expect(net.sent(deletePath)).toHaveLength(0);
+  });
+
+  test("shows the server's message when the server refuses", async () => {
+    history.replaceState(null, "", "/threads/thread-1");
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    net.answer(deletePath, {
+      status: 503,
+      body: { error: { code: "unavailable", message: "The host is offline." } },
+    });
+    await step(() => button(confirm, "Delete thread").click());
+    await settle();
+    expect(confirm.querySelector('[role="alert"]')?.textContent).toBe(
+      "The host is offline.",
+    );
+    expect(location.pathname).toBe("/threads/thread-1");
+  });
+});
+
 describe("husk lifecycle", () => {
   const HOUR = 60 * 60 * 1000;
   const husk = (change: Partial<NonNullable<Thread["husk"]>>) => ({
@@ -631,9 +826,167 @@ describe("husk lifecycle", () => {
       page.querySelector(`[data-turn-id="${id}"]`)?.textContent ?? "";
     expect(card("t-cap")).toContain("your maximum number of running turns");
     expect(card("t-room")).toContain("no host has room");
+    expect(card("t-room")).toContain(
+      "the host with this thread's saved work is full or offline",
+    );
     expect(card("t-template")).toContain("the template is ready");
     expect(page.querySelector(".thread-head")?.textContent).toContain(
       "Preparing the project",
     );
+  });
+});
+
+describe("failed restore", () => {
+  const startFresh = "POST /api/threads/thread-1/start-fresh";
+  const blocked = thread({
+    restoreFailed: {
+      message: hostile("restore error"),
+      at: "2026-12-10T00:00:00Z",
+    },
+  });
+  const dialog = (page: Element) => page.querySelector('[role="dialog"]');
+  const confirmLabel = "Delete the saved work and start fresh";
+
+  async function openDialog(page: Element) {
+    await step(() => button(page, "Start fresh").click());
+    const open = dialog(page);
+    if (!open) throw new Error("no dialog");
+    return open;
+  }
+
+  test("shows the banner only while restoreFailed is set", async () => {
+    const plain = await openThread();
+    expect(plain.page.textContent).not.toContain("Start fresh");
+
+    const { page, socket } = await openThread(blocked);
+    expect(page.textContent).toContain(hostile("restore error"));
+    expectNoInjectedMarkup(page);
+    button(page, "Start fresh");
+
+    // The stream clears the block, then sets it again.
+    await step(() => socket.send({ type: "thread", thread: thread() }));
+    expect(page.textContent).not.toContain("Start fresh");
+    await step(() => socket.send({ type: "thread", thread: blocked }));
+    button(page, "Start fresh");
+  });
+
+  test("says what Start fresh deletes, and cancel sends nothing", async () => {
+    const { page } = await openThread(blocked);
+    const open = await openDialog(page);
+    const text = open.textContent ?? "";
+    expect(text).toContain("unpushed commits");
+    expect(text).toContain("uncommitted changes");
+    expect(text).toContain("the Claude Code session");
+    expect(text).toContain("pushed to GitHub are safe");
+    await step(() => button(open, "Cancel").click());
+    await settle();
+    expect(dialog(page)).toBeNull();
+    expect(net.sent(startFresh)).toHaveLength(0);
+    button(page, "Start fresh");
+  });
+
+  test("confirm calls the API once, then loads the thread again", async () => {
+    const { page } = await openThread(blocked);
+    const notice = "alice chose Start fresh. The saved work is deleted.";
+    net.answer(startFresh, { status: 204 });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: {
+        thread: thread({
+          notices: [{ message: notice, at: "2026-12-11T00:00:00Z" }],
+        }),
+      },
+    });
+    // Hold the request open, so a double click lands while it runs.
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      if (String(input).endsWith("/start-fresh")) await gate;
+      return net.fetch(input, init);
+    }) as typeof fetch;
+    const open = await openDialog(page);
+    await step(() => button(open, confirmLabel).click());
+    await step(() => button(open, confirmLabel).click());
+    release();
+    await settle();
+    expect(net.sent(startFresh)).toHaveLength(1);
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(1);
+    expect(dialog(page)).toBeNull();
+    expect(page.textContent).not.toContain("Start fresh?");
+    expect(page.querySelector(".husk-callout.failed")).toBeNull();
+    expect(page.querySelector(".thread-notice")?.textContent).toContain(notice);
+  });
+
+  test("a thread frame after the reload wins over the loaded thread", async () => {
+    const { page, socket } = await openThread(blocked);
+    net.answer(startFresh, { status: 204 });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread() },
+    });
+    const open = await openDialog(page);
+    await step(() => button(open, confirmLabel).click());
+    await settle();
+    expect(page.querySelector(".husk-callout.failed")).toBeNull();
+
+    // A later restore fails again, and the stream says so.
+    await step(() => socket.send({ type: "thread", thread: blocked }));
+    expect(page.querySelector(".husk-callout.failed")).not.toBeNull();
+    button(page, "Start fresh");
+  });
+
+  test("shows the error for 502 and 409, and keeps the button", async () => {
+    const { page } = await openThread(blocked);
+    net.answer(startFresh, {
+      status: 502,
+      body: { error: { code: "backup-delete-failed", message: "x" } },
+    });
+    net.answer(startFresh, {
+      status: 409,
+      body: { error: { code: "not-blocked", message: "x" } },
+    });
+    const open = await openDialog(page);
+    await step(() => button(open, confirmLabel).click());
+    await settle();
+    expect(open.textContent).toContain(
+      "The host did not delete the saved work",
+    );
+    expect(button(open, confirmLabel).disabled).toBe(false);
+
+    await step(() => button(open, confirmLabel).click());
+    await settle();
+    expect(open.textContent).toContain("no failed restore now");
+    expect(net.sent(startFresh)).toHaveLength(2);
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(0);
+    button(page, "Start fresh");
+  });
+
+  test("shows each notice between the turns created before and after it", async () => {
+    const turns = [
+      turn("t-old", { createdAt: "2026-12-01T00:00:00Z", text: "old" }),
+      turn("t-new", { createdAt: "2026-12-03T00:00:00Z", text: "new" }),
+    ];
+    const { page, socket } = await openThread(
+      thread({
+        notices: [
+          { message: "between", at: "2026-12-02T00:00:00Z" },
+          { message: "last", at: "2026-12-04T00:00:00Z" },
+        ],
+      }),
+      turns,
+    );
+    await step(() => {
+      socket.send(started("t-old"));
+      socket.send(started("t-new"));
+    });
+    const order = [...(page.querySelector(".timeline")?.children ?? [])].map(
+      (el) =>
+        el.classList.contains("thread-notice")
+          ? (el.textContent?.split(" ")[0] ?? "")
+          : (el.getAttribute("data-turn-id") ?? ""),
+    );
+    expect(order).toEqual(["t-old", "between", "t-new", "last"]);
   });
 });

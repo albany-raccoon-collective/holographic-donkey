@@ -404,6 +404,45 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX thread_notices_thread ON thread_notices(thread_id, id);
   `,
+  // Portals (#158). A portal is a port of a thread's husk that members open
+  // at <thread id>-p<port>.<PORTAL_DOMAIN>. A portal session is the
+  // __Host-hd_portal cookie of one portal host; it works only while its web
+  // session does. husks.last_portal_at is the last portal request.
+  `
+  CREATE TABLE portals (
+    thread_id text NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    port int NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    created_by text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (thread_id, port)
+  );
+
+  CREATE TABLE portal_sessions (
+    id text PRIMARY KEY,
+    token_hash text NOT NULL UNIQUE,
+    session_id text NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    thread_id text NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    port int NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX portal_sessions_session ON portal_sessions(session_id);
+
+  ALTER TABLE husks ADD COLUMN last_portal_at timestamptz;
+  `,
+  // Re-point a project (#208). github_repo_id is GitHub's numeric repo ID,
+  // null for a project made before this migration until its first re-point.
+  // previous_repos holds the project's earlier names: husks cloned before a
+  // re-point still ask for tokens with them.
+  `
+  ALTER TABLE projects ADD COLUMN github_repo_id bigint;
+  ALTER TABLE projects ADD COLUMN previous_repos jsonb NOT NULL DEFAULT '[]';
+  `,
+  // Portals from services (#161). A service with a portal entry registers
+  // its port with the service's title, and with no created_by.
+  `
+  ALTER TABLE portals ADD COLUMN title text;
+  ALTER TABLE portals ALTER COLUMN created_by DROP NOT NULL;
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

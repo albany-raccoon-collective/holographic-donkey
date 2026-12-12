@@ -1,7 +1,7 @@
 import githubAppJwt from "universal-github-app-jwt";
 import type { GithubAppConfig } from "./config.ts";
 import type { SecretBox } from "./crypto.ts";
-import { type Db, one } from "./db.ts";
+import { type Db, one, type Row } from "./db.ts";
 
 // The GitHub App: user connections through the app's OAuth flow, the repos
 // a user can reach through the app's installations, and short-lived tokens
@@ -17,6 +17,8 @@ export interface UserTokens {
 }
 
 export interface ReachableRepo {
+  /** GitHub's numeric repo ID, which stays the same when the repo moves. */
+  id: number;
   repo: string;
   private: boolean;
   defaultBranch: string;
@@ -59,6 +61,19 @@ export interface GithubApp {
     branch: string,
     etag?: string,
   ): Promise<{ commit: string; etag: string | null } | "not-modified">;
+}
+
+/**
+ * Whether a husk or a build may ask for a token with `requested`: the
+ * project's repo, or one of its earlier names, which clones made before a
+ * re-point still use. The token is always for the current repo.
+ */
+export function repoAllowed(project: Row, requested: string): boolean {
+  const names = [
+    project.repo as string,
+    ...(project.previous_repos as string[]),
+  ];
+  return names.some((name) => name.toLowerCase() === requested.toLowerCase());
 }
 
 /** The app permissions a husk's git and gh get for each request kind. */
@@ -132,6 +147,7 @@ export class RealGithubApp implements GithubApp {
           accessToken,
         )) as {
           repositories: {
+            id: number;
             full_name: string;
             private: boolean;
             default_branch: string;
@@ -139,6 +155,7 @@ export class RealGithubApp implements GithubApp {
         };
         for (const repo of result.repositories) {
           repos.push({
+            id: repo.id,
             repo: repo.full_name,
             private: repo.private,
             defaultBranch: repo.default_branch,

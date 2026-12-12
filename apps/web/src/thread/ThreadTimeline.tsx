@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
-import type { Usage } from "../api.ts";
-import { formatTokens } from "../ui.tsx";
+import type { ThreadNotice, Usage } from "../api.ts";
+import { formatTime, formatTokens } from "../ui.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -27,20 +27,73 @@ type Props = {
    * started.
    */
   sender?: (turnId: string) => string | undefined;
+  /** Lines the server posted in the thread, oldest first. */
+  notices?: ThreadNotice[];
+  /**
+   * When a turn was created, from its `Turn`. A notice shows before the
+   * first turn created after it.
+   */
+  createdAt?: (turnId: string) => string | undefined;
 };
 
-export function ThreadTimeline({ timeline, userName, billed, sender }: Props) {
+export function ThreadTimeline({
+  timeline,
+  userName,
+  billed,
+  sender,
+  notices = [],
+  createdAt,
+}: Props) {
+  // Each notice shows before the first turn created after it, or at the end.
+  // A notice never shows before an older notice.
+  const turnTimes = timeline.turns.map((turn) => {
+    const at = createdAt?.(turn.turnId);
+    return at === undefined ? null : Date.parse(at);
+  });
+  const slots: ThreadNotice[][] = turnTimes.map(() => []);
+  const atEnd: ThreadNotice[] = [];
+  let earliest = 0;
+  for (const notice of notices) {
+    const at = Date.parse(notice.at);
+    const found = turnTimes.findIndex(
+      (time, i) => i >= earliest && time !== null && at < time,
+    );
+    if (found === -1) {
+      earliest = turnTimes.length;
+      atEnd.push(notice);
+    } else {
+      earliest = found;
+      slots[found]?.push(notice);
+    }
+  }
+  const noticeViews = (list: ThreadNotice[]) =>
+    list.map((notice) => (
+      <p
+        key={`${notice.at} ${notice.message}`}
+        className="thread-notice"
+        role="note"
+      >
+        {notice.message}{" "}
+        <time className="muted" dateTime={notice.at}>
+          {formatTime(notice.at)}
+        </time>
+      </p>
+    ));
   return (
     <div className="timeline">
-      {timeline.turns.map((turn) => (
-        <TurnView
-          key={turn.turnId}
-          turn={turn}
-          userName={userName}
-          billed={billed}
-          senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
-        />
-      ))}
+      {timeline.turns.map((turn, i) => {
+        return [
+          ...noticeViews(slots[i] ?? []),
+          <TurnView
+            key={turn.turnId}
+            turn={turn}
+            userName={userName}
+            billed={billed}
+            senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
+          />,
+        ];
+      })}
+      {noticeViews(atEnd)}
       {timeline.invalidCount > 0 && (
         <p className="notice" role="status">
           Skipped {timeline.invalidCount} message

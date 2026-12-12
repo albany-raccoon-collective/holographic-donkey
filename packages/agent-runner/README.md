@@ -26,6 +26,8 @@ It follows the turn rules in `packages/protocol/src/agent-events.ts`: a new chan
 
 `turn.stop` and a closed channel send SIGTERM to Claude Code's process group, so Claude Code can stop its tools. After 5 s, the runner writes `cgroup.kill` in the turn's cgroup, which kills every process left in it, even after Claude Code itself exited. In the husk, each turn runs in its own child cgroup of the runner's cgroup, so this also kills a tool that started a new session or process group, such as a Bash tool, and a turn whose Claude Code hangs. A tool that outlives a turn that ended by itself keeps running in its cgroup until the unit stops. Without a cgroup, as in the tests that do not run under systemd, the runner sends SIGKILL to Claude Code's process group instead, which does not reach a tool in a new session.
 
+A command that Claude Code starts in a window of the shared tmux session (`tmux -L hd-terminal`, session `main`) is in the terminal unit's cgroup, not the turn's, so `turn.stop` does not kill it (#77, question 5). The Terminal section of the managed `CLAUDE.md` (`husk/managed-claude.md`) tells Claude Code about this session, so the runner adds no system prompt.
+
 Claude Code never gets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`; it gets only the turn token from `apiKeyHelper`.
 
 ## Secrets
@@ -38,6 +40,14 @@ At each turn start, before Claude Code starts, the runner reads `/home/husk/.env
 - The runner skips reserved names (`isReservedEnvName()`), such as `ANTHROPIC_*`, `CLAUDE_*`, `HD_*`, and `HOME`. Its own values (`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `HOME`) are reserved names, so the file cannot change them, and the credential variables are removed.
 - Only a process that already runs as `husk`, with no capabilities, gets the entries. `setpriv` and the cgroup wrapper run with the runner's capabilities, so they get only the runner's own environment: an entry such as `LD_PRELOAD` must not reach them. After `setpriv`, a `perl` step (`perl-base` is an essential Ubuntu package) reads the entries as `NAME`, NUL, value, NUL pairs on fd 3 (a pipe, never arguments), puts each in `%ENV`, closes fd 3, and runs `exec` on Claude Code. It does not use shell assignments: in bash, a value such as `a[$(cmd)]` for `RANDOM` or `OPTIND` runs `cmd`, and `SHELLOPTS` can end the shell. Each value reaches Claude Code exactly, also for these names.
 - If the file is missing, cannot be read in time, is more than 32 MiB, is not UTF-8, or does not parse, the turn starts without it, and the runner writes one diagnostic line with the path and the reason, such as a line number. Diagnostics never contain a value. They can contain the names of skipped reserved entries.
+
+## PATH
+
+Tools that `.agents/setup` installs in `husk`'s home, such as Bun in `~/.bun/bin`, are often on `PATH` only in `~/.bashrc`. Claude Code's Bash tool runs non-interactive shells, which do not read it, and the runner itself has systemd's `PATH` (#226).
+
+- At each turn start, the runner reads `/etc/holographic-donkey/agent-path` (`AGENT_PATH_FILE`), which the host agent records from a login shell of `husk` at each template build. The file is root's, so the runner reads it itself, and only if it is a regular file.
+- If the file is missing or not valid (`parseAgentPath()`: absolute folders separated by `:`, no control characters, at most 8192 characters), Claude Code gets the runner's `PATH` and then `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, and `~/go/bin` in `husk`'s home. The runner writes one diagnostic line with the reason.
+- The `PATH` goes to Claude Code as an entry on fd 3 of the `perl` step, after `setpriv`, like the env file's entries. The runner finds `setpriv`, `sh`, and `perl` with its own `PATH`, so a `husk` folder in the recorded `PATH` cannot choose a program that runs with the runner's capabilities. `PATH` is a reserved name, so the env file cannot change it.
 
 ## Real Claude Code test
 

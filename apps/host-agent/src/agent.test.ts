@@ -24,7 +24,6 @@ import {
   FakeControlPlane,
   type Frame,
   formatEnvFile,
-  HUSK_DELETED_REASON,
   HUSK_ENV_PATH,
   HUSK_PAUSED_REASON,
   HUSK_STOPPED_REASON,
@@ -37,7 +36,14 @@ import {
   type TokenResponse,
   type Transport,
 } from "@holographic-donkey/protocol";
-import { HostAgent, NOT_SUPPORTED_REASON } from "./agent.ts";
+import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
+import {
+  HostAgent,
+  HUSK_DELETED_CHANNEL_REASON,
+  NO_TERMINAL_REASON,
+  TERMINAL_DOWN_REASON,
+  TERMINAL_STALLED_REASON,
+} from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
@@ -45,7 +51,12 @@ import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
 import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
 import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
-import { CHECKED_FILES, type TemplateState, templateName } from "./template.ts";
+import {
+  AGENT_PATH_TIMEOUT_MS,
+  CHECKED_FILES,
+  type TemplateState,
+  templateName,
+} from "./template.ts";
 
 const HUSK_DIR = join(import.meta.dir, "../../../husk");
 
@@ -641,6 +652,57 @@ test("a restore fetches a pushed branch that the template clone lacks, with the 
   expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
 });
 
+test("a restore that fails gives restore-failed and keeps the backup", async () => {
+  const host = await setupLocal();
+  const { cp, wire } = host;
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  const file = backupFile(host.backupDir, "husk-1");
+  writeFileSync(file, "not a backup\n");
+
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("the restore failed in the husk");
+  expect(readFileSync(file, "utf8")).toBe("not a backup\n");
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-2",
+    state: "failed",
+  });
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a clone that fails in a spawn with restoreFrom does not give restore-failed", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      command.includes(project.repo)
+        ? { exitCode: 128, stdout: "", stderr: "fatal: clone failed" }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    restoreFrom: "husk-0",
+  });
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: expect.stringContaining("fatal: clone failed"),
+    },
+  });
+});
+
 test("delete without keepBackup removes the backup, also for a husk that is gone", async () => {
   const host = await setupLocal();
   const { cp } = host;
@@ -784,12 +846,17 @@ function buildDriver(
     changed?: string;
     before?: FakeDriverBefore;
     setup?: { exitCode: number; stdout: string; stderr: string };
+    /** Answers the login shell that prints husk's PATH. */
+    loginShell?: () => { exitCode: number; stdout: string; stderr: string };
   } = {},
 ) {
   const setupRan = new Set<string>();
   return new FakeDriver({
     before: options.before,
     exec: (huskId, command) => {
+      if (command[1] === "-ilc" && options.loginShell) {
+        return options.loginShell();
+      }
       if (command[0] === "bash" && command[2]?.includes(".agents/setup")) {
         setupRan.add(huskId);
         if (options.setup) return options.setup;
@@ -938,6 +1005,83 @@ test("a setup that changes the runner unit fails the build, names the file, and 
   expect(driver.templates.size).toBe(0);
   expect(driver.calls.get("remove:build-b1")).toBe(1);
   expect(driver.husks.size).toBe(0);
+});
+
+test("a build records the PATH of husk's login shell as root, and ignores what the rc files print", async () => {
+  const recorded = "/home/husk/.bun/bin:/usr/local/bin:/usr/bin:/bin";
+  const log: string[] = [];
+  const driver = buildDriver({
+    loginShell: () => ({
+      exitCode: 0,
+      // Text from ~/.bashrc, also a marked line before the command's own.
+      stdout: `welcome\n__HD_AGENT_PATH__/planted__HD_AGENT_PATH__\n\n__HD_AGENT_PATH__${recorded}__HD_AGENT_PATH__\n`,
+      stderr: "bash: no job control in this shell\n",
+    }),
+  });
+  const { cp } = await setup({ driver, log: (m) => log.push(m) });
+  expect((await cp.sendJob("chocolate", build(COMMIT_A), "b1")).ok).toBe(true);
+
+  const steps = driver.execs.map((e) => e.command.join(" "));
+  const shell = steps.findIndex((c) => c.startsWith("bash -ilc"));
+  const write = steps.findIndex((c) => c.endsWith(AGENT_PATH_FILE));
+  expect(driver.execs[shell]?.options).toMatchObject({
+    user: "husk",
+    timeoutMs: AGENT_PATH_TIMEOUT_MS,
+  });
+  expect(driver.execs[write]?.options).toMatchObject({
+    user: "root",
+    stdin: recorded,
+  });
+  // After setup, before the save.
+  expect(shell).toBeGreaterThan(
+    steps.findIndex((c) => c.includes("./.agents/setup")),
+  );
+  expect(write).toBe(shell + 1);
+  expect(log).toContain(`build b1: recorded PATH for Claude Code: ${recorded}`);
+});
+
+test("a login shell that hangs, fails, or prints no valid PATH does not fail the build, and deletes the recorded PATH", async () => {
+  const answers: Record<
+    string,
+    () => { exitCode: number; stdout: string; stderr: string }
+  > = {
+    hangs: () => {
+      throw new JobFailure(
+        "timeout",
+        `bash ran longer than ${AGENT_PATH_TIMEOUT_MS} ms`,
+      );
+    },
+    fails: () => ({
+      exitCode: 1,
+      stdout: "__HD_AGENT_PATH__/usr/bin__HD_AGENT_PATH__\n",
+      stderr: "",
+    }),
+    relative: () => ({
+      exitCode: 0,
+      stdout: "__HD_AGENT_PATH__bin:/usr/bin__HD_AGENT_PATH__\n",
+      stderr: "",
+    }),
+    unmarked: () => ({ exitCode: 0, stdout: "/usr/bin\n", stderr: "" }),
+  };
+  for (const [name, loginShell] of Object.entries(answers)) {
+    const log: string[] = [];
+    const driver = buildDriver({ loginShell });
+    const { cp } = await setup({ driver, log: (m) => log.push(m) });
+    const result = await cp.sendJob("chocolate", build(COMMIT_A), `b-${name}`);
+    expect([name, result.ok]).toEqual([name, true]);
+    const write = driver.execs.find(
+      (e) => e.command.at(-1) === AGENT_PATH_FILE,
+    );
+    // Empty stdin: the script only deletes the file, so the runner uses its fallback.
+    expect([name, write?.options.stdin]).toEqual([name, ""]);
+    expect(
+      log.some((m) =>
+        m.startsWith(
+          `build b-${name}: cannot record PATH for Claude Code from a login shell`,
+        ),
+      ),
+    ).toBe(true);
+  }
 });
 
 test("two build-template jobs on one host run one after the other", async () => {
@@ -1536,7 +1680,39 @@ test("a wake whose env file write fails removes the old file, or pauses or stops
     expect(remove?.command).toEqual(["rm", "-f", "--", HUSK_ENV_PATH]);
     expect(remove?.options.user).toBe("root");
     expect(driver.husks.get("husk-1")?.state).toBe(state);
+    // Only the pause job reclaims; the fallback pause stays fast.
+    expect(driver.calls.get("reclaim:husk-1")).toBe(1);
     expect(wire.invalid).toEqual([]);
+    for (const agent of agents.splice(0)) agent.stop();
+  }
+});
+
+test("a pause job reclaims the guest's memory first, and pauses also if the reclaim fails", async () => {
+  for (const fails of [false, true]) {
+    const actions: string[] = [];
+    const driver = new FakeDriver({
+      before: (action) => {
+        actions.push(action);
+        if (fails && action === "reclaim") throw new Error("drop timed out");
+      },
+    });
+    const cp = new FakeControlPlane({ tokens: projectTokens });
+    const log: string[] = [];
+    await setup({ driver, cp, log: (message) => log.push(message) });
+    await cp.sendJob("chocolate", spawn);
+    const result = await cp.sendJob("chocolate", {
+      kind: "pause",
+      huskId: "husk-1",
+    });
+    expect(result).toEqual({
+      ok: true,
+      output: { kind: "pause", huskId: "husk-1" },
+    });
+    expect(actions.slice(-2)).toEqual(["reclaim", "pause"]);
+    expect(driver.husks.get("husk-1")?.state).toBe("paused");
+    const warned = log.filter((m) => m.includes("could not reclaim"));
+    expect(warned.length).toBe(fails ? 1 : 0);
+    if (fails) expect(warned[0]).toContain("drop timed out");
     for (const agent of agents.splice(0)) agent.stop();
   }
 });
@@ -1811,18 +1987,18 @@ test("two agent-events channels on one connection keep their data apart", async 
 });
 
 test.each([
-  ["pause", "pause", HUSK_PAUSED_REASON],
-  ["stop", "stop", HUSK_STOPPED_REASON],
-  ["delete", "remove", HUSK_DELETED_REASON],
+  ["pause", ["reclaim", "pause"], HUSK_PAUSED_REASON],
+  ["stop", ["stop"], HUSK_STOPPED_REASON],
+  ["delete", ["remove"], HUSK_DELETED_CHANNEL_REASON],
 ] as const)(
-  "%s closes the husk's channels before the driver acts, and leaves other husks' channels open",
-  async (kind, driverAction, reason) => {
+  "%s closes the husk's channels of each kind before the driver acts, and leaves other husks' channels open",
+  async (kind, driverActions, reason) => {
     const closes = new Map<string, string | undefined>();
     let armed = false;
     let killedAtFirstAction: boolean[] | undefined;
     // The first driver call for husk-1 after the channels open, such as the
-    // backup's exec in a stop, sees which channel processes were killed by
-    // then. A channel's close kills its process in the same step.
+    // reclaim of a pause or the backup's exec in a stop, sees which channel
+    // processes were killed by then. A close kills its process at once.
     const firstAction = (huskId: string) => {
       if (!armed || huskId !== "husk-1" || killedAtFirstAction) return;
       killedAtFirstAction = processes("husk-1").map((p) => p.killed);
@@ -1838,11 +2014,16 @@ test.each([
     const driver = new FakeDriver({
       before: (action, huskId) => {
         firstAction(huskId);
-        // The state is still running while the driver acts, so the control
-        // plane can open a channel then. The job must refuse it.
-        if (armed && huskId === "husk-1" && action === driverAction) {
+        // The state is still running during the reclaim and while the
+        // driver acts, so the control plane can open a channel then. The
+        // job must refuse it.
+        if (
+          armed &&
+          huskId === "husk-1" &&
+          (driverActions as readonly string[]).includes(action)
+        ) {
           watch(
-            "during",
+            action,
             cp.openStream("chocolate", { kind: "agent-events", huskId }),
           );
         }
@@ -1854,13 +2035,15 @@ test.each([
         return { exitCode: 0, stdout, stderr: "" };
       },
     });
+    // The connect.mjs processes and the terminal PTYs of a husk.
     const processes = (huskId: string) =>
-      driver.processes.filter(
-        (p): p is FakeProcess =>
-          p instanceof FakeProcess &&
-          p.huskId === huskId &&
-          p.command.includes(HUSK_FILES.connect),
-      );
+      [
+        ...driver.processes.filter(
+          (p): p is FakeProcess =>
+            p instanceof FakeProcess && p.command.includes(HUSK_FILES.connect),
+        ),
+        ...driver.terminals,
+      ].filter((p) => p.huskId === huskId);
     const { cp, wire } = await setup({ driver });
     const watch = (
       name: string,
@@ -1882,6 +2065,7 @@ test.each([
       "events",
       cp.openStream("chocolate", { kind: "agent-events", huskId: "husk-1" }),
     );
+    watch("terminal", openTerminal(cp).channel);
     watch(
       "other",
       cp.openStream("chocolate", {
@@ -1890,23 +2074,28 @@ test.each([
         port: 3000,
       }),
     );
+    watch("other terminal", openTerminal(cp, "husk-2").channel);
     await settle();
-    expect(processes("husk-1")).toHaveLength(2);
+    expect(processes("husk-1")).toHaveLength(3);
+    expect(processes("husk-2")).toHaveLength(2);
     armed = true;
 
     const result = await cp.sendJob("chocolate", { kind, huskId: "husk-1" });
     await settle();
     if (!result.ok) throw new Error(result.error.message);
-    expect(driver.calls.get(`${driverAction}:husk-1`)).toBe(1);
-    expect(killedAtFirstAction).toEqual([true, true]);
+    for (const action of driverActions) {
+      expect(driver.calls.get(`${action}:husk-1`)).toBe(1);
+    }
+    expect(killedAtFirstAction).toEqual([true, true, true]);
     expect(Object.fromEntries(closes)).toEqual({
       portal: reason,
       events: reason,
-      during: reason,
+      terminal: reason,
+      ...Object.fromEntries(driverActions.map((action) => [action, reason])),
       ...(kind === "stop" ? { backup: reason } : {}),
     });
     expect(processes("husk-1").every((p) => p.killed)).toBe(true);
-    expect(processes("husk-2").map((p) => p.killed)).toEqual([false]);
+    expect(processes("husk-2").map((p) => p.killed)).toEqual([false, false]);
     expect(wire.invalid).toEqual([]);
   },
 );
@@ -2072,38 +2261,296 @@ test("a portal channel to a port where nothing listens, or to a husk that is not
   expect(wire.invalid).toEqual([]);
 });
 
-test("terminal channels close as not supported, and a reused ID is refused", async () => {
+test("a reused channel ID is refused", async () => {
   const { cp, wire } = await setup();
   await cp.sendJob("chocolate", spawn);
-  const reasons: (string | undefined)[] = [];
-  const terminal = cp.openStream("chocolate", {
+  // Use ID 1 once on this connection.
+  cp.openStream("chocolate", { kind: "agent-events", huskId: "husk-1" });
+  await settle();
+
+  // FakeControlPlane never reuses an ID, so send the opens by hand.
+  const before = wire.state.framesFromHost.length;
+  for (const open of [
+    { kind: "agent-events" },
+    { kind: "terminal", session: "main", cols: 80, rows: 24 },
+  ]) {
+    wire.hostEnd.onFrame?.(
+      JSON.stringify({
+        type: "stream.open",
+        channelId: 1,
+        huskId: "husk-1",
+        ...open,
+      }),
+    );
+  }
+  await settle();
+  const replies = wire.state.framesFromHost.slice(before).map(String);
+  expect(
+    replies.filter(
+      (f) => f.includes('"stream.close"') && f.includes("already used"),
+    ),
+  ).toHaveLength(2);
+  expect(wire.invalid).toEqual([]);
+});
+
+const TMUX_ATTACH = [
+  "tmux",
+  "-L",
+  "hd-terminal",
+  "-N",
+  "new-session",
+  "-A",
+  "-s",
+  "main",
+  "-c",
+  REPO_DIR,
+];
+
+function openTerminal(cp: FakeControlPlane, huskId = "husk-1") {
+  const channel = cp.openStream("chocolate", {
+    kind: "terminal",
+    huskId,
+    session: "main",
+    cols: 100,
+    rows: 30,
+  });
+  const got = { text: "", reason: undefined as string | undefined };
+  const text = new TextDecoder();
+  channel.onData = (data) => {
+    got.text += text.decode(data);
+  };
+  channel.onClose = (reason) => {
+    got.reason = reason;
+  };
+  return { channel, got };
+}
+
+test("a terminal channel attaches to the session as husk, echoes input, applies terminal.resize, and closes when tmux exits", async () => {
+  const { cp, driver, wire } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const { channel, got } = openTerminal(cp);
+  // Input sent before the PTY opens still reaches it.
+  channel.write(new TextEncoder().encode("echo one\r"));
+  await settle();
+
+  // It checks the unit and the server as husk, then attaches without -N
+  // ever starting a server.
+  const check = driver.execs.at(-1);
+  expect(check?.options.user).toBe("husk");
+  expect(check?.command.join(" ")).toContain("hd-terminal.service");
+  const [terminal] = driver.terminals;
+  expect(driver.terminals).toHaveLength(1);
+  expect(terminal?.command).toEqual(TMUX_ATTACH);
+  expect(terminal?.sizes).toEqual([{ cols: 100, rows: 30 }]);
+
+  channel.write(new TextEncoder().encode("echo two\r"));
+  await settle();
+  expect(got.text).toBe("echo one\recho two\r");
+
+  cp.resizeTerminal("chocolate", channel, 140, 45);
+  await settle();
+  expect(terminal?.sizes.at(-1)).toEqual({ cols: 140, rows: 45 });
+
+  terminal?.end(0);
+  await settle();
+  expect(got.reason).toBe("The terminal ended: tmux exited with code 0.");
+  expect(channel.closed).toBe(true);
+  // A resize for the closed channel changes nothing.
+  cp.resizeTerminal("chocolate", channel, 60, 20);
+  await settle();
+  expect(terminal?.sizes).toHaveLength(2);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a terminal open closes with a reason on a paused husk, a husk without the unit, and a tmux server that does not answer", async () => {
+  let checkExit = 3;
+  const driver = new FakeDriver({
+    exec: (_huskId, command) => ({
+      exitCode: command.join(" ").includes("hd-terminal.service")
+        ? checkExit
+        : 0,
+      stdout: "",
+      stderr: "",
+    }),
+  });
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+
+  const noUnit = openTerminal(cp);
+  await settle();
+  expect(noUnit.got.reason).toBe(NO_TERMINAL_REASON);
+  expect(noUnit.got.reason).toContain("Start a new thread");
+
+  checkExit = 4;
+  const down = openTerminal(cp);
+  await settle();
+  expect(down.got.reason).toBe(TERMINAL_DOWN_REASON);
+
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const paused = openTerminal(cp);
+  await settle();
+  expect(paused.got.reason).toBe("husk husk-1 is not running");
+  expect(driver.terminals).toHaveLength(0);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("pause, stop, and delete close the husk's terminal channels with a reason before they change the husk", async () => {
+  const killedBefore: Record<string, boolean[]> = {};
+  const driver: FakeDriver = new FakeDriver({
+    before: (action) => {
+      killedBefore[action] = driver.terminals.map((t) => t.killed);
+    },
+  });
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+  const other = openTerminal(cp, "husk-2");
+
+  const first = openTerminal(cp);
+  const second = openTerminal(cp);
+  await settle();
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  // Both PTYs of husk-1 had ended when the VM paused; husk-2's had not.
+  expect(killedBefore.pause).toEqual([false, true, true]);
+  expect(first.got.reason).toBe("The husk paused.");
+  expect(second.got.reason).toBe("The husk paused.");
+  expect(other.channel.closed).toBe(false);
+
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  const stopped = openTerminal(cp);
+  await settle();
+  // The fake driver gives no backup, so the stop job fails after the close.
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await settle();
+  expect(stopped.got.reason).toBe("The husk stopped.");
+
+  const deleted = openTerminal(cp);
+  await settle();
+  await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" });
+  await settle();
+  expect(killedBefore.remove?.at(-1)).toBe(true);
+  expect(deleted.got.reason).toBe("The husk was deleted.");
+  expect(other.channel.closed).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a terminal open during a pause, stop, or delete job closes at once with the job's reason, also during the backup", async () => {
+  let cp: FakeControlPlane | undefined;
+  let watch = false;
+  const opened: {
+    at: string;
+    got: ReturnType<typeof openTerminal>["got"];
+  }[] = [];
+  const openAt = (at: string, huskId: string) => {
+    if (watch && cp) opened.push({ at, got: openTerminal(cp, huskId).got });
+  };
+  const driver = new FakeDriver({
+    before: (action, huskId) => openAt(action, huskId),
+    exec: (huskId, command) => {
+      // Every exec of a stop job before the VM stops is part of the backup.
+      if (!command.join(" ").includes("hd-terminal.service")) {
+        openAt(`exec ${command[0]}`, huskId);
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  driver.husks.set("husk-2", {
+    state: "stopped",
+    template: spawn.template,
+    size: project.huskSize,
+    shrunk: true,
+  });
+  const host = await setup({ driver });
+  cp = host.cp;
+  await cp.sendJob("chocolate", spawn);
+  watch = true;
+
+  const reasons = async (job: Job) => {
+    opened.length = 0;
+    await cp?.sendJob("chocolate", job);
+    await settle();
+    return opened.map(({ at, got }) => [at, got.reason]);
+  };
+  const paused = await reasons({ kind: "pause", huskId: "husk-1" });
+  expect(paused).toEqual([
+    ["reclaim", "The husk paused."],
+    ["pause", "The husk paused."],
+  ]);
+  // A stop of a paused husk wakes it and writes the backup while it runs.
+  const stopped = await reasons({ kind: "stop", huskId: "husk-1" });
+  expect(stopped[0]).toEqual(["wake", "The husk stopped."]);
+  expect(stopped.length).toBeGreaterThan(1);
+  for (const [at, reason] of stopped) {
+    expect([at, reason]).toEqual([at, "The husk stopped."]);
+  }
+  expect(await reasons({ kind: "stop", huskId: "husk-2" })).toEqual([
+    ["stop", "The husk stopped."],
+  ]);
+  expect(await reasons({ kind: "delete", huskId: "husk-1" })).toEqual([
+    ["remove", "The husk was deleted."],
+  ]);
+  // No open got as far as a PTY.
+  expect(driver.terminals).toHaveLength(0);
+  expect(host.wire.invalid).toEqual([]);
+});
+
+test("a terminal that ends after a long pause for back pressure closes with a reason that says so", async () => {
+  const { cp, driver } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const stalled = openTerminal(cp);
+  const failed = openTerminal(cp);
+  await settle();
+  const [one, two] = driver.terminals;
+  if (!one || !two) throw new Error("no terminals");
+  one.lastPauseMs = 30_000;
+  one.end(1);
+  two.lastPauseMs = 5_000;
+  two.end(1);
+  await settle();
+  expect(stalled.got.reason).toBe(TERMINAL_STALLED_REASON);
+  expect(failed.got.reason).toBe(
+    "The terminal ended: tmux exited with code 1.",
+  );
+});
+
+test("terminal output over the credit window arrives in order and complete, and the host agent never sends past its credit", async () => {
+  const { cp, driver, wire } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  const channel = cp.openStream("chocolate", {
     kind: "terminal",
     huskId: "husk-1",
     session: "main",
     cols: 80,
     rows: 24,
   });
-  terminal.onClose = (reason) => reasons.push(reason);
+  const received: Uint8Array[] = [];
+  channel.onData = (data) => received.push(data);
   await settle();
-  expect(reasons).toEqual([NOT_SUPPORTED_REASON]);
+  wire.state.holdCredit = true;
 
-  // FakeControlPlane never reuses an ID, so send the open by hand.
-  const before = wire.state.framesFromHost.length;
-  wire.hostEnd.onFrame?.(
-    JSON.stringify({
-      type: "stream.open",
-      kind: "agent-events",
-      channelId: 1,
-      huskId: "husk-1",
-    }),
-  );
+  // 300 KiB of bytes that differ by position, in chunks of 7000.
+  const total = 300 * 1024;
+  const sent = new Uint8Array(total);
+  for (let i = 0; i < total; i++) sent[i] = (i * 31 + (i >> 8)) & 0xff;
+  const terminal = driver.terminals[0];
+  for (let at = 0; at < total; at += 7000) {
+    terminal?.emit(sent.slice(at, Math.min(total, at + 7000)));
+  }
   await settle();
-  const replies = wire.state.framesFromHost.slice(before).map(String);
-  expect(
-    replies.some(
-      (f) => f.includes('"stream.close"') && f.includes("already used"),
-    ),
-  ).toBe(true);
+  const streamBytes = () =>
+    wire.state.framesFromHost
+      .filter((f): f is Uint8Array => f instanceof Uint8Array)
+      .reduce((sum, f) => sum + decodeStreamFrame(f).payload.length, 0);
+  expect(streamBytes()).toBe(STREAM_INITIAL_WINDOW);
+  // It stops reading the PTY while data waits for credit.
+  expect(terminal?.unread).toBeGreaterThan(0);
+
+  wire.releaseCredit();
+  await settle();
+  expect(streamBytes()).toBe(total);
+  expect(Buffer.concat(received).equals(Buffer.from(sent))).toBe(true);
+  expect(channel.closed).toBe(false);
   expect(wire.invalid).toEqual([]);
 });
 

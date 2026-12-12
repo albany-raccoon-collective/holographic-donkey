@@ -7,6 +7,7 @@ import {
   settle,
   setupDom,
   step,
+  typeInto,
 } from "../test-dom.tsx";
 import {
   GithubPage,
@@ -199,5 +200,61 @@ describe("project template", () => {
   test("has no rebuild button for a user who is not the owner", async () => {
     const page = await openProjects("user-bob");
     expect(() => button(page, "Rebuild")).toThrow();
+  });
+
+  test("the owner re-points the project, and a refused re-point says why", async () => {
+    const page = await openProjects(me.id);
+    const input = page.querySelector(
+      'input[placeholder="owner/name"]',
+    ) as HTMLInputElement;
+    const refuse = async (code: string, message: string) => {
+      net.answer("PATCH /api/projects/proj-1", {
+        status: code === "repo-mismatch" ? 409 : 403,
+        body: { error: { code, message } },
+      });
+      await step(() => typeInto(input, "owner/other"));
+      await step(() => button(page, "Re-point").click());
+      await settle();
+      return page.querySelector('[role="alert"]')?.textContent;
+    };
+    // The server's message names both repos.
+    const mismatch =
+      "owner/other is another GitHub repo than owner/repo. A project can only follow its own repo to a new name.";
+    expect(await refuse("repo-mismatch", mismatch)).toBe(mismatch);
+    // A repo that moved to another owner needs the GitHub App there.
+    expect(
+      await refuse(
+        "repo-not-reachable",
+        "Your GitHub connection cannot reach this repo through the app.",
+      ),
+    ).toBe(
+      "The GitHub App cannot reach this repository. If it moved to another user or organization, install the GitHub App there, then try again.",
+    );
+
+    net.answer("PATCH /api/projects/proj-1", {
+      status: 200,
+      body: { project: { ...project(me.id), repo: "owner/new-name" } },
+    });
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: { projects: [{ ...project(me.id), repo: "owner/new-name" }] },
+    });
+    await step(() => typeInto(input, "owner/new-name"));
+    await step(() => button(page, "Re-point").click());
+    await settle();
+    expect(net.sent("PATCH /api/projects/proj-1").map((r) => r.body)).toEqual([
+      { repo: "owner/other" },
+      { repo: "owner/other" },
+      { repo: "owner/new-name" },
+    ]);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+    expect(input.value).toBe("");
+    expect(page.querySelector("strong")?.textContent).toBe("owner/new-name");
+  });
+
+  test("has no re-point control for a user who is not the owner", async () => {
+    const page = await openProjects("user-bob");
+    expect(page.textContent).not.toContain("Repository moved or renamed");
+    expect(() => button(page, "Re-point")).toThrow();
   });
 });

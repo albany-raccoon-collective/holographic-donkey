@@ -117,6 +117,12 @@ type FakeThread = {
   events: { seq: number; event: AgentEvent }[];
   /** The husk's latest services report (#79 D8). Absent means none yet. */
   services?: ServicesView | null;
+  /** Set while a failed restore blocks the thread (#132). */
+  restoreFailed?: { message: string; at: string } | null;
+  /** Lines the server posted in the thread, oldest first. */
+  notices?: { message: string; at: string }[];
+  /** True: the next Start fresh fails as if the backup's host is offline. */
+  backupHostOffline?: boolean;
 };
 type FakeProject = {
   id: string;
@@ -133,8 +139,16 @@ type FakeProject = {
     reason: string | null;
   } | null;
 };
-/** A port that a member registered as a portal (#78 D7). */
-type FakePortal = { port: number; createdBy: string; createdAt: string };
+/**
+ * A port that a member registered as a portal (#78 D7), or that a service
+ * registered with its title (#161). `createdBy` is null for a service.
+ */
+type FakePortal = {
+  port: number;
+  title: string | null;
+  createdBy: string | null;
+  createdAt: string;
+};
 /** The fake keeps the value, as the server keeps it sealed, but never sends it. */
 type FakeSecret = { value: string; updatedAt: string };
 type FakeInvite = {
@@ -173,6 +187,9 @@ type Route = {
 };
 
 const DAY = 24 * 60 * 60 * 1000;
+/** The server's `failed` reason for a turn on a blocked thread (#132). */
+const restoreFailedReason = (message: string) =>
+  `The husk could not restore the thread's saved work (${message}). A thread member can choose Start fresh to continue without it.`;
 /** The most secrets in one scope (#80 D7). */
 const MAX_SECRETS = 100;
 /** The key of a secrets scope in the fake's store. */
@@ -194,15 +211,30 @@ const COMMON_PASSWORDS = new Set([
   "iloveyou1234",
   "correct horse battery staple",
 ]);
+/**
+ * `id` is GitHub's numeric repo ID, which the server keeps and never sends.
+ * `alice-kim/notebook` is `alice-kim/notes` under a new name, to try a
+ * re-point (#208).
+ */
 const REPOS = [
   {
+    id: 1,
     repo: "ceceradio/holographic-donkey",
     private: false,
     defaultBranch: "main",
   },
-  { repo: "alice-kim/notes", private: true, defaultBranch: "trunk" },
+  { id: 2, repo: "alice-kim/notes", private: true, defaultBranch: "trunk" },
+  { id: 2, repo: "alice-kim/notebook", private: true, defaultBranch: "trunk" },
 ];
+const NOT_REACHABLE =
+  "Your GitHub connection cannot reach this repo through the app.";
+/** The reachable repo with this name, which GitHub compares without case. */
+const findRepo = (name: string | null | undefined) =>
+  REPOS.find((r) => r.repo.toLowerCase() === name?.toLowerCase());
 
+/** A service portal title near the protocol's 200-character limit. */
+const LONG_PORTAL_TITLE =
+  "Storybook <design-system> for every component in each theme, size, and state, with the accessibility checks and the visual diffs from the last run on main_branch_of_the_repository_before_release";
 const iso = (ms = Date.now()) => new Date(ms).toISOString();
 const servicesView = (report: ServicesReport): ServicesView => ({
   ...report,
@@ -467,11 +499,50 @@ export function createFakeApi({
     createdAt: iso(Date.now() - 2 * DAY),
     updatedAt: iso(Date.now() - DAY),
     events: recordedAgentEvents.map((event, i) => ({ seq: i + 1, event })),
-    services: servicesView(servicesReportExamples.everyState),
+    services: servicesView({
+      ...servicesReportExamples.everyState,
+      services: [
+        ...servicesReportExamples.everyState.services,
+        // A long title from the husk, with HTML characters, as text.
+        {
+          name: "storybook",
+          state: "ready",
+          port: 6006,
+          restarts: 0,
+          message: null,
+          since: iso(Date.now() - DAY),
+          portal: { title: LONG_PORTAL_TITLE },
+        },
+      ],
+    }),
   });
+  // As the server does (#161): `web` on 5173 keeps Alice as `createdBy` and
+  // takes the service's title, and the other service portals have no member.
   portals.set("thread-1", [
-    { port: 5173, createdBy: "user-alice", createdAt: iso(Date.now() - DAY) },
-    { port: 8080, createdBy: "user-bob", createdAt: iso(Date.now() - DAY / 2) },
+    {
+      port: 5173,
+      title: "App",
+      createdBy: "user-alice",
+      createdAt: iso(Date.now() - DAY),
+    },
+    {
+      port: 6006,
+      title: LONG_PORTAL_TITLE,
+      createdBy: null,
+      createdAt: iso(Date.now() - DAY),
+    },
+    {
+      port: 8080,
+      title: null,
+      createdBy: "user-bob",
+      createdAt: iso(Date.now() - DAY / 2),
+    },
+    {
+      port: 20417,
+      title: "Docs",
+      createdBy: null,
+      createdAt: iso(Date.now() - DAY),
+    },
   ]);
   threads.set("thread-2", {
     id: "thread-2",
@@ -604,6 +675,54 @@ export function createFakeApi({
       waiting: "room",
     },
   );
+  // A failed restore blocks this thread (#132). The first Start fresh fails
+  // as if the backup's host is offline; the next one works.
+  const restoreError =
+    "git bundle unbundle: fatal: bad object 3f2a9c1e8d7b6a5f4e3d2c1b0a9f8e7d6c5b4a39";
+  seedThread(
+    "thread-9",
+    "Port the parser to Rust",
+    6 * MIN,
+    { state: "deleted", lastUsedAt: Date.now() - 6 * MIN, restored: null },
+    {
+      restoreFailed: { message: restoreError, at: iso(Date.now() - 6 * MIN) },
+      backupHostOffline: true,
+      // The turn failed before a husk started, so it has no turn.started.
+      events: [
+        {
+          seq: 1,
+          event: {
+            type: "turn.ended",
+            turnId: "turn-9b",
+            outcome: {
+              status: "failed",
+              reason: restoreFailedReason(restoreError),
+            },
+          },
+        },
+      ],
+    },
+  );
+  seedTurn(
+    "turn-9a",
+    "user-alice",
+    "Write the tokenizer first.",
+    "completed",
+    success,
+    { threadId: "thread-9", at: Date.now() - 2 * DAY },
+  );
+  seedTurn(
+    "turn-9b",
+    "user-alice",
+    "Now port the expression parser.",
+    "failed",
+    noUsage(),
+    {
+      threadId: "thread-9",
+      at: Date.now() - 6 * MIN,
+      reason: restoreFailedReason(restoreError),
+    },
+  );
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -641,6 +760,8 @@ export function createFakeApi({
       restored: t.husk.restored,
     },
     activeTurnId: t.activeTurnId,
+    restoreFailed: t.restoreFailed ?? null,
+    notices: (t.notices ?? []).slice(-50),
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
   });
@@ -1675,7 +1796,9 @@ export function createFakeApi({
     if (!github.has(c.me().user.id)) {
       return fail(409, "github-not-connected", "Connect GitHub first.");
     }
-    return json(200, { repos: REPOS });
+    return json(200, {
+      repos: REPOS.map(({ id: _, ...repo }) => repo),
+    });
   });
 
   // Projects.
@@ -1696,8 +1819,8 @@ export function createFakeApi({
     if (!github.has(user.id)) {
       return fail(409, "github-not-connected", "Connect GitHub first.");
     }
-    const repo = REPOS.find((r) => r.repo === str(c.body, "repo"));
-    if (!repo) return fail(403, "repo-not-reachable", "Repo not reachable.");
+    const repo = findRepo(str(c.body, "repo"));
+    if (!repo) return fail(403, "repo-not-reachable", NOT_REACHABLE);
     const project: FakeProject = {
       id: newId("proj"),
       repo: repo.repo,
@@ -1723,6 +1846,22 @@ export function createFakeApi({
   route("PATCH", "/api/projects/:id", active, (c) => {
     const project = ownProject(c);
     if (!project) return notFound();
+    // A re-point (#208): the same GitHub repo, by its ID, under a new name.
+    const name = str(c.body, "repo");
+    const moved = name ? findRepo(name) : undefined;
+    if (name) {
+      if (!github.has(c.me().user.id)) {
+        return fail(409, "github-not-connected", "Connect GitHub first.");
+      }
+      if (!moved) return fail(403, "repo-not-reachable", NOT_REACHABLE);
+      if (moved.id !== findRepo(project.repo)?.id) {
+        return fail(
+          409,
+          "repo-mismatch",
+          `${moved.repo} is another GitHub repo than ${project.repo}. A project can only follow its own repo to a new name.`,
+        );
+      }
+    }
     const baseBranch = str(c.body, "baseBranch");
     if (baseBranch) project.baseBranch = baseBranch;
     if (c.body.huskSize) {
@@ -1733,6 +1872,10 @@ export function createFakeApi({
       c.body.githubIdentity === "creator"
     ) {
       project.githubIdentity = c.body.githubIdentity;
+    }
+    if (moved && moved.repo !== project.repo) {
+      project.repo = moved.repo;
+      buildTemplate(project);
     }
     return json(200, { project });
   });
@@ -1877,6 +2020,7 @@ export function createFakeApi({
   const portalView = (threadId: string, p: FakePortal) => ({
     port: p.port,
     url: `https://${threadId}-p${p.port}.${portalDomain}/`,
+    title: p.title,
     createdBy: p.createdBy,
     createdAt: p.createdAt,
   });
@@ -1912,7 +2056,12 @@ export function createFakeApi({
     if (all.length >= MAX_PORTALS) {
       return fail(409, "portal-limit", "Too many portals.");
     }
-    const portal = { port, createdBy: c.me().user.id, createdAt: iso() };
+    const portal: FakePortal = {
+      port,
+      title: null,
+      createdBy: c.me().user.id,
+      createdAt: iso(),
+    };
     all.push(portal);
     return json(201, { portal: portalView(thread.id, portal) });
   });
@@ -1972,6 +2121,15 @@ export function createFakeApi({
       usage: noUsage(),
     };
     turns.set(turnId, turn);
+    // A blocked thread fails each new turn at once and starts no husk.
+    if (thread.restoreFailed) {
+      broadcast(thread, { type: "turn", turn });
+      finish(thread, turn, {
+        status: "failed",
+        reason: restoreFailedReason(thread.restoreFailed.message),
+      });
+      return json(202, { turn });
+    }
     // A message is an interaction, and wakes a paused or stopped husk.
     if (thread.husk === null) {
       thread.husk = {
@@ -2003,6 +2161,36 @@ export function createFakeApi({
       return fail(409, "turn-ended", "Turn ended.");
     }
     return json(202, { turn });
+  });
+  route("POST", "/api/threads/:id/start-fresh", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (!thread.restoreFailed) {
+      return fail(
+        409,
+        "not-blocked",
+        "This thread has no failed restore to start fresh from.",
+      );
+    }
+    if (thread.backupHostOffline) {
+      // The host comes back before the next try.
+      thread.backupHostOffline = false;
+      return fail(
+        502,
+        "backup-delete-failed",
+        "The host did not delete the saved work. Nothing changed. Try again later.",
+      );
+    }
+    thread.restoreFailed = null;
+    thread.notices = [
+      ...(thread.notices ?? []),
+      {
+        message: `${c.me().user.username} chose Start fresh. The saved work of the last husk is deleted. The next turn starts a new husk and a new Claude Code session.`,
+        at: iso(),
+      },
+    ];
+    touch(thread);
+    return json(204, null);
   });
   route("GET", "/api/threads/:id/events", active, (c) => {
     const thread = memberThread(c, c.params[0]);

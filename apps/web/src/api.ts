@@ -83,9 +83,17 @@ export type Thread = {
   members: User[];
   husk: Husk | null;
   activeTurnId: string | null;
+  /**
+   * Set while a failed restore blocks the thread (#132). `message` is the
+   * host's error, at most 500 characters. Start fresh clears it.
+   */
+  restoreFailed: { message: string; at: string } | null;
+  /** The last 50 lines the server posted in the thread, oldest first. */
+  notices: ThreadNotice[];
   createdAt: string;
   updatedAt: string;
 };
+export type ThreadNotice = { message: string; at: string };
 export type Husk = {
   state: HuskState;
   /** The later of the last agent work and the last interaction. */
@@ -101,8 +109,10 @@ export type Husk = {
 export type Portal = {
   port: number;
   url: string;
-  /** The ID of the user who added the portal. */
-  createdBy: string;
+  /** The title of the service on the port, from the untrusted husk (#161). */
+  title: string | null;
+  /** The ID of the user who added the portal, or null if a service did. */
+  createdBy: string | null;
   createdAt: string;
 };
 export type Passkey = {
@@ -351,6 +361,10 @@ const errorTexts: Record<string, string> = {
   "invalid-value": `A value must have 1 to ${ENV_VALUE_MAX_BYTES.toLocaleString("en-US")} bytes and no NUL character.`,
   "too-many-secrets": "This scope has 100 secrets. Delete one first.",
   "turn-ended": "This turn already ended.",
+  "not-blocked":
+    "This thread has no failed restore now, so there is nothing to start fresh from.",
+  "backup-delete-failed":
+    "The host did not delete the saved work, so nothing changed. The host can be offline. Try again later.",
   "invalid-port": "A port is a whole number from 1 to 65535.",
   "portal-limit": "This thread has 16 portals, the maximum. Delete one first.",
   "project-has-threads": "Delete the threads of this project first.",

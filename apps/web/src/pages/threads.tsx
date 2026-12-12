@@ -19,6 +19,7 @@ import { Link, navigate } from "../router.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
 import { TerminalTab } from "../thread/TerminalTab.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
+import { useFollowLatest } from "../thread/useFollowLatest.ts";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 import { PortalsPanel } from "./portals.tsx";
@@ -51,7 +52,7 @@ function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
         ? "Waits: you already have your maximum number of running turns. This turn starts when one of your turns ends."
         : `Waits: ${name} already has their maximum number of running turns. This turn starts when one of their turns ends.`;
     case "room":
-      return "Waits: no host has room for a husk now. This turn starts when room comes back.";
+      return "Waits: no host has room for a husk now, or the host with this thread's saved work is full or offline. This turn starts when room comes back.";
     case "template":
       return "Waits: the project's setup script runs in a new template. This turn starts when the template is ready. This can take some minutes.";
     default:
@@ -209,7 +210,24 @@ export function ThreadView({
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
   const [terminalShown, setTerminalShown] = useState(false);
-  const thread = stream.thread ?? loadedThread;
+  const { following, jumpToLatest } = useFollowLatest(terminalShown);
+  const [deleteShown, setDeleteShown] = useState(false);
+  // A thread loaded again after Start fresh. `streamThreadBefore` is the
+  // stream's thread at the reload, so a later `thread` frame wins.
+  const [reloaded, setReloaded] = useState<{
+    thread: Thread;
+    streamThreadBefore: Thread | null;
+  } | null>(null);
+  const thread =
+    reloaded && reloaded.streamThreadBefore === stream.thread
+      ? reloaded.thread
+      : (stream.thread ?? loadedThread);
+  const reload = useCallback(async () => {
+    const { thread: latest } = await api.get<{ thread: Thread }>(
+      `/api/threads/${encodeURIComponent(loadedThread.id)}`,
+    );
+    setReloaded({ thread: latest, streamThreadBefore: stream.thread });
+  }, [loadedThread.id, stream.thread]);
   const turns: Record<string, ApiTurn> = {};
   for (const turn of initialTurns) turns[turn.id] = turn;
   Object.assign(turns, stream.turns);
@@ -253,7 +271,22 @@ export function ThreadView({
           </div>
           <HuskNote husk={husk} preparing={preparing} />
         </div>
+        {thread.creatorUserId === me.id && (
+          <button
+            type="button"
+            className="danger small"
+            onClick={() => setDeleteShown(true)}
+          >
+            Delete thread
+          </button>
+        )}
       </header>
+      {deleteShown && (
+        <DeleteThreadDialog
+          threadId={thread.id}
+          onClose={() => setDeleteShown(false)}
+        />
+      )}
       <div className="thread-tabs" role="tablist">
         <button
           type="button"
@@ -286,6 +319,8 @@ export function ThreadView({
         userName={userName}
         billed={(turnId) => turns[turnId]?.usage}
         sender={(turnId) => turns[turnId]?.senderUserId}
+        notices={thread.notices}
+        createdAt={(turnId) => turns[turnId]?.createdAt}
       />
       {waiting.map((turn) => (
         <article
@@ -332,6 +367,15 @@ export function ThreadView({
       )}
       <ErrorText error={action.error} />
       <div className="composer">
+        {!following && (
+          <button
+            type="button"
+            className="small jump-latest"
+            onClick={jumpToLatest}
+          >
+            Jump to latest
+          </button>
+        )}
         {active && active.status === "running" && (
           <div className="row running-bar">
             <span className="grow">
@@ -346,6 +390,13 @@ export function ThreadView({
               Cancel turn
             </button>
           </div>
+        )}
+        {thread.restoreFailed && (
+          <RestoreFailedBanner
+            threadId={thread.id}
+            message={thread.restoreFailed.message}
+            onStartedFresh={reload}
+          />
         )}
         {forgot && (
           <p className="husk-callout" role="note">
@@ -362,7 +413,11 @@ export function ThreadView({
             husk gets them back. Send a message to keep the husk.
           </p>
         )}
-        <ReplyBox threadId={thread.id} busy={Boolean(thread.activeTurnId)} />
+        <ReplyBox
+          threadId={thread.id}
+          busy={Boolean(thread.activeTurnId)}
+          onSent={jumpToLatest}
+        />
       </div>
     </div>
   );
@@ -393,13 +448,159 @@ function HuskNote({
   return text ? <p className="husk-note muted small">{text}</p> : null;
 }
 
+/** Asks the creator to confirm, deletes the thread, then opens the list. */
+function DeleteThreadDialog({
+  threadId,
+  onClose,
+}: {
+  threadId: string;
+  onClose: () => void;
+}) {
+  const action = useAction();
+  const remove = () =>
+    action.run(async () => {
+      await api.delete(`/api/threads/${encodeURIComponent(threadId)}`);
+      navigate("/");
+    });
+  return (
+    <div className="overlay">
+      <div
+        className="dialog panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-thread-title"
+      >
+        <h2 id="delete-thread-title">Delete this thread?</h2>
+        <p>
+          A running turn stops. The husk, its files, and its backup are deleted.
+        </p>
+        <ErrorText error={action.error} />
+        <div className="row">
+          <span className="grow" />
+          <button type="button" disabled={action.busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={action.busy}
+            onClick={remove}
+          >
+            Delete thread
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A failed restore blocks the thread (#132). Start fresh deletes the saved
+ * work of the last husk, after a confirm dialog.
+ */
+function RestoreFailedBanner({
+  threadId,
+  message,
+  onStartedFresh,
+}: {
+  threadId: string;
+  message: string;
+  onStartedFresh: () => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const action = useAction();
+  const startFresh = () =>
+    action.run(async () => {
+      await api.post(
+        `/api/threads/${encodeURIComponent(threadId)}/start-fresh`,
+      );
+      setConfirming(false);
+      await onStartedFresh();
+    });
+  return (
+    <>
+      <div className="husk-callout failed" role="alert">
+        <p>
+          The husk could not restore the saved work of this thread, so new turns
+          fail. The host said:
+        </p>
+        <p className="restore-error">{message}</p>
+        <div className="row">
+          <span className="grow muted small">
+            A thread member can start fresh without the saved work.
+          </span>
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              action.setError(null);
+              setConfirming(true);
+            }}
+          >
+            Start fresh
+          </button>
+        </div>
+        {!confirming && <ErrorText error={action.error} />}
+      </div>
+      {confirming && (
+        <div className="overlay">
+          <div
+            className="dialog panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="start-fresh-title"
+          >
+            <h2 id="start-fresh-title">Start fresh?</h2>
+            <p>
+              Start fresh deletes the saved work of the last husk: unpushed
+              commits, uncommitted changes, and the Claude Code session. You
+              cannot undo this.
+            </p>
+            <p>
+              Branches that were pushed to GitHub are safe. The next turn starts
+              a new husk from the repo.
+            </p>
+            <ErrorText error={action.error} />
+            <div className="row">
+              <span className="grow" />
+              <button
+                type="button"
+                disabled={action.busy}
+                onClick={() => setConfirming(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={action.busy}
+                onClick={startFresh}
+              >
+                Delete the saved work and start fresh
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 async function cancel(threadId: string, turnId: string) {
   await api.post(
     `/api/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/cancel`,
   );
 }
 
-function ReplyBox({ threadId, busy }: { threadId: string; busy: boolean }) {
+function ReplyBox({
+  threadId,
+  busy,
+  onSent,
+}: {
+  threadId: string;
+  busy: boolean;
+  onSent: () => void;
+}) {
   const [text, setText] = useState("");
   // One turn ID per message, kept across retries so a resend starts nothing new.
   const turnId = useRef<string | null>(null);
@@ -432,8 +633,9 @@ function ReplyBox({ threadId, busy }: { threadId: string; busy: boolean }) {
       }
       turnId.current = null;
       setText("");
+      onSent();
     });
-  }, [text, threadId, action]);
+  }, [text, threadId, action, onSent]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {

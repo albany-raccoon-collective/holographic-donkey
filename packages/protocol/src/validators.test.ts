@@ -314,6 +314,29 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     },
   ],
   [
+    "job.result (restore-failed)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-9",
+      result: {
+        ok: false,
+        error: {
+          code: "restore-failed",
+          message: "the restore failed in the husk: git fetch origin failed",
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-9",
+      result: {
+        ok: false,
+        error: { code: "restore-failed", message: "" },
+      },
+    },
+  ],
+  [
     "job (exec)",
     JobMessageSchema,
     {

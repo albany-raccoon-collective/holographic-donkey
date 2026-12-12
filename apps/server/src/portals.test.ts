@@ -925,3 +925,145 @@ test("a page load on a thread that a failed restore blocks gets the reason, and 
   expect(jobs.filter((job) => job.kind === "spawn")).toHaveLength(0);
   expect(await huskOf(threadId)).toBeUndefined();
 });
+
+/** A service in a report, as `hd-services watch` sends it. */
+const service = (
+  name: string,
+  port: number | null,
+  portal: { title: string } | null,
+  state: "starting" | "ready" | "failed" = "ready",
+) => ({
+  name,
+  state,
+  port,
+  restarts: 0,
+  message: null,
+  since: "2026-12-12T00:00:00.000Z",
+  portal,
+});
+
+const portalsOf = async (user: ActiveUser, threadId: string) =>
+  (await user.client.req("GET", `/api/threads/${threadId}/portals`)).body
+    .portals as { port: number; title: string | null; createdBy: unknown }[];
+
+test("a report with a portal service registers its port one time, with the service's title", async () => {
+  const { alice, newThread, agent } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  const huskId = (await huskOf(threadId))?.id as string;
+  // A manual portal keeps its creator, and takes the title of a service on it.
+  await register(alice, threadId, 3000);
+  const report = {
+    configError: null,
+    services: [
+      service("web", 5173, { title: "App" }),
+      service("api", 3000, { title: "API" }),
+      // No portal entry, and a portal entry with no port: neither registers.
+      service("db", 5432, null),
+      service("cli", null, { title: "CLI" }),
+    ],
+  };
+  agent?.agent.reportServices(huskId, report);
+  await until(async () => (await portalsOf(alice, threadId)).length === 2);
+  expect(await portalsOf(alice, threadId)).toMatchObject([
+    { port: 3000, title: "API", createdBy: alice.id },
+    { port: 5173, title: "App", createdBy: null },
+  ]);
+  // A second report with a change does not add the port again.
+  agent?.agent.reportServices(huskId, {
+    configError: null,
+    services: [
+      service("web", 5173, { title: "App v2" }, "starting"),
+      ...report.services.slice(1),
+    ],
+  });
+  await until(
+    async () => (await portalsOf(alice, threadId))[1]?.title === "App v2",
+  );
+  const rows = await h.db.query(
+    "SELECT port FROM portals WHERE thread_id = $1 ORDER BY port",
+    [threadId],
+  );
+  expect(rows.map((r) => Number(r.port))).toEqual([3000, 5173]);
+  // The portal works: /tls-ask answers for it.
+  const ask = await fetch(
+    `${h.internalBase}/tls-ask?domain=${hostOf(threadId, 5173)}`,
+  );
+  expect(ask.status).toBe(200);
+});
+
+test("a 17th portal from a report is not added, and the server logs it", async () => {
+  const { alice, newThread, agent } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  const huskId = (await huskOf(threadId))?.id as string;
+  for (let port = 3000; port < 3010; port++)
+    await register(alice, threadId, port);
+  // 10 manual portals and 7 services: the last service is the 17th portal.
+  const services = Array.from({ length: 7 }, (_, i) =>
+    service(`svc-${i}`, 4000 + i, { title: `S${i}` }),
+  );
+  agent?.agent.reportServices(huskId, { configError: null, services });
+  await until(async () => (await portalsOf(alice, threadId)).length === 16);
+  await until(() =>
+    h.lines.some((line) => line.includes("service portal not registered")),
+  );
+  const ports = (await portalsOf(alice, threadId)).map((p) => p.port);
+  expect(ports).toContain(4005);
+  expect(ports).not.toContain(4006);
+  const logged = h.lines
+    .map((line) => JSON.parse(line))
+    .filter((line) => line.message.includes("service portal not registered"));
+  expect(logged).toHaveLength(1);
+  expect(logged[0]).toMatchObject({
+    level: "warn",
+    threadId,
+    service: "svc-6",
+    port: 4006,
+  });
+});
+
+test("a request to a port with nothing on it shows the state of the service on that port", async () => {
+  const { alice, newThread, agent } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  const huskId = (await huskOf(threadId))?.id as string;
+  await register(alice, threadId, NOTHING_LISTENS);
+  const host = hostOf(threadId, NOTHING_LISTENS);
+  const cookie = await login(alice, host);
+  // Control: before a report, the page is the plain 502.
+  const plain = await portal("/", { host, cookie });
+  expect(plain.status).toBe(502);
+  expect(plain.body).toContain("Nothing answers on this port");
+
+  agent?.agent.reportServices(huskId, {
+    configError: null,
+    services: [service("vite", NOTHING_LISTENS, null, "starting")],
+  });
+  await until(() => h.app.services.huskServices.latest(huskId) !== undefined);
+  const starting = await portal("/", { host, cookie });
+  expect(starting.status).toBe(503);
+  expect(starting.body).toContain("The service vite is starting");
+  expect(starting.body).toContain('http-equiv="refresh"');
+
+  agent?.agent.reportServices(huskId, {
+    configError: null,
+    services: [
+      {
+        ...service("vite", NOTHING_LISTENS, null, "failed"),
+        message: "The command exited with status <3>.",
+      },
+    ],
+  });
+  await until(
+    () =>
+      h.app.services.huskServices.latest(huskId)?.services[0]?.state ===
+      "failed",
+  );
+  const failed = await portal("/", { host, cookie });
+  expect(failed.status).toBe(502);
+  expect(failed.body).toContain("The service vite is failed");
+  // The husk's text is escaped.
+  expect(failed.body).toContain("status &#60;3&#62;.");
+  expect(failed.body).not.toContain('http-equiv="refresh"');
+});

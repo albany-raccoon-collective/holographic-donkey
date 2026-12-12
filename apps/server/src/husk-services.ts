@@ -65,7 +65,11 @@ export class HuskServices {
       type: "services",
       services: view,
     });
+    await this.onReport?.(husk.thread_id, message.services);
   }
+
+  /** Called with each report of a thread's current husk. */
+  onReport?: (threadId: string, services: ServiceStatus[]) => Promise<void>;
 
   /** A husk's latest report, or undefined if it sent none yet. */
   latest(huskId: string): ServicesView | undefined {

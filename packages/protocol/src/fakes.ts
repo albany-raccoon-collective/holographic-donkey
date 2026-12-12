@@ -67,6 +67,10 @@ class Channels {
     return this.used.has(channelId);
   }
 
+  get(channelId: number): StreamChannel | undefined {
+    return this.open.get(channelId);
+  }
+
   add(channelId: number): StreamChannel {
     const channel = new StreamChannel(
       channelId,
@@ -190,6 +194,12 @@ export class FakeHostAgent {
   readonly templates?: Set<string>;
   /** The rejection, if the control plane refused `register`. */
   rejected?: RegisterRejected;
+  /**
+   * The size of each `terminal` channel on this connection, by channel ID:
+   * the size in `stream.open`, then each `terminal.resize` for the open
+   * channel. A resize for any other channel changes nothing.
+   */
+  readonly terminalSizes = new Map<number, { cols: number; rows: number }>();
   private transport?: Transport;
   private readonly running = new Map<string, JobMessage>();
   private readonly results = new Map<string, JobResult>();
@@ -226,6 +236,7 @@ export class FakeHostAgent {
     transport.onClose = () => {
       if (this.transport === transport) this.transport = undefined;
       this.channels.dropAll();
+      this.terminalSizes.clear();
     };
     const reply = new Promise<RegisterAccepted | RegisterRejected>(
       (resolve) => {
@@ -245,6 +256,14 @@ export class FakeHostAgent {
   /** Drops the connection, as a network failure would. */
   disconnect(): void {
     this.transport?.close();
+  }
+
+  /**
+   * Closes an open channel from the host side with a reason, as the real
+   * host agent does before a husk pauses, stops, or is deleted.
+   */
+  closeStream(channelId: number, reason: string): void {
+    this.channels.get(channelId)?.close(reason);
   }
 
   /** Finishes every running job. Only needed with `autoComplete: false`. */
@@ -337,8 +356,18 @@ export class FakeHostAgent {
         this.envRequests.delete(requestId);
         return;
       }
+      case "terminal.resize": {
+        const channel = this.channels.get(message.channelId);
+        if (
+          this.terminalSizes.has(message.channelId) &&
+          channel?.closed === false
+        ) {
+          const { cols, rows } = message;
+          this.terminalSizes.set(message.channelId, { cols, rows });
+        }
+        return;
+      }
       case "heartbeat":
-      case "terminal.resize":
         return;
     }
   }
@@ -510,6 +539,10 @@ export class FakeHostAgent {
       return;
     }
     const channel = this.channels.add(open.channelId);
+    if (open.kind === "terminal") {
+      const { cols, rows } = open;
+      this.terminalSizes.set(open.channelId, { cols, rows });
+    }
     const state = this.husks.get(open.huskId);
     if (state !== "running") {
       channel.close(`husk ${open.huskId} is not running`);
@@ -660,6 +693,25 @@ export class FakeControlPlane {
       channelId,
     } as StreamOpen);
     return channel;
+  }
+
+  /**
+   * Sends `terminal.resize` for `channel`, a channel this control plane
+   * opened. The fake does not check the channel's kind, so a test can check
+   * that a host agent ignores a resize for another kind.
+   */
+  resizeTerminal(
+    hostId: string,
+    channel: StreamChannel,
+    cols: number,
+    rows: number,
+  ): void {
+    this.send(hostId, {
+      type: "terminal.resize",
+      channelId: channel.channelId,
+      cols,
+      rows,
+    });
   }
 
   private send(hostId: string, message: ControlPlaneMessage): void {

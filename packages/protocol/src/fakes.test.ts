@@ -567,6 +567,76 @@ test("two stream channels on one connection keep their data apart", async () => 
   expect(received.portal).toBe("GET /0;GET /1;GET /2;");
 });
 
+test("the host agent keeps the last terminal.resize of a terminal channel, and ignores a resize for another kind", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+
+  const terminal = cp.openStream("chocolate", {
+    kind: "terminal",
+    huskId: "husk-1",
+    session: "main",
+    cols: 80,
+    rows: 24,
+  });
+  const events = cp.openStream("chocolate", {
+    kind: "agent-events",
+    huskId: "husk-1",
+  });
+  await settle();
+  expect(host.terminalSizes.get(terminal.channelId)).toEqual({
+    cols: 80,
+    rows: 24,
+  });
+
+  cp.resizeTerminal("chocolate", terminal, 100, 30);
+  cp.resizeTerminal("chocolate", terminal, 140, 45);
+  cp.resizeTerminal("chocolate", events, 50, 10);
+  await settle();
+
+  expect(host.terminalSizes.get(terminal.channelId)).toEqual({
+    cols: 140,
+    rows: 45,
+  });
+  expect(host.terminalSizes.has(events.channelId)).toBe(false);
+  expect(host.terminalSizes.size).toBe(1);
+
+  // After the channel closes, a resize changes nothing.
+  terminal.close();
+  await settle();
+  cp.resizeTerminal("chocolate", terminal, 60, 20);
+  await settle();
+  expect(host.terminalSizes.get(terminal.channelId)).toEqual({
+    cols: 140,
+    rows: 45,
+  });
+});
+
+test("the host agent closes a terminal channel with a reason, and the control plane gets it", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  await cp.sendJob("chocolate", spawn);
+
+  const terminal = cp.openStream("chocolate", {
+    kind: "terminal",
+    huskId: "husk-1",
+    session: "main",
+    cols: 80,
+    rows: 24,
+  });
+  const reasons: (string | undefined)[] = [];
+  terminal.onClose = (reason) => reasons.push(reason);
+  await settle();
+
+  host.closeStream(terminal.channelId, "The husk paused.");
+  await settle();
+
+  expect(reasons).toEqual(["The husk paused."]);
+  expect(terminal.closed).toBe(true);
+});
+
 test("a stream channel stops sending at its window until the peer grants credit", () => {
   const frames: Uint8Array[] = [];
   const sender = new StreamChannel(
@@ -687,7 +757,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(6);
+  expect(PROTOCOL_VERSION).toBe(7);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

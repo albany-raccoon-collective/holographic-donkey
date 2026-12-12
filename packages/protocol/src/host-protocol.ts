@@ -30,7 +30,7 @@ export type HuskState = z.infer<typeof HuskStateSchema>;
  * A husk ID: letters, digits, `-`, and `_`, as in the UUIDs the control
  * plane makes. It has no `.` or `/`, so it cannot be a path. The host agent
  * still never uses an ID as a path (see `stop`). Jobs, job outputs,
- * `register`, and `husk.state` use it. `token.request` and `env.request` do
+ * `register`, `husk.state`, and `stream.open` use it. `token.request` and `env.request` do
  * not, because there `huskId` can hold a build job's ID, and job IDs can
  * contain `:`.
  */
@@ -490,9 +490,18 @@ export const StreamOpenSchema = z.discriminatedUnion("kind", [
     type: z.literal("stream.open"),
     kind: z.literal("terminal"),
     channelId: ChannelIdSchema,
-    huskId: IdSchema,
-    /** The tmux session to attach to. */
-    session: z.string().min(1),
+    huskId: HuskIdSchema,
+    /**
+     * The tmux session to attach to, such as `TERMINAL_SESSION`. tmux reads
+     * `:` and `.` in a target as window and pane separators, so a session
+     * name is only letters, digits, `-`, and `_`.
+     */
+    session: z
+      .string()
+      .regex(
+        /^[A-Za-z0-9_-]{1,32}$/,
+        "expected 1 to 32 letters, digits, - and _",
+      ),
     cols: z.int().min(1),
     rows: z.int().min(1),
   }),
@@ -500,7 +509,7 @@ export const StreamOpenSchema = z.discriminatedUnion("kind", [
     type: z.literal("stream.open"),
     kind: z.literal("portal"),
     channelId: ChannelIdSchema,
-    huskId: IdSchema,
+    huskId: HuskIdSchema,
     /** One channel per TCP connection to this port inside the husk. */
     port: z.int().min(1).max(65535),
   }),
@@ -508,7 +517,7 @@ export const StreamOpenSchema = z.discriminatedUnion("kind", [
     type: z.literal("stream.open"),
     kind: z.literal("agent-events"),
     channelId: ChannelIdSchema,
-    huskId: IdSchema,
+    huskId: HuskIdSchema,
   }),
 ]);
 export type StreamOpen = z.infer<typeof StreamOpenSchema>;
@@ -530,7 +539,11 @@ export const StreamCreditSchema = z.strictObject({
 });
 export type StreamCredit = z.infer<typeof StreamCreditSchema>;
 
-/** The browser's terminal changed size. */
+/**
+ * The browser's terminal changed size. Only the control plane sends it, and
+ * only for an open `terminal` channel. A host agent ignores a resize for any
+ * other channel.
+ */
 export const TerminalResizeSchema = z.strictObject({
   type: z.literal("terminal.resize"),
   channelId: ChannelIdSchema,

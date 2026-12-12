@@ -76,6 +76,21 @@ describe("ServicesPanel", () => {
     expect(markup).not.toContain("has no services");
   });
 
+  test("puts the full text of a long portal title in its tooltip", () => {
+    const [web] = servicesReportExamples.everyState.services;
+    if (!web) throw new Error("no web service");
+    const title = `Storybook <design-system> ${"x".repeat(170)}`;
+    const { rows } = render({
+      configError: null,
+      services: [{ ...web, portal: { title, description: "Docs & demos" } }],
+    });
+    // The CSS cuts the line with an ellipsis, so the markup has all of it.
+    const full = `Portal: Storybook &lt;design-system&gt; ${"x".repeat(170)} (Docs &amp; demos)`;
+    expect(rows.get("web")).toContain(
+      `<div class="service-portal muted small" title="${full}">${full}</div>`,
+    );
+  });
+
   test("shows a config error, and not the no-services text", () => {
     const { markup, rows } = render(servicesReportExamples.configError);
     expect(markup).toContain('role="alert"');

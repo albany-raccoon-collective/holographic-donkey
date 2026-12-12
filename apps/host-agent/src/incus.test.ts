@@ -379,6 +379,88 @@ test.skipIf(!enabled)(
       ]);
       expect(probe.stdout.trim()).toBe("EACCES");
 
+      // Portal channels reach servers that husk runs on 127.0.0.1 and ::1.
+      const serve = (host: string, port: number, body: string) =>
+        exec([
+          "tmux",
+          "new-session",
+          "-d",
+          "-s",
+          `portal-${port}`,
+          `node -e 'require("http").createServer((q,s)=>s.end(${JSON.stringify(body)}+" "+q.headers.host)).listen(${port},${JSON.stringify(host)})'`,
+        ]);
+      await serve("127.0.0.1", 4101, "v4");
+      await serve("::1", 4102, "v6");
+      for (const [port, body] of [
+        [4101, "v4"],
+        [4102, "v6"],
+      ] as const) {
+        let response = "";
+        let reason: string | undefined;
+        for (let attempt = 0; attempt < 50; attempt++) {
+          const portal = cp.openStream("incus-test", {
+            kind: "portal",
+            huskId,
+            port,
+          });
+          response = "";
+          portal.onData = (data) => {
+            response += new TextDecoder().decode(data);
+          };
+          const closed = new Promise<string | undefined>((resolve) => {
+            portal.onClose = resolve;
+          });
+          if (attempt === 0) {
+            // connect.mjs runs as husk while the channel is open.
+            let users = "";
+            for (let i = 0; i < 50 && !users; i++) {
+              users = (
+                await root([
+                  "sh",
+                  "-c",
+                  "ps -eo user:20,args | grep '[c]onnect.mjs --tcp' | awk '{print $1}' | sort -u",
+                ])
+              ).stdout.trim();
+              if (!users) await Bun.sleep(100);
+            }
+            expect(users).toBe("husk");
+          }
+          portal.write(
+            new TextEncoder().encode(
+              `GET / HTTP/1.1\r\nHost: portal.local\r\nConnection: close\r\n\r\n`,
+            ),
+          );
+          reason = await closed;
+          if (!reason?.startsWith("Nothing listens")) break;
+          // The server in tmux can still be starting.
+          await Bun.sleep(200);
+        }
+        expect(response).toStartWith("HTTP/1.1 200");
+        expect(response).toEndWith(`${body} portal.local`);
+        expect(reason).toBe(
+          `The server on port ${port} in husk ${huskId} closed the connection.`,
+        );
+      }
+      const nothing = cp.openStream("incus-test", {
+        kind: "portal",
+        huskId,
+        port: 4103,
+      });
+      expect(
+        await new Promise<string | undefined>((resolve) => {
+          nothing.onClose = resolve;
+        }),
+      ).toBe(`Nothing listens on port 4103 in husk ${huskId}.`);
+      // Login shells of husk get the Vite setting for portal host names.
+      const vite = await exec([
+        "bash",
+        "-lc",
+        "printenv __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS",
+      ]);
+      expect(vite.stdout.trim()).toBe(
+        process.env.HD_PORTAL_HOST_SUFFIX ?? ".local",
+      );
+
       // A process keeps running across pause and wake.
       await exec(["tmux", "new-session", "-d", "-s", "keep", "sleep 100000"]);
       const pid = (

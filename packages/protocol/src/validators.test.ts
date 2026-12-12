@@ -30,6 +30,7 @@ import {
   StreamCloseSchema,
   StreamCreditSchema,
   StreamOpenSchema,
+  TemplatesPruneSchema,
   TerminalResizeSchema,
   TokenRequestSchema,
   TokenResponseSchema,
@@ -609,6 +610,15 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     { type: "terminal.resize", channelId: 1, cols: 120, rows: 40 },
     { type: "terminal.resize", channelId: 1, cols: 0, rows: 40 },
   ],
+  [
+    "templates.prune",
+    TemplatesPruneSchema,
+    {
+      type: "templates.prune",
+      deletedProjectIds: ["5cc8df94-6a1f-4c2e-9b3d-2f0e8a7c1d45"],
+    },
+    { type: "templates.prune", deletedProjectIds: ["project-1"] },
+  ],
   // Host protocol: token relay
   [
     "token.request (turn)",
@@ -878,6 +888,35 @@ test("env messages travel only from the host agent to the control plane and back
   expect(ControlPlaneMessageSchema.safeParse(request).success).toBe(false);
   expect(ControlPlaneMessageSchema.safeParse(response).success).toBe(true);
   expect(HostMessageSchema.safeParse(response).success).toBe(false);
+});
+
+test("templates.prune takes 0 to 10000 project UUIDs, and only the control plane sends it", () => {
+  const prune = (deletedProjectIds: string[]) => ({
+    type: "templates.prune",
+    deletedProjectIds,
+  });
+  const ids = (n: number) =>
+    Array.from({ length: n }, () => crypto.randomUUID());
+  expect(ControlPlaneMessageSchema.safeParse(prune([])).success).toBe(true);
+  expect(ControlPlaneMessageSchema.safeParse(prune(ids(10_000))).success).toBe(
+    true,
+  );
+  expect(ControlPlaneMessageSchema.safeParse(prune(ids(10_001))).success).toBe(
+    false,
+  );
+  for (const id of [
+    "",
+    "5cc8df94",
+    "tpl-5cc8df94-d290b669ce34-s0",
+    "5cc8df94-6a1f-4c2e-9b3d-2f0e8a7c1d45/..",
+    " 5cc8df94-6a1f-4c2e-9b3d-2f0e8a7c1d45",
+  ]) {
+    expect(
+      ControlPlaneMessageSchema.safeParse(prune([crypto.randomUUID(), id]))
+        .success,
+    ).toBe(false);
+  }
+  expect(HostMessageSchema.safeParse(prune([])).success).toBe(false);
 });
 
 test("restoreFrom takes only a husk ID, never a path", () => {

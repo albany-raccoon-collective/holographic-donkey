@@ -490,6 +490,8 @@ export class HostAgent {
       }
       await cloneRepo(this.driver, huskId, job.project, answer.token);
       if (job.restoreFrom) {
+        // Only this step fails with restore-failed, so the control plane
+        // can retry the restore (#132). The backup file stays.
         restored = await restoreBackup(
           this.driver,
           huskId,
@@ -497,7 +499,9 @@ export class HostAgent {
           // The relay does not run yet, so a fetch in the restore needs
           // the clone's token.
           answer.token,
-        );
+        ).catch((error) => {
+          throw new JobFailure("restore-failed", errorMessage(error));
+        });
       }
       await this.writeEnv(huskId, await this.huskEnv(huskId));
       this.startRelay(huskId);

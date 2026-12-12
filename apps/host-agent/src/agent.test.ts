@@ -629,6 +629,57 @@ test("a restore fetches a pushed branch that the template clone lacks, with the 
   expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
 });
 
+test("a restore that fails gives restore-failed and keeps the backup", async () => {
+  const host = await setupLocal();
+  const { cp, wire } = host;
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  const file = backupFile(host.backupDir, "husk-1");
+  writeFileSync(file, "not a backup\n");
+
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("the restore failed in the husk");
+  expect(readFileSync(file, "utf8")).toBe("not a backup\n");
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-2",
+    state: "failed",
+  });
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a clone that fails in a spawn with restoreFrom does not give restore-failed", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      command.includes(project.repo)
+        ? { exitCode: 128, stdout: "", stderr: "fatal: clone failed" }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    restoreFrom: "husk-0",
+  });
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: expect.stringContaining("fatal: clone failed"),
+    },
+  });
+});
+
 test("delete without keepBackup removes the backup, also for a husk that is gone", async () => {
   const host = await setupLocal();
   const { cp } = host;

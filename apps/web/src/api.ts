@@ -109,8 +109,10 @@ export type Husk = {
 export type Portal = {
   port: number;
   url: string;
-  /** The ID of the user who added the portal. */
-  createdBy: string;
+  /** The title of the service on the port, from the untrusted husk (#161). */
+  title: string | null;
+  /** The ID of the user who added the portal, or null if a service did. */
+  createdBy: string | null;
   createdAt: string;
 };
 export type Passkey = {

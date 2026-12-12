@@ -22,7 +22,7 @@ Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try
 
 The Terminal tab connects to a fake terminal socket with a small shell that echoes input. `colors` prints colored text, `seq N` prints N lines, `size` prints the size the fake got, and `pause` closes the socket with 4410 "The husk paused." and pauses the husk. On a thread with no husk, such as "Fix the CI cache", the tab first shows "Starting a husk now…" for 4 seconds. On a paused or stopped husk it shows "Waking the husk…" for 1 second.
 
-The Services panel (#79) shows the husk's services report from the stream. "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services. The other threads have no report yet, so they show no panel.
+The Services panel (#79) shows the husk's services report from the stream. "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services. The other threads have no report yet, so they show no panel. On "Codeword notes", the Portals panel (#230) has two portals that services added, one with a title of almost 200 characters, and two that members added.
 
 `bun run build` writes the production files to `dist/`.
 

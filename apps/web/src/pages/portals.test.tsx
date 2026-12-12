@@ -27,9 +27,14 @@ const bob: User = {
   isAdmin: false,
 };
 const base = "/api/threads/thread-1/portals";
-const portal = (port: number, createdBy = alice.id): Portal => ({
+const portal = (
+  port: number,
+  createdBy: string | null = alice.id,
+  title: string | null = null,
+): Portal => ({
   port,
   url: `https://thread-1-p${port}.local/`,
+  title,
   createdBy,
   createdAt: "2026-12-10T00:00:00Z",
 });
@@ -103,6 +108,28 @@ describe("Portals panel", () => {
     await settle();
     expect(net.sent(`DELETE ${base}/8080`)).toHaveLength(1);
     expect(page.querySelectorAll("a")).toHaveLength(1);
+  });
+
+  test("shows a service title as text, cuts a long title, and names no member", async () => {
+    const html = '<img src="x" onerror="alert(1)"><b>App</b>';
+    // 85 characters with an emoji (two UTF-16 units) where the cut falls.
+    const long = `${"a".repeat(78)}😀😀${"b".repeat(5)}`;
+    const page = await openPanel([
+      portal(3000, null, html),
+      portal(4000, null, long),
+      portal(5000, "user-gone"),
+    ]);
+    const titles = [...page.querySelectorAll(".portal-title")].map(
+      (t) => t.textContent,
+    );
+    expect(titles).toEqual([html, `${"a".repeat(78)}😀…`]);
+    expect(page.querySelector("img, b")).toBeNull();
+    const rows = [...page.querySelectorAll("li")].map((li) => li.textContent);
+    expect(rows[0]).toContain("added by a service");
+    expect(rows[1]).toContain("added by a service");
+    // A user who left the thread is still "a former member".
+    expect(rows[2]).toContain("added by a former member");
+    expect(rows[2]).not.toContain("…");
   });
 
   test("shows the limit error, and hides the form at 16 portals", async () => {

@@ -56,7 +56,11 @@ import {
   runResume,
   writeBackup,
 } from "./lifecycle.ts";
-import { buildProjectTemplate, type TemplateDriver } from "./template.ts";
+import {
+  buildProjectTemplate,
+  pruneTemplates,
+  type TemplateDriver,
+} from "./template.ts";
 
 /**
  * The token relay socket in each husk, owned by the husk user with mode 0600.
@@ -343,6 +347,18 @@ export class HostAgent {
         this.answered("env.request", requestId, answer);
         return;
       }
+      case "templates.prune":
+        // Under the build lock, so a build of a project that was deleted
+        // while it ran saves its template first, and this prune deletes it.
+        void this.withLock(BUILD_LOCK, async () => {
+          const deleted = await pruneTemplates(
+            this.driver,
+            message.deletedProjectIds,
+            (line) => this.log(`templates.prune: ${line}`),
+          );
+          if (deleted > 0) void this.sendCapacity();
+        });
+        return;
       case "terminal.resize": {
         const terminal = this.terminals.get(message.channelId);
         if (!terminal) return;

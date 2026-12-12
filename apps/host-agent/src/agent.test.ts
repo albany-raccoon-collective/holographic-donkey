@@ -1201,6 +1201,125 @@ test("a build deletes a template of the same name from an older base VM, then bu
   }
 });
 
+// Deleted projects for templates.prune, which takes project UUIDs only.
+const GONE_1 = "00000000-0000-4000-8000-000000000001";
+const GONE_2 = "00000000-0000-4000-8000-000000000002";
+const LIVE = "00000000-0000-4000-8000-000000000003";
+
+/** A fake host with these templates, each named `tpl-<n>`, made by these projects. */
+function templatesOf(driver: FakeDriver, projects: string[]): void {
+  projects.forEach((projectId, n) => {
+    driver.templates.set(`tpl-${n}`, {
+      projectId,
+      baseUuid: driver.baseUuid,
+    });
+  });
+}
+
+/** Lets queued work run until `done` is true, or fails the test. */
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 50 && !done(); i++) await settle();
+  expect(done()).toBe(true);
+}
+
+test("templates.prune deletes every template of each named project, and only those", async () => {
+  const driver = buildDriver();
+  templatesOf(driver, [GONE_1, LIVE, GONE_1, GONE_2, LIVE]);
+  const { cp } = await setup({ driver });
+
+  // An empty list deletes nothing.
+  cp.pruneTemplates("chocolate", []);
+  await settle();
+  expect(driver.templates.size).toBe(5);
+
+  // A project missing from the list keeps its templates. A repeated ID and
+  // a project with no template on this host change nothing.
+  cp.pruneTemplates("chocolate", [
+    GONE_1,
+    GONE_2,
+    GONE_1,
+    "00000000-0000-4000-8000-000000000009",
+  ]);
+  await until(() => driver.templates.size === 2);
+  expect([...driver.templates.keys()].sort()).toEqual(["tpl-1", "tpl-4"]);
+  expect(driver.calls.get("deleteTemplate:tpl-0")).toBe(1);
+
+  // A second prune of the same projects is safe and deletes nothing more.
+  cp.pruneTemplates("chocolate", [GONE_1, GONE_2]);
+  await settle();
+  expect([...driver.templates.keys()].sort()).toEqual(["tpl-1", "tpl-4"]);
+});
+
+test("templates.prune logs a failed delete or list and deletes the other templates", async () => {
+  const driver = buildDriver({
+    before: (action, id) => {
+      if (action === "deleteTemplate" && id === "tpl-0") {
+        throw new Error("the disk is busy");
+      }
+    },
+  });
+  // The first list of GONE_2 fails.
+  let listFails = true;
+  const list = driver.projectTemplates.bind(driver);
+  driver.projectTemplates = async (projectId) => {
+    if (projectId === GONE_2 && listFails) {
+      listFails = false;
+      throw new Error("incus is not answering");
+    }
+    return list(projectId);
+  };
+  // GONE_2 comes before GONE_1 in the prune, so a failed list must not stop
+  // the deletes of the next project.
+  templatesOf(driver, [GONE_1, GONE_1, GONE_2]);
+  const log: string[] = [];
+  const { cp } = await setup({ driver, log: (line) => log.push(line) });
+  cp.pruneTemplates("chocolate", [GONE_2, GONE_1]);
+  await until(() => driver.templates.size === 2);
+  expect([...driver.templates.keys()].sort()).toEqual(["tpl-0", "tpl-2"]);
+  expect(log).toContain(
+    `templates.prune: cannot list the templates of deleted project ${GONE_2}: incus is not answering`,
+  );
+  expect(log).toContain(
+    `templates.prune: cannot delete template tpl-0 of deleted project ${GONE_1}: the disk is busy`,
+  );
+
+  // The next prune tries again, and the list of GONE_2 works now.
+  cp.pruneTemplates("chocolate", [GONE_2, GONE_1]);
+  await until(() => !driver.templates.has("tpl-2"));
+  expect(driver.calls.get("deleteTemplate:tpl-0")).toBe(2);
+});
+
+test("templates.prune waits for a running build, then deletes the template that the build saved", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const order: string[] = [];
+  const driver = buildDriver({
+    before: async (action, id) => {
+      order.push(`${action}:${id}`);
+      if (action === "saveTemplate") await held;
+    },
+  });
+  const { cp } = await setup({ driver });
+  const job = { ...build(COMMIT_A), project: { ...project, id: GONE_1 } };
+  const built = cp.sendJob("chocolate", job, "b1");
+  await until(() => order.includes("saveTemplate:build-b1"));
+  cp.pruneTemplates("chocolate", [GONE_1]);
+  await settle();
+  release();
+  const result = await built;
+  if (!result.ok || result.output.kind !== "build-template") {
+    throw new Error("the build failed");
+  }
+  await until(() => driver.templates.size === 0);
+  expect(order).toEqual([
+    "startBuild:build-b1",
+    "saveTemplate:build-b1",
+    `deleteTemplate:${result.output.template}`,
+  ]);
+});
+
 test("a build deletes the build VMs that an earlier build left", async () => {
   let removeFails = true;
   const driver = buildDriver({

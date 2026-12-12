@@ -204,6 +204,43 @@ export async function buildProjectTemplate(
   return template;
 }
 
+/**
+ * Deletes the templates of the deleted projects that `templates.prune`
+ * names (#209), and no other template. A delete waits until no spawn copies
+ * the template. A failure is logged and does not stop the other deletes; the
+ * next `templates.prune` tries again. Returns how many templates it deleted.
+ */
+export async function pruneTemplates(
+  driver: TemplateDriver,
+  deletedProjectIds: string[],
+  log: (message: string) => void,
+): Promise<number> {
+  let deleted = 0;
+  for (const projectId of new Set(deletedProjectIds)) {
+    let templates: string[];
+    try {
+      templates = await driver.projectTemplates(projectId);
+    } catch (error) {
+      log(
+        `cannot list the templates of deleted project ${projectId}: ${errorMessage(error)}`,
+      );
+      continue;
+    }
+    for (const template of templates) {
+      try {
+        await driver.deleteTemplate(template);
+        deleted++;
+        log(`deleted template ${template} of deleted project ${projectId}`);
+      } catch (error) {
+        log(
+          `cannot delete template ${template} of deleted project ${projectId}: ${errorMessage(error)}`,
+        );
+      }
+    }
+  }
+  return deleted;
+}
+
 /** Puts the base branch at `baseCommit`. A spawn later fetches the newest commit. */
 async function checkout(
   driver: HuskDriver,

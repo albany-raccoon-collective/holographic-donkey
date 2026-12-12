@@ -199,6 +199,30 @@ describe("secrets API", () => {
     ).toEqual(["TOKEN"]);
   });
 
+  test("lists sort names in code point order (#108)", async () => {
+    // PGlite's database collation is C. An ICU collation, as on an install
+    // with a language locale, sorts these names as _a, b, B.
+    await h.db.query(
+      `ALTER TABLE secrets ALTER COLUMN name TYPE text COLLATE "unicode"`,
+    );
+    const alice = await activeUser(h, "alice");
+    const projectId = await project(alice);
+    for (const path of [
+      "/api/me/secrets",
+      `/api/projects/${projectId}/secrets`,
+    ]) {
+      for (const name of ["b", "_a", "B"]) {
+        expect(
+          (await put(alice, `${path}/${name}`, PROJECT_VALUE)).status,
+        ).toBe(200);
+      }
+      const listed = await alice.client.req("GET", path);
+      expect(
+        listed.body.secrets.map((secret: { name: string }) => secret.name),
+      ).toEqual(["B", "_a", "b"]);
+    }
+  });
+
   test("names and values are checked, and a scope holds at most 100 secrets", async () => {
     const alice = await activeUser(h, "alice");
     const projectId = await project(alice);

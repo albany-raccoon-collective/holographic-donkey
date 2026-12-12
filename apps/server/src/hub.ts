@@ -9,6 +9,7 @@ import {
   encodeControl,
   type Frame,
   type HostMessage,
+  type HuskServicesReport,
   type HuskStateReport,
   type Job,
   PROTOCOL_VERSION,
@@ -44,6 +45,8 @@ export interface HubHandlers {
    */
   env(hostId: string, huskId: string): Promise<EnvAnswer>;
   huskState(hostId: string, report: HuskStateReport): Promise<void>;
+  /** A husk's services report, for a husk on this host. */
+  huskServices(hostId: string, report: HuskServicesReport): Promise<void>;
   /** Called after a host reports its capacity, which may show new room. */
   capacity(hostId: string): void;
   /** Called after a host registers and its pending jobs are resent. */
@@ -130,8 +133,9 @@ export class HostHub {
   /**
    * Picks a connected host with room for `need`, and reserves the room.
    * `prefer` gets the husk if it has room, such as the host with a backup.
+   * With `only`, no other host gets it.
    */
-  place(need: Need, prefer?: string): string | undefined {
+  place(need: Need, prefer?: string, only = false): string | undefined {
     const candidates: Candidate[] = [];
     for (const connection of this.connections.values()) {
       const capacity =
@@ -143,7 +147,7 @@ export class HostHub {
     const preferred = candidates.filter((c) => c.hostId === prefer);
     const hostId =
       (preferred.length > 0 ? pickHost(preferred, need) : undefined) ??
-      pickHost(candidates, need);
+      (only ? undefined : pickHost(candidates, need));
     if (hostId) {
       const current = candidates.find((c) => c.hostId === hostId)?.capacity;
       if (current) this.reserved.set(hostId, reserve(current, need));
@@ -358,6 +362,16 @@ export class HostHub {
           [message.huskId, hostId],
         );
         if (husk) await this.handlers?.huskState(hostId, message);
+        return;
+      }
+      case "husk.services": {
+        // The same check as husk.state: only a husk on this host.
+        const husk = await one(
+          this.db,
+          "SELECT 1 FROM husks WHERE id = $1 AND host_id = $2",
+          [message.huskId, hostId],
+        );
+        if (husk) await this.handlers?.huskServices(hostId, message);
         return;
       }
       case "stream.credit":

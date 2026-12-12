@@ -20,6 +20,8 @@ The fake accepts any 6-digit authenticator code except `000000`, one time in eac
 
 Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try a Bun upgrade" is stopped and is deleted in less than 3 days, "Speed up the tests" has a new husk that could not restore the earlier one, and the turn on "Find the flaky test" waits for room. The fake has no hosts, so that turn waits until someone cancels it. A new project, or a rebuild of `alice-kim/notes`, builds a template for 20 seconds. In that time, a message on a thread of the project waits for the template.
 
+The Terminal tab connects to a fake terminal socket with a small shell that echoes input. `colors` prints colored text, `seq N` prints N lines, `size` prints the size the fake got, and `pause` closes the socket with 4410 "The husk paused." and pauses the husk. On a thread with no husk, such as "Fix the CI cache", the tab first shows "Starting a husk now…" for 4 seconds. On a paused or stopped husk it shows "Waking the husk…" for 1 second.
+
 The Services panel (#79) shows the husk's services report from the stream. "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services. The other threads have no report yet, so they show no panel.
 
 `bun run build` writes the production files to `dist/`.
@@ -32,4 +34,7 @@ The Services panel (#79) shows the husk's services report from the stream. "Code
 | `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
 | `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |
 | `src/pages/` | The screens, and `secrets.tsx`, the secrets editor that Account settings and each project card share |
+| `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
+| `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |
+| `dev/fake-terminal.ts` | The fake terminal socket, for the dev server |

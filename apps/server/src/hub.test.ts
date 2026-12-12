@@ -41,6 +41,7 @@ beforeEach(async () => {
     huskState: async (_hostId, report) => {
       reports.push(report);
     },
+    huskServices: async () => {},
     registered: async () => {},
     capacity: () => {},
     disconnected: () => {},
@@ -294,6 +295,10 @@ test("the scheduler places a husk on the host with the most free memory and keep
   await big.connect(pair("host-2"));
   await Bun.sleep(1);
   const need = { size: { cpus: 2, memoryMiB: 4096, diskGiB: 20 }, gpus: 0 };
+  // With only, a preferred host without room gets nothing, and no other
+  // host gets it either. host-2 has room for this husk.
+  const large = { ...need, size: { ...need.size, memoryMiB: 7000 } };
+  expect(hub.place(large, "host-1", true)).toBeUndefined();
   expect(hub.place(need)).toBe("host-2");
   // host-2 now has 4904 MiB reserved-free, less than host-1's 6000.
   expect(hub.place(need)).toBe("host-1");

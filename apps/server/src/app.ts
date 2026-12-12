@@ -22,12 +22,14 @@ import {
   SESSION_COOKIE,
 } from "./http.ts";
 import { HostHub } from "./hub.ts";
+import { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { PgModelProxyStore } from "./model-proxy-store.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
+import { huskServiceRoutes } from "./routes/husk-services.ts";
 import { meRoutes } from "./routes/me.ts";
 import { projectRoutes } from "./routes/projects.ts";
 import { secretRoutes } from "./routes/secrets.ts";
@@ -178,13 +180,22 @@ export function createApp(deps: AppDeps): App {
     audit: partial.audit,
     now,
   });
-  const services: Services = { ...partial, turns, secrets, templates };
+  const huskServices = new HuskServices({ db, events, now });
+  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
+  const services: Services = {
+    ...partial,
+    turns,
+    secrets,
+    templates,
+    huskServices,
+  };
   sessions.onRevoke = (ids) => events.closeSessions(ids, 4401);
   hub.handlers = {
     token: async (hostId, request) =>
       (await templates.token(hostId, request)) ?? turns.token(hostId, request),
     env: (hostId, huskId) => secrets.envFor(hostId, huskId),
     huskState: (hostId, report) => turns.huskState(hostId, report),
+    huskServices: (hostId, report) => huskServices.report(hostId, report),
     registered: async (hostId) => {
       await templates.hostRegistered(hostId);
       await turns.hostRegistered(hostId);
@@ -223,6 +234,7 @@ export function createApp(deps: AppDeps): App {
     ...projectRoutes(services),
     ...secretRoutes(services),
     ...threadRoutes(services),
+    ...huskServiceRoutes(services),
   );
 
   const clientIp = (req: Request, server: Server<unknown>) => {
@@ -486,6 +498,14 @@ export function createApp(deps: AppDeps): App {
           }
           if (page.length < 1000) break;
         }
+        // The current services report follows the stored events. A buffered
+        // report is the same or newer, so the browser ends on the latest.
+        ws.send(
+          JSON.stringify({
+            type: "services",
+            services: await huskServices.forThread(threadId),
+          }),
+        );
         replaying = false;
         for (const message of buffered) {
           // Live agent events already sent in the replay are skipped.

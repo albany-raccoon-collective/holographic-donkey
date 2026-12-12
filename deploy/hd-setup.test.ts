@@ -206,3 +206,84 @@ test("a bad value in the install state stops the run and changes nothing", () =>
   expect(r.out).toContain("--husk-cpu must be a whole number");
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe(before);
 });
+
+// Runs backup_limit_ok and ensure_backup_limit as install does, on a stub
+// host-agent.env, with in_host running the command here and recording each
+// restart of hd-host-agent.
+function backupLimit(flag: string) {
+  const body = `
+set -euo pipefail
+. ${hdSetup}
+host_env=${dir}/host-agent.env
+in_host() {
+  if [[ $1 == systemctl ]]; then echo "$*" >>${dir}/restarts; else "$@"; fi
+}
+changes=0 backup_limit_mib='${flag}'
+backup_limit_ok
+ensure_backup_limit
+summary
+`;
+  const r = Bun.spawnSync(["bash", "-c", body], {
+    env: { PATH: process.env.PATH ?? "" },
+    stdin: "ignore",
+  });
+  return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
+}
+
+const ENV = `HD_HOST_ID=chocolate
+HD_BACKUP_LIMIT_MIB=100
+
+HD_HUSK_TEMPLATE=husk-base
+`;
+const restarts = () => {
+  try {
+    return readFileSync(join(dir, "restarts"), "utf8");
+  } catch {
+    return "";
+  }
+};
+
+test("--backup-limit-mib writes HD_BACKUP_LIMIT_MIB and restarts the host agent, and a second run changes nothing", () => {
+  writeFileSync(join(dir, "host-agent.env"), ENV);
+  const first = backupLimit("250");
+  expect(first.code).toBe(0);
+  expect(first.out).toContain(
+    "hd-host: HD_BACKUP_LIMIT_MIB=250, restarted hd-host-agent",
+  );
+  const env = readFileSync(join(dir, "host-agent.env"), "utf8");
+  expect(env).toBe(ENV.replace("=100", "=250"));
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+
+  const again = backupLimit("250");
+  expect(again.code).toBe(0);
+  expect(again.out).toContain("No changes");
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(env);
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+
+  // Without the flag, the value stays.
+  const none = backupLimit("");
+  expect(none.code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(env);
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+});
+
+test("--backup-limit-mib adds the setting to a host-agent.env from before the setting", () => {
+  writeFileSync(join(dir, "host-agent.env"), "HD_HOST_ID=chocolate\n");
+  expect(backupLimit("1").code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(
+    "HD_HOST_ID=chocolate\nHD_BACKUP_LIMIT_MIB=1\n",
+  );
+});
+
+test("--backup-limit-mib refuses 0, 1025, and a value that is not a number, and changes nothing", () => {
+  writeFileSync(join(dir, "host-agent.env"), ENV);
+  for (const flag of ["0", "1025", "ten", "0100", "-5"]) {
+    const r = backupLimit(flag);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      `--backup-limit-mib must be a whole number from 1 to 1024, not '${flag}'. Nothing was changed.`,
+    );
+  }
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(ENV);
+  expect(restarts()).toBe("");
+});

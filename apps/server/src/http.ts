@@ -41,9 +41,11 @@ export type ErrorCode =
   | "turn-ended"
   | "project-has-threads"
   | "too-many-secrets"
+  | "not-blocked"
   | "unsupported-media-type"
   | "rate-limited"
-  | "internal";
+  | "internal"
+  | "backup-delete-failed";
 
 const STATUS: Record<ErrorCode, number> = {
   "invalid-request": 400,
@@ -70,9 +72,11 @@ const STATUS: Record<ErrorCode, number> = {
   "turn-ended": 409,
   "project-has-threads": 409,
   "too-many-secrets": 409,
+  "not-blocked": 409,
   "unsupported-media-type": 415,
   "rate-limited": 429,
   internal: 500,
+  "backup-delete-failed": 502,
 };
 
 export class HttpError extends Error {

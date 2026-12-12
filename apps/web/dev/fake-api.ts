@@ -203,14 +203,26 @@ const COMMON_PASSWORDS = new Set([
   "iloveyou1234",
   "correct horse battery staple",
 ]);
+/**
+ * `id` is GitHub's numeric repo ID, which the server keeps and never sends.
+ * `alice-kim/notebook` is `alice-kim/notes` under a new name, to try a
+ * re-point (#208).
+ */
 const REPOS = [
   {
+    id: 1,
     repo: "ceceradio/holographic-donkey",
     private: false,
     defaultBranch: "main",
   },
-  { repo: "alice-kim/notes", private: true, defaultBranch: "trunk" },
+  { id: 2, repo: "alice-kim/notes", private: true, defaultBranch: "trunk" },
+  { id: 2, repo: "alice-kim/notebook", private: true, defaultBranch: "trunk" },
 ];
+const NOT_REACHABLE =
+  "Your GitHub connection cannot reach this repo through the app.";
+/** The reachable repo with this name, which GitHub compares without case. */
+const findRepo = (name: string | null | undefined) =>
+  REPOS.find((r) => r.repo.toLowerCase() === name?.toLowerCase());
 
 const iso = (ms = Date.now()) => new Date(ms).toISOString();
 const servicesView = (report: ServicesReport): ServicesView => ({
@@ -1734,7 +1746,9 @@ export function createFakeApi({
     if (!github.has(c.me().user.id)) {
       return fail(409, "github-not-connected", "Connect GitHub first.");
     }
-    return json(200, { repos: REPOS });
+    return json(200, {
+      repos: REPOS.map(({ id: _, ...repo }) => repo),
+    });
   });
 
   // Projects.
@@ -1755,8 +1769,8 @@ export function createFakeApi({
     if (!github.has(user.id)) {
       return fail(409, "github-not-connected", "Connect GitHub first.");
     }
-    const repo = REPOS.find((r) => r.repo === str(c.body, "repo"));
-    if (!repo) return fail(403, "repo-not-reachable", "Repo not reachable.");
+    const repo = findRepo(str(c.body, "repo"));
+    if (!repo) return fail(403, "repo-not-reachable", NOT_REACHABLE);
     const project: FakeProject = {
       id: newId("proj"),
       repo: repo.repo,
@@ -1782,6 +1796,22 @@ export function createFakeApi({
   route("PATCH", "/api/projects/:id", active, (c) => {
     const project = ownProject(c);
     if (!project) return notFound();
+    // A re-point (#208): the same GitHub repo, by its ID, under a new name.
+    const name = str(c.body, "repo");
+    const moved = name ? findRepo(name) : undefined;
+    if (name) {
+      if (!github.has(c.me().user.id)) {
+        return fail(409, "github-not-connected", "Connect GitHub first.");
+      }
+      if (!moved) return fail(403, "repo-not-reachable", NOT_REACHABLE);
+      if (moved.id !== findRepo(project.repo)?.id) {
+        return fail(
+          409,
+          "repo-mismatch",
+          `${moved.repo} is another GitHub repo than ${project.repo}. A project can only follow its own repo to a new name.`,
+        );
+      }
+    }
     const baseBranch = str(c.body, "baseBranch");
     if (baseBranch) project.baseBranch = baseBranch;
     if (c.body.huskSize) {
@@ -1792,6 +1822,10 @@ export function createFakeApi({
       c.body.githubIdentity === "creator"
     ) {
       project.githubIdentity = c.body.githubIdentity;
+    }
+    if (moved && moved.repo !== project.repo) {
+      project.repo = moved.repo;
+      buildTemplate(project);
     }
     return json(200, { project });
   });

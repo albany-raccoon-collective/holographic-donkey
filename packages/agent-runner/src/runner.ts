@@ -1,6 +1,12 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  rmdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 import {
@@ -18,6 +24,11 @@ import {
   type TurnOutcome,
   type TurnStart,
 } from "@holographic-donkey/protocol";
+import {
+  AGENT_PATH_MAX_LENGTH,
+  fallbackPath,
+  parseAgentPath,
+} from "./agent-path.ts";
 import { parseEnvFile } from "./env-file.ts";
 import { TurnLog } from "./turn-log.ts";
 
@@ -95,6 +106,15 @@ export interface AgentRunnerOptions {
   envFile?: string;
   /** How long the read of `envFile` can take. Default 5 s. */
   envFileTimeoutMs?: number;
+  /**
+   * A root-owned file with the PATH for Claude Code, such as
+   * `AGENT_PATH_FILE`, that the runner reads at each turn start. If it is
+   * missing or not valid (`parseAgentPath()`), Claude Code gets
+   * `fallbackPath()`. Only the `perl` step after `setpriv` sets it, so the
+   * runner finds `setpriv`, `sh`, and `perl` with its own PATH. Default: no
+   * file, and Claude Code gets the runner's PATH.
+   */
+  pathFile?: string;
   /**
    * The user Claude Code runs as, when it is not the runner's own user. In a
    * husk the runner runs as `hd-runner` with CAP_SETUID and CAP_SETGID, and
@@ -295,12 +315,21 @@ export class AgentRunner {
   }
 
   /**
-   * Starts Claude Code for a turn. With `entries` (when the runner has an
-   * `envFile`), a `perl` step after `setpriv` reads them on fd 3, puts them
-   * in the environment, and runs Claude Code. The runner's own values are reserved names,
-   * so no entry can change them.
+   * Starts Claude Code for a turn. With `fileEntries` (when the runner has an
+   * `envFile`) or a `pathFile`, a `perl` step after `setpriv` reads them and
+   * the PATH on fd 3, puts them in the environment, and runs Claude Code.
+   * The runner's own values are reserved names, so no entry can change them.
    */
-  private launch(start: TurnStart, entries?: EnvEntry[]): void {
+  private launch(start: TurnStart, fileEntries?: EnvEntry[]): void {
+    // PATH is a reserved name, so no file entry has it. It reaches Claude
+    // Code through the `perl` step, after `setpriv`: a husk folder in the
+    // spawn's PATH would let `husk` choose what the runner starts with its
+    // capabilities.
+    const path = this.agentPath(start.turnId);
+    const entries =
+      path === undefined
+        ? fileEntries
+        : [...(fileEntries ?? []), { name: "PATH", value: path }];
     const args = [
       ...CLAUDE_FLAGS,
       "--settings",
@@ -533,6 +562,38 @@ export class AgentRunner {
       );
     }
     return kept;
+  }
+
+  /**
+   * The PATH for Claude Code from `pathFile`, or `fallbackPath()` if the file
+   * is missing or not valid. Undefined without `pathFile`. The file is
+   * root's, so the runner reads it itself; it reads only a regular file.
+   */
+  private agentPath(turnId: string): string | undefined {
+    const file = this.options.pathFile;
+    if (!file) return undefined;
+    let reason: string;
+    try {
+      const stat = statSync(file);
+      if (!stat.isFile()) reason = "it is not a regular file";
+      else if (stat.size > AGENT_PATH_MAX_LENGTH) reason = "it is too long";
+      else {
+        const path = parseAgentPath(readFileSync(file, "utf8"));
+        if (path) return path;
+        reason = "it is not a list of absolute folders";
+      }
+    } catch (error) {
+      reason =
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+          ? "it does not exist"
+          : `it could not be read (${(error as Error).message})`;
+    }
+    const env = this.options.env ?? process.env;
+    const home = this.options.claudeUser?.home ?? env.HOME ?? "/";
+    this.diag(
+      `turn ${turnId}: Claude Code gets the fallback PATH, not ${file}: ${reason}`,
+    );
+    return fallbackPath(env.PATH, home);
   }
 
   private onClaudeLine(turn: RunningTurn, line: string): void {

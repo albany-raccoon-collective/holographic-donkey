@@ -10,7 +10,7 @@ import { Sessions } from "./auth/sessions.ts";
 import type { Config } from "./config.ts";
 import { type SecretBox, safeEqual, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
-import { ThreadEvents } from "./events.ts";
+import { type StreamMessage, ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import {
   type Auth,
@@ -44,10 +44,12 @@ import {
 import { Secrets } from "./secrets.ts";
 import type { Services } from "./services.ts";
 import { Templates } from "./templates.ts";
+import { parseSize, type TerminalData, Terminals } from "./terminals.ts";
 import { Turns } from "./turns.ts";
 
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const STREAM_PATH = /^\/api\/threads\/([^/]+)\/stream$/;
+const TERMINAL_PATH = /^\/api\/threads\/([^/]+)\/terminal$/;
 
 export interface AppDeps {
   config: Config;
@@ -64,7 +66,7 @@ export interface AppDeps {
   jobTimeoutMs?: number;
 }
 
-type StreamData = {
+type ThreadStreamData = {
   kind: "thread";
   threadId: string;
   userId: string;
@@ -72,6 +74,8 @@ type StreamData = {
   afterSeq: number;
   unsubscribe?: () => void;
 };
+/** A web listener WebSocket: the thread stream or a terminal. */
+type StreamData = ThreadStreamData | TerminalData;
 type HostData = { kind: "host"; hostId: string; transport?: WsTransport };
 
 /** A host agent's WebSocket as a protocol Transport. */
@@ -180,6 +184,8 @@ export function createApp(deps: AppDeps): App {
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);
+  const huskServices = new HuskServices({ db, events, now });
+  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
   const portals = new Portals({
     config,
     db,
@@ -187,16 +193,27 @@ export function createApp(deps: AppDeps): App {
     log,
     hub,
     turns,
+    huskServices,
     now,
   });
+  huskServices.onReport = (threadId, reported) =>
+    portals.registerServices(threadId, reported);
   const secrets = new Secrets({
     db,
     box: deps.box,
     audit: partial.audit,
     now,
   });
-  const huskServices = new HuskServices({ db, events, now });
-  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
+  const terminals = new Terminals({
+    db,
+    hub,
+    turns,
+    events,
+    audit: partial.audit,
+    log,
+    jobTimeoutMs: deps.jobTimeoutMs,
+    now,
+  });
   const services: Services = {
     ...partial,
     turns,
@@ -388,12 +405,16 @@ export function createApp(deps: AppDeps): App {
     }
   };
 
-  /** Opens the thread WebSocket after checking Origin, the session, and membership. */
+  /**
+   * Opens a thread WebSocket (the stream or a terminal) after checking
+   * Origin, the session, and membership.
+   */
   const upgradeStream = async (
     req: Request,
     url: URL,
     server: Server<StreamData>,
     threadId: string,
+    kind: "thread" | "terminal",
   ): Promise<Response | undefined> => {
     if (req.headers.get("origin") !== config.webOrigin) {
       return new HttpError(
@@ -411,19 +432,29 @@ export function createApp(deps: AppDeps): App {
       if (error instanceof HttpError) return error.toResponse();
       throw error;
     }
-    const afterSeq = Math.max(
-      0,
-      Number(url.searchParams.get("afterSeq") ?? 0) || 0,
-    );
-    const ok = server.upgrade(req, {
-      data: {
-        kind: "thread",
-        threadId,
-        userId: auth.user.id,
-        sessionId: auth.session.id,
-        afterSeq,
-      },
-    });
+    const common = {
+      threadId,
+      userId: auth.user.id,
+      sessionId: auth.session.id,
+    };
+    let data: StreamData;
+    if (kind === "terminal") {
+      const size = parseSize(url);
+      if (!size) {
+        return new HttpError(
+          "invalid-request",
+          "cols must be 1 to 1000 and rows 1 to 500.",
+        ).toResponse();
+      }
+      data = { kind, ...common, size, ip: clientIp(req, server) };
+    } else {
+      const afterSeq = Math.max(
+        0,
+        Number(url.searchParams.get("afterSeq") ?? 0) || 0,
+      );
+      data = { kind, ...common, afterSeq };
+    }
+    const ok = server.upgrade(req, { data });
     return ok
       ? undefined
       : new HttpError(
@@ -465,13 +496,19 @@ export function createApp(deps: AppDeps): App {
       } else if (url.pathname.startsWith("/api/")) {
         const stream =
           req.method === "GET" ? STREAM_PATH.exec(url.pathname) : null;
-        if (stream) {
-          route = "/api/threads/:id/stream";
+        const terminal =
+          req.method === "GET" ? TERMINAL_PATH.exec(url.pathname) : null;
+        const socket = stream ?? terminal;
+        if (socket) {
+          route = stream
+            ? "/api/threads/:id/stream"
+            : "/api/threads/:id/terminal";
           const refused = await upgradeStream(
             req,
             url,
             server,
-            decodeURIComponent(stream[1] as string),
+            decodeURIComponent(socket[1] as string),
+            stream ? "thread" : "terminal",
           );
           response = refused && withHeaders(refused, true);
         } else {
@@ -491,16 +528,19 @@ export function createApp(deps: AppDeps): App {
     },
     websocket: {
       async open(ws) {
-        const { threadId, afterSeq } = ws.data;
+        if (ws.data.kind === "terminal") {
+          terminals.opened(ws as ServerWebSocket<TerminalData>);
+          return;
+        }
+        const data = ws.data;
+        const { threadId, afterSeq } = data;
         // An open thread page is an interaction; the sweeper renews it.
         await turns.husks.touch(threadId);
-        const buffered: Parameters<
-          Parameters<ThreadEvents["subscribe"]>[1]["send"]
-        >[0][] = [];
+        const buffered: StreamMessage[] = [];
         let replaying = true;
-        ws.data.unsubscribe = events.subscribe(threadId, {
-          userId: ws.data.userId,
-          sessionId: ws.data.sessionId,
+        data.unsubscribe = events.subscribe(threadId, {
+          userId: data.userId,
+          sessionId: data.sessionId,
           send: (message) => {
             if (replaying) buffered.push(message);
             else ws.send(JSON.stringify(message));
@@ -531,10 +571,21 @@ export function createApp(deps: AppDeps): App {
           ws.send(JSON.stringify(message));
         }
       },
-      message() {
-        // The browser sends nothing on this socket.
+      message(ws, message) {
+        // The browser sends nothing on the thread stream.
+        if (ws.data.kind !== "terminal") return;
+        const terminal = ws.data.terminal;
+        if (typeof message === "string") terminal?.text(message);
+        else terminal?.input(new Uint8Array(message));
       },
-      close(ws) {
+      drain(ws) {
+        if (ws.data.kind === "terminal") ws.data.terminal?.drain();
+      },
+      close(ws, code) {
+        if (ws.data.kind === "terminal") {
+          ws.data.terminal?.closed(code);
+          return;
+        }
         ws.data.unsubscribe?.();
         void turns.husks
           .touch(ws.data.threadId)

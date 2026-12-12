@@ -24,6 +24,7 @@ import {
   type TokenRequest,
   type TokenResponse,
 } from "@holographic-donkey/protocol";
+import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import { HostAgent } from "./agent.ts";
 import { BASE_UUID_KEY, IncusDriver, SIZE_KEY, vmName } from "./incus.ts";
 import { backupFile, RESUME_LOG } from "./lifecycle.ts";
@@ -614,6 +615,77 @@ test.skipIf(!enabled)(
         { user: "husk" },
       );
       expect(bun.stdout.trim()).toBe("husk");
+
+      // #226: setup adds ~/.bun/bin to PATH only in ~/.bashrc. The build
+      // recorded the login shell's PATH in a file that husk cannot change.
+      const asRoot = (script: string) =>
+        driver.exec(husk1, ["bash", "-c", script], { user: "root" });
+      expect(
+        (
+          await asRoot(
+            `stat -c '%U:%G %a' -- ${AGENT_PATH_FILE} "$(dirname ${AGENT_PATH_FILE})"`,
+          )
+        ).stdout,
+      ).toBe("root:root 644\nroot:root 755\n");
+      expect((await asRoot(`cat ${AGENT_PATH_FILE}`)).stdout).toContain(
+        "/home/husk/.bun/bin:",
+      );
+      const change = await driver.exec(
+        husk1,
+        [
+          "sh",
+          "-c",
+          `echo /tmp >> ${AGENT_PATH_FILE} || rm -f ${AGENT_PATH_FILE} || mv ${AGENT_PATH_FILE} /tmp/x`,
+        ],
+        { user: "husk" },
+      );
+      expect(change.exitCode).not.toBe(0);
+      // A stand-in for Claude Code runs a non-interactive shell, as the Bash
+      // tool does, and finds bun by name.
+      const probe = `#!/bin/sh
+bash -c 'command -v bun && bun --version' > /tmp/path-probe 2>&1
+IFS= read -r line
+echo '{"type":"system","subtype":"init","session_id":"session-sh","model":"fake"}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"session-sh","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`;
+      const install = await driver.exec(
+        husk1,
+        [
+          "bash",
+          "-c",
+          "cat > /usr/local/bin/hd-path-probe && chmod 755 /usr/local/bin/hd-path-probe && echo HD_CLAUDE_PATH=/usr/local/bin/hd-path-probe >> /etc/holographic-donkey/agent-runner.env && systemctl restart agent-runner.service",
+        ],
+        { user: "root", stdin: probe },
+      );
+      expect(install.stderr).toBe("");
+      const channel = cp.openStream("incus-test", {
+        kind: "agent-events",
+        huskId: husk1,
+      });
+      const lines = new LineDecoder();
+      const fromRunner: string[] = [];
+      channel.onData = (data) => fromRunner.push(...lines.push(data));
+      channel.write(
+        encodeLine({
+          type: "turn.start",
+          threadId: "thread-path",
+          turnId: "turn-path",
+          senderUserId: "user-1",
+          text: "which bun",
+          resumeSessionId: null,
+        }),
+      );
+      const ended = () =>
+        fromRunner
+          .map((line) => JSON.parse(line))
+          .find((m) => m.type === "turn.ended");
+      for (let i = 0; i < 100 && !ended(); i++) await Bun.sleep(100);
+      expect(ended()?.outcome).toEqual({ status: "completed" });
+      channel.close();
+      expect((await asRoot("cat /tmp/path-probe")).stdout).toMatch(
+        /^\/home\/husk\/\.bun\/bin\/bun\n\d+\.\d+\.\d+\n$/,
+      );
+
       const parent = (
         await driver.exec(husk1, ["git", "rev-parse", `${head}~1`], {
           user: "husk",

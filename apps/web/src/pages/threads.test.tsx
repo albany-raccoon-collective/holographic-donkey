@@ -565,6 +565,62 @@ describe("cancel", () => {
   });
 });
 
+describe("delete", () => {
+  const deletePath = "DELETE /api/threads/thread-1";
+  const dialog = (page: Element) => page.querySelector('[role="dialog"]');
+  const openDialog = async (page: Element) => {
+    await step(() => button(page, "Delete thread").click());
+    const found = dialog(page);
+    if (!found) throw new Error("no dialog");
+    return found;
+  };
+
+  test("shows the delete action to the creator only", async () => {
+    const mine = await openThread();
+    expect(button(mine.page, "Delete thread")).toBeDefined();
+    const theirs = await openThread(thread({ creatorUserId: mallory.id }));
+    expect(() => button(theirs.page, "Delete thread")).toThrow();
+  });
+
+  test("deletes after confirmation, then opens the thread list", async () => {
+    history.replaceState(null, "", "/threads/thread-1");
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    expect(confirm.textContent).toContain(
+      "A running turn stops. The husk, its files, and its backup are deleted.",
+    );
+    expect(net.sent(deletePath)).toHaveLength(0);
+    net.answer(deletePath, { status: 204 });
+    await step(() => button(confirm, "Delete thread").click());
+    await settle();
+    expect(net.sent(deletePath)).toHaveLength(1);
+    expect(location.pathname).toBe("/");
+  });
+
+  test("Cancel closes the dialog and deletes nothing", async () => {
+    const { page } = await openThread();
+    await step(async () => button(await openDialog(page), "Cancel").click());
+    expect(dialog(page)).toBeNull();
+    expect(net.sent(deletePath)).toHaveLength(0);
+  });
+
+  test("shows the server's message when the server refuses", async () => {
+    history.replaceState(null, "", "/threads/thread-1");
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    net.answer(deletePath, {
+      status: 503,
+      body: { error: { code: "unavailable", message: "The host is offline." } },
+    });
+    await step(() => button(confirm, "Delete thread").click());
+    await settle();
+    expect(confirm.querySelector('[role="alert"]')?.textContent).toBe(
+      "The host is offline.",
+    );
+    expect(location.pathname).toBe("/threads/thread-1");
+  });
+});
+
 describe("husk lifecycle", () => {
   const HOUR = 60 * 60 * 1000;
   const husk = (change: Partial<NonNullable<Thread["husk"]>>) => ({

@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  # The merge queue runs `check` on its merge commit before it merges.
+  merge_group:
   push:
     branches: [main]
 

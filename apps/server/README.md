@@ -17,7 +17,7 @@ Husks run code that agents write. Let husks reach only the husk port with a fire
 
 ## Portals
 
-A portal is a port of a thread's husk that the thread's members open in a browser (#78). `portals.ts` has the portals API, the portal login, and the proxy. The proxy sends each request over `portal` stream channels through the host hub, with one keep-alive agent for each husk and port. Each husk has at most 32 open portal channels; an idle channel closes after 30 seconds. `/tls-ask` answers 200 only for a registered portal name, so Caddy issues on-demand certificates only for portals. `/portal-names` lists one registered name on each line, for the service that announces them with Avahi. API.md has the login rules.
+A portal is a port of a thread's husk that the thread's members open in a browser (#78). `portals.ts` has the portals API, the portal login, and the proxy. The proxy sends each request over `portal` stream channels through the host hub, with one keep-alive agent for each husk and port. Each husk has at most 32 open portal channels; an idle channel closes after 30 seconds. `/tls-ask` answers 200 only for a registered portal name, so Caddy issues on-demand certificates only for portals. `/portal-names` lists one registered name on each line, for the service that announces them with Avahi. API.md has the login rules. A service with a `portal` entry in the husk's services report registers its port by itself (#161), and when nothing answers on a port, the page shows the health of the service on that port.
 
 The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the husk listener. Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-proxy`.
 

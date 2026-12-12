@@ -1,6 +1,10 @@
 import http from "node:http";
 import { Duplex } from "node:stream";
-import type { StreamChannel } from "@holographic-donkey/protocol";
+import type {
+  ServiceState,
+  ServiceStatus,
+  StreamChannel,
+} from "@holographic-donkey/protocol";
 import { z } from "zod";
 import { SESSION_IDLE_MS } from "./auth/sessions.ts";
 import type { Config } from "./config.ts";
@@ -17,6 +21,7 @@ import {
   type Route,
 } from "./http.ts";
 import { type HostHub, MAX_PORTAL_CHANNELS, PortalBusyError } from "./hub.ts";
+import type { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { memberThread } from "./routes/threads.ts";
@@ -78,6 +83,7 @@ export interface PortalsDeps {
   log: Logger;
   hub: HostHub;
   turns: Turns;
+  huskServices: HuskServices;
   now: () => Date;
 }
 
@@ -506,12 +512,73 @@ export class Portals {
     this.server.closeAllConnections();
   }
 
+  /**
+   * Registers the port of each service with a portal entry (#161), with the
+   * service's title, within MAX_PORTALS. A port that is registered already
+   * only takes the service's title. The URL never comes from the husk.
+   */
+  async registerServices(
+    threadId: string,
+    services: ServiceStatus[],
+  ): Promise<void> {
+    const wanted = services.filter((s) => s.portal && s.port !== null);
+    if (wanted.length === 0) return;
+    try {
+      await this.deps.db.transaction(async (tx) => {
+        // One registration of a thread at a time, so the limit holds.
+        await tx.query("SELECT id FROM threads WHERE id = $1 FOR UPDATE", [
+          threadId,
+        ]);
+        const rows = await tx.query(
+          "SELECT port, title FROM portals WHERE thread_id = $1",
+          [threadId],
+        );
+        const titles = new Map(rows.map((r) => [Number(r.port), r.title]));
+        for (const service of wanted) {
+          const port = service.port as number;
+          const title = service.portal?.title as string;
+          if (titles.has(port)) {
+            if (titles.get(port) !== title) {
+              await tx.query(
+                "UPDATE portals SET title = $3 WHERE thread_id = $1 AND port = $2",
+                [threadId, port, title],
+              );
+              titles.set(port, title);
+            }
+            continue;
+          }
+          if (titles.size >= MAX_PORTALS) {
+            this.deps.log.warn("service portal not registered: portal limit", {
+              threadId,
+              service: service.name,
+              port,
+              limit: MAX_PORTALS,
+            });
+            continue;
+          }
+          await tx.query(
+            `INSERT INTO portals (thread_id, port, title, created_at)
+             VALUES ($1, $2, $3, $4)`,
+            [threadId, port, title, this.deps.now()],
+          );
+          titles.set(port, title);
+        }
+      });
+    } catch (error) {
+      this.deps.log.error("service portal registration failed", {
+        threadId,
+        error,
+      });
+    }
+  }
+
   private view(row: Row) {
     const port = Number(row.port);
     return {
       port,
       url: `https://${this.hostFor(row.thread_id as string, port)}/`,
-      createdBy: row.created_by as string,
+      title: (row.title as string | null) ?? null,
+      createdBy: (row.created_by as string | null) ?? null,
       createdAt: new Date(row.created_at as string).toISOString(),
     };
   }
@@ -642,7 +709,7 @@ export class Portals {
     proxyReq.on("error", (error) => {
       if (res.headersSent) res.destroy();
       else if (error instanceof PortalBusyError) sendPage(res, BUSY_PAGE);
-      else sendPage(res, this.noServer(target));
+      else sendPage(res, this.noServer(target, husk.huskId));
     });
     res.on("close", () => {
       if (!res.writableFinished) proxyReq.destroy();
@@ -650,7 +717,28 @@ export class Portals {
     req.pipe(proxyReq);
   }
 
-  private noServer(target: PortalTarget): Page {
+  /**
+   * The page when nothing answers on the port. If the husk's latest services
+   * report has a service on the port, the page shows its name and state.
+   */
+  private noServer(target: PortalTarget, huskId: string): Page {
+    const service = this.deps.huskServices
+      .latest(huskId)
+      ?.services.find((s) => s.port === target.port);
+    if (service) {
+      const starting = service.state === "starting";
+      return {
+        status: starting ? 503 : 502,
+        title: `The service ${service.name} is ${service.state}`,
+        text: [
+          SERVICE_STATE_TEXT[service.state],
+          service.message && `The husk says: ${service.message}`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+        refresh: starting,
+      };
+    }
     return {
       status: 502,
       title: "Nothing answers on this port",
@@ -959,13 +1047,23 @@ export class Portals {
       up.pipe(socket);
     });
     proxyReq.on("error", () => {
-      const page = this.noServer(target);
+      const page = this.noServer(target, husk.huskId);
       refuse(page.status, page.text);
     });
     socket.on("close", () => proxyReq.destroy());
     proxyReq.end();
   }
 }
+
+/** What each service state means on the page for a port with no answer. */
+const SERVICE_STATE_TEXT: Record<ServiceState, string> = {
+  stopped: "The service does not run in the husk.",
+  starting: "The service starts now. This page loads again by itself.",
+  ready:
+    "The husk reported the service as ready, but nothing answered. Load the page again.",
+  unhealthy: "The service runs, but its health check fails.",
+  failed: "The service stopped, and the husk does not restart it.",
+};
 
 const BUSY_PAGE: Page = {
   status: 503,

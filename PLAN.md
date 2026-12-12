@@ -20,7 +20,7 @@ Amp already runs self-hosted orbs and accepts a Claude subscription. What it sti
 - Pause when idle, wake on a new message, without losing running processes
 - The work leaves the husk as a git branch
 - Read Amp's repo files (`.agents/setup`, `.agents/resume`, `.amp/services.yaml`) as they are, so one repo works in both systems
-- Control from MCP clients, such as Claude Code or another agent, with the same rights as the web UI (phase 4)
+- Control from MCP clients, such as Claude Code or another agent, with no more rights than the web UI (phase 4)
 
 **Not in scope (for now)**
 
@@ -119,7 +119,7 @@ The thread server and web UI are the largest pieces. The host agent is new work,
 | Model proxy | Mint one token per turn, naming the turn and its sender; accept it for every call in that turn, including retries, and reject it once the turn ends; forward each call with the sender's API key, or with a subscription token as `Authorization: Bearer` with `oauth-2025-04-20` added to `anthropic-beta`; when the sender's credential is revoked or invalid, have the control plane fail the turn with a clear error and the agent runner stop that turn's Claude Code process, since Claude Code keeps retrying a rejected call; record usage per user and per turn; start one turn per turn ID | `ANTHROPIC_BASE_URL` pointed at the control plane, `apiKeyHelper` in Claude Code's settings that fetches the current turn's token from the host agent |
 | GitHub | GitHub App registration; each user connects their account; projects from the repos they can reach; clone at spawn; a credential helper for git and `gh` that fetches a short-lived token per command, as the thread's creator or the project's bot; polling for base branch moves and CI; the UI links pushed branches and pull requests | GitHub App, git credential helpers |
 | Users and auth | Accounts, login for the web UI and portals, thread sharing, each user's Anthropic credentials, usage per user | Session login |
-| MCP server | Tools to list projects and threads, start a thread, send a message, follow a turn, and read a thread's status; personal MCP tokens with scopes | MCP Streamable HTTP on the web listener |
+| MCP server | Tools to list projects and threads, read a thread's events and status, list its portals, start a thread, send a message, and cancel a turn; personal MCP tokens with a scope, an expiry, and revoke | MCP Streamable HTTP on the web listener |
 
 ## Build order
 
@@ -210,18 +210,21 @@ Gates: a dev server opens through a portal, then **a week of work off ampcode.co
 
 ### Phase 4: Control over MCP
 
-An MCP client, such as Claude Code, Claude Desktop, or another agent, can drive Holographic Donkey the way a person does in the web UI. The control plane serves an MCP server over Streamable HTTP at `/mcp` on the web listener. Like the web UI, it is LAN only. It adds no new rights: each call acts as one user and goes through the same checks as the web UI.
+An MCP client, such as Claude Code, Claude Desktop, or another agent, can control Holographic Donkey as a person does in the web UI. The control plane serves an MCP server over Streamable HTTP at `/mcp` on the web listener. Like the web UI, it is LAN only. Each call acts as one user, goes through the same checks as the web UI, and gets no more rights than that user has in the web UI.
 
 | Part | Builds |
 | --- | --- |
-| Tools | List projects and threads; start a thread; send a message; read a thread's events after a sequence number; read a thread's status (running turn, husk state, and why it waits); cancel a turn; list a thread's portals |
-| Following a turn | The client follows a turn by polling events after a sequence number. MCP resource subscriptions for thread events can come later, if clients support them well. |
-| Auth | Each user makes personal MCP tokens in the web UI. A token has a scope (read, or read and send), an expiry, and a name; it is shown once, stored hashed, and can be revoked. The web UI shows when each token was last used. OAuth from the MCP authorization spec can come later if clients need it. |
-| Limits | A turn that an MCP call starts is billed to the token's user and counts against that user's cap on concurrent agents. Each token has a rate limit. No tool reads secret values, opens a terminal, changes a project's settings, or touches the deploy. |
+| Read tools | List projects and threads; read a thread's events after a sequence number; read a thread's status (running turn, husk state, and why it waits); list a thread's portals |
+| Send tools | Start a thread; send a message; cancel a turn |
+| Turn events | The client reads a turn's events with repeated calls, each after the last sequence number. MCP resource subscriptions for thread events can come later, if clients support them well. |
+| Access | Thread tools see only the threads where the user is a member, as in the web UI. Any member can cancel a turn on a shared thread, as in the web UI. |
+| Tokens | A user makes personal MCP tokens in the web UI. Each token has a name, an expiry, and a scope: `read` allows only the read tools, and `send` allows the read tools and the send tools. To make a token, the user needs a second factor and a recent authentication, as for admin actions. The web UI shows the token one time. The server keeps only a hash. The user can revoke a token, and the web UI shows when each token was last used. The server revokes all tokens of a user when an admin removes the user or the user resets the password. OAuth from the MCP authorization spec can come later if clients need it. |
+| Transport | `/mcp` accepts only an MCP token in the `Authorization: Bearer` header. It never accepts the session cookie, so CSRF does not apply. It refuses a request with an `Origin` or `Host` header that is not the web host, as the MCP spec requires against DNS rebinding. |
+| Limits | A turn that an MCP call starts is billed to the token's user and counts against that user's cap on concurrent agents. Each token has a rate limit. No tool reads secret values, opens a terminal, changes a project's settings, or changes the deploy. |
 
-The MCP tools call the same server code as the web API, so the two cannot drift. The track starts after the phase 3 gate, once the thread API has settled.
+The MCP tools call the same server code as the web API, so the two always give the same result. This track starts after the phase 3 gate, when the thread API changes less often.
 
-Gate: a Claude Code session on another LAN machine starts a thread, follows its turn to the end, and replies, with each turn billed to the token's owner.
+Gate: a Claude Code session on another LAN machine starts a thread, reads the events of its turn to the end, and replies, with each turn billed to the token's owner.
 
 ## Risks and decisions
 

@@ -7,11 +7,13 @@ import {
 import {
   type ExecOptions,
   type ExecOutput,
+  errorMessage,
   type HuskDriver,
   type HuskProcess,
   type HuskTerminal,
   type HuskUser,
   JobFailure,
+  outputError,
   spawnProcess,
   spawnTerminal,
   type TerminalSize,
@@ -20,6 +22,7 @@ import {
   DEFAULT_BASE,
   TEMPLATE_LIMITS,
   type TemplateDriver,
+  type TemplateOrigin,
   type TemplateState,
 } from "./template.ts";
 
@@ -111,7 +114,7 @@ class TemplateCopies {
   >();
   private readonly deleting = new Set<string>();
 
-  async copy<T>(template: string, fn: () => Promise<T>): Promise<T> {
+  async track<T>(template: string, fn: () => Promise<T>): Promise<T> {
     if (this.deleting.has(template)) {
       throw new JobFailure(
         "no-template",
@@ -217,13 +220,17 @@ async function collect(
       await stdin.end();
     })().catch(() => {});
   }
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  clearTimeout(timer);
-  return { exitCode, stdout, stderr, timedOut };
+  // Clear the timer also if a read fails, so it does not kill the child later.
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    return { exitCode, stdout, stderr, timedOut };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Drives husk VMs and templates with the `incus` CLI. */
@@ -298,14 +305,14 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     const name = vmName(huskId);
     let stale = false;
     try {
-      await this.copies.copy(template, async () => {
+      await this.copies.track(template, async () => {
         const state = await this.templateState(template);
         if (state !== "current") {
           stale = state === "stale";
           throw new JobFailure(
             "no-template",
             stale
-              ? `template ${template} was made from an older base VM ${this.base}, so it was deleted`
+              ? `template ${template} was made from another base VM than ${this.base}, or its save did not end, so it was deleted`
               : `no template ${template} on this host`,
           );
         }
@@ -494,7 +501,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
   async saveTemplate(
     buildId: string,
     template: string,
-    made: { projectId: string; baseUuid: string },
+    made: TemplateOrigin,
   ): Promise<void> {
     checkInstanceName(template, "the template");
     const name = vmName(buildId);
@@ -576,7 +583,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     try {
       return (await this.query(`/1.0/instances/${name}`)) as Instance;
     } catch (error) {
-      if (/not found/i.test(errorText(error))) return undefined;
+      if (/not found/i.test(errorMessage(error))) return undefined;
       throw error;
     }
   }
@@ -647,20 +654,10 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     // `incus query` refuses --project; its paths carry `?project=` instead.
     const project =
       args[0] === "query" ? [] : ["--project", this.options.project];
-    const { exitCode, stdout, stderr } = await collect([
-      this.incus,
-      ...project,
-      ...args,
-    ]);
-    if (exitCode !== 0) {
-      throw new Error(
-        `incus ${args[0]} failed: ${stderr.trim() || `exit code ${exitCode}`}`,
-      );
+    const output = await collect([this.incus, ...project, ...args]);
+    if (output.exitCode !== 0) {
+      throw new Error(`incus ${args[0]} failed: ${outputError(output)}`);
     }
-    return stdout;
+    return output.stdout;
   }
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

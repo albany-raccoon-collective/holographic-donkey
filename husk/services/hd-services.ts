@@ -63,6 +63,8 @@ const CHECK_TIMEOUT_MS = 2_000;
 const WATCH_INTERVAL_MS = 5_000;
 
 const unitName = (name: string) => `hd-svc-${name}.service`;
+/** Matches a unit name of unitName(), and takes the service name. */
+const UNIT_NAME = /^hd-svc-(.+)\.service$/;
 const unitPath = (name: string) => join(UNIT_DIR, unitName(name));
 const scriptPath = (name: string) => join(STATE_DIR, `hd-svc-${name}.sh`);
 
@@ -99,7 +101,7 @@ const PROPERTIES = [
   "StateChangeTimestamp",
 ];
 
-export type UnitProps = Record<string, string>;
+type UnitProps = Record<string, string>;
 
 /** The properties of each unit, by service name, also for units that do not exist. */
 function showUnits(names: string[]): Map<string, UnitProps> {
@@ -118,7 +120,7 @@ function showUnits(names: string[]): Map<string, UnitProps> {
       const at = line.indexOf("=");
       if (at > 0) props[line.slice(0, at)] = line.slice(at + 1);
     }
-    const match = /^hd-svc-(.+)\.service$/.exec(props.Id ?? "");
+    const match = UNIT_NAME.exec(props.Id ?? "");
     if (match?.[1]) units.set(match[1], props);
   }
   return units;
@@ -278,7 +280,7 @@ WantedBy=default.target
 function unitsOnDisk(): string[] {
   if (!existsSync(UNIT_DIR)) return [];
   return readdirSync(UNIT_DIR).flatMap((file) => {
-    const match = /^hd-svc-(.+)\.service$/.exec(file);
+    const match = UNIT_NAME.exec(file);
     return match?.[1] ? [match[1]] : [];
   });
 }
@@ -293,7 +295,8 @@ function removeUnit(name: string): void {
 
 // Health
 
-interface Memory {
+/** What the monitor saw of one service in earlier reports. */
+interface ServiceHistory {
   invocation: string;
   state: ServiceState;
   since: string;
@@ -330,7 +333,7 @@ async function httpOk(port: number, path: string): Promise<boolean> {
 
 /** Keeps what it saw of each service, so `watch` can tell a dead server from a slow start. */
 export class Monitor {
-  private readonly memory = new Map<string, Memory>();
+  private readonly history = new Map<string, ServiceHistory>();
 
   /** Tests give their own config and unit properties. */
   constructor(
@@ -352,9 +355,9 @@ export class Monitor {
         ),
       ),
     );
-    for (const name of this.memory.keys()) {
+    for (const name of this.history.keys()) {
       if (!config.services.some((s) => s.name === name)) {
-        this.memory.delete(name);
+        this.history.delete(name);
       }
     }
     return { configError: null, services };
@@ -367,18 +370,18 @@ export class Monitor {
   ): Promise<ServiceStatus> {
     const now = Date.now();
     const invocation = props.InvocationID ?? "";
-    let memory = this.memory.get(spec.name);
-    const first = !memory;
-    if (!memory || memory.invocation !== invocation) {
-      memory = {
+    let history = this.history.get(spec.name);
+    const first = !history;
+    if (!history || history.invocation !== invocation) {
+      history = {
         invocation,
-        state: memory?.state ?? "stopped",
-        since: memory?.since ?? "",
+        state: history?.state ?? "stopped",
+        since: history?.since ?? "",
         firstSeen: now,
         wasReady: false,
         failures: 0,
       };
-      this.memory.set(spec.name, memory);
+      this.history.set(spec.name, history);
     }
 
     let state: ServiceState;
@@ -395,7 +398,7 @@ export class Monitor {
       problem = `restarting: it ${exitMessage(props)}`;
     } else if (["active", "activating", "reloading"].includes(active)) {
       const activeFor =
-        now - (timestampMs(props.ActiveEnterTimestamp) ?? memory.firstSeen);
+        now - (timestampMs(props.ActiveEnterTimestamp) ?? history.firstSeen);
       const ok =
         active !== "active"
           ? false
@@ -405,17 +408,17 @@ export class Monitor {
               ? port !== null && (await tcpOpens(port))
               : activeFor >= NO_CHECK_READY_MS;
       if (ok) {
-        memory.wasReady = true;
-        memory.failures = 0;
+        history.wasReady = true;
+        history.failures = 0;
         state = "ready";
-      } else if (memory.wasReady) {
-        memory.failures++;
-        state = memory.failures >= 3 ? "unhealthy" : "ready";
+      } else if (history.wasReady) {
+        history.failures++;
+        state = history.failures >= 3 ? "unhealthy" : "ready";
       } else {
         state = activeFor > START_LIMIT_MS ? "unhealthy" : "starting";
       }
       if (state === "unhealthy") {
-        problem = memory.wasReady
+        problem = history.wasReady
           ? "the health check failed three times in a row"
           : "the health check did not pass within 60 s";
       }
@@ -423,12 +426,12 @@ export class Monitor {
       state = "stopped";
     }
 
-    if (first || memory.state !== state || !memory.since) {
+    if (first || history.state !== state || !history.since) {
       const changed = first
         ? timestampMs(props.StateChangeTimestamp)
         : undefined;
-      memory.since = new Date(changed ?? now).toISOString();
-      memory.state = state;
+      history.since = new Date(changed ?? now).toISOString();
+      history.state = state;
     }
     const message = [problem, ...spec.warnings].filter(Boolean).join("; ");
     return {
@@ -437,7 +440,7 @@ export class Monitor {
       port,
       restarts: Number(props.NRestarts) || 0,
       message: message ? message.slice(0, 500) : null,
-      since: memory.since,
+      since: history.since,
       portal: spec.portal,
     };
   }
@@ -446,7 +449,7 @@ export class Monitor {
 // Commands
 
 /** The declared services with these names, or all of them. */
-function pick(specs: ServiceSpec[], names: string[]): ServiceSpec[] {
+function selectServices(specs: ServiceSpec[], names: string[]): ServiceSpec[] {
   for (const name of names) {
     if (!specs.some((s) => s.name === name)) {
       throw new UsageError(`${SERVICES_FILE} declares no service ${name}`);
@@ -471,7 +474,7 @@ export async function apply(
   config: ServicesConfig = loadConfig(),
 ): Promise<string | null> {
   if (!config.ok) return config.error;
-  const specs = pick(config.services, options.names);
+  const specs = selectServices(config.services, options.names);
   const ports = await assignPorts(specs);
   let reload = false;
   if (options.names.length === 0) {

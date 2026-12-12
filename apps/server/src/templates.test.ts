@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { EnvAnswer, Job } from "@holographic-donkey/protocol";
+import {
+  type EnvAnswer,
+  FakeHostAgent,
+  type Job,
+} from "@holographic-donkey/protocol";
 import {
   type ActiveUser,
   activeUser,
+  addHost,
   connectHost,
   DEFAULT_HEAD,
   type Harness,
+  hostSocket,
   readyTemplate,
   startServer,
   until,
@@ -863,29 +869,79 @@ describe("templates.prune", () => {
     const alice = await owner();
     const live = await project(alice);
     const gone = await project(alice);
-    const online = await connectHost(h, "host-1");
-    const offline = await connectHost(h, "host-2");
-    await until(
-      () =>
-        online.agent.templatePrunes.length === 1 &&
-        offline.agent.templatePrunes.length === 1,
-    );
-    expect(online.agent.templatePrunes).toEqual([[]]);
+    const online = [
+      await connectHost(h, "host-1"),
+      await connectHost(h, "host-2"),
+    ];
+    const offline = await connectHost(h, "host-3");
+    const all = [...online, offline];
+    await until(() => all.every((host) => host.agent.templatePrunes.length));
+    for (const host of all) expect(host.agent.templatePrunes).toEqual([[]]);
     offline.agent.disconnect();
-    await until(() => !h.app.services.hub.isConnected("host-2"));
+    await until(() => !h.app.services.hub.isConnected("host-3"));
 
     await remove(alice, gone);
-    await until(() => online.agent.templatePrunes.length === 2);
-    expect(online.agent.templatePrunes).toEqual([[], [gone]]);
+    await until(() =>
+      online.every((host) => host.agent.templatePrunes.length === 2),
+    );
+    for (const host of online) {
+      expect(host.agent.templatePrunes).toEqual([[], [gone]]);
+    }
     expect(offline.agent.templatePrunes).toEqual([[]]);
 
     await offline.connect();
     await until(() => offline.agent.templatePrunes.length === 2);
     expect(offline.agent.templatePrunes).toEqual([[], [gone]]);
-    expect(online.agent.templatePrunes).toHaveLength(2);
+    for (const host of online)
+      expect(host.agent.templatePrunes).toHaveLength(2);
     expect(
-      [...online.agent.templatePrunes, ...offline.agent.templatePrunes].flat(),
+      all.flatMap((host) => host.agent.templatePrunes.flat()),
     ).not.toContain(live);
+  });
+
+  test("a delete while a host registers reaches the host after register.accepted", async () => {
+    const alice = await owner();
+    const gone = await project(alice);
+    // Hold the hub's last_seen_at update, the await inside registration.
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const query = h.db.query.bind(h.db);
+    h.db.query = (async (sql: string, params?: unknown[]) => {
+      if (sql.startsWith("UPDATE hosts SET last_seen_at")) {
+        held();
+        await released;
+      }
+      return query(sql, params);
+    }) as typeof h.db.query;
+
+    const token = await addHost(h, "host-1");
+    const transport = await hostSocket(h, token);
+    const agent = new FakeHostAgent({ hostId: "host-1" });
+    const reply = agent.connect(transport);
+    const types: string[] = [];
+    const receive = transport.onFrame;
+    transport.onFrame = (frame) => {
+      if (typeof frame === "string") types.push(JSON.parse(frame).type);
+      receive?.(frame);
+    };
+    await holding;
+    await remove(alice, gone);
+    release();
+    expect((await reply).type).toBe("register.accepted");
+    await until(() => agent.templatePrunes.length === 2);
+    expect(types.filter((type) => type !== "heartbeat")).toEqual([
+      "register.accepted",
+      "templates.prune",
+      "templates.prune",
+    ]);
+    expect(agent.templatePrunes).toEqual([[gone], [gone]]);
+    agent.disconnect();
   });
 
   test("with more than 10000 deleted projects, a host gets the newest 10000", async () => {

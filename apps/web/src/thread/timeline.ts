@@ -252,10 +252,12 @@ function applyResultEvent(
   ]);
 }
 
-// Claude Code 2.1.337 sends two shapes. A Bash progress event has the tool's
-// ID in `tool_use_id`. A heartbeat has `<tool ID>-heartbeat-<n>` there and the
-// tool's ID in `parent_tool_use_id`. The name check keeps a hook heartbeat
-// (named after its hook) and a subagent's tool off the parent's item.
+// Claude Code 2.1.337 puts the tool's ID in one of two fields. A Bash progress
+// event has it in `tool_use_id`. A heartbeat has `<tool ID>-heartbeat-<n>`
+// there and the tool's ID in `parent_tool_use_id`. The name check keeps a hook
+// heartbeat (named after its hook) and a subagent's tool off the parent's
+// item. Some events, such as an API retry, send 0 seconds as a placeholder,
+// so the item keeps the largest value.
 function applyToolProgress(
   timeline: Timeline,
   turnId: string,
@@ -263,7 +265,14 @@ function applyToolProgress(
 ): Timeline {
   const name = event.tool_name;
   const seconds = event.elapsed_time_seconds;
-  if (typeof name !== "string" || typeof seconds !== "number") return timeline;
+  if (
+    typeof name !== "string" ||
+    typeof seconds !== "number" ||
+    !Number.isSafeInteger(seconds) ||
+    seconds < 0
+  ) {
+    return timeline;
+  }
   const ids = [event.tool_use_id, event.parent_tool_use_id];
   const turn = findTurn(timeline, turnId);
   const index =
@@ -279,7 +288,10 @@ function applyToolProgress(
     ...current,
     items: current.items.map((item, i) =>
       i === index && item.kind === "tool"
-        ? { ...item, elapsedSeconds: seconds }
+        ? {
+            ...item,
+            elapsedSeconds: Math.max(item.elapsedSeconds ?? 0, seconds),
+          }
         : item,
     ),
   }));

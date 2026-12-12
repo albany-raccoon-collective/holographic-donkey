@@ -63,6 +63,17 @@ const extra: unknown[] = [
           name: "web_search",
           input: { query: "weather" },
         },
+      ],
+    },
+  }),
+  // A separate message, so that msg_4 keeps one complete block and its
+  // streamed text at index 1 still shows.
+  turn4({
+    ...streamJsonExamples.assistantText,
+    message: {
+      ...streamJsonExamples.assistantText.message,
+      id: "msg_5",
+      content: [
         {
           type: "tool_use",
           id: "toolu_sleep",

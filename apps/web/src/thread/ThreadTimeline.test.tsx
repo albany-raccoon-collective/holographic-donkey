@@ -149,7 +149,9 @@ describe("ThreadTimeline", () => {
       },
       parent_tool_use_id: null,
     });
-    // The shape of a heartbeat line from Claude Code 2.1.337.
+    // The heartbeat line captured from Claude Code 2.1.337 for a 30-second
+    // Bash call. The Bash progress event, the hook heartbeat, and the 0-second
+    // placeholder below come from the 2.1.337 binary, not from a capture.
     const heartbeat = (fields: object) =>
       turnEvent("turn-1", {
         type: "tool_progress",
@@ -183,9 +185,14 @@ describe("ThreadTimeline", () => {
       expect(render([...messages, bashProgress]).turns[0]).toContain(
         "running 45s",
       );
+      // A placeholder of 0 seconds, such as an API retry, keeps the time.
+      const placeholder = heartbeat({ elapsed_time_seconds: 0 });
+      const kept = render([...messages, placeholder]).turns[0];
+      expect(kept).toContain("running 30s");
+      expect(kept).not.toContain("running 0s");
     });
 
-    test("ignores an event with no match or with missing fields", () => {
+    test("ignores an event with no match or with missing or bad fields", () => {
       const base = [started("turn-1"), toolUse];
       const before = toolState(base);
       for (const event of [
@@ -194,6 +201,9 @@ describe("ThreadTimeline", () => {
         heartbeat({ tool_name: "PreToolUse" }),
         heartbeat({ elapsed_time_seconds: undefined }),
         heartbeat({ tool_name: undefined }),
+        heartbeat({ elapsed_time_seconds: Number.POSITIVE_INFINITY }),
+        heartbeat({ elapsed_time_seconds: -5 }),
+        heartbeat({ elapsed_time_seconds: 1.5 }),
       ]) {
         const { turn, item } = toolState([...base, event]);
         expect(item).toEqual(before.item);

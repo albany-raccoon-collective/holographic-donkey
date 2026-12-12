@@ -13,7 +13,7 @@ Runs Holographic Donkey on your own machine with Incus: the control plane, a hos
 ## Install
 
 ```sh
-git clone https://github.com/ceceradio/holographic-donkey.git
+git clone https://github.com/albany-raccoon-collective/holographic-donkey.git
 cd holographic-donkey
 sudo deploy/hd-setup install
 ```
@@ -89,6 +89,15 @@ git pull && sudo deploy/hd-setup update
 To go back after a bad update, restore the dump that the update made in `hd-control` (`/var/backups/holographic-donkey/pre-update-<old>-<new>.dump`) with `pg_restore --clean`.
 
 `install` and `add-host` record the repo and the branch in the install state: the repo from `HD_REPO_URL` (default: this repo), and the branch from `--branch` (default: `main`). `update` and auto-update use the same repo and branch, so a fork works too.
+
+### Backup size limit
+
+When a husk stops, the host agent keeps a backup of its work in `hd-host`, and a later spawn restores it. Give `install` or `add-host` the flag `--backup-limit-mib <n>` to set the size limit of each backup, from 1 to 1024 MiB. The default is 100 MiB. The flag writes `HD_BACKUP_LIMIT_MIB` in `/etc/holographic-donkey/host-agent.env` in `hd-host`, and restarts `hd-host-agent` if the value changed. Without the flag, the value stays.
+
+- Each kept backup uses host disk up to this size.
+- A husk whose git parts and session are over the limit cannot stop, so it keeps its full memory. The control plane tries the stop again at each pass of its sweeper. To fix it, raise the limit.
+
+[apps/host-agent/README.md](../apps/host-agent/README.md#stop-backup-restore-and-resume) says what a backup holds, and what the host agent drops first.
 
 ## Auto-update
 

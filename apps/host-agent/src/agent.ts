@@ -20,6 +20,8 @@ import {
   PROTOCOL_VERSION,
   type RegisterAccepted,
   type RegisterRejected,
+  type ServicesReport,
+  ServicesReportSchema,
   StreamChannel,
   type StreamOpen,
   type TokenRequest,
@@ -60,6 +62,12 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
 /** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
 const BUILD_LOCK = "build:";
+/** How long `hd-services ensure` may run after a spawn or a start. */
+export const SERVICES_ENSURE_TIMEOUT_MS = 120_000;
+/** The longest `hd-services watch` line the host agent reads. */
+export const SERVICES_LINE_MAX_BYTES = 256 * 1024;
+/** The host agent sends at most one `husk.services` per husk in this time. */
+export const SERVICES_REPORT_INTERVAL_MS = 1000;
 export const NOT_SUPPORTED_REASON =
   "This host agent does not serve terminal and portal channels until phase 3.";
 
@@ -115,6 +123,17 @@ export class HostAgent {
   private readonly pendingRequests = new Map<string, PendingRequest>();
   private nextRequestId = 1;
   private readonly relays = new Map<string, HuskProcess>();
+  /** `hd-services watch` in each running husk. */
+  private readonly watchers = new Map<string, HuskProcess>();
+  /** The latest services report of each husk, and when it was last sent. */
+  private readonly services = new Map<
+    string,
+    {
+      report: ServicesReport;
+      sentAt: number;
+      timer?: ReturnType<typeof setTimeout>;
+    }
+  >();
   private readonly locks = new Map<string, Promise<unknown>>();
   private heartbeat?: ReturnType<typeof setInterval>;
   private lastFrameAt = 0;
@@ -127,11 +146,17 @@ export class HostAgent {
     this.log = options.log ?? ((message) => console.error(message));
   }
 
-  /** Reads the host's husks and starts the token relay in each running one. */
+  /**
+   * Reads the host's husks and starts the token relay and the services
+   * watcher in each running one.
+   */
   async init(): Promise<void> {
     for (const { huskId, state } of await this.driver.list()) {
       this.husks.set(huskId, state);
-      if (state === "running") this.startRelay(huskId);
+      if (state === "running") {
+        this.startRelay(huskId);
+        this.startWatcher(huskId);
+      }
     }
   }
 
@@ -173,6 +198,8 @@ export class HostAgent {
     this.stopped = true;
     this.transport?.close();
     for (const huskId of [...this.relays.keys()]) this.stopRelay(huskId);
+    for (const huskId of [...this.watchers.keys()]) this.stopWatcher(huskId);
+    for (const entry of this.services.values()) clearTimeout(entry.timer);
     for (const [requestId, pending] of this.pendingRequests) {
       this.pendingRequests.delete(requestId);
       pending.resolve(unavailable("The host agent is stopping."));
@@ -230,6 +257,8 @@ export class HostAgent {
         for (const pending of this.pendingRequests.values()) {
           this.send(pending.message);
         }
+        // The control plane keeps services reports only in memory.
+        for (const huskId of this.services.keys()) this.sendServices(huskId);
         this.registerReply?.(message);
         return;
       case "register.rejected":
@@ -384,6 +413,8 @@ export class HostAgent {
           // host agent restart, so its env file can be old. Do not start
           // the VM again, but write the file again.
           const running = this.husks.get(huskId) === "running";
+          // A paused husk's services keep running; a stopped one's start again.
+          const wasStopped = this.husks.get(huskId) === "stopped";
           // Get the secrets before the VM runs: if this fails, the husk
           // stays paused or stopped.
           const entries = running ? undefined : await this.huskEnv(huskId);
@@ -406,9 +437,11 @@ export class HostAgent {
             await this.wakeFailed(huskId, error);
           }
           this.startRelay(huskId);
+          this.startWatcher(huskId);
           this.setState(huskId, "running");
           void this.sendCapacity();
           if (!running) await this.resume(huskId);
+          if (wasStopped) await this.ensureServices(huskId);
           return { kind: "wake", huskId };
         });
       case "stop":
@@ -428,7 +461,10 @@ export class HostAgent {
               this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
             );
             this.stopRelay(huskId);
+            this.stopWatcher(huskId);
           }
+          // A stopped husk runs no services, so its old report is wrong.
+          this.forgetServices(huskId);
           await this.driver.stop(huskId);
           this.setState(huskId, "stopped");
           void this.sendCapacity();
@@ -444,6 +480,8 @@ export class HostAgent {
           }
           this.expectState(huskId);
           this.stopRelay(huskId);
+          this.stopWatcher(huskId);
+          this.forgetServices(huskId);
           await this.driver.remove(huskId);
           if (!job.keepBackup) removeBackup(this.backupFile(huskId));
           this.setState(huskId, "deleted");
@@ -514,8 +552,10 @@ export class HostAgent {
       throw error;
     }
     this.setState(huskId, "running");
+    this.startWatcher(huskId);
     void this.sendCapacity();
     await this.resume(huskId);
+    await this.ensureServices(huskId);
     return { kind: "spawn", huskId, restored };
   }
 
@@ -535,6 +575,31 @@ export class HostAgent {
       await runResume(this.driver, huskId);
     } catch (error) {
       this.log(`.agents/resume in husk ${huskId}: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Runs `hd-services ensure --boot` as husk, after a spawn or a start from
+   * `stopped` (#79). It starts the services of `.amp/services.yaml`, except
+   * ones that `hd-services stop` stopped. A failure is logged and does not
+   * fail the job: the services report shows it.
+   */
+  private async ensureServices(huskId: string): Promise<void> {
+    try {
+      const output = await this.driver.exec(
+        huskId,
+        ["node", HUSK_FILES.hdServices, "ensure", "--boot", "--json"],
+        { user: "husk", cwd: REPO_DIR, timeoutMs: SERVICES_ENSURE_TIMEOUT_MS },
+      );
+      const report = output.stdout.trim().split("\n").at(-1) ?? "";
+      if (report) this.servicesLine(huskId, report);
+      if (output.exitCode !== 0) {
+        this.log(
+          `hd-services ensure in husk ${huskId} failed: ${tailText(output.stderr) || `exit code ${output.exitCode}`}`,
+        );
+      }
+    } catch (error) {
+      this.log(`hd-services ensure in husk ${huskId}: ${errorMessage(error)}`);
     }
   }
 
@@ -739,6 +804,136 @@ export class HostAgent {
     relay?.kill();
   }
 
+  // Services (#79)
+
+  /**
+   * Runs `hd-services watch` as husk in a running husk, and restarts it 5 s
+   * after it exits, as for the relay. Each line it prints is a report.
+   */
+  private startWatcher(huskId: string): void {
+    if (this.stopped || this.watchers.has(huskId)) return;
+    const watcher = this.driver.open(
+      huskId,
+      ["node", HUSK_FILES.hdServices, "watch"],
+      "husk",
+    );
+    this.watchers.set(huskId, watcher);
+    void this.readWatcher(huskId, watcher);
+    void watcher.exited.then((code) => {
+      if (this.watchers.get(huskId) !== watcher) return;
+      this.watchers.delete(huskId);
+      this.log(`hd-services watch in husk ${huskId} exited with code ${code}`);
+      setTimeout(() => {
+        if (this.husks.get(huskId) === "running") this.startWatcher(huskId);
+      }, 5000);
+    });
+  }
+
+  private stopWatcher(huskId: string): void {
+    const watcher = this.watchers.get(huskId);
+    this.watchers.delete(huskId);
+    watcher?.kill();
+  }
+
+  /**
+   * Reads the watcher's lines. A husk is untrusted, so a line over
+   * SERVICES_LINE_MAX_BYTES is dropped without being kept in memory.
+   */
+  private async readWatcher(
+    huskId: string,
+    watcher: HuskProcess,
+  ): Promise<void> {
+    const decoder = new TextDecoder();
+    let buffered = "";
+    let skipping = false;
+    try {
+      for await (const chunk of watcher.stdout) {
+        buffered += decoder.decode(chunk, { stream: true });
+        for (;;) {
+          const end = buffered.indexOf("\n");
+          if (end < 0) break;
+          const line = buffered.slice(0, end);
+          buffered = buffered.slice(end + 1);
+          if (skipping) skipping = false;
+          else if (line) this.servicesLine(huskId, line);
+        }
+        if (Buffer.byteLength(buffered) > SERVICES_LINE_MAX_BYTES) {
+          if (!skipping) {
+            this.log(
+              `dropped a services report over ${SERVICES_LINE_MAX_BYTES} bytes from husk ${huskId}`,
+            );
+          }
+          skipping = true;
+          buffered = "";
+        }
+      }
+    } catch (error) {
+      this.log(
+        `reading hd-services watch in husk ${huskId}: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /** Checks one report line, keeps it as the husk's latest, and sends it. */
+  private servicesLine(huskId: string, line: string): void {
+    if (Buffer.byteLength(line) > SERVICES_LINE_MAX_BYTES) {
+      this.log(
+        `dropped a services report over ${SERVICES_LINE_MAX_BYTES} bytes from husk ${huskId}`,
+      );
+      return;
+    }
+    let report: ServicesReport;
+    try {
+      const parsed = ServicesReportSchema.safeParse(JSON.parse(line));
+      if (!parsed.success) throw new Error(parsed.error.message);
+      report = parsed.data;
+    } catch (error) {
+      this.log(
+        `dropped a bad services report from husk ${huskId}: ${tailText(errorMessage(error))}`,
+      );
+      return;
+    }
+    // A line that comes after a stop or a delete is old.
+    if (this.husks.get(huskId) !== "running") return;
+    const entry = this.services.get(huskId);
+    if (entry) entry.report = report;
+    else this.services.set(huskId, { report, sentAt: 0 });
+    this.sendServices(huskId, true);
+  }
+
+  /** Drops a husk's report, so it is not sent again after a reconnect. */
+  private forgetServices(huskId: string): void {
+    clearTimeout(this.services.get(huskId)?.timer);
+    this.services.delete(huskId);
+  }
+
+  /**
+   * Sends the husk's latest report. With `throttle`, it sends at most one
+   * per SERVICES_REPORT_INTERVAL_MS, and a later one waits for the interval.
+   */
+  private sendServices(huskId: string, throttle = false): void {
+    const entry = this.services.get(huskId);
+    if (!entry) return;
+    const wait = entry.sentAt + SERVICES_REPORT_INTERVAL_MS - Date.now();
+    if (throttle && wait > 0) {
+      entry.timer ??= setTimeout(() => {
+        entry.timer = undefined;
+        this.sendServices(huskId);
+      }, wait);
+      return;
+    }
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+    if (!this.accepted) return;
+    entry.sentAt = Date.now();
+    this.send({
+      type: "husk.services",
+      huskId,
+      ...entry.report,
+      at: new Date().toISOString(),
+    });
+  }
+
   private async serveRelay(huskId: string, relay: HuskProcess): Promise<void> {
     const lines = new LineDecoder();
     try {
@@ -903,6 +1098,12 @@ function unavailable(message: string): {
   error: { code: "unavailable"; message: string };
 } {
   return { ok: false, error: { code: "unavailable", message } };
+}
+
+/** The end of a text, for the log. */
+function tailText(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length > 500 ? `...${trimmed.slice(-500)}` : trimmed;
 }
 
 function errorMessage(error: unknown): string {

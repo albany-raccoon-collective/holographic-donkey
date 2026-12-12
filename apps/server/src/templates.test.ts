@@ -72,6 +72,26 @@ const builds = (agent: { runs: Map<string, number> }) =>
 const spawns = (agent: { runs: Map<string, number> }) =>
   [...agent.runs.keys()].filter((id) => id.startsWith("spawn:"));
 
+/**
+ * Waits until a host has every job that the server started to send it
+ * before this call. A job comes on the host socket after the HTTP reply that
+ * caused it, so a count read directly after the reply can miss it. A probe
+ * job goes through the same job queue and socket after those jobs, so when
+ * the probe arrives, they have arrived too.
+ */
+async function delivered(
+  hostId: string,
+  agent: { runs: Map<string, number> },
+): Promise<void> {
+  const probe = `probe:${crypto.randomUUID()}`;
+  void h.app.services.hub.jobs.run(hostId, probe, {
+    kind: "exec",
+    huskId: "probe",
+    command: ["true"],
+  });
+  await until(() => agent.runs.has(probe));
+}
+
 const getTemplate = async (user: ActiveUser, projectId: string) =>
   (await user.client.req("GET", `/api/projects/${projectId}`)).body.project
     .template;
@@ -690,10 +710,11 @@ describe("secrets for setup", () => {
     await readyTemplate(h, projectId, "host-2", "tpl-2");
 
     await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
-    // The build jobs come on the host sockets, after the HTTP reply.
-    await until(
-      () => builds(one.agent).length === 1 && builds(two.agent).length === 1,
-    );
+    await delivered("host-1", one.agent);
+    await delivered("host-2", two.agent);
+    await delivered("host-3", none.agent);
+    expect(builds(one.agent)).toHaveLength(1);
+    expect(builds(two.agent)).toHaveLength(1);
     expect(builds(none.agent)).toHaveLength(0);
     for (const agent of [one.agent, two.agent]) {
       expect(await job(builds(agent)[0] as string)).toMatchObject({
@@ -708,6 +729,8 @@ describe("secrets for setup", () => {
     });
     // A second change while the builds run starts no second build now.
     await putProject(alice, projectId, "TOKEN", "probe97-second-not-real");
+    await delivered("host-1", one.agent);
+    await delivered("host-2", two.agent);
     expect(builds(one.agent)).toHaveLength(1);
     expect(builds(two.agent)).toHaveLength(1);
   });
@@ -790,12 +813,13 @@ describe("secrets for setup", () => {
     });
     await readyTemplate(h, projectId, "host-1", "tpl-old");
     await putProject(alice, projectId, "TOKEN", "probe97-first-not-real");
-    // The build job comes on the host socket, after the HTTP reply.
-    await until(() => builds(host.agent).length === 1);
+    await delivered("host-1", host.agent);
+    expect(builds(host.agent)).toHaveLength(1);
     const first = builds(host.agent)[0] as string;
     expect((await host.agent.requestEnv(first)).ok).toBe(true);
 
     await putProject(alice, projectId, "TOKEN", PROJECT_VALUE);
+    await delivered("host-1", host.agent);
     expect(builds(host.agent)).toHaveLength(1);
     host.agent.completeJobs();
     await until(() => builds(host.agent).length === 2);
@@ -833,6 +857,7 @@ describe("secrets for setup", () => {
       template: `template-${projectId}-${DEFAULT_HEAD.slice(0, 12)}-s2`,
     });
     // The second build read the newest secrets: no third build.
+    await delivered("host-1", host.agent);
     expect(builds(host.agent)).toHaveLength(2);
   });
 });

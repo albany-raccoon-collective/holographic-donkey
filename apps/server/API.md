@@ -78,8 +78,10 @@ type Template = {
   reason: string | null; // why it failed, such as the setup script's error; "secrets-changed" while it builds because a project secret changed
 };
 type Usage = { inputTokens: number; outputTokens: number; cacheCreationInputTokens: number; cacheReadInputTokens: number };
+type ModelChoice = "opus" | "sonnet" | "haiku"; // ModelChoiceSchema from packages/protocol: a Claude Code --model alias
 type Turn = {
   id: string; threadId: string; senderUserId: string; text: string;
+  model: ModelChoice | null; // the model the turn runs with; null is Claude Code's own default
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null; // set when status is "failed"
   waiting: "cap" | "room" | "template" | null; // why a queued turn waits; null when it is not queued
@@ -166,6 +168,8 @@ The invite link in the web UI is `<WEB_ORIGIN>/invite/<token>`.
 | `GET /api/me/anthropic-credential` | | `{ credential: { kind: "api-key" \| "subscription", last4, updatedAt } \| null }` | The value never comes back. |
 | `PUT /api/me/anthropic-credential` | `{ kind, value }` | `{ credential }` | **(reauth)** Stores it encrypted. Shows only the last 4 characters after this. |
 | `DELETE /api/me/anthropic-credential` | | 204 | **(reauth)** |
+| `GET /api/me/default-model` | | `{ defaultModel: ModelChoice \| null }` | The model of this user's messages that have no `model`. null, the value for a new user, means Claude Code's own default. |
+| `PUT /api/me/default-model` | `{ defaultModel: ModelChoice \| null }` | `{ defaultModel }` | 400 `invalid-request` for a value that is not in `ModelChoice` and not null. Turns already queued keep their model. |
 | `GET /api/me/usage` | | `{ total: Usage, byThread: { threadId, usage: Usage }[] }` | Usage of turns this user sent. |
 
 ## Admin
@@ -250,7 +254,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `POST /api/threads/:id/members` | `{ username }` | 201 `{ thread }` | Creator only. 404 `user-not-found`. |
 | `DELETE /api/threads/:id/members/:userId` | | 204 | Creator, or the member themselves. The creator cannot be removed. |
 | `GET /api/threads/:id/turns` | | `{ turns: Turn[] }` | Oldest first. |
-| `POST /api/threads/:id/messages` | `{ turnId, text }` | 202 `{ turn }` | Starts a turn billed to the sender. `turnId` is a UUID the browser makes, one per message; send the same one on a retry. The same `turnId` again returns the same turn and starts nothing. A `turnId` already used elsewhere gets 409 `conflict`. 409 `anthropic-credential-missing`. Turns on one thread run one at a time, in order. |
+| `POST /api/threads/:id/messages` | `{ turnId, text, model? }` | 202 `{ turn }` | Starts a turn billed to the sender. `model` is a `ModelChoice` or null (Claude Code's own default). Without `model`, the turn uses the sender's default model, also on a thread that other members share. 400 `invalid-request` for any other `model`. `turnId` is a UUID the browser makes, one per message; send the same one on a retry. The same `turnId` again returns the same turn, with its first model, and starts nothing. A `turnId` already used elsewhere gets 409 `conflict`. 409 `anthropic-credential-missing`. Turns on one thread run one at a time, in order. |
 | `POST /api/threads/:id/turns/:turnId/cancel` | `{}` | 202 `{ turn }` | 409 `turn-ended`. A queued turn is cancelled at once; a running turn ends when the runner confirms. |
 | `POST /api/threads/:id/start-fresh` | `{}` | 204 | Any member. 409 `not-blocked` if `restoreFailed` is null. Deletes the saved work of the thread's earlier husks on their hosts, then clears `restoreFailed` and the Claude Code session, and adds a notice. 502 `backup-delete-failed` if a host does not confirm a delete; the thread then stays blocked. |
 | `GET /api/threads/:id/events?afterSeq=0&limit=500` | | `{ events: { seq, event: AgentEvent }[], nextAfterSeq }` | Stored agent events, oldest first. `limit` is at most 1000. |

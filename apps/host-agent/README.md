@@ -55,7 +55,7 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
   The token relay does not run yet, so the fetch uses the clone's token, which goes on stdin and to git in `GIT_CONFIG_*` variables, as in the clone.
   With no backup file, it reports `restored: false`.
   If the restore step fails, the spawn fails with `restore-failed`, and the host agent keeps the backup file, so the control plane can try again with a new husk.
-  Other spawn failures, such as the clone, keep their own codes.
+  Other spawn failures, such as a failed clone, keep their own codes.
 - `delete` removes the husk's backup unless `keepBackup` is true.
   Without `keepBackup`, it succeeds also for a husk that does not exist, and removes the backup.
   With `keepBackup`, such a husk fails with `husk-not-found`.
@@ -88,8 +88,7 @@ A `terminal` channel attaches to the shared tmux session of `hd-terminal.service
 - `terminal.resize` sets the size of the channel's PTY.
   Credit for input goes back once the PTY has the bytes.
 - A Bun PTY reads its output at once and cannot stop.
-  So when the channel waits for credit and 64 KiB of output waits in the host agent, the host agent stops `incus exec` with SIGSTOP, and continues it when it reads again.
-  tmux in the husk then waits too, and sends a redraw later.
+  So when the channel waits for credit and 64 KiB of output waits in the host agent, the host agent stops `incus exec` with SIGSTOP, and continues it when it reads again. tmux in the husk then waits too, and sends a redraw later.
   On the `orb-vms` Incus server, a pause of 20 s worked, and after a pause of 30 s `incus exec` ended with exit code 1 when it continued, also with no output waiting.
   Then the channel closes with a reason that says the browser did not read its output for too long, and a new open attaches to the same session.
 - When `incus exec` ends, the channel closes with `The terminal ended: tmux exited with code <n>.`, such as after `exit` in the last window.
@@ -182,9 +181,7 @@ Agreed on #25:
   The script connects to `127.0.0.1:<port>`, then to `[::1]:<port>` if nothing listens on IPv4.
   The host agent passes bytes through unchanged, with the same credit rules as `agent-events`.
   A channel for a husk that is not running closes at once with `husk <id> is not running`, and starts no process.
-  If nothing listens on either address, the channel closes with `Nothing listens on port <port> in husk <id>.`
-  When the server closes the connection, the channel closes with `The server on port <port> in husk <id> closed the connection.`
-  The control plane limits the number of open channels for each husk (#78 D4).
+  If nothing listens on either address, the channel closes with `Nothing listens on port <port> in husk <id>.` When the server closes the connection, the channel closes with `The server on port <port> in husk <id> closed the connection.` The control plane limits the number of open channels for each husk (#78 D4).
 - The host agent also allows at most 64 open channels for each husk (`MAX_HUSK_CHANNELS`, #175), for `agent-events`, `portal`, and `terminal` together.
   It is a second line of defense behind the lower limit of the control plane.
   A `stream.open` over the limit gets `stream.close` with `The husk has too many open channels (limit 64).`, starts no process, and the host agent logs a warning with the husk ID.
@@ -228,7 +225,7 @@ The host agent asks for them with `env.request` over its own connection, and the
 ## Tests
 
 `bun test` runs the host agent against `FakeControlPlane` with the fake driver.
-The real Incus tests are opt-in:
+The real Incus test is opt-in:
 
 ```sh
 HD_MODEL_PROXY_URL=http://<control plane>:<HUSK_LISTEN port> husk/build-base.sh husk-base
@@ -236,4 +233,6 @@ cd apps/host-agent
 HD_INCUS_PROJECT=ci-vms HD_INCUS_TEMPLATE=husk-base HD_TEST_GITHUB_TOKEN=<token> bun run test:incus
 ```
 
-[`TESTS.md`](TESTS.md) describes each Incus test.
+[`TESTS.md`](TESTS.md) describes each Incus test, in the order they run.
+
+Set `HD_INCUS_DISK_GIB` (default 10) for a smaller husk disk.

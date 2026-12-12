@@ -163,7 +163,7 @@ esac
 const size = { cpus: 1, memoryMiB: 1024, diskGiB: 10 };
 const base = { name: "base", config: { "volatile.uuid": "uuid-new" } };
 
-test("a spawn from a template of an older base VM fails with no-template and deletes it", async () => {
+test("a spawn from a stale template fails with no-template, says why, and deletes it", async () => {
   const incus = templateStub("stale", [
     base,
     { name: "tpl-old", config: { "user.hd.base-uuid": "uuid-old" } },
@@ -174,6 +174,7 @@ test("a spawn from a template of an older base VM fails with no-template and del
   const error = await driver.spawn("husk-1", "tpl-old", size).catch((e) => e);
   expect(error).toBeInstanceOf(JobFailure);
   expect(error.code).toBe("no-template");
+  expect(error.message).toContain("or its save did not end");
   const lines = readFileSync(log, "utf8").split("\n");
   expect(lines.some((l) => l.includes(" copy "))).toBe(false);
   expect(lines).toContain("--project p delete -f -- tpl-old");
@@ -301,6 +302,47 @@ esac
   writeFileSync(log, "");
   await driver.removeBuilds();
   expect(readFileSync(log, "utf8")).toContain(`delete -f -- ${name}`);
+});
+
+test("a save whose move or last unset fails leaves a VM with the build ID, which is stale", async () => {
+  const name = vmName("build:1");
+  for (const [step, failed] of [
+    // The move fails: the VM keeps its build name and its build ID.
+    [" move ", name],
+    // The unset fails: the VM has the template name and still the build ID.
+    [" config unset ", "tpl-c"],
+  ] as const) {
+    const path = join(dir, "incus-save-step-fails");
+    const vm = { name: failed, config: { "user.hd.build-id": "build:1" } };
+    writeFileSync(
+      path,
+      `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"${step}"*) echo 'Error: step failed' >&2; exit 1 ;;
+  *"/1.0/instances/base?"*) echo '${JSON.stringify(base)}' ;;
+  *"/1.0/instances/${failed}?"*) echo '${JSON.stringify(vm)}' ;;
+  *"/1.0/instances?recursion=1"*) echo '${JSON.stringify([base, vm])}' ;;
+  "query -- /1.0/instances/"*) echo 'Error: Instance not found' >&2; exit 1 ;;
+esac
+`,
+    );
+    chmodSync(path, 0o755);
+    const driver = new IncusDriver({ project: "p", incus: path, base: "base" });
+    writeFileSync(log, "");
+    const error = await driver
+      .saveTemplate("build:1", "tpl-c", {
+        projectId: "project-1",
+        baseUuid: "uuid-new",
+      })
+      .catch((e) => e);
+    expect(error.message).toContain("step failed");
+    expect(await driver.templateState(failed)).toBe("stale");
+    expect(await driver.projectTemplates("project-1")).toEqual([]);
+    writeFileSync(log, "");
+    await driver.removeBuilds();
+    expect(readFileSync(log, "utf8")).toContain(`delete -f -- ${failed}`);
+  }
 });
 
 test("a save sets the template keys before the move and drops the build ID last", async () => {

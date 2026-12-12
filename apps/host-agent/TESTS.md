@@ -2,46 +2,45 @@
 
 The real Incus tests of the host agent are opt-in.
 [README.md](README.md#tests) says how to run them.
-Each section below describes one test.
+Each section below describes one test, in the order they run.
 
 ## Spawn, access, and secrets
 
-This test spawns a husk from the template, runs `exec`, checks the git credential helper (read for a fetch, write only for a push, refused for another repo), that `husk` has no sudo, and the socket owners, opens an `agent-events` channel to the runner, opens `portal` channels to HTTP servers that `husk` runs on `127.0.0.1` and on `::1` and checks that `connect.mjs` runs as `husk`, checks that a port where nothing listens closes its channel with a reason, checks that a login shell of `husk` has `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (set `HD_PORTAL_HOST_SUFFIX` if the base VM was built with another suffix), checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it.
+It spawns a husk from the template, runs `exec`, checks the git credential helper (read for a fetch, write only for a push, refused for another repo), that `husk` has no sudo, and the socket owners, opens an `agent-events` channel to the runner, opens `portal` channels to HTTP servers that `husk` runs on `127.0.0.1` and on `::1` and checks that `connect.mjs` runs as `husk`, checks that a port where nothing listens closes its channel with a reason, checks that a login shell of `husk` has `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (set `HD_PORTAL_HOST_SUFFIX` if the base VM was built with another suffix), checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it.
 It also spawns the husk with test secrets and checks that `/home/husk/.env` is `husk:husk` 0600, that `hd-runner` cannot read it, that login and interactive bash shells of `husk` and a systemd unit with `EnvironmentFile=` read each value back exactly, and that a secret removed while the husk is paused is gone after the wake.
 
 ## Template build
 
-This test runs `build-template` jobs for this repo: it checks the template's limits, that a husk from it has the Bun that `.agents/setup` installs, that the recorded `PATH` file is root's and `husk` cannot change it, and that a stand-in for Claude Code started by the runner finds `bun` by name in a non-interactive shell (#226), that a second build at another commit replaces the first, that `templates.prune` of a deleted project deletes that project's template while a spawn copies it, and the spawn succeeds, and that a spawn from a template of another base VM fails with `no-template`.
+It runs `build-template` jobs for this repo: it checks the template's limits, that a husk from it has the Bun that `.agents/setup` installs, that the recorded `PATH` file is root's and `husk` cannot change it, and that a stand-in for Claude Code started by the runner finds `bun` by name in a non-interactive shell (#226), that a second build at another commit replaces the first, that `templates.prune` of a deleted project deletes that project's template while a spawn copies it, and the spawn succeeds, and that a spawn from a template of another base VM fails with `no-template`.
 It keeps at most three VMs.
-
-## Setup secrets
-
-This test builds a template whose `.agents/setup` writes a test secret to a file, prints it, and copies the env to `/home/husk/.env`: it checks that no process on the host has the value in its arguments while setup runs, that the log has the value only masked, that a copy of the template has the value in the file and has no `/home/husk/.env`, `setup.env`, or the `hd-svc-*` unit that setup wrote, and that a rebuild with a higher `secretsVersion` gets a new name and deletes the older template.
-It also keeps at most three VMs.
 
 ## Stop and restore
 
-This test stops a husk with an unpushed commit, an uncommitted change, an untracked file, a session file, a file in `.amp/in/orb-backup/`, and symlinks out of the repo.
+It stops a husk with an unpushed commit, an uncommitted change, an untracked file, a session file, a file in `.amp/in/orb-backup/`, and symlinks out of the repo.
 It checks that the project's memory usage counts 256 MiB for the stopped husk and the full size again after the wake, and that `.agents/resume` ran as `husk` and did not hold the wake past about 10 s.
 A second `stop` of the stopped husk must keep the saved `user.hd.size`.
 Then it deletes the husk with `keepBackup`, spawns the next husk with `restoreFrom`, and checks that all five come back on the same branch, with `restored: true`.
 Last, it checks that a wake that Incus refuses for lack of quota fails with `no-capacity` and leaves the husk stopped and shrunk.
 
+## Setup secrets
+
+It builds a template whose `.agents/setup` writes a test secret to a file, prints it, and copies the env to `/home/husk/.env`: it checks that no process on the host has the value in its arguments while setup runs, that the log has the value only masked, that a copy of the template has the value in the file and has no `/home/husk/.env`, `setup.env`, or the `hd-svc-*` unit that setup wrote, and that a rebuild with a higher `secretsVersion` gets a new name and deletes the older template.
+It keeps at most three VMs.
+
+## Memory reclaim
+
+For #156, it spawns a 4 GiB husk, checks that the guest has free-page reporting (bit 5 of the balloon features), fills its cache with a 3000 MiB file, and pauses it with and without `reclaim`.
+It checks that the guest has more than 3 GiB free after `reclaim`, and that the paused VM then holds less than 2 GiB.
+It logs the memory that Incus reports for each paused VM and the time of this repo's `bun run typecheck` before and after each wake.
+
 ## Services
 
-This test spawns a husk whose repo has a `.amp/services.yaml` with four services.
+It spawns a husk whose repo has a `.amp/services.yaml` with four services.
 With no command, `web` and `idle` become `ready`, and `crash`, which exits with code 3, becomes `failed` with its exit code, while the spawn succeeds.
 The test checks that `web` runs in `user@1500.service`, that a secret and an `env` value with quotes, `$`, a backslash, and spaces reach a service unchanged, and that `/etc/claude-code/CLAUDE.md` is `root:root 644`.
 In a copy of the runner unit's sandbox, as `husk` through `setpriv`, it reads the file, cannot write it, and restarts `web` with `hd-services`.
 After a pause and wake, and after a stop and start, the services are `ready` again, except one that `hd-services stop` stopped.
-Set `HD_INCUS_DISK_GIB` (default 10) for a smaller husk disk.
-
-## Memory reclaim
-
-This test (#156) spawns a 4 GiB husk, checks that the guest has free-page reporting (bit 5 of the balloon features), fills its cache with a 3000 MiB file, and pauses it with and without `reclaim`.
-It checks that the guest has more than 3 GiB free after `reclaim`, and that the paused VM then holds less than 2 GiB.
-It logs the memory that Incus reports for each paused VM and the time of this repo's `bun run typecheck` before and after each wake.
 
 ## Terminal
 
-This test opens `terminal` channels to a husk: it checks that typed input runs in the shell, that `tmux list-clients` shows the open's size and then the resize's size, that each pane is `husk`'s and in `hd-terminal.service`, that two channels share the session, that output over the credit window waits for credit and then arrives, that `exit` in the last window closes the channels and a new open gets a new `main` in the unit, and that a pause closes the channel with `The husk paused.` and the windows are back after the wake.
+It opens `terminal` channels to a husk: it checks that typed input runs in the shell, that `tmux list-clients` shows the open's size and then the resize's size, that each pane is `husk`'s and in `hd-terminal.service`, that two channels share the session, that output over the credit window waits for credit and then arrives, that `exit` in the last window closes the channels and a new open gets a new `main` in the unit, and that a pause closes the channel with `The husk paused.` and the windows are back after the wake.

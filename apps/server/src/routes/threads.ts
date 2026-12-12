@@ -1,4 +1,7 @@
-import type { AgentEvent } from "@holographic-donkey/protocol";
+import {
+  type AgentEvent,
+  ModelChoiceSchema,
+} from "@holographic-donkey/protocol";
 import { z } from "zod";
 import { toUser } from "../auth/sessions.ts";
 import type { LifecycleSettings } from "../config.ts";
@@ -16,6 +19,7 @@ import { lastUsed } from "../husks.ts";
 import type { Services } from "../services.ts";
 import { turnViews } from "../turns.ts";
 import { USERNAME } from "./auth.ts";
+import { defaultModel } from "./me.ts";
 import { ownedProject } from "./projects.ts";
 
 /** The thread if the user is a member; otherwise 404, as for a missing one. */
@@ -327,10 +331,16 @@ export function threadRoutes(s: Services): Route[] {
           z.object({
             turnId: z.uuid(),
             text: z.string().min(1).max(100_000),
+            model: ModelChoiceSchema.nullable().optional(),
           }),
         );
         const me = user(ctx);
         const thread = await memberThread(s.db, me.id, ctx.params.id as string);
+        // Without a model, the turn uses the sender's default.
+        const model =
+          input.model === undefined
+            ? await defaultModel(s.db, me.id)
+            : input.model;
         const credential = await s.db.query(
           "SELECT 1 FROM anthropic_credentials WHERE user_id = $1",
           [me.id],
@@ -346,6 +356,7 @@ export function threadRoutes(s: Services): Route[] {
           me.id,
           input.turnId,
           input.text,
+          model,
         );
         return json({ turn }, 202);
       },

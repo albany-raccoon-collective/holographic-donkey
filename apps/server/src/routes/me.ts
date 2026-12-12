@@ -1,3 +1,7 @@
+import {
+  type ModelChoice,
+  ModelChoiceSchema,
+} from "@holographic-donkey/protocol";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
 import { z } from "zod";
 import {
@@ -6,7 +10,7 @@ import {
   verifyPassword,
 } from "../auth/passwords.ts";
 import { RateLimiter } from "../auth/rate-limit.ts";
-import { one } from "../db.ts";
+import { type Db, one } from "../db.ts";
 import {
   type AuthedCtx,
   body,
@@ -368,6 +372,29 @@ export function meRoutes(s: Services): Route[] {
     },
     {
       method: "GET",
+      pattern: "/api/me/default-model",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({ defaultModel: await defaultModel(s.db, authed(ctx).user.id) }),
+    },
+    {
+      method: "PUT",
+      pattern: "/api/me/default-model",
+      access: ["active"],
+      handler: async (ctx) => {
+        const input = await body(
+          ctx,
+          z.object({ defaultModel: ModelChoiceSchema.nullable() }),
+        );
+        await s.db.query("UPDATE users SET default_model = $2 WHERE id = $1", [
+          authed(ctx).user.id,
+          input.defaultModel,
+        ]);
+        return json({ defaultModel: input.defaultModel });
+      },
+    },
+    {
+      method: "GET",
       pattern: "/api/me/usage",
       access: ["active"],
       handler: async (ctx) => {
@@ -395,6 +422,19 @@ export function meRoutes(s: Services): Route[] {
       },
     },
   ];
+}
+
+/** The user's default model: null means Claude Code's own default. */
+export async function defaultModel(
+  db: Db,
+  userId: string,
+): Promise<ModelChoice | null> {
+  const row = await one<{ default_model: ModelChoice | null }>(
+    db,
+    "SELECT default_model FROM users WHERE id = $1",
+    [userId],
+  );
+  return row?.default_model ?? null;
 }
 
 async function credentialInfo(s: Services, userId: string) {

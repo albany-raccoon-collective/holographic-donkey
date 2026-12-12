@@ -14,15 +14,15 @@ import {
 export const REPO_DIR = "/workspace/repo";
 export const SERVICES_FILE = ".amp/services.yaml";
 /** The largest file the reader accepts. */
-export const MAX_FILE_BYTES = 64 * 1024;
+const MAX_FILE_BYTES = 64 * 1024;
 /** The most services a file may declare. */
-export const MAX_SERVICES = 50;
+const MAX_SERVICES = 50;
 /** The longest `configError` that `ServicesReportSchema` accepts. */
 export const MAX_CONFIG_ERROR = 2000;
 /** The longest portal title that `ServicesReportSchema` accepts. */
 const MAX_TITLE = 200;
 /** Names that Amp manages, so a service's `env` cannot set them. */
-export const AMP_ENV_NAMES = ["PORT", "PUBLIC_URL", "AMP_THREAD_ID"];
+const AMP_ENV_NAMES = ["PORT", "PUBLIC_URL", "AMP_THREAD_ID"];
 
 const SERVICE_KEYS = new Set([
   "command",

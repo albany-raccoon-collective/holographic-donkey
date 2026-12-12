@@ -49,6 +49,22 @@ export interface HuskTerminal extends HuskProcess {
   readonly lastPauseMs: number;
 }
 
+/** The message of a thrown value, for a log line or an error. */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The last `max` characters of a trimmed text, for a log line or an error. */
+export function tailText(text: string, max: number): string {
+  const trimmed = text.trim();
+  return trimmed.length > max ? `...${trimmed.slice(-max)}` : trimmed;
+}
+
+/** Why a command failed: its stderr, or its exit code if stderr is empty. */
+export function outputError(output: ExecOutput): string {
+  return output.stderr.trim() || `exit code ${output.exitCode}`;
+}
+
 /** A job that fails with one of the contract's error codes. */
 export class JobFailure extends Error {
   constructor(

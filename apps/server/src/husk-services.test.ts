@@ -140,6 +140,45 @@ test("a non-member gets 404 on GET", async () => {
   expect((await get(carol, "no-such-thread")).status).toBe(404);
 });
 
+test("a replaced husk's report leaves the thread, and its later reports are ignored", async () => {
+  const { alice, host1, threadId } = await setup();
+  host1.agent.reportServices(HUSK, servicesReportExamples.everyState);
+  await until(() => h.app.services.huskServices.latest(HUSK) !== undefined);
+  const stream = await openStream(alice, threadId);
+  await until(() => stream.services().length === 1);
+  expect(stream.services()[0]?.services).not.toBeNull();
+
+  await h.app.services.turns.huskState("host-1", {
+    type: "husk.state",
+    huskId: HUSK,
+    state: "failed",
+    at: new Date(h.clock.t).toISOString(),
+    reason: "test",
+  });
+  await until(() => stream.services().length === 2);
+  expect(stream.services()[1]?.services).toBeNull();
+  h.advance(1000);
+  await h.db.query(
+    "INSERT INTO husks (id, thread_id, host_id, state, created_at) VALUES ('husk-svc-2', 't', 'host-1', 'running', $1)",
+    [new Date(h.clock.t)],
+  );
+
+  // A late report from the failed husk reaches neither the stream nor GET.
+  host1.agent.reportServices(HUSK, servicesReportExamples.none);
+  await Bun.sleep(100);
+  expect(stream.services()).toHaveLength(2);
+  expect(h.app.services.huskServices.latest(HUSK)).toBeUndefined();
+  expect((await get(alice, threadId)).body).toEqual({ services: null });
+
+  // The new husk's report shows on both.
+  host1.agent.reportServices("husk-svc-2", servicesReportExamples.configError);
+  await until(() => stream.services().length === 3);
+  const view = (await get(alice, threadId)).body.services;
+  expect(view.configError).toBe(servicesReportExamples.configError.configError);
+  expect(stream.services()[2]?.services).toEqual(view);
+  stream.ws.close();
+});
+
 test("a deleted husk's report is forgotten", async () => {
   const { alice, host1, threadId } = await setup();
   host1.agent.reportServices(HUSK, servicesReportExamples.everyState);

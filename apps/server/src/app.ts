@@ -181,7 +181,7 @@ export function createApp(deps: AppDeps): App {
     now,
   });
   const huskServices = new HuskServices({ db, events, now });
-  turns.onHuskDeleted = (huskId) => huskServices.forget(huskId);
+  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
   const services: Services = {
     ...partial,
     turns,

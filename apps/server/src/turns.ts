@@ -157,8 +157,8 @@ export class Turns {
   private readonly intervals = new Set<ReturnType<typeof setInterval>>();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
-  /** Called when a husk becomes `deleted`. */
-  onHuskDeleted?: (huskId: string) => void;
+  /** Called when a husk becomes `deleted` or `failed`. */
+  onHuskGone?: (huskId: string) => void;
 
   constructor(private readonly deps: TurnsDeps) {
     this.husks = new Husks({
@@ -355,7 +355,9 @@ export class Turns {
     );
     if (!row) return;
     const threadId = row.thread_id as string;
-    if (report.state === "deleted") this.onHuskDeleted?.(report.huskId);
+    if (report.state === "deleted" || report.state === "failed") {
+      this.onHuskGone?.(report.huskId);
+    }
     // A husk that is gone, failed, or stopped has no running turn. A
     // stopped husk's runner reports the same outcome when it restarts.
     const reason =
@@ -912,6 +914,7 @@ export class Turns {
         "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
         [huskId, result.error.message],
       );
+      this.onHuskGone?.(huskId);
       this.onThreadChanged?.(threadId);
       return fail(`The husk did not start: ${result.error.message}`);
     }

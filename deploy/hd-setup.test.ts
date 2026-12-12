@@ -238,20 +238,24 @@ test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
   expect(warn("")).toBe(false);
 });
 
-// Runs backup_limit_ok and ensure_backup_limit as install does, on a stub
-// host-agent.env, with in_host running the command here and recording each
-// restart of hd-host-agent.
-function backupLimit(flag: string) {
+// Runs backup_limit_ok, ensure_backup_limit, and restart_host_agent as
+// install does, on a stub host-agent.env, with in_host running the command
+// here and recording each restart of hd-host-agent. With newToken, the token
+// step of a first install has asked for a restart.
+function backupLimit(flag: string, newToken = false) {
   const body = `
 set -euo pipefail
 . ${hdSetup}
 host_env=${dir}/host-agent.env
 in_host() {
-  if [[ $1 == systemctl ]]; then echo "$*" >>${dir}/restarts; else "$@"; fi
+  if [[ $1 == systemctl ]]; then
+    if [[ $2 == restart ]]; then echo "$*" >>${dir}/restarts; fi
+  else "$@"; fi
 }
-changes=0 backup_limit_mib='${flag}'
+changes=0 backup_limit_mib='${flag}' restart_agent=${newToken ? 1 : 0}
 backup_limit_ok
 ensure_backup_limit
+restart_host_agent
 summary
 `;
   const r = Bun.spawnSync(["bash", "-c", body], {
@@ -278,9 +282,8 @@ test("--backup-limit-mib writes HD_BACKUP_LIMIT_MIB and restarts the host agent,
   writeFileSync(join(dir, "host-agent.env"), ENV);
   const first = backupLimit("250");
   expect(first.code).toBe(0);
-  expect(first.out).toContain(
-    "hd-host: HD_BACKUP_LIMIT_MIB=250, restarted hd-host-agent",
-  );
+  expect(first.out).toContain("hd-host: HD_BACKUP_LIMIT_MIB=250\n");
+  expect(first.out).toContain("restarted hd-host-agent");
   const env = readFileSync(join(dir, "host-agent.env"), "utf8");
   expect(env).toBe(ENV.replace("=100", "=250"));
   expect(restarts()).toBe("systemctl restart hd-host-agent\n");
@@ -304,6 +307,21 @@ test("--backup-limit-mib adds the setting to a host-agent.env from before the se
   expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(
     "HD_HOST_ID=chocolate\nHD_BACKUP_LIMIT_MIB=1\n",
   );
+});
+
+test("--backup-limit-mib adds the setting on a new line when host-agent.env has no final newline", () => {
+  writeFileSync(join(dir, "host-agent.env"), "HD_HOST_ID=chocolate");
+  expect(backupLimit("7").code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(
+    "HD_HOST_ID=chocolate\nHD_BACKUP_LIMIT_MIB=7\n",
+  );
+});
+
+test("a first install with --backup-limit-mib restarts the host agent one time", () => {
+  writeFileSync(join(dir, "host-agent.env"), ENV);
+  const r = backupLimit("250", true);
+  expect(r.code).toBe(0);
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
 });
 
 test("--backup-limit-mib refuses 0, 1025, and a value that is not a number, and changes nothing", () => {
@@ -626,6 +644,57 @@ test("when the installed commit is older than portals, install stops before it c
   expect(readFileSync(join(dir, "devices"), "utf8")).toBe("");
   expect(existsSync(join(dir, "units/hd-portal-mdns.service"))).toBe(false);
 });
+
+test.each(["install", "add-host"])(
+  "%s checks --backup-limit-mib before its first change",
+  (command) => {
+    // Room for the husk limits, so only the flag can stop the run.
+    writeFileSync(join(dir, "meminfo"), `MemAvailable: ${24 * 1048576} kB\n`);
+    const r = hostSteps(
+      `meminfo=${dir}/meminfo; main ${command} --yes --backup-limit-mib 0`,
+    );
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      "--backup-limit-mib must be a whole number from 1 to 1024, not '0'. Nothing was changed.",
+    );
+    expect(recorded()).toBe("");
+  },
+);
+
+test("update refuses --backup-limit-mib and changes nothing", () => {
+  const r = hostSteps(
+    "save_setting ROLE control; main update --backup-limit-mib 5",
+  );
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(
+    "update does not take --backup-limit-mib. Give it to install or add-host. Nothing was changed.",
+  );
+  expect(recorded()).toBe("set ROLE=control\n");
+  expect(log()).toBe("");
+});
+
+test.each([
+  ["hd.example.lan", "husks.example.lan", false],
+  ["hd.example.lan", "example.lan", false],
+  ["a.hd.example.lan", "p.example.lan", false],
+  ["hd.example.lan", "husks.example-portals.lan", true],
+  ["hd.example.lan", "example.lan.other", true],
+  ["hd-chocolate.local", "husks.example.lan", true],
+])(
+  "with the web host %p, the portal domain %p is accepted: %p",
+  (webHost, domain, ok) => {
+    const r = hostSteps(
+      `web_host=${webHost} portal_domain=${domain}; portal_settings local`,
+    );
+    expect(r.code).toBe(ok ? 0 : 1);
+    if (!ok) {
+      expect(r.out).toContain(
+        `the portal domain ${domain} and the web host ${webHost} are both in example.lan.`,
+      );
+      expect(recorded()).not.toContain("PORTAL_DOMAIN");
+    }
+  },
+);
 
 test("when hd-server does not answer after the restart, install puts the old PORTAL_DOMAIN back, restarts it again, and fails", () => {
   oldInstall();

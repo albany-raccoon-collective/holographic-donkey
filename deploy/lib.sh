@@ -30,12 +30,21 @@ portal_domain_ok() {
   [[ $1 == local || $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
 }
 
+# The mode of PORTAL_DOMAIN $1: off, mdns, or dns.
+portal_mode() {
+  case "$1" in
+  "$PORTALS_OFF") echo off ;;
+  local) echo mdns ;;
+  *) echo dns ;;
+  esac
+}
+
 # The Caddy site for the portals of PORTAL_DOMAIN $1, or nothing if portals
 # are off.
 portal_site() {
-  case "$1" in
-  "$PORTALS_OFF") ;;
-  local)
+  case "$(portal_mode "$1")" in
+  off) ;;
+  mdns)
     # A certificate for each portal name, when its first request comes. The
     # global on_demand_tls option asks the server first.
     printf '%s\n' \
@@ -47,7 +56,7 @@ portal_site() {
       "	reverse_proxy $PORTAL_LISTEN" \
       '}'
     ;;
-  *)
+  dns)
     printf '%s\n' \
       '# The portals, in DNS mode: one wildcard certificate.' \
       "*.$1 {" \
@@ -90,7 +99,10 @@ apply_portals() {
   fi
   caddy=$(render_caddyfile "$deploy/Caddyfile" "$web_host" "$domain")
   if [[ $(cat "$caddyfile" 2>/dev/null || true) != "$caddy" ]]; then
-    printf '%s\n' "$caddy" >"$caddyfile"
+    # A new file and mv, so a kill never leaves a partial Caddyfile.
+    printf '%s\n' "$caddy" >"$caddyfile.new"
+    chmod 0644 "$caddyfile.new"
+    mv "$caddyfile.new" "$caddyfile"
     echo "changed: Caddyfile with the portals of $domain"
   fi
 }
@@ -105,6 +117,8 @@ env_set() {
     if grep -q "^${kv%%=*}=" "$file"; then
       sed -i "s|^${kv%%=*}=.*|$kv|" "$file"
     else
+      # After a manual edit, the file can have no final newline.
+      if [[ -s $file && -n $(tail -c 1 "$file") ]]; then printf '\n' >>"$file"; fi
       printf '%s\n' "$kv" >>"$file"
     fi
     changed=0

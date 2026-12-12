@@ -186,6 +186,14 @@ export const HUSK_PAUSED_REASON = "The husk paused.";
 /** The reason a host agent gives when it closes a husk's channel before a `stop`. */
 export const HUSK_STOPPED_REASON = "The husk stopped.";
 
+/**
+ * A model that a sender can choose for a turn: a Claude Code `--model` alias,
+ * which Claude Code resolves to the newest model of that family. The server
+ * and the web UI accept only these values too.
+ */
+export const ModelChoiceSchema = z.enum(["opus", "sonnet", "haiku"]);
+export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
+
 /** Starts a turn, unless the runner has already seen `turnId`. */
 export const TurnStartSchema = z.strictObject({
   type: z.literal("turn.start"),
@@ -195,6 +203,8 @@ export const TurnStartSchema = z.strictObject({
   text: z.string().min(1),
   /** The Claude Code session to `--resume`, or null for a thread's first turn. */
   resumeSessionId: z.string().min(1).nullable(),
+  /** The model the sender chose, or null for Claude Code's own default. */
+  model: ModelChoiceSchema.nullable(),
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
 

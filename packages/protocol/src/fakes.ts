@@ -4,6 +4,7 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   type ClaudeCodeEvent,
+  type ModelChoice,
   type TurnEnded,
   type TurnOutcome,
   type TurnStart,
@@ -903,6 +904,8 @@ export interface FakeAgentRunnerOptions {
 export class FakeAgentRunner {
   /** How many times each turn ID started a Claude Code process. */
   readonly starts = new Map<string, number>();
+  /** The `model` of each turn ID's `turn.start`, as the runner started it. */
+  readonly models = new Map<string, ModelChoice | null>();
   /** Turns whose Claude Code process is running. */
   readonly running = new Set<string>();
   /** `turn.ended` messages not yet acked, oldest first. */
@@ -947,6 +950,7 @@ export class FakeAgentRunner {
         if (ended) this.send(ended);
         if (this.starts.has(message.turnId)) return;
         this.starts.set(message.turnId, 1);
+        this.models.set(message.turnId, message.model);
         this.running.add(message.turnId);
         this.send({
           type: "turn.started",

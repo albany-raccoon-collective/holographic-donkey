@@ -32,6 +32,20 @@ import { type Candidate, type Need, pickHost, reserve } from "./scheduler.ts";
 export const HEARTBEAT_INTERVAL_MS = 10_000;
 /** The most `portal` channels open to one husk at a time. */
 export const MAX_PORTAL_CHANNELS = 32;
+/** The most opens that wait for a portal slot of one husk. */
+const MAX_PORTAL_WAITERS = 256;
+/** An open that waits this long for a portal slot fails. */
+const PORTAL_WAIT_MS = 30_000;
+
+/** A portal open failed because the husk has no free portal slot in time. */
+export class PortalBusyError extends Error {
+  override name = "PortalBusyError";
+}
+
+interface PortalWaiter {
+  grant(): void;
+  fail(error: Error): void;
+}
 /** Three missed heartbeats mean the connection is dead. */
 const MISSED_HEARTBEATS = 3;
 
@@ -79,7 +93,7 @@ export class HostHub {
   /** Open portal channels of each husk, and the opens that wait for a slot. */
   private readonly portalSlots = new Map<
     string,
-    { open: number; waiting: (() => void)[] }
+    { open: number; waiting: PortalWaiter[] }
   >();
   /** The husk of each open portal channel. */
   private readonly portalChannels = new Map<StreamChannel, string>();
@@ -181,14 +195,16 @@ export class HostHub {
 
   /**
    * Opens a `portal` channel to a TCP port in a husk. Each husk has at most
-   * MAX_PORTAL_CHANNELS open; above that, the open waits for a free one. The
-   * channel credits the host only when its reader calls `credit`. Rejects if
-   * the host is not connected.
+   * MAX_PORTAL_CHANNELS open; above that, the open waits for a free one, for
+   * at most PORTAL_WAIT_MS. An abort of `signal` takes the open out of the
+   * queue. The channel credits the host only when its reader calls `credit`.
+   * Rejects if the host is not connected, or with PortalBusyError.
    */
   async openPortal(
     hostId: string,
     huskId: string,
     port: number,
+    signal?: AbortSignal,
   ): Promise<StreamChannel> {
     let slots = this.portalSlots.get(huskId);
     if (!slots) {
@@ -196,10 +212,42 @@ export class HostHub {
       this.portalSlots.set(huskId, slots);
     }
     if (slots.open >= MAX_PORTAL_CHANNELS) {
+      if (slots.waiting.length >= MAX_PORTAL_WAITERS) {
+        throw new PortalBusyError("too many portal connections wait");
+      }
       const queue = slots.waiting;
-      await new Promise<void>((resolve) => queue.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const leave = (error: Error) => {
+          const at = queue.indexOf(waiter);
+          if (at >= 0) queue.splice(at, 1);
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", aborted);
+          reject(error);
+        };
+        const waiter: PortalWaiter = {
+          grant: () => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", aborted);
+            resolve();
+          },
+          fail: leave,
+        };
+        const aborted = () => leave(new Error("the portal open was aborted"));
+        const timer = setTimeout(
+          () => leave(new PortalBusyError("no portal slot came free in time")),
+          PORTAL_WAIT_MS,
+        );
+        if (signal?.aborted) return aborted();
+        signal?.addEventListener("abort", aborted, { once: true });
+        queue.push(waiter);
+      });
     } else {
       slots.open++;
+    }
+    // An abort while the slot was given: give the slot back.
+    if (signal?.aborted) {
+      this.freePortalSlot(huskId);
+      throw new Error("the portal open was aborted");
     }
     try {
       const channel = this.openChannel(
@@ -213,6 +261,11 @@ export class HostHub {
       this.freePortalSlot(huskId);
       throw error;
     }
+  }
+
+  /** Whether a new portal open of the husk would wait for a slot. */
+  portalSlotsFull(huskId: string): boolean {
+    return (this.portalSlots.get(huskId)?.open ?? 0) >= MAX_PORTAL_CHANNELS;
   }
 
   private openChannel(
@@ -256,7 +309,7 @@ export class HostHub {
     if (!slots) return;
     const next = slots.waiting.shift();
     if (next) {
-      next();
+      next.grant();
       return;
     }
     slots.open--;

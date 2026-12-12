@@ -58,10 +58,13 @@ export class MemoryKv implements Kv {
     return entry.value;
   }
 
+  /** Reads and deletes with no await between, so it is atomic, as GETDEL is. */
   async take(key: string): Promise<string | null> {
-    const value = await this.get(key);
+    const entry = this.values.get(key);
     this.values.delete(key);
-    return value;
+    if (!entry) return null;
+    if (entry.until !== undefined && entry.until <= this.now()) return null;
+    return entry.value;
   }
 
   async set(key: string, value: string, ttlSeconds?: number): Promise<void> {

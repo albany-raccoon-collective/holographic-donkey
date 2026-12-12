@@ -29,7 +29,7 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 | `PORTAL_DOMAIN` | `local` for mDNS mode, where each portal is `<thread id>-p<port>.local`. Any other value is DNS mode, such as `husks.example-portals.lan`, with a wildcard DNS record. In DNS mode, the server refuses to start if the domain shares a registrable domain with `WEB_ORIGIN`. |
 | `PORTAL_LISTEN`, `INTERNAL_LISTEN` | See [Four listeners](#four-listeners). |
 | `DATABASE_URL` | Postgres. |
-| `REDIS_URL` | Redis, for the job queue and login rate limits. |
+| `REDIS_URL` | Redis, for the job queue, login rate limits, and the one-time portal login codes (60 seconds each). |
 | `CREDENTIAL_KEY_FILE` | The key that encrypts credentials, GitHub tokens, and secrets for husks at rest. Make it with `hd key create`. Keep it out of Postgres and its backups. |
 | `TRUST_PROXY` | `1` to take the client IP from the last `X-Forwarded-For` entry. Set it only behind Caddy. |
 | `HUSK_TEMPLATE` | The base VM a host copies for a new husk when the project has no setup template, because its newest template build failed. |

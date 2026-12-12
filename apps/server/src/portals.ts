@@ -16,7 +16,7 @@ import {
   parseCookies,
   type Route,
 } from "./http.ts";
-import type { HostHub } from "./hub.ts";
+import { type HostHub, MAX_PORTAL_CHANNELS, PortalBusyError } from "./hub.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { memberThread } from "./routes/threads.ts";
@@ -148,31 +148,36 @@ function responseHeaders(
  * free for IDLE_CHANNEL_MS closes its channel.
  */
 class ChannelSocket extends Duplex {
+  /** True while a keep-alive socket waits for its next request. */
+  idle = false;
   private channel?: StreamChannel;
+  private readonly abort = new AbortController();
   private owed = 0;
   private readonly writes: {
     chunk: Uint8Array;
     callback: (error?: Error | null) => void;
   }[] = [];
   private drained?: (error?: Error) => void;
-  private idle?: ReturnType<typeof setTimeout>;
+  private idleTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(open: Promise<StreamChannel>) {
+  constructor(open: (signal: AbortSignal) => Promise<StreamChannel>) {
     super({ allowHalfOpen: false });
-    open.then(
+    open(this.abort.signal).then(
       (channel) => this.attach(channel),
       (error: Error) => this.destroy(error),
     );
     // node:http emits `free` when a keep-alive request ends.
     this.on("free", () => {
-      clearTimeout(this.idle);
-      this.idle = setTimeout(() => this.destroy(), IDLE_CHANNEL_MS);
+      this.idle = true;
+      clearTimeout(this.idleTimer);
+      this.idleTimer = setTimeout(() => this.destroy(), IDLE_CHANNEL_MS);
     });
   }
 
   /** A request starts on this socket. */
   busy(): void {
-    clearTimeout(this.idle);
+    this.idle = false;
+    clearTimeout(this.idleTimer);
   }
 
   private attach(channel: StreamChannel): void {
@@ -238,7 +243,9 @@ class ChannelSocket extends Duplex {
     error: Error | null,
     callback: (error?: Error | null) => void,
   ): void {
-    clearTimeout(this.idle);
+    clearTimeout(this.idleTimer);
+    // An open that still waits for a portal slot leaves the queue.
+    this.abort.abort();
     this.channel?.close();
     for (const write of this.writes.splice(0)) {
       write.callback(new Error("the portal socket closed"));
@@ -268,7 +275,13 @@ export class Portals {
   /** The portal listener. A `node:http` server, for raw WebSocket upgrades. */
   readonly server: http.Server;
   private readonly domain: string;
-  private readonly agents = new Map<string, http.Agent>();
+  /** One keep-alive agent per husk and port, while it has a socket. */
+  private readonly agents = new Map<
+    string,
+    { agent: http.Agent; sockets: number }
+  >();
+  /** The open portal sockets of each husk. */
+  private readonly sockets = new Map<string, Set<ChannelSocket>>();
   /** Husk starts that portal page loads sent, by thread. */
   private readonly starts = new Map<string, Promise<StartOutcome>>();
 
@@ -484,7 +497,7 @@ export class Portals {
   };
 
   close(): void {
-    for (const agent of this.agents.values()) agent.destroy();
+    for (const { agent } of this.agents.values()) agent.destroy();
     this.agents.clear();
     this.server.close();
     this.server.closeAllConnections();
@@ -626,8 +639,9 @@ export class Portals {
       );
       up.pipe(res);
     });
-    proxyReq.on("error", () => {
+    proxyReq.on("error", (error) => {
       if (res.headersSent) res.destroy();
+      else if (error instanceof PortalBusyError) sendPage(res, BUSY_PAGE);
       else sendPage(res, this.noServer(target));
     });
     res.on("close", () => {
@@ -697,7 +711,7 @@ export class Portals {
       ],
     );
     res.writeHead(302, {
-      location: `https://${target.host}${safePath(url.searchParams.get("path"))}`,
+      location: portalUrl(target.host, url.searchParams.get("path")),
       "set-cookie": hostCookie(PORTAL_COOKIE, token),
       "cache-control": "no-store",
       "referrer-policy": "no-referrer",
@@ -771,18 +785,72 @@ export class Portals {
     return startPage(outcome);
   }
 
+  /**
+   * The keep-alive agent of a husk and port. It opens at most
+   * MAX_PORTAL_CHANNELS sockets, so a request above that waits for a socket
+   * that a finished request frees. The map forgets an agent when its last
+   * socket closes, as when the husk or the portal goes away.
+   */
   private agentFor(hostId: string, huskId: string, port: number): http.Agent {
     const key = `${hostId}/${huskId}/${port}`;
-    let agent = this.agents.get(key);
-    if (!agent) {
-      agent = new http.Agent({ keepAlive: true });
-      (
-        agent as unknown as { createConnection: () => Duplex }
-      ).createConnection = () =>
-        new ChannelSocket(this.deps.hub.openPortal(hostId, huskId, port));
-      this.agents.set(key, agent);
+    const found = this.agents.get(key);
+    if (found) return found.agent;
+    const entry = {
+      agent: new http.Agent({
+        keepAlive: true,
+        maxSockets: MAX_PORTAL_CHANNELS,
+      }),
+      sockets: 0,
+    };
+    (
+      entry.agent as unknown as { createConnection: () => Duplex }
+    ).createConnection = () => {
+      const socket = this.connect(hostId, huskId, port);
+      entry.sockets++;
+      socket.on("close", () => {
+        entry.sockets--;
+        if (entry.sockets === 0 && this.agents.get(key) === entry) {
+          this.agents.delete(key);
+          entry.agent.destroy();
+        }
+      });
+      return socket;
+    };
+    this.agents.set(key, entry);
+    return entry.agent;
+  }
+
+  /**
+   * A new portal socket. If the husk has no free portal slot, an idle
+   * keep-alive socket of the husk (of any port) closes first, so the open
+   * does not wait for its idle timer.
+   */
+  private connect(hostId: string, huskId: string, port: number): ChannelSocket {
+    let set = this.sockets.get(huskId);
+    if (this.deps.hub.portalSlotsFull(huskId)) {
+      for (const other of set ?? []) {
+        if (other.idle) {
+          other.destroy();
+          break;
+        }
+      }
     }
-    return agent;
+    const socket = new ChannelSocket((signal) =>
+      this.deps.hub.openPortal(hostId, huskId, port, signal),
+    );
+    if (!set) {
+      set = new Set();
+      this.sockets.set(huskId, set);
+    }
+    const sockets = set;
+    sockets.add(socket);
+    socket.on("close", () => {
+      sockets.delete(socket);
+      if (sockets.size === 0 && this.sockets.get(huskId) === sockets) {
+        this.sockets.delete(huskId);
+      }
+    });
+    return socket;
   }
 
   /**
@@ -841,9 +909,7 @@ export class Portals {
     if (!userId) return refuse(401, "Load the portal page first to log in.");
     const husk = await this.ready(target, userId, false);
     if ("status" in husk) return refuse(husk.status, husk.text);
-    const channel = new ChannelSocket(
-      this.deps.hub.openPortal(husk.hostId, husk.huskId, target.port),
-    );
+    const channel = this.connect(husk.hostId, husk.huskId, target.port);
     const headers = this.forwardHeaders(req, target);
     headers.connection = "Upgrade";
     if (req.headers.upgrade) headers.upgrade = req.headers.upgrade;
@@ -885,6 +951,21 @@ export class Portals {
     socket.on("close", () => proxyReq.destroy());
     proxyReq.end();
   }
+}
+
+const BUSY_PAGE: Page = {
+  status: 503,
+  title: "The husk is busy",
+  text: "Too many connections to this husk are open. Load the page again soon.",
+};
+
+/**
+ * The URL of a safe path on a portal host, with percent-encoding, so that a
+ * character outside Latin-1 cannot break the Location header.
+ */
+export function portalUrl(host: string, path: string | null): string {
+  const url = new URL(safePath(path), `https://${host}`);
+  return url.host === host ? url.href : `https://${host}/`;
 }
 
 function redirect(location: string): Response {

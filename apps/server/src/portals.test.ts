@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import http from "node:http";
 import net from "node:net";
-import type { Job } from "@holographic-donkey/protocol";
+import type { Capacity, Job, JobError } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
 import {
   type ActiveUser,
@@ -54,7 +54,9 @@ async function startHuskServer(seen: Seen[]): Promise<number> {
       "__Host-hd_portal=from-husk; Path=/; Secure",
       "app=2; Path=/",
     ]);
-    res.end(`hello ${req.url}`);
+    // A slow page keeps its connection busy for a while.
+    const delay = req.url?.startsWith("/slow") ? 200 : 0;
+    setTimeout(() => res.end(`hello ${req.url}`), delay);
   });
   server.on("upgrade", (req, socket) => {
     seen.push({ url: req.url ?? "", headers: req.headers });
@@ -75,6 +77,10 @@ async function setup(
     hostAutoComplete?: boolean;
     /** When false, turns run until `finishTurns()`. */
     runnerAutoComplete?: boolean;
+    /** When false, the project has no ready template. Default true. */
+    template?: boolean;
+    capacity?: () => Capacity;
+    fail?: (job: Job) => JobError | undefined;
   } = {},
 ) {
   h = await startServer({ lifecycle: options.lifecycle });
@@ -106,9 +112,10 @@ async function setup(
     runner: { autoComplete: options.runnerAutoComplete },
     host: {
       autoComplete: options.hostAutoComplete,
+      capacity: options.capacity,
       fail: (job) => {
         jobs.push(job);
-        return undefined;
+        return options.fail?.(job);
       },
       onStream: (open, channel) => {
         if (open.kind === "agent-events") {
@@ -132,14 +139,24 @@ async function setup(
       },
     },
   });
-  await readyTemplate(h, project.body.project.id, "host-1");
+  if (options.template !== false) {
+    await readyTemplate(h, project.body.project.id, "host-1");
+  }
   const newThread = async () => {
     const reply = await alice.client.req("POST", "/api/threads", {
       projectId: project.body.project.id,
     });
     return reply.body.thread.id as string;
   };
-  return { alice, newThread, jobs, portalOpens, seen, agent: connected };
+  return {
+    alice,
+    newThread,
+    jobs,
+    portalOpens,
+    seen,
+    agent: connected,
+    projectRepo: REPO,
+  };
 }
 
 const hostOf = (threadId: string, port: number) =>
@@ -409,6 +426,17 @@ test("a code works one time, for 60 seconds, for its host and its session only, 
     expect((await exchange(next)).headers.location).toBe(`https://${host}/`);
   }
 
+  // A character outside Latin-1 in the path is encoded, not a 500.
+  const wide = (await authorize(alice, host, "/\u2028x")).next as URL;
+  const encoded = await exchange(wide);
+  expect(encoded.status).toBe(302);
+  expect(encoded.headers.location).toBe(`https://${host}/%E2%80%A8x`);
+
+  // Two exchanges of one code at the same time: only one works.
+  const raced = (await authorize(alice, host)).next as URL;
+  const both = await Promise.all([exchange(raced), exchange(raced)]);
+  expect(both.map((r) => r.status).sort()).toEqual([302, 400]);
+
   // A code made for a session that then logs out does not work, even while
   // the same user has another live session.
   const other = new Client(h);
@@ -651,4 +679,178 @@ test("/tls-ask and /portal-names answer only for registered portals, and only on
   await alice.client.req("DELETE", `/api/threads/${threadId}`);
   expect(await ask(host)).toBe(404);
   expect(await (await fetch(`${h.internalBase}/portal-names`)).text()).toBe("");
+});
+
+test("33 requests at the same time reuse the 32 channels of a husk, and an idle channel closes for another port", async () => {
+  const { alice, newThread, portalOpens } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  await register(alice, threadId, 3001);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  const started = Date.now();
+  const replies = await Promise.all(
+    Array.from({ length: 33 }, (_, i) => portal(`/slow${i}`, { host, cookie })),
+  );
+  expect(replies.map((r) => r.status)).toEqual(Array(33).fill(200));
+  // Without reuse, the 33rd waits 30 seconds for an idle channel to close.
+  expect(Date.now() - started).toBeLessThan(3_000);
+  expect(portalOpens.length).toBe(32);
+
+  // 32 idle channels of port 3000 hold every slot. Port 3001 still opens.
+  const other = hostOf(threadId, 3001);
+  const otherCookie = await login(alice, other, "/");
+  const opened = Date.now();
+  expect((await portal("/", { host: other, cookie: otherCookie })).status).toBe(
+    200,
+  );
+  expect(Date.now() - opened).toBeLessThan(3_000);
+  expect(portalOpens.filter((port) => port === 3001)).toHaveLength(1);
+}, 30_000);
+
+test("an open that waits for a portal slot leaves the queue when its request goes away", async () => {
+  const { alice, newThread, portalOpens } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  const husk = await huskOf(threadId);
+  const hub = h.app.services.hub;
+  const open = () => hub.openPortal("host-1", husk?.id as string, 3000);
+  const channels = await Promise.all(Array.from({ length: 32 }, open));
+  const abort = new AbortController();
+  const waiting = hub.openPortal(
+    "host-1",
+    husk?.id as string,
+    3000,
+    abort.signal,
+  );
+  abort.abort();
+  await expect(waiting).rejects.toThrow("aborted");
+  (channels[0] as { close(): void }).close();
+  await Bun.sleep(50);
+  expect(portalOpens).toHaveLength(32);
+  // The freed slot is free: the next open does not wait.
+  await open();
+  await until(() => portalOpens.length === 33);
+  for (const channel of channels) channel.close();
+});
+
+test("after a portal delete or a thread delete, a portal request does not reach the husk", async () => {
+  const { alice, newThread, seen } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  await register(alice, threadId, 3001);
+  const first = hostOf(threadId, 3000);
+  const second = hostOf(threadId, 3001);
+  const firstCookie = await login(alice, first, "/");
+  const secondCookie = await login(alice, second, "/");
+  expect((await portal("/", { host: first, cookie: firstCookie })).status).toBe(
+    200,
+  );
+  const before = seen.length;
+  await alice.client.req("DELETE", `/api/threads/${threadId}/portals/3000`);
+  expect((await portal("/", { host: first, cookie: firstCookie })).status).toBe(
+    302,
+  );
+  expect((await authorize(alice, first)).status).toBe(404);
+  expect(seen.length).toBe(before);
+
+  expect(
+    (await portal("/", { host: second, cookie: secondCookie })).status,
+  ).toBe(200);
+  const afterSecond = seen.length;
+  await alice.client.req("DELETE", `/api/threads/${threadId}`);
+  expect(
+    (await portal("/", { host: second, cookie: secondCookie })).status,
+  ).toBe(302);
+  expect((await authorize(alice, second)).status).toBe(404);
+  expect(seen.length).toBe(afterSecond);
+});
+
+test("the start page says why it waits: the template builds, or no host has room; a failed start says why", async () => {
+  // No ready template: the start waits for the build.
+  {
+    const { alice, newThread, jobs } = await setup({
+      template: false,
+      hostAutoComplete: false,
+    });
+    const threadId = await newThread();
+    await register(alice, threadId, 3000);
+    const host = hostOf(threadId, 3000);
+    const page = await portal("/", { host, cookie: await login(alice, host) });
+    expect(page.status).toBe(503);
+    expect(page.body).toContain("setup template builds");
+    expect(jobs.filter((job) => job.kind === "spawn")).toHaveLength(0);
+    await h.close();
+    huskServer?.close();
+  }
+  // No host has room.
+  {
+    const { alice, newThread } = await setup({
+      capacity: () => ({
+        cpus: { total: 1, free: 0 },
+        memoryMiB: { total: 1024, free: 0 },
+        diskGiB: { total: 1, free: 0 },
+        gpus: [],
+      }),
+    });
+    const threadId = await newThread();
+    await register(alice, threadId, 3000);
+    const host = hostOf(threadId, 3000);
+    const page = await portal("/", { host, cookie: await login(alice, host) });
+    expect(page.status).toBe(503);
+    expect(page.body).toContain("No host has room");
+    expect(await huskOf(threadId)).toBeUndefined();
+    await h.close();
+    huskServer?.close();
+  }
+  // The spawn fails.
+  {
+    const { alice, newThread } = await setup({
+      fail: (job) =>
+        job.kind === "spawn"
+          ? { code: "internal", message: "test-disk-full" }
+          : undefined,
+    });
+    const threadId = await newThread();
+    await register(alice, threadId, 3000);
+    const host = hostOf(threadId, 3000);
+    const page = await portal("/", { host, cookie: await login(alice, host) });
+    expect(page.status).toBe(502);
+    expect(page.body).toContain("The husk did not start");
+    expect(page.body).toContain("test-disk-full");
+  }
+}, 30_000);
+
+test("a husk that a portal starts gets a read token for its clone, and nothing more", async () => {
+  const { alice, newThread, agent, projectRepo } = await setup({
+    hostAutoComplete: false,
+  });
+  const threadId = await newThread();
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  expect((await portal("/", { host, cookie })).status).toBe(503);
+  const husk = await huskOf(threadId);
+  expect(husk?.state).toBe("creating");
+  const fake = agent?.agent;
+  const read = await fake?.requestGithubToken(husk?.id as string, {
+    repo: projectRepo,
+    permission: "read",
+  });
+  expect(read?.ok).toBe(true);
+  const write = await fake?.requestGithubToken(husk?.id as string, {
+    repo: projectRepo,
+    permission: "write",
+  });
+  expect(write?.ok).toBe(false);
+  // After the start, with no turn, the husk gets no token.
+  fake?.completeJobs();
+  await until(async () => (await huskOf(threadId))?.state === "running");
+  const later = await fake?.requestGithubToken(husk?.id as string, {
+    repo: projectRepo,
+    permission: "read",
+  });
+  expect(later?.ok).toBe(false);
 });

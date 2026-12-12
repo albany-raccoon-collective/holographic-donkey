@@ -1162,6 +1162,7 @@ export class Turns {
       senderUserId: turn.sender_user_id as string,
       text: turn.text as string,
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
+      model: null,
     });
   }
 

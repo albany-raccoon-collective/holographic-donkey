@@ -308,6 +308,7 @@ test.skipIf(!enabled)(
           senderUserId: "user-1",
           text: "hello",
           resumeSessionId: null,
+          model: null,
         }),
       );
       for (let i = 0; i < 100 && fromRunner.length === 0; i++)

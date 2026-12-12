@@ -123,6 +123,7 @@ const start = (
     senderUserId: "user-a",
     text,
     resumeSessionId,
+    model: null,
   }) as const;
 
 async function until(check: () => boolean, ms = 5000): Promise<void> {

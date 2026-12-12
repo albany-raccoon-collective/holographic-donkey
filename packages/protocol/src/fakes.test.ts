@@ -757,7 +757,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(7);
+  expect(PROTOCOL_VERSION).toBe(9);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {
@@ -969,6 +969,7 @@ describe("turns over an agent-events channel", () => {
     senderUserId: "user-alice",
     text: "Fix the login bug",
     resumeSessionId: null,
+    model: null,
   };
 
   test("a dropped channel stops the turn, and its outcome is resent until acked", async () => {
@@ -1014,10 +1015,21 @@ describe("turns over an agent-events channel", () => {
     const events = openEvents(cp);
     events.channel.write(encodeLine(start));
     events.channel.write(
-      encodeLine({ ...start, turnId: "turn-2", senderUserId: "user-bob" }),
+      encodeLine({
+        ...start,
+        turnId: "turn-2",
+        senderUserId: "user-bob",
+        model: "haiku",
+      }),
     );
     await settle();
     expect([...runner.running].sort()).toEqual(["turn-1", "turn-2"]);
+    expect(runner.models).toEqual(
+      new Map([
+        ["turn-1", null],
+        ["turn-2", "haiku"],
+      ]),
+    );
 
     const failed = { status: "failed", reason: "credential rejected" } as const;
     events.channel.write(

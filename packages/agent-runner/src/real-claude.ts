@@ -248,6 +248,7 @@ async function runTurn(
     senderUserId,
     text,
     resumeSessionId: sessionId,
+    model: null,
   };
   send(start);
   send(start); // A resent turn.start while the turn runs starts nothing.
@@ -391,6 +392,7 @@ try {
     senderUserId: "user-a",
     text: "again",
     resumeSessionId: sessionId,
+    model: null,
   });
   await Bun.sleep(2000);
   check(

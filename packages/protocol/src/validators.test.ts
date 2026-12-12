@@ -675,6 +675,7 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       senderUserId: "user-alice",
       text: "Fix the login bug",
       resumeSessionId: null,
+      model: null,
     },
     {
       type: "turn.start",
@@ -682,6 +683,7 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       turnId: "turn-1",
       senderUserId: "user-alice",
       text: "Fix the login bug",
+      model: null,
     },
   ],
   [
@@ -1036,6 +1038,24 @@ test("husk reports refuse a path as a husk ID, but token and env requests take a
       huskId: "build:abc",
     }).success,
   ).toBe(true);
+});
+
+test("turn.start takes null or a model alias, and nothing else", () => {
+  const start = {
+    type: "turn.start",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    senderUserId: "user-alice",
+    text: "Fix the login bug",
+    resumeSessionId: null,
+  };
+  for (const model of [null, "opus", "sonnet", "haiku"] as const) {
+    expect(TurnStartSchema.parse({ ...start, model }).model).toBe(model);
+  }
+  for (const model of ["", "Opus", "claude-opus-4-1", "default", undefined]) {
+    expect(TurnStartSchema.safeParse({ ...start, model }).success).toBe(false);
+  }
+  expect(TurnStartSchema.safeParse(start).success).toBe(false);
 });
 
 test("a stop output names only the known dropped parts", () => {

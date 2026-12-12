@@ -172,6 +172,7 @@ export async function buildProjectTemplate(
       buildId,
       (path) => `.agents/setup changed ${path}`,
     );
+    await removeServiceUnits(driver, buildId);
     await removeEnvFiles(driver, buildId);
     await driver.saveTemplate(buildId, template, {
       projectId: job.project.id,
@@ -344,6 +345,33 @@ async function removeEnvFiles(
   if (output.exitCode !== 0) {
     throw new Error(
       `deleting ${SETUP_ENV_PATH} and ${HUSK_ENV_PATH} before the save failed: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
+    );
+  }
+}
+
+// Removes hd-services units (#79), and their links in the .wants
+// directories, so a husk from the template starts only the services of its
+// own .amp/services.yaml.
+const REMOVE_UNITS_SCRIPT = `set -eu
+dir=/home/husk/.config/systemd/user
+if [ -d "$dir" ]; then
+  find "$dir" -name 'hd-svc-*' \\( -type f -o -type l \\) -delete
+fi
+rm -f /home/husk/.local/state/hd-services/hd-svc-*`;
+
+/** Deletes `hd-svc-*` units before the save, such as ones `.agents/setup` wrote. */
+async function removeServiceUnits(
+  driver: HuskDriver,
+  buildId: string,
+): Promise<void> {
+  const output = await driver.exec(
+    buildId,
+    ["bash", "-c", REMOVE_UNITS_SCRIPT],
+    { user: "root" },
+  );
+  if (output.exitCode !== 0) {
+    throw new Error(
+      `deleting hd-svc-* units before the save failed: ${tail(output.stderr) || `exit code ${output.exitCode}`}`,
     );
   }
 }

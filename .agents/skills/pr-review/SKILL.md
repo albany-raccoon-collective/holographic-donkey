@@ -5,7 +5,7 @@ description: Reviews a holographic-donkey pull request against its linked issue 
 
 # pr-review
 
-Reviews one pull request in `ceceradio/holographic-donkey` on two axes, then records the verdict on GitHub:
+Reviews one pull request in `albany-raccoon-collective/holographic-donkey` on two axes, then records the verdict on GitHub:
 
 - **Standards**: does the code follow the repo's documented standards and avoid the smell baseline below?
 - **Spec**: does the change do what its linked issue asks, inside the issue's scope?

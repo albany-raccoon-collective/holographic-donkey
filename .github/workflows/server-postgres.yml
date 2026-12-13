@@ -1,29 +1,107 @@
 name: Server Postgres
 
+# Runs the server tests (`bun test` in apps/server) on real Postgres 17
+# (#140). PGlite does not show every Postgres failure, as #137 showed.
+# The job runs on a self-hosted runner on chocolate. The runner container has
+# no Docker and no sudo, so the job downloads the official PGDG packages with
+# apt as the runner user, unpacks them without root, and starts Postgres in
+# the job. Each job gets a fresh runner container, so nothing stays behind.
+# The check `server-postgres` is required for merge, so the workflow also
+# runs on the merge queue's commit.
+
 on:
   pull_request:
+  # The merge queue runs the required checks on its merge commit.
+  merge_group:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
+# A new head on a pull request cancels that PR's older run, so old heads do
+# not hold the runner while newer ones wait. Pull request runs share one
+# group for each PR number.
+# A push to main must never be cancelled. GitHub also drops a pending run
+# when a newer run joins the same group, even if cancel-in-progress is false.
+# So each push or merge queue run gets its own group, and no later run can
+# replace it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  probe:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+  server-postgres:
+    # The repo is public. Run only for pushes, for the merge queue, and for
+    # pull requests from a branch in this repo. Do not remove or weaken this.
+    # This `if:` is not the guard against fork code. A pull_request run uses
+    # the workflow files from the pull request's merge commit, so a fork can
+    # remove this `if:` or add its own self-hosted workflow. The real guard is
+    # the approval that fork runs need. Never approve a fork run that changes
+    # .github/. This `if:` only stops a fork run that does not change the
+    # workflows.
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, incus]
-    timeout-minutes: 10
+    # A run takes about 2 minutes. The limit frees the runner slot if a test
+    # hangs.
+    timeout-minutes: 15
+    env:
+      # The fingerprint of the PGDG signing key, from
+      # https://www.postgresql.org/download/linux/ubuntu/.
+      PGDG_KEY_FINGERPRINT: B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
     steps:
-      - run: |
-          set -x
-          id; uname -a; cat /etc/os-release
-          nproc; free -m; df -h / /tmp
-          for c in docker podman incus apt-get sudo psql pg_ctl pg_ctlcluster initdb unzip curl bun; do command -v $c || echo "no $c"; done
-          ls /usr/lib/postgresql 2>/dev/null || true
-          sudo -n true && echo "sudo ok" || echo "no sudo"
-          env | grep -E '^(HD_|INCUS|RUNNER_)' | sed 's/=.*//' 
-          echo "HD_CI_INCUS_PROJECT=${HD_CI_INCUS_PROJECT:-}"
-          incus --project "$HD_CI_INCUS_PROJECT" list --format csv || true
-          incus --project "$HD_CI_INCUS_PROJECT" project show "$HD_CI_INCUS_PROJECT" 2>&1 | head -40 || true
-          incus remote list 2>&1 | head || true
-          timeout 20 apt-get -s install postgresql-17 2>&1 | tail -5 || true
-          curl -sS -o /dev/null -w '%{http_code}\n' https://apt.postgresql.org/pub/repos/apt/ || true
-          curl -sS -o /dev/null -w '%{http_code}\n' https://images.linuxcontainers.org/ || true
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download Postgres 17 from PGDG
+        run: |
+          set -euo pipefail
+          PG_ROOT=$RUNNER_TEMP/pg17
+          echo "PG_ROOT=$PG_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$PG_ROOT/apt/lists/partial" "$PG_ROOT/apt/archives/partial" "$PG_ROOT/debs" "$PG_ROOT/pkg"
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$PG_ROOT/pgdg.asc"
+          fingerprints=$(gpg --show-keys --with-colons "$PG_ROOT/pgdg.asc" | awk -F: '$1 == "fpr" { print $10 }')
+          if [[ $fingerprints != "$PGDG_KEY_FINGERPRINT" ]]; then
+            echo "::error::The PGDG key has an unexpected fingerprint: $fingerprints"
+            exit 1
+          fi
+          # apt with its own sources, lists, and cache, so the runner user
+          # needs no root. It reads the system's dpkg status, but installs
+          # nothing.
+          cat > "$PG_ROOT/apt.conf" <<EOF
+          Dir::Etc::SourceList "$PG_ROOT/sources.list";
+          Dir::Etc::SourceParts "/nonexistent";
+          Dir::State::Lists "$PG_ROOT/apt/lists";
+          Dir::Cache "$PG_ROOT/apt";
+          Dir::Cache::archives "$PG_ROOT/apt/archives";
+          Debug::NoLocking "true";
+          EOF
+          . /etc/os-release
+          echo "deb [signed-by=$PG_ROOT/pgdg.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" > "$PG_ROOT/sources.list"
+          export APT_CONFIG="$PG_ROOT/apt.conf"
+          apt-get update -q
+          cd "$PG_ROOT/debs"
+          apt-get download postgresql-17 libpq5
+          for deb in *.deb; do dpkg-deb -x "$deb" "$PG_ROOT/pkg"; done
+          echo "$PG_ROOT/pkg/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$PG_ROOT/pkg/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+      - name: Start Postgres 17
+        run: |
+          set -euo pipefail
+          postgres --version
+          initdb -D "$PG_ROOT/data" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >/dev/null
+          # The data is thrown away after the job, so it needs no fsync.
+          pg_ctl -D "$PG_ROOT/data" -l "$PG_ROOT/postgres.log" -w \
+            -o "-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=$PG_ROOT -c fsync=off" start
+      # This uses the bun in the runner container, not oven-sh/setup-bun.
+      # The runner's bun can differ from the version that package.json pins.
+      # Print the version, so a gap is easy to see.
+      - run: bun --version
+      - run: bun install --frozen-lockfile
+      - run: bun test
+        working-directory: apps/server
+        env:
+          HD_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
+      - name: Show the Postgres log
+        if: failure()
+        run: tail -n 200 "$PG_ROOT/postgres.log" || true

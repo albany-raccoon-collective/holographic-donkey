@@ -24,12 +24,27 @@ function segment(value: string | undefined): string | null {
   }
 }
 
+const PORTAL_AUTHORIZE = "/api/portals/authorize?";
+
+/**
+ * Where `?next=` sends a person after login: the portal authorize step, which
+ * the server puts in `next` when a portal needs a login (#189). Any other
+ * value is ignored, so `next` cannot lead to another site.
+ */
+function portalNext(search: string): string | null {
+  const next = new URLSearchParams(search).get("next");
+  return next?.startsWith(PORTAL_AUTHORIZE) ? next : null;
+}
+
 export function App() {
   // undefined while the first `GET /api/session` runs; null when logged out.
   const [session, setSession] = useState<Session | null | undefined>();
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reauth, setReauth] = useState<((ok: boolean) => void) | null>(null);
-  const path = useLocation().split("?")[0] ?? "/";
+  const here = useLocation();
+  const path = here.split("?")[0] ?? "/";
+  const portalUrl =
+    session?.stage === "active" ? portalNext(location.search) : null;
 
   /** Reads the session, which also gives the CSRF token and `reauthUntil`. */
   const refresh = useCallback(async () => {
@@ -54,6 +69,12 @@ export function App() {
     refresh();
   }, [refresh, loggedOut]);
 
+  // A full page load, because `authorize` is a server route. `replace` keeps
+  // the login address out of the history, so Back does not redirect again.
+  useEffect(() => {
+    if (portalUrl) location.replace(portalUrl);
+  }, [portalUrl]);
+
   const onSession = useCallback(
     (next: Session) => {
       // Login responses have no `reauthUntil`, so read the session before an
@@ -73,7 +94,7 @@ export function App() {
   let page: ReactNode;
   if (loadError) {
     page = <ErrorText error={`The server did not answer: ${loadError}`} />;
-  } else if (session === undefined) {
+  } else if (session === undefined || portalUrl) {
     page = null;
   } else if (invite) {
     page = session ? (

@@ -47,7 +47,12 @@ import {
 import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
-import { cloneRepo, HUSK_FILES, REPO_DIR } from "./husk-files.ts";
+import {
+  cloneRepo,
+  HUSK_FILES,
+  installHuskFiles,
+  REPO_DIR,
+} from "./husk-files.ts";
 import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
 import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
@@ -3018,6 +3023,24 @@ test("keepConnected stops when the control plane rejects the protocol version", 
   await connection.done;
   expect(opens).toBe(1);
   expect(cp.rejections[0]?.requiredProtocolVersion).toBe(99);
+});
+
+test("installHuskFiles installs the amp shim in /opt, and /usr/local/bin/amp runs it with node", async () => {
+  const driver = new FakeDriver();
+  await installHuskFiles(driver, "husk-1");
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[4] === path);
+  const shim = installed(HUSK_FILES.amp);
+  expect(shim?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "amp.mjs")).text(),
+  );
+  expect(shim?.command.at(-1)).toBe("644");
+  const wrapper = installed(HUSK_FILES.ampCommand);
+  expect(HUSK_FILES.ampCommand).toBe("/usr/local/bin/amp");
+  expect(wrapper?.options.stdin).toBe(
+    `#!/bin/sh\nexec node ${HUSK_FILES.amp} "$@"\n`,
+  );
+  expect(wrapper?.command.at(-1)).toBe("755");
 });
 
 const isEnsure = (command: string[]) =>

@@ -1459,6 +1459,21 @@ test.skipIf(!enabled)(
       expect(
         (await root("stat -c '%U:%G %a' /etc/claude-code/CLAUDE.md")).stdout,
       ).toBe("root:root 644\n");
+      // The amp shim (#154) is root's and runs hd-services as husk, and
+      // its stderr line says that it is not the Amp CLI.
+      expect((await root("stat -c '%U:%G %a' /usr/local/bin/amp")).stdout).toBe(
+        "root:root 755\n",
+      );
+      const shim = await exec(["amp", "orb", "services", "status", "--json"]);
+      expect(shim.exitCode).toBe(0);
+      expect(shim.stderr).toBe(
+        "holographic-donkey: running hd-services status --json\n",
+      );
+      expect(
+        JSON.parse(shim.stdout).services.find(
+          (s: { name: string }) => s.name === "web",
+        )?.state,
+      ).toBe("ready");
       // As Claude Code runs: in a copy of the runner unit's sandbox, as husk
       // through setpriv with no capabilities and no XDG_RUNTIME_DIR.
       const sandboxed = await root(`systemd-run --quiet --wait --pipe \\

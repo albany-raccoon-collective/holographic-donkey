@@ -630,7 +630,7 @@ describe("model menu", () => {
     await choose(menu(page), "");
     await send(page, "Use Claude Code's choice");
     await send(page, "Next step");
-    // "Default" sends an explicit null: Claude Code's own default.
+    // "Claude Code default" sends an explicit null: Claude Code's own default.
     expect(sentModels()).toEqual(["opus", null, "sonnet"]);
   });
 
@@ -653,11 +653,43 @@ describe("model menu", () => {
     expect(second?.turnId).not.toBe(first?.turnId);
   });
 
-  test("without the default, the message leaves out model", async () => {
+  test("if the default fails to load, the menu shows Your default and says why", async () => {
+    net.answer("GET /api/me/default-model", {
+      status: 500,
+      body: { error: { code: "internal", message: "Database down." } },
+    });
     const { page } = await openThread();
     await settle();
+    const select = menu(page);
+    expect(select.selectedOptions[0]?.textContent).toBe("Your default");
+    expect(page.textContent).toContain("Could not load your default model");
     await send(page, "Fix the bug");
     expect(net.sent(messages)[0]?.body).not.toHaveProperty("model");
+    // "Claude Code default" fires a change, so it sends null.
+    await choose(menu(page), "");
+    await send(page, "Use Claude Code's choice");
+    expect(sentModels()).toEqual([undefined, null]);
+    expect(menu(page).selectedOptions[0]?.textContent).toBe("Your default");
+  });
+
+  test("a retry with a chosen model keeps the turnId and the model", async () => {
+    const { page } = await open("sonnet");
+    await choose(menu(page), "haiku");
+    net.answer(messages, new TypeError("Failed to fetch"));
+    const box = page.querySelector("textarea");
+    if (!box) throw new Error("no reply box");
+    await step(() => typeInto(box, "Fix the bug"));
+    await step(() => button(page, "Send").click());
+    await settle();
+    expect(menu(page).value).toBe("haiku");
+    net.answer(messages, { status: 202, body: { turn: turn("x") } });
+    await step(() => button(page, "Send").click());
+    await settle();
+    const [first, second] = net
+      .sent(messages)
+      .map((c) => c.body as { turnId: string; model: string });
+    expect([first?.model, second?.model]).toEqual(["haiku", "haiku"]);
+    expect(second?.turnId).toBe(first?.turnId);
   });
 
   test("each turn shows its model", async () => {
@@ -668,7 +700,7 @@ describe("model menu", () => {
     const models = [...page.querySelectorAll(".turn .turn-model")].map(
       (e) => e.textContent,
     );
-    expect(models).toEqual(["Opus", "Default model"]);
+    expect(models).toEqual(["Opus", "Claude Code default"]);
   });
 });
 

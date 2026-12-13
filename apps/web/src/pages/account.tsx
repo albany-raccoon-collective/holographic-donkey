@@ -155,8 +155,9 @@ function DefaultModelPanel() {
     <section className="panel">
       <h2>Default model</h2>
       <p className="muted">
-        The model menu next to the message box starts at this model. Default is
-        Claude Code's own choice. Turns already queued keep their model.
+        The model menu next to the message box starts at this model. Claude Code
+        default is Claude Code's own choice. Turns already queued keep their
+        model.
       </p>
       <ErrorText error={current.error ?? action.error} />
       {current.data && (
@@ -164,7 +165,7 @@ function DefaultModelPanel() {
           label="Default model"
           value={current.data.defaultModel}
           disabled={action.busy}
-          onChange={change}
+          onChange={(model) => model !== undefined && change(model)}
         />
       )}
     </section>

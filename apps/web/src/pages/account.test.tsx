@@ -27,7 +27,7 @@ test("the default model control shows the default and changes it", async () => {
   if (!select) throw new Error("no default model control");
   expect(select.value).toBe("");
   expect([...select.options].map((o) => o.textContent)).toEqual([
-    "Default",
+    "Claude Code default",
     "Opus",
     "Sonnet",
     "Haiku",

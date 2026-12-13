@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
 import type { ModelChoice, ThreadNotice, Usage } from "../api.ts";
-import { formatTime, formatTokens, turnModelLabel } from "../ui.tsx";
+import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -140,9 +140,7 @@ function TurnView({
       <header className="turn-header">
         <span className="turn-sender">{sender}</span>
         {model !== undefined && (
-          <span className="turn-model muted small">
-            {turnModelLabel(model)}
-          </span>
+          <span className="turn-model muted small">{modelLabel(model)}</span>
         )}
         <span className={`turn-status status-${turn.status}`}>
           {statusLabel[turn.status]}

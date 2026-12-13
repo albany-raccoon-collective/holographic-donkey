@@ -1,3 +1,4 @@
+import { ModelChoiceSchema } from "@holographic-donkey/protocol";
 import {
   type DependencyList,
   type ReactNode,
@@ -117,24 +118,26 @@ export function maskedCredential(last4: string): string {
   return `•••• ${last4}`;
 }
 
-/** The models a sender can choose. null is Claude Code's own default. */
-const modelLabels: [ModelChoice | null, string][] = [
-  [null, "Default"],
-  ["opus", "Opus"],
-  ["sonnet", "Sonnet"],
-  ["haiku", "Haiku"],
-];
+/** The label of each model a sender can choose. */
+const modelNames: Record<ModelChoice, string> = {
+  opus: "Opus",
+  sonnet: "Sonnet",
+  haiku: "Haiku",
+};
 
+/** A model's label. null is Claude Code's own default. */
 export function modelLabel(model: ModelChoice | null): string {
-  return modelLabels.find(([value]) => value === model)?.[1] ?? model ?? "";
+  return model === null ? "Claude Code default" : modelNames[model];
 }
 
-/** The model a turn ran with, for the turn header. */
-export function turnModelLabel(model: ModelChoice | null): string {
-  return model === null ? "Default model" : modelLabel(model);
-}
+/** The option for a value that is not known yet, such as a default that did not load. */
+const UNKNOWN = "unknown";
 
-/** A menu of the models. "Default" is Claude Code's own choice. */
+/**
+ * A menu of the models. "Claude Code default" is Claude Code's own choice. While `value`
+ * is undefined, the menu shows "Your default", so it never shows "Claude Code
+ * default" for a model it does not know.
+ */
 export function ModelSelect({
   label,
   value,
@@ -142,22 +145,26 @@ export function ModelSelect({
   onChange,
 }: {
   label: string;
-  value: ModelChoice | null;
+  value: ModelChoice | null | undefined;
   disabled?: boolean;
-  onChange: (model: ModelChoice | null) => void;
+  onChange: (model: ModelChoice | null | undefined) => void;
 }) {
   return (
     <select
       aria-label={label}
-      value={value ?? ""}
+      value={value === undefined ? UNKNOWN : (value ?? "")}
       disabled={disabled}
-      onChange={(event) =>
-        onChange((event.target.value || null) as ModelChoice | null)
-      }
+      onChange={(event) => {
+        const next = event.target.value;
+        if (next === UNKNOWN) onChange(undefined);
+        else onChange(next === "" ? null : ModelChoiceSchema.parse(next));
+      }}
     >
-      {modelLabels.map(([model, text]) => (
-        <option key={text} value={model ?? ""}>
-          {text}
+      {value === undefined && <option value={UNKNOWN}>Your default</option>}
+      <option value="">{modelLabel(null)}</option>
+      {ModelChoiceSchema.options.map((model) => (
+        <option key={model} value={model}>
+          {modelNames[model]}
         </option>
       ))}
     </select>

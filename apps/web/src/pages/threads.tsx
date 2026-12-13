@@ -26,7 +26,7 @@ import {
   ErrorText,
   formatTime,
   ModelSelect,
-  turnModelLabel,
+  modelLabel,
   useAction,
   useLoad,
 } from "../ui.tsx";
@@ -340,7 +340,7 @@ export function ThreadView({
           <header className="turn-header">
             <span className="turn-sender">{userName(turn.senderUserId)}</span>
             <span className="turn-model muted small">
-              {turnModelLabel(turn.model)}
+              {modelLabel(turn.model)}
             </span>
             <span
               className={`turn-status status-${turn.status}${turn.waiting ? " waiting" : ""}`}
@@ -693,12 +693,17 @@ function ReplyBox({
         }}
         onKeyDown={onKeyDown}
       />
+      {defaultModel.error && (
+        <ErrorText
+          error={`Could not load your default model (${defaultModel.error}). "Your default" sends no model, so the server uses your default.`}
+        />
+      )}
       <div className="row">
         <ErrorText error={action.error} />
         <span className="grow muted small">Ctrl+Enter to send</span>
         <ModelSelect
           label="Model"
-          value={model ?? null}
+          value={model}
           disabled={model === undefined && defaultModel.loading}
           onChange={(next) => {
             setChosen(next);

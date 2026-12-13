@@ -981,6 +981,55 @@ describe("GitHub tokens", () => {
     }
   });
 
+  test("a turn cancelled on a warm husk while GitHub makes its gh token never starts, and the token is revoked", async () => {
+    const { alice, threadId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const first = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: first,
+      text: "x",
+    });
+    await until(async () => host.runners.size === 1);
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    await until(async () => runner.running.has(first));
+    let release = () => {};
+    h.github.hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    runner.finishTurns();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    // The husk's channel is open from the first turn.
+    const second = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: second,
+      text: "y",
+    });
+    await until(async () => h.github.holding === 1);
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${second}/cancel`,
+      {},
+    );
+    await until(
+      async () => (await turns(alice, threadId))[1]?.status === "cancelled",
+    );
+    release();
+    await until(async () => h.github.revoked.length === 2);
+    await h.app.services.turns.idle();
+    expect(runner.starts.has(second)).toBe(false);
+    expect((await turns(alice, threadId))[1].status).toBe("cancelled");
+    const ghToken = h.github.scoped.filter((s) => s.permission === "gh")[1]
+      ?.token;
+    expect(h.github.revoked[1]).toEqual({
+      token: ghToken as string,
+      identity: "creator",
+    });
+  });
+
   test("a gh token can write issues and pull requests, and only read code", () => {
     expect(repoPermissions("gh")).toEqual({
       contents: "read",

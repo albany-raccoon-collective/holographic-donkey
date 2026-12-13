@@ -128,6 +128,9 @@ export const toUsage = (row: Row | undefined) => ({
   cacheReadInputTokens: Number(row?.cache_read_input_tokens ?? 0),
 });
 
+/** The SecretBox context of a turn's sealed `gh` token. */
+const ghContext = (turnId: string) => `gh:${turnId}`;
+
 /** A `turns` row's model: null is Claude Code's own default. */
 const turnModel = (row: Row) => (row.model as ModelChoice | null) ?? null;
 
@@ -198,6 +201,12 @@ export class Turns {
   private readonly starting = new Map<string, number>();
   /** Threads whose husk a portal starts with no turn. */
   private readonly portalStarts = new Set<string>();
+  /**
+   * Running turns whose first `turn.start` is not written yet. A stop for
+   * one of them ends it here: the runner ignores a `turn.stop` for a turn
+   * that it has not seen.
+   */
+  private readonly unsent = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly intervals = new Set<ReturnType<typeof setInterval>>();
   /** The `turn.started` wait of each turn, from its last `turn.start`. */
@@ -561,8 +570,9 @@ export class Turns {
 
   /**
    * A GitHub token for the project's repo, as the thread's creator or as the
-   * app's bot (the project's `github_identity`). `project` has the columns
-   * `repo`, `github_identity`, `installation_id`, and `creator_user_id`.
+   * app's bot (the project's `github_identity`). `project` is a thread row
+   * joined to its project, with `repo`, `github_identity`,
+   * `installation_id`, and `creator_user_id`.
    */
   private async githubToken(
     project: Row,
@@ -638,7 +648,7 @@ export class Turns {
        WHERE turn_id = $1 AND revoked_at IS NULL RETURNING turn_id`,
       [
         turnId,
-        await this.deps.box.seal(minted.token, `gh:${turnId}`),
+        await this.deps.box.seal(minted.token, ghContext(turnId)),
         minted.identity.kind,
       ],
     );
@@ -955,8 +965,13 @@ export class Turns {
       this.kick(threadId);
       return;
     }
-    await this.mintGhToken(thread, turnId);
-    await this.sendStart(husk.hostId, husk.id, thread, next);
+    this.unsent.add(turnId);
+    try {
+      await this.mintGhToken(thread, turnId);
+      await this.sendStart(husk.hostId, husk.id, thread, next, true);
+    } finally {
+      this.unsent.delete(turnId);
+    }
     await this.husks.worked(threadId);
     await this.publishTurn(turnId);
     this.onThreadChanged?.(threadId);
@@ -1324,16 +1339,16 @@ export class Turns {
    * time. Each send starts the wait again. After a server restart, the pump
    * sends `turn.start` again, so the wait starts again too.
    *
-   * It opens the husk's channel if it has none, after its reads and with no
-   * await before the write. A `turn.stop` then either finds no channel and
-   * ends the turn here, or comes after `turn.start`: a stop that came
-   * first would reach a runner that has not seen the turn and is ignored.
+   * With `first`, the turn is in `unsent` until the write. A stop before
+   * then removes it and ends the turn here, so nothing is sent. The check,
+   * the channel open, and the write have no await between them.
    */
   private async sendStart(
     hostId: string,
     huskId: string,
     thread: Row,
     turn: Row,
+    first = false,
   ): Promise<void> {
     const threadId = thread.id as string;
     const turnId = turn.id as string;
@@ -1346,8 +1361,13 @@ export class Turns {
     // The turn ended while the server waited, such as for GitHub.
     if (row?.status !== "running") return;
     const ghToken = row.gh_token_sealed
-      ? await this.deps.box.open(row.gh_token_sealed as string, `gh:${turnId}`)
+      ? await this.deps.box.open(
+          row.gh_token_sealed as string,
+          ghContext(turnId),
+        )
       : null;
+    // A stop came while the server waited.
+    if (first && !this.unsent.delete(turnId)) return;
     if (!this.channels.has(huskId)) this.openChannel(hostId, huskId, threadId);
     const sent = this.write(huskId, {
       type: "turn.start",
@@ -1393,7 +1413,10 @@ export class Turns {
     turnId: string,
     outcome: Extract<TurnOutcome, { status: "failed" | "cancelled" }>,
   ): Promise<void> {
-    if (!this.write(huskId, { type: "turn.stop", turnId, outcome })) {
+    if (
+      this.unsent.delete(turnId) ||
+      !this.write(huskId, { type: "turn.stop", turnId, outcome })
+    ) {
       await this.end(threadId, turnId, outcome);
       this.kick(threadId);
     }
@@ -1511,7 +1534,7 @@ export class Turns {
         turnId,
         await this.deps.box.open(
           ended.gh.gh_token_sealed as string,
-          `gh:${turnId}`,
+          ghContext(turnId),
         ),
         ended.gh.gh_identity as GithubIdentityKind,
       );

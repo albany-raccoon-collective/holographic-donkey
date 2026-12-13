@@ -249,11 +249,10 @@ export class RealGithubApp implements GithubApp {
     permission: RepoAccess,
   ): Promise<{ token: string; expiresAt: Date | null }> {
     const [owner, name] = repo.split("/");
-    const basic = btoa(`${this.config.clientId}:${this.config.clientSecret}`);
     const result = (await this.call(
       "POST",
       `/applications/${this.config.clientId}/token/scoped`,
-      `Basic ${basic}`,
+      this.basicAuth(),
       {
         access_token: accessToken,
         target: owner,
@@ -283,9 +282,7 @@ export class RealGithubApp implements GithubApp {
             {
               method: "DELETE",
               headers: {
-                ...this.headers(
-                  `Basic ${btoa(`${this.config.clientId}:${this.config.clientSecret}`)}`,
-                ),
+                ...this.headers(this.basicAuth()),
                 "Content-Type": "application/json",
               },
               body: JSON.stringify({ access_token: token }),
@@ -297,6 +294,11 @@ export class RealGithubApp implements GithubApp {
         response.status,
       );
     }
+  }
+
+  /** The app's client ID and secret, for the endpoints under `/applications`. */
+  private basicAuth(): string {
+    return `Basic ${btoa(`${this.config.clientId}:${this.config.clientSecret}`)}`;
   }
 
   private headers(authorization: string): Record<string, string> {

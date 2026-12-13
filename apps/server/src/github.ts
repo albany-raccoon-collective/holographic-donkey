@@ -1,3 +1,4 @@
+import type { GithubIdentityKind } from "@holographic-donkey/protocol";
 import githubAppJwt from "universal-github-app-jwt";
 import type { GithubAppConfig } from "./config.ts";
 import type { SecretBox } from "./crypto.ts";
@@ -25,6 +26,12 @@ export interface ReachableRepo {
   installationId: number;
 }
 
+/**
+ * What a husk token may do: `read` and `write` for git, and `gh` for the
+ * turn's `GH_TOKEN` (#264). See `repoPermissions`.
+ */
+export type RepoAccess = "read" | "write" | "gh";
+
 export interface GithubApp {
   /** The app's bot login, such as `hd-app[bot]`. */
   readonly botLogin: string;
@@ -42,14 +49,20 @@ export interface GithubApp {
   scopeUserToken(
     accessToken: string,
     repo: string,
-    permission: "read" | "write",
+    permission: RepoAccess,
   ): Promise<{ token: string; expiresAt: Date | null }>;
   /** An installation token limited to one repo and one permission. */
   installationToken(
     installationId: number,
     repo: string,
-    permission: "read" | "write",
+    permission: RepoAccess,
   ): Promise<{ token: string; expiresAt: Date }>;
+  /**
+   * Revokes one token before it expires: an installation token from
+   * `installationToken` (`bot`), or a user token from `scopeUserToken`
+   * (`creator`). Only that token stops working.
+   */
+  revokeToken(token: string, identity: GithubIdentityKind): Promise<void>;
   /**
    * The head commit of a branch, read with a read installation token. With
    * the `etag` of an earlier answer, an unchanged branch answers
@@ -76,11 +89,19 @@ export function repoAllowed(project: Row, requested: string): boolean {
   return names.some((name) => name.toLowerCase() === requested.toLowerCase());
 }
 
-/** The app permissions a husk's git and gh get for each request kind. */
-export function repoPermissions(permission: "read" | "write") {
-  return permission === "write"
-    ? { contents: "write", pull_requests: "write" }
-    : { contents: "read" };
+/**
+ * The app permissions of each kind of husk token. The `gh` token cannot push:
+ * pushes go through git and its credential helper.
+ */
+export function repoPermissions(permission: RepoAccess) {
+  switch (permission) {
+    case "write":
+      return { contents: "write", pull_requests: "write" };
+    case "gh":
+      return { contents: "read", issues: "write", pull_requests: "write" };
+    case "read":
+      return { contents: "read" };
+  }
 }
 
 export class GithubError extends Error {
@@ -171,7 +192,7 @@ export class RealGithubApp implements GithubApp {
   async installationToken(
     installationId: number,
     repo: string,
-    permission: "read" | "write",
+    permission: RepoAccess,
   ): Promise<{ token: string; expiresAt: Date }> {
     const { token: jwt } = await githubAppJwt({
       id: this.config.appId,
@@ -225,7 +246,7 @@ export class RealGithubApp implements GithubApp {
   async scopeUserToken(
     accessToken: string,
     repo: string,
-    permission: "read" | "write",
+    permission: RepoAccess,
   ): Promise<{ token: string; expiresAt: Date | null }> {
     const [owner, name] = repo.split("/");
     const basic = btoa(`${this.config.clientId}:${this.config.clientSecret}`);
@@ -243,6 +264,46 @@ export class RealGithubApp implements GithubApp {
     return {
       token: result.token,
       expiresAt: result.expires_at ? new Date(result.expires_at) : null,
+    };
+  }
+
+  async revokeToken(
+    token: string,
+    identity: GithubIdentityKind,
+  ): Promise<void> {
+    // Both answer 204 with no body, so `call` cannot parse them.
+    const response =
+      identity === "bot"
+        ? await fetch(`${this.api}/installation/token`, {
+            method: "DELETE",
+            headers: this.headers(`Bearer ${token}`),
+          })
+        : await fetch(
+            `${this.api}/applications/${this.config.clientId}/token`,
+            {
+              method: "DELETE",
+              headers: {
+                ...this.headers(
+                  `Basic ${btoa(`${this.config.clientId}:${this.config.clientSecret}`)}`,
+                ),
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ access_token: token }),
+            },
+          );
+    if (!response.ok) {
+      throw new GithubError(
+        `GitHub refused to revoke a ${identity} token: ${response.status}`,
+        response.status,
+      );
+    }
+  }
+
+  private headers(authorization: string): Record<string, string> {
+    return {
+      Accept: "application/vnd.github+json",
+      Authorization: authorization,
+      "X-GitHub-Api-Version": "2022-11-28",
     };
   }
 

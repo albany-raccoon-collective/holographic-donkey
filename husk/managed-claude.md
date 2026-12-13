@@ -21,3 +21,13 @@ People in this thread can watch and type in a shared tmux session: the session `
 - To read its output: `tmux -L hd-terminal capture-pane -p -t main:<name>`. The window closes when its command exits.
 - Never kill the tmux server or the session `main`.
 - Never type into a window that a person uses.
+
+## GitHub CLI
+
+`gh` is installed. During your turn, `GH_TOKEN` gives it access to this project's repo only.
+
+- Use `gh` to read and comment on issues, and to open, read, and comment on pull requests.
+- The token cannot push code. Push with `git push`, which gets its own token.
+- The token stops working when your turn ends, or earlier when it expires.
+- Do not write the token to a file or show it in output.
+- The shared terminal does not have `GH_TOKEN`, so a `gh` command in a tmux window fails.

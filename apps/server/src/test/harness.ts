@@ -16,7 +16,13 @@ import {
 } from "../config.ts";
 import { randomToken, SecretBox, sha256 } from "../crypto.ts";
 import { createTestDb, type Db } from "../db.ts";
-import type { GithubApp, ReachableRepo, UserTokens } from "../github.ts";
+import {
+  type GithubApp,
+  GithubError,
+  type ReachableRepo,
+  type RepoAccess,
+  type UserTokens,
+} from "../github.ts";
 import { MemoryKv } from "../kv.ts";
 import { createLogger } from "../log.ts";
 
@@ -39,6 +45,19 @@ export class FakeGithub implements GithubApp {
     permission: string;
   }[] = [];
   private readonly tokens = new Map<string, string>();
+  /** Every token revoked, with the identity it was revoked as. */
+  readonly revoked: { token: string; identity: string }[] = [];
+  /** Token kinds GitHub refuses to mint, as for a permission the app lacks. */
+  readonly refuse = new Set<RepoAccess>();
+  /** When set, each gh token mint waits for it. `holding` counts the waits. */
+  hold?: Promise<void>;
+  holding = 0;
+
+  private async gh(permission: RepoAccess) {
+    if (permission !== "gh" || !this.hold) return;
+    this.holding++;
+    await this.hold;
+  }
 
   authorizeUrl(state: string): string {
     return `https://github.test/login/oauth/authorize?client_id=x&state=${state}`;
@@ -82,9 +101,13 @@ export class FakeGithub implements GithubApp {
   async scopeUserToken(
     accessToken: string,
     repo: string,
-    permission: "read" | "write",
+    permission: RepoAccess,
   ) {
     if (!this.tokens.has(accessToken)) throw new Error("bad token");
+    await this.gh(permission);
+    if (this.refuse.has(permission)) {
+      throw new GithubError("GitHub POST /token/scoped returned 422", 422);
+    }
     const token = `ghu_${crypto.randomUUID().replaceAll("-", "")}`;
     this.scoped.push({ from: accessToken, token, repo, permission });
     return { token, expiresAt: new Date(Date.now() + 3_600_000) };
@@ -109,11 +132,19 @@ export class FakeGithub implements GithubApp {
       : { commit, etag: current };
   }
 
+  async revokeToken(token: string, identity: "bot" | "creator") {
+    this.revoked.push({ token, identity });
+  }
+
   async installationToken(
     installationId: number,
     repo: string,
-    permission: "read" | "write",
+    permission: RepoAccess,
   ) {
+    await this.gh(permission);
+    if (this.refuse.has(permission)) {
+      throw new GithubError("GitHub POST /access_tokens returned 422", 422);
+    }
     this.minted.push({ installationId, repo, permission });
     return {
       token: `ghs_${crypto.randomUUID().replaceAll("-", "")}`,

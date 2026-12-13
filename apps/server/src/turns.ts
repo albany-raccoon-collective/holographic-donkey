@@ -4,6 +4,7 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   encodeLine,
+  type GithubIdentityKind,
   generateTurnToken,
   HUSK_DELETED_REASON,
   type HuskSize,
@@ -25,6 +26,7 @@ import type { ThreadEvents } from "./events.ts";
 import {
   type GithubApp,
   type GithubConnections,
+  type RepoAccess,
   repoAllowed,
 } from "./github.ts";
 import { HttpError, notFound } from "./http.ts";
@@ -36,9 +38,9 @@ import type { Templates } from "./templates.ts";
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
 // run one at a time. Running a turn checks the sender's cap, puts the
 // thread's husk on a host (spawn or wake, with eviction when no host has
-// room), mints a turn token, and sends `turn.start` on the husk's
-// `agent-events` channel. Agent events are stored, then forwarded to
-// browsers; the first `turn.ended` per turn ends it and revokes its token.
+// room), mints a turn token and a `gh` token, and sends `turn.start` on the
+// husk's `agent-events` channel. Agent events are stored, then forwarded to
+// browsers; the first `turn.ended` per turn ends it and revokes its tokens.
 // A queued turn that cannot start records why in `waiting`, and starts when
 // a turn of its sender ends, or when a host shows room.
 
@@ -546,56 +548,126 @@ export class Turns {
         `This husk may only use ${husk.repo}, not ${repo}.`,
       );
     }
+    const minted = await this.githubToken(husk, permission);
+    if ("refused" in minted) return refuse("unavailable", minted.refused);
+    return {
+      ok: true,
+      kind: "github",
+      token: minted.token,
+      expiresAt: minted.expiresAt.toISOString(),
+      identity: minted.identity,
+    };
+  }
+
+  /**
+   * A GitHub token for the project's repo, as the thread's creator or as the
+   * app's bot (the project's `github_identity`). `project` has the columns
+   * `repo`, `github_identity`, `installation_id`, and `creator_user_id`.
+   */
+  private async githubToken(
+    project: Row,
+    access: RepoAccess,
+  ): Promise<
+    | {
+        token: string;
+        expiresAt: Date;
+        identity: { kind: GithubIdentityKind; login: string };
+      }
+    | { refused: string }
+  > {
     const github = this.deps.github;
-    if (!github) return refuse("unavailable", "No GitHub App is configured.");
-    const fallbackExpiry = new Date(this.deps.now().getTime() + 60 * 60 * 1000);
-    if (husk.github_identity === "bot") {
-      if (!husk.installation_id) {
-        return refuse("unavailable", "The project has no app installation.");
+    if (!github) return { refused: "No GitHub App is configured." };
+    if (project.github_identity === "bot") {
+      if (!project.installation_id) {
+        return { refused: "The project has no app installation." };
       }
       const minted = await github.installationToken(
-        Number(husk.installation_id),
-        husk.repo as string,
-        permission,
+        Number(project.installation_id),
+        project.repo as string,
+        access,
       );
       return {
-        ok: true,
-        kind: "github",
         token: minted.token,
-        expiresAt: minted.expiresAt.toISOString(),
+        expiresAt: minted.expiresAt,
         identity: { kind: "bot", login: github.botLogin },
       };
     }
     const creator = await this.deps.githubConnections.token(
-      husk.creator_user_id as string,
+      project.creator_user_id as string,
     );
     if (!creator) {
-      return refuse(
-        "unavailable",
-        "The thread's creator has no GitHub connection.",
-      );
+      return { refused: "The thread's creator has no GitHub connection." };
     }
     // Never the creator's full user token: narrow it to this repo and permission.
     const scoped = await github.scopeUserToken(
       creator.token,
-      husk.repo as string,
-      permission,
+      project.repo as string,
+      access,
     );
-    const expiresAt = scoped.expiresAt ?? creator.expiresAt ?? fallbackExpiry;
+    const fallbackExpiry = new Date(this.deps.now().getTime() + 60 * 60 * 1000);
     return {
-      ok: true,
-      kind: "github",
       token: scoped.token,
-      expiresAt: expiresAt.toISOString(),
+      expiresAt: scoped.expiresAt ?? creator.expiresAt ?? fallbackExpiry,
       identity: { kind: "creator", login: creator.login },
     };
+  }
+
+  /**
+   * Makes the turn's `gh` token (#264) and seals it in the turn's
+   * `turn_tokens` row, so a resent `turn.start` carries the same token. If
+   * GitHub refuses, the turn runs without `gh`.
+   */
+  private async mintGhToken(thread: Row, turnId: string): Promise<void> {
+    if (!this.deps.github) return;
+    let minted: Awaited<ReturnType<Turns["githubToken"]>>;
+    try {
+      minted = await this.githubToken(thread, "gh");
+    } catch (error) {
+      this.deps.log.warn("the turn runs without a gh token", { turnId, error });
+      return;
+    }
+    if ("refused" in minted) {
+      this.deps.log.warn("the turn runs without a gh token", {
+        turnId,
+        reason: minted.refused,
+      });
+      return;
+    }
+    const saved = await this.deps.db.query(
+      `UPDATE turn_tokens SET gh_token_sealed = $2, gh_identity = $3
+       WHERE turn_id = $1 AND revoked_at IS NULL RETURNING turn_id`,
+      [
+        turnId,
+        await this.deps.box.seal(minted.token, `gh:${turnId}`),
+        minted.identity.kind,
+      ],
+    );
+    // The turn ended while GitHub answered.
+    if (saved.length === 0) {
+      this.revokeGhToken(turnId, minted.token, minted.identity.kind);
+    }
+  }
+
+  /** Revokes a turn's `gh` token on GitHub, in the background. */
+  private revokeGhToken(
+    turnId: string,
+    token: string,
+    identity: GithubIdentityKind,
+  ): void {
+    void this.deps.github
+      ?.revokeToken(token, identity)
+      .catch((error) =>
+        this.deps.log.warn("gh token not revoked", { turnId, error }),
+      );
   }
 
   /** Wipes and revokes turn tokens that have expired. */
   async sweepExpiredTokens(): Promise<number> {
     const rows = await this.deps.db.query(
-      `UPDATE turn_tokens SET token_sealed = NULL, revoked_at = coalesce(revoked_at, $1)
-       WHERE expires_at <= $1 AND (token_sealed IS NOT NULL OR revoked_at IS NULL)
+      `UPDATE turn_tokens SET token_sealed = NULL, gh_token_sealed = NULL,
+         revoked_at = coalesce(revoked_at, $1)
+       WHERE expires_at <= $1
+         AND (token_sealed IS NOT NULL OR gh_token_sealed IS NOT NULL OR revoked_at IS NULL)
        RETURNING turn_id`,
       [this.deps.now()],
     );
@@ -787,7 +859,7 @@ export class Turns {
   private async pump(threadId: string): Promise<void> {
     const thread = await one(
       this.deps.db,
-      `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity
+      `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity, p.installation_id
        FROM threads t JOIN projects p ON p.id = t.project_id
        WHERE t.id = $1 AND t.deleted_at IS NULL`,
       [threadId],
@@ -811,7 +883,7 @@ export class Turns {
         this.deps.hub.isConnected(hostId)
       ) {
         this.openChannel(hostId, huskId, threadId);
-        this.sendStart(huskId, thread, running);
+        await this.sendStart(huskId, thread, running);
       }
       return;
     }
@@ -884,10 +956,11 @@ export class Turns {
       this.kick(threadId);
       return;
     }
+    await this.mintGhToken(thread, turnId);
     if (!this.channels.has(husk.id)) {
       this.openChannel(husk.hostId, husk.id, threadId);
     }
-    this.sendStart(husk.id, thread, next);
+    await this.sendStart(husk.id, thread, next);
     await this.husks.worked(threadId);
     await this.publishTurn(turnId);
     this.onThreadChanged?.(threadId);
@@ -1255,9 +1328,24 @@ export class Turns {
    * time. Each send starts the wait again. After a server restart, the pump
    * sends `turn.start` again, so the wait starts again too.
    */
-  private sendStart(huskId: string, thread: Row, turn: Row): void {
+  private async sendStart(
+    huskId: string,
+    thread: Row,
+    turn: Row,
+  ): Promise<void> {
     const threadId = thread.id as string;
     const turnId = turn.id as string;
+    const row = await one(
+      this.deps.db,
+      `SELECT t.status, tt.gh_token_sealed FROM turns t
+       JOIN turn_tokens tt ON tt.turn_id = t.id WHERE t.id = $1`,
+      [turnId],
+    );
+    // The turn ended while the server waited, such as for GitHub.
+    if (row?.status !== "running") return;
+    const ghToken = row.gh_token_sealed
+      ? await this.deps.box.open(row.gh_token_sealed as string, `gh:${turnId}`)
+      : null;
     const sent = this.write(huskId, {
       type: "turn.start",
       threadId,
@@ -1266,6 +1354,7 @@ export class Turns {
       text: turn.text as string,
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
       model: turnModel(turn),
+      ghToken,
     });
     if (!sent) return;
     clearTimeout(this.startTimers.get(turnId));
@@ -1395,13 +1484,35 @@ export class Turns {
         ],
       );
       if (rows.length !== 1) return false;
+      // This first update locks the row, so mintGhToken cannot save a token
+      // after the read below; it sees revoked_at and revokes its own token.
       await tx.query(
         "UPDATE turn_tokens SET revoked_at = $2, token_sealed = NULL WHERE turn_id = $1",
         [turnId, this.deps.now()],
       );
-      return true;
+      const gh = await one(
+        tx,
+        "SELECT gh_token_sealed, gh_identity FROM turn_tokens WHERE turn_id = $1",
+        [turnId],
+      );
+      if (!gh?.gh_token_sealed) return { gh: undefined };
+      await tx.query(
+        "UPDATE turn_tokens SET gh_token_sealed = NULL WHERE turn_id = $1",
+        [turnId],
+      );
+      return { gh };
     });
     if (!ended) return false;
+    if (ended.gh) {
+      this.revokeGhToken(
+        turnId,
+        await this.deps.box.open(
+          ended.gh.gh_token_sealed as string,
+          `gh:${turnId}`,
+        ),
+        ended.gh.gh_identity as GithubIdentityKind,
+      );
+    }
     clearTimeout(this.startTimers.get(turnId));
     this.startTimers.delete(turnId);
     await this.husks.worked(threadId);

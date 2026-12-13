@@ -163,6 +163,42 @@ describe("template builds", () => {
     });
   });
 
+  test("a build that ends while a spawn reads the templates starts no second build", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const projectId = await project(alice);
+    await until(() => builds(host.agent).length === 1);
+    // The build ends just after the spawn reads the ready templates, before
+    // it decides (#276). On Postgres, another connection can commit there.
+    const db = h.app.services.db;
+    const query = db.query;
+    db.query = (async (text: string, params?: unknown[]) => {
+      const rows = await query(text, params);
+      if (text.includes("state = 'ready'")) {
+        db.query = query;
+        host.agent.completeJobs();
+        await until(
+          async () => (await getTemplate(alice, projectId))?.state === "ready",
+        );
+      }
+      return rows;
+    }) as typeof query;
+    // `choose` starts a build without waiting for it, so count the calls:
+    // a job that is not sent yet is not on the host.
+    const templates = h.app.services.templates;
+    const build = templates.build;
+    let calls = 0;
+    templates.build = (...args) => {
+      calls += 1;
+      return build.apply(templates, args);
+    };
+    expect(await templates.choose(projectId, "host-1")).toBe("wait");
+    templates.build = build;
+    expect(calls).toBe(0);
+  });
+
   test("a spawn during a rebuild uses the older ready template", async () => {
     const alice = await owner();
     const projectId = await project(alice);

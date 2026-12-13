@@ -1679,6 +1679,9 @@ describe("turn start timeout", () => {
     // The first send was before this time, and the resend comes at least
     // 1 s later, after the reopen delay.
     const firstSent = Date.now();
+    // Pumps that were queued before the send find the channel open. After
+    // the close, a pump resends at once, and the reopen delay is gone (#277).
+    await h.app.services.turns.idle();
     channels[0]?.close("test drop");
     await until(() => channels.length === 2);
     // After the limit from the first send, before the limit from the resend.

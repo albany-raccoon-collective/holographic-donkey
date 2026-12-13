@@ -100,24 +100,25 @@ export class Templates {
     hostId: string,
   ): Promise<TemplateChoice | "wait"> {
     await this.expireBuilds();
-    const ready = await one(
-      this.deps.db,
-      `SELECT tp.id, tp.name FROM templates tp JOIN projects p ON p.id = tp.project_id
-       WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state = 'ready'
-         AND tp.secrets_version >= p.secrets_version
-       ORDER BY tp.created_at DESC LIMIT 1`,
+    // One statement, so both rows come from one snapshot. With two, a build
+    // that ends between them looks like an out-of-date template (#276).
+    const rows = await this.deps.db.query(
+      `(SELECT 'ready' AS pick, tp.id, tp.name, tp.state
+        FROM templates tp JOIN projects p ON p.id = tp.project_id
+        WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state = 'ready'
+          AND tp.secrets_version >= p.secrets_version
+        ORDER BY tp.created_at DESC LIMIT 1)
+       UNION ALL
+       (SELECT 'newest', id, name, state FROM templates
+        WHERE project_id = $1 AND host_id = $2 AND state <> 'gone'
+        ORDER BY created_at DESC LIMIT 1)`,
       [projectId, hostId],
     );
+    const ready = rows.find((row) => row.pick === "ready");
     if (ready) {
       return { template: ready.name as string, templateId: ready.id as string };
     }
-    const newest = await one(
-      this.deps.db,
-      `SELECT state FROM templates
-       WHERE project_id = $1 AND host_id = $2 AND state <> 'gone'
-       ORDER BY created_at DESC LIMIT 1`,
-      [projectId, hostId],
-    );
+    const newest = rows.find((row) => row.pick === "newest");
     if (newest?.state === "failed") {
       return { template: this.deps.huskTemplate, templateId: null };
     }

@@ -90,6 +90,8 @@ export const SERVICES_REPORT_INTERVAL_MS = 1000;
  * `delete`. The protocol's `HUSK_DELETED_REASON` is the text for a failed turn.
  */
 export const HUSK_DELETED_CHANNEL_REASON = "The husk was deleted.";
+/** The reason a host agent gives when it closes a husk's channels for a failed wake (#183). */
+export const HUSK_WAKE_FAILED_CHANNEL_REASON = "The husk's wake failed.";
 /**
  * The most open stream channels of each husk, of all kinds together (#175).
  * The control plane has a lower limit; this one is a second line of defense.
@@ -709,15 +711,25 @@ export class HostAgent {
     }
   }
 
-  /** Marks a husk whose wake failed as failed, after it drops the old env file. */
-  private async wakeFailed(huskId: string, error: unknown): Promise<never> {
-    const outcome = await this.dropOldEnv(huskId);
-    this.setState(
+  /**
+   * Marks a husk whose wake failed as failed, after it closes the husk's
+   * channels and drops the old env file. A wake of a husk that runs already
+   * can fail with channels open, and the VM can then be paused or stopped.
+   */
+  private wakeFailed(huskId: string, error: unknown): Promise<never> {
+    return this.closingChannels(
       huskId,
-      "failed",
-      `wake failed: ${errorMessage(error)}; ${outcome}`,
+      HUSK_WAKE_FAILED_CHANNEL_REASON,
+      async () => {
+        const outcome = await this.dropOldEnv(huskId);
+        this.setState(
+          huskId,
+          "failed",
+          `wake failed: ${errorMessage(error)}; ${outcome}`,
+        );
+        throw error;
+      },
     );
-    throw error;
   }
 
   /**

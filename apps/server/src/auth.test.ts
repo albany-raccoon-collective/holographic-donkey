@@ -13,6 +13,9 @@ import {
 } from "./test/harness.ts";
 import { SoftPasskey } from "./test/soft-passkey.ts";
 
+/** A failed login costs one real Argon2id check, about 150 ms on an idle CPU. */
+const FAILED_LOGINS_TIMEOUT_MS = 30_000;
+
 let h: Harness;
 beforeEach(async () => {
   h = await startServer();
@@ -313,73 +316,81 @@ describe("login", () => {
     expect(unknown.body).toEqual(wrong.body);
   });
 
-  test("failures per account get a growing wait, and the account is not locked for good", async () => {
-    await createUser(h, "alice");
-    const client = (await login("alice", "wrong password number 0")).client;
-    for (let i = 1; i < 6; i++) {
-      const reply = await client.req("POST", "/api/auth/login", {
+  test(
+    "failures per account get a growing wait, and the account is not locked for good",
+    async () => {
+      await createUser(h, "alice");
+      const client = (await login("alice", "wrong password number 0")).client;
+      for (let i = 1; i < 6; i++) {
+        const reply = await client.req("POST", "/api/auth/login", {
+          username: "alice",
+          password: `wrong password number ${i}`,
+        });
+        expect(reply.status).toBe(401);
+      }
+      const limited = await client.req("POST", "/api/auth/login", {
         username: "alice",
-        password: `wrong password number ${i}`,
+        password: PASSWORD,
       });
-      expect(reply.status).toBe(401);
-    }
-    const limited = await client.req("POST", "/api/auth/login", {
-      username: "alice",
-      password: PASSWORD,
-    });
-    expect(limited.status).toBe(429);
-    expect(limited.body.error.code).toBe("rate-limited");
-    const first = Number(limited.headers.get("retry-after"));
-    expect(first).toBeGreaterThan(0);
-    h.advance(first * 1000);
-    // One more failure doubles the wait.
-    await client.req("POST", "/api/auth/login", {
-      username: "alice",
-      password: "wrong again 1234",
-    });
-    const second = await client.req("POST", "/api/auth/login", {
-      username: "alice",
-      password: PASSWORD,
-    });
-    expect(second.status).toBe(429);
-    expect(Number(second.headers.get("retry-after"))).toBeGreaterThan(first);
-    // An unknown account is limited the same way.
-    for (let i = 0; i < 6; i++) {
+      expect(limited.status).toBe(429);
+      expect(limited.body.error.code).toBe("rate-limited");
+      const first = Number(limited.headers.get("retry-after"));
+      expect(first).toBeGreaterThan(0);
+      h.advance(first * 1000);
+      // One more failure doubles the wait.
       await client.req("POST", "/api/auth/login", {
-        username: "ghost",
-        password: `guess number ${i}`,
+        username: "alice",
+        password: "wrong again 1234",
       });
-    }
-    expect(
-      (
+      const second = await client.req("POST", "/api/auth/login", {
+        username: "alice",
+        password: PASSWORD,
+      });
+      expect(second.status).toBe(429);
+      expect(Number(second.headers.get("retry-after"))).toBeGreaterThan(first);
+      // An unknown account is limited the same way.
+      for (let i = 0; i < 6; i++) {
         await client.req("POST", "/api/auth/login", {
           username: "ghost",
-          password: "x".repeat(12),
-        })
-      ).status,
-    ).toBe(429);
-    h.advance(16 * 60_000);
-    const later = await client.req("POST", "/api/auth/login", {
-      username: "alice",
-      password: PASSWORD,
-    });
-    expect(later.status).toBe(200);
-  });
+          password: `guess number ${i}`,
+        });
+      }
+      expect(
+        (
+          await client.req("POST", "/api/auth/login", {
+            username: "ghost",
+            password: "x".repeat(12),
+          })
+        ).status,
+      ).toBe(429);
+      h.advance(16 * 60_000);
+      const later = await client.req("POST", "/api/auth/login", {
+        username: "alice",
+        password: PASSWORD,
+      });
+      expect(later.status).toBe(200);
+    },
+    FAILED_LOGINS_TIMEOUT_MS,
+  );
 
-  test("failures per IP address are limited across accounts", async () => {
-    const client = new Client(h);
-    await client.req("GET", "/api/auth/csrf");
-    let status = 0;
-    for (let i = 0; i < 22; i++) {
-      status = (
-        await client.req("POST", "/api/auth/login", {
-          username: `user${i}`,
-          password: "wrong password 12",
-        })
-      ).status;
-    }
-    expect(status).toBe(429);
-  });
+  test(
+    "failures per IP address are limited across accounts",
+    async () => {
+      const client = new Client(h);
+      await client.req("GET", "/api/auth/csrf");
+      let status = 0;
+      for (let i = 0; i < 22; i++) {
+        status = (
+          await client.req("POST", "/api/auth/login", {
+            username: `user${i}`,
+            password: "wrong password 12",
+          })
+        ).status;
+      }
+      expect(status).toBe(429);
+    },
+    FAILED_LOGINS_TIMEOUT_MS,
+  );
 
   test("an account without a second factor can do nothing but enroll", async () => {
     await createUser(h, "alice");
@@ -698,7 +709,15 @@ describe("invites", () => {
 
 describe("audit log", () => {
   test("records logins, failed logins, second-factor changes, session revokes, and credential changes", async () => {
-    const user = await activeUser(h, "alice");
+    // Enroll through the API, because the audit log must show `second-factor.added`.
+    await createUser(h, "alice");
+    const first = await login("alice");
+    const setup = await first.client.req("POST", "/api/me/totp/setup", {});
+    const confirm = await first.client.req("POST", "/api/me/totp/confirm", {
+      code: await totp(h, setup.body.secret),
+    });
+    expect(confirm.body.stage).toBe("active");
+    const user = { client: first.client, totpSecret: setup.body.secret };
     await login("alice", "a wrong password!");
     await reauth(h, user);
     const login2 = await login("alice");

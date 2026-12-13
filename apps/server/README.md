@@ -135,4 +135,8 @@ Put it behind Caddy with `tls internal` as well, or give host agents the CA cert
 
 `bun test apps/server` runs every test with PGlite (Postgres in WebAssembly) and an in-memory Redis, so no services are needed.
 Set `HD_TEST_DATABASE_URL` to a Postgres server URL, such as `postgres://postgres:pw@127.0.0.1:5432/postgres`, to run them against real Postgres instead; each test makes and drops its own database.
+`activeUser()` in `src/test/harness.ts` makes a user with an active session through `Sessions.create()`, with no login, so most tests pay for no Argon2id check.
+Test users share one password hash, made once for each run with the production Argon2id cost.
+Only the login tests that must fail many logins have a longer timeout.
+`test-imports.test.ts` fails if a file outside `src/test/` imports from it.
 The opt-in test in `github.live.test.ts` runs against a real test GitHub App on a scratch repo when its `HD_TEST_GITHUB_*` variables are set.

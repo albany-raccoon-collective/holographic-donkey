@@ -49,8 +49,10 @@ In the husk, each turn runs in its own child cgroup of the runner's cgroup, so t
 A tool that outlives a turn that ended by itself keeps running in its cgroup until the unit stops.
 Without a cgroup, as in the tests that do not run under systemd, the runner sends SIGKILL to Claude Code's process group instead, which does not reach a tool in a new session.
 
-A command that Claude Code starts in a window of the shared tmux session (`tmux -L hd-terminal`, session `main`) is in the terminal unit's cgroup, not the turn's, so `turn.stop` does not kill it (#77, question 5).
+A command that Claude Code starts in a window of the shared tmux session (socket `TERMINAL_TMUX_SOCKET`, session `TERMINAL_SESSION`) is in the terminal unit's cgroup, not the turn's, so `turn.stop` does not kill it (#77, question 5).
 The Terminal section of the managed `CLAUDE.md` (`husk/managed-claude.md`) tells Claude Code about this session, so the runner adds no system prompt.
+It tells Claude Code to give each command window a unique name, to read the output with `capture-pane -p -S -`, and to close the window with `kill-window` afterwards.
+It also allows long-running processes, such as dev servers, in this session (#214; this replaces #59).
 
 Claude Code never gets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`; it gets only the turn token from `apiKeyHelper`.
 

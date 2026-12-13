@@ -537,8 +537,6 @@ export function createApp(deps: AppDeps): App {
         }
         const data = ws.data;
         const { threadId, afterSeq } = data;
-        // An open thread page is an interaction; the sweeper renews it.
-        await turns.husks.touch(threadId);
         const buffered: StreamMessage[] = [];
         let replaying = true;
         data.unsubscribe = events.subscribe(threadId, {
@@ -550,6 +548,10 @@ export function createApp(deps: AppDeps): App {
           },
           close: (code, reason) => ws.close(code, reason),
         });
+        // An open thread page is an interaction; the sweeper renews it. The
+        // subscribe comes before the first await, so a sweep during this
+        // touch sees the stream, and a close during it unsubscribes.
+        await turns.husks.touch(threadId);
         let seq = afterSeq;
         for (;;) {
           const page = await storedEvents(db, threadId, seq, 1000);

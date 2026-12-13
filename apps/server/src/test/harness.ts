@@ -244,7 +244,24 @@ export interface Harness {
   portalPort: number;
   internalBase: string;
   advance(ms: number): void;
+  /**
+   * Restarts the server, as a new hd-server process does: the app and its
+   * listeners stop, and a new app starts with the same database, Redis, key,
+   * GitHub, and clock. The new server has new ports. Do not use this harness
+   * after it; close the one it returns.
+   */
+  restart(): Promise<Harness>;
   close(): Promise<void>;
+}
+
+/** What a restarted server keeps from the server before it. */
+interface Kept {
+  db: Db;
+  kv: MemoryKv;
+  box: SecretBox;
+  clock: { t: number };
+  github: FakeGithub;
+  anthropic: FakeAnthropic;
 }
 
 export async function startServer(
@@ -254,12 +271,13 @@ export async function startServer(
     webDistDir?: string;
     lifecycle?: Partial<LifecycleSettings>;
   } = {},
+  kept?: Kept,
 ): Promise<Harness> {
-  const clock = { t: Date.parse("2026-12-10T12:00:00Z") };
+  const clock = kept?.clock ?? { t: Date.parse("2026-12-10T12:00:00Z") };
   const now = () => new Date(clock.t);
   const lines: string[] = [];
-  const db = await createTestDb();
-  const kv = new MemoryKv();
+  const db = kept?.db ?? (await createTestDb());
+  const kv = kept?.kv ?? new MemoryKv();
   kv.now = () => clock.t;
   const kvWrites: string[] = [];
   const set = kv.set.bind(kv);
@@ -288,12 +306,15 @@ export async function startServer(
   };
   const github = new FakeGithub(() => clock.t);
   const anthropic = new FakeAnthropic();
+  const box =
+    kept?.box ??
+    (await SecretBox.fromKey(crypto.getRandomValues(new Uint8Array(32))));
   const app = createApp({
     config,
     db,
     kv,
     log: createLogger((line) => lines.push(line)),
-    box: await SecretBox.fromKey(crypto.getRandomValues(new Uint8Array(32))),
+    box,
     github,
     now,
     heartbeatIntervalMs: 3_600_000,
@@ -312,6 +333,12 @@ export async function startServer(
     app.portal.listen(0, "127.0.0.1", resolve),
   );
   const portalAddress = app.portal.address();
+  const stop = () => {
+    app.close();
+    web.stop(true);
+    husk.stop(true);
+    internal.stop(true);
+  };
   return {
     app,
     db,
@@ -330,11 +357,12 @@ export async function startServer(
     advance: (ms) => {
       clock.t += ms;
     },
+    async restart() {
+      stop();
+      return startServer(options, { db, kv, box, clock, github, anthropic });
+    },
     async close() {
-      app.close();
-      web.stop(true);
-      husk.stop(true);
-      internal.stop(true);
+      stop();
       await db.close();
     },
   };

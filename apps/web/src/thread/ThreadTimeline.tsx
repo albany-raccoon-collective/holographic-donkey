@@ -1,4 +1,5 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
+import { Fragment } from "react";
 import type { ModelChoice, ThreadNotice, Usage } from "../api.ts";
 import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
 import type {
@@ -36,6 +37,12 @@ type Props = {
   createdAt?: (turnId: string) => string | undefined;
   /** The model of a turn, from its `Turn`. Undefined shows no model. */
   model?: (turnId: string) => ModelChoice | null | undefined;
+  /**
+   * The message a turn's sender wrote, from its `Turn`. Claude Code does not
+   * send it back as a `user` event, so the page shows it above the reply. A
+   * `user` text event replaces it.
+   */
+  messageText?: (turnId: string) => string | undefined;
 };
 
 export function ThreadTimeline({
@@ -46,6 +53,7 @@ export function ThreadTimeline({
   notices = [],
   createdAt,
   model,
+  messageText,
 }: Props) {
   // Each notice shows before the first turn created after it, or at the end.
   // A notice never shows before an older notice.
@@ -94,6 +102,7 @@ export function ThreadTimeline({
             billed={billed}
             senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
             model={model?.(turn.turnId)}
+            message={messageText?.(turn.turnId)}
           />,
         ];
       })}
@@ -122,15 +131,26 @@ function TurnView({
   billed,
   senderUserId,
   model,
+  message,
 }: {
   turn: Turn;
   userName: (userId: string) => string;
   billed: Props["billed"];
   senderUserId: string | undefined;
   model: ModelChoice | null | undefined;
+  message: string | undefined;
 }) {
   const sender =
     senderUserId === undefined ? "Unknown sender" : userName(senderUserId);
+  // Show the message from the turn unless a `user` event already carried it.
+  // That event comes first, and its text can differ from the turn's, so do not
+  // compare them. A later prompt item is a text block next to a tool result.
+  const showMessage = message !== undefined && turn.items[0]?.kind !== "prompt";
+  // The reply starts at the first item that is not a message. A "Claude" label
+  // goes before it, so the reply does not look like the sender's words.
+  const found = turn.items.findIndex((item) => item.kind !== "prompt");
+  const replyAt =
+    found !== -1 ? found : turn.partial.length > 0 ? turn.items.length : -1;
   return (
     <article
       className={`turn turn-${turn.status}`}
@@ -147,9 +167,14 @@ function TurnView({
         </span>
         <TurnUsage turn={turn} billed={billed?.(turn.turnId)} />
       </header>
-      {turn.items.map((item) => (
-        <ItemView key={item.key} item={item} />
+      {showMessage && <p className="item-prompt">{message}</p>}
+      {turn.items.map((item, i) => (
+        <Fragment key={item.key}>
+          {i === replyAt && <ReplyLabel />}
+          <ItemView item={item} />
+        </Fragment>
       ))}
+      {replyAt === turn.items.length && <ReplyLabel />}
       {turn.partial.map((block) => (
         <PartialView key={`${block.messageId}.${block.index}`} block={block} />
       ))}
@@ -160,6 +185,10 @@ function TurnView({
       )}
     </article>
   );
+}
+
+function ReplyLabel() {
+  return <p className="turn-reply-label">Claude</p>;
 }
 
 function TurnUsage({ turn, billed }: { turn: Turn; billed?: Usage }) {

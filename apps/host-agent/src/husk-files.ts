@@ -4,6 +4,7 @@ import {
   HUSK_ENV_PATH,
   type Project,
 } from "@holographic-donkey/protocol";
+import ampShim from "../../../husk/amp.mjs" with { type: "text" };
 import connectScript from "../../../husk/connect.mjs" with { type: "text" };
 import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey.mjs" with {
   type: "text",
@@ -31,6 +32,9 @@ export const HUSK_FILES = {
   hdServices: `${HUSK_FILES_DIR}/hd-services.mjs`,
   /** The command that Claude Code and a terminal user run. */
   hdServicesCommand: "/usr/local/bin/hd-services",
+  amp: `${HUSK_FILES_DIR}/amp.mjs`,
+  /** The `amp` shim (#154): maps `amp orb service(s)` to hd-services. */
+  ampCommand: "/usr/local/bin/amp",
   /**
    * Claude Code's managed policy CLAUDE.md on Linux. Claude Code loads it in
    * every session before the user and project files, and
@@ -47,6 +51,10 @@ const HD_SERVICES_WRAPPER = `#!/bin/sh
 exec node ${HUSK_FILES.hdServices} "$@"
 `;
 
+const AMP_WRAPPER = `#!/bin/sh
+exec node ${HUSK_FILES.amp} "$@"
+`;
+
 /** Every file installHuskFiles writes, with its text and mode. All are root's. */
 const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.relayBridge, relayBridge, "755"],
@@ -54,6 +62,8 @@ const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.gitCredentialHelper, gitCredentialHelper, "755"],
   [HUSK_FILES.hdServices, HD_SERVICES_SCRIPT, "644"],
   [HUSK_FILES.hdServicesCommand, HD_SERVICES_WRAPPER, "755"],
+  [HUSK_FILES.amp, ampShim, "644"],
+  [HUSK_FILES.ampCommand, AMP_WRAPPER, "755"],
   [HUSK_FILES.managedClaudeMd, managedClaudeMd, "644"],
 ];
 

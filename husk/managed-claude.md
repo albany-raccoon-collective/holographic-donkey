@@ -5,6 +5,8 @@ You run in a husk, a VM for this thread. The repo is in `/workspace/repo`. Each 
 ## Services
 
 Services from `.amp/services.yaml` run as systemd user units through `hd-services`. They start when the husk starts. Use `hd-services` in place of `amp orb services` and `amp orb service`.
+The `amp` command here is a small shim, not the Amp CLI: `amp orb service(s) ensure|list|status|logs|stop|restart` runs the `hd-services` command with the same name, and every other `amp` command exits with code 2.
+If a repo's docs say `amp orb services ensure`, you may run it as written, but `hd-services` is the same.
 
 - `hd-services list`: the declared services and their ports.
 - `hd-services status`: the health of each service.

@@ -204,13 +204,17 @@ Agreed on #25:
 Each husk runs the services of its repo's `.amp/services.yaml` with `hd-services` (`husk/services/`, #79).
 Services are systemd user units of `husk`, so they keep running through a pause and come back after a stop and start.
 
-- At spawn, the host agent installs `/opt/holographic-donkey/hd-services.mjs`, `/usr/local/bin/hd-services`, and the managed `/etc/claude-code/CLAUDE.md`.
+- At spawn, the host agent installs `/opt/holographic-donkey/hd-services.mjs`, `/usr/local/bin/hd-services`, `/opt/holographic-donkey/amp.mjs` with its wrapper `/usr/local/bin/amp` (the `amp` shim), and the managed `/etc/claude-code/CLAUDE.md`.
   It runs `loginctl enable-linger husk`, and waits up to 10 s for husk's user manager.
   Spawn does this, not `build-base.sh`, so a template from an older base VM also works.
 - After each spawn and each wake of a `stopped` husk, after `~/.env` and `.agents/resume`, it runs `hd-services ensure --boot --json` as `husk`, with a 120 s timeout.
   `--boot` does not start a service that `hd-services stop` stopped.
   A failure is logged and does not fail the job.
   A wake from `paused` runs nothing.
+- The `amp` shim (`husk/amp.mjs`, #154) maps `amp orb service(s) ensure|list|status|logs|stop|restart` to `hd-services`, and refuses every other command with exit code 2.
+  If setup installs the real Amp CLI for `husk`, it links `~/.local/bin/amp`.
+  Ubuntu's `~/.profile` puts that folder before `/usr/local/bin` when it exists, so the real CLI wins in login shells, in the Terminal's tmux shells, and in the PATH that the host agent records for Claude Code (#226).
+  The shim wins in a plain `bash -c` or `sh -c`, and when setup installs the real CLI as `root`, which uses `/root`.
 - It runs `hd-services watch` as `husk` in each running husk, and starts it again 5 s after it exits.
   Each line is a report.
   The host agent checks it with `ServicesReportSchema`, and drops a bad line or a line over 256 KiB with a log entry.

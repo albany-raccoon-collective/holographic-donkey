@@ -108,11 +108,13 @@ describe("turns", () => {
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
     });
+    const firstTurnId = crypto.randomUUID();
+    const secondTurnId = crypto.randomUUID();
     const sent = await alice.client.req(
       "POST",
       `/api/threads/${threadId}/messages`,
       {
-        turnId: crypto.randomUUID(),
+        turnId: firstTurnId,
         text: "First, from alice",
       },
     );
@@ -121,7 +123,7 @@ describe("turns", () => {
       "POST",
       `/api/threads/${threadId}/messages`,
       {
-        turnId: crypto.randomUUID(),
+        turnId: secondTurnId,
         text: "Second, from bob",
       },
     );
@@ -145,7 +147,11 @@ describe("turns", () => {
       JSON.stringify(await h.db.query("SELECT * FROM turn_tokens")),
     ).not.toContain(first.token);
 
-    host.runnerFor(husk as string).finishTurns();
+    // A turn is running in the database before turn.start reaches the
+    // runner, so wait for the runner before it finishes the turn.
+    const runner = host.runnerFor(husk as string);
+    await until(() => runner.running.has(firstTurnId));
+    runner.finishTurns();
     await until(
       async () => (await turns(alice, threadId))[1]?.status === "running",
     );
@@ -158,7 +164,8 @@ describe("turns", () => {
       bob.id,
     );
 
-    host.runnerFor(husk as string).finishTurns();
+    await until(() => runner.running.has(secondTurnId));
+    runner.finishTurns();
     await until(
       async () => (await turns(alice, threadId))[1]?.status === "completed",
     );
@@ -170,6 +177,27 @@ describe("turns", () => {
     });
     // Both turns ran in one husk, spawned once.
     expect(host.agent.husks.size).toBe(1);
+  });
+
+  test("a thread view that fails to publish after a turn change is logged, not left unhandled", async () => {
+    const { alice, threadId } = await sharedThread();
+    await connectHost(h, "host-1");
+    // Only threadView reads thread_notices; make that read fail.
+    const query = h.db.query;
+    h.db.query = (async (text: string, params?: unknown[]) => {
+      if (text.includes("FROM thread_notices")) throw new Error("db gone");
+      return query(text, params);
+    }) as typeof query;
+    const sent = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/messages`,
+      { turnId: crypto.randomUUID(), text: "Hello" },
+    );
+    expect(sent.status).toBe(202);
+    await until(() =>
+      h.lines.some((line) => line.includes("thread publish failed")),
+    );
+    h.db.query = query;
   });
 
   test("a message sent twice with the same turn ID starts one turn", async () => {

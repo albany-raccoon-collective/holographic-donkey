@@ -703,10 +703,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
       // A shell of husk outside the turn, such as the terminal's, has no token.
       const shell = await driver.exec(
         husk1,
-        ["bash", "-lc", 'printf "%s" "${GH_TOKEN-unset}"'],
+        ["bash", "-lc", "printenv GH_TOKEN || echo unset"],
         { user: "husk" },
       );
-      expect(shell.stdout).toBe("unset");
+      expect(shell.stdout).toBe("unset\n");
 
       const parent = (
         await driver.exec(husk1, ["git", "rev-parse", `${head}~1`], {

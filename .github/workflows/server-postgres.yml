@@ -1,0 +1,29 @@
+name: Server Postgres
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, incus]
+    timeout-minutes: 10
+    steps:
+      - run: |
+          set -x
+          id; uname -a; cat /etc/os-release
+          nproc; free -m; df -h / /tmp
+          for c in docker podman incus apt-get sudo psql pg_ctl pg_ctlcluster initdb unzip curl bun; do command -v $c || echo "no $c"; done
+          ls /usr/lib/postgresql 2>/dev/null || true
+          sudo -n true && echo "sudo ok" || echo "no sudo"
+          env | grep -E '^(HD_|INCUS|RUNNER_)' | sed 's/=.*//' 
+          echo "HD_CI_INCUS_PROJECT=${HD_CI_INCUS_PROJECT:-}"
+          incus --project "$HD_CI_INCUS_PROJECT" list --format csv || true
+          incus --project "$HD_CI_INCUS_PROJECT" project show "$HD_CI_INCUS_PROJECT" 2>&1 | head -40 || true
+          incus remote list 2>&1 | head || true
+          timeout 20 apt-get -s install postgresql-17 2>&1 | tail -5 || true
+          curl -sS -o /dev/null -w '%{http_code}\n' https://apt.postgresql.org/pub/repos/apt/ || true
+          curl -sS -o /dev/null -w '%{http_code}\n' https://images.linuxcontainers.org/ || true

@@ -940,33 +940,35 @@ export class Turns {
     }
     const token = generateTurnToken();
     const expiresAt = new Date(this.deps.now().getTime() + TURN_TOKEN_TTL_MS);
-    const started = await this.deps.db.transaction(async (tx) => {
-      const updated = await tx.query(
-        `UPDATE turns SET status = 'running', husk_id = $2, waiting = NULL
-         WHERE id = $1 AND status = 'queued' RETURNING id`,
-        [turnId, husk.id],
-      );
-      if (updated.length !== 1) return false;
-      await tx.query(
-        `INSERT INTO turn_tokens (token_hash, turn_id, thread_id, sender_user_id, expires_at, token_sealed)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [
-          sha256(token),
-          turnId,
-          threadId,
-          next.sender_user_id,
-          expiresAt,
-          await this.deps.box.seal(token, `turn:${turnId}`),
-        ],
-      );
-      return true;
-    });
-    if (!started) {
-      this.kick(threadId);
-      return;
-    }
+    // In unsent before the commit, because another connection can see
+    // 'running' before this one gets the commit's answer.
     this.unsent.add(turnId);
     try {
+      const started = await this.deps.db.transaction(async (tx) => {
+        const updated = await tx.query(
+          `UPDATE turns SET status = 'running', husk_id = $2, waiting = NULL
+           WHERE id = $1 AND status = 'queued' RETURNING id`,
+          [turnId, husk.id],
+        );
+        if (updated.length !== 1) return false;
+        await tx.query(
+          `INSERT INTO turn_tokens (token_hash, turn_id, thread_id, sender_user_id, expires_at, token_sealed)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            sha256(token),
+            turnId,
+            threadId,
+            next.sender_user_id,
+            expiresAt,
+            await this.deps.box.seal(token, `turn:${turnId}`),
+          ],
+        );
+        return true;
+      });
+      if (!started) {
+        this.kick(threadId);
+        return;
+      }
       await this.mintGhToken(thread, turnId);
       await this.sendStart(husk.hostId, husk.id, thread, next, true);
     } finally {

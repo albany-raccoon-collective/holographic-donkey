@@ -120,6 +120,13 @@ a {
   padding: 8px 12px;
 }
 
+.turn-reply-label {
+  margin: 12px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 .item-thinking,
 .item-tool,
 .item-unknown {

@@ -2,6 +2,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   useCallback,
+  useEffect,
   useRef,
   useState,
 } from "react";
@@ -228,9 +229,32 @@ export function ThreadView({
     );
     setReloaded({ thread: latest, streamThreadBefore: stream.thread });
   }, [loadedThread.id, stream.thread]);
+  // The stream does not replay `turn` frames after a reconnect, so a turn that
+  // started while the socket was down is not in `turns`. Load them again once
+  // for each turn ID that the timeline shows and `turns` lacks.
+  const [reloadedTurns, setReloadedTurns] = useState<ApiTurn[]>([]);
+  const asked = useRef(new Set<string>());
   const turns: Record<string, ApiTurn> = {};
   for (const turn of initialTurns) turns[turn.id] = turn;
+  for (const turn of reloadedTurns) turns[turn.id] = turn;
   Object.assign(turns, stream.turns);
+  const unknownTurns = stream.timeline.turns
+    .map((t) => t.turnId)
+    .filter((id) => !turns[id])
+    .join(" ");
+  useEffect(() => {
+    const fresh = unknownTurns
+      .split(" ")
+      .filter((id) => id && !asked.current.has(id));
+    if (fresh.length === 0) return;
+    for (const id of fresh) asked.current.add(id);
+    api
+      .get<{ turns: ApiTurn[] }>(
+        `/api/threads/${encodeURIComponent(loadedThread.id)}/turns`,
+      )
+      .then((reply) => setReloadedTurns(reply.turns))
+      .catch(() => {});
+  }, [unknownTurns, loadedThread.id]);
 
   const names = new Map(thread.members.map((m) => [m.id, m.displayName]));
   const userName = (id: string) =>
@@ -321,6 +345,7 @@ export function ThreadView({
         sender={(turnId) => turns[turnId]?.senderUserId}
         notices={thread.notices}
         createdAt={(turnId) => turns[turnId]?.createdAt}
+        messageText={(turnId) => turns[turnId]?.text}
       />
       {waiting.map((turn) => (
         <article

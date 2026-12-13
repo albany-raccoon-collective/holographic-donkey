@@ -2,10 +2,11 @@ name: Server Postgres
 
 # Runs the server tests (`bun test` in apps/server) on real Postgres 17
 # (#140). PGlite does not show every Postgres failure, as #137 showed.
-# The job runs on a self-hosted runner on chocolate. The runner container has
-# no Docker and no sudo, so the job downloads the official PGDG packages with
-# apt as the runner user, unpacks them without root, and starts Postgres in
-# the job. Each job gets a fresh runner container, so nothing stays behind.
+# The job runs on a self-hosted runner on chocolate. The runner's base image
+# has the PGDG postgresql-17 binaries in /usr/lib/postgresql/17/bin, with no
+# cluster and no service. The job makes its own cluster as the runner user
+# and starts Postgres in the job. Each job gets a fresh runner container, so
+# nothing stays behind.
 # The check `server-postgres` is required for merge, so the workflow also
 # runs on the merge queue's commit.
 
@@ -49,47 +50,24 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Download Postgres 17 from PGDG
-        run: |
-          set -euo pipefail
-          PG_ROOT=$RUNNER_TEMP/pg17
-          echo "PG_ROOT=$PG_ROOT" >> "$GITHUB_ENV"
-          mkdir -p "$PG_ROOT/apt/lists/partial" "$PG_ROOT/apt/archives/partial" "$PG_ROOT/debs" "$PG_ROOT/pkg"
-          # The PGDG signing key, fingerprint
-          # B97B 0AFC AA1A 47F0 44F2 44A0 7FCC 7D46 ACCC 4CF8, which has no
-          # expiry date. The runner has no gpg to check the fingerprint, so
-          # the job pins the key file by its sha256. apt checks the repo's
-          # signature with this key.
-          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$PG_ROOT/pgdg.asc"
-          echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  $PG_ROOT/pgdg.asc" | sha256sum -c -
-          # apt with its own sources, lists, and cache, so the runner user
-          # needs no root. It reads the system's dpkg status, but installs
-          # nothing.
-          cat > "$PG_ROOT/apt.conf" <<EOF
-          Dir::Etc::SourceList "$PG_ROOT/sources.list";
-          Dir::Etc::SourceParts "/nonexistent";
-          Dir::State::Lists "$PG_ROOT/apt/lists";
-          Dir::Cache "$PG_ROOT/apt";
-          Dir::Cache::archives "$PG_ROOT/apt/archives";
-          Debug::NoLocking "true";
-          EOF
-          . /etc/os-release
-          echo "deb [signed-by=$PG_ROOT/pgdg.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" > "$PG_ROOT/sources.list"
-          export APT_CONFIG="$PG_ROOT/apt.conf"
-          apt-get update -q
-          cd "$PG_ROOT/debs"
-          apt-get download postgresql-17 libpq5
-          for deb in *.deb; do dpkg-deb -x "$deb" "$PG_ROOT/pkg"; done
-          echo "$PG_ROOT/pkg/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=$PG_ROOT/pkg/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
       - name: Start Postgres 17
         run: |
           set -euo pipefail
-          postgres --version
-          initdb -D "$PG_ROOT/data" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >/dev/null
+          bin=/usr/lib/postgresql/17/bin
+          if [[ ! -x $bin/postgres ]]; then
+            echo "::error::$bin/postgres is missing. The base image of the chocolate runner slots must have the PGDG package postgresql-17. Runner: $RUNNER_NAME."
+            exit 1
+          fi
+          PG_ROOT=$RUNNER_TEMP/pg17
+          echo "PG_ROOT=$PG_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$PG_ROOT/socket"
+          "$bin/postgres" --version
+          "$bin/initdb" -D "$PG_ROOT/data" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >/dev/null
+          # Debian's build puts the socket in /var/run/postgresql, and the
+          # runner user cannot write there. The tests connect over TCP.
           # The data is thrown away after the job, so it needs no fsync.
-          pg_ctl -D "$PG_ROOT/data" -l "$PG_ROOT/postgres.log" -w \
-            -o "-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=$PG_ROOT -c fsync=off" start
+          "$bin/pg_ctl" -D "$PG_ROOT/data" -l "$PG_ROOT/postgres.log" -w \
+            -o "-k $PG_ROOT/socket -c listen_addresses=127.0.0.1 -c port=5432 -c fsync=off" start
       # This uses the bun in the runner container, not oven-sh/setup-bun.
       # The runner's bun can differ from the version that package.json pins.
       # Print the version, so a gap is easy to see.

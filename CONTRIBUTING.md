@@ -36,7 +36,7 @@ The orchestrator merges with a squash merge once CI passes and `review/agent` is
 
 Merges go through the GitHub merge queue, so a pull request does not have to be up to date with `main`. The orchestrator adds a pull request to the queue with `gh pr merge <n> --squash --match-head-commit <sha>`, after `test-incus` (if it ran) passed on that head. The queue merges the pull request onto the newest `main` and runs `check` on the result. In the queue, the [review gate](.github/workflows/review-gate.yml) job passes only if the pull request's head has `review/agent` = success. A push to the pull request takes it out of the queue.
 
-The required check `server-postgres` ([server-postgres.yml](.github/workflows/server-postgres.yml)) runs the server tests on real Postgres 17 on a self-hosted runner on `chocolate`.
+The required check `server-postgres` ([server-postgres.yml](.github/workflows/server-postgres.yml)) runs the server tests on real Postgres 17 on a self-hosted runner on `chocolate`, whose base image provides Postgres 17.
 It runs on each pull request, in the queue, and on each push to `main`.
 
 ## Follow-up work

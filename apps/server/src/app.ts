@@ -239,9 +239,13 @@ export function createApp(deps: AppDeps): App {
     disconnected: () => {},
   };
   turns.onThreadChanged = (threadId) => {
-    void threadView(db, threadId, config.lifecycle).then((thread) => {
-      if (thread) events.publish(threadId, { type: "thread", thread });
-    });
+    void threadView(db, threadId, config.lifecycle)
+      .then((thread) => {
+        if (thread) events.publish(threadId, { type: "thread", thread });
+      })
+      .catch((error) =>
+        log.error("thread publish failed", { threadId, error }),
+      );
   };
 
   // The model proxy, on the husk listener only. A rejected credential fails

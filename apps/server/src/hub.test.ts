@@ -21,6 +21,7 @@ import {
 } from "./hub.ts";
 import { MemoryKv } from "./kv.ts";
 import { createLogger } from "./log.ts";
+import { until } from "./test/harness.ts";
 
 let db: Db;
 let hub: HostHub;
@@ -125,7 +126,8 @@ test("runs spawn, exec, pause, wake, and delete against FakeHostAgent", async ()
     exec: (job) => ({ exitCode: 3, stdout: job.command.join(","), stderr: "" }),
   });
   expect(reply.type).toBe("register.accepted");
-  await Bun.sleep(1);
+  // The hub reads capacity after register's database writes.
+  await until(() => hub.capacity("host-1") !== undefined);
   expect(hub.capacity("host-1")?.cpus.total).toBe(16);
   expect(await hub.jobs.run("host-1", "j-spawn", spawn("h1"))).toEqual({
     ok: true,
@@ -269,7 +271,7 @@ test("register.husks reconciles husk state", async () => {
   const agent = new FakeHostAgent({ hostId: "host-1" });
   agent.husks.set("h-paused", "paused");
   await agent.connect(pair());
-  await Bun.sleep(5);
+  await until(() => reports.length === 2);
   expect(reports.map((r) => [r.huskId, r.state]).sort()).toEqual([
     ["h-gone", "deleted"],
     ["h-paused", "paused"],
@@ -298,7 +300,7 @@ test("the scheduler places a husk on the host with the most free memory and keep
   });
   await small.connect(pair("host-1"));
   await big.connect(pair("host-2"));
-  await Bun.sleep(1);
+  await until(() => !!hub.capacity("host-1") && !!hub.capacity("host-2"));
   const need = { size: { cpus: 2, memoryMiB: 4096, diskGiB: 20 }, gpus: 0 };
   // With only, a preferred host without room gets nothing, and no other
   // host gets it either. host-2 has room for this husk.

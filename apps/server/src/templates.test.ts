@@ -344,13 +344,21 @@ describe("re-point a project (#208)", () => {
   ];
   const repoPoint = (user: ActiveUser, projectId: string, repo: string) =>
     user.client.req("PATCH", `/api/projects/${projectId}`, { repo });
-  const stored = async (projectId: string) =>
-    (
-      await h.db.query(
-        "SELECT repo, installation_id, github_repo_id, previous_repos FROM projects WHERE id = $1",
-        [projectId],
-      )
-    )[0];
+  // Bun.SQL returns bigint columns as strings and PGlite as numbers; the
+  // server reads both with Number().
+  const stored = async (projectId: string) => {
+    const [row] = await h.db.query(
+      "SELECT repo, installation_id, github_repo_id, previous_repos FROM projects WHERE id = $1",
+      [projectId],
+    );
+    if (!row) return row;
+    const number = (value: unknown) => (value === null ? null : Number(value));
+    return {
+      ...row,
+      installation_id: number(row.installation_id),
+      github_repo_id: number(row.github_repo_id),
+    };
+  };
 
   test("the owner re-points to the same repo under a new name: the threads stay, the installation changes, and the template builds again from the new name", async () => {
     // Builds stay open, so the rebuild below can ask for a token.

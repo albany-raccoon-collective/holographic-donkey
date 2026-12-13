@@ -44,6 +44,9 @@ The Terminal tab connects to a fake terminal socket with a small shell that echo
 On a thread with no husk, such as "Fix the CI cache", the tab first shows "Starting a husk now…" for 4 seconds.
 On a paused or stopped husk it shows "Waking the husk…" for 1 second.
 
+Alice's default model is Sonnet, and her first turn on "Codeword notes" ran with Opus.
+Bob and Carol have no default model, so the model menu starts at "Claude Code default", which is Claude Code's own choice (#220).
+
 The Services panel (#79) shows the husk's services report from the stream.
 "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services.
 The other threads have no report yet, so they show no panel.

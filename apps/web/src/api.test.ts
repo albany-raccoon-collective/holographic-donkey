@@ -322,3 +322,43 @@ describe("fake API lifecycle", () => {
     });
   });
 });
+
+describe("fake API model (#220)", () => {
+  type Sent = { turn: { model: string | null } };
+  const message = (api: Api, body: object) =>
+    api.post<Sent>("/api/threads/thread-1/messages", {
+      turnId: crypto.randomUUID(),
+      text: "hello",
+      ...body,
+    });
+
+  test("a message without model uses the sender's default, as the server does", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    expect(await api.get("/api/me/default-model")).toEqual({
+      defaultModel: null,
+    });
+    expect((await message(api, {})).turn.model).toBeNull();
+    expect(
+      await api.put("/api/me/default-model", { defaultModel: "haiku" }),
+    ).toEqual({ defaultModel: "haiku" });
+    expect((await message(api, {})).turn.model).toBe("haiku");
+    expect((await message(api, { model: "opus" })).turn.model).toBe("opus");
+    expect((await message(api, { model: null })).turn.model).toBeNull();
+  });
+
+  test("refuses a model that is not a choice", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    for (const bad of [
+      api.put("/api/me/default-model", { defaultModel: "claude-opus-5-5" }),
+      api.put("/api/me/default-model", {}),
+      message(api, { model: "gpt" }),
+    ]) {
+      expect(await bad.catch((cause: unknown) => cause)).toMatchObject({
+        status: 400,
+        code: "invalid-request",
+      });
+    }
+  });
+});

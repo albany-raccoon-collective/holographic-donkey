@@ -1,6 +1,7 @@
 import {
   ENV_VALUE_MAX_BYTES,
   type HuskSize,
+  type ModelChoice,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
   type ServiceStatus,
@@ -27,7 +28,7 @@ export type User = {
 export type Session = { user: User; stage: Stage };
 export type AuthResult = Session & { csrfToken: string };
 
-export type { HuskSize };
+export type { HuskSize, ModelChoice };
 export type Project = {
   id: string;
   repo: string;
@@ -56,6 +57,8 @@ export type ApiTurn = {
   threadId: string;
   senderUserId: string;
   text: string;
+  /** The model the turn runs with. Null is Claude Code's own default. */
+  model: ModelChoice | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
   /** Why a queued turn waits. Null when the turn is not queued. */

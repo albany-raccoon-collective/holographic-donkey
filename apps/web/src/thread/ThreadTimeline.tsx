@@ -1,7 +1,7 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
 import { Fragment } from "react";
-import type { ThreadNotice, Usage } from "../api.ts";
-import { formatTime, formatTokens } from "../ui.tsx";
+import type { ModelChoice, ThreadNotice, Usage } from "../api.ts";
+import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -35,6 +35,8 @@ type Props = {
    * first turn created after it.
    */
   createdAt?: (turnId: string) => string | undefined;
+  /** The model of a turn, from its `Turn`. Undefined shows no model. */
+  model?: (turnId: string) => ModelChoice | null | undefined;
   /**
    * The message a turn's sender wrote, from its `Turn`. Claude Code does not
    * send it back as a `user` event, so the page shows it above the reply. A
@@ -50,6 +52,7 @@ export function ThreadTimeline({
   sender,
   notices = [],
   createdAt,
+  model,
   messageText,
 }: Props) {
   // Each notice shows before the first turn created after it, or at the end.
@@ -98,6 +101,7 @@ export function ThreadTimeline({
             userName={userName}
             billed={billed}
             senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
+            model={model?.(turn.turnId)}
             message={messageText?.(turn.turnId)}
           />,
         ];
@@ -126,12 +130,14 @@ function TurnView({
   userName,
   billed,
   senderUserId,
+  model,
   message,
 }: {
   turn: Turn;
   userName: (userId: string) => string;
   billed: Props["billed"];
   senderUserId: string | undefined;
+  model: ModelChoice | null | undefined;
   message: string | undefined;
 }) {
   const sender =
@@ -153,6 +159,9 @@ function TurnView({
     >
       <header className="turn-header">
         <span className="turn-sender">{sender}</span>
+        {model !== undefined && (
+          <span className="turn-model muted small">{modelLabel(model)}</span>
+        )}
         <span className={`turn-status status-${turn.status}`}>
           {statusLabel[turn.status]}
         </span>

@@ -1078,3 +1078,62 @@ test("a request to a port with nothing on it shows the state of the service on t
   expect(failed.body).toContain("status &#60;3&#62;.");
   expect(failed.body).not.toContain('http-equiv="refresh"');
 });
+
+test("a throw while a portal socket takes its channel closes the channel, logs it, and keeps the server up", async () => {
+  const { alice, newThread, portalOpens } = await setup();
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  // The first channel the hub opens throws when the socket sets `onData`.
+  const hub = h.app.services.hub;
+  const openPortal = hub.openPortal.bind(hub);
+  const opened: { closed: boolean }[] = [];
+  let throwOnce = true;
+  hub.openPortal = async (...args) => {
+    const channel = await openPortal(...args);
+    opened.push(channel);
+    if (throwOnce) {
+      throwOnce = false;
+      Object.defineProperty(channel, "onData", {
+        set() {
+          throw new Error("attach failed on purpose");
+        },
+      });
+    }
+    return channel;
+  };
+  try {
+    const failed = await portal("/page", { host, cookie }).catch(
+      () => undefined,
+    );
+    expect(failed?.status).not.toBe(200);
+    await until(() =>
+      h.lines.some((line) => line.includes("portal channel attach failed")),
+    );
+    const logged = h.lines
+      .map((line) => JSON.parse(line))
+      .filter((line) => line.message === "portal channel attach failed");
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({ level: "error" });
+    expect(logged[0].error.message).toBe("attach failed on purpose");
+    // The channel closes, so the husk end of it sees the close too.
+    await until(() => opened[0]?.closed === true);
+
+    // The server still answers, on a new channel.
+    const next = await portal("/again", { host, cookie });
+    expect(next.status).toBe(200);
+    expect(next.body).toBe("hello /again");
+    expect(portalOpens).toEqual([3000, 3000]);
+    await Bun.sleep(20);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    hub.openPortal = openPortal;
+  }
+});

@@ -23,6 +23,7 @@ import {
   type RepoAccess,
   type UserTokens,
 } from "../github.ts";
+import { SESSION_COOKIE } from "../http.ts";
 import { MemoryKv } from "../kv.ts";
 import { createLogger } from "../log.ts";
 
@@ -392,6 +393,16 @@ export class Client {
   }
 }
 
+/**
+ * The hash of `PASSWORD`, made once for the whole test run with the real
+ * Argon2id cost, and shared by every test user.
+ */
+let passwordHash: Promise<string> | undefined;
+const testPasswordHash = () => {
+  passwordHash ??= hashPassword(PASSWORD);
+  return passwordHash;
+};
+
 export async function createUser(
   h: Harness,
   username: string,
@@ -404,7 +415,7 @@ export async function createUser(
       id,
       username,
       username.toUpperCase(),
-      await hashPassword(PASSWORD),
+      await testPasswordHash(),
       options.admin ?? false,
     ],
   );
@@ -423,37 +434,46 @@ export interface ActiveUser {
   recoveryCodes: string[];
 }
 
-/** Makes a user, logs them in, and enrolls TOTP, leaving an active session. */
+/**
+ * Makes a user with an active session and TOTP enrolled, without a login.
+ * It makes the session with `Sessions.create()`, so no Argon2id check runs.
+ * A test that needs a real login makes its own `Client` and logs in.
+ */
 export async function activeUser(
   h: Harness,
   username: string,
   options: { admin?: boolean } = {},
 ): Promise<ActiveUser> {
+  // This copies the steps of `afterAdd()` in routes/me.ts (new recovery
+  // codes, then an active session with the reauth mark). If `afterAdd()`
+  // gets a new step, change this function too.
   const id = await createUser(h, username, options);
+  const { sessions, secondFactors } = h.app.services;
+  const { token, session } = await sessions.create(
+    id,
+    "active",
+    { userAgent: "hd-test", ip: "127.0.0.1" },
+    true,
+  );
   const client = new Client(h);
-  await client.req("GET", "/api/auth/csrf");
-  const login = await client.req("POST", "/api/auth/login", {
-    username,
-    password: PASSWORD,
-  });
-  if (login.body.stage !== "enroll")
-    throw new Error(JSON.stringify(login.body));
-  const setup = await client.req("POST", "/api/me/totp/setup", {});
-  const confirm = await client.req("POST", "/api/me/totp/confirm", {
-    code: await totp(h, setup.body.secret),
-  });
-  if (confirm.body.stage !== "active")
-    throw new Error(JSON.stringify(confirm.body));
+  client.cookies.set(SESSION_COOKIE, token);
+  client.csrf = session.csrfToken;
+  const { secret } = await secondFactors.startTotp(id, username, session.id);
+  if (!(await secondFactors.confirmTotp(id, session.id, await totp(h, secret))))
+    throw new Error("TOTP enrollment failed");
   return {
     id,
     client,
-    totpSecret: setup.body.secret,
-    recoveryCodes: confirm.body.recoveryCodes,
+    totpSecret: secret,
+    recoveryCodes: await secondFactors.newRecoveryCodes(id),
   };
 }
 
 /** Moves the clock to the next TOTP step and reauthenticates with a code. */
-export async function reauth(h: Harness, user: ActiveUser): Promise<void> {
+export async function reauth(
+  h: Harness,
+  user: Pick<ActiveUser, "client" | "totpSecret">,
+): Promise<void> {
   h.advance(30_000);
   const reply = await user.client.req("POST", "/api/auth/reauth", {
     totpCode: await totp(h, user.totpSecret),

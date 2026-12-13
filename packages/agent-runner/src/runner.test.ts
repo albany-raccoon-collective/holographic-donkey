@@ -451,16 +451,21 @@ test("entries of exactly ENV_TOTAL_MAX_BYTES load; one byte more gives no entrie
   );
   // 16 names of 3 bytes and values of up to 65,536 bytes. Each value has
   // characters that the file escapes, so the file is larger than its entries.
+  // The last value has "é", 2 bytes in UTF-8 but 1 UTF-16 code unit, so a
+  // count of string lengths in place of bytes fails at the boundary.
   const entries = (extra: number) =>
     Array.from({ length: 16 }, (_, i) => ({
       name: `S${String(i).padStart(2, "0")}`,
       value:
         i === 15
-          ? `$"${"z".repeat(ENV_VALUE_MAX_BYTES - 48 - 2 + extra)}`
+          ? `$"é${"z".repeat(ENV_VALUE_MAX_BYTES - 48 - 4 + extra)}`
           : `$"${"x".repeat(ENV_VALUE_MAX_BYTES - 2)}`,
     }));
   const bytes = (list: { name: string; value: string }[]) =>
-    list.reduce((sum, e) => sum + e.name.length + e.value.length, 0);
+    list.reduce(
+      (sum, e) => sum + Buffer.byteLength(e.name) + Buffer.byteLength(e.value),
+      0,
+    );
   expect(bytes(entries(0))).toBe(ENV_TOTAL_MAX_BYTES);
   expect(bytes(entries(1))).toBe(ENV_TOTAL_MAX_BYTES + 1);
   expect(ENV_TOTAL_MAX_BYTES).toBe(1_048_576);

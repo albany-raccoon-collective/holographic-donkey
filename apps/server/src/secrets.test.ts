@@ -515,11 +515,17 @@ describe("total cap (#111)", () => {
     const personal = (extra: number) =>
       Array.from({ length: 12 }, (_, i) => ({
         name: `U${String(i).padStart(2, "0")}`,
-        value: i === 11 ? "u".repeat(65_488 + extra) : "u".repeat(65_536),
+        // "é" is 2 bytes in UTF-8 but 1 UTF-16 code unit, so a count of
+        // string lengths in place of bytes fails at the boundary.
+        value: i === 11 ? `é${"u".repeat(65_486 + extra)}` : "u".repeat(65_536),
       }));
     const total = (list: { name: string; value: string }[]) =>
       4 * (3 + ENV_VALUE_MAX_BYTES) +
-      list.reduce((sum, e) => sum + e.name.length + e.value.length, 0);
+      list.reduce(
+        (sum, e) =>
+          sum + Buffer.byteLength(e.name) + Buffer.byteLength(e.value),
+        0,
+      );
     expect(total(personal(0))).toBe(ENV_TOTAL_MAX_BYTES);
     for (const { name, value } of personal(0)) {
       expect((await put(alice, `/api/me/secrets/${name}`, value)).status).toBe(

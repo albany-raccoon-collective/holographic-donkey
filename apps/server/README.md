@@ -2,7 +2,9 @@
 
 The control plane: thread server, job queue, scheduler, host hub, and the GitHub App connections that mint tokens for husks.
 
-Owned by the **control plane** track (`track:control-plane`). See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks). The browser API is in [API.md](API.md).
+Owned by the **control plane** track (`track:control-plane`).
+See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks).
+The browser API is in [API.md](API.md).
 
 ## Four listeners
 
@@ -13,17 +15,29 @@ Owned by the **control plane** track (`track:control-plane`). See [PLAN.md](../.
 | Portal | `PORTAL_LISTEN` (default `127.0.0.1:3002`) | Portal pages, by `Host` | Browsers, through Caddy |
 | Internal | `INTERNAL_LISTEN` (default `127.0.0.1:3003`) | `GET /tls-ask?domain=` and `GET /portal-names` | Caddy, and the machine's mDNS service through a proxy device |
 
-Husks run code that agents write. Let husks reach only the husk port with a firewall, never the web, portal, or internal port.
+Husks run code that agents write.
+Let husks reach only the husk port with a firewall, never the web, portal, or internal port.
 
 ## Terminal
 
-A thread member opens the husk's shared tmux session in the browser (#77, #86). `terminals.ts` serves `GET /api/threads/:id/terminal` on the web listener, and sends bytes and resizes over a `terminal` stream channel through the host hub, with credit for back pressure. It wakes a paused or stopped husk, or starts a husk for a thread with none, and opens the channel under the thread's lock, so no terminal opens while a pause, stop, or lifecycle delete runs. [API.md](API.md#thread-terminal-websocket) has the frames, the limits, and the close codes.
+A thread member opens the husk's shared tmux session in the browser (#77, #86).
+`terminals.ts` serves `GET /api/threads/:id/terminal` on the web listener, and sends bytes and resizes over a `terminal` stream channel through the host hub, with credit for back pressure.
+It wakes a paused or stopped husk, or starts a husk for a thread with none, and opens the channel under the thread's lock, so no terminal opens while a pause, stop, or lifecycle delete runs.
+[API.md](API.md#thread-terminal-websocket) has the frames, the limits, and the close codes.
 
 ## Portals
 
-A portal is a port of a thread's husk that the thread's members open in a browser (#78). `portals.ts` has the portals API, the portal login, and the proxy. The proxy sends each request over `portal` stream channels through the host hub, with one keep-alive agent for each husk and port. Each husk has at most 32 open portal channels; an idle channel closes after 30 seconds. `/tls-ask` answers 200 only for a registered portal name, so Caddy issues on-demand certificates only for portals. `/portal-names` lists one registered name on each line, for the service that announces them with Avahi. API.md has the login rules. A service with a `portal` entry in the husk's services report registers its port by itself (#161), and when nothing answers on a port, the page shows the health of the service on that port.
+A portal is a port of a thread's husk that the thread's members open in a browser (#78).
+`portals.ts` has the portals API, the portal login, and the proxy.
+The proxy sends each request over `portal` stream channels through the host hub, with one keep-alive agent for each husk and port.
+Each husk has at most 32 open portal channels; an idle channel closes after 30 seconds.
+`/tls-ask` answers 200 only for a registered portal name, so Caddy issues on-demand certificates only for portals.
+`/portal-names` lists one registered name on each line, for the service that announces them with Avahi.
+API.md has the login rules.
+A service with a `portal` entry in the husk's services report registers its port by itself (#161), and when nothing answers on a port, the page shows the health of the service on that port.
 
-The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the husk listener. Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-proxy`.
+The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the husk listener.
+Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-proxy`.
 
 ## Settings
 
@@ -51,7 +65,15 @@ The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the 
 
 ## Setup templates
 
-`templates.ts` keeps one setup template for each project on each host (#81 part E). It sends `build-template` jobs, and polls GitHub for base branch moves with `If-None-Match`, because GitHub cannot reach the control plane on the LAN. One build runs for each project on each host at a time. A build gets a read token for its repo with `token.request`, with the build job's ID in `huskId`, only while it runs, and only on the host that runs it. It gets the project's secrets (never personal secrets) with `env.request` by the same rules, and the server saves the project's secrets version on the template at that time (#97). Each project secret change increments `projects.secrets_version`. A template with a lower version is out of date: a spawn never copies it, and the server builds it again. After each host registers, the server sends `templates.prune` with the newest 10000 deleted projects, and it sends `templates.prune` with one project to each connected host when that project is deleted (#209). The list never holds a live project.
+`templates.ts` keeps one setup template for each project on each host (#81 part E).
+It sends `build-template` jobs, and polls GitHub for base branch moves with `If-None-Match`, because GitHub cannot reach the control plane on the LAN.
+One build runs for each project on each host at a time.
+A build gets a read token for its repo with `token.request`, with the build job's ID in `huskId`, only while it runs, and only on the host that runs it.
+It gets the project's secrets (never personal secrets) with `env.request` by the same rules, and the server saves the project's secrets version on the template at that time (#97).
+Each project secret change increments `projects.secrets_version`.
+A template with a lower version is out of date: a spawn never copies it, and the server builds it again.
+After each host registers, the server sends `templates.prune` with the newest 10000 deleted projects, and it sends `templates.prune` with one project to each connected host when that project is deleted (#209).
+The list never holds a live project.
 
 ## Commands
 
@@ -63,11 +85,13 @@ bun apps/server/src/main.ts host add chocolate   # prints the host token one tim
 bun apps/server/src/main.ts serve
 ```
 
-`admin create` makes the first account, and works only while no admin exists. Everyone else joins with an invite link from the admin.
+`admin create` makes the first account, and works only while no admin exists.
+Everyone else joins with an invite link from the admin.
 
 ## HTTPS on the LAN
 
-The web UI needs HTTPS, also on the LAN, because the session cookie is `__Host-` and `Secure`, and passkeys need a secure origin. Caddy serves it with its own local certificate authority.
+The web UI needs HTTPS, also on the LAN, because the session cookie is `__Host-` and `Secure`, and passkeys need a secure origin.
+Caddy serves it with its own local certificate authority.
 
 1. Install Caddy on the control plane.
 2. Write this Caddyfile, with your names:
@@ -80,17 +104,22 @@ The web UI needs HTTPS, also on the LAN, because the session cookie is `__Host-`
    ```
 
 3. Run `caddy run`, then `caddy trust` on the control plane.
-4. Copy Caddy's root certificate to each device that uses the web UI. It is at `~/.local/share/caddy/pki/authorities/local/root.crt` for the user that runs Caddy, or `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt` for the system service.
+4. Copy Caddy's root certificate to each device that uses the web UI.
+   It is at `~/.local/share/caddy/pki/authorities/local/root.crt` for the user that runs Caddy, or `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt` for the system service.
 5. Trust it one time on each device:
    - macOS: open it in Keychain Access, add it to System, and set it to Always Trust.
    - Windows: open it, choose Install Certificate, Local Machine, Trusted Root Certification Authorities.
-   - Linux: copy it to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`. Firefox has its own store: Settings, Certificates, Import.
+   - Linux: copy it to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`.
+     Firefox has its own store: Settings, Certificates, Import.
    - iOS: install the profile, then turn it on in Settings, General, About, Certificate Trust Settings.
    - Android: Settings, Security, Encryption and credentials, Install a certificate, CA certificate.
 6. Set `TRUST_PROXY=1` so rate limits see each browser's address.
 
-Host agents connect to the husk port. Put it behind Caddy with `tls internal` as well, or give host agents the CA certificate.
+Host agents connect to the husk port.
+Put it behind Caddy with `tls internal` as well, or give host agents the CA certificate.
 
 ## Tests
 
-`bun test apps/server` runs every test with PGlite (Postgres in WebAssembly) and an in-memory Redis, so no services are needed. Set `HD_TEST_DATABASE_URL` to a Postgres server URL, such as `postgres://postgres:pw@127.0.0.1:5432/postgres`, to run them against real Postgres instead; each test makes and drops its own database. The opt-in test in `github.live.test.ts` runs against a real test GitHub App on a scratch repo when its `HD_TEST_GITHUB_*` variables are set.
+`bun test apps/server` runs every test with PGlite (Postgres in WebAssembly) and an in-memory Redis, so no services are needed.
+Set `HD_TEST_DATABASE_URL` to a Postgres server URL, such as `postgres://postgres:pw@127.0.0.1:5432/postgres`, to run them against real Postgres instead; each test makes and drops its own database.
+The opt-in test in `github.live.test.ts` runs against a real test GitHub App on a scratch repo when its `HD_TEST_GITHUB_*` variables are set.

@@ -882,8 +882,7 @@ export class Turns {
         running.husk_state === "running" &&
         this.deps.hub.isConnected(hostId)
       ) {
-        this.openChannel(hostId, huskId, threadId);
-        await this.sendStart(huskId, thread, running);
+        await this.sendStart(hostId, huskId, thread, running);
       }
       return;
     }
@@ -957,10 +956,7 @@ export class Turns {
       return;
     }
     await this.mintGhToken(thread, turnId);
-    if (!this.channels.has(husk.id)) {
-      this.openChannel(husk.hostId, husk.id, threadId);
-    }
-    await this.sendStart(husk.id, thread, next);
+    await this.sendStart(husk.hostId, husk.id, thread, next);
     await this.husks.worked(threadId);
     await this.publishTurn(turnId);
     this.onThreadChanged?.(threadId);
@@ -1327,8 +1323,14 @@ export class Turns {
    * Sends `turn.start`, and fails the turn if no `turn.started` comes in
    * time. Each send starts the wait again. After a server restart, the pump
    * sends `turn.start` again, so the wait starts again too.
+   *
+   * It opens the husk's channel if it has none, after its reads and with no
+   * await before the write. A `turn.stop` then either finds no channel and
+   * ends the turn here, or comes after `turn.start`: a stop that came
+   * first would reach a runner that has not seen the turn and is ignored.
    */
   private async sendStart(
+    hostId: string,
     huskId: string,
     thread: Row,
     turn: Row,
@@ -1346,6 +1348,7 @@ export class Turns {
     const ghToken = row.gh_token_sealed
       ? await this.deps.box.open(row.gh_token_sealed as string, `gh:${turnId}`)
       : null;
+    if (!this.channels.has(huskId)) this.openChannel(hostId, huskId, threadId);
     const sent = this.write(huskId, {
       type: "turn.start",
       threadId,

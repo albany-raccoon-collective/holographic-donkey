@@ -73,8 +73,32 @@ Each turn gets its own `gh` token (#264), which `turn.start` carries as `ghToken
 - When the turn ends, the server wipes it and revokes it on GitHub: `DELETE /installation/token` for the bot, and `DELETE /applications/{client_id}/token` for the creator.
   A failed revoke is logged as `gh token not revoked`, and the token lives until it expires.
 - GitHub expires it after 1 hour for the bot, and at the scoped token's `expires_at` for the creator (GitHub user tokens last at most 8 hours).
-  A turn that runs longer loses `gh`, but not git, which gets a new token for each command.
+  A turn that runs longer loses `gh`, but not git, which gets a new git token when the old one nears its expiry.
 - If GitHub refuses the token, for example because the App has no Issues permission, the turn runs without `gh`, and the server logs `the turn runs without a gh token`.
+
+## git tokens for husks
+
+The git credential helper asks the relay for a token, and the relay gives one only while a turn runs, or to a creating husk that clones (#43).
+
+- The server keeps one git token for each husk and permission (read, write), sealed in `husk_git_tokens`, with the same identity as the `gh` token.
+  Later git commands in the same husk reuse it, across turns.
+- A token that expires within 5 minutes is not given out again: the next request gets a new one, and the server revokes the old one.
+  A token for an earlier repo name or identity of the project is replaced the same way.
+- These paths revoke the husk's git tokens at once, with no grace period: the husk pauses, stops, fails, or is deleted (a `husk.state` report, a lifecycle job, or a host that no longer lists the husk), a spawn fails, and the thread is deleted.
+- A token that GitHub mints while the husk pauses or goes away is revoked and not given out.
+- These paths leave a token until it expires (1 hour for the bot, the scoped token's `expires_at` for the creator):
+  - The turn ends while the husk keeps running. A git command that still runs keeps working until the husk pauses; a new request between turns is refused.
+  - GitHub refuses the revoke, or the server cannot reach it. The server logs `git token not revoked`.
+  - The server restarts while a mint is in flight.
+- The token sweep wipes expired rows; they need no revoke.
+
+## Base branch rules
+
+When a project is created, and when the Projects page opens, the server reads the base branch's rules with `GET /repos/{owner}/{repo}/rules/branches/{branch}` and a read installation token (#43).
+`non_fast_forward` means force-push is blocked, and `deletion` means deletion is blocked.
+The endpoint returns only active rulesets, from the repo and its organization.
+It does not show classic branch protection or a ruleset's bypass list, so a branch with only classic protection gets the warning, and the check cannot tell if admins can bypass a rule.
+If the read fails, the answer is `unknown`, never "unprotected", and the server logs `branch rules not read`.
 
 ## Setup templates
 

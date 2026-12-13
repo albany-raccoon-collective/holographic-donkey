@@ -36,6 +36,7 @@ The next one works, clears the block, and posts a notice in the thread.
 A new project, or a rebuild of `alice-kim/notes`, builds a template for 20 seconds.
 In that time, a message on a thread of the project waits for the template.
 To try a re-point (#208), open "Repository moved or renamed" on `alice-kim/notes` and enter `alice-kim/notebook`, the same GitHub repo under a new name.
+The base branch rules (#43) of `ceceradio/holographic-donkey` block force-push and deletion, so it has no warning; `alice-kim/notes` blocks only deletion; and the server cannot read the rules of a new project.
 The fake lists both names in New project, but GitHub lists only the current name after a rename.
 Any other repo gets `repo-mismatch` or `repo-not-reachable`, as from the server.
 

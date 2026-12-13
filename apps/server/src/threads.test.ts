@@ -574,6 +574,11 @@ describe("GitHub tokens", () => {
       async () => (await turns(alice, threadId))[0]?.status === "running",
     );
     const [huskId] = [...host.agent.husks.keys()] as string[];
+    const before = await host.agent.requestGithubToken(huskId as string, {
+      repo: REPO,
+      permission: "write",
+    });
+    if (!before.ok || before.kind !== "github") throw new Error("no token");
     const MOVED = "new-org/renamed-repo";
     h.github.reach.set("alice-gh", [
       {
@@ -593,17 +598,27 @@ describe("GitHub tokens", () => {
     );
     expect(moved.status).toBe(200);
 
+    // The husk's token is for the old repo, so it gets a new one, the same
+    // for both names, and the old one is revoked (#43).
+    const after = [];
     for (const repo of [REPO, MOVED]) {
       const ok = await host.agent.requestGithubToken(huskId as string, {
         repo,
         permission: "write",
       });
-      expect(ok).toMatchObject({ ok: true, kind: "github" });
+      if (!ok.ok || ok.kind !== "github") throw new Error("no token");
+      after.push(ok.token);
       expect(h.github.scoped.at(-1)).toMatchObject({
         repo: MOVED,
         permission: "write",
       });
     }
+    expect(after[0]).not.toBe(before.token);
+    expect(after[1]).toBe(after[0]);
+    await until(() => h.github.revoked.length === 1);
+    expect(h.github.revoked).toEqual([
+      { token: before.token, identity: "creator" },
+    ]);
     const never = await host.agent.requestGithubToken(huskId as string, {
       repo: "scratch-org/other-repo",
       permission: "read",
@@ -1080,6 +1095,50 @@ describe("GitHub tokens", () => {
     expect(far.body.error.code).toBe("repo-not-reachable");
   });
 
+  test("the server reads the base branch's rules on create and on request, and says when it cannot (#43)", async () => {
+    const alice = await activeUser(h, "alice");
+    const bob = await activeUser(h, "bob");
+    await connectGithub(alice, "alice-gh");
+    const created = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.branchRules).toEqual({
+      status: "read",
+      forcePushBlocked: true,
+      deletionBlocked: true,
+    });
+    const id = created.body.project.id as string;
+    const rules = async () =>
+      (await alice.client.req("GET", `/api/projects/${id}/branch-rules`)).body
+        .branchRules;
+    h.github.rules.set(REPO, ["deletion", "pull_request"]);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: false,
+      deletionBlocked: true,
+    });
+    h.github.rules.set(REPO, ["non_fast_forward"]);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: true,
+      deletionBlocked: false,
+    });
+    h.github.rules.set(REPO, []);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: false,
+      deletionBlocked: false,
+    });
+    // A read that fails is unknown, never "unprotected".
+    h.github.rules.set(REPO, new Error("GitHub GET /repos returned 403"));
+    expect(await rules()).toEqual({ status: "unknown" });
+    // Only the owner can read them.
+    expect(
+      (await bob.client.req("GET", `/api/projects/${id}/branch-rules`)).status,
+    ).toBe(404);
+  });
+
   test("the OAuth state works one time and only for its session", async () => {
     const alice = await activeUser(h, "alice");
     const bob = await activeUser(h, "bob");
@@ -1104,6 +1163,196 @@ describe("GitHub tokens", () => {
     expect(replay.headers.get("location")).toBe(
       "/settings/github?error=csrf-invalid",
     );
+  });
+});
+
+describe("husk git tokens (#43)", () => {
+  /** A thread with a running turn on host-1, and its husk. */
+  async function runningTurn(identity: "creator" | "bot" = "creator") {
+    const shared = await sharedThread(identity);
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const turnId = crypto.randomUUID();
+    await shared.alice.client.req(
+      "POST",
+      `/api/threads/${shared.threadId}/messages`,
+      { turnId, text: "Push it" },
+    );
+    await until(
+      async () =>
+        (await turns(shared.alice, shared.threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const write = async () => {
+      const reply = await host.agent.requestGithubToken(huskId as string, {
+        repo: REPO,
+        permission: "write",
+      });
+      if (!reply.ok || reply.kind !== "github") throw new Error("no token");
+      return reply.token;
+    };
+    return { ...shared, host, turnId, huskId: huskId as string, write };
+  }
+
+  const storedTokens = () => h.db.query("SELECT * FROM husk_git_tokens");
+  /** Revoked tokens that are not a turn's gh token (creator identity). */
+  const gitRevoked = () =>
+    h.github.revoked.filter(
+      (r) =>
+        !h.github.scoped.some(
+          (s) => s.permission === "gh" && s.token === r.token,
+        ),
+    );
+
+  test("later git commands in a husk reuse one sealed token for each permission", async () => {
+    const { huskId, host, write } = await runningTurn();
+    const first = await write();
+    expect(await write()).toBe(first);
+    const read = await host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "read",
+    });
+    if (!read.ok || read.kind !== "github") throw new Error("no token");
+    expect(read.token).not.toBe(first);
+    expect(gitScoped().map((s) => s.permission)).toEqual(["write", "read"]);
+    // Sealed: Postgres never holds the token itself.
+    const stored = JSON.stringify(await storedTokens());
+    expect(stored).not.toContain(first);
+    expect(stored).not.toContain(read.token);
+    expect(h.github.revoked).toEqual([]);
+  });
+
+  test("a token near its expiry is replaced on the next request, and the old one is revoked", async () => {
+    const { write } = await runningTurn("bot");
+    const first = await write();
+    // 6 minutes before the 1 hour expiry: still reused.
+    h.advance(54 * 60 * 1000);
+    expect(await write()).toBe(first);
+    // 4 minutes before it: a new token, and the old one is revoked.
+    h.advance(2 * 60 * 1000);
+    const second = await write();
+    expect(second).not.toBe(first);
+    await until(() => h.github.revoked.length === 1);
+    expect(h.github.revoked).toEqual([{ token: first, identity: "bot" }]);
+    expect(await write()).toBe(second);
+    // A token that has already expired needs no revoke.
+    h.advance(61 * 60 * 1000);
+    const third = await write();
+    expect(third).not.toBe(second);
+    expect(h.github.revoked).toHaveLength(1);
+    expect(
+      h.github.minted.filter((m) => m.permission === "write"),
+    ).toHaveLength(3);
+  });
+
+  for (const state of ["paused", "stopped", "failed", "deleted"] as const) {
+    test(`a ${state} husk's git tokens are revoked at once`, async () => {
+      const { huskId, write } = await runningTurn();
+      const token = await write();
+      await h.app.services.turns.huskState("host-1", {
+        type: "husk.state",
+        huskId,
+        state,
+        at: new Date(h.clock.t).toISOString(),
+      });
+      expect(gitRevoked()).toEqual([{ token, identity: "creator" }]);
+      expect(await storedTokens()).toEqual([]);
+    });
+  }
+
+  test("a running husk keeps its token after its turn ends, and the relay still refuses it", async () => {
+    const { alice, threadId, turnId, huskId, host, write } =
+      await runningTurn();
+    await write();
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "cancelled",
+    );
+    expect(
+      await host.agent.requestGithubToken(huskId, {
+        repo: REPO,
+        permission: "write",
+      }),
+    ).toMatchObject({ ok: false, error: { code: "no-active-turn" } });
+    // The turn's end revokes its gh token, not the husk's git token.
+    expect(gitRevoked()).toEqual([]);
+    expect(await storedTokens()).toHaveLength(1);
+  });
+
+  test("a thread delete revokes its husk's git tokens before the host answers", async () => {
+    const { alice, threadId, write } = await runningTurn();
+    const token = await write();
+    expect(
+      (await alice.client.req("DELETE", `/api/threads/${threadId}`)).status,
+    ).toBe(204);
+    expect(gitRevoked()).toEqual([{ token, identity: "creator" }]);
+    expect(await storedTokens()).toEqual([]);
+  });
+
+  test("a failed spawn revokes the read token that its clone used", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      host: {
+        autoComplete: false,
+        fail: (job) =>
+          job.kind === "spawn"
+            ? { code: "internal", message: "test spawn failed" }
+            : undefined,
+      },
+    });
+    await readyTemplate(h, projectId, "host-1");
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Clone it",
+    });
+    await until(() => host.agent.runningJobIds.length === 1);
+    const [husk] = await h.db.query<{ id: string }>(
+      "SELECT id FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    const read = await host.agent.requestGithubToken(husk?.id as string, {
+      repo: REPO,
+      permission: "read",
+    });
+    if (!read.ok || read.kind !== "github") throw new Error("no token");
+    host.agent.completeJobs();
+    await until(() => gitRevoked().length === 1);
+    expect(gitRevoked()).toEqual([{ token: read.token, identity: "creator" }]);
+    expect(await storedTokens()).toEqual([]);
+  });
+
+  test("a token that GitHub mints while the husk pauses is revoked and not given out", async () => {
+    const { huskId, host } = await runningTurn();
+    let release = () => {};
+    h.github.hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    h.github.holdKinds = new Set(["write"]);
+    const reply = host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "write",
+    });
+    await until(() => h.github.holding === 1);
+    const paused = h.app.services.turns.huskState("host-1", {
+      type: "husk.state",
+      huskId,
+      state: "paused",
+      at: new Date(h.clock.t).toISOString(),
+    });
+    release();
+    expect(await reply).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+    await paused;
+    const minted = gitScoped().at(-1)?.token as string;
+    expect(gitRevoked()).toEqual([{ token: minted, identity: "creator" }]);
+    expect(await storedTokens()).toEqual([]);
   });
 });
 

@@ -28,7 +28,14 @@ async function setup() {
   const carol = await activeUser(h, "carol");
   const host1 = await connectHost(h, "host-1");
   const host2 = await connectHost(h, "host-2");
-  // After register, so the hosts' reconcile does not mark the husk deleted.
+  // After each host's reconcile, so it does not mark the husk deleted. The
+  // server accepts a host before its reconcile, and sends templates.prune
+  // after it (#293).
+  await until(
+    () =>
+      host1.agent.templatePrunes.length > 0 &&
+      host2.agent.templatePrunes.length > 0,
+  );
   await h.db.query(
     `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity)
      VALUES ('p', $1, 'o/r', 'main', '{}'::jsonb, 'creator')`,

@@ -15,7 +15,7 @@ import {
   type LifecycleSettings,
 } from "../config.ts";
 import { randomToken, SecretBox, sha256 } from "../crypto.ts";
-import { createTestDb, type Db } from "../db.ts";
+import { createTestDb, type Db, prepareTestDb } from "../db.ts";
 import {
   type GithubApp,
   GithubError,
@@ -26,6 +26,10 @@ import {
 import { SESSION_COOKIE } from "../http.ts";
 import { MemoryKv } from "../kv.ts";
 import { createLogger } from "../log.ts";
+
+// Here, and not in a test or a hook, so that no test timeout counts the
+// one start of PGlite.
+await prepareTestDb();
 
 export const WEB_ORIGIN = "https://hd.example.lan";
 export const PASSWORD = "correct horse battery staple 42";

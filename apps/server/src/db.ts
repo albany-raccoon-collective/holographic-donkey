@@ -65,9 +65,34 @@ export async function createTestDb(): Promise<Db> {
       },
     };
   }
-  const { PGlite } = await import("@electric-sql/pglite");
-  const pg = new PGlite();
-  type Queryable = Pick<typeof pg, "query" | "exec">;
+  return wrapPglite(await (await migratedPglite()).clone());
+}
+
+/**
+ * Starts and migrates the PGlite that each test clones, if the tests use
+ * PGlite. A new PGlite takes about 0.7 s to start, and over 5 s on a busy
+ * machine; a clone of a migrated one takes about a fifth of that. Call this
+ * before the tests, so that no test or hook pays for the start (#293).
+ */
+export async function prepareTestDb(): Promise<void> {
+  if (!process.env.HD_TEST_DATABASE_URL) await migratedPglite();
+}
+
+type PGlite = import("@electric-sql/pglite").PGliteInterface;
+let migrated: Promise<PGlite> | undefined;
+
+function migratedPglite(): Promise<PGlite> {
+  migrated ??= (async () => {
+    const { PGlite } = await import("@electric-sql/pglite");
+    const pg = new PGlite();
+    await migrate(wrapPglite(pg));
+    return pg;
+  })();
+  return migrated;
+}
+
+function wrapPglite(pg: PGlite): Db {
+  type Queryable = Pick<PGlite, "query" | "exec">;
   const wrap = (runner: Queryable, inTransaction: boolean): Db => ({
     query: async <T>(text: string, params: unknown[] = []) =>
       (await runner.query<T>(text, params)).rows,
@@ -80,9 +105,7 @@ export async function createTestDb(): Promise<Db> {
         : pg.transaction((tx) => fn(wrap(tx, true))),
     close: () => pg.close(),
   });
-  const db = wrap(pg, false);
-  await migrate(db);
-  return db;
+  return wrap(pg, false);
 }
 
 // Each migration runs once, in order. Never edit one that has shipped; add a

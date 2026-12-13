@@ -238,6 +238,15 @@ Rules for `PUT`:
 - 400 `invalid-value`: the value is not a string of 1 to 65,536 bytes of UTF-8 with no NUL byte. Newlines are allowed. The error never contains the value.
 - 409 `too-many-secrets`: the scope already has 100 secrets. A replace of an existing name is still allowed.
 
+**Total cap (#111).**
+A husk gets at most 1 MiB of secrets (`ENV_TOTAL_MAX_BYTES`): the sum of the UTF-8 bytes of each name and value that the husk would get, after a personal value replaces a project value of the same name.
+A save never fails because of this cap.
+At each spawn and wake, if the total is over 1 MiB, the husk starts with no secrets, and the thread gets a notice with `kind` `secrets-too-large`.
+The notice gives no size and names only the project secrets; the web app tells the thread creator that their personal secrets count too.
+**Known limit:** a project owner who is also a thread member can change project secrets and watch for the notice.
+That way, they can learn the total size of the creator's personal secrets, and which personal names override project names, but never a value.
+#304 tracks the fix.
+
 Deleting a project deletes its secrets. Deleting a user deletes their personal secrets.
 
 ## Threads

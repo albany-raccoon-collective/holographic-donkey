@@ -108,11 +108,13 @@ describe("turns", () => {
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
     });
+    const firstTurnId = crypto.randomUUID();
+    const secondTurnId = crypto.randomUUID();
     const sent = await alice.client.req(
       "POST",
       `/api/threads/${threadId}/messages`,
       {
-        turnId: crypto.randomUUID(),
+        turnId: firstTurnId,
         text: "First, from alice",
       },
     );
@@ -121,7 +123,7 @@ describe("turns", () => {
       "POST",
       `/api/threads/${threadId}/messages`,
       {
-        turnId: crypto.randomUUID(),
+        turnId: secondTurnId,
         text: "Second, from bob",
       },
     );
@@ -145,7 +147,11 @@ describe("turns", () => {
       JSON.stringify(await h.db.query("SELECT * FROM turn_tokens")),
     ).not.toContain(first.token);
 
-    host.runnerFor(husk as string).finishTurns();
+    // A turn is running in the database before turn.start reaches the
+    // runner, so wait for the runner before it finishes the turn.
+    const runner = host.runnerFor(husk as string);
+    await until(() => runner.running.has(firstTurnId));
+    runner.finishTurns();
     await until(
       async () => (await turns(alice, threadId))[1]?.status === "running",
     );
@@ -158,7 +164,8 @@ describe("turns", () => {
       bob.id,
     );
 
-    host.runnerFor(husk as string).finishTurns();
+    await until(() => runner.running.has(secondTurnId));
+    runner.finishTurns();
     await until(
       async () => (await turns(alice, threadId))[1]?.status === "completed",
     );
@@ -170,6 +177,27 @@ describe("turns", () => {
     });
     // Both turns ran in one husk, spawned once.
     expect(host.agent.husks.size).toBe(1);
+  });
+
+  test("a thread view that fails to publish after a turn change is logged, not left unhandled", async () => {
+    const { alice, threadId } = await sharedThread();
+    await connectHost(h, "host-1");
+    // Only threadView reads thread_notices; make that read fail.
+    const query = h.db.query;
+    h.db.query = (async (text: string, params?: unknown[]) => {
+      if (text.includes("FROM thread_notices")) throw new Error("db gone");
+      return query(text, params);
+    }) as typeof query;
+    const sent = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/messages`,
+      { turnId: crypto.randomUUID(), text: "Hello" },
+    );
+    expect(sent.status).toBe(202);
+    await until(() =>
+      h.lines.some((line) => line.includes("thread publish failed")),
+    );
+    h.db.query = query;
   });
 
   test("a message sent twice with the same turn ID starts one turn", async () => {
@@ -271,6 +299,148 @@ describe("turns", () => {
       [threadId],
     );
     expect(rows[0]?.claude_session_id).toBe("session-abc");
+  });
+
+  test("secret values in turn events are masked in the stored rows, the stream frames, and the turn (#91)", async () => {
+    // Test values only.
+    const projectValue = "probe-project-value-not-real";
+    const personalValue =
+      "probe 'personal' line-one not-real\r\n  \"probe\\line-two\" not-real";
+    const [lineOne, indented] = personalValue.split("\r\n") as [string, string];
+    // A line is found without its end spaces too.
+    const lineTwo = indented.trim();
+    const numberValue = "8675309123";
+    const shortValue = "pr0be!";
+    const { alice, projectId, threadId } = await sharedThread();
+    const values = [
+      [`/api/projects/${projectId}/secrets/PROJECT_TOKEN`, projectValue],
+      [`/api/projects/${projectId}/secrets/PROJECT_NUMBER`, numberValue],
+      ["/api/me/secrets/SSH_KEY", personalValue],
+      ["/api/me/secrets/SHORT", shortValue],
+    ] as const;
+    for (const [path, value] of values) {
+      expect((await alice.client.req("PUT", path, { value })).status).toBe(200);
+    }
+    const envOutput = `PROJECT_TOKEN=${projectValue}\nSSH_KEY="${personalValue}"\nSHORT=${shortValue}\n`;
+    const events: ClaudeCodeEvent[] = [
+      // A tool prints the secrets, as `cat ~/.env` does.
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "toolu_1", content: envOutput },
+          ],
+        },
+        parent_tool_use_id: null,
+      },
+      // A JSON value in a string in a string, a line printed alone, an
+      // object key, and a number.
+      {
+        type: "assistant",
+        message: {
+          id: "msg_1",
+          model: "claude",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_2",
+              name: "Bash",
+              input: {
+                command: JSON.stringify(
+                  JSON.stringify({ key: personalValue, token: projectValue }),
+                ),
+                [projectValue]: `${lineOne} then ${lineTwo}`,
+                count: Number(numberValue),
+              },
+            },
+          ],
+        },
+        parent_tool_use_id: null,
+      },
+    ];
+    let channel: StreamChannel | undefined;
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false, events: () => events },
+      host: {
+        onStream: (open, opened) => {
+          if (open.kind !== "agent-events") return opened.close("no");
+          channel = opened;
+          host.runnerFor(open.huskId).attach(opened);
+        },
+      },
+    });
+    const ws = new WebSocket(
+      `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+      {
+        headers: {
+          origin: WEB_ORIGIN,
+          cookie: `__Host-hd_session=${alice.client.session}`,
+        },
+      } as never,
+    );
+    const frames: string[] = [];
+    ws.onmessage = (m) => frames.push(String(m.data));
+    await new Promise((resolve) => {
+      ws.onopen = resolve;
+    });
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "Print the env",
+    });
+    await until(() => frames.filter((f) => f.includes("toolu_")).length === 2);
+    // The runner fails the turn with a reason that holds a value.
+    channel?.write(
+      encodeLine({
+        type: "turn.ended",
+        turnId,
+        outcome: { status: "failed", reason: `exit 1: ${projectValue}` },
+      }),
+    );
+    await until(() => frames.some((f) => f.includes('"turn.ended"')));
+    ws.close();
+
+    const rows = await h.db.query<{ event: unknown }>(
+      "SELECT event FROM turn_events WHERE thread_id = $1 ORDER BY seq",
+      [threadId],
+    );
+    const stored = rows.map((row) => JSON.stringify(row.event));
+    const [turn] = await turns(alice, threadId);
+    for (const text of [...stored, ...frames, JSON.stringify(turn)]) {
+      for (const value of [projectValue, numberValue, lineOne, lineTwo]) {
+        expect(text).not.toContain(value);
+        // Also escaped, as in a JSON value in a string.
+        expect(text).not.toContain(JSON.stringify(value).slice(1, -1));
+      }
+    }
+    expect(turn.reason).toBe("exit 1: [secret]");
+    const content = (seq: number) =>
+      (
+        (rows[seq] as { event: unknown }).event as {
+          event: { message: { content: unknown[] } };
+        }
+      ).event.message.content[0];
+    expect(content(1)).toEqual({
+      type: "tool_result",
+      tool_use_id: "toolu_1",
+      // The short value is not masked.
+      content: `PROJECT_TOKEN=[secret]\nSSH_KEY="[secret]"\nSHORT=${shortValue}\n`,
+    });
+    expect((content(2) as { input: unknown }).input).toEqual({
+      command: JSON.stringify(
+        JSON.stringify({ key: "[secret]", token: "[secret]" }),
+      ),
+      "[secret]": "[secret] then [secret]",
+      count: "[secret]",
+    });
+    // The frames carry the same masked events as the rows.
+    const agentFrames = frames
+      .map((f) => JSON.parse(f))
+      .filter((m) => m.type === "agent-event");
+    expect(agentFrames.map((m) => m.event)).toEqual(
+      rows.map((row) => row.event),
+    );
   });
 
   test("cancel stops a running turn; a deleted husk fails its turn", async () => {
@@ -574,6 +744,11 @@ describe("GitHub tokens", () => {
       async () => (await turns(alice, threadId))[0]?.status === "running",
     );
     const [huskId] = [...host.agent.husks.keys()] as string[];
+    const before = await host.agent.requestGithubToken(huskId as string, {
+      repo: REPO,
+      permission: "write",
+    });
+    if (!before.ok || before.kind !== "github") throw new Error("no token");
     const MOVED = "new-org/renamed-repo";
     h.github.reach.set("alice-gh", [
       {
@@ -593,17 +768,27 @@ describe("GitHub tokens", () => {
     );
     expect(moved.status).toBe(200);
 
+    // The husk's token is for the old repo, so it gets a new one, the same
+    // for both names, and the old one is revoked (#43).
+    const after = [];
     for (const repo of [REPO, MOVED]) {
       const ok = await host.agent.requestGithubToken(huskId as string, {
         repo,
         permission: "write",
       });
-      expect(ok).toMatchObject({ ok: true, kind: "github" });
+      if (!ok.ok || ok.kind !== "github") throw new Error("no token");
+      after.push(ok.token);
       expect(h.github.scoped.at(-1)).toMatchObject({
         repo: MOVED,
         permission: "write",
       });
     }
+    expect(after[0]).not.toBe(before.token);
+    expect(after[1]).toBe(after[0]);
+    await until(() => h.github.revoked.length === 1);
+    expect(h.github.revoked).toEqual([
+      { token: before.token, identity: "creator" },
+    ]);
     const never = await host.agent.requestGithubToken(huskId as string, {
       repo: "scratch-org/other-repo",
       permission: "read",
@@ -613,6 +798,48 @@ describe("GitHub tokens", () => {
       error: { code: "repo-not-allowed" },
     });
     expect(gitScoped()).toHaveLength(2);
+  });
+
+  test("after the project's identity changes, a husk gets a new git token, and the old one is revoked as its old identity (#43)", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Push it",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const write = async () => {
+      const reply = await host.agent.requestGithubToken(huskId as string, {
+        repo: REPO,
+        permission: "write",
+      });
+      if (!reply.ok || reply.kind !== "github") throw new Error("no token");
+      return reply;
+    };
+    const before = await write();
+    expect(before.identity.kind).toBe("creator");
+    const toBot = await alice.client.req(
+      "PATCH",
+      `/api/projects/${projectId}`,
+      {
+        githubIdentity: "bot",
+      },
+    );
+    expect(toBot.status).toBe(200);
+    const after = await write();
+    expect(after.identity).toEqual({ kind: "bot", login: h.github.botLogin });
+    expect(after.token).not.toBe(before.token);
+    await until(() => h.github.revoked.some((r) => r.token === before.token));
+    expect(h.github.revoked).toContainEqual({
+      token: before.token,
+      identity: "creator",
+    });
+    expect((await write()).token).toBe(after.token);
   });
 
   test("while a spawn runs, a creating husk gets only a read token for its project's repo", async () => {
@@ -1080,6 +1307,50 @@ describe("GitHub tokens", () => {
     expect(far.body.error.code).toBe("repo-not-reachable");
   });
 
+  test("the server reads the base branch's rules on create and on request, and says when it cannot (#43)", async () => {
+    const alice = await activeUser(h, "alice");
+    const bob = await activeUser(h, "bob");
+    await connectGithub(alice, "alice-gh");
+    const created = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.branchRules).toEqual({
+      status: "read",
+      forcePushBlocked: true,
+      deletionBlocked: true,
+    });
+    const id = created.body.project.id as string;
+    const rules = async () =>
+      (await alice.client.req("GET", `/api/projects/${id}/branch-rules`)).body
+        .branchRules;
+    h.github.rules.set(REPO, ["deletion", "pull_request"]);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: false,
+      deletionBlocked: true,
+    });
+    h.github.rules.set(REPO, ["non_fast_forward"]);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: true,
+      deletionBlocked: false,
+    });
+    h.github.rules.set(REPO, []);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: false,
+      deletionBlocked: false,
+    });
+    // A read that fails is unknown, never "unprotected".
+    h.github.rules.set(REPO, new Error("GitHub GET /repos returned 403"));
+    expect(await rules()).toEqual({ status: "unknown" });
+    // Only the owner can read them.
+    expect(
+      (await bob.client.req("GET", `/api/projects/${id}/branch-rules`)).status,
+    ).toBe(404);
+  });
+
   test("the OAuth state works one time and only for its session", async () => {
     const alice = await activeUser(h, "alice");
     const bob = await activeUser(h, "bob");
@@ -1104,6 +1375,196 @@ describe("GitHub tokens", () => {
     expect(replay.headers.get("location")).toBe(
       "/settings/github?error=csrf-invalid",
     );
+  });
+});
+
+describe("husk git tokens (#43)", () => {
+  /** A thread with a running turn on host-1, and its husk. */
+  async function runningTurn(identity: "creator" | "bot" = "creator") {
+    const shared = await sharedThread(identity);
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const turnId = crypto.randomUUID();
+    await shared.alice.client.req(
+      "POST",
+      `/api/threads/${shared.threadId}/messages`,
+      { turnId, text: "Push it" },
+    );
+    await until(
+      async () =>
+        (await turns(shared.alice, shared.threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const write = async () => {
+      const reply = await host.agent.requestGithubToken(huskId as string, {
+        repo: REPO,
+        permission: "write",
+      });
+      if (!reply.ok || reply.kind !== "github") throw new Error("no token");
+      return reply.token;
+    };
+    return { ...shared, host, turnId, huskId: huskId as string, write };
+  }
+
+  const storedTokens = () => h.db.query("SELECT * FROM husk_git_tokens");
+  /** Revoked tokens that are not a turn's gh token (creator identity). */
+  const gitRevoked = () =>
+    h.github.revoked.filter(
+      (r) =>
+        !h.github.scoped.some(
+          (s) => s.permission === "gh" && s.token === r.token,
+        ),
+    );
+
+  test("later git commands in a husk reuse one sealed token for each permission", async () => {
+    const { huskId, host, write } = await runningTurn();
+    const first = await write();
+    expect(await write()).toBe(first);
+    const read = await host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "read",
+    });
+    if (!read.ok || read.kind !== "github") throw new Error("no token");
+    expect(read.token).not.toBe(first);
+    expect(gitScoped().map((s) => s.permission)).toEqual(["write", "read"]);
+    // Sealed: Postgres never holds the token itself.
+    const stored = JSON.stringify(await storedTokens());
+    expect(stored).not.toContain(first);
+    expect(stored).not.toContain(read.token);
+    expect(h.github.revoked).toEqual([]);
+  });
+
+  test("a token near its expiry is replaced on the next request, and the old one is revoked", async () => {
+    const { write } = await runningTurn("bot");
+    const first = await write();
+    // 6 minutes before the 1 hour expiry: still reused.
+    h.advance(54 * 60 * 1000);
+    expect(await write()).toBe(first);
+    // 4 minutes before it: a new token, and the old one is revoked.
+    h.advance(2 * 60 * 1000);
+    const second = await write();
+    expect(second).not.toBe(first);
+    await until(() => h.github.revoked.length === 1);
+    expect(h.github.revoked).toEqual([{ token: first, identity: "bot" }]);
+    expect(await write()).toBe(second);
+    // A token that has already expired needs no revoke.
+    h.advance(61 * 60 * 1000);
+    const third = await write();
+    expect(third).not.toBe(second);
+    expect(h.github.revoked).toHaveLength(1);
+    expect(
+      h.github.minted.filter((m) => m.permission === "write"),
+    ).toHaveLength(3);
+  });
+
+  for (const state of ["paused", "stopped", "failed", "deleted"] as const) {
+    test(`a ${state} husk's git tokens are revoked at once`, async () => {
+      const { huskId, write } = await runningTurn();
+      const token = await write();
+      await h.app.services.turns.huskState("host-1", {
+        type: "husk.state",
+        huskId,
+        state,
+        at: new Date(h.clock.t).toISOString(),
+      });
+      expect(gitRevoked()).toEqual([{ token, identity: "creator" }]);
+      expect(await storedTokens()).toEqual([]);
+    });
+  }
+
+  test("a running husk keeps its token after its turn ends, and the relay still refuses it", async () => {
+    const { alice, threadId, turnId, huskId, host, write } =
+      await runningTurn();
+    await write();
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "cancelled",
+    );
+    expect(
+      await host.agent.requestGithubToken(huskId, {
+        repo: REPO,
+        permission: "write",
+      }),
+    ).toMatchObject({ ok: false, error: { code: "no-active-turn" } });
+    // The turn's end revokes its gh token, not the husk's git token.
+    expect(gitRevoked()).toEqual([]);
+    expect(await storedTokens()).toHaveLength(1);
+  });
+
+  test("a thread delete revokes its husk's git tokens before the host answers", async () => {
+    const { alice, threadId, write } = await runningTurn();
+    const token = await write();
+    expect(
+      (await alice.client.req("DELETE", `/api/threads/${threadId}`)).status,
+    ).toBe(204);
+    expect(gitRevoked()).toEqual([{ token, identity: "creator" }]);
+    expect(await storedTokens()).toEqual([]);
+  });
+
+  test("a failed spawn revokes the read token that its clone used", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      host: {
+        autoComplete: false,
+        fail: (job) =>
+          job.kind === "spawn"
+            ? { code: "internal", message: "test spawn failed" }
+            : undefined,
+      },
+    });
+    await readyTemplate(h, projectId, "host-1");
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Clone it",
+    });
+    await until(() => host.agent.runningJobIds.length === 1);
+    const [husk] = await h.db.query<{ id: string }>(
+      "SELECT id FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    const read = await host.agent.requestGithubToken(husk?.id as string, {
+      repo: REPO,
+      permission: "read",
+    });
+    if (!read.ok || read.kind !== "github") throw new Error("no token");
+    host.agent.completeJobs();
+    await until(() => gitRevoked().length === 1);
+    expect(gitRevoked()).toEqual([{ token: read.token, identity: "creator" }]);
+    expect(await storedTokens()).toEqual([]);
+  });
+
+  test("a token that GitHub mints while the husk pauses is revoked and not given out", async () => {
+    const { huskId, host } = await runningTurn();
+    let release = () => {};
+    h.github.hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    h.github.holdKinds = new Set(["write"]);
+    const reply = host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "write",
+    });
+    await until(() => h.github.holding === 1);
+    const paused = h.app.services.turns.huskState("host-1", {
+      type: "husk.state",
+      huskId,
+      state: "paused",
+      at: new Date(h.clock.t).toISOString(),
+    });
+    release();
+    expect(await reply).toMatchObject({
+      ok: false,
+      error: { code: "no-active-turn" },
+    });
+    await paused;
+    const minted = gitScoped().at(-1)?.token as string;
+    expect(gitRevoked()).toEqual([{ token: minted, identity: "creator" }]);
+    expect(await storedTokens()).toEqual([]);
   });
 });
 
@@ -1817,6 +2278,7 @@ describe("turn start timeout", () => {
       githubConnections: githubConnections(s),
       settings: s.config.lifecycle,
       templates: s.templates,
+      secretValues: (threadId) => s.secrets.valuesFor(threadId),
       turnStartTimeoutMs: 200,
       now: s.now,
     });

@@ -33,6 +33,7 @@ import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import { Husks, runJob } from "./husks.ts";
 import type { Logger } from "./log.ts";
+import { SecretMask } from "./secret-mask.ts";
 import type { Templates } from "./templates.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
@@ -103,6 +104,8 @@ export interface TurnsDeps {
   githubConnections: GithubConnections;
   settings: LifecycleSettings;
   templates: Templates;
+  /** The secret values that a husk of the thread can have, to mask in its events (#91). */
+  secretValues: (threadId: string) => Promise<string[]>;
   /** How long a turn waits for a job result before it fails. Default 10 minutes. */
   jobTimeoutMs?: number;
   /**
@@ -130,6 +133,24 @@ export const toUsage = (row: Row | undefined) => ({
 
 /** The SecretBox context of a turn's sealed `gh` token. */
 const ghContext = (turnId: string) => `gh:${turnId}`;
+
+/** The SecretBox context of a husk's sealed git token. */
+const gitContext = (huskId: string, permission: string) =>
+  `git:${huskId}:${permission}`;
+
+/**
+ * A husk's git token that expires within this time is not given out again:
+ * the next request gets a new one, and the old one is revoked (#43).
+ */
+export const GIT_TOKEN_REFRESH_MS = 5 * 60 * 1000;
+
+/** Husk states that end the husk's git tokens at once (#43). */
+const GIT_TOKEN_END_STATES = new Set([
+  "paused",
+  "stopped",
+  "failed",
+  "deleted",
+]);
 
 /** A `turns` row's model: null is Claude Code's own default. */
 const turnModel = (row: Row) => (row.model as ModelChoice | null) ?? null;
@@ -195,6 +216,8 @@ export class Turns {
   readonly husks: Husks;
   private readonly channels = new Map<string, AgentChannel>();
   private readonly locks = new Map<string, Promise<void>>();
+  /** Git token reads, mints, and revokes of each husk run one at a time. */
+  private readonly gitLocks = new Map<string, Promise<void>>();
   /** The cap check of each sender runs one at a time. */
   private readonly senderLocks = new Map<string, Promise<void>>();
   /** Turns of each sender that passed the cap and are not running yet. */
@@ -366,6 +389,12 @@ export class Turns {
         reason: THREAD_DELETED_REASON,
       });
     }
+    // The thread's git tokens end now, not when the hosts answer.
+    const all = await this.deps.db.query<{ id: string }>(
+      "SELECT id FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    for (const { id } of all) await this.revokeGitTokens(id);
     // Without keepBackup, so the host removes the husk and its backup. A
     // husk that a lifecycle delete removed may still have a backup.
     const husks = await this.deps.db.query<{ id: string; host_id: string }>(
@@ -416,6 +445,9 @@ export class Turns {
     );
     if (!row) return;
     const threadId = row.thread_id as string;
+    if (GIT_TOKEN_END_STATES.has(report.state)) {
+      await this.revokeGitTokens(report.huskId);
+    }
     if (report.state === "deleted" || report.state === "failed") {
       this.onHuskGone?.(report.huskId);
     }
@@ -557,7 +589,10 @@ export class Turns {
         `This husk may only use ${husk.repo}, not ${repo}.`,
       );
     }
-    const minted = await this.githubToken(husk, permission);
+    const minted = await this.gitToken(request.huskId, husk, permission);
+    if ("gone" in minted) {
+      return refuse("no-active-turn", "This husk is not running.");
+    }
     if ("refused" in minted) return refuse("unavailable", minted.refused);
     return {
       ok: true,
@@ -623,6 +658,110 @@ export class Turns {
   }
 
   /**
+   * The husk's git token for `permission` (#43). It is the sealed one if
+   * that is for the project's current repo and identity and does not expire
+   * within GIT_TOKEN_REFRESH_MS. Else it is a new one, which replaces the
+   * old one, and the old one is revoked. The server keeps a new token only
+   * while the husk is creating or running and its thread is not deleted;
+   * else it revokes it and returns `gone`.
+   */
+  private gitToken(
+    huskId: string,
+    project: Row,
+    permission: "read" | "write",
+  ): Promise<
+    | {
+        token: string;
+        expiresAt: Date;
+        identity: { kind: GithubIdentityKind; login: string };
+      }
+    | { refused: string }
+    | { gone: true }
+  > {
+    return chain(this.gitLocks, huskId, async () => {
+      const context = gitContext(huskId, permission);
+      const old = await one(
+        this.deps.db,
+        "SELECT * FROM husk_git_tokens WHERE husk_id = $1 AND permission = $2",
+        [huskId, permission],
+      );
+      if (
+        old &&
+        old.repo === project.repo &&
+        old.identity === project.github_identity &&
+        new Date(old.expires_at as string).getTime() -
+          this.deps.now().getTime() >
+          GIT_TOKEN_REFRESH_MS
+      ) {
+        return {
+          token: await this.deps.box.open(old.token_sealed as string, context),
+          expiresAt: new Date(old.expires_at as string),
+          identity: {
+            kind: old.identity as GithubIdentityKind,
+            login: old.login as string,
+          },
+        };
+      }
+      const minted = await this.githubToken(project, permission);
+      if ("refused" in minted) return minted;
+      const saved = await this.deps.db.query(
+        `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at)
+         SELECT $1, $2, $3, $4, $5, $6, $7 WHERE EXISTS (
+           SELECT 1 FROM husks h JOIN threads t ON t.id = h.thread_id
+           WHERE h.id = $1 AND h.state IN ('creating', 'running') AND t.deleted_at IS NULL)
+         ON CONFLICT (husk_id, permission) DO UPDATE SET token_sealed = $3,
+           identity = $4, login = $5, repo = $6, expires_at = $7
+         RETURNING husk_id`,
+        [
+          huskId,
+          permission,
+          await this.deps.box.seal(minted.token, context),
+          minted.identity.kind,
+          minted.identity.login,
+          project.repo,
+          minted.expiresAt,
+        ],
+      );
+      // The husk paused or went away while GitHub answered.
+      if (saved.length === 0) {
+        this.revokeToken(minted.token, minted.identity.kind, "git", { huskId });
+        return { gone: true as const };
+      }
+      if (old) await this.revokeStored(huskId, old);
+      return minted;
+    });
+  }
+
+  /**
+   * Wipes the husk's git tokens and revokes them on GitHub, with no grace
+   * period (#43). Call it when the husk pauses, stops, fails, or is
+   * deleted, and when its thread is deleted. It waits for a mint in flight.
+   */
+  revokeGitTokens(huskId: string): Promise<void> {
+    return chain(this.gitLocks, huskId, async () => {
+      const rows = await this.deps.db.query(
+        "DELETE FROM husk_git_tokens WHERE husk_id = $1 RETURNING *",
+        [huskId],
+      );
+      for (const row of rows) await this.revokeStored(huskId, row);
+    });
+  }
+
+  /** Revokes a `husk_git_tokens` row's token, unless it has expired. */
+  private async revokeStored(huskId: string, row: Row): Promise<void> {
+    if (new Date(row.expires_at as string) <= this.deps.now()) return;
+    this.revokeToken(
+      await this.deps.box.open(
+        row.token_sealed as string,
+        gitContext(huskId, row.permission as string),
+      ),
+      row.identity as GithubIdentityKind,
+      "git",
+      { huskId },
+    );
+  }
+
+  /**
    * Makes the turn's `gh` token (#264) and seals it in the turn's
    * `turn_tokens` row, so a resent `turn.start` carries the same token. If
    * GitHub refuses, the turn runs without `gh`.
@@ -654,24 +793,28 @@ export class Turns {
     );
     // The turn ended while GitHub answered.
     if (saved.length === 0) {
-      this.revokeGhToken(turnId, minted.token, minted.identity.kind);
+      this.revokeToken(minted.token, minted.identity.kind, "gh", { turnId });
     }
   }
 
-  /** Revokes a turn's `gh` token on GitHub, in the background. */
-  private revokeGhToken(
-    turnId: string,
+  /**
+   * Revokes a turn's `gh` token or a husk's git token on GitHub, in the
+   * background. A failed revoke is logged; the token lives until it expires.
+   */
+  private revokeToken(
     token: string,
     identity: GithubIdentityKind,
+    kind: "gh" | "git",
+    fields: { turnId: string } | { huskId: string },
   ): void {
     void this.deps.github
       ?.revokeToken(token, identity)
       .catch((error) =>
-        this.deps.log.warn("gh token not revoked", { turnId, error }),
+        this.deps.log.warn(`${kind} token not revoked`, { ...fields, error }),
       );
   }
 
-  /** Wipes and revokes turn tokens that have expired. */
+  /** Wipes and revokes turn tokens, and wipes git tokens, that have expired. */
   async sweepExpiredTokens(): Promise<number> {
     const rows = await this.deps.db.query(
       `UPDATE turn_tokens SET token_sealed = NULL, gh_token_sealed = NULL,
@@ -679,6 +822,11 @@ export class Turns {
        WHERE expires_at <= $1
          AND (token_sealed IS NOT NULL OR gh_token_sealed IS NOT NULL OR revoked_at IS NULL)
        RETURNING turn_id`,
+      [this.deps.now()],
+    );
+    // An expired git token needs no revoke; wipe it.
+    await this.deps.db.query(
+      "DELETE FROM husk_git_tokens WHERE expires_at <= $1",
       [this.deps.now()],
     );
     return rows.length;
@@ -1201,6 +1349,8 @@ export class Turns {
         "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
         [huskId, result.error.message],
       );
+      // The spawn may have cloned with a read token.
+      await this.revokeGitTokens(huskId);
       this.onHuskGone?.(huskId);
       if (result.error.code === "restore-failed") {
         // The host keeps the failed husk and the backup. The failed husk
@@ -1499,6 +1649,11 @@ export class Turns {
     outcome: TurnOutcome,
     unstarted = false,
   ): Promise<boolean> {
+    // The reason goes to `turns` and to the `turn` frame too.
+    if (outcome.status === "failed") {
+      const mask = await this.secretMask(threadId);
+      outcome = { ...outcome, reason: mask.text(outcome.reason) };
+    }
     const ended = await this.deps.db.transaction(async (tx) => {
       const rows = await tx.query(
         `UPDATE turns SET status = $2, reason = $3, ended_at = $4
@@ -1532,13 +1687,14 @@ export class Turns {
     });
     if (!ended) return false;
     if (ended.gh) {
-      this.revokeGhToken(
-        turnId,
+      this.revokeToken(
         await this.deps.box.open(
           ended.gh.gh_token_sealed as string,
           ghContext(turnId),
         ),
         ended.gh.gh_identity as GithubIdentityKind,
+        "gh",
+        { turnId },
       );
     }
     clearTimeout(this.startTimers.get(turnId));
@@ -1566,7 +1722,12 @@ export class Turns {
     this.onThreadChanged?.(threadId);
   }
 
-  private async store(threadId: string, event: AgentEvent): Promise<void> {
+  /**
+   * Stores an agent event and sends it to browsers, with each secret value
+   * of the thread masked (#91). The event's type and IDs stay as they are.
+   */
+  private async store(threadId: string, raw: AgentEvent): Promise<void> {
+    const event = await this.masked(threadId, raw);
     const row = await one<{ seq: string | number }>(
       this.deps.db,
       `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
@@ -1578,6 +1739,37 @@ export class Turns {
       seq: Number(row?.seq),
       event,
     });
+  }
+
+  private async masked(
+    threadId: string,
+    event: AgentEvent,
+  ): Promise<AgentEvent> {
+    switch (event.type) {
+      case "turn.started":
+        return event;
+      case "turn.event":
+        return {
+          ...event,
+          event: (await this.secretMask(threadId)).json(event.event),
+        };
+      case "turn.ended":
+        if (event.outcome.status !== "failed") return event;
+        return {
+          ...event,
+          outcome: {
+            ...event.outcome,
+            reason: (await this.secretMask(threadId)).text(
+              event.outcome.reason,
+            ),
+          },
+        };
+    }
+  }
+
+  /** A mask with the thread's current secret values. */
+  private async secretMask(threadId: string): Promise<SecretMask> {
+    return new SecretMask(await this.deps.secretValues(threadId));
   }
 
   /** The model proxy recorded usage for a turn: tell browsers. */

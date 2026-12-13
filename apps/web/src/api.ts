@@ -40,6 +40,13 @@ export type Project = {
   /** The project's newest setup template build. Null until the first build starts. */
   template: Template | null;
 };
+/**
+ * Whether GitHub blocks force-push and deletion on a project's base branch
+ * (#43). `unknown`: the server could not read the branch's rules.
+ */
+export type BranchRules =
+  | { status: "read"; forcePushBlocked: boolean; deletionBlocked: boolean }
+  | { status: "unknown" };
 export type Template = {
   state: "building" | "ready" | "failed";
   commit: string | null;

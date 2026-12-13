@@ -1,4 +1,10 @@
 import { type FormEvent, type ReactNode, useRef, useState } from "react";
+// The server's own rule, so the warning and the mask cannot disagree (#91).
+import {
+  MIN_MASKED_LENGTH,
+  maskSkips,
+  valueParts,
+} from "../../../server/src/secret-mask.ts";
 import { api, type SecretInfo } from "../api.ts";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 
@@ -8,6 +14,7 @@ import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
  * The API never sends a value, and the page drops a value once it is saved.
  * A secret with a name that became reserved after it was stored (#119) has a
  * mark and only a Delete button, because the server refuses a new value.
+ * A value that turn events do not mask (#91) gets a warning, but it saves.
  */
 export function SecretsEditor({
   path,
@@ -24,6 +31,12 @@ export function SecretsEditor({
   const valueInput = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
   const action = useAction();
   const secrets = list.data?.secrets ?? [];
+  // A blank line of a value holds nothing, so it gets no warning.
+  const unmasked =
+    value !== "" &&
+    valueParts(value).some(
+      (part) => maskSkips(part) && (part === value || part.trim() !== ""),
+    );
   const secretPath = (secret: string) =>
     `${path}/${encodeURIComponent(secret)}`;
 
@@ -151,6 +164,13 @@ export function SecretsEditor({
           Save
         </button>
       </form>
+      {unmasked && (
+        <p className="notice" role="note">
+          This value, or a line of it, is shorter than {MIN_MASKED_LENGTH}{" "}
+          characters or is a common word. It saves, but turn events do not hide
+          it, so thread members can see it in the timeline.
+        </p>
+      )}
       <ErrorText error={action.error} />
       {saved && (
         <p className="ok" role="status">

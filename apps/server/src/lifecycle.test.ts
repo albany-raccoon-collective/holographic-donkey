@@ -283,6 +283,49 @@ test("a paused husk stops, a stopped one is deleted with its backup kept, and th
   expect(fake.resumed).toEqual([null, "session-abc"]);
 });
 
+test("a husk reuses its git token across turns, a sweeper pause revokes it, and the woken husk gets a new one (#43)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  /** Runs one turn, takes a write token in it, and ends the turn. */
+  const turnWithToken = async () => {
+    await send(alice, threadId);
+    await until(
+      async () => (await lastTurn(alice, threadId))?.status === "running",
+    );
+    const { id } = await huskOf(threadId);
+    const reply = await fake.agent.requestGithubToken(id, {
+      repo: REPO,
+      permission: "write",
+    });
+    if (!reply.ok || reply.kind !== "github") throw new Error("no token");
+    await until(async () => {
+      fake.finish();
+      return (await lastTurn(alice, threadId))?.status === "completed";
+    });
+    return reply.token;
+  };
+  const gitRevoked = () =>
+    h.github.revoked.filter(
+      (r) =>
+        !h.github.scoped.some(
+          (s) => s.permission === "gh" && s.token === r.token,
+        ),
+    );
+  const first = await turnWithToken();
+  expect(await turnWithToken()).toBe(first);
+  expect(gitRevoked()).toEqual([]);
+
+  h.advance(2_500);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("paused");
+  expect(gitRevoked()).toEqual([{ token: first, identity: "creator" }]);
+
+  const next = await turnWithToken();
+  expect(next).not.toBe(first);
+  expect(gitRevoked()).toHaveLength(1);
+});
+
 test("a spawn that does not restore the backup clears the Claude Code session, and the thread says so", async () => {
   const { alice, newThread } = await setup();
   const fake = await host();
@@ -945,6 +988,7 @@ test("the first restore failure survives a server restart", async () => {
     githubConnections: undefined as never,
     settings: s.config.lifecycle,
     templates: s.templates,
+    secretValues: (threadId) => s.secrets.valuesFor(threadId),
     now: s.now,
   });
   try {

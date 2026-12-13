@@ -774,6 +774,15 @@ button.link:hover:not(:disabled) {
   font-size: 14px;
 }
 
+.branch-warning {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid #f0c38e;
+  background: #fff8ec;
+  font-size: 14px;
+}
+
 .husk-callout.warning {
   border-color: #f0c38e;
   background: #fff8ec;

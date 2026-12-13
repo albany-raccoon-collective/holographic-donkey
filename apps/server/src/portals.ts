@@ -171,12 +171,21 @@ class ChannelSocket extends Duplex {
   private drained?: (error?: Error) => void;
   private idleTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(open: (signal: AbortSignal) => Promise<StreamChannel>) {
+  constructor(
+    open: (signal: AbortSignal) => Promise<StreamChannel>,
+    log: Logger,
+  ) {
     super({ allowHalfOpen: false });
-    open(this.abort.signal).then(
-      (channel) => this.attach(channel),
-      (error: Error) => this.destroy(error),
-    );
+    open(this.abort.signal)
+      .then(
+        (channel) => this.attach(channel),
+        (error: Error) => this.destroy(error),
+      )
+      // A throw in `attach` would be an unhandled rejection, which stops Bun.
+      .catch((error) => {
+        log.error("portal channel attach failed", { error });
+        this.destroy(error instanceof Error ? error : undefined);
+      });
     // node:http emits `free` when a keep-alive request ends.
     this.on("free", () => {
       clearTimeout(this.idleTimer);
@@ -932,8 +941,9 @@ export class Portals {
    */
   private connect(hostId: string, huskId: string, port: number): ChannelSocket {
     let set = this.sockets.get(huskId);
-    const socket = new ChannelSocket((signal) =>
-      this.deps.hub.openPortal(hostId, huskId, port, signal),
+    const socket = new ChannelSocket(
+      (signal) => this.deps.hub.openPortal(hostId, huskId, port, signal),
+      this.deps.log,
     );
     socket.onIdle = () => {
       if (this.deps.hub.portalWaiting(huskId) && socket.isIdle()) {

@@ -48,6 +48,32 @@ export async function ownedProject(s: Services, userId: string, id: string) {
   return row;
 }
 
+/**
+ * Whether GitHub blocks force-push and deletion on the project's base
+ * branch (#43). The server reads the branch's ruleset rules with the app.
+ * `unknown` means the app could not read them; it does not mean unprotected.
+ */
+async function branchRules(s: Services, row: Row) {
+  try {
+    if (!s.github) throw new Error("No GitHub App is configured.");
+    const types = new Set(
+      await s.github.branchRules(
+        Number(row.installation_id),
+        row.repo as string,
+        row.base_branch as string,
+      ),
+    );
+    return {
+      status: "read" as const,
+      forcePushBlocked: types.has("non_fast_forward"),
+      deletionBlocked: types.has("deletion"),
+    };
+  } catch (error) {
+    s.log.warn("branch rules not read", { projectId: row.id, error });
+    return { status: "unknown" as const };
+  }
+}
+
 /** The repo as the user's GitHub connection reaches it, or 403 repo-not-reachable. */
 async function reachable(s: Services, userId: string, repo: string) {
   const repos = await reachableRepos(s, userId);
@@ -110,7 +136,13 @@ export function projectRoutes(s: Services): Route[] {
           ],
         );
         await s.templates.projectCreated(row?.id as string);
-        return json({ project: await projectView(s, row as Row) }, 201);
+        return json(
+          {
+            project: await projectView(s, row as Row),
+            branchRules: await branchRules(s, row as Row),
+          },
+          201,
+        );
       },
     },
     {
@@ -120,6 +152,18 @@ export function projectRoutes(s: Services): Route[] {
       handler: async (ctx) =>
         json({
           project: await projectView(
+            s,
+            await ownedProject(s, user(ctx).id, ctx.params.id as string),
+          ),
+        }),
+    },
+    {
+      method: "GET",
+      pattern: "/api/projects/:id/branch-rules",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({
+          branchRules: await branchRules(
             s,
             await ownedProject(s, user(ctx).id, ctx.params.id as string),
           ),

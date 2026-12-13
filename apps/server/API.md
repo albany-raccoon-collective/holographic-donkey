@@ -204,6 +204,7 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `GET /api/projects` | | `{ projects: Project[] }` | |
 | `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }`, `creator`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
+| `GET /api/projects/:id/branch-rules` | | `{ branchRules }` | Owner only. `branchRules` is `{ status: "read", forcePushBlocked, deletionBlocked }`, or `{ status: "unknown" }` when the server cannot read the base branch's GitHub rules (#43). `POST /api/projects` returns `branchRules` next to `project` too. |
 | `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. Each host deletes the project's setup templates: a connected host at once, an offline host when it connects again. |
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
@@ -248,6 +249,24 @@ That way, they can learn the total size of the creator's personal secrets, and w
 #304 tracks the fix.
 
 Deleting a project deletes its secrets. Deleting a user deletes their personal secrets.
+
+**Masked in turn events (#91).** Claude Code in a husk can print a secret value, for example with `cat ~/.env`.
+Before the server stores a turn event or sends it on the thread stream, it replaces each secret value with `[secret]`.
+
+- The values are the project's secrets and the thread creator's personal secrets, as they are when the event comes in.
+- The mask finds the whole value and each line of a value with more than one line, without the spaces at their ends.
+- It looks in every string and object key of the decoded event, also where a JSON value in a string escapes the value, to 3 levels.
+- A number whose digits hold a value becomes the string `[secret]`.
+- A failed turn's `reason` is masked too, in the `turn.ended` event and in the turn.
+- The mask skips a value or a line that is shorter than 8 characters (without its end spaces) or is a common word, because each match would show where that value is. Such a value saves, and the web UI warns that turn events do not hide it.
+- Only new events are masked. Events stored before #91 stay as they are.
+- The terminal and portals are not masked. A thread member can read a value there.
+
+Known gaps:
+
+- The mask does not find a copy of a value that was changed, such as in base64, in URL encoding, or with `\u` escapes.
+- It does not find a value that is split across two events, as in the `stream_event` deltas that `--include-partial-messages` adds. The agent runner does not use that flag.
+- It uses the current values. A husk keeps the values it got at its last spawn or wake, so a value that was changed or deleted after that is not masked.
 
 ## Threads
 

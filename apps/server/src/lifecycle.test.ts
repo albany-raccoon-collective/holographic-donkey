@@ -204,6 +204,8 @@ test("an idle husk pauses on its timers, an open stream keeps it running, and a 
   await new Promise((resolve) => {
     ws.onopen = resolve;
   });
+  // The server counts the stream as soon as the socket is open (#139).
+  expect(h.app.services.events.watched()).toEqual([threadId]);
   for (let i = 0; i < 3; i++) {
     h.advance(1_500);
     await sweep();

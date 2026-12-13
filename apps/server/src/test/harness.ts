@@ -251,8 +251,8 @@ export interface Harness {
   /**
    * Restarts the server, as a new hd-server process does: the app and its
    * listeners stop, and a new app starts with the same database, Redis, key,
-   * GitHub, and clock. The new server has new ports. Do not use this harness
-   * after it; close the one it returns.
+   * and clock. The new server has new ports and new GitHub and Anthropic
+   * fakes. Do not use this harness after it; close the one it returns.
    */
   restart(): Promise<Harness>;
   close(): Promise<void>;
@@ -264,8 +264,6 @@ interface Kept {
   kv: MemoryKv;
   box: SecretBox;
   clock: { t: number };
-  github: FakeGithub;
-  anthropic: FakeAnthropic;
 }
 
 export async function startServer(
@@ -363,7 +361,7 @@ export async function startServer(
     },
     async restart() {
       stop();
-      return startServer(options, { db, kv, box, clock, github, anthropic });
+      return startServer(options, { db, kv, box, clock });
     },
     async close() {
       stop();

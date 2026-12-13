@@ -15,9 +15,10 @@ Services from `.amp/services.yaml` run as systemd user units through `hd-service
 
 ## Terminal
 
-People in this thread can watch and type in a shared tmux session: the session `main` on the socket `hd-terminal`. A command that you start there keeps running after your turn ends.
+People in this thread can watch and type in a shared tmux session: the session `main` on the socket `hd-terminal`. A command that you start there keeps running after your turn ends. You may start long-running processes there, such as dev servers.
 
-- To run a long command that a person should see, start it in a new window: `tmux -L hd-terminal new-window -d -t main -n <name> '<command>'`.
-- To read its output: `tmux -L hd-terminal capture-pane -p -t main:<name>`. The window closes when its command exits.
+- To run a command that a person should see, start it in a new window with a unique name: `tmux -L hd-terminal new-window -d -t main -n <name> '<command>'`. If two windows have the same name, the next commands fail.
+- To read its output: `tmux -L hd-terminal capture-pane -p -S - -t main:<name>`. The window stays after the command exits.
+- After you read the output of a command that ended, close its window: `tmux -L hd-terminal kill-window -t main:<name>`.
 - Never kill the tmux server or the session `main`.
 - Never type into a window that a person uses.

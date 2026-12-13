@@ -16,7 +16,10 @@ test("the Terminal section names the shared tmux socket and session, in under 1,
     `\`${tmux} new-window -d -t ${TERMINAL_SESSION} -n <name> '<command>'\``,
   );
   expect(section).toContain(
-    `\`${tmux} capture-pane -p -t ${TERMINAL_SESSION}:<name>\``,
+    `\`${tmux} capture-pane -p -S - -t ${TERMINAL_SESSION}:<name>\``,
+  );
+  expect(section).toContain(
+    `\`${tmux} kill-window -t ${TERMINAL_SESSION}:<name>\``,
   );
   expect(section).toContain(`the session \`${TERMINAL_SESSION}\``);
   expect(section).toContain(`the socket \`${TERMINAL_TMUX_SOCKET}\``);

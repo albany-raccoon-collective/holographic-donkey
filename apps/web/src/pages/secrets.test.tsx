@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { isReservedEnvName } from "@holographic-donkey/protocol";
+import { createFakeApi, FAKE_PASSWORD } from "../../dev/fake-api.ts";
 import { api } from "../api.ts";
 import {
   button,
@@ -14,6 +15,11 @@ import {
 import { SecretsEditor } from "./secrets.tsx";
 
 setupDom();
+
+// happy-dom's Request, Headers, and Response drop the Origin, Cookie, and Set-Cookie headers, which the fake API checks.
+const NativeRequest = Request;
+const NativeHeaders = Headers;
+const NativeResponse = Response;
 
 const path = "/api/projects/proj-1/secrets";
 const at = "2026-12-10T00:00:00Z";
@@ -40,15 +46,24 @@ beforeEach(() => {
 });
 
 function inputs(page: Element) {
-  const [name, value] = page.querySelectorAll<HTMLInputElement>("form input");
+  const name = page.querySelector<HTMLInputElement>("form input");
+  const value = page.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+    "form input[type=password], form textarea",
+  );
   if (!name || !value) throw new Error("no secret form");
   return { name, value };
 }
 
+const multilineBox = (page: Element) => {
+  const box = page.querySelector<HTMLInputElement>("form input[type=checkbox]");
+  if (!box) throw new Error("no multi-line checkbox");
+  return box;
+};
+
 /** The page's text and the value of each of its fields. */
 function shown(page: Element) {
-  const fields = [...page.querySelectorAll("input")].map(
-    (input) => input.value,
+  const fields = [...page.querySelectorAll("input, textarea")].map(
+    (input) => (input as HTMLInputElement).value,
   );
   return [page.textContent, ...fields].join("\n");
 }
@@ -157,5 +172,108 @@ describe("secrets editor", () => {
     );
     expect(inputs(page).value.value).toBe("kept-value-not-real");
     expect(page.querySelector('[role="status"]')).toBeNull();
+  });
+
+  test("keeps a password field until the Multi-line value box is checked", async () => {
+    net.answer(`GET ${path}`, list());
+    const page = await render(<SecretsEditor path={path} about="About." />);
+    await settle();
+    expect(multilineBox(page).checked).toBe(false);
+    expect(page.querySelector("form textarea")).toBeNull();
+    expect(inputs(page).value.tagName).toBe("INPUT");
+
+    // The box swaps in a masked textarea that the browser does not store.
+    await step(() => multilineBox(page).click());
+    const area = inputs(page).value;
+    expect(area.tagName).toBe("TEXTAREA");
+    expect(area.classList.contains("masked")).toBe(true);
+    expect(area.getAttribute("autocomplete")).toBe("off");
+    expect(area.getAttribute("spellcheck")).toBe("false");
+
+    // Unchecking it with a multi-line value drops that value: a password
+    // field cannot hold it, and a half value would be saved by mistake.
+    await step(() => typeInto(area, "line one\nline two"));
+    await step(() => multilineBox(page).click());
+    expect(inputs(page).value.tagName).toBe("INPUT");
+    expect(inputs(page).value.value).toBe("");
+
+    // A one-line value stays when the box changes.
+    await step(() => typeInto(inputs(page).value, "one-line-not-real"));
+    await step(() => multilineBox(page).click());
+    expect(inputs(page).value.value).toBe("one-line-not-real");
+  });
+
+  test("saves a 3-line value to the fake API with its 2 newlines, then clears it", async () => {
+    const origin = "http://localhost";
+    const fake = createFakeApi({ webOrigin: origin, githubApp: true });
+    const jar = new Map<string, string>();
+    const bodies: string[] = [];
+    // Sends every request of the page to the fake API, as a browser would.
+    const toFake = async (url: string, init: RequestInit = {}) => {
+      const headers = new NativeHeaders(init.headers);
+      headers.set("Origin", origin);
+      headers.set(
+        "Cookie",
+        [...jar].map(([key, val]) => `${key}=${val}`).join("; "),
+      );
+      if (init.method === "PUT" && typeof init.body === "string") {
+        bodies.push(init.body);
+      }
+      const happyResponse = globalThis.Response;
+      globalThis.Response = NativeResponse;
+      const response = await fake
+        .handle(
+          new NativeRequest(origin + url, { ...init, headers }),
+          {} as never,
+        )
+        .finally(() => {
+          globalThis.Response = happyResponse;
+        });
+      if (!response) throw new Error("unexpected upgrade");
+      for (const cookie of response.headers.getSetCookie()) {
+        const [pair = ""] = cookie.split(";");
+        const at = pair.indexOf("=");
+        jar.set(pair.slice(0, at), pair.slice(at + 1));
+      }
+      return response;
+    };
+    Object.assign(globalThis, { fetch: toFake });
+    // The earlier tests left their CSRF token in the shared client.
+    api.forgetSession();
+    await api.post("/api/auth/login", {
+      username: "alice",
+      password: FAKE_PASSWORD,
+    });
+    await api.post("/api/auth/second-factor/totp", { code: "123456" });
+    await api.get("/api/session");
+
+    const page = await render(
+      <SecretsEditor path="/api/me/secrets" about="About." />,
+    );
+    await settle();
+    const key = [
+      "-----BEGIN KEY-----",
+      "not-a-real-key-body",
+      "-----END KEY-----",
+    ].join("\n");
+    await step(() => multilineBox(page).click());
+    await step(() => {
+      typeInto(inputs(page).name, "DEPLOY_KEY");
+      typeInto(inputs(page).value, key);
+    });
+    await step(() => button(page, "Save").click());
+    await settle();
+
+    expect(bodies).toHaveLength(1);
+    const sent = JSON.parse(bodies[0] ?? "{}") as { value: string };
+    expect(sent.value).toBe(key);
+    expect(sent.value.split("\n").length - 1).toBe(2);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+    expect(page.querySelector('[role="status"]')?.textContent).toContain(
+      "Saved DEPLOY_KEY",
+    );
+    // The value is gone from the textarea, and the page never shows it.
+    expect(inputs(page).value.value).toBe("");
+    expect(shown(page)).not.toContain("not-a-real-key-body");
   });
 });

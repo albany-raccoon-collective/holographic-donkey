@@ -332,6 +332,12 @@ textarea {
   resize: vertical;
 }
 
+/* A secret value in a textarea shows discs, like a password field. */
+textarea.masked {
+  -webkit-text-security: disc;
+  min-width: 280px;
+}
+
 input:focus,
 select:focus,
 textarea:focus {

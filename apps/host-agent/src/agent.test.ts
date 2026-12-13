@@ -40,6 +40,7 @@ import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.t
 import {
   HostAgent,
   HUSK_DELETED_CHANNEL_REASON,
+  HUSK_WAKE_FAILED_CHANNEL_REASON,
   NO_TERMINAL_REASON,
   TERMINAL_DOWN_REASON,
   TERMINAL_STALLED_REASON,
@@ -2294,6 +2295,85 @@ test.each([
     expect(wire.invalid).toEqual([]);
   },
 );
+
+test("a wake of a running husk whose env file write fails closes the husk's channels before it drops the old file, and leaves other husks' channels open", async () => {
+  let failWrite = false;
+  let killedAtRemove: boolean[] | undefined;
+  const processes = (huskId: string) =>
+    [
+      ...driver.processes.filter(
+        (p): p is FakeProcess =>
+          p instanceof FakeProcess && p.command.includes(HUSK_FILES.connect),
+      ),
+      ...driver.terminals,
+    ].filter((p) => p.huskId === huskId);
+  const driver: FakeDriver = new FakeDriver({
+    exec: (huskId, command) => {
+      if (failWrite && command.includes(HUSK_ENV_PATH)) {
+        if (command[0] === "rm") {
+          // The channels are closed before the old file is dropped.
+          killedAtRemove = processes(huskId).map((p) => p.killed);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "disk full" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-2" });
+  const closes = new Map<string, string | undefined>();
+  const watch = (
+    name: string,
+    channel: ReturnType<FakeControlPlane["openStream"]>,
+  ) => {
+    channel.onClose = (why) => closes.set(name, why);
+  };
+  watch(
+    "portal",
+    cp.openStream("chocolate", {
+      kind: "portal",
+      huskId: "husk-1",
+      port: 3000,
+    }),
+  );
+  watch(
+    "events",
+    cp.openStream("chocolate", { kind: "agent-events", huskId: "husk-1" }),
+  );
+  watch("terminal", openTerminal(cp).channel);
+  const other = cp.openStream("chocolate", {
+    kind: "portal",
+    huskId: "husk-2",
+    port: 3000,
+  });
+  watch("other", other);
+  watch("other terminal", openTerminal(cp, "husk-2").channel);
+  await settle();
+  expect(processes("husk-1")).toHaveLength(3);
+  expect(processes("husk-2")).toHaveLength(2);
+
+  // husk-1 runs, as after a host agent restart during a wake.
+  failWrite = true;
+  const result = await cp.sendJob("chocolate", {
+    kind: "wake",
+    huskId: "husk-1",
+  });
+  await settle();
+  expect(result.ok).toBe(false);
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(killedAtRemove).toEqual([true, true, true]);
+  expect(Object.fromEntries(closes)).toEqual({
+    portal: HUSK_WAKE_FAILED_CHANNEL_REASON,
+    events: HUSK_WAKE_FAILED_CHANNEL_REASON,
+    terminal: HUSK_WAKE_FAILED_CHANNEL_REASON,
+  });
+  expect(processes("husk-1").every((p) => p.killed)).toBe(true);
+  expect(processes("husk-2").map((p) => p.killed)).toEqual([false, false]);
+  expect(other.closed).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
 
 test("a husk has at most 64 open channels of all kinds, a close frees a slot, and other husks are not limited", async () => {
   const logs: string[] = [];

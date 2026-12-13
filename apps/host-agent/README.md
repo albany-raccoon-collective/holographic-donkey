@@ -196,6 +196,8 @@ Agreed on #25:
   Until the job ends, a new channel for the husk closes at once with the same reason and starts no process.
   So no channel is open during the `reclaim` of a `pause`, the backup of a `stop`, or while the driver acts.
   After a wake, the control plane opens new channels.
+- When a wake fails after the env file write, the host agent closes the husk's channels in the same way, with the reason `The husk's wake failed.` (`HUSK_WAKE_FAILED_CHANNEL_REASON`, #183).
+  It does this before it removes the old env file or pauses or stops the VM, and before the husk becomes `failed`.
 
 ## Services
 

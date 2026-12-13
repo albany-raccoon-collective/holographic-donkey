@@ -19,8 +19,9 @@ export function SecretsEditor({
   const list = useLoad(() => api.get<{ secrets: SecretInfo[] }>(path), [path]);
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
+  const [multiline, setMultiline] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
-  const valueInput = useRef<HTMLInputElement>(null);
+  const valueInput = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
   const action = useAction();
   const secrets = list.data?.secrets ?? [];
   const secretPath = (secret: string) =>
@@ -38,6 +39,11 @@ export function SecretsEditor({
       setSaved(target);
       list.reload();
     });
+  };
+  // A password field has one line, so a value with newlines cannot stay in it.
+  const toggleMultiline = (on: boolean) => {
+    setMultiline(on);
+    if (!on && value.includes("\n")) setValue("");
   };
   const replace = (secret: string) => {
     setSaved(null);
@@ -111,15 +117,36 @@ export function SecretsEditor({
           />
         </Field>
         <Field label="Value">
-          <input
-            ref={valueInput}
-            type="password"
-            autoComplete="off"
-            required
-            value={value}
-            onChange={(event) => setValue(event.target.value)}
-          />
+          {multiline ? (
+            <textarea
+              ref={valueInput}
+              className="masked"
+              rows={5}
+              autoComplete="off"
+              spellCheck={false}
+              required
+              value={value}
+              onChange={(event) => setValue(event.target.value)}
+            />
+          ) : (
+            <input
+              ref={valueInput}
+              type="password"
+              autoComplete="off"
+              required
+              value={value}
+              onChange={(event) => setValue(event.target.value)}
+            />
+          )}
         </Field>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={multiline}
+            onChange={(event) => toggleMultiline(event.target.checked)}
+          />
+          Multi-line value
+        </label>
         <button type="submit" className="primary" disabled={action.busy}>
           Save
         </button>

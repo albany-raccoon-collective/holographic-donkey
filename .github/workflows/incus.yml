@@ -22,6 +22,16 @@ on:
 permissions:
   contents: read
 
+# A new head on a pull request cancels that PR's older Incus run, so old
+# heads do not hold the runner while newer ones wait. Pull request runs share
+# one group for each PR number.
+# A push to main must never be cancelled. GitHub also drops a pending run
+# when a newer run joins the same group, even if cancel-in-progress is false.
+# So each push run gets its own group, and no later push can replace it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-incus:
     # The repo is public. Run only for pushes and for pull requests from a

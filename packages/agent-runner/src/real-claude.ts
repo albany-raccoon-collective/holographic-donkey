@@ -253,6 +253,7 @@ async function runTurn(
     text,
     resumeSessionId: sessionId,
     model,
+    ghToken: null,
   };
   send(start);
   send(start); // A resent turn.start while the turn runs starts nothing.
@@ -405,6 +406,7 @@ try {
     text: "again",
     resumeSessionId: sessionId,
     model: null,
+    ghToken: null,
   });
   await Bun.sleep(2000);
   check(

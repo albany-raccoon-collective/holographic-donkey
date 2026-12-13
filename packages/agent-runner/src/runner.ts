@@ -326,10 +326,17 @@ export class AgentRunner {
     // spawn's PATH would let `husk` choose what the runner starts with its
     // capabilities.
     const path = this.agentPath(start.turnId);
+    // The turn's gh token (#264) reaches only this turn's Claude Code, the
+    // same way. It comes after the file's entries, so it wins over a
+    // GH_TOKEN there.
+    const turnEntries: EnvEntry[] = [
+      ...(path === undefined ? [] : [{ name: "PATH", value: path }]),
+      ...(start.ghToken ? [{ name: "GH_TOKEN", value: start.ghToken }] : []),
+    ];
     const entries =
-      path === undefined
+      turnEntries.length === 0
         ? fileEntries
-        : [...(fileEntries ?? []), { name: "PATH", value: path }];
+        : [...(fileEntries ?? []), ...turnEntries];
     const args = [
       ...CLAUDE_FLAGS,
       "--settings",

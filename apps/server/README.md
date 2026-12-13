@@ -63,6 +63,19 @@ Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-
 | `MAX_CONCURRENT_TURNS` | How many turns a user can have running at one time, as the sender. An admin can set another cap for each user. Default 2. |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY_FILE` | The GitHub App. Set its callback URL to `<WEB_ORIGIN>/api/github/callback`. |
 
+## gh tokens for turns
+
+Each turn gets its own `gh` token (#264), which `turn.start` carries as `ghToken`, and the agent runner sets as `GH_TOKEN` for that turn's Claude Code only.
+
+- The server makes it when the turn starts, after the turn is `running`, with the same identity as the git token: the thread's creator (a scoped user token) or the app's bot (an installation token).
+- It has Contents read, Issues write, and Pull requests write, for the project's repo only, so it cannot push.
+- The server seals it in the turn's `turn_tokens` row (`gh_token_sealed`), so a resent `turn.start` carries the same token.
+- When the turn ends, the server wipes it and revokes it on GitHub: `DELETE /installation/token` for the bot, and `DELETE /applications/{client_id}/token` for the creator.
+  A failed revoke is logged as `gh token not revoked`, and the token lives until it expires.
+- GitHub expires it after 1 hour for the bot, and at the scoped token's `expires_at` for the creator (GitHub user tokens last at most 8 hours).
+  A turn that runs longer loses `gh`, but not git, which gets a new token for each command.
+- If GitHub refuses the token, for example because the App has no Issues permission, the turn runs without `gh`, and the server logs `the turn runs without a gh token`.
+
 ## Setup templates
 
 `templates.ts` keeps one setup template for each project on each host (#81 part E).

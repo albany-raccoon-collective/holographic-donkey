@@ -205,6 +205,14 @@ export const TurnStartSchema = z.strictObject({
   resumeSessionId: z.string().min(1).nullable(),
   /** The model the sender chose, or null for Claude Code's own default. */
   model: ModelChoiceSchema.nullable(),
+  /**
+   * The turn's `gh` token (#264): issues and pull requests write and contents
+   * read, for the project's repo only. The runner sets it as `GH_TOKEN` in
+   * Claude Code's environment for this turn only, and never writes it to
+   * disk. The control plane revokes it when the turn ends. Null when the
+   * control plane could not make one; the turn then runs without `gh`.
+   */
+  ghToken: z.string().min(1).nullable(),
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
 

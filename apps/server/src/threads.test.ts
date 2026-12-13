@@ -6,10 +6,12 @@ import {
   AgentEventSchema,
   type ClaudeCodeEvent,
   encodeLine,
+  type FakeAgentRunner,
   HUSK_DELETED_REASON,
   LineDecoder,
   type StreamChannel,
 } from "@holographic-donkey/protocol";
+import { repoPermissions } from "./github.ts";
 import { githubConnections } from "./routes/github.ts";
 import {
   type ActiveUser,
@@ -93,6 +95,9 @@ async function sharedThread(githubIdentity: "creator" | "bot" = "creator") {
     threadId: thread.body.thread.id as string,
   };
 }
+
+/** The scoped user tokens made for git, without each turn's gh token. */
+const gitScoped = () => h.github.scoped.filter((s) => s.permission !== "gh");
 
 const turns = async (user: ActiveUser, threadId: string) =>
   (await user.client.req("GET", `/api/threads/${threadId}/turns`)).body.turns;
@@ -525,8 +530,8 @@ describe("GitHub tokens", () => {
     // The husk gets a token narrowed to the repo and permission, never the
     // creator's full user token, which stays sealed in Postgres.
     if (!ok.ok || ok.kind !== "github") throw new Error("no token");
-    expect(h.github.scoped).toHaveLength(1);
-    const scoped = h.github.scoped[0];
+    expect(gitScoped()).toHaveLength(1);
+    const scoped = gitScoped()[0];
     expect(scoped).toMatchObject({
       token: ok.token,
       repo: REPO,
@@ -607,7 +612,7 @@ describe("GitHub tokens", () => {
       ok: false,
       error: { code: "repo-not-allowed" },
     });
-    expect(h.github.scoped).toHaveLength(2);
+    expect(gitScoped()).toHaveLength(2);
   });
 
   test("while a spawn runs, a creating husk gets only a read token for its project's repo", async () => {
@@ -771,7 +776,7 @@ describe("GitHub tokens", () => {
       ok: true,
     });
     await expectRefused();
-    expect(h.github.scoped).toHaveLength(1);
+    expect(gitScoped()).toHaveLength(1);
     expect(h.lines.join("\n")).toContain(
       "token refused: the husk is on another host",
     );
@@ -857,8 +862,209 @@ describe("GitHub tokens", () => {
       identity: { kind: "bot", login: "hd-test[bot]" },
     });
     expect(h.github.minted).toEqual([
+      { installationId: 77, repo: REPO, permission: "gh" },
       { installationId: 77, repo: REPO, permission: "read" },
     ]);
+  });
+
+  test("each turn gets its own gh token as the creator, and the token is revoked when the turn ends", async () => {
+    const { alice, bob, threadId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const first = crypto.randomUUID();
+    await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: first,
+      text: "Open a PR",
+    });
+    await until(async () => host.runners.size === 1);
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    await until(async () => runner.running.has(first));
+    // Bob sent it, but gh acts as alice, the creator, with gh access only.
+    const ghToken = runner.ghTokens.get(first);
+    expect(h.github.scoped).toEqual([
+      expect.objectContaining({ token: ghToken, repo: REPO, permission: "gh" }),
+    ]);
+    // Postgres keeps it sealed only.
+    const sealed = JSON.stringify(
+      await h.db.query("SELECT * FROM turn_tokens"),
+    );
+    expect(sealed).not.toContain(ghToken as string);
+    expect(h.github.revoked).toEqual([]);
+
+    await bob.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${first}/cancel`,
+      {},
+    );
+    await until(async () => h.github.revoked.length === 1);
+    expect(h.github.revoked).toEqual([
+      { token: ghToken as string, identity: "creator" },
+    ]);
+    expect(
+      await h.db.query(
+        "SELECT 1 FROM turn_tokens WHERE gh_token_sealed IS NOT NULL",
+      ),
+    ).toEqual([]);
+
+    // The next turn gets a new token.
+    const second = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: second,
+      text: "Again",
+    });
+    await until(async () => runner.running.has(second));
+    const next = runner.ghTokens.get(second);
+    expect(next).toBe(h.github.scoped[1]?.token as string);
+    expect(next).not.toBe(ghToken);
+    runner.finishTurns();
+    await until(async () => h.github.revoked.length === 2);
+    expect(h.github.revoked[1]).toEqual({
+      token: next as string,
+      identity: "creator",
+    });
+  });
+
+  test("a bot project's turn gets an installation gh token, revoked as the bot", async () => {
+    const { alice, threadId } = await sharedThread("bot");
+    const host = await connectHost(h, "host-1");
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "x",
+    });
+    await until(async () => h.github.revoked.length === 1);
+    expect(h.github.minted).toEqual([
+      { installationId: 77, repo: REPO, permission: "gh" },
+    ]);
+    const runner = [...host.runners.values()][0];
+    expect(h.github.revoked).toEqual([
+      { token: runner?.ghTokens.get(turnId) as string, identity: "bot" },
+    ]);
+  });
+
+  test("a turn cancelled while GitHub makes its gh token gets the token revoked, and never starts", async () => {
+    const { alice, threadId } = await sharedThread("creator");
+    let release = () => {};
+    h.github.hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    const host = await connectHost(h, "host-1");
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "x",
+    });
+    await until(async () => h.github.holding === 1);
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "cancelled",
+    );
+    release();
+    await until(async () => h.github.revoked.length === 1);
+    const ghToken = h.github.scoped.find((s) => s.permission === "gh")?.token;
+    expect(h.github.revoked).toEqual([
+      { token: ghToken as string, identity: "creator" },
+    ]);
+    expect(
+      await h.db.query(
+        "SELECT 1 FROM turn_tokens WHERE gh_token_sealed IS NOT NULL",
+      ),
+    ).toEqual([]);
+    await h.app.services.turns.idle();
+    for (const runner of host.runners.values()) {
+      expect(runner.starts.has(turnId)).toBe(false);
+    }
+  });
+
+  test("a turn cancelled on a warm husk while GitHub makes its gh token never starts, and the token is revoked", async () => {
+    const { alice, threadId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const first = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: first,
+      text: "x",
+    });
+    await until(async () => host.runners.size === 1);
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    await until(async () => runner.running.has(first));
+    let release = () => {};
+    h.github.hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    runner.finishTurns();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    // The husk's channel is open from the first turn.
+    const second = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: second,
+      text: "y",
+    });
+    await until(async () => h.github.holding === 1);
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${second}/cancel`,
+      {},
+    );
+    await until(
+      async () => (await turns(alice, threadId))[1]?.status === "cancelled",
+    );
+    release();
+    await until(async () => h.github.revoked.length === 2);
+    await h.app.services.turns.idle();
+    expect(runner.starts.has(second)).toBe(false);
+    expect((await turns(alice, threadId))[1].status).toBe("cancelled");
+    const ghToken = h.github.scoped.filter((s) => s.permission === "gh")[1]
+      ?.token;
+    expect(h.github.revoked[1]).toEqual({
+      token: ghToken as string,
+      identity: "creator",
+    });
+  });
+
+  test("a gh token can write issues and pull requests, and only read code", () => {
+    expect(repoPermissions("gh")).toEqual({
+      contents: "read",
+      issues: "write",
+      pull_requests: "write",
+    });
+  });
+
+  test("if GitHub refuses the gh token, the turn runs without one, and git still gets tokens", async () => {
+    const { alice, threadId } = await sharedThread("creator");
+    h.github.refuse.add("gh");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "x",
+    });
+    await until(async () => host.runners.size === 1);
+    const [huskId] = [...host.runners.keys()];
+    const runner = host.runnerFor(huskId as string);
+    await until(async () => runner.running.has(turnId));
+    expect(runner.ghTokens.get(turnId)).toBeNull();
+    expect(
+      await host.agent.requestGithubToken(huskId as string, {
+        repo: REPO,
+        permission: "write",
+      }),
+    ).toMatchObject({ ok: true, kind: "github" });
+    runner.finishTurns();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    expect(h.github.revoked).toEqual([]);
   });
 
   test("a project needs a repo the user's connection reaches", async () => {
@@ -1031,14 +1237,21 @@ describe("turn tokens are wiped on every way a turn ends", () => {
 
   test("the sweep wipes tokens that have expired", async () => {
     const { turnId, token } = await runningTurn();
+    const sealed = async () =>
+      (
+        await h.db.query(
+          "SELECT token_sealed, gh_token_sealed FROM turn_tokens WHERE turn_id = $1",
+          [turnId],
+        )
+      )[0];
+    await until(async () => (await sealed())?.gh_token_sealed !== null);
     expect(await h.app.services.turns.sweepExpiredTokens()).toBe(0);
     h.advance(12 * 3_600_000 + 1000);
     expect(await h.app.services.turns.sweepExpiredTokens()).toBe(1);
-    const [row] = await h.db.query(
-      "SELECT token_sealed FROM turn_tokens WHERE turn_id = $1",
-      [turnId],
-    );
-    expect(row?.token_sealed).toBeNull();
+    expect(await sealed()).toEqual({
+      token_sealed: null,
+      gh_token_sealed: null,
+    });
     expect((await h.app.modelProxyStore.findTurnToken(token))?.revoked).toBe(
       true,
     );
@@ -1367,7 +1580,7 @@ describe("turn start timeout", () => {
   async function droppingHost(drop: Set<string>, once = false) {
     const channels: StreamChannel[] = [];
     /** Every `turn.start` the server sent, also the dropped ones. */
-    const starts: { turnId: string; model: unknown }[] = [];
+    const starts: { turnId: string; model: unknown; ghToken: unknown }[] = [];
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
       host: {
@@ -1460,9 +1673,9 @@ describe("turn start timeout", () => {
     const turnId = crypto.randomUUID();
     const { channels, starts } = await droppingHost(new Set([turnId]));
     await send(alice, threadId, turnId, "sonnet");
-    await until(
-      async () => (await turns(alice, threadId))[0]?.status === "running",
-    );
+    // The turn is running before the server sends turn.start, so wait on
+    // the send.
+    await until(() => starts.length === 1);
     // The first send was before this time, and the resend comes at least
     // 1 s later, after the reopen delay.
     const firstSent = Date.now();
@@ -1471,10 +1684,12 @@ describe("turn start timeout", () => {
     // After the limit from the first send, before the limit from the resend.
     await Bun.sleep(firstSent + limit + 200 - Date.now());
     expect((await turns(alice, threadId))[0].status).toBe("running");
-    // The resend has the turn's model too.
+    // The resend has the turn's model and the same gh token too.
+    const ghToken = h.github.scoped.find((s) => s.permission === "gh")?.token;
+    expect(ghToken).toBeDefined();
     expect(starts).toEqual([
-      expect.objectContaining({ turnId, model: "sonnet" }),
-      expect.objectContaining({ turnId, model: "sonnet" }),
+      expect.objectContaining({ turnId, model: "sonnet", ghToken }),
+      expect.objectContaining({ turnId, model: "sonnet", ghToken }),
     ]);
     channels[1]?.write(
       encodeLine({

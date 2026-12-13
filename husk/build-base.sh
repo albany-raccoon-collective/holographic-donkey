@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the base husk VM: Ubuntu 24.04 with git, Node 22, tmux, and Claude Code
-# 2.1.337, then stops it. A stopped VM is a template: the host agent copies it
+# Builds the base husk VM: Ubuntu 24.04 with git, the GitHub CLI (gh), Node 22,
+# tmux, and Claude Code 2.1.337, then stops it. A stopped VM is a template: the host agent copies it
 # for each new husk, and `build-template` copies it to build a setup snapshot.
 #
 # It also installs the agent track's files from this checkout: the agent
@@ -79,6 +79,16 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   apt-get install -yq git tmux curl ca-certificates jq unzip util-linux
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -yq nodejs
+  # gh, from the official GitHub CLI apt repository (#264). It has no login: the
+  # agent runner gives each turn a GH_TOKEN.
+  install -d -m 0755 /etc/apt/keyrings
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  chmod 0644 /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+    > /etc/apt/sources.list.d/github-cli.list
+  apt-get update -q
+  apt-get install -yq gh
   npm install -g @anthropic-ai/claude-code@2.1.337
   apt-get clean
   # The husk user runs Claude Code and the code it writes, so it gets no
@@ -99,7 +109,7 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   # The host agent creates relay.sock as root, so the owner of this
   # directory does not matter to it.
   echo "d /run/holographic-donkey 0755 root root -" > /etc/tmpfiles.d/holographic-donkey.conf
-  git --version; node --version; claude --version
+  git --version; gh --version; node --version; claude --version
 '
 
 push() { incus "${project[@]}" file push --create-dirs --uid 0 --gid 0 --mode "$3" "$1" "$name$2"; }

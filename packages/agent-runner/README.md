@@ -56,6 +56,11 @@ It also allows long-running processes, such as dev servers, in this session (#21
 
 Claude Code never gets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`; it gets only the turn token from `apiKeyHelper`.
 
+When `turn.start` has a `ghToken` (#264), the runner sets it as `GH_TOKEN` for that turn's Claude Code only, so `gh` works in the turn.
+It goes on fd 3 of the `perl` step, as the env file's entries do, so `setpriv` and the cgroup wrapper never get it, and it is not in a process's arguments.
+It comes after the env file's entries, so it wins over a `GH_TOKEN` secret; a turn without a `ghToken` keeps the secret's value.
+The runner never writes it to its turn log.
+
 ## Secrets
 
 At each turn start, before Claude Code starts, the runner reads `/home/husk/.env` (`HUSK_ENV_PATH`, written by the host agent at each spawn and wake, #80) and adds its entries to Claude Code's environment.

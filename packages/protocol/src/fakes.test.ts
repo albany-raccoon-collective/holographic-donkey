@@ -773,7 +773,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(9);
+  expect(PROTOCOL_VERSION).toBe(10);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {
@@ -986,6 +986,7 @@ describe("turns over an agent-events channel", () => {
     text: "Fix the login bug",
     resumeSessionId: null,
     model: null,
+    ghToken: null,
   };
 
   test("a dropped channel stops the turn, and its outcome is resent until acked", async () => {

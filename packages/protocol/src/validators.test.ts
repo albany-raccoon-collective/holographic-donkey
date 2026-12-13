@@ -686,6 +686,7 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       text: "Fix the login bug",
       resumeSessionId: null,
       model: null,
+      ghToken: "test-gh-token-not-real",
     },
     {
       type: "turn.start",
@@ -694,6 +695,7 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       senderUserId: "user-alice",
       text: "Fix the login bug",
       model: null,
+      ghToken: null,
     },
   ],
   [
@@ -1087,6 +1089,7 @@ test("turn.start takes null or a model alias, and nothing else", () => {
     senderUserId: "user-alice",
     text: "Fix the login bug",
     resumeSessionId: null,
+    ghToken: null,
   };
   for (const model of [null, "opus", "sonnet", "haiku"] as const) {
     expect(TurnStartSchema.parse({ ...start, model }).model).toBe(model);
@@ -1095,6 +1098,26 @@ test("turn.start takes null or a model alias, and nothing else", () => {
     expect(TurnStartSchema.safeParse({ ...start, model }).success).toBe(false);
   }
   expect(TurnStartSchema.safeParse(start).success).toBe(false);
+});
+
+test("turn.start needs ghToken: null or a token that is not empty", () => {
+  const start = {
+    type: "turn.start",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    senderUserId: "user-alice",
+    text: "Fix the login bug",
+    resumeSessionId: null,
+    model: null,
+  };
+  for (const ghToken of [null, "test-gh-token-not-real"]) {
+    expect(TurnStartSchema.parse({ ...start, ghToken }).ghToken).toBe(ghToken);
+  }
+  for (const ghToken of ["", undefined, 1]) {
+    expect(TurnStartSchema.safeParse({ ...start, ghToken }).success).toBe(
+      false,
+    );
+  }
 });
 
 test("a stop output names only the known dropped parts", () => {

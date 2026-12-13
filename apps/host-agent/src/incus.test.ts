@@ -321,6 +321,7 @@ test.skipIf(!enabled)(
           text: "hello",
           resumeSessionId: null,
           model: null,
+          ghToken: null,
         }),
       );
       for (let i = 0; i < 100 && fromRunner.length === 0; i++)
@@ -648,9 +649,11 @@ test.skipIf(!enabled)(
       );
       expect(change.exitCode).not.toBe(0);
       // A stand-in for Claude Code runs a non-interactive shell, as the Bash
-      // tool does, and finds bun by name.
+      // tool does, and finds bun by name. It also finds gh, and the turn's
+      // GH_TOKEN (#264).
       const probe = `#!/bin/sh
 bash -c 'command -v bun && bun --version' > /tmp/path-probe 2>&1
+bash -c 'gh --version | head -n 1; printf "%s\\n" "$GH_TOKEN"' > /tmp/gh-probe 2>&1
 IFS= read -r line
 echo '{"type":"system","subtype":"init","session_id":"session-sh","model":"fake"}'
 echo '{"type":"result","subtype":"success","is_error":false,"session_id":"session-sh","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
@@ -681,6 +684,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
           text: "which bun",
           resumeSessionId: null,
           model: null,
+          ghToken: "test-gh-token-not-real",
         }),
       );
       const ended = () =>
@@ -693,6 +697,16 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
       expect((await asRoot("cat /tmp/path-probe")).stdout).toMatch(
         /^\/home\/husk\/\.bun\/bin\/bun\n\d+\.\d+\.\d+\n$/,
       );
+      expect((await asRoot("cat /tmp/gh-probe")).stdout).toMatch(
+        /^gh version \d+\.\d+\.\d+ .*\ntest-gh-token-not-real\n$/,
+      );
+      // A shell of husk outside the turn, such as the terminal's, has no token.
+      const shell = await driver.exec(
+        husk1,
+        ["bash", "-lc", "printenv GH_TOKEN || echo unset"],
+        { user: "husk" },
+      );
+      expect(shell.stdout).toBe("unset\n");
 
       const parent = (
         await driver.exec(husk1, ["git", "rev-parse", `${head}~1`], {

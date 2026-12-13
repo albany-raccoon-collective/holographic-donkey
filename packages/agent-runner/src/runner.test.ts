@@ -117,6 +117,7 @@ const start = (
   text = "hello",
   resumeSessionId: string | null = null,
   model: ModelChoice | null = null,
+  ghToken: string | null = null,
 ) =>
   ({
     type: "turn.start",
@@ -126,6 +127,7 @@ const start = (
     text,
     resumeSessionId,
     model,
+    ghToken,
   }) as const;
 
 async function until(check: () => boolean, ms = 5000): Promise<void> {
@@ -298,6 +300,41 @@ test("each turn loads envFile into Claude Code's environment, and the file canno
     `turn turn-env-3: the turn starts without ${envFile}: it does not parse at line 2`,
     `turn turn-env-4: the turn starts without ${envFile}: it does not exist`,
   ]);
+});
+
+test("a turn's ghToken reaches only that turn's Claude Code as GH_TOKEN, and never the turn log or the arguments", async () => {
+  const conn = connectTo(makeRunner());
+  const token = "test-gh-token-not-real";
+  const turn = async (turnId: string, ghToken: string | null) => {
+    conn.send(start(turnId, "hello", null, null, ghToken));
+    await until(() => conn.ended(turnId).length === 1);
+    expect(conn.ended(turnId)[0]?.outcome).toEqual({ status: "completed" });
+    return claudeRuns().at(-1) as ClaudeRun;
+  };
+  const first = await turn("turn-gh-1", token);
+  expect(first.vars.GH_TOKEN).toBe(token);
+  expect(JSON.stringify(first.args)).not.toContain(token);
+  // The next turn has no token, and gets none from the turn before.
+  expect((await turn("turn-gh-2", null)).vars.GH_TOKEN).toBeUndefined();
+  for (const name of readdirSync(join(dir, "state"))) {
+    expect(readFileSync(join(dir, "state", name), "utf8")).not.toContain(token);
+  }
+});
+
+test("a turn's ghToken wins over a GH_TOKEN in envFile; without one, the file's value stays", async () => {
+  const envFile = join(dir, "husk.env");
+  writeFileSync(
+    envFile,
+    formatEnvFile([{ name: "GH_TOKEN", value: "test-file-gh-not-real" }]),
+    { mode: 0o600 },
+  );
+  const conn = connectTo(makeRunner({ envFile }));
+  conn.send(start("turn-gh-1", "hello", null, null, "test-gh-token-not-real"));
+  await until(() => conn.ended("turn-gh-1").length === 1);
+  expect(claudeRuns().at(-1)?.vars.GH_TOKEN).toBe("test-gh-token-not-real");
+  conn.send(start("turn-gh-2"));
+  await until(() => conn.ended("turn-gh-2").length === 1);
+  expect(claudeRuns().at(-1)?.vars.GH_TOKEN).toBe("test-file-gh-not-real");
 });
 
 test("each turn gives Claude Code the PATH in pathFile, and the runner does not use it to find its own commands", async () => {

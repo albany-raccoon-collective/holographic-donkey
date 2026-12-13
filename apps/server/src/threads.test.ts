@@ -273,6 +273,148 @@ describe("turns", () => {
     expect(rows[0]?.claude_session_id).toBe("session-abc");
   });
 
+  test("secret values in turn events are masked in the stored rows, the stream frames, and the turn (#91)", async () => {
+    // Test values only.
+    const projectValue = "probe-project-value-not-real";
+    const personalValue =
+      "probe 'personal' line-one not-real\r\n  \"probe\\line-two\" not-real";
+    const [lineOne, indented] = personalValue.split("\r\n") as [string, string];
+    // A line is found without its end spaces too.
+    const lineTwo = indented.trim();
+    const numberValue = "8675309123";
+    const shortValue = "pr0be!";
+    const { alice, projectId, threadId } = await sharedThread();
+    const values = [
+      [`/api/projects/${projectId}/secrets/PROJECT_TOKEN`, projectValue],
+      [`/api/projects/${projectId}/secrets/PROJECT_NUMBER`, numberValue],
+      ["/api/me/secrets/SSH_KEY", personalValue],
+      ["/api/me/secrets/SHORT", shortValue],
+    ] as const;
+    for (const [path, value] of values) {
+      expect((await alice.client.req("PUT", path, { value })).status).toBe(200);
+    }
+    const envOutput = `PROJECT_TOKEN=${projectValue}\nSSH_KEY="${personalValue}"\nSHORT=${shortValue}\n`;
+    const events: ClaudeCodeEvent[] = [
+      // A tool prints the secrets, as `cat ~/.env` does.
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "toolu_1", content: envOutput },
+          ],
+        },
+        parent_tool_use_id: null,
+      },
+      // A JSON value in a string in a string, a line printed alone, an
+      // object key, and a number.
+      {
+        type: "assistant",
+        message: {
+          id: "msg_1",
+          model: "claude",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_2",
+              name: "Bash",
+              input: {
+                command: JSON.stringify(
+                  JSON.stringify({ key: personalValue, token: projectValue }),
+                ),
+                [projectValue]: `${lineOne} then ${lineTwo}`,
+                count: Number(numberValue),
+              },
+            },
+          ],
+        },
+        parent_tool_use_id: null,
+      },
+    ];
+    let channel: StreamChannel | undefined;
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false, events: () => events },
+      host: {
+        onStream: (open, opened) => {
+          if (open.kind !== "agent-events") return opened.close("no");
+          channel = opened;
+          host.runnerFor(open.huskId).attach(opened);
+        },
+      },
+    });
+    const ws = new WebSocket(
+      `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+      {
+        headers: {
+          origin: WEB_ORIGIN,
+          cookie: `__Host-hd_session=${alice.client.session}`,
+        },
+      } as never,
+    );
+    const frames: string[] = [];
+    ws.onmessage = (m) => frames.push(String(m.data));
+    await new Promise((resolve) => {
+      ws.onopen = resolve;
+    });
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "Print the env",
+    });
+    await until(() => frames.filter((f) => f.includes("toolu_")).length === 2);
+    // The runner fails the turn with a reason that holds a value.
+    channel?.write(
+      encodeLine({
+        type: "turn.ended",
+        turnId,
+        outcome: { status: "failed", reason: `exit 1: ${projectValue}` },
+      }),
+    );
+    await until(() => frames.some((f) => f.includes('"turn.ended"')));
+    ws.close();
+
+    const rows = await h.db.query<{ event: unknown }>(
+      "SELECT event FROM turn_events WHERE thread_id = $1 ORDER BY seq",
+      [threadId],
+    );
+    const stored = rows.map((row) => JSON.stringify(row.event));
+    const [turn] = await turns(alice, threadId);
+    for (const text of [...stored, ...frames, JSON.stringify(turn)]) {
+      for (const value of [projectValue, numberValue, lineOne, lineTwo]) {
+        expect(text).not.toContain(value);
+        // Also escaped, as in a JSON value in a string.
+        expect(text).not.toContain(JSON.stringify(value).slice(1, -1));
+      }
+    }
+    expect(turn.reason).toBe("exit 1: [secret]");
+    const content = (seq: number) =>
+      (
+        (rows[seq] as { event: unknown }).event as {
+          event: { message: { content: unknown[] } };
+        }
+      ).event.message.content[0];
+    expect(content(1)).toEqual({
+      type: "tool_result",
+      tool_use_id: "toolu_1",
+      // The short value is not masked.
+      content: `PROJECT_TOKEN=[secret]\nSSH_KEY="[secret]"\nSHORT=${shortValue}\n`,
+    });
+    expect((content(2) as { input: unknown }).input).toEqual({
+      command: JSON.stringify(
+        JSON.stringify({ key: "[secret]", token: "[secret]" }),
+      ),
+      "[secret]": "[secret] then [secret]",
+      count: "[secret]",
+    });
+    // The frames carry the same masked events as the rows.
+    const agentFrames = frames
+      .map((f) => JSON.parse(f))
+      .filter((m) => m.type === "agent-event");
+    expect(agentFrames.map((m) => m.event)).toEqual(
+      rows.map((row) => row.event),
+    );
+  });
+
   test("cancel stops a running turn; a deleted husk fails its turn", async () => {
     const { alice, threadId } = await sharedThread();
     const host = await connectHost(h, "host-1", {
@@ -1817,6 +1959,7 @@ describe("turn start timeout", () => {
       githubConnections: githubConnections(s),
       settings: s.config.lifecycle,
       templates: s.templates,
+      secretValues: (threadId) => s.secrets.valuesFor(threadId),
       turnStartTimeoutMs: 200,
       now: s.now,
     });

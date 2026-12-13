@@ -33,6 +33,7 @@ import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import { Husks, runJob } from "./husks.ts";
 import type { Logger } from "./log.ts";
+import { SecretMask } from "./secret-mask.ts";
 import type { Templates } from "./templates.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
@@ -103,6 +104,8 @@ export interface TurnsDeps {
   githubConnections: GithubConnections;
   settings: LifecycleSettings;
   templates: Templates;
+  /** The secret values that a husk of the thread can have, to mask in its events (#91). */
+  secretValues: (threadId: string) => Promise<string[]>;
   /** How long a turn waits for a job result before it fails. Default 10 minutes. */
   jobTimeoutMs?: number;
   /**
@@ -1499,6 +1502,11 @@ export class Turns {
     outcome: TurnOutcome,
     unstarted = false,
   ): Promise<boolean> {
+    // The reason goes to `turns` and to the `turn` frame too.
+    if (outcome.status === "failed") {
+      const mask = await this.secretMask(threadId);
+      outcome = { ...outcome, reason: mask.text(outcome.reason) };
+    }
     const ended = await this.deps.db.transaction(async (tx) => {
       const rows = await tx.query(
         `UPDATE turns SET status = $2, reason = $3, ended_at = $4
@@ -1566,7 +1574,12 @@ export class Turns {
     this.onThreadChanged?.(threadId);
   }
 
-  private async store(threadId: string, event: AgentEvent): Promise<void> {
+  /**
+   * Stores an agent event and sends it to browsers, with each secret value
+   * of the thread masked (#91). The event's type and IDs stay as they are.
+   */
+  private async store(threadId: string, raw: AgentEvent): Promise<void> {
+    const event = await this.masked(threadId, raw);
     const row = await one<{ seq: string | number }>(
       this.deps.db,
       `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
@@ -1578,6 +1591,37 @@ export class Turns {
       seq: Number(row?.seq),
       event,
     });
+  }
+
+  private async masked(
+    threadId: string,
+    event: AgentEvent,
+  ): Promise<AgentEvent> {
+    switch (event.type) {
+      case "turn.started":
+        return event;
+      case "turn.event":
+        return {
+          ...event,
+          event: (await this.secretMask(threadId)).json(event.event),
+        };
+      case "turn.ended":
+        if (event.outcome.status !== "failed") return event;
+        return {
+          ...event,
+          outcome: {
+            ...event.outcome,
+            reason: (await this.secretMask(threadId)).text(
+              event.outcome.reason,
+            ),
+          },
+        };
+    }
+  }
+
+  /** A mask with the thread's current secret values. */
+  private async secretMask(threadId: string): Promise<SecretMask> {
+    return new SecretMask(await this.deps.secretValues(threadId));
   }
 
   /** The model proxy recorded usage for a turn: tell browsers. */

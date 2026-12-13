@@ -944,6 +944,7 @@ test("the first restore failure survives a server restart", async () => {
     githubConnections: undefined as never,
     settings: s.config.lifecycle,
     templates: s.templates,
+    secretValues: (threadId) => s.secrets.valuesFor(threadId),
     now: s.now,
   });
   try {

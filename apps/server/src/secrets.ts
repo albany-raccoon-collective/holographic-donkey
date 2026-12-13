@@ -203,6 +203,36 @@ export class Secrets {
   }
 
   /**
+   * The values that a husk of the thread can have, for the turn event mask
+   * (#91): the project's secrets and the thread creator's personal secrets,
+   * reserved names too. The current values only: a husk keeps the values it
+   * got at its last spawn or wake.
+   */
+  async valuesFor(threadId: string): Promise<string[]> {
+    const rows = await this.deps.db.query<{
+      scope: SecretScope;
+      owner_id: string;
+      name: string;
+      value_sealed: string;
+    }>(
+      `SELECT s.scope, s.owner_id, s.name, s.value_sealed
+       FROM threads t JOIN secrets s
+         ON (s.scope = 'project' AND s.owner_id = t.project_id)
+         OR (s.scope = 'user' AND s.owner_id = t.creator_user_id)
+       WHERE t.id = $1`,
+      [threadId],
+    );
+    return Promise.all(
+      rows.map((row) =>
+        this.deps.box.open(
+          row.value_sealed,
+          context(row.scope, row.owner_id, row.name),
+        ),
+      ),
+    );
+  }
+
+  /**
    * Answers `env.request` with a build job's ID in `huskId`, by the rules of
    * `Templates.token`: only while the build runs and before its
    * `expires_at`, and only on the host that runs it. Gives the project's

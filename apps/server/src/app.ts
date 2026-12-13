@@ -172,6 +172,12 @@ export function createApp(deps: AppDeps): App {
     buildTimeoutMs: config.buildTimeoutMs,
     now,
   });
+  const secrets = new Secrets({
+    db,
+    box: deps.box,
+    audit: partial.audit,
+    now,
+  });
   const turns = new Turns({
     db,
     box: deps.box,
@@ -182,6 +188,7 @@ export function createApp(deps: AppDeps): App {
     githubConnections: githubConnections(partial),
     settings: config.lifecycle,
     templates,
+    secretValues: (threadId) => secrets.valuesFor(threadId),
     jobTimeoutMs: deps.jobTimeoutMs,
     turnStartTimeoutMs: deps.turnStartTimeoutMs,
     now,
@@ -201,12 +208,6 @@ export function createApp(deps: AppDeps): App {
   });
   huskServices.onReport = (threadId, reported) =>
     portals.registerServices(threadId, reported);
-  const secrets = new Secrets({
-    db,
-    box: deps.box,
-    audit: partial.audit,
-    now,
-  });
   const terminals = new Terminals({
     db,
     hub,

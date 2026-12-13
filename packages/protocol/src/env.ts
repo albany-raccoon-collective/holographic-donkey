@@ -88,6 +88,14 @@ export function isReservedEnvName(name: string): boolean {
 export const ENV_VALUE_MAX_BYTES = 65_536;
 
 /**
+ * The most bytes of secrets one husk gets (#111): the sum of the UTF-8 bytes
+ * of each entry's name and value. If the entries are over this total, the
+ * control plane answers `env.request` with no entries, and the agent runner
+ * starts Claude Code without the env file.
+ */
+export const ENV_TOTAL_MAX_BYTES = 1_048_576;
+
+/**
  * A secret's value: 1 to `ENV_VALUE_MAX_BYTES` bytes of UTF-8 with no NUL
  * byte. Newlines are allowed, for example in a private key. Error messages
  * never contain the value.

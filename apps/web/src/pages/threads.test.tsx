@@ -110,7 +110,11 @@ beforeEach(() => {
   sessionEnded = 0;
 });
 
-async function openThread(t = thread(), turns: ApiTurn[] = []) {
+async function openThread(
+  t = thread(),
+  turns: ApiTurn[] = [],
+  me: User = alice,
+) {
   net.answer(`GET /api/threads/${t.id}/portals`, {
     status: 200,
     body: { portals: [] },
@@ -119,7 +123,7 @@ async function openThread(t = thread(), turns: ApiTurn[] = []) {
     <ThreadView
       thread={t}
       initialTurns={turns}
-      me={alice}
+      me={me}
       onSessionEnded={() => sessionEnded++}
     />,
   );
@@ -1143,6 +1147,37 @@ describe("failed restore", () => {
     );
     await settle();
     expect(net.sent("GET /api/threads/thread-1/turns")).toHaveLength(1);
+  });
+
+  test("a secrets-too-large notice names personal secrets only to the thread creator (#111)", async () => {
+    const serverText =
+      "The husk's secrets are over the 1 MiB limit, so the husk started without them. Project secrets count toward this limit.";
+    const notices = [
+      {
+        message: serverText,
+        kind: "secrets-too-large",
+        at: "2026-12-02T00:00:00Z",
+      },
+      { message: "a plain notice", kind: null, at: "2026-12-03T00:00:00Z" },
+    ];
+    const texts = (page: Element) =>
+      [...page.querySelectorAll(".thread-notice")].map(
+        (el) => el.firstChild?.textContent,
+      );
+    // The creator is not the first member, so the page must check the creator.
+    const members = [mallory, alice];
+    const creator = await openThread(thread({ members, notices }), [], alice);
+    expect(texts(creator.page)).toEqual([
+      "The husk's secrets are over the 1 MiB limit, so the husk started without them. Your personal secrets and the project secrets count toward this limit.",
+      "a plain notice",
+    ]);
+    const member = await openThread(
+      thread({ creatorUserId: alice.id, members, notices }),
+      [],
+      mallory,
+    );
+    expect(texts(member.page)).toEqual([serverText, "a plain notice"]);
+    expect(member.page.textContent).not.toContain("personal");
   });
 
   test("shows each notice between the turns created before and after it", async () => {

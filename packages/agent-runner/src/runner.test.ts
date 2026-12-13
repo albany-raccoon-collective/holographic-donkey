@@ -20,6 +20,8 @@ import {
   type AgentEvent,
   AgentEventSchema,
   type AgentRunnerInput,
+  ENV_TOTAL_MAX_BYTES,
+  ENV_VALUE_MAX_BYTES,
   EnvNameSchema,
   encodeLine,
   formatEnvFile,
@@ -433,6 +435,62 @@ test("a file that is not UTF-8 or is too large gives no entries, with a diagnost
   expect(diagnostics).toEqual([
     `turn turn-utf8: the turn starts without ${envFile}: it is not valid UTF-8`,
     `turn turn-large: the turn starts without ${envFile}: it has more than 33554432 bytes`,
+  ]);
+});
+
+test("entries of exactly ENV_TOTAL_MAX_BYTES load; one byte more gives no entries, with a diagnostic", async () => {
+  const envFile = join(dir, "husk.env");
+  const diagnostics: string[] = [];
+  const conn = connectTo(
+    makeRunner({
+      envFile,
+      log: (message) => {
+        if (message.includes(envFile)) diagnostics.push(message);
+      },
+    }),
+  );
+  // 16 names of 3 bytes and values of up to 65,536 bytes. Each value has
+  // characters that the file escapes, so the file is larger than its entries.
+  // The last value has "é", 2 bytes in UTF-8 but 1 UTF-16 code unit, so a
+  // count of string lengths in place of bytes fails at the boundary.
+  const entries = (extra: number) =>
+    Array.from({ length: 16 }, (_, i) => ({
+      name: `S${String(i).padStart(2, "0")}`,
+      value:
+        i === 15
+          ? `$"é${"z".repeat(ENV_VALUE_MAX_BYTES - 48 - 4 + extra)}`
+          : `$"${"x".repeat(ENV_VALUE_MAX_BYTES - 2)}`,
+    }));
+  const bytes = (list: { name: string; value: string }[]) =>
+    list.reduce(
+      (sum, e) => sum + Buffer.byteLength(e.name) + Buffer.byteLength(e.value),
+      0,
+    );
+  expect(bytes(entries(0))).toBe(ENV_TOTAL_MAX_BYTES);
+  expect(bytes(entries(1))).toBe(ENV_TOTAL_MAX_BYTES + 1);
+  expect(ENV_TOTAL_MAX_BYTES).toBe(1_048_576);
+
+  writeFileSync(envFile, formatEnvFile(entries(0)));
+  conn.send(start("turn-at-cap"));
+  await until(() => conn.ended("turn-at-cap").length === 1);
+  expect(conn.ended("turn-at-cap")[0]?.outcome).toEqual({
+    status: "completed",
+  });
+  const vars = claudeRuns().at(-1)?.vars ?? {};
+  expect(vars.S00).toBe(entries(0)[0]?.value);
+  expect(vars.S15).toBe(entries(0)[15]?.value);
+
+  writeFileSync(envFile, formatEnvFile(entries(1)));
+  conn.send(start("turn-over-cap"));
+  await until(() => conn.ended("turn-over-cap").length === 1);
+  expect(conn.ended("turn-over-cap")[0]?.outcome).toEqual({
+    status: "completed",
+  });
+  const over = claudeRuns().at(-1)?.vars ?? {};
+  expect(over.S00).toBeUndefined();
+  expect(over.S15).toBeUndefined();
+  expect(diagnostics).toEqual([
+    `turn turn-over-cap: the turn starts without ${envFile}: its entries have 1048577 bytes, more than 1048576`,
   ]);
 });
 

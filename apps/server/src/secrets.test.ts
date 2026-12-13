@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  ENV_TOTAL_MAX_BYTES,
+  ENV_VALUE_MAX_BYTES,
   type EnvAnswer,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
 } from "@holographic-donkey/protocol";
+import { SECRETS_TOO_LARGE, SECRETS_TOO_LARGE_NOTICE } from "./secrets.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -482,5 +485,125 @@ describe("env.request", () => {
       expect(logs).not.toContain(value);
       expect(audit).not.toContain(value);
     }
+  });
+});
+
+describe("total cap (#111)", () => {
+  test("saves always work; over ENV_TOTAL_MAX_BYTES, the husk gets no entries and members see a notice without a personal size", async () => {
+    expect(ENV_TOTAL_MAX_BYTES).toBe(1_048_576);
+    const alice = await activeUser(h, "alice");
+    const bob = await activeUser(h, "bob");
+    for (const user of [alice, bob]) {
+      await user.client.req("PUT", "/api/me/anthropic-credential", {
+        kind: "api-key",
+        value: `sk-ant-api03-${user.id.slice(0, 8)}secret`,
+      });
+    }
+    const projectId = await project(alice);
+    // 4 project and 12 personal secrets with names of 3 bytes. The project
+    // secrets are 4 * (3 + 65,536) = 262,156 bytes. The personal secrets are
+    // the rest of 1 MiB: 786,420 bytes.
+    const full = "p".repeat(ENV_VALUE_MAX_BYTES);
+    for (let i = 0; i < 4; i++) {
+      const saved = await put(
+        alice,
+        `/api/projects/${projectId}/secrets/P0${i}`,
+        full,
+      );
+      expect(saved.status).toBe(200);
+    }
+    const personal = (extra: number) =>
+      Array.from({ length: 12 }, (_, i) => ({
+        name: `U${String(i).padStart(2, "0")}`,
+        // "é" is 2 bytes in UTF-8 but 1 UTF-16 code unit, so a count of
+        // string lengths in place of bytes fails at the boundary.
+        value: i === 11 ? `é${"u".repeat(65_486 + extra)}` : "u".repeat(65_536),
+      }));
+    const total = (list: { name: string; value: string }[]) =>
+      4 * (3 + ENV_VALUE_MAX_BYTES) +
+      list.reduce(
+        (sum, e) =>
+          sum + Buffer.byteLength(e.name) + Buffer.byteLength(e.value),
+        0,
+      );
+    expect(total(personal(0))).toBe(ENV_TOTAL_MAX_BYTES);
+    for (const { name, value } of personal(0)) {
+      expect((await put(alice, `/api/me/secrets/${name}`, value)).status).toBe(
+        200,
+      );
+    }
+    const thread = await alice.client.req("POST", "/api/threads", {
+      projectId,
+      title: "Large secrets",
+    });
+    const threadId = thread.body.thread.id as string;
+    await alice.client.req("POST", `/api/threads/${threadId}/members`, {
+      username: "bob",
+    });
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Hello",
+    });
+    await until(async () => host.agent.husks.size === 1);
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const notices = async (user: ActiveUser) =>
+      (await user.client.req("GET", `/api/threads/${threadId}`)).body.thread
+        .notices as { message: string; kind: string | null; at: string }[];
+
+    // Exactly 1 MiB: every entry goes to the husk, and no notice.
+    const atCap = await host.agent.requestEnv(huskId as string);
+    expect(atCap.ok && atCap.entries.length).toBe(16);
+    expect(await notices(bob)).toEqual([]);
+
+    // One byte more: the save still works, and the husk gets no entries.
+    const over = personal(1)[11] as { name: string; value: string };
+    expect(total(personal(1))).toBe(ENV_TOTAL_MAX_BYTES + 1);
+    expect(
+      (await put(alice, `/api/me/secrets/${over.name}`, over.value)).status,
+    ).toBe(200);
+    expect(await host.agent.requestEnv(huskId as string)).toEqual({
+      ok: true,
+      entries: [],
+    });
+    const seen = await notices(bob);
+    expect(seen).toEqual([
+      {
+        message: SECRETS_TOO_LARGE_NOTICE,
+        kind: SECRETS_TOO_LARGE,
+        at: expect.any(String),
+      },
+    ]);
+    expect(await notices(alice)).toEqual(seen);
+    // A non-member does not see the thread at all.
+    const carol = await activeUser(h, "carol-2");
+    expect(
+      (await carol.client.req("GET", `/api/threads/${threadId}`)).status,
+    ).toBe(404);
+
+    // Nothing in the notice tells another member the size of alice's
+    // personal secrets, the total, or her secrets' names.
+    const personalBytes = total(personal(1)) - 4 * (3 + ENV_VALUE_MAX_BYTES);
+    const text = JSON.stringify(seen);
+    for (const leak of [
+      String(personalBytes),
+      String(Math.round(personalBytes / 1024)),
+      String(ENV_TOTAL_MAX_BYTES + 1),
+      "personal",
+      "U11",
+      "alice",
+    ]) {
+      expect(text).not.toContain(leak);
+    }
+
+    // Below the cap again, the husk gets its entries back.
+    expect(
+      (await alice.client.req("DELETE", "/api/me/secrets/U11")).status,
+    ).toBe(204);
+    const after = await host.agent.requestEnv(huskId as string);
+    expect(after.ok && after.entries.length).toBe(15);
+    expect(await notices(bob)).toHaveLength(1);
   });
 });

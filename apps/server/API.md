@@ -100,7 +100,7 @@ type Thread = {
   } | null;
   activeTurnId: string | null;
   restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
-  notices: { message: string; at: string }[]; // the last 50 lines the server posted in the thread, oldest first
+  notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111) or null
   createdAt: string; updatedAt: string;
 };
 ```
@@ -238,6 +238,15 @@ Rules for `PUT`:
 - 400 `reserved-name`: the name is `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, `RANDOM`, `SRANDOM`, `OPTIND`, `HISTCMD`, `SHELLOPTS`, `BASHOPTS`, `POSIXLY_CORRECT`, `UID`, `EUID`, `PPID`, `BASH_VERSINFO`, `PROMPT_COMMAND`, `PS1`, `BASH_ENV`, `PS0`, `PS2`, `PS4`, `ENV`, `MAILPATH`, `BASH_COMPAT`, or `BASH_XTRACEFD`, or starts with `HD_`, `ANTHROPIC_`, or `CLAUDE_`. This is the list in `RESERVED_ENV_NAMES` and `RESERVED_ENV_NAME_PREFIXES` in `packages/protocol/src/env.ts`. The message names each of them.
 - 400 `invalid-value`: the value is not a string of 1 to 65,536 bytes of UTF-8 with no NUL byte. Newlines are allowed. The error never contains the value.
 - 409 `too-many-secrets`: the scope already has 100 secrets. A replace of an existing name is still allowed.
+
+**Total cap (#111).**
+A husk gets at most 1 MiB of secrets (`ENV_TOTAL_MAX_BYTES`): the sum of the UTF-8 bytes of each name and value that the husk would get, after a personal value replaces a project value of the same name.
+A save never fails because of this cap.
+At each spawn and wake, if the total is over 1 MiB, the husk starts with no secrets, and the thread gets a notice with `kind` `secrets-too-large`.
+The notice gives no size and names only the project secrets; the web app tells the thread creator that their personal secrets count too.
+**Known limit:** a project owner who is also a thread member can change project secrets and watch for the notice.
+That way, they can learn the total size of the creator's personal secrets, and which personal names override project names, but never a value.
+#304 tracks the fix.
 
 Deleting a project deletes its secrets. Deleting a user deletes their personal secrets.
 

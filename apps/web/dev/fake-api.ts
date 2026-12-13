@@ -123,7 +123,7 @@ type FakeThread = {
   /** Set while a failed restore blocks the thread (#132). */
   restoreFailed?: { message: string; at: string } | null;
   /** Lines the server posted in the thread, oldest first. */
-  notices?: { message: string; at: string }[];
+  notices?: { message: string; kind?: string | null; at: string }[];
   /** True: the next Start fresh fails as if the backup's host is offline. */
   backupHostOffline?: boolean;
 };
@@ -506,6 +506,15 @@ export function createFakeApi({
     memberIds: ["user-alice", "user-bob"],
     husk: { state: "running", lastUsedAt: Date.now() - DAY, restored: null },
     activeTurnId: null,
+    // As the server posts it when the husk's secrets are over 1 MiB (#111).
+    notices: [
+      {
+        message:
+          "The husk's secrets are over the 1 MiB limit, so the husk started without them. Project secrets count toward this limit.",
+        kind: "secrets-too-large",
+        at: iso(Date.now() - DAY),
+      },
+    ],
     createdAt: iso(Date.now() - 2 * DAY),
     updatedAt: iso(Date.now() - DAY),
     events: recordedAgentEvents.map((event, i) => ({ seq: i + 1, event })),
@@ -771,7 +780,9 @@ export function createFakeApi({
     },
     activeTurnId: t.activeTurnId,
     restoreFailed: t.restoreFailed ?? null,
-    notices: (t.notices ?? []).slice(-50),
+    notices: (t.notices ?? [])
+      .slice(-50)
+      .map((notice) => ({ kind: null, ...notice })),
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
   });

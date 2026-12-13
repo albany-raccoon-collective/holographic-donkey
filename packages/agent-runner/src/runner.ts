@@ -15,6 +15,7 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   ClaudeCodeEventSchema,
+  ENV_TOTAL_MAX_BYTES,
   type EnvEntry,
   encodeLine,
   isReservedEnvName,
@@ -99,8 +100,8 @@ export interface AgentRunnerOptions {
    * runner reads at each turn start, as `claudeUser`, and adds to Claude
    * Code's environment. It skips reserved names (`isReservedEnvName()`), and
    * the runner's own values come after the file. If the file is missing,
-   * does not parse, or cannot be read in `envFileTimeoutMs`, the turn starts
-   * without it. Only a `perl` step that already runs as `claudeUser` gets the
+   * does not parse, cannot be read in `envFileTimeoutMs`, or its entries are
+   * over `ENV_TOTAL_MAX_BYTES`, the turn starts without it. Only a `perl` step that already runs as `claudeUser` gets the
    * entries. Default: no file.
    */
   envFile?: string;
@@ -464,8 +465,9 @@ export class AgentRunner {
   /**
    * Reads `envFile` as Claude Code's user, so a symbolic link in the file's
    * place cannot read the runner's own files. Gives its entries without
-   * reserved names, or none if the file is missing, does not parse, or the
-   * read does not end in `envFileTimeoutMs`. The read is asynchronous, so a
+   * reserved names, or none if the file is missing, does not parse, its
+   * entries are over `ENV_TOTAL_MAX_BYTES`, or the read does not end in
+   * `envFileTimeoutMs`. The read is asynchronous, so a
    * blocked or stopped helper cannot block the runner, and at the deadline the
    * runner kills the helper's process group. Diagnostics never contain a value.
    */
@@ -543,11 +545,22 @@ export class AgentRunner {
           else if (!parsed.ok) {
             startsWithout(`it does not parse at line ${parsed.line}`);
           }
-          finish(
-            parsed?.ok
-              ? this.withoutReserved(turnId, path, parsed.entries)
-              : [],
+          const entries = parsed?.ok
+            ? this.withoutReserved(turnId, path, parsed.entries)
+            : [];
+          // A backstop for the control plane's check (#111): a larger
+          // environment can make exec fail with E2BIG.
+          const bytes = entries.reduce(
+            (sum, e) =>
+              sum + Buffer.byteLength(e.name) + Buffer.byteLength(e.value),
+            0,
           );
+          if (bytes > ENV_TOTAL_MAX_BYTES) {
+            startsWithout(
+              `its entries have ${bytes} bytes, more than ${ENV_TOTAL_MAX_BYTES}`,
+            );
+            finish([]);
+          } else finish(entries);
         }
       });
     });

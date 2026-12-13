@@ -248,6 +248,7 @@ export function createApp(deps: AppDeps): App {
         log.error("thread publish failed", { threadId, error }),
       );
   };
+  secrets.onThreadChanged = turns.onThreadChanged;
 
   // The model proxy, on the husk listener only. A rejected credential fails
   // the turn, so Claude Code does not retry it forever.

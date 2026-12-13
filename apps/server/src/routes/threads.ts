@@ -74,7 +74,7 @@ export async function threadView(
   // The last 50 notices, oldest first.
   const notices = (
     await db.query(
-      "SELECT message, created_at FROM thread_notices WHERE thread_id = $1 ORDER BY id DESC LIMIT 50",
+      "SELECT message, kind, created_at FROM thread_notices WHERE thread_id = $1 ORDER BY id DESC LIMIT 50",
       [threadId],
     )
   ).reverse();
@@ -103,6 +103,7 @@ export async function threadView(
       : null,
     notices: notices.map((notice) => ({
       message: notice.message as string,
+      kind: (notice.kind as string | null) ?? null,
       at: new Date(notice.created_at as string).toISOString(),
     })),
     createdAt: new Date(row.created_at as string).toISOString(),

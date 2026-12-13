@@ -14,6 +14,10 @@ Name the branch `<issue number>-<short-slug>`, such as `1-repo-structure`. Chang
 
 `packages/protocol` holds the shared contracts. Only issues the orchestrator owns change it, and such a change updates every affected track in the same pull request.
 
+## Write docs
+
+In Markdown docs, write one sentence on each line, and add to a list in place of rewriting a paragraph, so that parallel pull requests do not conflict.
+
 ## Open a pull request
 
 Open a pull request to `main` with the [pull request template](.github/pull_request_template.md). It links the issue with `Closes #<n>`, says what changed, and says how it was verified.

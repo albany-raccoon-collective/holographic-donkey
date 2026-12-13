@@ -8,7 +8,7 @@ import {
 import { dirname, join } from "node:path";
 import type { Backup, BackupPart } from "@holographic-donkey/protocol";
 import backupScript from "../../../husk/backup.mjs" with { type: "text" };
-import type { HuskDriver } from "./driver.ts";
+import { type ExecOutput, type HuskDriver, outputError } from "./driver.ts";
 import { REPO_DIR } from "./husk-files.ts";
 
 // The steps around a stop and a start: the backup that `stop` writes, the
@@ -16,6 +16,13 @@ import { REPO_DIR } from "./husk-files.ts";
 // side of the backup is husk/backup.mjs, which runs as the husk user.
 
 export const HUSK_HOME = "/home/husk";
+/** The host agent's state directory when `run` gets no other one. */
+export const DEFAULT_STATE_DIR = "/var/lib/holographic-donkey";
+
+/** Where `stop` writes backups, in the state directory `stateDir`. */
+export function stateBackupDir(stateDir: string): string {
+  return join(stateDir, "backups");
+}
 /** The default size limit of a backup file. */
 export const DEFAULT_BACKUP_LIMIT_BYTES = 100 * 1024 * 1024;
 export const RESUME_LOG = `${HUSK_HOME}/.cache/holographic-donkey/resume.log`;
@@ -38,6 +45,14 @@ export function backupFile(dir: string, huskId: string): string {
 
 function backupCommand(args: string[]): string[] {
   return ["node", "--input-type=module", "-e", backupScript, "--", ...args];
+}
+
+/** Why husk/backup.mjs failed: its own error, or else the command's. */
+function scriptError(
+  result: Record<string, unknown> | undefined,
+  output: ExecOutput,
+): string {
+  return String(result?.error ?? outputError(output));
 }
 
 /** The last JSON line that husk/backup.mjs printed. */
@@ -70,36 +85,36 @@ export async function writeBackup(
   const result = scriptResult(output.stdout);
   if (output.exitCode !== 0 || !result || "error" in result) {
     throw new Error(
-      `the backup failed in the husk: ${String(result?.error ?? (output.stderr.trim() || `exit code ${output.exitCode}`))}`,
+      `the backup failed in the husk: ${scriptError(result, output)}`,
     );
   }
   if (result.repo === false) return null;
-  const { dir, branch, head, parts } = result as {
-    dir: unknown;
-    branch: unknown;
-    head: unknown;
-    parts: Record<string, unknown>;
-  };
+  const { dir, branch, head, parts } = result;
   if (typeof dir !== "string" || !/^\/tmp\/hd-backup-[A-Za-z0-9]+$/.test(dir)) {
     throw new Error("the backup in the husk gave a bad directory");
   }
   try {
+    const given = new Map<string, unknown>(
+      parts && typeof parts === "object" ? Object.entries(parts) : [],
+    );
     const sizes = new Map<PartName, number>();
     for (const name of PARTS) {
-      const size = parts?.[name];
+      const size = given.get(name);
       if (size === undefined) continue;
-      if (!Number.isSafeInteger(size) || (size as number) < -1) {
+      if (
+        typeof size !== "number" ||
+        !Number.isSafeInteger(size) ||
+        size < -1
+      ) {
         throw new Error(`the backup in the husk gave a bad size for ${name}`);
       }
-      sizes.set(name, size as number);
+      sizes.set(name, size);
     }
     // A part of -1 bytes is larger than the limit, and the husk did not write it.
     const dropped: BackupPart[] = [];
+    const isDropped = (name: PartName) => dropped.some((part) => part === name);
     const kept = () =>
-      PARTS.filter(
-        (name) =>
-          (sizes.get(name) ?? -1) >= 0 && !dropped.includes(name as BackupPart),
-      );
+      PARTS.filter((name) => (sizes.get(name) ?? -1) >= 0 && !isDropped(name));
     const header = () =>
       Buffer.from(
         `${JSON.stringify({
@@ -117,7 +132,7 @@ export async function writeBackup(
       if (sizes.get(part) === -1 || total() > limit) dropped.push(part);
     }
     for (const name of PARTS) {
-      if (sizes.get(name) === -1 && !dropped.includes(name as BackupPart)) {
+      if (sizes.get(name) === -1 && !isDropped(name)) {
         throw new Error(
           `the ${name} part of the backup is larger than ${limit} bytes`,
         );
@@ -226,10 +241,10 @@ export async function restoreBackup(
   const result = scriptResult(output.stdout);
   if (output.exitCode !== 0 || result?.restored !== true) {
     throw new Error(
-      `the restore failed in the husk: ${String(result?.error ?? (output.stderr.trim() || `exit code ${output.exitCode}`))}`,
+      `the restore failed in the husk: ${scriptError(result, output)}`,
     );
   }
-  rmSync(file, { force: true });
+  removeBackup(file);
   return true;
 }
 
@@ -243,25 +258,24 @@ export function removeBackup(file: string): void {
 const RESUME_SCRIPT = `set -u
 log=$1
 mkdir -p -- "\${log%/*}"
-if [ ! -e .agents/resume ]; then echo absent; exit 0; fi
+if [ ! -e .agents/resume ]; then exit 0; fi
 ( exec setsid ./.agents/resume ) </dev/null >"$log" 2>&1 &
 pid=$!
 sleep "$2" &
 timer=$!
 wait -n "$pid" "$timer"
-if kill -0 "$pid" 2>/dev/null; then echo running; else echo ended; fi
 kill "$timer" 2>/dev/null
 exit 0`;
 
 /**
  * Runs `.agents/resume` as the husk user from the repo root, if the repo has
  * one. Waits up to RESUME_WAIT_SECONDS, then lets it run on. The output goes
- * to RESUME_LOG. Returns `absent`, `ended`, or `running`.
+ * to RESUME_LOG.
  */
 export async function runResume(
   driver: HuskDriver,
   huskId: string,
-): Promise<string> {
+): Promise<void> {
   const output = await driver.exec(
     huskId,
     [
@@ -279,9 +293,6 @@ export async function runResume(
     },
   );
   if (output.exitCode !== 0) {
-    throw new Error(
-      `.agents/resume did not start: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
-    );
+    throw new Error(`.agents/resume did not start: ${outputError(output)}`);
   }
-  return output.stdout.trim();
 }

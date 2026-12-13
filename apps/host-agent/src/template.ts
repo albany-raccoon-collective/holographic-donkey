@@ -27,7 +27,12 @@ import {
   AGENT_PATH_FILE,
   parseAgentPath,
 } from "../../../packages/agent-runner/src/agent-path.ts";
-import type { HuskDriver } from "./driver.ts";
+import {
+  errorMessage,
+  type HuskDriver,
+  outputError,
+  tailText,
+} from "./driver.ts";
 import {
   cloneRepo,
   ENV_FILE_TIMEOUT_MS,
@@ -59,6 +64,9 @@ export const TEMPLATE_LIMITS = { cpus: 1, memoryMiB: 256 };
 /** How a template on the host relates to the current base VM. */
 export type TemplateState = "missing" | "current" | "stale";
 
+/** What a saved template keeps about its build. */
+export type TemplateOrigin = { projectId: string; baseUuid: string };
+
 /** What the host agent needs from a driver to build and keep templates. */
 export interface TemplateDriver {
   /**
@@ -81,7 +89,7 @@ export interface TemplateDriver {
   saveTemplate(
     buildId: string,
     template: string,
-    made: { projectId: string; baseUuid: string },
+    made: TemplateOrigin,
   ): Promise<void>;
   /** The names of the project's templates on this host. */
   projectTemplates(projectId: string): Promise<string[]>;
@@ -261,6 +269,9 @@ async function checkout(
 }
 
 // Writes SETUP_ENV_PATH as root with mode 0600. The text comes on stdin.
+// It does not use the mktemp and rename of WRITE_ENV_SCRIPT in
+// husk-files.ts: nothing reads this file while setup has not started, and
+// root writes it in a root-owned directory, so no reader can see half a file.
 const WRITE_SETUP_ENV_SCRIPT = `set -eu
 mkdir -p -- "$(dirname -- "$1")"
 umask 077
@@ -287,9 +298,7 @@ async function writeSetupEnv(
     },
   );
   if (output.exitCode !== 0) {
-    throw new Error(
-      `writing ${SETUP_ENV_PATH} failed: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
-    );
+    throw new Error(`writing ${SETUP_ENV_PATH} failed: ${outputError(output)}`);
   }
 }
 
@@ -459,7 +468,7 @@ async function removeEnvFiles(
   );
   if (output.exitCode !== 0) {
     throw new Error(
-      `deleting ${SETUP_ENV_PATH} and ${HUSK_ENV_PATH} before the save failed: ${output.stderr.trim() || `exit code ${output.exitCode}`}`,
+      `deleting ${SETUP_ENV_PATH} and ${HUSK_ENV_PATH} before the save failed: ${outputError(output)}`,
     );
   }
 }
@@ -498,32 +507,30 @@ async function removeServiceUnits(
  * value. A value that setup changed, such as in base64, is not found (#91).
  */
 function maskSecrets(text: string, entries: readonly EnvEntry[]): string {
-  const names = new Map<string, string>();
+  const nameByPart = new Map<string, string>();
   for (const { name, value } of entries) {
     // `\r\n` too, so a line printed without its `\r` is found.
     const lines = value.includes("\n") ? value.split(/\r?\n/) : [];
     for (const part of [value, ...lines]) {
-      if (part.trim() !== "" || part === value) names.set(part, name);
+      // Skip a blank line of a value, which would mask each space, but
+      // keep a whole value that is only spaces.
+      if (part.trim() !== "" || part === value) nameByPart.set(part, name);
     }
   }
-  names.delete("");
-  if (names.size === 0) return text;
-  const pattern = [...names.keys()]
+  // An empty value matches everywhere, so never mask it.
+  nameByPart.delete("");
+  if (nameByPart.size === 0) return text;
+  const pattern = [...nameByPart.keys()]
     .sort((a, b) => b.length - a.length)
     .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     .join("|");
   return text.replace(
     new RegExp(pattern, "g"),
-    (part) => `[secret ${names.get(part)}]`,
+    (part) => `[secret ${nameByPart.get(part)}]`,
   );
 }
 
 /** The end of a command's output, for an error message or the log. */
 function tail(text: string): string {
-  const trimmed = text.trim();
-  return trimmed.length > 2000 ? `...${trimmed.slice(-2000)}` : trimmed;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return tailText(text, 2000);
 }

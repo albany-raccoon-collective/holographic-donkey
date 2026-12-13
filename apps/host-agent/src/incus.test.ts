@@ -504,11 +504,11 @@ test.skipIf(!enabled)(
       ]);
     } finally {
       agent.stop();
-      // Secret names may be in the log; values never are.
-      for (const { value } of SECRETS) {
-        expect(log.join("\n").includes(value)).toBe(false);
-      }
       if (log.length > 0) console.error(log.join("\n"));
+    }
+    // Secret names may be in the log; values never are.
+    for (const { value } of SECRETS) {
+      expect(log.join("\n").includes(value)).toBe(false);
     }
   },
   300_000,
@@ -774,9 +774,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
       expect(left).toEqual([]);
     } finally {
       agent.stop();
-      expect(log.join("\n").includes(githubToken)).toBe(false);
       if (log.length > 0) console.error(log.join("\n"));
     }
+    expect(log.join("\n").includes(githubToken)).toBe(false);
   },
   1_200_000,
 );
@@ -1157,13 +1157,13 @@ sleep 5
     } finally {
       building = false;
       agent.stop();
-      const text = log.join("\n");
-      if (log.length > 0) console.error(text);
-      expect(text.includes("setup-secret-not-real")).toBe(false);
-      expect(text.includes(githubToken)).toBe(false);
+      if (log.length > 0) console.error(log.join("\n"));
     }
+    const text = log.join("\n");
+    expect(text.includes("setup-secret-not-real")).toBe(false);
+    expect(text.includes(githubToken)).toBe(false);
     // Setup printed the value; the log has it masked.
-    expect(log.join("\n")).toContain("setup sees [secret PROBE_SETUP]");
+    expect(text).toContain("setup sees [secret PROBE_SETUP]");
   },
   1_200_000,
 );
@@ -1487,10 +1487,9 @@ test.skipIf(!enabled)(
     } finally {
       agent.stop();
       await driver.remove(id).catch(() => {});
-      const text = log.join("\n");
-      if (log.length > 0) console.error(text);
-      expect(text.includes("PATH} \\\\ d")).toBe(false);
+      if (log.length > 0) console.error(log.join("\n"));
     }
+    expect(log.join("\n").includes("PATH} \\\\ d")).toBe(false);
   },
   900_000,
 );

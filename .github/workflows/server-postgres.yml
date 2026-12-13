@@ -1,0 +1,82 @@
+name: Server Postgres
+
+# Runs the server tests (`bun test` in apps/server) on real Postgres 17
+# (#140). PGlite does not show every Postgres failure, as #137 showed.
+# The job runs on a self-hosted runner on chocolate. The runner's base image
+# has the PGDG postgresql-17 binaries in /usr/lib/postgresql/17/bin, with no
+# cluster and no service. The job makes its own cluster as the runner user
+# and starts Postgres in the job. Each job gets a fresh runner container, so
+# nothing stays behind.
+# The check `server-postgres` is required for merge, so the workflow also
+# runs on the merge queue's commit.
+
+on:
+  pull_request:
+  # The merge queue runs the required checks on its merge commit.
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new head on a pull request cancels that PR's older run, so old heads do
+# not hold the runner while newer ones wait. Pull request runs share one
+# group for each PR number.
+# A push to main must never be cancelled. GitHub also drops a pending run
+# when a newer run joins the same group, even if cancel-in-progress is false.
+# So each push or merge queue run gets its own group, and no later run can
+# replace it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  server-postgres:
+    # The repo is public. Run only for pushes, for the merge queue, and for
+    # pull requests from a branch in this repo. Do not remove or weaken this.
+    # This `if:` is not the guard against fork code. A pull_request run uses
+    # the workflow files from the pull request's merge commit, so a fork can
+    # remove this `if:` or add its own self-hosted workflow. The real guard is
+    # the approval that fork runs need. Never approve a fork run that changes
+    # .github/. This `if:` only stops a fork run that does not change the
+    # workflows.
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, incus]
+    # A run takes 67 to 89 seconds, and `bun test` most of that. The
+    # limit frees the runner slot if a test hangs.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Start Postgres 17
+        run: |
+          set -euo pipefail
+          bin=/usr/lib/postgresql/17/bin
+          if [[ ! -x $bin/postgres ]]; then
+            echo "::error::$bin/postgres is missing. The base image of the chocolate runner slots must have the PGDG package postgresql-17. Runner: $RUNNER_NAME."
+            exit 1
+          fi
+          PG_ROOT=$RUNNER_TEMP/pg17
+          echo "PG_ROOT=$PG_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$PG_ROOT/socket"
+          "$bin/postgres" --version
+          "$bin/initdb" -D "$PG_ROOT/data" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >/dev/null
+          # Debian's build puts the socket in /var/run/postgresql, and the
+          # runner user cannot write there. The tests connect over TCP.
+          # The data is thrown away after the job, so it needs no fsync.
+          "$bin/pg_ctl" -D "$PG_ROOT/data" -l "$PG_ROOT/postgres.log" -w \
+            -o "-k $PG_ROOT/socket -c listen_addresses=127.0.0.1 -c port=5432 -c fsync=off" start
+      # This uses the bun in the runner container, not oven-sh/setup-bun.
+      # The runner's bun can differ from the version that package.json pins.
+      # Print the version, so a gap is easy to see.
+      - run: bun --version
+      - run: bun install --frozen-lockfile
+      - run: bun test
+        working-directory: apps/server
+        env:
+          HD_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
+      - name: Show the Postgres log
+        if: failure()
+        run: tail -n 200 "$PG_ROOT/postgres.log" || true

@@ -42,7 +42,7 @@ jobs:
     # workflows.
     if: github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, incus]
-    # A run takes about 70 seconds, and `bun test` about 55 of them. The
+    # A run takes 67 to 89 seconds, and `bun test` most of that. The
     # limit frees the runner slot if a test hangs.
     timeout-minutes: 15
     steps:

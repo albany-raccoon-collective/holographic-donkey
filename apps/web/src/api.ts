@@ -96,7 +96,12 @@ export type Thread = {
   createdAt: string;
   updatedAt: string;
 };
-export type ThreadNotice = { message: string; at: string };
+export type ThreadNotice = {
+  message: string;
+  /** `secrets-too-large` (#111), or null for a plain notice. */
+  kind?: string | null;
+  at: string;
+};
 export type Husk = {
   state: HuskState;
   /** The later of the last agent work and the last interaction. */

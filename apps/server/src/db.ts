@@ -455,6 +455,11 @@ const MIGRATIONS: string[] = [
   ALTER TABLE turn_tokens ADD COLUMN gh_token_sealed text;
   ALTER TABLE turn_tokens ADD COLUMN gh_identity text;
   `,
+  // A notice's kind (#111). The web app shows a different text for some
+  // kinds to some readers. Null for a plain notice.
+  `
+  ALTER TABLE thread_notices ADD COLUMN kind text;
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

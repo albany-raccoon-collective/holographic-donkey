@@ -1,4 +1,5 @@
 import {
+  ENV_TOTAL_MAX_BYTES,
   type EnvAnswer,
   type EnvEntry,
   EnvNameSchema,
@@ -22,6 +23,25 @@ export type SecretScope = "user" | "project";
 /** The most secrets in one scope for one owner. */
 export const MAX_SECRETS = 100;
 
+/** The `thread_notices.kind` of a husk whose secrets were over the total cap. */
+export const SECRETS_TOO_LARGE = "secrets-too-large";
+
+/**
+ * The text of a `SECRETS_TOO_LARGE` notice. Every member reads it, so it
+ * names only the project secrets and gives no person's size. The web app shows the
+ * thread creator a text that also names their personal secrets.
+ */
+export const SECRETS_TOO_LARGE_NOTICE =
+  "The husk's secrets are over the 1 MiB limit, so the husk started without them. Project secrets count toward this limit.";
+
+/** The bytes of `entries` that `ENV_TOTAL_MAX_BYTES` limits. */
+const envBytes = (entries: readonly EnvEntry[]) =>
+  entries.reduce(
+    (sum, entry) =>
+      sum + Buffer.byteLength(entry.name) + Buffer.byteLength(entry.value),
+    0,
+  );
+
 export interface SecretInfo {
   name: string;
   updatedAt: string;
@@ -44,6 +64,9 @@ const toInfo = (row: { name: unknown; updated_at: unknown }): SecretInfo => ({
 });
 
 export class Secrets {
+  /** Called after a change to a thread's view, such as a new notice. */
+  onThreadChanged?: (threadId: string) => void;
+
   constructor(
     private readonly deps: {
       db: Db;
@@ -157,7 +180,9 @@ export class Secrets {
    * `hostId` that is not `deleted` or `failed`, in a thread that is not
    * deleted. A deleted thread's husk can run until the host deletes it. Gives the project's secrets
    * and the thread creator's personal secrets; the personal value wins.
-   * Reserved names are skipped.
+   * Reserved names are skipped. If the entries are over
+   * `ENV_TOTAL_MAX_BYTES`, it gives no entries and posts a
+   * `SECRETS_TOO_LARGE` notice in the thread (#111).
    */
   async envFor(hostId: string, huskId: string): Promise<EnvAnswer> {
     const build = await one(
@@ -166,9 +191,13 @@ export class Secrets {
       [huskId],
     );
     if (build) return this.envForBuild(hostId, huskId);
-    const husk = await one<{ project_id: string; creator_user_id: string }>(
+    const husk = await one<{
+      thread_id: string;
+      project_id: string;
+      creator_user_id: string;
+    }>(
       this.deps.db,
-      `SELECT t.project_id, t.creator_user_id
+      `SELECT t.id AS thread_id, t.project_id, t.creator_user_id
        FROM husks h JOIN threads t ON t.id = h.thread_id
        WHERE h.id = $1 AND h.host_id = $2 AND h.state NOT IN ('deleted', 'failed')
          AND t.deleted_at IS NULL`,
@@ -199,7 +228,22 @@ export class Secrets {
         ),
       });
     }
-    return { ok: true, entries: [...values.values()] };
+    const entries = [...values.values()];
+    if (envBytes(entries) <= ENV_TOTAL_MAX_BYTES) return { ok: true, entries };
+    // Too large for a process environment (#111). The husk gets an env file
+    // with no entries, and every member sees a notice. The notice gives no
+    // total, because the total includes the creator's personal secrets.
+    await this.deps.db.query(
+      "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+      [
+        husk.thread_id,
+        SECRETS_TOO_LARGE_NOTICE,
+        SECRETS_TOO_LARGE,
+        this.deps.now(),
+      ],
+    );
+    this.onThreadChanged?.(husk.thread_id);
+    return { ok: true, entries: [] };
   }
 
   /**

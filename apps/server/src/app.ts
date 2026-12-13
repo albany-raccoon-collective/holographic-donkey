@@ -243,6 +243,7 @@ export function createApp(deps: AppDeps): App {
       if (thread) events.publish(threadId, { type: "thread", thread });
     });
   };
+  secrets.onThreadChanged = turns.onThreadChanged;
 
   // The model proxy, on the husk listener only. A rejected credential fails
   // the turn, so Claude Code does not retry it forever.

@@ -53,6 +53,12 @@ function huskLabel(husk: Husk | null, preparing: boolean): string {
   return husk ? (huskLabels[husk.state] ?? husk.state) : "No husk yet";
 }
 
+// The server's text for a `secrets-too-large` notice names only the project
+// secrets, because every member reads it (#111). The thread creator may also
+// see that their own personal secrets count.
+const SECRETS_TOO_LARGE_FOR_CREATOR =
+  "The husk's secrets are over the 1 MiB limit, so the husk started without them. Your personal secrets and the project secrets count toward this limit.";
+
 /** Why a queued turn waits, in words. */
 function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
   switch (turn.waiting) {
@@ -351,7 +357,11 @@ export function ThreadView({
         userName={userName}
         billed={(turnId) => turns[turnId]?.usage}
         sender={(turnId) => turns[turnId]?.senderUserId}
-        notices={thread.notices}
+        notices={thread.notices.map((notice) =>
+          notice.kind === "secrets-too-large" && thread.creatorUserId === me.id
+            ? { ...notice, message: SECRETS_TOO_LARGE_FOR_CREATOR }
+            : notice,
+        )}
         createdAt={(turnId) => turns[turnId]?.createdAt}
         model={(turnId) => turns[turnId]?.model}
         messageText={(turnId) => turns[turnId]?.text}

@@ -815,6 +815,7 @@ test("Start fresh by any member deletes the backup, clears the block and the ses
   expect(thread.notices).toEqual([
     {
       message: expect.stringContaining("bob chose Start fresh"),
+      kind: null,
       at: new Date(h.clock.t).toISOString(),
     },
   ]);

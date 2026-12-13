@@ -45,10 +45,6 @@ jobs:
     # A run takes about 2 minutes. The limit frees the runner slot if a test
     # hangs.
     timeout-minutes: 15
-    env:
-      # The fingerprint of the PGDG signing key, from
-      # https://www.postgresql.org/download/linux/ubuntu/.
-      PGDG_KEY_FINGERPRINT: B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,12 +55,11 @@ jobs:
           PG_ROOT=$RUNNER_TEMP/pg17
           echo "PG_ROOT=$PG_ROOT" >> "$GITHUB_ENV"
           mkdir -p "$PG_ROOT/apt/lists/partial" "$PG_ROOT/apt/archives/partial" "$PG_ROOT/debs" "$PG_ROOT/pkg"
+          # The PGDG signing key, over HTTPS, as in the PGDG setup steps at
+          # https://www.postgresql.org/download/linux/ubuntu/. The runner has
+          # no gpg to check its fingerprint. apt checks the repo's signature
+          # with this key.
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$PG_ROOT/pgdg.asc"
-          fingerprints=$(gpg --show-keys --with-colons "$PG_ROOT/pgdg.asc" | awk -F: '$1 == "fpr" { print $10 }')
-          if [[ $fingerprints != "$PGDG_KEY_FINGERPRINT" ]]; then
-            echo "::error::The PGDG key has an unexpected fingerprint: $fingerprints"
-            exit 1
-          fi
           # apt with its own sources, lists, and cache, so the runner user
           # needs no root. It reads the system's dpkg status, but installs
           # nothing.

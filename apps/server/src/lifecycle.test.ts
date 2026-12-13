@@ -427,10 +427,15 @@ test("a sender at the cap waits with cap, holds no room, and starts when the fir
     await h.db.query("SELECT 1 FROM husks WHERE thread_id = $1", [second]),
   ).toHaveLength(0);
 
-  await until(async () => {
-    fake.finish();
-    return (await lastTurn(alice, first))?.status === "completed";
-  });
+  // End only the first thread's turn, and only once. A repeated finish() of
+  // every runner would also end the second turn after it starts, and the
+  // test would never see it "running".
+  const firstHusk = fake.runnerFor((await huskOf(first)).id);
+  await until(async () => firstHusk.running.size === 1);
+  firstHusk.finishTurns();
+  await until(
+    async () => (await lastTurn(alice, first))?.status === "completed",
+  );
   await until(
     async () => (await lastTurn(alice, second))?.status === "running",
   );

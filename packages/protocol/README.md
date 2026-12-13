@@ -2,7 +2,9 @@
 
 The shared contracts every track builds against: TypeScript types and a [Zod](https://zod.dev) validator for every message that crosses a track boundary, plus a fake of each side for tests.
 
-Owned by the **contracts** track (`track:contracts`). **Only `track:contracts` issues change this package**, and such a change updates every affected track in the same pull request. Other tracks never edit it on their own; a track that needs a contract change asks the orchestrator.
+Owned by the **contracts** track (`track:contracts`).
+**Only `track:contracts` issues change this package**, and such a change updates every affected track in the same pull request.
+Other tracks never edit it on their own; a track that needs a contract change asks the orchestrator.
 
 ## Modules
 
@@ -32,27 +34,70 @@ The two fakes talk only through encoded frames, so connect them with `createTran
 ## Rules both sides follow
 
 - A host agent's first message on every connection, including reconnects, is `register`, listing every husk it has.
-- A host agent runs each job ID at most once. A repeated job ID gets the stored result, or the result once the running job finishes. It resends results until the control plane sends `job.ack`, and keeps each job ID for `JOB_ID_RETENTION_MS` (24 hours) after the ack, across host agent restarts, so it persists them.
+- A host agent runs each job ID at most once.
+  A repeated job ID gets the stored result, or the result once the running job finishes.
+  It resends results until the control plane sends `job.ack`, and keeps each job ID for `JOB_ID_RETENTION_MS` (24 hours) after the ack, across host agent restarts, so it persists them.
 - After `register.accepted`, the control plane resends every job it has no result for.
-- Only the control plane sends `build-template`, as it sends every job. A failed build's error message says why it failed. The job carries the project's `secretsVersion`, a counter and not a value, and the template's name includes it.
-- In a `build-template` job, the host agent sends `token.request` with the build job's ID in `huskId`. The control plane answers only `github` with `read` for the project's repo, only while the job runs, and only to the host it sent the job to. Other requests get `repo-not-allowed` or `no-active-turn`.
-- Only the control plane sends `templates.prune`: after `register.accepted` with every deleted project, and to each connected host when a project is deleted. It is a message, not a job, so it has no result and no `job.ack`. It holds 0 to 10000 project UUIDs. The host agent deletes the templates of the named projects only, never a template because its project is missing from the list. A repeated message does the same thing again. The host agent logs a failed delete, and the next `templates.prune` tries again.
-- A `spawn` fails with `no-template` if its template does not exist on the host, or the host agent made it from another base VM. The control plane then builds a new template.
-- `stop` runs in this order: back up the husk to the host's state directory, stop the VM, then shrink its quota to 256 MiB and 1 CPU. The output gives the backup's size and the parts dropped to stay under the size limit, or `null` for no backup. `wake` sets the size back before the VM starts, and fails with `no-capacity` if the project has no room.
-- `delete` removes the husk's backup unless `keepBackup` is true. Without `keepBackup`, it also removes the backup of a husk that no longer exists, and succeeds, so a thread delete after a lifecycle delete leaves no backup. A `spawn` with `restoreFrom` restores that husk's backup after the clone, deletes it, and reports `restored`. With no backup, the spawn succeeds with `restored: false`. If the restore step fails, the spawn fails with `restore-failed`, the husk stays `failed`, and the host keeps the backup, so the control plane can retry with a new husk ID. Other spawn failures keep their codes.
-- `restoreFrom` is a `HuskIdSchema` ID (letters, digits, `-`, and `_`), and the control plane sends only the ID of an earlier husk of the same thread. The host agent names each backup file from a hash of the husk ID, in one backups directory, and never uses the ID as a path.
-- **Secret values never travel in a job.** Redis keeps jobs and results for a day, and the control plane resends jobs after each reconnect. The host agent asks for a husk's entries with `env.request` in a `spawn` job (after the clone) and in a `wake` job (before the VM starts), and writes `HUSK_ENV_PATH` with `formatEnvFile()`. In a `build-template` job, `huskId` holds the build job's ID, and the answer has only the project's secrets. A value never goes in a job result, a log, an audit row, an error message, or a process's arguments.
-- `env.request` is not a kind of `token.request`, so the relay never forwards it, and code in a husk cannot ask for secrets. The control plane answers only for a husk on the calling host.
-- The control plane refuses and never sends reserved names (`isReservedEnvName()`). The host agent and the agent runner skip them too, as a second check.
-- Stream channels do not survive a dropped connection. Only the control plane opens them, and it never reuses a channel ID on a connection; a host agent closes an open for a used ID. Each direction starts with a 256 KiB window and a receiver grants more with `stream.credit`.
-- Only the control plane sends `terminal.resize`, and only for an open `terminal` channel. A host agent ignores a resize for any other channel.
-- The host agent attaches a `terminal` channel as the `husk` user to `session` on the tmux socket `TERMINAL_TMUX_SOCKET`. A session name is 1 to 32 letters, digits, `-`, and `_`, because tmux reads `:` and `.` in a target as window and pane separators. `cols` is 1 to 1000 and `rows` is 1 to 500, in the open and in `terminal.resize`. `huskId` in every `stream.open` is a `HuskIdSchema` ID.
+- Only the control plane sends `build-template`, as it sends every job.
+  A failed build's error message says why it failed.
+  The job carries the project's `secretsVersion`, a counter and not a value, and the template's name includes it.
+- In a `build-template` job, the host agent sends `token.request` with the build job's ID in `huskId`.
+  The control plane answers only `github` with `read` for the project's repo, only while the job runs, and only to the host it sent the job to.
+  Other requests get `repo-not-allowed` or `no-active-turn`.
+- Only the control plane sends `templates.prune`: after `register.accepted` with every deleted project, and to each connected host when a project is deleted.
+  It is a message, not a job, so it has no result and no `job.ack`.
+  It holds 0 to 10000 project UUIDs.
+  The host agent deletes the templates of the named projects only, never a template because its project is missing from the list.
+  A repeated message does the same thing again.
+  The host agent logs a failed delete, and the next `templates.prune` tries again.
+- A `spawn` fails with `no-template` if its template does not exist on the host, or the host agent made it from another base VM.
+  The control plane then builds a new template.
+- `stop` runs in this order: back up the husk to the host's state directory, stop the VM, then shrink its quota to 256 MiB and 1 CPU.
+  The output gives the backup's size and the parts dropped to stay under the size limit, or `null` for no backup.
+  `wake` sets the size back before the VM starts, and fails with `no-capacity` if the project has no room.
+- `delete` removes the husk's backup unless `keepBackup` is true.
+  Without `keepBackup`, it also removes the backup of a husk that no longer exists, and succeeds, so a thread delete after a lifecycle delete leaves no backup.
+  A `spawn` with `restoreFrom` restores that husk's backup after the clone, deletes it, and reports `restored`.
+  With no backup, the spawn succeeds with `restored: false`.
+  If the restore step fails, the spawn fails with `restore-failed`, the husk stays `failed`, and the host keeps the backup, so the control plane can retry with a new husk ID.
+  Other spawn failures keep their codes.
+- `restoreFrom` is a `HuskIdSchema` ID (letters, digits, `-`, and `_`), and the control plane sends only the ID of an earlier husk of the same thread.
+  The host agent names each backup file from a hash of the husk ID, in one backups directory, and never uses the ID as a path.
+- **Secret values never travel in a job.**
+  Redis keeps jobs and results for a day, and the control plane resends jobs after each reconnect.
+  The host agent asks for a husk's entries with `env.request` in a `spawn` job (after the clone) and in a `wake` job (before the VM starts), and writes `HUSK_ENV_PATH` with `formatEnvFile()`.
+  In a `build-template` job, `huskId` holds the build job's ID, and the answer has only the project's secrets.
+  A value never goes in a job result, a log, an audit row, an error message, or a process's arguments.
+- `env.request` is not a kind of `token.request`, so the relay never forwards it, and code in a husk cannot ask for secrets.
+  The control plane answers only for a husk on the calling host.
+- The control plane refuses and never sends reserved names (`isReservedEnvName()`).
+  The host agent and the agent runner skip them too, as a second check.
+- Stream channels do not survive a dropped connection.
+  Only the control plane opens them, and it never reuses a channel ID on a connection; a host agent closes an open for a used ID.
+  Each direction starts with a 256 KiB window and a receiver grants more with `stream.credit`.
+- Only the control plane sends `terminal.resize`, and only for an open `terminal` channel.
+  A host agent ignores a resize for any other channel.
+- The host agent attaches a `terminal` channel as the `husk` user to `session` on the tmux socket `TERMINAL_TMUX_SOCKET`.
+  A session name is 1 to 32 letters, digits, `-`, and `_`, because tmux reads `:` and `.` in a target as window and pane separators.
+  `cols` is 1 to 1000 and `rows` is 1 to 500, in the open and in `terminal.resize`.
+  `huskId` in every `stream.open` is a `HuskIdSchema` ID.
 - A host agent closes a `terminal` channel with a reason when the attached process ends, and before the husk pauses (`HUSK_PAUSED_REASON`), stops (`HUSK_STOPPED_REASON`), or is deleted.
-- `StreamChannel.close()` discards data still waiting for credit. Close from `onDrain` to deliver everything first.
-- Turn outcomes work like job results: the runner resends `turn.ended` on every new `agent-events` channel until `turn.ack`. When the channel closes, the runner stops any running turn's Claude Code process and ends the turn as failed. A resent `turn.start` for an ended turn gets its `turn.ended` again; for a running turn it starts nothing. The runner keeps turn IDs and unacked outcomes on the husk's disk, so they survive a husk stop. It saves a turn's ID before starting Claude Code, and its outcome before sending `turn.ended`. A turn running when its process ended fails with `RUNNER_RESTARTED_REASON` on restart; a pause is not a stop. The control plane fails turns on a deleted husk with `HUSK_DELETED_REASON`. The control plane forwards only the first `turn.ended` per turn ID to browsers.
-- A husk is untrusted, so a `husk.services` report carries no URL. Each service gives only `portal: { title, description? } | null`, and the control plane builds every portal URL. The control plane accepts the report only for a husk on the sending host.
+- `StreamChannel.close()` discards data still waiting for credit.
+  Close from `onDrain` to deliver everything first.
+- Turn outcomes work like job results: the runner resends `turn.ended` on every new `agent-events` channel until `turn.ack`.
+  When the channel closes, the runner stops any running turn's Claude Code process and ends the turn as failed.
+  A resent `turn.start` for an ended turn gets its `turn.ended` again; for a running turn it starts nothing.
+  The runner keeps turn IDs and unacked outcomes on the husk's disk, so they survive a husk stop.
+  It saves a turn's ID before starting Claude Code, and its outcome before sending `turn.ended`.
+  A turn running when its process ended fails with `RUNNER_RESTARTED_REASON` on restart; a pause is not a stop.
+  The control plane fails turns on a deleted husk with `HUSK_DELETED_REASON`.
+  The control plane forwards only the first `turn.ended` per turn ID to browsers.
+- A husk is untrusted, so a `husk.services` report carries no URL.
+  Each service gives only `portal: { title, description? } | null`, and the control plane builds every portal URL.
+  The control plane accepts the report only for a husk on the sending host.
 - The host agent fills in `huskId` on token requests itself, so a husk cannot ask for another husk's tokens.
-- Turn tokens are opaque random strings (`hdt_` and 43 base64url characters) that the control plane looks up. They are not JWTs.
+- Turn tokens are opaque random strings (`hdt_` and 43 base64url characters) that the control plane looks up.
+  They are not JWTs.
 
 ## Importing this package
 
@@ -62,4 +107,5 @@ Import it by name, not by relative path:
 import { AgentEventSchema } from "@holographic-donkey/protocol";
 ```
 
-Add `"@holographic-donkey/protocol": "workspace:*"` to the `dependencies` in your package's `package.json`, and run `bun install`. Bun links the package only into packages that list it.
+Add `"@holographic-donkey/protocol": "workspace:*"` to the `dependencies` in your package's `package.json`, and run `bun install`.
+Bun links the package only into packages that list it.

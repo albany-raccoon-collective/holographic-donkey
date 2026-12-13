@@ -55,11 +55,13 @@ jobs:
           PG_ROOT=$RUNNER_TEMP/pg17
           echo "PG_ROOT=$PG_ROOT" >> "$GITHUB_ENV"
           mkdir -p "$PG_ROOT/apt/lists/partial" "$PG_ROOT/apt/archives/partial" "$PG_ROOT/debs" "$PG_ROOT/pkg"
-          # The PGDG signing key, over HTTPS, as in the PGDG setup steps at
-          # https://www.postgresql.org/download/linux/ubuntu/. The runner has
-          # no gpg to check its fingerprint. apt checks the repo's signature
-          # with this key.
+          # The PGDG signing key, fingerprint
+          # B97B 0AFC AA1A 47F0 44F2 44A0 7FCC 7D46 ACCC 4CF8, which has no
+          # expiry date. The runner has no gpg to check the fingerprint, so
+          # the job pins the key file by its sha256. apt checks the repo's
+          # signature with this key.
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$PG_ROOT/pgdg.asc"
+          echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  $PG_ROOT/pgdg.asc" | sha256sum -c -
           # apt with its own sources, lists, and cache, so the runner user
           # needs no root. It reads the system's dpkg status, but installs
           # nothing.

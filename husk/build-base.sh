@@ -27,6 +27,10 @@
 # Host. It goes in agent-runner.env, which the runner passes to Claude Code,
 # and in /etc/holographic-donkey/portal.env, which husk-env.sh loads for
 # shells of husk.
+#
+# agent-runner.env also has XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS for
+# husk (UID 1500), so `systemctl --user` works in Claude Code's commands (#265).
+# husk-env.sh sets the same two for login and Terminal shells.
 # Set INCUS_PROJECT to use a project other than the remote's current one.
 set -euo pipefail
 
@@ -56,7 +60,14 @@ trap 'rm -rf "$build"' EXIT
 bun build --compile "$root/packages/agent-runner/src/main.ts" \
   --outfile "$build/hd-agent-runner" >/dev/null
 printf '__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=%s\n' "$portal_suffix" > "$build/portal.env"
-{ printf 'HD_MODEL_PROXY_URL=%s\n' "$HD_MODEL_PROXY_URL"; cat "$build/portal.env"; } > "$build/agent-runner.env"
+# UID 1500 is husk, as in useradd below. husk's systemd user manager makes
+# /run/user/1500/bus once linger is on (installHuskFiles in the host agent).
+{
+  printf 'HD_MODEL_PROXY_URL=%s\n' "$HD_MODEL_PROXY_URL"
+  cat "$build/portal.env"
+  printf 'XDG_RUNTIME_DIR=/run/user/1500\n'
+  printf 'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1500/bus\n'
+} > "$build/agent-runner.env"
 
 incus "${project[@]}" launch "$image" "$name" --vm \
   -c limits.cpu=2 -c limits.memory=2GiB -d root,size=10GiB

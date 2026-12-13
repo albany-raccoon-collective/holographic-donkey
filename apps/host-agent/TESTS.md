@@ -11,7 +11,7 @@ It also spawns the husk with test secrets and checks that `/home/husk/.env` is `
 
 ## Template build
 
-It runs `build-template` jobs for this repo: it checks the template's limits, that a husk from it has the Bun that `.agents/setup` installs, that the recorded `PATH` file is root's and `husk` cannot change it, and that a stand-in for Claude Code started by the runner finds `bun` by name in a non-interactive shell (#226), that a second build at another commit replaces the first, that `templates.prune` of a deleted project deletes that project's template while a spawn copies it, and the spawn succeeds, and that a spawn from a template of another base VM fails with `no-template`.
+It runs `build-template` jobs for this repo: it checks the template's limits, that a husk from it has the Bun that `.agents/setup` installs, that the recorded `PATH` file is root's and `husk` cannot change it, and that a stand-in for Claude Code started by the runner finds `bun` by name in a non-interactive shell (#226) and gets `running` from `systemctl --user is-system-running` in `sh` (#265), that a second build at another commit replaces the first, that `templates.prune` of a deleted project deletes that project's template while a spawn copies it, and the spawn succeeds, and that a spawn from a template of another base VM fails with `no-template`.
 It keeps at most three VMs.
 
 ## Stop and restore
@@ -43,4 +43,4 @@ After a pause and wake, and after a stop and start, the services are `ready` aga
 
 ## Terminal
 
-It opens `terminal` channels to a husk: it checks that typed input runs in the shell, that `tmux list-clients` shows the open's size and then the resize's size, that each pane is `husk`'s and in `hd-terminal.service`, that two channels share the session, that output over the credit window waits for credit and then arrives, that `exit` in the last window closes the channels and a new open gets a new `main` in the unit, and that a pause closes the channel with `The husk paused.` and the windows are back after the wake.
+It opens `terminal` channels to a husk: it checks that typed input runs in the shell, that `systemctl --user is-system-running` in the shell says `running` (#265), that `tmux list-clients` shows the open's size and then the resize's size, that each pane is `husk`'s and in `hd-terminal.service`, that two channels share the session, that output over the credit window waits for credit and then arrives, that `exit` in the last window closes the channels and a new open gets a new `main` in the unit, and that a pause closes the channel with `The husk paused.` and the windows are back after the wake.

@@ -650,10 +650,14 @@ test.skipIf(!enabled)(
       expect(change.exitCode).not.toBe(0);
       // A stand-in for Claude Code runs a non-interactive shell, as the Bash
       // tool does, and finds bun by name. It also finds gh, and the turn's
-      // GH_TOKEN (#264).
+      // GH_TOKEN (#264). A bash that the runner starts can read husk-env.sh,
+      // because its stdin is a socket, so sh (dash) checks that
+      // agent-runner.env alone gives XDG_RUNTIME_DIR and
+      // DBUS_SESSION_BUS_ADDRESS for systemctl --user (#265).
       const probe = `#!/bin/sh
 bash -c 'command -v bun && bun --version' > /tmp/path-probe 2>&1
 bash -c 'gh --version | head -n 1; printf "%s\\n" "$GH_TOKEN"' > /tmp/gh-probe 2>&1
+sh -c 'systemctl --user is-system-running' > /tmp/systemd-probe 2>&1
 IFS= read -r line
 echo '{"type":"system","subtype":"init","session_id":"session-sh","model":"fake"}'
 echo '{"type":"result","subtype":"success","is_error":false,"session_id":"session-sh","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
@@ -700,6 +704,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
       expect((await asRoot("cat /tmp/gh-probe")).stdout).toMatch(
         /^gh version \d+\.\d+\.\d+ .*\ntest-gh-token-not-real\n$/,
       );
+      expect((await asRoot("cat /tmp/systemd-probe")).stdout).toBe("running\n");
       // A shell of husk outside the turn, such as the terminal's, has no token.
       const shell = await driver.exec(
         husk1,
@@ -1635,6 +1640,13 @@ test.skipIf(!enabled)(
       const a = open(100, 30);
       type(a.channel, "echo T$((40+2))\r");
       await until("the echo", () => a.got.text.includes("T42"));
+
+      // The shell reaches husk's systemd user manager (#265). The typed line
+      // has `$(`, so only the output has `SDrunningEND`.
+      type(a.channel, "echo SD$(systemctl --user is-system-running)END\r");
+      await until("systemctl --user", () =>
+        a.got.text.includes("SDrunningEND"),
+      );
 
       // The tmux client has the open's size, then the resize's size.
       expect((await clients()).trim()).toBe("100x30");

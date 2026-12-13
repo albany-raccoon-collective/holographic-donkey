@@ -1,8 +1,10 @@
 name: Incus
 
-# Runs the host agent's real Incus test (`bun run test:incus`) on the
+# Runs the host agent's real Incus test (`bun run test:incus`) on a
 # self-hosted runner on chocolate. Each job gets a fresh container, and the
-# Incus project `ci-vms` is wiped after each job.
+# job's Incus project is wiped after each job.
+# Each runner has its own Incus project. The runner host sets its name in
+# `HD_CI_INCUS_PROJECT`, and the first step of the job reads it.
 
 on:
   pull_request:
@@ -54,12 +56,20 @@ jobs:
     permissions:
       contents: write
     env:
-      INCUS_PROJECT: ci-vms
-      HD_INCUS_PROJECT: ci-vms
       HD_INCUS_TEMPLATE: husk-base
       # The test does not call the model, so the proxy URL is unreachable.
       HD_MODEL_PROXY_URL: http://127.0.0.1:9
     steps:
+      # The runner puts HD_CI_INCUS_PROJECT in the environment of each step.
+      # A `${{ env.* }}` expression sees only variables that the workflow
+      # sets, so the job-level `env:` cannot read it. This step copies it to
+      # $GITHUB_ENV for the steps after it.
+      - name: Use this runner's Incus project
+        run: |
+          test -n "${HD_CI_INCUS_PROJECT:-}" || { echo "::error::This runner does not set HD_CI_INCUS_PROJECT."; exit 1; }
+          echo "INCUS_PROJECT=$HD_CI_INCUS_PROJECT" >> "$GITHUB_ENV"
+          echo "HD_INCUS_PROJECT=$HD_CI_INCUS_PROJECT" >> "$GITHUB_ENV"
+          echo "Incus project: $HD_CI_INCUS_PROJECT"
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -74,13 +84,13 @@ jobs:
         env:
           # Plays the control plane's short-lived GitHub token in the husk.
           HD_TEST_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Delete every VM in ci-vms
+      - name: Delete every VM in this runner's Incus project
         if: always()
         run: |
           set -euo pipefail
-          names=$(incus --project ci-vms list --format csv --columns n)
+          names=$(incus --project "$INCUS_PROJECT" list --format csv --columns n)
           for name in $names; do
             echo "Deleting $name"
-            incus --project ci-vms delete --force -- "$name"
+            incus --project "$INCUS_PROJECT" delete --force -- "$name"
           done
           echo "Deleted $(wc -w <<<"$names") instances"

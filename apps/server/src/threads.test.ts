@@ -630,6 +630,48 @@ describe("GitHub tokens", () => {
     expect(gitScoped()).toHaveLength(2);
   });
 
+  test("after the project's identity changes, a husk gets a new git token, and the old one is revoked as its old identity (#43)", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Push it",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const write = async () => {
+      const reply = await host.agent.requestGithubToken(huskId as string, {
+        repo: REPO,
+        permission: "write",
+      });
+      if (!reply.ok || reply.kind !== "github") throw new Error("no token");
+      return reply;
+    };
+    const before = await write();
+    expect(before.identity.kind).toBe("creator");
+    const toBot = await alice.client.req(
+      "PATCH",
+      `/api/projects/${projectId}`,
+      {
+        githubIdentity: "bot",
+      },
+    );
+    expect(toBot.status).toBe(200);
+    const after = await write();
+    expect(after.identity).toEqual({ kind: "bot", login: h.github.botLogin });
+    expect(after.token).not.toBe(before.token);
+    await until(() => h.github.revoked.some((r) => r.token === before.token));
+    expect(h.github.revoked).toContainEqual({
+      token: before.token,
+      identity: "creator",
+    });
+    expect((await write()).token).toBe(after.token);
+  });
+
   test("while a spawn runs, a creating husk gets only a read token for its project's repo", async () => {
     const { alice, threadId, projectId } = await sharedThread("creator");
     // The spawn job stays open, as it does while a real host clones the repo.

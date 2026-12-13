@@ -35,6 +35,9 @@ export const DEFAULT_HEAD = "a".repeat(40);
 
 /** A GitHub App in memory. Tokens look like GitHub's, so the log test can look for them. */
 export class FakeGithub implements GithubApp {
+  /** `now` is the clock that token expiry times count from. */
+  constructor(private readonly now: () => number = Date.now) {}
+
   readonly botLogin = "hd-test[bot]";
   readonly installUrl = "https://github.test/apps/hd-test/installations/new";
   /** Repos each GitHub login can reach. */
@@ -50,12 +53,16 @@ export class FakeGithub implements GithubApp {
   readonly revoked: { token: string; identity: string }[] = [];
   /** Token kinds GitHub refuses to mint, as for a permission the app lacks. */
   readonly refuse = new Set<RepoAccess>();
-  /** When set, each gh token mint waits for it. `holding` counts the waits. */
+  /**
+   * When set, each mint of a token kind in `holdKinds` waits for it.
+   * `holding` counts the waits.
+   */
   hold?: Promise<void>;
+  holdKinds = new Set<RepoAccess>(["gh"]);
   holding = 0;
 
   private async gh(permission: RepoAccess) {
-    if (permission !== "gh" || !this.hold) return;
+    if (!this.holdKinds.has(permission) || !this.hold) return;
     this.holding++;
     await this.hold;
   }
@@ -111,7 +118,7 @@ export class FakeGithub implements GithubApp {
     }
     const token = `ghu_${crypto.randomUUID().replaceAll("-", "")}`;
     this.scoped.push({ from: accessToken, token, repo, permission });
-    return { token, expiresAt: new Date(Date.now() + 3_600_000) };
+    return { token, expiresAt: new Date(this.now() + 3_600_000) };
   }
 
   /** Each repo's base branch head. Default: `DEFAULT_HEAD`. */
@@ -133,6 +140,18 @@ export class FakeGithub implements GithubApp {
       : { commit, etag: current };
   }
 
+  /**
+   * Each repo's base branch rule types. Default: force-push and deletion
+   * blocked. An Error value makes the read fail, as for a 403.
+   */
+  readonly rules = new Map<string, string[] | Error>();
+
+  async branchRules(_installationId: number, repo: string, _branch: string) {
+    const rules = this.rules.get(repo) ?? ["deletion", "non_fast_forward"];
+    if (rules instanceof Error) throw rules;
+    return rules;
+  }
+
   async revokeToken(token: string, identity: "bot" | "creator") {
     this.revoked.push({ token, identity });
   }
@@ -149,7 +168,7 @@ export class FakeGithub implements GithubApp {
     this.minted.push({ installationId, repo, permission });
     return {
       token: `ghs_${crypto.randomUUID().replaceAll("-", "")}`,
-      expiresAt: new Date(Date.now() + 3_600_000),
+      expiresAt: new Date(this.now() + 3_600_000),
     };
   }
 }
@@ -267,7 +286,7 @@ export async function startServer(
     buildTimeoutMs: 3_600_000,
     webDistDir: options.webDistDir,
   };
-  const github = new FakeGithub();
+  const github = new FakeGithub(() => clock.t);
   const anthropic = new FakeAnthropic();
   const app = createApp({
     config,

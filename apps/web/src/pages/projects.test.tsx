@@ -252,6 +252,60 @@ describe("project template", () => {
     expect(page.querySelector("strong")?.textContent).toBe("owner/new-name");
   });
 
+  describe("base branch rules (#43)", () => {
+    const withRules = async (branchRules: unknown) => {
+      net.answer("GET /api/projects/proj-1/branch-rules", {
+        status: 200,
+        body: { branchRules },
+      });
+      const page = await openProjects(me.id);
+      await settle();
+      return page.querySelector(".branch-warning")?.textContent ?? null;
+    };
+
+    test("shows no warning when force-push and deletion are blocked", async () => {
+      expect(
+        await withRules({
+          status: "read",
+          forcePushBlocked: true,
+          deletionBlocked: true,
+        }),
+      ).toBeNull();
+    });
+
+    test("names what GitHub does not block", async () => {
+      expect(
+        await withRules({
+          status: "read",
+          forcePushBlocked: false,
+          deletionBlocked: true,
+        }),
+      ).toContain("GitHub does not block force-push on main.");
+      net = resetNetwork();
+      expect(
+        await withRules({
+          status: "read",
+          forcePushBlocked: true,
+          deletionBlocked: false,
+        }),
+      ).toContain("GitHub does not block deletion on main.");
+      net = resetNetwork();
+      expect(
+        await withRules({
+          status: "read",
+          forcePushBlocked: false,
+          deletionBlocked: false,
+        }),
+      ).toContain("GitHub does not block force-push or deletion on main.");
+    });
+
+    test("says the rules are unknown, not unprotected, when the server cannot read them", async () => {
+      const text = await withRules({ status: "unknown" });
+      expect(text).toContain("could not read the GitHub rules of main");
+      expect(text).not.toContain("not protected");
+    });
+  });
+
   test("has no re-point control for a user who is not the owner", async () => {
     const page = await openProjects("user-bob");
     expect(page.textContent).not.toContain("Repository moved or renamed");

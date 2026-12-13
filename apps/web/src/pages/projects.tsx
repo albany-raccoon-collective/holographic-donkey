@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import {
   ApiError,
   api,
+  type BranchRules,
   errorText,
   type HuskSize,
   type Project,
@@ -279,6 +280,7 @@ export function ProjectsPage({ me }: { me: User }) {
                 ? "the thread's creator"
                 : "the GitHub App bot"}
             </div>
+            <BranchRulesWarning project={project} />
             <TemplateStatus
               project={project}
               isOwner={project.ownerUserId === me.id}
@@ -295,6 +297,50 @@ export function ProjectsPage({ me }: { me: User }) {
         <p className="muted">No projects yet.</p>
       )}
     </>
+  );
+}
+
+/**
+ * A warning when GitHub does not block force-push or deletion on the
+ * project's base branch, or when the server cannot read its rules (#43).
+ * It informs; the project works the same.
+ */
+function BranchRulesWarning({ project }: { project: Project }) {
+  const rules = useLoad(
+    () =>
+      api.get<{ branchRules: BranchRules }>(
+        `/api/projects/${encodeURIComponent(project.id)}/branch-rules`,
+      ),
+    [project.id, project.repo, project.baseBranch],
+  ).data?.branchRules;
+  if (!rules) return null;
+  const branch = <code>{project.baseBranch}</code>;
+  const fix = (
+    <>
+      Add a repository ruleset on GitHub that targets it, with "Restrict
+      deletions" and "Block force pushes" on and no bypass list. Agents in this
+      project push to the repo.
+    </>
+  );
+  if (rules.status === "unknown") {
+    return (
+      <p className="branch-warning" role="status">
+        <strong>Base branch rules unknown:</strong> the server could not read
+        the GitHub rules of {branch}, so it cannot tell if force-push and
+        deletion are blocked. Make sure that GitHub blocks them.
+      </p>
+    );
+  }
+  const open = [
+    !rules.forcePushBlocked && "force-push",
+    !rules.deletionBlocked && "deletion",
+  ].filter(Boolean);
+  if (open.length === 0) return null;
+  return (
+    <p className="branch-warning" role="status">
+      <strong>Base branch not protected:</strong> GitHub does not block{" "}
+      {open.join(" or ")} on {branch}. {fix}
+    </p>
   );
 }
 
@@ -502,7 +548,10 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
             </select>
           </Field>
           <div className="grid">
-            <Field label="Base branch">
+            <Field
+              label="Base branch"
+              hint="On GitHub, give it a rule that blocks force-push and deletion, with no bypass for admins."
+            >
               <input
                 placeholder={selected?.defaultBranch ?? "default branch"}
                 value={baseBranch}

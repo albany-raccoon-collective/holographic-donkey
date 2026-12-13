@@ -74,6 +74,15 @@ export interface GithubApp {
     branch: string,
     etag?: string,
   ): Promise<{ commit: string; etag: string | null } | "not-modified">;
+  /**
+   * The types of the active ruleset rules on a branch, such as `deletion`
+   * and `non_fast_forward`, read with a read installation token (#43).
+   */
+  branchRules(
+    installationId: number,
+    repo: string,
+    branch: string,
+  ): Promise<string[]>;
 }
 
 /**
@@ -241,6 +250,30 @@ export class RealGithubApp implements GithubApp {
       throw new GithubError("GitHub did not answer with a commit SHA.");
     }
     return { commit, etag: response.headers.get("etag") };
+  }
+
+  async branchRules(
+    installationId: number,
+    repo: string,
+    branch: string,
+  ): Promise<string[]> {
+    const { token } = await this.installationToken(
+      installationId,
+      repo,
+      "read",
+    );
+    const ref = branch.split("/").map(encodeURIComponent).join("/");
+    const types: string[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const rules = (await this.call(
+        "GET",
+        `/repos/${repo}/rules/branches/${ref}?per_page=100&page=${page}`,
+        token,
+      )) as { type: string }[];
+      types.push(...rules.map((rule) => rule.type));
+      if (rules.length < 100) break;
+    }
+    return types;
   }
 
   async scopeUserToken(

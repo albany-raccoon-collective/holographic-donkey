@@ -481,14 +481,21 @@ describe("second factors", () => {
   });
 
   test("setup gives 10 recovery codes, each works one time", async () => {
-    const user = await activeUser(h, "alice");
-    expect(user.recoveryCodes).toHaveLength(10);
-    expect(new Set(user.recoveryCodes).size).toBe(10);
+    // Enroll through the API, because the codes must come from the confirm reply.
+    await createUser(h, "alice");
+    const enroll = await login("alice");
+    const setup = await enroll.client.req("POST", "/api/me/totp/setup", {});
+    const confirm = await enroll.client.req("POST", "/api/me/totp/confirm", {
+      code: await totp(h, setup.body.secret),
+    });
+    const recoveryCodes: string[] = confirm.body.recoveryCodes;
+    expect(recoveryCodes).toHaveLength(10);
+    expect(new Set(recoveryCodes).size).toBe(10);
     const stored = JSON.stringify(
       await h.db.query("SELECT * FROM recovery_codes"),
     );
-    for (const code of user.recoveryCodes) expect(stored).not.toContain(code);
-    const code = user.recoveryCodes[0] as string;
+    for (const code of recoveryCodes) expect(stored).not.toContain(code);
+    const code = recoveryCodes[0] as string;
     const first = await login("alice");
     const ok = await first.client.req(
       "POST",

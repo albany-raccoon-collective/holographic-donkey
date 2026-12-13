@@ -444,6 +444,9 @@ export async function activeUser(
   username: string,
   options: { admin?: boolean } = {},
 ): Promise<ActiveUser> {
+  // This copies the steps of `afterAdd()` in routes/me.ts (new recovery
+  // codes, then an active session with the reauth mark). If `afterAdd()`
+  // gets a new step, change this function too.
   const id = await createUser(h, username, options);
   const { sessions, secondFactors } = h.app.services;
   const { token, session } = await sessions.create(

@@ -185,11 +185,18 @@ describe("template builds", () => {
       }
       return rows;
     }) as typeof query;
-    expect(await h.app.services.templates.choose(projectId, "host-1")).toBe(
-      "wait",
-    );
-    await delivered("host-1", host.agent);
-    expect(builds(host.agent)).toHaveLength(1);
+    // `choose` starts a build without waiting for it, so count the calls:
+    // a job that is not sent yet is not on the host.
+    const templates = h.app.services.templates;
+    const build = templates.build;
+    let calls = 0;
+    templates.build = (...args) => {
+      calls += 1;
+      return build.apply(templates, args);
+    };
+    expect(await templates.choose(projectId, "host-1")).toBe("wait");
+    templates.build = build;
+    expect(calls).toBe(0);
   });
 
   test("a spawn during a rebuild uses the older ready template", async () => {

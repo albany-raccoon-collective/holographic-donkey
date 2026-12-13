@@ -238,4 +238,10 @@ HD_INCUS_PROJECT=ci-vms HD_INCUS_TEMPLATE=husk-base HD_TEST_GITHUB_TOKEN=<token>
 
 [`TESTS.md`](TESTS.md) describes each Incus test, in the order they run.
 
+In CI, the workflow [`incus.yml`](../../.github/workflows/incus.yml) runs this test on each self-hosted runner on `chocolate`.
+Each runner has its own Incus project, such as `ci-vms`.
+The runner host sets the project name in `HD_CI_INCUS_PROJECT`.
+The first step of the job fails with a message if the runner does not set it.
+The other steps use that project, and the last step deletes every VM in it.
+
 Set `HD_INCUS_DISK_GIB` (default 10) for a smaller husk disk.

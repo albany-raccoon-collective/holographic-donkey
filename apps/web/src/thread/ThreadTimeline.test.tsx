@@ -244,6 +244,98 @@ describe("ThreadTimeline", () => {
     expect(markup).toContain("&lt;img src=x onerror=");
   });
 
+  describe("the sender's message", () => {
+    const messages: Record<string, string> = {
+      "turn-1": "Please fix the flaky test.",
+      "turn-2": "Now run it twice.",
+      "turn-3": "Deploy it.",
+    };
+    const reply = (turnId: string, text: string) =>
+      turnEvent(turnId, {
+        type: "assistant",
+        message: {
+          id: `msg_${turnId}`,
+          model: "claude-sonnet-5-5",
+          content: [{ type: "text", text }],
+        },
+        parent_tool_use_id: null,
+      });
+    const renderWithMessages = (list: readonly unknown[]) => {
+      const markup = renderToStaticMarkup(
+        <ThreadTimeline
+          timeline={buildTimeline(list)}
+          userName={userName}
+          messageText={(turnId) => messages[turnId]}
+        />,
+      );
+      return markup.split("<article").slice(1);
+    };
+
+    test("shows above the reply for a started, completed, and failed turn", () => {
+      const turns = renderWithMessages([
+        started("turn-1"),
+        reply("turn-1", "Reply one."),
+        started("turn-2"),
+        reply("turn-2", "Reply two."),
+        {
+          type: "turn.ended",
+          turnId: "turn-2",
+          outcome: { status: "completed" },
+        },
+        {
+          type: "turn.ended",
+          turnId: "turn-3",
+          outcome: { status: "failed", reason: "The husk did not start." },
+        },
+      ]);
+      expect(turns).toHaveLength(3);
+      const [running, completed, failed] = turns as [string, string, string];
+      expect(running).toContain("Running");
+      expect(completed).toContain("Completed");
+      expect(failed).toContain("Failed");
+      for (const [turn, message, answer] of [
+        [running, messages["turn-1"], "Reply one."],
+        [completed, messages["turn-2"], "Reply two."],
+      ] as const) {
+        expect(turn.indexOf(message ?? "")).toBeGreaterThan(-1);
+        expect(turn.indexOf(message ?? "")).toBeLessThan(turn.indexOf(answer));
+      }
+      expect(failed).toContain("Deploy it.");
+      expect(failed.indexOf("Deploy it.")).toBeLessThan(
+        failed.indexOf("The husk did not start."),
+      );
+    });
+
+    test("labels the reply, so it differs from the message", () => {
+      const [turn = ""] = renderWithMessages([
+        started("turn-1"),
+        reply("turn-1", "Reply one."),
+      ]);
+      const label = turn.indexOf('class="turn-reply-label">Claude<');
+      expect(label).toBeGreaterThan(turn.indexOf("Please fix"));
+      expect(label).toBeLessThan(turn.indexOf("Reply one."));
+      // A turn with no reply yet has no label.
+      const [waiting = ""] = renderWithMessages([started("turn-1")]);
+      expect(waiting).toContain("Please fix the flaky test.");
+      expect(waiting).not.toContain("turn-reply-label");
+    });
+
+    test("shows the message once when a user event carries it", () => {
+      const [turn = ""] = renderWithMessages([
+        started("turn-1"),
+        turnEvent("turn-1", {
+          type: "user",
+          // The event's text can be a shortened copy of the turn's text.
+          message: { role: "user", content: "Please fix the flaky…" },
+          parent_tool_use_id: null,
+        }),
+        reply("turn-1", "Reply one."),
+      ]);
+      expect(turn.split("Please fix the flaky")).toHaveLength(2);
+      expect(turn.split("turn-reply-label")).toHaveLength(2);
+    });
+  });
+
   test("names the sender of a turn that failed before it started", () => {
     // A failed spawn sends turn.ended without turn.started.
     const ended = {

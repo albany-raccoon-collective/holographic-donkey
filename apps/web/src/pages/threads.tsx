@@ -321,6 +321,7 @@ export function ThreadView({
         sender={(turnId) => turns[turnId]?.senderUserId}
         notices={thread.notices}
         createdAt={(turnId) => turns[turnId]?.createdAt}
+        messageText={(turnId) => turns[turnId]?.text}
       />
       {waiting.map((turn) => (
         <article

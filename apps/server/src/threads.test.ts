@@ -1440,6 +1440,59 @@ describe("access", () => {
     await alice.client.req("POST", "/api/auth/logout", {});
     expect(await closed).toBe(4401);
   });
+
+  /** Opens the stream as alice and returns the close code and every frame received. */
+  async function openStream(alice: ActiveUser, threadId: string) {
+    const ws = new WebSocket(
+      `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+      {
+        headers: {
+          origin: WEB_ORIGIN,
+          cookie: `__Host-hd_session=${alice.client.session}`,
+        },
+      } as never,
+    );
+    const frames: string[] = [];
+    ws.onmessage = (m) => frames.push(String(m.data));
+    const closed = new Promise<number>((resolve) => {
+      ws.onclose = (event) => resolve(event.code);
+    });
+    return { closed, frames };
+  }
+
+  test("the thread stream closes with 1011 and stops watching when touch fails", async () => {
+    const { alice, threadId } = await sharedThread();
+    h.app.services.turns.husks.touch = async () => {
+      throw new Error("touch broke: secret-detail");
+    };
+    const { closed, frames } = await openStream(alice, threadId);
+    expect(await closed).toBe(1011);
+    expect(h.app.services.events.watched()).toEqual([]);
+    expect(frames).toEqual([]);
+    const logged = h.lines.filter((l) =>
+      l.includes("thread stream open failed"),
+    );
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain("touch broke");
+  });
+
+  test("the thread stream closes with 1011 and stops watching when storedEvents fails", async () => {
+    const { alice, threadId } = await sharedThread();
+    const query = h.db.query.bind(h.db);
+    h.db.query = ((text: string, params?: unknown[]) =>
+      text.includes("FROM turn_events")
+        ? Promise.reject(new Error("events broke: secret-detail"))
+        : query(text, params)) as typeof h.db.query;
+    const { closed, frames } = await openStream(alice, threadId);
+    expect(await closed).toBe(1011);
+    expect(h.app.services.events.watched()).toEqual([]);
+    expect(frames).toEqual([]);
+    const logged = h.lines.filter((l) =>
+      l.includes("thread stream open failed"),
+    );
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain("events broke");
+  });
 });
 
 describe("listeners", () => {

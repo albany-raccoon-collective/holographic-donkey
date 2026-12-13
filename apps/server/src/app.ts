@@ -548,32 +548,41 @@ export function createApp(deps: AppDeps): App {
           },
           close: (code, reason) => ws.close(code, reason),
         });
-        // An open thread page is an interaction; the sweeper renews it. The
-        // subscribe comes before the first await, so a sweep during this
-        // touch sees the stream, and a close during it unsubscribes.
-        await turns.husks.touch(threadId);
-        let seq = afterSeq;
-        for (;;) {
-          const page = await storedEvents(db, threadId, seq, 1000);
-          for (const item of page) {
-            ws.send(JSON.stringify({ type: "agent-event", ...item }));
-            seq = item.seq;
+        try {
+          // An open thread page is an interaction; the sweeper renews it. The
+          // subscribe comes before the first await, so a sweep during this
+          // touch sees the stream, and a close during it unsubscribes.
+          await turns.husks.touch(threadId);
+          let seq = afterSeq;
+          for (;;) {
+            const page = await storedEvents(db, threadId, seq, 1000);
+            for (const item of page) {
+              ws.send(JSON.stringify({ type: "agent-event", ...item }));
+              seq = item.seq;
+            }
+            if (page.length < 1000) break;
           }
-          if (page.length < 1000) break;
-        }
-        // The current services report follows the stored events. A buffered
-        // report is the same or newer, so the browser ends on the latest.
-        ws.send(
-          JSON.stringify({
-            type: "services",
-            services: await huskServices.forThread(threadId),
-          }),
-        );
-        replaying = false;
-        for (const message of buffered) {
-          // Live agent events already sent in the replay are skipped.
-          if (message.type === "agent-event" && message.seq <= seq) continue;
-          ws.send(JSON.stringify(message));
+          // The current services report follows the stored events. A buffered
+          // report is the same or newer, so the browser ends on the latest.
+          ws.send(
+            JSON.stringify({
+              type: "services",
+              services: await huskServices.forThread(threadId),
+            }),
+          );
+          replaying = false;
+          for (const message of buffered) {
+            // Live agent events already sent in the replay are skipped.
+            if (message.type === "agent-event" && message.seq <= seq) continue;
+            ws.send(JSON.stringify(message));
+          }
+        } catch (error) {
+          // The browser reconnects and replays. Log the error here and send
+          // none of it to the browser.
+          data.unsubscribe?.();
+          buffered.length = 0;
+          log.error("thread stream open failed", { threadId, error });
+          ws.close(1011, "stream failed");
         }
       },
       message(ws, message) {

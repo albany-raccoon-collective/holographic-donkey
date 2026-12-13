@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
-import type { ThreadNotice, Usage } from "../api.ts";
-import { formatTime, formatTokens } from "../ui.tsx";
+import type { ModelChoice, ThreadNotice, Usage } from "../api.ts";
+import { formatTime, formatTokens, turnModelLabel } from "../ui.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -34,6 +34,8 @@ type Props = {
    * first turn created after it.
    */
   createdAt?: (turnId: string) => string | undefined;
+  /** The model of a turn, from its `Turn`. Undefined shows no model. */
+  model?: (turnId: string) => ModelChoice | null | undefined;
 };
 
 export function ThreadTimeline({
@@ -43,6 +45,7 @@ export function ThreadTimeline({
   sender,
   notices = [],
   createdAt,
+  model,
 }: Props) {
   // Each notice shows before the first turn created after it, or at the end.
   // A notice never shows before an older notice.
@@ -90,6 +93,7 @@ export function ThreadTimeline({
             userName={userName}
             billed={billed}
             senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
+            model={model?.(turn.turnId)}
           />,
         ];
       })}
@@ -117,11 +121,13 @@ function TurnView({
   userName,
   billed,
   senderUserId,
+  model,
 }: {
   turn: Turn;
   userName: (userId: string) => string;
   billed: Props["billed"];
   senderUserId: string | undefined;
+  model: ModelChoice | null | undefined;
 }) {
   const sender =
     senderUserId === undefined ? "Unknown sender" : userName(senderUserId);
@@ -133,6 +139,11 @@ function TurnView({
     >
       <header className="turn-header">
         <span className="turn-sender">{sender}</span>
+        {model !== undefined && (
+          <span className="turn-model muted small">
+            {turnModelLabel(model)}
+          </span>
+        )}
         <span className={`turn-status status-${turn.status}`}>
           {statusLabel[turn.status]}
         </span>

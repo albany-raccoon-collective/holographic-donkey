@@ -4,6 +4,8 @@ import {
   EnvValueSchema,
   HUSK_DELETED_REASON,
   isReservedEnvName,
+  type ModelChoice,
+  ModelChoiceSchema,
   recordedAgentEvents,
   type ServicesReport,
   servicesReportExamples,
@@ -90,6 +92,7 @@ type FakeTurn = {
   threadId: string;
   senderUserId: string;
   text: string;
+  model: ModelChoice | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
   waiting: "cap" | "room" | "template" | null;
@@ -323,6 +326,10 @@ export function createFakeApi({
     string,
     { kind: "api-key" | "subscription"; last4: string; updatedAt: string }
   >();
+  /** Each user's default model. A user who is not here has null. */
+  const defaultModels = new Map<string, ModelChoice | null>([
+    ["user-alice", "sonnet"],
+  ]);
   const projects = new Map<string, FakeProject>();
   const secrets = new Map<string, Map<string, FakeSecret>>();
   const threads = new Map<string, FakeThread>();
@@ -452,7 +459,8 @@ export function createFakeApi({
       threadId = "thread-1",
       at = Date.now() - DAY,
       waiting = null,
-    }: Partial<Pick<FakeTurn, "reason" | "threadId" | "waiting">> & {
+      model = null,
+    }: Partial<Pick<FakeTurn, "reason" | "threadId" | "waiting" | "model">> & {
       at?: number;
     } = {},
   ) =>
@@ -461,6 +469,7 @@ export function createFakeApi({
       threadId,
       senderUserId,
       text,
+      model,
       status,
       reason,
       waiting,
@@ -475,6 +484,7 @@ export function createFakeApi({
     "My codeword is periwinkle. Create a file notes.txt containing the single word apple.",
     "completed",
     success,
+    { model: "opus" },
   );
   seedTurn("turn-2", "user-bob", "What is my codeword?", "completed", success);
   seedTurn(
@@ -1599,6 +1609,19 @@ export function createFakeApi({
     (c) => deleteSecret(secretScope("user", c.me().user.id), c.params[0]),
     { reauth: true },
   );
+  route("GET", "/api/me/default-model", active, (c) =>
+    json(200, { defaultModel: defaultModels.get(c.me().user.id) ?? null }),
+  );
+  route("PUT", "/api/me/default-model", active, (c) => {
+    const parsed = ModelChoiceSchema.nullable().safeParse(c.body.defaultModel);
+    if (!parsed.success) {
+      return fail(400, "invalid-request", "defaultModel is not a model.", {
+        issues: [{ path: ["defaultModel"], message: "Invalid" }],
+      });
+    }
+    defaultModels.set(c.me().user.id, parsed.data);
+    return json(200, { defaultModel: parsed.data });
+  });
   route("GET", "/api/me/usage", active, (c) => {
     const me = c.me().user.id;
     const total = noUsage();
@@ -2097,6 +2120,16 @@ export function createFakeApi({
         issues: [{ path: ["text"], message: "Required" }],
       });
     }
+    // No `model` means the sender's default; null means Claude Code's own.
+    const model =
+      "model" in c.body
+        ? ModelChoiceSchema.nullable().safeParse(c.body.model)
+        : { success: true as const, data: defaultModels.get(user.id) ?? null };
+    if (!model.success) {
+      return fail(400, "invalid-request", "model is not a model.", {
+        issues: [{ path: ["model"], message: "Invalid" }],
+      });
+    }
     const existing = turns.get(turnId);
     if (existing) {
       return existing.threadId === thread.id &&
@@ -2112,6 +2145,7 @@ export function createFakeApi({
       threadId: thread.id,
       senderUserId: user.id,
       text,
+      model: model.data,
       status: "queued",
       reason: null,
       waiting: null,

@@ -2,6 +2,7 @@ import { type FormEvent, useState } from "react";
 import {
   type AnthropicCredential,
   api,
+  type ModelChoice,
   type SessionInfo,
   type Thread,
   type Usage,
@@ -11,6 +12,7 @@ import {
   Field,
   formatTime,
   formatTokens,
+  ModelSelect,
   maskedCredential,
   useAction,
   useLoad,
@@ -18,7 +20,7 @@ import {
 import { SecretsEditor } from "./secrets.tsx";
 
 /**
- * Settings › Account: Anthropic credential, personal secrets, usage,
+ * Settings › Account: Anthropic credential, default model, personal secrets, usage,
  * sessions, and password.
  */
 export function AccountPage({ onLoggedOut }: { onLoggedOut: () => void }) {
@@ -26,6 +28,7 @@ export function AccountPage({ onLoggedOut }: { onLoggedOut: () => void }) {
     <>
       <h1>Account</h1>
       <CredentialPanel />
+      <DefaultModelPanel />
       <section className="panel">
         <h2>Secrets</h2>
         <SecretsEditor
@@ -132,6 +135,38 @@ function CredentialPanel() {
         </button>
       </form>
       <ErrorText error={action.error} />
+    </section>
+  );
+}
+
+function DefaultModelPanel() {
+  const current = useLoad(
+    () =>
+      api.get<{ defaultModel: ModelChoice | null }>("/api/me/default-model"),
+    [],
+  );
+  const action = useAction();
+  const change = (defaultModel: ModelChoice | null) =>
+    action.run(async () => {
+      await api.put("/api/me/default-model", { defaultModel });
+      current.reload();
+    });
+  return (
+    <section className="panel">
+      <h2>Default model</h2>
+      <p className="muted">
+        The model menu next to the message box starts at this model. Default is
+        Claude Code's own choice. Turns already queued keep their model.
+      </p>
+      <ErrorText error={current.error ?? action.error} />
+      {current.data && (
+        <ModelSelect
+          label="Default model"
+          value={current.data.defaultModel}
+          disabled={action.busy}
+          onChange={change}
+        />
+      )}
     </section>
   );
 }

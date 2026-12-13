@@ -10,6 +10,7 @@ import {
   type ApiTurn,
   api,
   type Husk,
+  type ModelChoice,
   type Project,
   type SecretInfo,
   type Thread,
@@ -21,7 +22,14 @@ import { TerminalTab } from "../thread/TerminalTab.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useFollowLatest } from "../thread/useFollowLatest.ts";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
-import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
+import {
+  ErrorText,
+  formatTime,
+  ModelSelect,
+  turnModelLabel,
+  useAction,
+  useLoad,
+} from "../ui.tsx";
 import { PortalsPanel } from "./portals.tsx";
 
 const huskLabels: Record<string, string> = {
@@ -321,6 +329,7 @@ export function ThreadView({
         sender={(turnId) => turns[turnId]?.senderUserId}
         notices={thread.notices}
         createdAt={(turnId) => turns[turnId]?.createdAt}
+        model={(turnId) => turns[turnId]?.model}
       />
       {waiting.map((turn) => (
         <article
@@ -330,6 +339,9 @@ export function ThreadView({
         >
           <header className="turn-header">
             <span className="turn-sender">{userName(turn.senderUserId)}</span>
+            <span className="turn-model muted small">
+              {turnModelLabel(turn.model)}
+            </span>
             <span
               className={`turn-status status-${turn.status}${turn.waiting ? " waiting" : ""}`}
             >
@@ -602,6 +614,16 @@ function ReplyBox({
   onSent: () => void;
 }) {
   const [text, setText] = useState("");
+  const defaultModel = useLoad(
+    () =>
+      api.get<{ defaultModel: ModelChoice | null }>("/api/me/default-model"),
+    [],
+  );
+  // The model chosen for the next message only. Undefined means the default.
+  const [chosen, setChosen] = useState<ModelChoice | null | undefined>();
+  // Undefined until the default loads; then the message omits `model`, and
+  // the server uses the sender's default.
+  const model = chosen !== undefined ? chosen : defaultModel.data?.defaultModel;
   // One turn ID per message, kept across retries so a resend starts nothing new.
   const turnId = useRef<string | null>(null);
   const action = useAction();
@@ -615,7 +637,11 @@ function ReplyBox({
       try {
         await api.post(
           `/api/threads/${encodeURIComponent(threadId)}/messages`,
-          { turnId: id, text: message },
+          {
+            turnId: id,
+            text: message,
+            ...(model === undefined ? {} : { model }),
+          },
         );
       } catch (error) {
         // Only a 4xx other than 429 says the turn did not start. After a
@@ -633,9 +659,10 @@ function ReplyBox({
       }
       turnId.current = null;
       setText("");
+      setChosen(undefined);
       onSent();
     });
-  }, [text, threadId, action, onSent]);
+  }, [text, model, threadId, action, onSent]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -669,6 +696,16 @@ function ReplyBox({
       <div className="row">
         <ErrorText error={action.error} />
         <span className="grow muted small">Ctrl+Enter to send</span>
+        <ModelSelect
+          label="Model"
+          value={model ?? null}
+          disabled={model === undefined && defaultModel.loading}
+          onChange={(next) => {
+            setChosen(next);
+            // The server keeps a turn's first model, so a new model needs a new turn.
+            turnId.current = null;
+          }}
+        />
         <button
           type="submit"
           className="primary"

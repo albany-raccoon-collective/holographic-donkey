@@ -69,6 +69,7 @@ function turn(id: string, change: Partial<ApiTurn> = {}): ApiTurn {
     threadId: "thread-1",
     senderUserId: alice.id,
     text: "hello",
+    model: null,
     status: "completed",
     reason: null,
     waiting: null,
@@ -577,6 +578,97 @@ describe("reply box", () => {
     await send(page, "Fix the other bug");
     const [first, second] = sentIds();
     expect(second).not.toBe(first);
+  });
+});
+
+describe("model menu", () => {
+  const messages = "POST /api/threads/thread-1/messages";
+  const sentModels = () =>
+    net.sent(messages).map((c) => (c.body as { model?: unknown }).model);
+  const menu = (page: Element) => {
+    const select = page.querySelector<HTMLSelectElement>(
+      'select[aria-label="Model"]',
+    );
+    if (!select) throw new Error("no model menu");
+    return select;
+  };
+  const choose = (select: HTMLSelectElement, value: string) =>
+    step(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  async function send(page: Element, text: string) {
+    const box = page.querySelector("textarea");
+    if (!box) throw new Error("no reply box");
+    net.answer(messages, { status: 202, body: { turn: turn(text) } });
+    await step(() => typeInto(box, text));
+    await step(() => button(page, "Send").click());
+    await settle();
+  }
+  async function open(defaultModel: string | null) {
+    net.answer("GET /api/me/default-model", {
+      status: 200,
+      body: { defaultModel },
+    });
+    const opened = await openThread();
+    await settle();
+    return opened;
+  }
+
+  test("starts at the user's default and sends it", async () => {
+    const { page } = await open("haiku");
+    expect(menu(page).value).toBe("haiku");
+    await send(page, "Fix the bug");
+    expect(sentModels()).toEqual(["haiku"]);
+  });
+
+  test("sends the chosen model once, then goes back to the default", async () => {
+    const { page } = await open("sonnet");
+    await choose(menu(page), "opus");
+    await send(page, "Plan the refactor");
+    expect(menu(page).value).toBe("sonnet");
+    await choose(menu(page), "");
+    await send(page, "Use Claude Code's choice");
+    await send(page, "Next step");
+    // "Default" sends an explicit null: Claude Code's own default.
+    expect(sentModels()).toEqual(["opus", null, "sonnet"]);
+  });
+
+  test("a different model after a failed send gets a new turnId", async () => {
+    const { page } = await open("sonnet");
+    net.answer(messages, new TypeError("Failed to fetch"));
+    const box = page.querySelector("textarea");
+    if (!box) throw new Error("no reply box");
+    await step(() => typeInto(box, "Fix the bug"));
+    await step(() => button(page, "Send").click());
+    await settle();
+    await choose(menu(page), "opus");
+    net.answer(messages, { status: 202, body: { turn: turn("x") } });
+    await step(() => button(page, "Send").click());
+    await settle();
+    const [first, second] = net
+      .sent(messages)
+      .map((c) => c.body as { turnId: string; model: string });
+    expect(second?.model).toBe("opus");
+    expect(second?.turnId).not.toBe(first?.turnId);
+  });
+
+  test("without the default, the message leaves out model", async () => {
+    const { page } = await openThread();
+    await settle();
+    await send(page, "Fix the bug");
+    expect(net.sent(messages)[0]?.body).not.toHaveProperty("model");
+  });
+
+  test("each turn shows its model", async () => {
+    const { page } = await openThread(thread(), [
+      turn("turn-opus", { model: "opus", status: "queued" }),
+      turn("turn-null", { model: null, status: "queued" }),
+    ]);
+    const models = [...page.querySelectorAll(".turn .turn-model")].map(
+      (e) => e.textContent,
+    );
+    expect(models).toEqual(["Opus", "Default model"]);
   });
 });
 

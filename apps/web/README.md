@@ -66,3 +66,5 @@ On "Codeword notes", the Portals panel (#230) has two portals that services adde
 | `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |
 | `dev/fake-terminal.ts` | The fake terminal socket, for the dev server |
+
+`src/pages/secrets.tsx` imports `maskSkips` from `apps/server/src/secret-mask.ts`, so its warning about values that turn events do not mask uses the server's rule (#91).

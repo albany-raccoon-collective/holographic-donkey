@@ -174,6 +174,63 @@ describe("secrets editor", () => {
     expect(page.querySelector('[role="status"]')).toBeNull();
   });
 
+  test("warns that a short value, a common word, or a short line is not masked, and still saves it", async () => {
+    net.answer(`GET ${path}`, list());
+    const page = await render(<SecretsEditor path={path} about="About." />);
+    await settle();
+    const warning = () => page.querySelector('[role="note"]')?.textContent;
+    expect(warning()).toBeUndefined();
+
+    for (const [value, warns] of [
+      ["1234567", true], // 7 characters
+      ["12345678", true], // a common word of 8
+      ["PassWord", true], // a common word, in any case
+      ["  x7k2  ", true], // end spaces do not count
+      ["        ", true], // only spaces
+      ["k7x2-q9z", false], // 8 characters
+      ["🔑🔑🔑🔑", true], // 4 characters, but 8 UTF-16 units
+    ] as const) {
+      await step(() => typeInto(inputs(page).value, value));
+      expect([value, Boolean(warning())]).toEqual([value, warns]);
+    }
+
+    await step(() => multilineBox(page).click());
+    await step(() =>
+      typeInto(
+        inputs(page).value,
+        "first-line-not-real\n\nthird-line-not-real\n",
+      ),
+    );
+    expect(warning()).toBeUndefined();
+    await step(() =>
+      typeInto(
+        inputs(page).value,
+        "first-line-not-real\nab\nthird-line-not-real",
+      ),
+    );
+    expect(warning()).toBe(
+      "This value, or a line of it, is shorter than 8 characters or is a common word. It saves, but turn events do not hide it, so thread members can see it in the timeline.",
+    );
+
+    net.answer(`PUT ${path}/PIN`, {
+      status: 200,
+      body: { secret: { name: "PIN", updatedAt: at } },
+    });
+    await step(() => {
+      typeInto(inputs(page).name, "PIN");
+      typeInto(inputs(page).value, "1234");
+    });
+    expect(warning()).toBeTruthy();
+    await step(() => button(page, "Save").click());
+    await settle();
+    expect(net.sent(`PUT ${path}/PIN`)).toHaveLength(1);
+    expect(page.querySelector('[role="status"]')?.textContent).toContain(
+      "Saved PIN.",
+    );
+    // The saved value leaves the page, and its warning with it.
+    expect(warning()).toBeUndefined();
+  });
+
   test("keeps a password field until the Multi-line value box is checked", async () => {
     net.answer(`GET ${path}`, list());
     const page = await render(<SecretsEditor path={path} about="About." />);

@@ -320,6 +320,41 @@ describe("ThreadTimeline", () => {
       expect(waiting).not.toContain("turn-reply-label");
     });
 
+    test("shows the message when a user event has only a text block next to a tool result", () => {
+      const [turn = ""] = renderWithMessages([
+        started("turn-1"),
+        turnEvent("turn-1", {
+          type: "assistant",
+          message: {
+            id: "msg_tool",
+            model: "claude-sonnet-5-5",
+            content: [
+              { type: "tool_use", id: "toolu_1", name: "Bash", input: {} },
+            ],
+          },
+          parent_tool_use_id: null,
+        }),
+        turnEvent("turn-1", {
+          type: "user",
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_1", content: "ok" },
+              {
+                type: "text",
+                text: "<system-reminder>Be brief.</system-reminder>",
+              },
+            ],
+          },
+          parent_tool_use_id: null,
+        }),
+        reply("turn-1", "Reply one."),
+      ]);
+      expect(turn).toContain("Please fix the flaky test.");
+      expect(turn.indexOf("Please fix")).toBeLessThan(turn.indexOf("Bash"));
+      expect(turn.split("turn-reply-label")).toHaveLength(2);
+    });
+
     test("shows the message once when a user event carries it", () => {
       const [turn = ""] = renderWithMessages([
         started("turn-1"),

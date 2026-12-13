@@ -992,6 +992,35 @@ describe("failed restore", () => {
     }
   });
 
+  test("loads the turns again for a turn the page does not know", async () => {
+    // t-late started while the socket was down, so no `turn` frame came.
+    const { page, socket } = await openThread(thread(), []);
+    net.answer("GET /api/threads/thread-1/turns", {
+      status: 200,
+      body: { turns: [turn("t-late", { text: "late message" })] },
+    });
+    await step(() => {
+      socket.send(started("t-late"));
+      socket.send(
+        claude("t-late", assistant([{ type: "text", text: "late reply" }])),
+      );
+    });
+    await settle();
+    const text = page.querySelector('[data-turn-id="t-late"]')?.textContent;
+    expect(text).toContain("late message");
+    expect(text?.indexOf("late message")).toBeLessThan(
+      text?.indexOf("late reply") ?? 0,
+    );
+    // One more event for the same turn does not load the turns again.
+    await step(() =>
+      socket.send(
+        claude("t-late", assistant([{ type: "text", text: "more" }])),
+      ),
+    );
+    await settle();
+    expect(net.sent("GET /api/threads/thread-1/turns")).toHaveLength(1);
+  });
+
   test("shows each notice between the turns created before and after it", async () => {
     const turns = [
       turn("t-old", { createdAt: "2026-12-01T00:00:00Z", text: "old" }),

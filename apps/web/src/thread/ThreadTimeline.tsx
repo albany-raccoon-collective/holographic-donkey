@@ -137,9 +137,9 @@ function TurnView({
   const sender =
     senderUserId === undefined ? "Unknown sender" : userName(senderUserId);
   // Show the message from the turn unless a `user` event already carried it.
-  // The event's text can differ from the turn's, so do not compare them.
-  const showMessage =
-    message !== undefined && !turn.items.some((item) => item.kind === "prompt");
+  // That event comes first, and its text can differ from the turn's, so do not
+  // compare them. A later prompt item is a text block next to a tool result.
+  const showMessage = message !== undefined && turn.items[0]?.kind !== "prompt";
   // The reply starts at the first item that is not a message. A "Claude" label
   // goes before it, so the reply does not look like the sender's words.
   const found = turn.items.findIndex((item) => item.kind !== "prompt");

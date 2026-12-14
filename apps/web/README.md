@@ -68,4 +68,4 @@ On "Codeword notes", the Portals panel (#230) has two portals that services adde
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |
 | `dev/fake-terminal.ts` | The fake terminal socket, for the dev server |
 
-`src/pages/secrets.tsx` imports `maskSkips` from `apps/server/src/secret-mask.ts`, so its warning about values that turn events do not mask uses the server's rule (#91).
+`src/pages/secrets.tsx` imports `maskSkips` from `@holographic-donkey/protocol`, so its warning about values that turn events do not mask uses the shared mask's rule (#91, #299).

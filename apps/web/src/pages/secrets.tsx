@@ -1,10 +1,9 @@
-import { type FormEvent, type ReactNode, useRef, useState } from "react";
-// The server's own rule, so the warning and the mask cannot disagree (#91).
 import {
   MIN_MASKED_LENGTH,
   maskSkips,
   valueParts,
-} from "../../../server/src/secret-mask.ts";
+} from "@holographic-donkey/protocol";
+import { type FormEvent, type ReactNode, useRef, useState } from "react";
 import { api, type SecretInfo } from "../api.ts";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 

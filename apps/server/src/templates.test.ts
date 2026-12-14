@@ -257,6 +257,45 @@ describe("template builds", () => {
     expect(builds(host.agent)).toHaveLength(1);
   });
 
+  test("a failed build masks project secrets in templates.reason (#299)", async () => {
+    const projectValue = "probe-tpl-line1-not-real\nprobe-tpl-line2-not-real";
+    const [, lineTwo] = projectValue.split("\n") as [string, string];
+    const alice = await owner();
+    const projectId = await project(alice);
+    expect(
+      (
+        await alice.client.req(
+          "PUT",
+          `/api/projects/${projectId}/secrets/BUILD_TOKEN`,
+          { value: projectValue },
+        )
+      ).status,
+    ).toBe(200);
+    await connectHost(h, "host-1", {
+      host: {
+        buildTemplate: () => ({
+          ok: false,
+          error: { code: "internal", message: `setup failed: ${lineTwo}` },
+        }),
+      },
+    });
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    expect(await getTemplate(alice, projectId)).toMatchObject({
+      state: "failed",
+      reason: "setup failed: [secret]",
+    });
+    const [row] = await h.db.query<{ reason: string }>(
+      "SELECT reason FROM templates WHERE project_id = $1 ORDER BY created_at DESC LIMIT 1",
+      [projectId],
+    );
+    expect(row?.reason).toBe("setup failed: [secret]");
+    expect(row?.reason).not.toContain(lineTwo);
+  });
+
   test("a no-template spawn failure builds a new template, and the turn waits and then starts", async () => {
     const alice = await owner();
     const projectId = await project(alice);

@@ -5,5 +5,6 @@ export * from "./fixtures.ts";
 export * from "./host-protocol.ts";
 export * from "./husk.ts";
 export * from "./projects.ts";
+export * from "./secret-mask.ts";
 export * from "./versioning.ts";
 export * from "./wire.ts";

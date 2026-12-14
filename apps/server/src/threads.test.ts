@@ -26,7 +26,12 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
-import { HOST_TIMEOUT_REASON, RUNNER_NO_START_REASON, Turns } from "./turns.ts";
+import {
+  HOST_TIMEOUT_REASON,
+  RESTORE_MESSAGE_MAX,
+  RUNNER_NO_START_REASON,
+  Turns,
+} from "./turns.ts";
 
 let h: Harness;
 beforeEach(async () => {
@@ -441,6 +446,190 @@ describe("turns", () => {
     expect(agentFrames.map((m) => m.event)).toEqual(
       rows.map((row) => row.event),
     );
+  });
+
+  test("failQueued and husk.state mask secrets in turns.reason and husks.reason (#299)", async () => {
+    const projectValue = "probe-host-err-project-not-real";
+    const personalValue =
+      "probe-host-err-line1-not-real\nprobe-host-err-line2-not-real";
+    const [lineOne, lineTwo] = personalValue.split("\n") as [string, string];
+    const { alice, projectId, threadId } = await sharedThread();
+    expect(
+      (
+        await alice.client.req(
+          "PUT",
+          `/api/projects/${projectId}/secrets/PROJECT_TOKEN`,
+          { value: projectValue },
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await alice.client.req("PUT", "/api/me/secrets/PERSONAL_KEY", {
+          value: personalValue,
+        })
+      ).status,
+    ).toBe(200);
+
+    let mode: "ok" | "fail-wake" | "fail-spawn" = "ok";
+    const host = await connectHost(h, "host-1", {
+      host: {
+        fail: (job) => {
+          if (mode === "fail-wake" && job.kind === "wake") {
+            return { code: "internal", message: `wake leaked ${lineTwo}` };
+          }
+          if (mode === "fail-spawn" && job.kind === "spawn") {
+            return {
+              code: "internal",
+              message: `spawn leaked ${projectValue}`,
+            };
+          }
+          return undefined;
+        },
+      },
+    });
+    await readyTemplate(h, projectId, "host-1");
+
+    // Start a husk cleanly so we can test wake failure and husk.state failure.
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "First turn",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    const [firstHusk] = await h.db.query<{ id: string }>(
+      "SELECT id FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    const firstHuskId = firstHusk?.id as string;
+
+    // Wake failure goes straight into failQueued -> turns.reason.
+    await h.app.services.turns.huskState("host-1", {
+      type: "husk.state",
+      huskId: firstHuskId,
+      state: "paused",
+      at: new Date(h.clock.t).toISOString(),
+    });
+    host.agent.husks.set(firstHuskId, "paused");
+    mode = "fail-wake";
+    const wakeTurnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: wakeTurnId,
+      text: "Wake turn",
+    });
+    await until(
+      async () =>
+        (await turns(alice, threadId)).find(
+          (t: { id: string }) => t.id === wakeTurnId,
+        )?.status === "failed",
+    );
+    const [wakeRow] = await h.db.query<{ reason: string }>(
+      "SELECT reason FROM turns WHERE id = $1",
+      [wakeTurnId],
+    );
+    expect(wakeRow?.reason).toBe("The husk did not wake: wake leaked [secret]");
+    expect(wakeRow?.reason).not.toContain(lineTwo);
+
+    // A husk.state failure report masks husks.reason in Postgres.
+    await h.app.services.turns.huskState("host-1", {
+      type: "husk.state",
+      huskId: firstHuskId,
+      state: "failed",
+      reason: `vm crashed: ${lineOne}`,
+      at: new Date(h.clock.t).toISOString(),
+    });
+    const [stateRow] = await h.db.query<{ reason: string }>(
+      "SELECT reason FROM husks WHERE id = $1",
+      [firstHuskId],
+    );
+    expect(stateRow?.reason).toBe("vm crashed: [secret]");
+    expect(stateRow?.reason).not.toContain(lineOne);
+
+    // Spawn failure masks husks.reason and turns.reason.
+    mode = "fail-spawn";
+    const spawnTurnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: spawnTurnId,
+      text: "Spawn turn",
+    });
+    await until(
+      async () =>
+        (await turns(alice, threadId)).find(
+          (t: { id: string }) => t.id === spawnTurnId,
+        )?.status === "failed",
+    );
+    const [spawnTurn] = await h.db.query<{ reason: string }>(
+      "SELECT reason FROM turns WHERE id = $1",
+      [spawnTurnId],
+    );
+    expect(spawnTurn?.reason).toBe(
+      "The husk did not start: spawn leaked [secret]",
+    );
+    const [spawnHusk] = await h.db.query<{ reason: string }>(
+      "SELECT reason FROM husks WHERE thread_id = $1 AND id <> $2",
+      [threadId, firstHuskId],
+    );
+    expect(spawnHusk?.reason).toBe("spawn leaked [secret]");
+  });
+
+  test("restore-failed masks secrets in threads.restore_failed_message before slicing (#299)", async () => {
+    const projectValue = "probe-restore-project-not-real";
+    const { alice, projectId, threadId } = await sharedThread();
+    expect(
+      (
+        await alice.client.req(
+          "PUT",
+          `/api/projects/${projectId}/secrets/PROJECT_TOKEN`,
+          { value: projectValue },
+        )
+      ).status,
+    ).toBe(200);
+    await connectHost(h, "host-1", {
+      host: {
+        fail: (job) =>
+          job.kind === "spawn"
+            ? {
+                code: "restore-failed",
+                // Secret straddles RESTORE_MESSAGE_MAX so slicing first would leak its start.
+                message: `${"x".repeat(RESTORE_MESSAGE_MAX - 8)}${projectValue}`,
+              }
+            : undefined,
+      },
+    });
+    await readyTemplate(h, projectId, "host-1");
+
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "Restore turn",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "failed",
+    );
+    const [threadRow] = await h.db.query<{ restore_failed_message: string }>(
+      "SELECT restore_failed_message FROM threads WHERE id = $1",
+      [threadId],
+    );
+    expect(threadRow?.restore_failed_message).toBe(
+      `${"x".repeat(RESTORE_MESSAGE_MAX - 8)}[secret]`,
+    );
+    expect(threadRow?.restore_failed_message).not.toContain(
+      projectValue.slice(0, 8),
+    );
+    const threadView = await alice.client.req(
+      "GET",
+      `/api/threads/${threadId}`,
+    );
+    expect(threadView.body.thread.restoreFailed?.message).toBe(
+      `${"x".repeat(RESTORE_MESSAGE_MAX - 8)}[secret]`,
+    );
+    const [turnRow] = await h.db.query<{ reason: string }>(
+      "SELECT reason FROM turns WHERE id = $1",
+      [turnId],
+    );
+    expect(turnRow?.reason).toContain("[secret]");
+    expect(turnRow?.reason).not.toContain(projectValue.slice(0, 8));
   });
 
   test("cancel stops a running turn; a deleted husk fails its turn", async () => {

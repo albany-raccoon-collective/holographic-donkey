@@ -258,6 +258,7 @@ Before the server stores a turn event or sends it on the thread stream, it repla
 - It looks in every string and object key of the decoded event, also where a JSON value in a string escapes the value, to 3 levels.
 - A number whose digits hold a value becomes the string `[secret]`.
 - A failed turn's `reason` is masked too, in the `turn.ended` event and in the turn.
+- Stored host error text is masked with the same rules: a failed husk's reason, a thread's `restoreFailed.message` (masked before it is cut to 500 characters), and a failed template build's `reason` (with the project's secrets).
 - The mask skips a value or a line that is shorter than 8 characters (without its end spaces) or is a common word, because each match would show where that value is. Such a value saves, and the web UI warns that turn events do not hide it.
 - Only new events are masked. Events stored before #91 stay as they are.
 - The terminal and portals are not masked. A thread member can read a value there.

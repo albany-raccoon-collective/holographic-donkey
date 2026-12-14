@@ -3,6 +3,9 @@ import {
   type Job,
   type JobResult,
   type Project,
+  SERVER_MASK,
+  SecretMask,
+  type SecretMaskEntry,
   TEMPLATES_PRUNE_MAX_PROJECTS,
   type TokenRequest,
   type TokenResponse,
@@ -44,6 +47,8 @@ export interface TemplatesDeps {
   /** How long a build may run before it fails. */
   buildTimeoutMs: number;
   now: () => Date;
+  /** The project's secrets, to mask in a build's error (#299). */
+  projectSecrets: (projectId: string) => Promise<SecretMaskEntry[]>;
 }
 
 const iso = (value: unknown) =>
@@ -499,6 +504,20 @@ export class Templates {
 
   private async finished(templateId: string, result: JobResult): Promise<void> {
     const ready = result.ok && result.output.kind === "build-template";
+    // The host's text can hold a value, so the row holds it masked (#299).
+    let error: string | undefined;
+    if (!result.ok) {
+      const project = await one(
+        this.deps.db,
+        "SELECT project_id FROM templates WHERE id = $1 AND state = 'building'",
+        [templateId],
+      );
+      if (!project) return;
+      const secrets = await this.deps.projectSecrets(
+        project.project_id as string,
+      );
+      error = new SecretMask(secrets, SERVER_MASK).text(result.error.message);
+    }
     const done = await this.deps.db.transaction(async (tx) => {
       const row = await one(
         tx,
@@ -515,7 +534,7 @@ export class Templates {
             ? ready
               ? null
               : "The host answered with another job's output."
-            : result.error.message,
+            : error,
           this.deps.now(),
         ],
       );

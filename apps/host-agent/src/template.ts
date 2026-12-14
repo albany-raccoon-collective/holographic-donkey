@@ -4,6 +4,8 @@ import {
   HUSK_ENV_PATH,
   type HuskSize,
   type Job,
+  SETUP_OUTPUT_MASK,
+  SecretMask,
 } from "@holographic-donkey/protocol";
 import runnerUnit from "../../../husk/agent-runner.service" with {
   type: "text",
@@ -178,13 +180,14 @@ export async function buildProjectTemplate(
       );
     }
     await writeSetupEnv(driver, buildId, entries);
-    await runSetup(driver, buildId, entries, log);
+    const mask = new SecretMask(entries, SETUP_OUTPUT_MASK);
+    await runSetup(driver, buildId, mask, log);
     await checkFiles(
       driver,
       buildId,
       (path) => `.agents/setup changed ${path}`,
     );
-    await recordAgentPath(driver, buildId, entries, log);
+    await recordAgentPath(driver, buildId, mask, log);
     await removeServiceUnits(driver, buildId);
     await removeEnvFiles(driver, buildId);
     await driver.saveTemplate(buildId, template, {
@@ -317,12 +320,13 @@ echo 'no .agents/setup'`;
  * SETUP_ENV_PATH in its environment. The husk user has no sudo, so setup
  * runs as root, with husk's home, so it can install packages. Then husk gets
  * back everything setup wrote there. Setup can print a value, so its output
- * goes to the log and to an error only after `maskSecrets()`.
+ * goes to the log and to an error only after `mask`. Mask before `tail()`,
+ * so a cut does not leave part of a value.
  */
 async function runSetup(
   driver: HuskDriver,
   buildId: string,
-  entries: readonly EnvEntry[],
+  mask: SecretMask,
   log: (message: string) => void,
 ): Promise<void> {
   const setup = await driver.exec(
@@ -335,10 +339,10 @@ async function runSetup(
       timeoutMs: 30 * 60_000,
     },
   );
-  log(tail(maskSecrets(setup.stdout, entries)));
+  log(tail(mask.text(setup.stdout)));
   if (setup.exitCode !== 0) {
     throw new Error(
-      `.agents/setup failed with exit code ${setup.exitCode}: ${tail(maskSecrets(setup.stderr, entries))}`,
+      `.agents/setup failed with exit code ${setup.exitCode}: ${tail(mask.text(setup.stderr))}`,
     );
   }
   const chown = await driver.exec(
@@ -379,7 +383,7 @@ mv -f -- "$1.new" "$1"`;
 async function recordAgentPath(
   driver: HuskDriver,
   buildId: string,
-  entries: readonly EnvEntry[],
+  mask: SecretMask,
   log: (message: string) => void,
 ): Promise<void> {
   let path: string | undefined;
@@ -415,11 +419,10 @@ async function recordAgentPath(
     );
   }
   log(
-    maskSecrets(
+    mask.text(
       path
         ? `recorded PATH for Claude Code: ${path}`
         : `cannot record PATH for Claude Code from a login shell of husk (${reason}); the agent runner uses its fallback PATH`,
-      entries,
     ),
   );
 }
@@ -498,36 +501,6 @@ async function removeServiceUnits(
       `deleting hd-svc-* units before the save failed: ${tail(output.stderr) || `exit code ${output.exitCode}`}`,
     );
   }
-}
-
-/**
- * Replaces each secret value in setup's output with `[secret NAME]`, and
- * each line of a value with more than one line, in one pass with the
- * longest first. Call it before `tail()`, so a cut does not leave part of a
- * value. A value that setup changed, such as in base64, is not found (#91).
- */
-function maskSecrets(text: string, entries: readonly EnvEntry[]): string {
-  const nameByPart = new Map<string, string>();
-  for (const { name, value } of entries) {
-    // `\r\n` too, so a line printed without its `\r` is found.
-    const lines = value.includes("\n") ? value.split(/\r?\n/) : [];
-    for (const part of [value, ...lines]) {
-      // Skip a blank line of a value, which would mask each space, but
-      // keep a whole value that is only spaces.
-      if (part.trim() !== "" || part === value) nameByPart.set(part, name);
-    }
-  }
-  // An empty value matches everywhere, so never mask it.
-  nameByPart.delete("");
-  if (nameByPart.size === 0) return text;
-  const pattern = [...nameByPart.keys()]
-    .sort((a, b) => b.length - a.length)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join("|");
-  return text.replace(
-    new RegExp(pattern, "g"),
-    (part) => `[secret ${nameByPart.get(part)}]`,
-  );
 }
 
 /** The end of a command's output, for an error message or the log. */

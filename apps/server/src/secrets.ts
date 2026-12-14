@@ -7,6 +7,7 @@ import {
   isReservedEnvName,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
+  type SecretMaskEntry,
 } from "@holographic-donkey/protocol";
 import type { AuditLog } from "./audit.ts";
 import type { SecretBox } from "./crypto.ts";
@@ -19,6 +20,13 @@ import { HttpError, notFound } from "./http.ts";
 // They never go into a log, an audit row, a job, or an error message.
 
 export type SecretScope = "user" | "project";
+
+type SealedRow = {
+  scope: SecretScope;
+  owner_id: string;
+  name: string;
+  value_sealed: string;
+};
 
 /** The most secrets in one scope for one owner. */
 export const MAX_SECRETS = 100;
@@ -247,32 +255,47 @@ export class Secrets {
   }
 
   /**
-   * The values that a husk of the thread can have, for the turn event mask
-   * (#91): the project's secrets and the thread creator's personal secrets,
+   * The secrets that a husk of the thread can have, for the mask (#91,
+   * #299): the project's secrets and the thread creator's personal secrets,
    * reserved names too. The current values only: a husk keeps the values it
    * got at its last spawn or wake.
    */
-  async valuesFor(threadId: string): Promise<string[]> {
-    const rows = await this.deps.db.query<{
-      scope: SecretScope;
-      owner_id: string;
-      name: string;
-      value_sealed: string;
-    }>(
-      `SELECT s.scope, s.owner_id, s.name, s.value_sealed
-       FROM threads t JOIN secrets s
-         ON (s.scope = 'project' AND s.owner_id = t.project_id)
-         OR (s.scope = 'user' AND s.owner_id = t.creator_user_id)
-       WHERE t.id = $1`,
-      [threadId],
+  async valuesFor(threadId: string): Promise<SecretMaskEntry[]> {
+    return this.open(
+      await this.deps.db.query<SealedRow>(
+        `SELECT s.scope, s.owner_id, s.name, s.value_sealed
+         FROM threads t JOIN secrets s
+           ON (s.scope = 'project' AND s.owner_id = t.project_id)
+           OR (s.scope = 'user' AND s.owner_id = t.creator_user_id)
+         WHERE t.id = $1`,
+        [threadId],
+      ),
     );
+  }
+
+  /**
+   * The project's secrets, to mask in the host's text about a template
+   * build (#299). A build gets only the project's secrets.
+   */
+  async projectValues(projectId: string): Promise<SecretMaskEntry[]> {
+    return this.open(
+      await this.deps.db.query<SealedRow>(
+        `SELECT scope, owner_id, name, value_sealed FROM secrets
+         WHERE scope = 'project' AND owner_id = $1`,
+        [projectId],
+      ),
+    );
+  }
+
+  private open(rows: SealedRow[]): Promise<SecretMaskEntry[]> {
     return Promise.all(
-      rows.map((row) =>
-        this.deps.box.open(
+      rows.map(async (row) => ({
+        name: row.name,
+        value: await this.deps.box.open(
           row.value_sealed,
           context(row.scope, row.owner_id, row.name),
         ),
-      ),
+      })),
     );
   }
 

@@ -13,6 +13,9 @@ import {
   type ModelChoice,
   type Project,
   RUNNER_RESTARTED_REASON,
+  SERVER_MASK,
+  SecretMask,
+  type SecretMaskEntry,
   type StreamChannel,
   type TokenRequest,
   type TokenResponse,
@@ -33,7 +36,6 @@ import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import { Husks, runJob } from "./husks.ts";
 import type { Logger } from "./log.ts";
-import { SecretMask } from "./secret-mask.ts";
 import type { Templates } from "./templates.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
@@ -104,8 +106,8 @@ export interface TurnsDeps {
   githubConnections: GithubConnections;
   settings: LifecycleSettings;
   templates: Templates;
-  /** The secret values that a husk of the thread can have, to mask in its events (#91). */
-  secretValues: (threadId: string) => Promise<string[]>;
+  /** The secrets that a husk of the thread can have, to mask in its events (#91) and in host error text (#299). */
+  secretValues: (threadId: string) => Promise<SecretMaskEntry[]>;
   /** How long a turn waits for a job result before it fails. Default 10 minutes. */
   jobTimeoutMs?: number;
   /**
@@ -431,6 +433,18 @@ export class Turns {
    * from a host that does not own the husk changes nothing.
    */
   async huskState(hostId: string, report: HuskStateReport): Promise<void> {
+    // The host's text can hold a value, so the row holds it masked (#299).
+    if (report.reason !== undefined) {
+      const owned = await one<{ thread_id: string }>(
+        this.deps.db,
+        `SELECT thread_id FROM husks
+         WHERE id = $1 AND host_id = $2 AND state <> 'deleted'`,
+        [report.huskId, hostId],
+      );
+      if (!owned) return;
+      const mask = await this.secretMask(owned.thread_id);
+      report = { ...report, reason: mask.text(report.reason) };
+    }
     const row = await one(
       this.deps.db,
       `UPDATE husks SET state = $2, reason = $3, updated_at = $4
@@ -1133,6 +1147,8 @@ export class Turns {
     turnId: string,
     reason: string,
   ): Promise<undefined> {
+    // The reason can hold a host's error text, as `end` masks it (#299).
+    reason = (await this.secretMask(threadId)).text(reason);
     const done = await this.deps.db.query(
       `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
        WHERE id = $1 AND status = 'queued' RETURNING id`,
@@ -1345,9 +1361,13 @@ export class Turns {
         await this.husks.evict([hostId], threadId);
         return waitForRoom();
       }
+      // The host's text can hold a value, so the rows hold it masked (#299).
+      const errorText = (await this.secretMask(threadId)).text(
+        result.error.message,
+      );
       await this.deps.db.query(
         "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
-        [huskId, result.error.message],
+        [huskId, errorText],
       );
       // The spawn may have cloned with a read token.
       await this.revokeGitTokens(huskId);
@@ -1374,7 +1394,7 @@ export class Turns {
           this.deps.log.warn("failed husk not deleted", { threadId, huskId });
         }
         // The message can hold husk paths and git stderr; keep it short.
-        const message = result.error.message.slice(0, RESTORE_MESSAGE_MAX);
+        const message = errorText.slice(0, RESTORE_MESSAGE_MAX);
         // The one retry gets a new husk ID and restores the same backup.
         // A transient fault, such as an Incus exec timeout, passes on it.
         // The thread row stores the first failure, so the count survives a
@@ -1404,7 +1424,7 @@ export class Turns {
         return fail(restoreFailedReason(message));
       }
       this.onThreadChanged?.(threadId);
-      return fail(`The husk did not start: ${result.error.message}`);
+      return fail(`The husk did not start: ${errorText}`);
     }
     if (thread.restore_retried_at) {
       await this.deps.db.query(
@@ -1769,7 +1789,7 @@ export class Turns {
 
   /** A mask with the thread's current secret values. */
   private async secretMask(threadId: string): Promise<SecretMask> {
-    return new SecretMask(await this.deps.secretValues(threadId));
+    return new SecretMask(await this.deps.secretValues(threadId), SERVER_MASK);
   }
 
   /** The model proxy recorded usage for a turn: tell browsers. */

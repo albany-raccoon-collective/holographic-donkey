@@ -24,7 +24,10 @@ export async function one<T = Row>(
 }
 
 export function connectPostgres(url: string): Db {
-  const sql = new SQL(url);
+  return wrapPostgres(new SQL(url));
+}
+
+function wrapPostgres(sql: SQL): Db {
   const wrap = (runner: SQL, inTransaction: boolean): Db => ({
     query: async <T>(text: string, params: unknown[] = []) =>
       [...(await runner.unsafe(text, params as never[]))] as T[],
@@ -42,53 +45,130 @@ export function connectPostgres(url: string): Db {
   return wrap(sql, false);
 }
 
-/**
- * A database for tests: PGlite by default, or with `HD_TEST_DATABASE_URL`
- * set, a new database on that Postgres server, dropped on close.
- */
-export async function createTestDb(): Promise<Db> {
-  const serverUrl = process.env.HD_TEST_DATABASE_URL;
-  if (serverUrl) {
-    const name = `hd_test_${crypto.randomUUID().replaceAll("-", "")}`;
-    const admin = connectPostgres(serverUrl);
-    await admin.exec(`CREATE DATABASE ${name}`);
-    const url = new URL(serverUrl);
-    url.pathname = `/${name}`;
-    const db = connectPostgres(url.toString());
-    await migrate(db);
-    return {
-      ...db,
-      close: async () => {
-        await db.close();
-        await admin.exec(`DROP DATABASE ${name} WITH (FORCE)`);
-        await admin.close();
-      },
-    };
-  }
-  return wrapPglite(await (await migratedPglite()).clone());
+function testSchemaName(): string {
+  return `test_${crypto.randomUUID().replaceAll("-", "")}`;
+}
+
+function guardedDb(raw: Db, onClose: () => Promise<void>): Db {
+  let closed = false;
+  const open = () => {
+    if (closed) throw new Error("Test database is closed");
+  };
+  return {
+    query: async (text, params) => {
+      open();
+      return raw.query(text, params);
+    },
+    exec: async (text) => {
+      open();
+      return raw.exec(text);
+    },
+    transaction: async (fn) => {
+      open();
+      return raw.transaction(fn);
+    },
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      await onClose();
+    },
+  };
 }
 
 /**
- * Starts and migrates the PGlite that each test clones, if the tests use
+ * A database for tests: one shared PGlite with a schema per test by default,
+ * or with `HD_TEST_DATABASE_URL` set, a schema per test in that Postgres
+ * database, dropped on close.
+ */
+export async function createTestDb(): Promise<Db> {
+  const schema = testSchemaName();
+  const serverUrl = process.env.HD_TEST_DATABASE_URL;
+  if (serverUrl) {
+    const raw = wrapPostgres(
+      new SQL(serverUrl, { connection: { search_path: schema } }),
+    );
+    try {
+      await raw.exec(`CREATE SCHEMA ${schema}`);
+      await migrate(raw);
+    } catch (error) {
+      await raw.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+      await raw.close().catch(() => {});
+      throw error;
+    }
+    return guardedDb(raw, async () => {
+      try {
+        await raw.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      } finally {
+        await raw.close();
+      }
+    });
+  }
+
+  // PGlite has one connection, so `search_path` is shared across the instance.
+  // Serial tests reuse one shared PGlite; a concurrent caller gets its own.
+  const useShared = !pgliteInUse;
+  if (useShared) pgliteInUse = true;
+  let pg: PGlite | undefined;
+  try {
+    pg = useShared ? await sharedPglite() : await startPglite();
+    await pg.exec(`CREATE SCHEMA ${schema}; SET search_path TO ${schema}`);
+    const raw = wrapPglite(pg);
+    await migrate(raw);
+    const activePg = pg;
+    return guardedDb(raw, async () => {
+      try {
+        if (useShared) {
+          await activePg.exec(
+            `DROP SCHEMA IF EXISTS ${schema} CASCADE; SET search_path TO ''`,
+          );
+        } else {
+          await activePg.close();
+        }
+      } finally {
+        if (useShared) pgliteInUse = false;
+      }
+    });
+  } catch (error) {
+    if (pg) {
+      if (useShared) {
+        await pg
+          .exec(
+            `DROP SCHEMA IF EXISTS ${schema} CASCADE; SET search_path TO ''`,
+          )
+          .catch(() => {});
+      } else {
+        await pg.close().catch(() => {});
+      }
+    }
+    if (useShared) pgliteInUse = false;
+    throw error;
+  }
+}
+
+/**
+ * Starts the shared PGlite that tests create schemas in, if the tests use
  * PGlite. A new PGlite takes about 0.7 s to start, and over 5 s on a busy
- * machine; a clone of a migrated one takes about a fifth of that. Call this
- * before the tests, so that no test or hook pays for the start (#293).
+ * machine. Call this before the tests, so that no test or hook pays for the
+ * start (#293, #307).
  */
 export async function prepareTestDb(): Promise<void> {
-  if (!process.env.HD_TEST_DATABASE_URL) await migratedPglite();
+  if (!process.env.HD_TEST_DATABASE_URL) await sharedPglite();
 }
 
 type PGlite = import("@electric-sql/pglite").PGliteInterface;
-let migrated: Promise<PGlite> | undefined;
+let shared: Promise<PGlite> | undefined;
+let pgliteInUse = false;
 
-function migratedPglite(): Promise<PGlite> {
-  migrated ??= (async () => {
-    const { PGlite } = await import("@electric-sql/pglite");
-    const pg = new PGlite();
-    await migrate(wrapPglite(pg));
-    return pg;
-  })();
-  return migrated;
+async function startPglite(): Promise<PGlite> {
+  const { PGlite } = await import("@electric-sql/pglite");
+  const pg = new PGlite();
+  await pg.waitReady;
+  return pg;
+}
+
+function sharedPglite(): Promise<PGlite> {
+  shared ??= startPglite();
+  return shared;
 }
 
 function wrapPglite(pg: PGlite): Db {

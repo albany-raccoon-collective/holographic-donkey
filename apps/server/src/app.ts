@@ -249,6 +249,7 @@ export function createApp(deps: AppDeps): App {
       );
   };
   secrets.onThreadChanged = turns.onThreadChanged;
+  secrets.onBuildFailed = (projectId) => templates.kickProject(projectId);
 
   // The model proxy, on the husk listener only. A rejected credential fails
   // the turn, so Claude Code does not retry it forever.

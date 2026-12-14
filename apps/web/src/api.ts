@@ -42,11 +42,26 @@ export type Project = {
 };
 /**
  * Whether GitHub blocks force-push and deletion on a project's base branch
- * (#43). `unknown`: the server could not read the branch's rules.
+ * for everyone (#43, #295). `unknown`: the server could not read the
+ * branch's rules.
  */
 export type BranchRules =
-  | { status: "read"; forcePushBlocked: boolean; deletionBlocked: boolean }
+  | {
+      status: "read";
+      forcePushBlocked: boolean;
+      deletionBlocked: boolean;
+      /** The rules that block force-push but that some actors can bypass. */
+      forcePushBypass: BranchBypass[];
+      deletionBypass: BranchBypass[];
+      /**
+       * False if the server could not read classic protection or a
+       * ruleset's bypass list, so the result is from the rulesets only.
+       */
+      fullCheck: boolean;
+    }
   | { status: "unknown" };
+/** `ruleset`: a ruleset with a bypass list. `classic`: classic protection that does not apply to admins. */
+export type BranchBypass = "ruleset" | "classic";
 export type Template = {
   state: "building" | "ready" | "failed";
   commit: string | null;

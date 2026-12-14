@@ -1,0 +1,166 @@
+import { afterAll, beforeEach, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
+import { RealGithubApp } from "./github.ts";
+
+// RealGithubApp against a local fake of the GitHub REST API, with the
+// response fields that GitHub's docs give for each endpoint (#295).
+
+const { privateKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
+
+let adminGranted = true;
+let classic: { status: number; body: unknown } = { status: 200, body: {} };
+let rulesets: Record<string, unknown> = {};
+const asked: string[] = [];
+
+const server = Bun.serve({
+  port: 0,
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    const token = request.headers.get("authorization");
+    asked.push(pathname);
+    if (pathname === "/app/installations/1/access_tokens") {
+      const { permissions } = (await request.json()) as {
+        permissions: Record<string, string>;
+      };
+      if (permissions.administration && !adminGranted) {
+        return Response.json({ message: "permissions" }, { status: 403 });
+      }
+      return Response.json({
+        token: permissions.administration ? "admin-token" : "read-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+    }
+    if (pathname === "/repos/o/r/rules/branches/main") {
+      return Response.json([
+        {
+          type: "deletion",
+          ruleset_source_type: "Repository",
+          ruleset_source: "o/r",
+          ruleset_id: 5,
+        },
+        {
+          type: "non_fast_forward",
+          ruleset_source_type: "Organization",
+          ruleset_source: "o",
+          ruleset_id: 6,
+        },
+        {
+          type: "pull_request",
+          ruleset_source_type: "Repository",
+          ruleset_source: "o/r",
+          ruleset_id: 9,
+        },
+      ]);
+    }
+    if (token !== "Bearer admin-token") {
+      return Response.json(
+        { message: "Resource not accessible by integration" },
+        { status: 403 },
+      );
+    }
+    if (pathname === "/repos/o/r/branches/main/protection") {
+      return Response.json(classic.body, { status: classic.status });
+    }
+    const id = pathname.match(/^\/repos\/o\/r\/rulesets\/(\d+)$/)?.[1];
+    if (id && id in rulesets) return Response.json(rulesets[id]);
+    return Response.json({ message: "Not Found" }, { status: 404 });
+  },
+});
+afterAll(() => server.stop(true));
+
+const app = new RealGithubApp({
+  appId: "1",
+  slug: "hd-test",
+  clientId: "unused",
+  clientSecret: "test-secret-not-real",
+  privateKey,
+  apiUrl: `http://localhost:${server.port}`,
+});
+const read = () => app.branchProtection(1, "o/r", "main");
+
+beforeEach(() => {
+  adminGranted = true;
+  asked.length = 0;
+  classic = {
+    status: 200,
+    body: {
+      url: "https://api.github.com/repos/o/r/branches/main/protection",
+      enforce_admins: { url: "x", enabled: false },
+      allow_force_pushes: { enabled: false },
+      allow_deletions: { enabled: true },
+    },
+  };
+  rulesets = {
+    5: {
+      id: 5,
+      name: "a",
+      enforcement: "active",
+      bypass_actors: [
+        { actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always" },
+      ],
+    },
+    6: { id: 6, name: "b", enforcement: "active", bypass_actors: [] },
+  };
+});
+
+test("reads ruleset_id, classic protection, and the bypass list of each ruleset that blocks force-push or deletion", async () => {
+  const p = await read();
+  expect(p.rules).toEqual([
+    { type: "deletion", rulesetId: 5 },
+    { type: "non_fast_forward", rulesetId: 6 },
+    { type: "pull_request", rulesetId: 9 },
+  ]);
+  expect(p.classic).toEqual({
+    enforceAdmins: false,
+    allowForcePushes: false,
+    allowDeletions: true,
+  });
+  expect(p.bypass).toEqual(
+    new Map([
+      [5, true],
+      [6, false],
+    ]),
+  );
+  // Ruleset 9 has no force-push or deletion rule, so it is not read.
+  expect(asked).not.toContain("/repos/o/r/rulesets/9");
+});
+
+test("a branch with no classic protection has null, but a 404 for another reason is not read", async () => {
+  classic = { status: 404, body: { message: "Branch not protected" } };
+  expect((await read()).classic).toBeNull();
+  classic = { status: 404, body: { message: "Branch not found" } };
+  expect((await read()).classic).toBeInstanceOf(Error);
+});
+
+test("without Administration read, the rulesets are read and classic protection and bypass lists are errors", async () => {
+  adminGranted = false;
+  const p = await read();
+  expect(p.rules).toHaveLength(3);
+  expect(p.classic).toBeInstanceOf(Error);
+  expect([...p.bypass.keys()]).toEqual([5, 6]);
+  for (const value of p.bypass.values()) expect(value).toBeInstanceOf(Error);
+});
+
+test("a ruleset without bypass_actors has an unknown bypass list, not an empty one", async () => {
+  rulesets[6] = { id: 6, name: "b", enforcement: "active" };
+  expect((await read()).bypass.get(6)).toBeInstanceOf(Error);
+});
+
+test("a 403 on classic protection or a ruleset keeps the other reads", async () => {
+  classic = {
+    status: 403,
+    body: { message: "Resource not accessible by integration" },
+  };
+  const p = await read();
+  expect(p.classic).toBeInstanceOf(Error);
+  expect(p.bypass).toEqual(
+    new Map([
+      [5, true],
+      [6, false],
+    ]),
+  );
+});

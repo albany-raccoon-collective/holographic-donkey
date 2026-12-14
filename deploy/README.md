@@ -84,10 +84,14 @@ At the end, it prints the next steps:
    ```
 
 3. **Make a GitHub App** on GitHub, under Settings, Developer settings, GitHub Apps.
-   Set the callback URL to `https://<web host>/api/github/callback`, turn off the webhook, and give it these repository permissions: Contents read and write, Issues read and write, Pull requests read and write, Metadata read.
+   Set the callback URL to `https://<web host>/api/github/callback`, turn off the webhook, and give it these repository permissions: Contents read and write, Issues read and write, Pull requests read and write, Administration read-only, Metadata read.
    Issues read and write is for `gh` in husks (#264).
    An App made before #264 does not have it: add it in the App's settings, and accept the new permission on each installation.
    Until then, turns run without `gh`, and the server logs `the turn runs without a gh token`.
+   Administration read-only lets the server read classic branch protection and ruleset bypass lists, to check that GitHub blocks force-push and deletion of each project's base branch (#295).
+   The app cannot change a setting with it, and husk tokens never get it.
+   An App made before #295 does not have it: add it the same way.
+   Until then, the Projects page says that the server could not check classic protection and bypass lists.
    Put its private key in `/etc/holographic-donkey/github-app.pem` in `hd-control` (owner `hd`, mode 600), set the `GITHUB_APP_*` lines in `/etc/holographic-donkey/server.env` there, and restart the server:
 
    ```sh

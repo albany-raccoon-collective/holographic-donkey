@@ -1873,16 +1873,29 @@ export function createFakeApi({
     buildTemplate(project);
     return json(201, { project, branchRules: { status: "unknown" } });
   });
-  // Base branch rules (#43): proj-1 is protected, proj-2 blocks only
-  // deletion, and a new project's rules cannot be read.
+  // Base branch rules (#43, #295): proj-1 is protected, proj-2 blocks
+  // deletion for everyone and force-push with a ruleset that has a bypass
+  // list, and a new project's rules cannot be read.
   route("GET", "/api/projects/:id/branch-rules", active, (c) => {
     const project = ownProject(c);
     if (!project) return notFound();
+    const read = { status: "read", forcePushBypass: [], deletionBypass: [] };
     const branchRules =
       project.id === "proj-1"
-        ? { status: "read", forcePushBlocked: true, deletionBlocked: true }
+        ? {
+            ...read,
+            forcePushBlocked: true,
+            deletionBlocked: true,
+            fullCheck: true,
+          }
         : project.id === "proj-2"
-          ? { status: "read", forcePushBlocked: false, deletionBlocked: true }
+          ? {
+              ...read,
+              forcePushBlocked: false,
+              deletionBlocked: true,
+              forcePushBypass: ["ruleset"],
+              fullCheck: true,
+            }
           : { status: "unknown" };
     return json(200, { branchRules });
   });

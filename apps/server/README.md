@@ -96,9 +96,16 @@ The git credential helper asks the relay for a token, and the relay gives one on
 
 When a project is created, and when the Projects page opens, the server reads the base branch's rules with `GET /repos/{owner}/{repo}/rules/branches/{branch}` and a read installation token (#43).
 `non_fast_forward` means force-push is blocked, and `deletion` means deletion is blocked.
-The endpoint returns only active rulesets, from the repo and its organization.
-It does not show classic branch protection or a ruleset's bypass list, so a branch with only classic protection gets the warning, and the check cannot tell if admins can bypass a rule.
-If the read fails, the answer is `unknown`, never "unprotected", and the server logs `branch rules not read`.
+The endpoint returns only active rulesets, from the repo and its organization, and gives the `ruleset_id` of each rule.
+It does not show classic branch protection or a ruleset's bypass list, so the server also reads them with an installation token that has Administration read (#295):
+- `GET /repos/{owner}/{repo}/branches/{branch}/protection`: `enforce_admins.enabled`, `allow_force_pushes.enabled`, and `allow_deletions.enabled`. A 404 with the message `Branch not protected` means that the branch has no classic protection.
+- `GET /repos/{owner}/{repo}/rulesets/{ruleset_id}`, for each ruleset with a `non_fast_forward` or `deletion` rule: `bypass_actors`. GitHub sends `bypass_actors` only to a caller with write access to the ruleset, so a missing field is a failed read, not an empty list.
+
+Force-push or deletion is blocked if a ruleset with an empty bypass list blocks it, or if classic protection blocks it with `enforce_admins` on.
+The answer names each rule that blocks an action but that some actors can bypass: `ruleset` or `classic`.
+If the app has no Administration read (403), or one of these reads fails, the answer keeps the ruleset-only result with `fullCheck: false`, and the server logs `branch protection read only in part`.
+The web UI then says that classic protection and bypass lists could not be checked, and never says "not protected".
+If the rulesets read fails, the answer is `unknown`, never "unprotected", and the server logs `branch rules not read`.
 
 ## Setup templates
 

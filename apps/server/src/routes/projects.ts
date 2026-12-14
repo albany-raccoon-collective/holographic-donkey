@@ -5,6 +5,11 @@ import {
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import { one, type Row } from "../db.ts";
+import type {
+  BranchProtection,
+  ClassicProtection,
+  GUARD_RULES,
+} from "../github.ts";
 import {
   type AuthedCtx,
   body,
@@ -49,24 +54,69 @@ export async function ownedProject(s: Services, userId: string, id: string) {
 }
 
 /**
- * Whether GitHub blocks force-push and deletion on the project's base
- * branch (#43). The server reads the branch's ruleset rules with the app.
- * `unknown` means the app could not read them; it does not mean unprotected.
+ * Whether GitHub blocks one action for everyone (#295). A ruleset blocks it
+ * for everyone if its bypass list is empty, and classic protection does if
+ * it applies to admins. A ruleset whose bypass list is unread still counts,
+ * as in the ruleset-only check of #43. `bypass` names the rules that block
+ * the action but that some actors can bypass.
+ */
+function guard(
+  p: BranchProtection,
+  classic: ClassicProtection | null,
+  type: (typeof GUARD_RULES)[number],
+  allow: "allowForcePushes" | "allowDeletions",
+) {
+  const ids = new Set(
+    p.rules.filter((rule) => rule.type === type).map((rule) => rule.rulesetId),
+  );
+  const bypass = [...ids].map((id) => p.bypass.get(id) ?? Error("not read"));
+  const classicBlocks = classic !== null && !classic[allow];
+  const blocked =
+    bypass.some((b) => b !== true) || (classicBlocks && classic.enforceAdmins);
+  if (blocked) return { blocked, bypass: [] };
+  return {
+    blocked,
+    bypass: [
+      ...(bypass.includes(true) ? ["ruleset" as const] : []),
+      ...(classicBlocks ? ["classic" as const] : []),
+    ],
+  };
+}
+
+/**
+ * Whether GitHub blocks force-push and deletion on the project's base branch
+ * for everyone (#43, #295). The server reads the branch's ruleset rules,
+ * classic protection, and ruleset bypass lists with the app. `fullCheck` is
+ * false if it could read only the rulesets. `unknown` means it could not
+ * read the rulesets. Neither means unprotected.
  */
 async function branchRules(s: Services, row: Row) {
   try {
     if (!s.github) throw new Error("No GitHub App is configured.");
-    const types = new Set(
-      await s.github.branchRules(
-        Number(row.installation_id),
-        row.repo as string,
-        row.base_branch as string,
-      ),
+    const p = await s.github.branchProtection(
+      Number(row.installation_id),
+      row.repo as string,
+      row.base_branch as string,
     );
+    const classic = p.classic instanceof Error ? null : p.classic;
+    const forcePush = guard(p, classic, "non_fast_forward", "allowForcePushes");
+    const deletion = guard(p, classic, "deletion", "allowDeletions");
+    const unread = [p.classic, ...p.bypass.values()].filter(
+      (part) => part instanceof Error,
+    );
+    if (unread.length > 0) {
+      s.log.warn("branch protection read only in part", {
+        projectId: row.id,
+        error: unread[0],
+      });
+    }
     return {
       status: "read" as const,
-      forcePushBlocked: types.has("non_fast_forward"),
-      deletionBlocked: types.has("deletion"),
+      forcePushBlocked: forcePush.blocked,
+      deletionBlocked: deletion.blocked,
+      forcePushBypass: forcePush.bypass,
+      deletionBypass: deletion.bypass,
+      fullCheck: unread.length === 0,
     };
   } catch (error) {
     s.log.warn("branch rules not read", { projectId: row.id, error });

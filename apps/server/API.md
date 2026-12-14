@@ -244,6 +244,7 @@ A husk gets at most 1 MiB of secrets (`ENV_TOTAL_MAX_BYTES`): the sum of the UTF
 A save never fails because of this cap.
 At each spawn and wake, if the total is over 1 MiB, the husk starts with no secrets, and the thread gets a notice with `kind` `secrets-too-large`.
 The notice gives no size and names only the project secrets; the web app tells the thread creator that their personal secrets count too.
+If a project's secrets for a template build are over 1 MiB, the build fails before `.agents/setup` runs, and waiting turns start from the base template (#298).
 **Known limit:** a project owner who is also a thread member can change project secrets and watch for the notice.
 That way, they can learn the total size of the creator's personal secrets, and which personal names override project names, but never a value.
 Every thread member can read the thread creator's personal secrets through the Terminal tab, so share a thread only with people you trust with them.

@@ -42,6 +42,14 @@ export const SECRETS_TOO_LARGE = "secrets-too-large";
 export const SECRETS_TOO_LARGE_NOTICE =
   "The husk's secrets are over the 1 MiB limit, so the husk started without them. Project secrets count toward this limit.";
 
+/**
+ * The reason of a template build that the project secrets were too large for
+ * (#298). It is on the project page like any failed build's reason, and it
+ * gives no secret name, value, or size.
+ */
+export const BUILD_SECRETS_TOO_LARGE =
+  "The project secrets are over 1 MiB, so .agents/setup did not run.";
+
 /** The bytes of `entries` that `ENV_TOTAL_MAX_BYTES` limits. */
 const envBytes = (entries: readonly EnvEntry[]) =>
   entries.reduce(
@@ -74,6 +82,8 @@ const toInfo = (row: { name: unknown; updated_at: unknown }): SecretInfo => ({
 export class Secrets {
   /** Called after a change to a thread's view, such as a new notice. */
   onThreadChanged?: (threadId: string) => void;
+  /** Called after a template build fails, so waiting turns can spawn without setup. */
+  onBuildFailed?: (projectId: string) => Promise<void> | void;
 
   constructor(
     private readonly deps: {
@@ -305,6 +315,10 @@ export class Secrets {
    * `expires_at`, and only on the host that runs it. Gives the project's
    * secrets, never personal secrets, without reserved names. It saves the
    * project's secrets version on the template row in the same transaction.
+   * If the entries are over `ENV_TOTAL_MAX_BYTES`, it gives no entries and
+   * fails the template row with `BUILD_SECRETS_TOO_LARGE`, in the same
+   * transaction. The host agent then fails the job before `.agents/setup`
+   * runs, and its late result changes nothing (#298).
    * One statement locks the template row (`FOR UPDATE`) and the project row
    * (`FOR SHARE`); it takes no advisory lock and no `secrets` row lock. A
    * secret change locks the project row with its version `UPDATE`. So a
@@ -314,7 +328,8 @@ export class Secrets {
    * version, so it is out of date.
    */
   private async envForBuild(hostId: string, jobId: string): Promise<EnvAnswer> {
-    return this.deps.db.transaction(async (tx) => {
+    let failedProjectId: string | undefined;
+    const answer = await this.deps.db.transaction<EnvAnswer>(async (tx) => {
       const build = await one<{
         id: string;
         project_id: string;
@@ -345,12 +360,32 @@ export class Secrets {
           ),
         });
       }
+      if (envBytes(entries) > ENV_TOTAL_MAX_BYTES) {
+        // A process environment this large makes `exec` fail with E2BIG.
+        await tx.query(
+          `UPDATE templates SET state = 'failed', reason = $2, built_at = $3, secrets_version = $4
+           WHERE id = $1`,
+          [
+            build.id,
+            BUILD_SECRETS_TOO_LARGE,
+            this.deps.now(),
+            build.secrets_version,
+          ],
+        );
+        failedProjectId = build.project_id;
+        return {
+          ok: false,
+          error: { code: "unavailable", message: BUILD_SECRETS_TOO_LARGE },
+        };
+      }
       await tx.query(
         "UPDATE templates SET secrets_version = $2 WHERE id = $1",
         [build.id, build.secrets_version],
       );
       return { ok: true, entries };
     });
+    if (failedProjectId) await this.onBuildFailed?.(failedProjectId);
+    return answer;
   }
 }
 

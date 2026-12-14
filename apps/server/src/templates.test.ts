@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  ENV_TOTAL_MAX_BYTES,
+  ENV_VALUE_MAX_BYTES,
   type EnvAnswer,
   FakeHostAgent,
   type Job,
 } from "@holographic-donkey/protocol";
+import { BUILD_SECRETS_TOO_LARGE } from "./secrets.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -1074,6 +1077,134 @@ describe("secrets for setup", () => {
     // The second build read the newest secrets: no third build.
     await delivered("host-1", host.agent);
     expect(builds(host.agent)).toHaveLength(2);
+  });
+
+  test("at ENV_TOTAL_MAX_BYTES a build gets its secrets; one byte over fails the build, shows the reason, and spawns waiting turns from HUSK_TEMPLATE", async () => {
+    expect(ENV_TOTAL_MAX_BYTES).toBe(1_048_576);
+    const alice = await owner();
+    const projectId = await project(alice);
+
+    // 15 secrets of 3 + 65,536 = 65,539 bytes (983,085 bytes) plus P15 (3
+    // bytes name + 65,488 bytes value = 65,491 bytes) = 1,048,576 bytes.
+    // "é" is 2 UTF-8 bytes and 1 UTF-16 code unit, so counting string lengths
+    // instead of UTF-8 bytes fails at the boundary.
+    const full = "p".repeat(ENV_VALUE_MAX_BYTES);
+    for (let i = 0; i < 15; i++) {
+      const name = `P${String(i).padStart(2, "0")}`;
+      expect((await putProject(alice, projectId, name, full)).status).toBe(200);
+    }
+    const lastValue = (extra: number) => `é${"p".repeat(65_486 + extra)}`;
+    const total = (extra: number) =>
+      15 * (3 + ENV_VALUE_MAX_BYTES) +
+      Buffer.byteLength("P15") +
+      Buffer.byteLength(lastValue(extra));
+    expect(total(0)).toBe(ENV_TOTAL_MAX_BYTES);
+    expect(total(1)).toBe(ENV_TOTAL_MAX_BYTES + 1);
+    expect(
+      (await putProject(alice, projectId, "P15", lastValue(0))).status,
+    ).toBe(200);
+
+    // A reserved name stored before it became reserved does not count toward
+    // the cap, and personal secrets do not go to setup or count toward it.
+    await h.db.query(
+      "INSERT INTO secrets (id, scope, owner_id, name, value_sealed, updated_by) VALUES ($1, 'project', $2, 'PS1', $3, $4)",
+      [
+        crypto.randomUUID(),
+        projectId,
+        await h.app.services.box.seal(
+          "probe-reserved-not-real",
+          `secret:project:${projectId}:PS1`,
+        ),
+        alice.id,
+      ],
+    );
+    expect(
+      (
+        await alice.client.req("PUT", "/api/me/secrets/PERSONAL", {
+          value: full,
+        })
+      ).status,
+    ).toBe(200);
+
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    expect(
+      (await alice.client.req("POST", `/api/projects/${projectId}/rebuild`, {}))
+        .status,
+    ).toBe(202);
+    await until(() => builds(host.agent).length === 1);
+    const first = builds(host.agent)[0] as string;
+
+    // Exactly 1 MiB: the build gets all 16 project secrets and finishes ready.
+    const atCap = await host.agent.requestEnv(first);
+    expect(atCap.ok && atCap.entries.length).toBe(16);
+    host.agent.completeJobs();
+    await until(
+      async () => (await getTemplate(alice, projectId))?.state === "ready",
+    );
+
+    // One byte over 1 MiB: the save works and starts a rebuild.
+    expect(
+      (await putProject(alice, projectId, "P15", lastValue(1))).status,
+    ).toBe(200);
+    await until(() => builds(host.agent).length === 2);
+    const second = builds(host.agent)[1] as string;
+
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.waiting === "template",
+    );
+    expect(spawns(host.agent)).toHaveLength(0);
+
+    // env.request refuses the secrets and fails the template before setup runs.
+    const refused = await host.agent.requestEnv(second);
+    expect(refused).toEqual({
+      ok: false,
+      error: { code: "unavailable", message: BUILD_SECRETS_TOO_LARGE },
+    });
+    const failed = await getTemplate(alice, projectId);
+    expect(failed).toMatchObject({
+      state: "failed",
+      commit: DEFAULT_HEAD,
+      builtAt: expect.any(String),
+      reason:
+        "The project secrets are over 1 MiB, so .agents/setup did not run.",
+    });
+    for (const leak of ["P00", "P15", "PS1", "é"]) {
+      expect(failed.reason).not.toContain(leak);
+    }
+
+    // Waiting turns spawn from HUSK_TEMPLATE right away.
+    await until(() => spawns(host.agent).length === 1);
+    expect(
+      (await job(spawns(host.agent)[0] as string)) as unknown,
+    ).toMatchObject({ template: "husk-template" });
+
+    // A late job result from the host cannot overwrite the failed reason or
+    // mark the template ready.
+    host.agent.completeJobs();
+    await until(() => !host.agent.runningJobIds.includes(second));
+    await h.app.services.turns.idle();
+    expect(await getTemplate(alice, projectId)).toMatchObject({
+      state: "failed",
+      reason: BUILD_SECRETS_TOO_LARGE,
+    });
+
+    // Under the cap again: deleting P15 starts a build that gets 15 secrets.
+    expect(
+      (
+        await alice.client.req(
+          "DELETE",
+          `/api/projects/${projectId}/secrets/P15`,
+        )
+      ).status,
+    ).toBe(204);
+    await until(() => builds(host.agent).length === 3);
+    const third = builds(host.agent)[2] as string;
+    const recovered = await host.agent.requestEnv(third);
+    expect(recovered.ok && recovered.entries.length).toBe(15);
   });
 });
 

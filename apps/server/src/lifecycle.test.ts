@@ -448,6 +448,92 @@ test("with room for two husks, eviction stops the oldest paused husk, then delet
   expect((await lastTurn(alice, d)).waiting).toBeNull();
 });
 
+/**
+ * Holds each statement outside a transaction whose text has `match`, until
+ * `release()`. A held statement shows what another connection sees while the
+ * server's work waits for the database, as on a busy machine.
+ */
+function holdStatements(match: string) {
+  const query = h.db.query.bind(h.db);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held = 0;
+  h.db.query = (async (text: string, params?: unknown[]) => {
+    if (text.includes(match)) {
+      held++;
+      await released;
+    }
+    return query(text, params);
+  }) as typeof h.db.query;
+  return { release, held: () => held };
+}
+
+test("a turn's end and its husk's work time commit together, so a sweep after the end does not pause the husk (#293)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  await h.app.services.turns.idle();
+  // Past both pause timers, counted from the send.
+  h.advance(3_000);
+  const hold = holdStatements("SET last_work_at");
+  try {
+    await until(async () => {
+      fake.finish();
+      return (await lastTurn(alice, threadId))?.status === "completed";
+    });
+    // The turn just ended, so its husk did agent work now.
+    await sweep();
+    expect((await huskOf(threadId)).state).toBe("running");
+    expect(hold.held()).toBe(0);
+  } finally {
+    hold.release();
+  }
+});
+
+test("a turn starts when its eviction makes room before the turn is marked as waiting for room (#293)", async () => {
+  const { alice, newThread } = await setup();
+  // Room for one 4 GiB husk, plus 512 MiB.
+  const fake = await host({ memoryMiB: 4_608 });
+  const [a, b] = [await newThread(), await newThread()];
+  await pausedThread(alice, a, fake);
+  h.advance(10_000);
+  await sweep();
+  const huskA = (await huskOf(a)).id;
+  expect(fake.agent.husks.get(huskA)).toBe("paused");
+
+  // b has no room, so its pump stops a. The pump marks b's turn as waiting
+  // for room only after the stop and the capacity report kicked the
+  // waiting turns.
+  const query = h.db.query.bind(h.db);
+  const roomReads: Promise<unknown>[] = [];
+  const hold = holdStatements("UPDATE turns SET waiting");
+  const held = h.db.query;
+  h.db.query = ((text: string, params?: unknown[]) => {
+    const result = text.includes("waiting = 'room'")
+      ? query(text, params)
+      : held(text, params);
+    if (text.includes("waiting = 'room'")) roomReads.push(result);
+    return result;
+  }) as typeof h.db.query;
+  try {
+    await send(alice, b);
+    // One kick from a's husk.state, one from the capacity report.
+    await until(() => hold.held() === 1 && roomReads.length >= 2);
+    await Promise.all(roomReads);
+    expect(fake.agent.husks.get(huskA)).toBe("stopped");
+  } finally {
+    hold.release();
+  }
+  // With no sweep and no new capacity report, b starts.
+  await until(async () => (await lastTurn(alice, b))?.status === "running");
+});
+
 test("a sender at the cap waits with cap, holds no room, and starts when the first turn ends", async () => {
   const { alice, newThread } = await setup();
   const set = await alice.client.req(

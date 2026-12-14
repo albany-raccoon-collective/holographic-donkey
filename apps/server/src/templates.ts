@@ -626,7 +626,8 @@ export class Templates {
       .filter((hostId) => this.deps.hub.isConnected(hostId));
   }
 
-  private async kickProject(projectId: string): Promise<void> {
+  /** Starts a project's queued turns again, such as after a build fails. */
+  async kickProject(projectId: string): Promise<void> {
     const threads = await this.deps.db.query<{ thread_id: string }>(
       `SELECT DISTINCT u.thread_id FROM turns u JOIN threads t ON t.id = u.thread_id
        WHERE t.project_id = $1 AND u.status = 'queued'`,

@@ -1144,6 +1144,29 @@ describe("turns over an agent-events channel", () => {
       "turn.ended",
     ]);
   });
+
+  test("turn.resume without a running turn stops it and sends turn.ended", async () => {
+    const { runner, cp } = await setup();
+    const first = openEvents(cp);
+    first.channel.write(encodeLine(start));
+    await settle();
+    expect(runner.running.has("turn-1")).toBe(true);
+    first.channel.close();
+    await settle();
+    expect(runner.running.has("turn-1")).toBe(true);
+
+    const second = openEvents(cp);
+    second.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+    await settle();
+    expect(runner.running.size).toBe(0);
+    expect(second.received).toEqual([
+      {
+        type: "turn.ended",
+        turnId: "turn-1",
+        outcome: { status: "failed", reason: AGENT_EVENTS_CLOSED_REASON },
+      },
+    ]);
+  });
 });
 
 test("LineDecoder joins a line split across frames, including inside a UTF-8 character", () => {

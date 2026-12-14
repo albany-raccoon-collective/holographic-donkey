@@ -1693,23 +1693,7 @@ export class Turns {
         return;
       }
       case "turn.event": {
-        if (turn.status !== "running") {
-          if (turn.status === "cancelled" || turn.status === "failed") {
-            this.write(entry.huskId, {
-              type: "turn.stop",
-              turnId: event.turnId,
-              outcome:
-                turn.status === "cancelled"
-                  ? { status: "cancelled" }
-                  : {
-                      status: "failed",
-                      reason:
-                        (turn.reason as string | null) ?? "The turn failed.",
-                    },
-            });
-          }
-          return;
-        }
+        if (turn.status !== "running") return;
         const prevSeq = Number(turn.last_event_seq ?? 0);
         if (event.seq <= prevSeq) return;
         if (event.seq > prevSeq + 1) {

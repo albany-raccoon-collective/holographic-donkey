@@ -532,5 +532,91 @@ test("the server drops duplicate turn.started and turn.event messages and sends 
   ).toEqual(["turn.started", "turn.event:1", "turn.event:2", "turn.ended"]);
 });
 
+test("a turn.event sequence jump without turn.dropped records a lost-events notice", async () => {
+  const { alice, threadId } = await ownThread();
+  let activeChannel: StreamChannel | undefined;
+  const host = await connectHost(h, "host-1", {
+    runner: {
+      autoComplete: false,
+      events: () => [
+        { type: "system", subtype: "init", session_id: "s-6", model: "claude" },
+      ],
+    },
+    host: {
+      onStream: (open, channel) => {
+        if (open.kind !== "agent-events") return channel.close("no");
+        activeChannel = channel;
+        host.runnerFor(open.huskId).attach(channel);
+      },
+    },
+  });
+
+  const turnId = crypto.randomUUID();
+  await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+    turnId,
+    text: "Jump",
+  });
+  await until(
+    async () =>
+      (
+        await alice.client.req(
+          "GET",
+          `/api/threads/${threadId}/events?afterSeq=0`,
+        )
+      ).body.events.length === 2,
+  );
+  const [runner] = [...host.runners.values()];
+
+  // Send seq=4 directly with no prior turn.dropped (events 2 and 3 missing), then seq=5.
+  activeChannel?.write(
+    encodeLine({
+      type: "turn.event",
+      turnId,
+      seq: 4,
+      event: { type: "system", subtype: "status", status: "after-jump" },
+    }),
+  );
+  activeChannel?.write(
+    encodeLine({
+      type: "turn.event",
+      turnId,
+      seq: 5,
+      event: { type: "system", subtype: "status", status: "next-after-jump" },
+    }),
+  );
+  await until(
+    async () =>
+      (
+        await alice.client.req(
+          "GET",
+          `/api/threads/${threadId}/events?afterSeq=0`,
+        )
+      ).body.events.length === 4,
+  );
+
+  const threadAfterJump = (
+    await alice.client.req("GET", `/api/threads/${threadId}`)
+  ).body.thread;
+  expect(threadAfterJump.notices).toHaveLength(1);
+  expect(threadAfterJump.notices[0]).toMatchObject({
+    kind: TURN_EVENTS_DROPPED_KIND,
+    message:
+      "2 turn events were lost while the server was away because the husk's event buffer reached its size limit.",
+  });
+
+  runner?.finishTurns();
+  await until(
+    async () => (await turns(alice, threadId))[0]?.status === "completed",
+  );
+  await until(() => runner?.acks.includes(turnId) === true);
+
+  const stored = (
+    await alice.client.req("GET", `/api/threads/${threadId}/events?afterSeq=0`)
+  ).body.events as StreamEvent[];
+  expect(
+    stored.filter((e) => e.event.type === "turn.event").map((e) => e.event.seq),
+  ).toEqual([1, 4, 5]);
+});
+
 const turns = async (user: ActiveUser, threadId: string) =>
   (await user.client.req("GET", `/api/threads/${threadId}/turns`)).body.turns;

@@ -1728,3 +1728,140 @@ test("a single event larger than eventBufferMaxBytes is reported as dropped on r
   ).toBe(5);
   second.send({ type: "turn.ack", turnId: "turn-huge" });
 });
+
+test("a final event larger than eventBufferMaxBytes emits a trailing turn.dropped on reconnect", async () => {
+  const gate = join(dir, "huge-last-gate");
+  const runner = makeRunner({
+    detachTimeoutMs: 5000,
+    eventBufferMaxBytes: 600,
+  });
+  const first = connectTo(runner);
+  // "crash" exits after emitting the oversized burst event, so no event 5 follows.
+  first.send(start("turn-huge-last", `burst:1:1000:${gate}:crash`));
+  await until(
+    () => first.messages.filter((m) => m.type === "turn.event").length === 3,
+  );
+  first.close();
+
+  writeFileSync(gate, "go");
+  await until(() => runner.runningTurnIds.length === 0);
+
+  const second = connectTo(runner);
+  second.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-huge-last", afterSeq: 3 }],
+  });
+  expect(second.messages.map((m) => m.type)).toEqual([
+    "turn.dropped",
+    "turn.ended",
+  ]);
+  expect(second.messages[0]).toEqual({
+    type: "turn.dropped",
+    turnId: "turn-huge-last",
+    dropped: 1,
+    afterSeq: 3,
+    throughSeq: 4,
+  });
+  expect(second.ended("turn-huge-last")[0]?.outcome.status).toBe("failed");
+  second.send({ type: "turn.ack", turnId: "turn-huge-last" });
+});
+
+test("turn.resume without a running turn stops it and sends turn.ended", async () => {
+  const runner = makeRunner({ detachTimeoutMs: 5000 });
+  const first = connectTo(runner);
+  first.send(start("turn-omit", "hang"));
+  await until(() => first.messages.some((m) => m.type === "turn.event"));
+  first.close();
+  expect(runner.runningTurnIds).toEqual(["turn-omit"]);
+
+  const second = connectTo(runner);
+  second.send({ type: "turn.resume", turns: [] });
+  await until(
+    () =>
+      second.ended("turn-omit").length === 1 &&
+      runner.runningTurnIds.length === 0,
+  );
+  expect(second.ended("turn-omit")).toEqual([
+    {
+      type: "turn.ended",
+      turnId: "turn-omit",
+      outcome: { status: "failed", reason: AGENT_EVENTS_CLOSED_REASON },
+    },
+  ]);
+  second.send({ type: "turn.ack", turnId: "turn-omit" });
+});
+
+test("turn.resume with afterSeq: 0 replays turn.started before buffered events for a live turn and after a restart", async () => {
+  const gate = join(dir, "started-replay-gate");
+  const before = makeRunner({ detachTimeoutMs: 5000 });
+  const first = connectTo(before);
+  first.send(start("turn-replay-started", `gate:${gate}`));
+  await until(
+    () => first.messages.filter((m) => m.type === "turn.event").length === 3,
+  );
+  first.close();
+
+  // Live turn with afterSeq: 0 must replay turn.started first, then buffered events.
+  const second = connectTo(before);
+  second.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-replay-started", afterSeq: 0 }],
+  });
+  expect(second.messages[0]).toEqual({
+    type: "turn.started",
+    turnId: "turn-replay-started",
+    threadId: "thread-1",
+    senderUserId: "user-a",
+  });
+  expect(
+    second.messages.map((m) =>
+      m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+    ),
+  ).toEqual(["turn.started", "turn.event:1", "turn.event:2", "turn.event:3"]);
+  second.close();
+
+  // Live turn with afterSeq > 0 must NOT replay turn.started.
+  const third = connectTo(before);
+  third.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-replay-started", afterSeq: 2 }],
+  });
+  expect(
+    third.messages.map((m) =>
+      m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+    ),
+  ).toEqual(["turn.event:3"]);
+  third.close();
+
+  // After a runner restart, afterSeq: 0 still replays turn.started from disk before events and turn.ended.
+  await before.shutdown();
+  runners = [];
+  const after = makeRunner({ detachTimeoutMs: 5000 });
+  const fourth = connectTo(after);
+  fourth.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-replay-started", afterSeq: 0 }],
+  });
+  expect(fourth.messages[0]).toEqual({
+    type: "turn.started",
+    turnId: "turn-replay-started",
+    threadId: "thread-1",
+    senderUserId: "user-a",
+  });
+  expect(
+    fourth.messages.map((m) =>
+      m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+    ),
+  ).toEqual([
+    "turn.started",
+    "turn.event:1",
+    "turn.event:2",
+    "turn.event:3",
+    "turn.ended",
+  ]);
+  expect(fourth.ended("turn-replay-started")[0]?.outcome).toEqual({
+    status: "failed",
+    reason: RUNNER_RESTARTED_REASON,
+  });
+  fourth.send({ type: "turn.ack", turnId: "turn-replay-started" });
+});

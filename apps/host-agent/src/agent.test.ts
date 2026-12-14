@@ -60,6 +60,7 @@ import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
 import {
   AGENT_PATH_TIMEOUT_MS,
   CHECKED_FILES,
+  SETUP_ENV_PATH,
   type TemplateState,
   templateName,
 } from "./template.ts";
@@ -1590,6 +1591,36 @@ test("a build whose env.request fails fails, names the step, and runs no setup",
   });
   expect(
     driver.execs.some((e) => e.command[2]?.includes(".agents/setup")),
+  ).toBe(false);
+  expect(driver.templates.size).toBe(0);
+  expect(driver.calls.get("remove:build-b1")).toBe(1);
+});
+
+test("a build whose env.request is refused as unavailable runs no setup and deletes the build VM", async () => {
+  const driver = buildDriver();
+  const reason =
+    "The project secrets are over 1 MiB, so .agents/setup did not run.";
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: () => ({
+      ok: false,
+      error: { code: "unavailable", message: reason },
+    }),
+  });
+  await setup({ driver, cp });
+  expect(await cp.sendJob("chocolate", build(COMMIT_A), "b1")).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: `getting the project's secrets for .agents/setup failed: cannot get the husk's secrets: ${reason}`,
+    },
+  });
+  expect(
+    driver.execs.some(
+      (e) =>
+        e.command.includes(SETUP_ENV_PATH) ||
+        e.command[2]?.includes(".agents/setup"),
+    ),
   ).toBe(false);
   expect(driver.templates.size).toBe(0);
   expect(driver.calls.get("remove:build-b1")).toBe(1);

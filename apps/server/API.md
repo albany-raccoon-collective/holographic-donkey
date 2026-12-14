@@ -247,6 +247,7 @@ The notice gives no size and names only the project secrets; the web app tells t
 **Known limit:** a project owner who is also a thread member can change project secrets and watch for the notice.
 That way, they can learn the total size of the creator's personal secrets, and which personal names override project names, but never a value.
 #304 tracks the fix.
+If a project's secrets for a template build are over 1 MiB, the build fails before `.agents/setup` runs, and waiting turns start from the base template (#298).
 
 Deleting a project deletes its secrets. Deleting a user deletes their personal secrets.
 

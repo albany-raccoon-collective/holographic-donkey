@@ -99,9 +99,12 @@ export class Husks {
     );
   }
 
-  /** Records agent work on the thread's husk, as when a turn starts or ends. */
-  async worked(threadId: string): Promise<void> {
-    await this.deps.db.query(
+  /**
+   * Records agent work on the thread's husk, as when a turn starts or ends.
+   * Pass a transaction as `db` to commit it with the turn's change.
+   */
+  async worked(threadId: string, db: Db = this.deps.db): Promise<void> {
+    await db.query(
       `UPDATE husks SET last_work_at = $2 WHERE id = (${CURRENT})`,
       [threadId, this.deps.now()],
     );

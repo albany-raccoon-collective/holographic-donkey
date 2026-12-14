@@ -224,6 +224,8 @@ export class Turns {
   private readonly starting = new Map<string, number>();
   /** Threads whose husk a portal starts with no turn. */
   private readonly portalStarts = new Set<string>();
+  /** How many times kickWaiting ran, so a pump can see room come back. */
+  private roomKicks = 0;
   /**
    * Running turns whose first `turn.start` is not written yet. A stop for
    * one of them ends it here: the runner ignores a `turn.stop` for a turn
@@ -490,6 +492,7 @@ export class Turns {
 
   /** Kicks each thread whose next turn waits for room, oldest first. */
   kickWaiting(): void {
+    this.roomKicks++;
     void this.deps.db
       .query<{ thread_id: string }>(
         `SELECT thread_id FROM turns WHERE status = 'queued' AND waiting = 'room'
@@ -1077,9 +1080,16 @@ export class Turns {
   private async startTurn(thread: Row, next: Row): Promise<void> {
     const threadId = thread.id as string;
     const turnId = next.id as string;
+    const roomKicks = this.roomKicks;
     const husk = await this.ensureHusk(thread, turnId);
     if ("waiting" in husk) {
       await this.setWaiting(turnId, husk.waiting);
+      // Room that came back before the turn was marked as waiting for it,
+      // such as from the eviction that ensureHusk started, kicked no turn
+      // of this thread. So try again (#293).
+      if (husk.waiting === "room" && this.roomKicks !== roomKicks) {
+        this.kick(threadId);
+      }
       return;
     }
     if ("failed" in husk) {
@@ -1667,6 +1677,9 @@ export class Turns {
         ],
       );
       if (rows.length !== 1) return false;
+      // In the same commit as the end, so a sweep never sees the thread
+      // idle with the husk's work time from before the turn (#293).
+      await this.husks.worked(threadId, tx);
       // This first update locks the row, so mintGhToken cannot save a token
       // after the read below; it sees revoked_at and revokes its own token.
       await tx.query(
@@ -1699,7 +1712,6 @@ export class Turns {
     }
     clearTimeout(this.startTimers.get(turnId));
     this.startTimers.delete(turnId);
-    await this.husks.worked(threadId);
     await this.store(threadId, { type: "turn.ended", turnId, outcome });
     await this.publishTurn(turnId);
     this.onThreadChanged?.(threadId);

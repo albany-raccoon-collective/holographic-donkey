@@ -244,10 +244,11 @@ A husk gets at most 1 MiB of secrets (`ENV_TOTAL_MAX_BYTES`): the sum of the UTF
 A save never fails because of this cap.
 At each spawn and wake, if the total is over 1 MiB, the husk starts with no secrets, and the thread gets a notice with `kind` `secrets-too-large`.
 The notice gives no size and names only the project secrets; the web app tells the thread creator that their personal secrets count too.
+If a project's secrets for a template build are over 1 MiB, the build fails before `.agents/setup` runs, and waiting turns start from the base template (#298).
 **Known limit:** a project owner who is also a thread member can change project secrets and watch for the notice.
 That way, they can learn the total size of the creator's personal secrets, and which personal names override project names, but never a value.
-#304 tracks the fix.
-If a project's secrets for a template build are over 1 MiB, the build fails before `.agents/setup` runs, and waiting turns start from the base template (#298).
+Every thread member can read the thread creator's personal secrets through the Terminal tab, so share a thread only with people you trust with them.
+#304 is closed as won't do.
 
 Deleting a project deletes its secrets. Deleting a user deletes their personal secrets.
 
@@ -259,6 +260,7 @@ Before the server stores a turn event or sends it on the thread stream, it repla
 - It looks in every string and object key of the decoded event, also where a JSON value in a string escapes the value, to 3 levels.
 - A number whose digits hold a value becomes the string `[secret]`.
 - A failed turn's `reason` is masked too, in the `turn.ended` event and in the turn.
+- Stored host error text is masked with the same rules: a failed husk's reason, a thread's `restoreFailed.message` (masked before it is cut to 500 characters), and a failed template build's `reason` (with the project's secrets).
 - The mask skips a value or a line that is shorter than 8 characters (without its end spaces) or is a common word, because each match would show where that value is. Such a value saves, and the web UI warns that turn events do not hide it.
 - Only new events are masked. Events stored before #91 stay as they are.
 - The terminal and portals are not masked. A thread member can read a value there.

@@ -163,6 +163,12 @@ export function createApp(deps: AppDeps): App {
     events,
     now,
   };
+  const secrets = new Secrets({
+    db,
+    box: deps.box,
+    audit: partial.audit,
+    now,
+  });
   const templates = new Templates({
     db,
     hub,
@@ -171,12 +177,7 @@ export function createApp(deps: AppDeps): App {
     huskTemplate: config.huskTemplate,
     buildTimeoutMs: config.buildTimeoutMs,
     now,
-  });
-  const secrets = new Secrets({
-    db,
-    box: deps.box,
-    audit: partial.audit,
-    now,
+    projectSecrets: (projectId) => secrets.projectValues(projectId),
   });
   const turns = new Turns({
     db,

@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   AGENT_EVENTS_CLOSED_REASON,
-  type AgentEvent,
-  AgentEventSchema,
+  type AgentRunnerOutput,
+  AgentRunnerOutputSchema,
   HUSK_PAUSED_REASON,
   type TurnStart,
 } from "./agent-events.ts";
@@ -773,7 +773,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(10);
+  expect(PROTOCOL_VERSION).toBe(11);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {
@@ -949,8 +949,11 @@ test("close discards data waiting for credit; onDrain says when it is safe to cl
 });
 
 describe("turns over an agent-events channel", () => {
-  async function setup() {
-    const runner = new FakeAgentRunner({ autoComplete: false });
+  async function setup(options: { detachTimeoutMs?: number } = {}) {
+    const runner = new FakeAgentRunner({
+      autoComplete: false,
+      detachTimeoutMs: options.detachTimeoutMs,
+    });
     const host = new FakeHostAgent({
       hostId: "chocolate",
       onStream: (open, channel) => {
@@ -968,11 +971,11 @@ describe("turns over an agent-events channel", () => {
       kind: "agent-events",
       huskId: "husk-1",
     });
-    const received: AgentEvent[] = [];
+    const received: AgentRunnerOutput[] = [];
     const lines = new LineDecoder();
     channel.onData = (data) => {
       for (const line of lines.push(data)) {
-        received.push(AgentEventSchema.parse(JSON.parse(line)));
+        received.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
       }
     };
     return { channel, received };
@@ -989,42 +992,82 @@ describe("turns over an agent-events channel", () => {
     ghToken: null,
   };
 
-  test("a dropped channel stops the turn, and its outcome is resent until acked", async () => {
-    const { runner, host, cp } = await setup();
+  test("a dropped channel keeps the turn running, replays missed events, and fails after detachTimeoutMs", async () => {
+    const { runner, host, cp } = await setup({ detachTimeoutMs: 60 });
     const first = openEvents(cp);
     first.channel.write(encodeLine(start));
     await settle();
+    runner.pushEvent("turn-1", { type: "system", subtype: "status" });
+    await settle();
     expect(runner.running.has("turn-1")).toBe(true);
-    expect(first.received.map((e) => e.type)).toEqual(["turn.started"]);
+    expect(first.received.map((e) => e.type)).toEqual([
+      "turn.started",
+      "turn.event",
+    ]);
 
     host.disconnect();
     await settle();
-    // The runner stopped the turn's Claude Code process.
-    expect(runner.running.size).toBe(0);
+    // The runner keeps the turn alive during the detach window and buffers events.
+    expect(runner.running.has("turn-1")).toBe(true);
+    runner.pushEvent("turn-1", {
+      type: "system",
+      subtype: "status",
+      status: "while-away",
+    });
 
     await connect(host, cp);
     const second = openEvents(cp);
+    second.channel.write(
+      encodeLine({
+        type: "turn.resume",
+        turns: [{ turnId: "turn-1", afterSeq: 1 }],
+      }),
+    );
     await settle();
-    const failed: AgentEvent = {
+    expect(second.received).toEqual([
+      {
+        type: "turn.event",
+        turnId: "turn-1",
+        seq: 2,
+        event: { type: "system", subtype: "status", status: "while-away" },
+      },
+    ]);
+
+    // Disconnect again and let detachTimeoutMs expire.
+    host.disconnect();
+    await Bun.sleep(100);
+    expect(runner.running.size).toBe(0);
+
+    await connect(host, cp);
+    const third = openEvents(cp);
+    third.channel.write(
+      encodeLine({
+        type: "turn.resume",
+        turns: [{ turnId: "turn-1", afterSeq: 2 }],
+      }),
+    );
+    await settle();
+    const failed: AgentRunnerOutput = {
       type: "turn.ended",
       turnId: "turn-1",
       outcome: { status: "failed", reason: AGENT_EVENTS_CLOSED_REASON },
     };
-    expect(second.received).toEqual([failed]);
+    expect(third.received).toEqual([failed]);
 
     // A resent turn.start for an ended turn answers with its outcome again.
-    second.channel.write(encodeLine(start));
+    third.channel.write(encodeLine(start));
     await settle();
-    expect(second.received).toEqual([failed, failed]);
+    expect(third.received).toEqual([failed, failed]);
     expect(runner.starts.get("turn-1")).toBe(1);
 
     // After turn.ack, a new channel gets nothing resent.
-    second.channel.write(encodeLine({ type: "turn.ack", turnId: "turn-1" }));
+    third.channel.write(encodeLine({ type: "turn.ack", turnId: "turn-1" }));
     await settle();
-    second.channel.close();
-    const third = openEvents(cp);
+    third.channel.close();
+    const fourth = openEvents(cp);
+    fourth.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
     await settle();
-    expect(third.received).toEqual([]);
+    expect(fourth.received).toEqual([]);
   });
 
   test("turn.stop ends a running turn with its outcome and ignores other turns", async () => {

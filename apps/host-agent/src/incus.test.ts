@@ -9,6 +9,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type AgentRunnerOutput,
+  AgentRunnerOutputSchema,
   createTransportPair,
   decodeStreamFrame,
   type EnvEntry,
@@ -56,7 +58,15 @@ const restoreId = `${huskId}-restore`;
 // The memory test (#156) spawns its own 4 GiB husk.
 const memoryId = `${huskId}-memory`;
 const terminalId = `${huskId}-term`;
-const testHusks = new Set([huskId, stopId, restoreId, memoryId, terminalId]);
+const restartId = `${huskId}-restart`;
+const testHusks = new Set([
+  huskId,
+  stopId,
+  restoreId,
+  memoryId,
+  terminalId,
+  restartId,
+]);
 
 const driver = new IncusDriver({ project, base: template });
 const backupDir = mkdtempSync(join(tmpdir(), "hd-backups-"));
@@ -1736,6 +1746,278 @@ test.skipIf(!enabled)(
       await job({ kind: "delete", huskId: terminalId });
       await until("the delete reason", () => d.got.reason !== undefined);
       expect(d.got.reason).toBe("The husk was deleted.");
+    } finally {
+      agent.stop();
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  300_000,
+);
+
+test.if(enabled)(
+  "a running turn in a real husk survives a dropped host connection and replays missed events on reconnect",
+  async () => {
+    const log: string[] = [];
+    const cp = new FakeControlPlane({
+      tokens,
+      env: () => ({ ok: true, entries: [] }),
+    });
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "0.0.0-test",
+      driver,
+      backupDir,
+      log: (line) => log.push(line),
+    });
+    await agent.init();
+    let [toHost, toCp] = createTransportPair();
+    cp.accept(toCp);
+    expect((await agent.connect(toHost)).type).toBe("register.accepted");
+
+    const job = async (spec: Job): Promise<JobResult> => {
+      const result = await cp.sendJob("incus-test", spec);
+      if (!result.ok) throw new Error(JSON.stringify(result.error));
+      return result;
+    };
+    const asRoot = async (command: string) => {
+      const result = await driver.exec(restartId, ["sh", "-c", command], {
+        user: "root",
+      });
+      if (result.exitCode !== 0) {
+        throw new Error(
+          `root ${command} exited ${result.exitCode}: ${result.stderr}`,
+        );
+      }
+      return result.stdout;
+    };
+    const until = async (
+      name: string,
+      check: () => boolean | Promise<boolean>,
+      ms = 30_000,
+    ) => {
+      const deadline = Date.now() + ms;
+      while (!(await check())) {
+        if (Date.now() > deadline) throw new Error(`timed out: ${name}`);
+        await Bun.sleep(100);
+      }
+    };
+    const openEvents = () => {
+      const channel = cp.openStream("incus-test", {
+        kind: "agent-events",
+        huskId: restartId,
+      });
+      const messages: AgentRunnerOutput[] = [];
+      const lines = new LineDecoder();
+      channel.onData = (data) => {
+        for (const line of lines.push(data)) {
+          messages.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
+        }
+      };
+      return { channel, messages };
+    };
+    const dropAndWait = async (channel: StreamChannel) => {
+      toHost.close();
+      toCp.close();
+      await until(
+        "connection dropped",
+        () =>
+          !agent.connected && !cp.isConnected("incus-test") && channel.closed,
+      );
+    };
+    const reconnect = async () => {
+      [toHost, toCp] = createTransportPair();
+      cp.accept(toCp);
+      expect((await agent.connect(toHost)).type).toBe("register.accepted");
+    };
+
+    try {
+      await job({
+        kind: "spawn",
+        huskId: restartId,
+        project: {
+          id: "project-restart",
+          repo: REPO,
+          baseBranch: "main",
+          huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
+          githubIdentity: "creator",
+        },
+        template,
+        size: {
+          cpus: 1,
+          memoryMiB: 1024,
+          diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
+        },
+        gpus: 0,
+      });
+
+      const probe = `#!/bin/sh
+IFS= read -r line
+echo '{"type":"system","subtype":"init","session_id":"s-incus","model":"fake"}'
+echo '{"type":"system","subtype":"status","status":"before-drop"}'
+case "$line" in
+  *turn-live*)
+    while [ ! -f /tmp/hd-drop-step1 ]; do sleep 0.05; done
+    echo '{"type":"system","subtype":"status","status":"while-away-1"}'
+    echo '{"type":"system","subtype":"status","status":"while-away-2"}'
+    touch /tmp/hd-drop-step1-done
+    while [ ! -f /tmp/hd-drop-done ]; do sleep 0.05; done
+    ;;
+  *turn-away*)
+    while [ ! -f /tmp/hd-away-go ]; do sleep 0.05; done
+    echo '{"type":"system","subtype":"status","status":"away-finish"}'
+    ;;
+esac
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-incus","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`;
+      const install = await driver.exec(
+        restartId,
+        [
+          "bash",
+          "-c",
+          "cat > /usr/local/bin/hd-restart-probe && chmod 755 /usr/local/bin/hd-restart-probe && echo HD_CLAUDE_PATH=/usr/local/bin/hd-restart-probe >> /etc/holographic-donkey/agent-runner.env && systemctl restart agent-runner.service",
+        ],
+        { user: "root", stdin: probe },
+      );
+      expect(install.exitCode).toBe(0);
+
+      // 1. A turn that keeps running while the host connection drops and finishes live after reconnect.
+      const ch1 = openEvents();
+      ch1.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+      ch1.channel.write(
+        encodeLine({
+          type: "turn.start",
+          threadId: "thread-restart",
+          turnId: "turn-live",
+          senderUserId: "user-1",
+          text: "turn-live",
+          resumeSessionId: null,
+          model: null,
+          ghToken: null,
+        }),
+      );
+      await until("initial events on ch1", () => ch1.messages.length === 3);
+      expect(
+        ch1.messages.map((m) =>
+          m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+        ),
+      ).toEqual(["turn.started", "turn.event:1", "turn.event:2"]);
+
+      // Drop the host connection while the turn runs and emit two events while disconnected.
+      await dropAndWait(ch1.channel);
+      await asRoot("touch /tmp/hd-drop-step1");
+      await until(
+        "stand-in emitted away events",
+        async () =>
+          (
+            await asRoot("test -f /tmp/hd-drop-step1-done && echo yes || true")
+          ).trim() === "yes",
+      );
+      await until(
+        "runner wrote 4 events to disk",
+        async () =>
+          Number(
+            (
+              await asRoot(
+                "cat /var/lib/hd-runner/events/*.jsonl 2>/dev/null | wc -l",
+              )
+            ).trim(),
+          ) === 4,
+      );
+
+      // Reconnect and resume from seq 2: missed events 3 and 4 replay in order.
+      await reconnect();
+      const ch2 = openEvents();
+      ch2.channel.write(
+        encodeLine({
+          type: "turn.resume",
+          turns: [{ turnId: "turn-live", afterSeq: 2 }],
+        }),
+      );
+      await until("replayed events 3 and 4", () => ch2.messages.length === 2);
+      expect(
+        ch2.messages.map((m) =>
+          m.type === "turn.event"
+            ? [m.seq, (m.event as { status?: string }).status]
+            : [m.type],
+        ),
+      ).toEqual([
+        [3, "while-away-1"],
+        [4, "while-away-2"],
+      ]);
+
+      // Finish the turn live and verify event 5 and turn.ended arrive, then ack cleans up disk.
+      await asRoot("touch /tmp/hd-drop-done");
+      await until("turn-live ended", () =>
+        ch2.messages.some(
+          (m) => m.type === "turn.ended" && m.turnId === "turn-live",
+        ),
+      );
+      expect(
+        ch2.messages.map((m) =>
+          m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+        ),
+      ).toEqual(["turn.event:3", "turn.event:4", "turn.event:5", "turn.ended"]);
+      ch2.channel.write(encodeLine({ type: "turn.ack", turnId: "turn-live" }));
+      await until(
+        "events cleaned up after ack",
+        async () =>
+          (await asRoot("ls -A /var/lib/hd-runner/events")).trim() === "",
+      );
+
+      // 2. A turn that completes while the host connection is down replays missed events before turn.ended.
+      ch2.channel.write(
+        encodeLine({
+          type: "turn.start",
+          threadId: "thread-restart",
+          turnId: "turn-away",
+          senderUserId: "user-1",
+          text: "turn-away",
+          resumeSessionId: null,
+          model: null,
+          ghToken: null,
+        }),
+      );
+      await until(
+        "initial events for turn-away",
+        () =>
+          ch2.messages.filter(
+            (m) => m.type === "turn.event" && m.turnId === "turn-away",
+          ).length === 2,
+      );
+      await dropAndWait(ch2.channel);
+      await asRoot("touch /tmp/hd-away-go");
+      await until("turn-away ended on disk while away", async () =>
+        (await asRoot("cat /var/lib/hd-runner/turns.jsonl")).includes(
+          '"op":"ended","ended":{"type":"turn.ended","turnId":"turn-away"',
+        ),
+      );
+
+      await reconnect();
+      const ch3 = openEvents();
+      ch3.channel.write(
+        encodeLine({
+          type: "turn.resume",
+          turns: [{ turnId: "turn-away", afterSeq: 2 }],
+        }),
+      );
+      await until("turn-away replayed and ended", () =>
+        ch3.messages.some(
+          (m) => m.type === "turn.ended" && m.turnId === "turn-away",
+        ),
+      );
+      expect(
+        ch3.messages.map((m) =>
+          m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+        ),
+      ).toEqual(["turn.event:3", "turn.event:4", "turn.ended"]);
+      ch3.channel.write(encodeLine({ type: "turn.ack", turnId: "turn-away" }));
+      await until(
+        "events cleaned up after second ack",
+        async () =>
+          (await asRoot("ls -A /var/lib/hd-runner/events")).trim() === "",
+      );
+
+      await job({ kind: "delete", huskId: restartId });
     } finally {
       agent.stop();
       if (log.length > 0) console.error(log.join("\n"));

@@ -1,13 +1,18 @@
 import {
   AGENT_EVENTS_CLOSED_REASON,
-  type AgentEvent,
+  AGENT_EVENTS_DETACH_TIMEOUT_MS,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
+  type AgentRunnerOutput,
   type ClaudeCodeEvent,
   type ModelChoice,
+  type RunnerTurnEvent,
+  TURN_EVENT_BUFFER_MAX_BYTES,
   type TurnEnded,
   type TurnOutcome,
+  type TurnResume,
   type TurnStart,
+  type TurnStarted,
 } from "./agent-events.ts";
 import type {
   Backup,
@@ -894,6 +899,16 @@ export interface FakeAgentRunnerOptions {
   events?: (start: TurnStart) => ClaudeCodeEvent[];
   /** When false, turns keep running until `finishTurns()`. Default true. */
   autoComplete?: boolean;
+  /** How long running turns stay alive with no open channel. Default 5 minutes. */
+  detachTimeoutMs?: number;
+  /** Maximum buffered event bytes per turn. Default 64 MiB. */
+  eventBufferMaxBytes?: number;
+}
+
+interface FakeTurnBuffer {
+  lastSeq: number;
+  bytes: number;
+  entries: { event: RunnerTurnEvent; bytes: number }[];
 }
 
 /**
@@ -910,15 +925,36 @@ export class FakeAgentRunner {
   readonly ghTokens = new Map<string, string | null>();
   /** Turns whose Claude Code process is running. */
   readonly running = new Set<string>();
+  /** Every `turn.ack` turn ID received, in order. */
+  readonly acks: string[] = [];
+  /** Every `turn.resume` message received, in order. */
+  readonly resumes: TurnResume[] = [];
   /** `turn.ended` messages not yet acked, oldest first. */
   private readonly unacked = new Map<string, TurnEnded>();
+  private readonly startedInfo = new Map<string, TurnStarted>();
+  private readonly buffers = new Map<string, FakeTurnBuffer>();
   private channel?: StreamChannel;
+  private liveTurns = new Set<string>();
+  private detachTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: FakeAgentRunnerOptions = {}) {}
 
-  /** Serves a new `agent-events` channel, first resending unacked outcomes. */
+  /** Unacked ended turn IDs, oldest first. */
+  get unackedTurnIds(): string[] {
+    return [...this.unacked.keys()];
+  }
+
+  /** How many events are buffered for `turnId`. */
+  bufferedEventCount(turnId: string): number {
+    return this.buffers.get(turnId)?.entries.length ?? 0;
+  }
+
+  /** Serves a new `agent-events` channel. Waits for `turn.resume` to replay. */
   attach(channel: StreamChannel): void {
+    clearTimeout(this.detachTimer);
+    this.detachTimer = undefined;
     this.channel = channel;
+    this.liveTurns = new Set();
     const lines = new LineDecoder();
     channel.onData = (data) => {
       for (const line of lines.push(data)) {
@@ -928,14 +964,33 @@ export class FakeAgentRunner {
     channel.onClose = () => {
       if (this.channel !== channel) return;
       this.channel = undefined;
-      for (const turnId of [...this.running]) {
-        this.end(turnId, {
-          status: "failed",
-          reason: AGENT_EVENTS_CLOSED_REASON,
-        });
-      }
+      this.liveTurns = new Set();
+      if (this.running.size > 0) this.startDetachTimer();
     };
-    for (const ended of this.unacked.values()) this.send(ended);
+  }
+
+  /** Emits one Claude Code event for a running turn (live if attached, buffered either way). */
+  pushEvent(turnId: string, event: ClaudeCodeEvent): void {
+    if (!this.running.has(turnId)) return;
+    let buffer = this.buffers.get(turnId);
+    if (!buffer) {
+      buffer = { lastSeq: 0, bytes: 0, entries: [] };
+      this.buffers.set(turnId, buffer);
+    }
+    const seq = ++buffer.lastSeq;
+    const message: RunnerTurnEvent = { type: "turn.event", turnId, seq, event };
+    const maxBytes =
+      this.options.eventBufferMaxBytes ?? TURN_EVENT_BUFFER_MAX_BYTES;
+    const bytes = encodeLine(message).length;
+    if (bytes <= maxBytes) {
+      while (buffer.entries.length > 0 && buffer.bytes + bytes > maxBytes) {
+        const dropped = buffer.entries.shift();
+        if (dropped) buffer.bytes -= dropped.bytes;
+      }
+      buffer.entries.push({ event: message, bytes });
+      buffer.bytes += bytes;
+    }
+    if (this.liveTurns.has(turnId)) this.send(message);
   }
 
   /** Completes every running turn. Only needed with `autoComplete: false`. */
@@ -945,8 +1000,34 @@ export class FakeAgentRunner {
     }
   }
 
+  /** Stops the detach timer, as at the end of a test. */
+  close(): void {
+    clearTimeout(this.detachTimer);
+    this.detachTimer = undefined;
+  }
+
+  private startDetachTimer(): void {
+    clearTimeout(this.detachTimer);
+    const timeoutMs =
+      this.options.detachTimeoutMs ?? AGENT_EVENTS_DETACH_TIMEOUT_MS;
+    this.detachTimer = setTimeout(() => {
+      this.detachTimer = undefined;
+      if (this.channel) return;
+      for (const turnId of [...this.running]) {
+        this.end(turnId, {
+          status: "failed",
+          reason: AGENT_EVENTS_CLOSED_REASON,
+        });
+      }
+    }, timeoutMs);
+    this.detachTimer.unref?.();
+  }
+
   private receive(message: AgentRunnerInput): void {
     switch (message.type) {
+      case "turn.resume":
+        this.onResume(message);
+        return;
       case "turn.start": {
         const ended = this.unacked.get(message.turnId);
         if (ended) this.send(ended);
@@ -955,14 +1036,17 @@ export class FakeAgentRunner {
         this.models.set(message.turnId, message.model);
         this.ghTokens.set(message.turnId, message.ghToken);
         this.running.add(message.turnId);
-        this.send({
+        this.liveTurns.add(message.turnId);
+        const started: TurnStarted = {
           type: "turn.started",
           turnId: message.turnId,
           threadId: message.threadId,
           senderUserId: message.senderUserId,
-        });
+        };
+        this.startedInfo.set(message.turnId, started);
+        this.send(started);
         for (const event of this.options.events?.(message) ?? []) {
-          this.send({ type: "turn.event", turnId: message.turnId, event });
+          this.pushEvent(message.turnId, event);
         }
         if (this.options.autoComplete ?? true) {
           this.end(message.turnId, { status: "completed" });
@@ -971,12 +1055,74 @@ export class FakeAgentRunner {
       }
       case "turn.stop":
         if (this.running.has(message.turnId)) {
+          this.liveTurns.add(message.turnId);
           this.end(message.turnId, message.outcome);
         }
         return;
       case "turn.ack":
+        this.acks.push(message.turnId);
         this.unacked.delete(message.turnId);
+        this.buffers.delete(message.turnId);
+        this.startedInfo.delete(message.turnId);
         return;
+    }
+  }
+
+  private onResume(message: TurnResume): void {
+    this.resumes.push(message);
+    const cursors = new Map(
+      message.turns.map((cursor) => [cursor.turnId, cursor.afterSeq]),
+    );
+    // Stop any running turn that the control plane already ended while away.
+    // Its outcome is sent once in the unacked loop below.
+    for (const turnId of [...this.running]) {
+      if (!cursors.has(turnId)) {
+        this.end(turnId, {
+          status: "failed",
+          reason: AGENT_EVENTS_CLOSED_REASON,
+        });
+      }
+    }
+    for (const [turnId, afterSeq] of cursors) {
+      const isRunning = this.running.has(turnId);
+      const ended = this.unacked.get(turnId);
+      if (!isRunning && !ended) continue;
+      if (afterSeq === 0) {
+        const started = this.startedInfo.get(turnId);
+        if (started) this.send(started);
+      }
+      const buffer = this.buffers.get(turnId);
+      if (buffer) {
+        let expected = afterSeq + 1;
+        for (const { event } of buffer.entries) {
+          if (event.seq <= afterSeq) continue;
+          if (event.seq > expected) {
+            this.send({
+              type: "turn.dropped",
+              turnId,
+              dropped: event.seq - expected,
+              afterSeq: expected - 1,
+              throughSeq: event.seq - 1,
+            });
+          }
+          this.send(event);
+          expected = event.seq + 1;
+        }
+        if (buffer.lastSeq >= expected) {
+          this.send({
+            type: "turn.dropped",
+            turnId,
+            dropped: buffer.lastSeq - expected + 1,
+            afterSeq: expected - 1,
+            throughSeq: buffer.lastSeq,
+          });
+        }
+      }
+      if (ended) this.send(ended);
+      else this.liveTurns.add(turnId);
+    }
+    for (const [turnId, ended] of this.unacked) {
+      if (!cursors.has(turnId)) this.send(ended);
     }
   }
 
@@ -984,10 +1130,15 @@ export class FakeAgentRunner {
     this.running.delete(turnId);
     const ended: TurnEnded = { type: "turn.ended", turnId, outcome };
     this.unacked.set(turnId, ended);
-    this.send(ended);
+    if (this.liveTurns.has(turnId)) this.send(ended);
+    this.liveTurns.delete(turnId);
+    if (this.running.size === 0) {
+      clearTimeout(this.detachTimer);
+      this.detachTimer = undefined;
+    }
   }
 
-  private send(message: AgentEvent): void {
+  private send(message: AgentRunnerOutput): void {
     if (this.channel && !this.channel.closed) {
       this.channel.write(encodeLine(message));
     }

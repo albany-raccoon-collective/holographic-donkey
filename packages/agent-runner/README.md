@@ -36,14 +36,15 @@ A new connection replaces the old one.
 
 For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --settings {"apiKeyHelper": ...}`, with `--model <model>` when the turn's `model` is not null, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.
 The `--model` comes after `HD_CLAUDE_EXTRA_ARGS`, so the turn's model wins, and each turn of a resumed session can use a different model.
-It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as `turn.event`, unchanged.
+It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as a sequenced `turn.event` (`seq` starting at 1), unchanged.
+The runner writes each `turn.event` to `<stateDir>/events/` (capped at 64 MiB per turn, keeping the newest events) before sending it, and deletes the turn's event files after `turn.ack`.
 The `system/init` event carries the session ID for the next turn's `--resume`.
 After `result` it closes stdin.
 When the process exits, it saves the outcome to disk and sends `turn.ended`: `completed`, or `failed` if `result.is_error` is true or the process exited without a result.
 
-It follows the turn rules in `packages/protocol/src/agent-events.ts`: a new channel gets every unacked `turn.ended` first, and a seen turn ID starts nothing.
+It follows the turn rules in `packages/protocol/src/agent-events.ts`: when the channel closes, running turns stay alive for up to 5 minutes (`AGENT_EVENTS_DETACH_TIMEOUT_MS`), a new channel sends `turn.resume` to replay missed events (and `turn.dropped` gaps) and unacked outcomes, and a seen turn ID starts nothing.
 
-`turn.stop` and a closed channel send SIGTERM to Claude Code's process group, so Claude Code can stop its tools.
+`turn.stop` and a detach timeout send SIGTERM to Claude Code's process group, so Claude Code can stop its tools.
 After 5 s, the runner writes `cgroup.kill` in the turn's cgroup, which kills every process left in it, even after Claude Code itself exited.
 In the husk, each turn runs in its own child cgroup of the runner's cgroup, so this also kills a tool that started a new session or process group, such as a Bash tool, and a turn whose Claude Code hangs.
 A tool that outlives a turn that ended by itself keeps running in its cgroup until the unit stops.

@@ -336,7 +336,10 @@ const ALICE = "user-alice";
 const BOB = "user-bob";
 
 const turn = (turnId: string, events: object[]): AgentEvent[] =>
-  events.map((event) => ({ type: "turn.event", turnId, event }) as AgentEvent);
+  events.map(
+    (event, index) =>
+      ({ type: "turn.event", turnId, seq: index + 1, event }) as AgentEvent,
+  );
 
 /**
  * A recorded agent event stream for one thread with two users, as the browser

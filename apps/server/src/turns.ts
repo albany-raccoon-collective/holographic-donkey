@@ -1,8 +1,8 @@
 import {
   type AgentEvent,
-  AgentEventSchema,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
+  AgentRunnerOutputSchema,
   encodeLine,
   type GithubIdentityKind,
   generateTurnToken,
@@ -13,12 +13,14 @@ import {
   type ModelChoice,
   type Project,
   RUNNER_RESTARTED_REASON,
+  type RunnerTurnEvent,
   SERVER_MASK,
   SecretMask,
   type SecretMaskEntry,
   type StreamChannel,
   type TokenRequest,
   type TokenResponse,
+  type TurnCursor,
   type TurnOutcome,
   type TurnTokenClaims,
 } from "@holographic-donkey/protocol";
@@ -48,6 +50,9 @@ import type { Templates } from "./templates.ts";
 // a turn of its sender ends, or when a host shows room.
 
 export const TURN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+
+/** The `thread_notices.kind` when a husk's event buffer dropped events while the server was away (#305). */
+export const TURN_EVENTS_DROPPED_KIND = "turn-events-dropped";
 
 /** The `failed` reason for a turn whose host did not answer in time. */
 export const HOST_TIMEOUT_REASON =
@@ -1048,8 +1053,9 @@ export class Turns {
       [threadId],
     );
     if (running) {
-      // A turn whose channel closed: reopen it, and resend turn.start. The
-      // runner answers a turn it has seen with its turn.ended, or nothing.
+      // A turn whose channel closed: reopen it with `turn.resume` so the
+      // runner replays events after `last_event_seq`. Resend `turn.start`
+      // only if the server never stored `turn.started` yet.
       const huskId = running.husk_id as string;
       const hostId = running.host_id as string;
       if (
@@ -1057,7 +1063,16 @@ export class Turns {
         running.husk_state === "running" &&
         this.deps.hub.isConnected(hostId)
       ) {
-        await this.sendStart(hostId, huskId, thread, running);
+        if (running.started_at) {
+          this.openChannel(hostId, huskId, threadId, [
+            {
+              turnId: running.id as string,
+              afterSeq: Number(running.last_event_seq ?? 0),
+            },
+          ]);
+        } else {
+          await this.sendStart(hostId, huskId, thread, running);
+        }
       }
       return;
     }
@@ -1483,7 +1498,12 @@ export class Turns {
     if (row) this.onThreadChanged?.(row.thread_id as string);
   }
 
-  private openChannel(hostId: string, huskId: string, threadId: string): void {
+  private openChannel(
+    hostId: string,
+    huskId: string,
+    threadId: string,
+    resumeTurns: TurnCursor[],
+  ): void {
     const channel = this.deps.hub.openAgentEvents(hostId, huskId);
     const entry: AgentChannel = {
       channel,
@@ -1514,12 +1534,15 @@ export class Turns {
       }, REOPEN_DELAY_MS);
       this.timers.add(timer);
     };
+    // First message on every new channel: tell the runner each running turn's
+    // last stored sequence number so it replays missed events before live ones.
+    this.write(huskId, { type: "turn.resume", turns: resumeTurns });
   }
 
   /**
    * Sends `turn.start`, and fails the turn if no `turn.started` comes in
    * time. Each send starts the wait again. After a server restart, the pump
-   * sends `turn.start` again, so the wait starts again too.
+   * sends `turn.start` again for an unstarted turn, so the wait starts again too.
    *
    * With `first`, the turn is in `unsent` until the write. A stop before
    * then removes it and ends the turn here, so nothing is sent. The check,
@@ -1536,7 +1559,7 @@ export class Turns {
     const turnId = turn.id as string;
     const row = await one(
       this.deps.db,
-      `SELECT t.status, tt.gh_token_sealed FROM turns t
+      `SELECT t.status, t.last_event_seq, tt.gh_token_sealed FROM turns t
        JOIN turn_tokens tt ON tt.turn_id = t.id WHERE t.id = $1`,
       [turnId],
     );
@@ -1550,7 +1573,14 @@ export class Turns {
       : null;
     // A stop came while the server waited.
     if (first && !this.unsent.delete(turnId)) return;
-    if (!this.channels.has(huskId)) this.openChannel(hostId, huskId, threadId);
+    if (!this.channels.has(huskId)) {
+      this.openChannel(
+        hostId,
+        huskId,
+        threadId,
+        first ? [] : [{ turnId, afterSeq: Number(row.last_event_seq ?? 0) }],
+      );
+    }
     const sent = this.write(huskId, {
       type: "turn.start",
       threadId,
@@ -1612,13 +1642,13 @@ export class Turns {
     return true;
   }
 
-  /** Handles one line from the runner. Every line passes AgentEventSchema. */
+  /** Handles one line from the runner. Every line passes AgentRunnerOutputSchema. */
   private async receive(entry: AgentChannel, line: string): Promise<void> {
-    const event = AgentEventSchema.parse(JSON.parse(line));
+    const event = AgentRunnerOutputSchema.parse(JSON.parse(line));
     // A husk may only speak for turns that run on it.
     const turn = await one(
       this.deps.db,
-      "SELECT thread_id, status FROM turns WHERE id = $1 AND husk_id = $2",
+      "SELECT thread_id, status, reason, started_at, last_event_seq FROM turns WHERE id = $1 AND husk_id = $2",
       [event.turnId, entry.huskId],
     );
     if (!turn) {
@@ -1627,17 +1657,69 @@ export class Turns {
     }
     const threadId = turn.thread_id as string;
     switch (event.type) {
-      case "turn.started":
+      case "turn.started": {
         if (turn.status !== "running") return;
-        await this.deps.db.query(
-          "UPDATE turns SET started_at = coalesce(started_at, $2) WHERE id = $1",
-          [event.turnId, this.deps.now()],
-        );
-        await this.store(threadId, event);
+        const stored = await this.deps.db.transaction(async (tx) => {
+          const rows = await tx.query(
+            "UPDATE turns SET started_at = $2 WHERE id = $1 AND status = 'running' AND started_at IS NULL RETURNING id",
+            [event.turnId, this.deps.now()],
+          );
+          if (rows.length !== 1) return undefined;
+          const row = await one<{ seq: string | number }>(
+            tx,
+            `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
+             RETURNING seq`,
+            [threadId, event.turnId, JSON.stringify(event)],
+          );
+          return Number(row?.seq);
+        });
+        if (stored === undefined) return;
+        this.deps.events.publish(threadId, {
+          type: "agent-event",
+          seq: stored,
+          event,
+        });
         await this.publishTurn(event.turnId);
         return;
-      case "turn.event": {
+      }
+      case "turn.dropped": {
         if (turn.status !== "running") return;
+        await this.recordEventsDropped(
+          threadId,
+          event.turnId,
+          event.dropped,
+          event.throughSeq,
+        );
+        return;
+      }
+      case "turn.event": {
+        if (turn.status !== "running") {
+          if (turn.status === "cancelled" || turn.status === "failed") {
+            this.write(entry.huskId, {
+              type: "turn.stop",
+              turnId: event.turnId,
+              outcome:
+                turn.status === "cancelled"
+                  ? { status: "cancelled" }
+                  : {
+                      status: "failed",
+                      reason:
+                        (turn.reason as string | null) ?? "The turn failed.",
+                    },
+            });
+          }
+          return;
+        }
+        const prevSeq = Number(turn.last_event_seq ?? 0);
+        if (event.seq <= prevSeq) return;
+        if (event.seq > prevSeq + 1) {
+          await this.recordEventsDropped(
+            threadId,
+            event.turnId,
+            event.seq - prevSeq - 1,
+            event.seq - 1,
+          );
+        }
         const raw = event.event as Record<string, unknown>;
         if (
           raw.type === "system" &&
@@ -1649,7 +1731,14 @@ export class Turns {
             [threadId, raw.session_id],
           );
         }
-        await this.store(threadId, event);
+        const stored = await this.storeTurnEvent(threadId, event);
+        if (stored) {
+          this.deps.events.publish(threadId, {
+            type: "agent-event",
+            seq: stored.seq,
+            event: stored.event,
+          });
+        }
         return;
       }
       case "turn.ended":
@@ -1659,6 +1748,73 @@ export class Turns {
         this.kick(threadId);
         return;
     }
+  }
+
+  /**
+   * Records that the husk's event buffer dropped events up to `throughSeq`,
+   * advancing `last_event_seq` and posting one thread notice atomically so a
+   * repeated report never duplicates the notice.
+   */
+  private async recordEventsDropped(
+    threadId: string,
+    turnId: string,
+    dropped: number,
+    throughSeq: number,
+  ): Promise<void> {
+    const inserted = await this.deps.db.transaction(async (tx) => {
+      const current = await one<{ last_event_seq: string | number }>(
+        tx,
+        "SELECT last_event_seq FROM turns WHERE id = $1 AND status = 'running' FOR UPDATE",
+        [turnId],
+      );
+      if (!current) return false;
+      const prevSeq = Number(current.last_event_seq ?? 0);
+      if (throughSeq <= prevSeq) return false;
+      const actualDropped = Math.min(dropped, throughSeq - prevSeq);
+      if (actualDropped < 1) return false;
+      await tx.query("UPDATE turns SET last_event_seq = $2 WHERE id = $1", [
+        turnId,
+        throughSeq,
+      ]);
+      const message =
+        actualDropped === 1
+          ? "1 turn event was lost while the server was away because the husk's event buffer reached its size limit."
+          : `${actualDropped} turn events were lost while the server was away because the husk's event buffer reached its size limit.`;
+      await tx.query(
+        "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+        [threadId, message, TURN_EVENTS_DROPPED_KIND, this.deps.now()],
+      );
+      return true;
+    });
+    if (inserted) this.onThreadChanged?.(threadId);
+  }
+
+  /**
+   * Atomically advances `turns.last_event_seq` and stores one masked
+   * `turn.event`. Returns undefined if the turn is no longer running or the
+   * sequence number was already stored.
+   */
+  private async storeTurnEvent(
+    threadId: string,
+    raw: RunnerTurnEvent,
+  ): Promise<{ seq: number; event: AgentEvent } | undefined> {
+    const event = await this.masked(threadId, raw);
+    return this.deps.db.transaction(async (tx) => {
+      const updated = await tx.query(
+        `UPDATE turns SET last_event_seq = $2
+         WHERE id = $1 AND status = 'running' AND last_event_seq < $2
+         RETURNING id`,
+        [raw.turnId, raw.seq],
+      );
+      if (updated.length !== 1) return undefined;
+      const row = await one<{ seq: string | number }>(
+        tx,
+        `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
+         RETURNING seq`,
+        [threadId, event.turnId, JSON.stringify(event)],
+      );
+      return { seq: Number(row?.seq), event };
+    });
   }
 
   /** Acks on the channel the outcome came in on. */

@@ -17,9 +17,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AGENT_EVENTS_CLOSED_REASON,
-  type AgentEvent,
-  AgentEventSchema,
   type AgentRunnerInput,
+  type AgentRunnerOutput,
+  AgentRunnerOutputSchema,
   ENV_TOTAL_MAX_BYTES,
   ENV_VALUE_MAX_BYTES,
   EnvNameSchema,
@@ -29,6 +29,7 @@ import {
   LineDecoder,
   type ModelChoice,
   RUNNER_RESTARTED_REASON,
+  type RunnerTurnEvent,
   type TurnEnded,
 } from "@holographic-donkey/protocol";
 import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
@@ -95,11 +96,11 @@ const claudeRuns = (): ClaudeRun[] => {
 
 /** A connection that parses every message the runner sends with the contract's schema. */
 function connectTo(runner: AgentRunner) {
-  const messages: AgentEvent[] = [];
+  const messages: AgentRunnerOutput[] = [];
   const lines = new LineDecoder();
   const connection = runner.attach((data) => {
     for (const line of lines.push(data)) {
-      messages.push(AgentEventSchema.parse(JSON.parse(line)));
+      messages.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
     }
   });
   return {
@@ -318,8 +319,13 @@ test("a turn's ghToken reaches only that turn's Claude Code as GH_TOKEN, and nev
   expect(JSON.stringify(first.args)).not.toContain(token);
   // The next turn has no token, and gets none from the turn before.
   expect((await turn("turn-gh-2", null)).vars.GH_TOKEN).toBeUndefined();
-  for (const name of readdirSync(join(dir, "state"))) {
-    expect(readFileSync(join(dir, "state", name), "utf8")).not.toContain(token);
+  const walk = (root: string): string[] =>
+    readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
+      const full = join(root, entry.name);
+      return entry.isDirectory() ? walk(full) : [full];
+    });
+  for (const file of walk(join(dir, "state"))) {
+    expect(readFileSync(file, "utf8")).not.toContain(token);
   }
 });
 
@@ -573,19 +579,27 @@ async function startBlockedRead(
   return pidsWith("head", envFile)[0] as number;
 }
 
-test("a closed channel during the read fails the turn, kills the helper, and starts nothing", async () => {
+test("a closed channel during the read fails the turn after detachTimeoutMs, kills the helper, and starts nothing", async () => {
   const envFile = join(dir, "husk.env");
   expect(Bun.spawnSync(["mkfifo", envFile]).exitCode).toBe(0);
-  const runner = makeRunner({ envFile });
+  const runner = makeRunner({ envFile, detachTimeoutMs: 120 });
   const conn = connectTo(runner);
   const reader = await startBlockedRead(conn, envFile, "turn-closed");
   conn.close();
-  // The closed channel gets nothing more; the next channel gets the outcome.
-  expect(connectTo(runner).ended("turn-closed")[0]?.outcome).toEqual({
+  // Before detachTimeoutMs, the read is still alive.
+  await Bun.sleep(40);
+  expect(alive(reader)).toBe(true);
+  // After detachTimeoutMs, the runner stops the turn and kills the helper.
+  await until(() => !alive(reader), 2000);
+  const next = connectTo(runner);
+  next.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-closed", afterSeq: 0 }],
+  });
+  expect(next.ended("turn-closed")[0]?.outcome).toEqual({
     status: "failed",
     reason: AGENT_EVENTS_CLOSED_REASON,
   });
-  await until(() => !alive(reader), 2000);
   await Bun.sleep(300);
   expect(claudeRuns()).toHaveLength(0);
 });
@@ -604,6 +618,7 @@ test("shutdown() during the read kills the helper, and the next runner fails the
   expect(conn.ended("turn-shutdown")).toHaveLength(0);
 
   const next = connectTo(makeRunner({ envFile }));
+  next.send({ type: "turn.resume", turns: [] });
   expect(next.ended("turn-shutdown")[0]?.outcome).toEqual({
     status: "failed",
     reason: RUNNER_RESTARTED_REASON,
@@ -749,20 +764,25 @@ test("a turn fails when Claude Code reports an error or exits without a result",
   });
 });
 
-test("a closed channel stops the running turn and fails it; a new channel gets unacked outcomes first", async () => {
-  const runner = makeRunner();
+test("a closed channel stops the running turn after detachTimeoutMs; a new channel gets unacked outcomes on turn.resume", async () => {
+  const runner = makeRunner({ detachTimeoutMs: 120 });
   const first = connectTo(runner);
   first.send(start("turn-1", "first"));
   await until(() => first.ended("turn-1").length === 1);
   first.send(start("turn-2", "hang"));
   await until(() => claudeRuns().length === 2);
   first.close();
-  await until(() => runner.runningTurnIds.length === 0);
+  // Still running during the detach window.
+  await Bun.sleep(40);
+  expect(runner.runningTurnIds).toEqual(["turn-2"]);
+  // Stops once detachTimeoutMs expires.
+  await until(() => runner.runningTurnIds.length === 0, 2000);
   expect(alive(claudeRuns()[1]?.pid as number)).toBe(false);
   // The channel is gone, so this outcome waits for the next one.
   expect(first.ended("turn-2")).toHaveLength(0);
 
   const second = connectTo(runner);
+  second.send({ type: "turn.resume", turns: [] });
   expect(second.messages).toEqual([
     { type: "turn.ended", turnId: "turn-1", outcome: { status: "completed" } },
     {
@@ -773,7 +793,9 @@ test("a closed channel stops the running turn and fails it; a new channel gets u
   ]);
   second.send({ type: "turn.ack", turnId: "turn-1" });
   second.send({ type: "turn.ack", turnId: "turn-2" });
-  expect(connectTo(runner).messages).toEqual([]);
+  const third = connectTo(runner);
+  third.send({ type: "turn.resume", turns: [] });
+  expect(third.messages).toEqual([]);
 });
 
 test("the turn ID reaches the disk before Claude Code starts, and the outcome before turn.ended", async () => {
@@ -815,6 +837,7 @@ test("after a restart, a turn that was running fails, and no seen turn ID starts
 
   const after = makeRunner();
   const next = connectTo(after);
+  next.send({ type: "turn.resume", turns: [] });
   expect(next.messages).toEqual([
     {
       type: "turn.ended",
@@ -831,32 +854,33 @@ test("after a restart, a turn that was running fails, and no seen turn ID starts
   ).toEqual(["turn-new"]);
 });
 
-test("the Unix socket has mode 0600, carries one channel per connection, and a close fails the turn", async () => {
-  const runner = makeRunner();
+test("the Unix socket has mode 0600, carries one channel per connection, and fails after detachTimeoutMs", async () => {
+  const runner = makeRunner({ detachTimeoutMs: 120 });
   const socketPath = join(dir, "run", "agent-runner.sock");
   const server = await listenAgentRunner(runner, socketPath);
   try {
     expect(statSync(socketPath).mode & 0o777).toBe(0o600);
     const socket = connect(socketPath);
     const lines = new LineDecoder();
-    const messages: AgentEvent[] = [];
+    const messages: AgentRunnerOutput[] = [];
     socket.on("data", (data: Buffer) => {
       for (const line of lines.push(data))
-        messages.push(AgentEventSchema.parse(JSON.parse(line)));
+        messages.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
     });
     socket.write(encodeLine(start("turn-s", "hang")));
     await until(() => messages.length >= 2);
     expect(messages[0]?.type).toBe("turn.started");
     socket.destroy();
-    await until(() => runner.runningTurnIds.length === 0);
+    await until(() => runner.runningTurnIds.length === 0, 2000);
 
     const again = connect(socketPath);
     const replay = new LineDecoder();
-    const resent: AgentEvent[] = [];
+    const resent: AgentRunnerOutput[] = [];
     again.on("data", (data: Buffer) => {
       for (const line of replay.push(data))
-        resent.push(AgentEventSchema.parse(JSON.parse(line)));
+        resent.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
     });
+    again.write(encodeLine({ type: "turn.resume", turns: [] }));
     await until(() => resent.length === 1);
     expect(resent[0]).toEqual({
       type: "turn.ended",
@@ -969,10 +993,10 @@ async function socketClient(socketPath: string) {
   const socket = connect(socketPath);
   await new Promise((resolve) => socket.once("connect", resolve));
   const lines = new LineDecoder();
-  const messages: AgentEvent[] = [];
+  const messages: AgentRunnerOutput[] = [];
   socket.on("data", (data: Buffer) => {
     for (const line of lines.push(data)) {
-      messages.push(AgentEventSchema.parse(JSON.parse(line)));
+      messages.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
     }
   });
   return {
@@ -1418,4 +1442,289 @@ test("Claude Code does not start when the turn ID cannot be saved", async () => 
   await Bun.sleep(300);
   expect(claudeRuns()).toHaveLength(0);
   expect(conn.messages).toEqual([]);
+});
+
+test("a running turn survives a closed channel, replays missed events in order, and cleans up after turn.ack", async () => {
+  const gate = join(dir, "gate-live");
+  const runner = makeRunner({ detachTimeoutMs: 5000 });
+  const first = connectTo(runner);
+  first.send(start("turn-live", `gate:${gate}`));
+  // Wait for turn.started + 3 initial events (init, unknown, assistant).
+  await until(
+    () => first.messages.filter((m) => m.type === "turn.event").length === 3,
+  );
+  const beforeEvents = first.messages.filter(
+    (m): m is RunnerTurnEvent => m.type === "turn.event",
+  );
+  expect(beforeEvents.map((e) => e.seq)).toEqual([1, 2, 3]);
+
+  // Close the channel while the turn runs, and emit two more events while detached.
+  first.close();
+  writeFileSync(`${gate}.step1`, "go");
+  const eventsDir = join(dir, "state", "events");
+  await until(() => {
+    const files = readdirSync(eventsDir).filter((f) => f.endsWith(".jsonl"));
+    const lines = files.flatMap((f) =>
+      readFileSync(join(eventsDir, f), "utf8").split("\n").filter(Boolean),
+    );
+    return lines.length === 5;
+  });
+
+  // Reconnect and resume from seq 3: missed events 4 and 5 replay, with no duplicates.
+  const second = connectTo(runner);
+  second.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-live", afterSeq: 3 }],
+  });
+  await until(() => second.messages.length === 2);
+  expect(
+    second.messages.map((m) =>
+      m.type === "turn.event"
+        ? [m.seq, (m.event as { status?: string }).status]
+        : [m.type],
+    ),
+  ).toEqual([
+    [4, "step1-a"],
+    [5, "step1-b"],
+  ]);
+
+  // Finish the turn live: event 6 (result) and turn.ended arrive on the new channel.
+  writeFileSync(`${gate}.done`, "done");
+  await until(() => second.ended("turn-live").length === 1);
+  const afterEvents = second.messages.filter(
+    (m): m is RunnerTurnEvent => m.type === "turn.event",
+  );
+  expect(afterEvents.map((e) => e.seq)).toEqual([4, 5, 6]);
+  expect(second.ended("turn-live")[0]?.outcome).toEqual({
+    status: "completed",
+  });
+
+  // Stored event files stay on disk until turn.ack, then are removed.
+  expect(readdirSync(eventsDir).length).toBeGreaterThan(0);
+  second.send({ type: "turn.ack", turnId: "turn-live" });
+  expect(readdirSync(eventsDir)).toEqual([]);
+});
+
+test("a turn that completes while detached replays missed events before turn.ended", async () => {
+  const gate = join(dir, "gate-complete");
+  const runner = makeRunner({ detachTimeoutMs: 5000 });
+  const first = connectTo(runner);
+  first.send(start("turn-away", `gate:${gate}`));
+  await until(
+    () => first.messages.filter((m) => m.type === "turn.event").length === 3,
+  );
+  first.close();
+
+  // Let the turn emit step1-a, step1-b, result, and exit while no channel is open.
+  writeFileSync(`${gate}.step1`, "go");
+  writeFileSync(`${gate}.done`, "done");
+  await until(() => runner.runningTurnIds.length === 0);
+
+  const second = connectTo(runner);
+  second.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-away", afterSeq: 2 }],
+  });
+  // Event 3 (assistant), 4 (step1-a), 5 (step1-b), 6 (result), then turn.ended.
+  expect(
+    second.messages.map((m) =>
+      m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+    ),
+  ).toEqual([
+    "turn.event:3",
+    "turn.event:4",
+    "turn.event:5",
+    "turn.event:6",
+    "turn.ended",
+  ]);
+  expect(second.ended("turn-away")[0]?.outcome).toEqual({
+    status: "completed",
+  });
+  second.send({ type: "turn.ack", turnId: "turn-away" });
+  expect(readdirSync(join(dir, "state", "events"))).toEqual([]);
+});
+
+test("reconnecting before detachTimeoutMs cancels the timeout and keeps the turn alive", async () => {
+  const runner = makeRunner({ detachTimeoutMs: 150 });
+  const first = connectTo(runner);
+  first.send(start("turn-keep", "hang"));
+  await until(() => claudeRuns().length === 1);
+  first.close();
+  await Bun.sleep(50);
+
+  const second = connectTo(runner);
+  second.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-keep", afterSeq: 0 }],
+  });
+  // Wait well past detachTimeoutMs: the turn must still be running.
+  await Bun.sleep(250);
+  expect(runner.runningTurnIds).toEqual(["turn-keep"]);
+  expect(second.ended("turn-keep")).toEqual([]);
+});
+
+test("buffered events on disk survive a runner restart and replay before RUNNER_RESTARTED_REASON", async () => {
+  const gate = join(dir, "gate-restart");
+  const before = makeRunner({ detachTimeoutMs: 5000 });
+  const first = connectTo(before);
+  first.send(start("turn-acked", "first"));
+  await until(() => first.ended("turn-acked").length === 1);
+  first.send({ type: "turn.ack", turnId: "turn-acked" });
+
+  first.send(start("turn-crash", `gate:${gate}`));
+  await until(
+    () =>
+      first.messages.filter(
+        (m) => m.type === "turn.event" && m.turnId === "turn-crash",
+      ).length === 3,
+  );
+  first.close();
+  writeFileSync(`${gate}.step1`, "go");
+  const eventsDir = join(dir, "state", "events");
+  await until(() => {
+    const files = readdirSync(eventsDir).filter((f) => f.endsWith(".jsonl"));
+    const lines = files.flatMap((f) =>
+      readFileSync(join(eventsDir, f), "utf8").split("\n").filter(Boolean),
+    );
+    return lines.length === 5;
+  });
+
+  // Leave a stray file for an already-acked turn to verify startup pruning.
+  writeFileSync(join(eventsDir, "stale-file.00000001.jsonl"), "{}\n");
+
+  await before.shutdown();
+  runners = [];
+
+  const after = makeRunner();
+  expect(readdirSync(eventsDir).includes("stale-file.00000001.jsonl")).toBe(
+    false,
+  );
+  const next = connectTo(after);
+  next.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-crash", afterSeq: 3 }],
+  });
+  expect(
+    next.messages.map((m) =>
+      m.type === "turn.event" ? `${m.type}:${m.seq}` : m.type,
+    ),
+  ).toEqual(["turn.event:4", "turn.event:5", "turn.ended"]);
+  expect(next.ended("turn-crash")[0]?.outcome).toEqual({
+    status: "failed",
+    reason: RUNNER_RESTARTED_REASON,
+  });
+  next.send({ type: "turn.ack", turnId: "turn-crash" });
+  expect(readdirSync(eventsDir)).toEqual([]);
+});
+
+test("disk size cap keeps newest events and outcome, emits turn.dropped on gap, and ignores already-stored evictions", async () => {
+  const gate = join(dir, "burst-gate");
+  // Small cap: holds only a few ~300-byte events, so 10 burst events overflow it.
+  const cap = 1500;
+  const runner = makeRunner({
+    detachTimeoutMs: 5000,
+    eventBufferMaxBytes: cap,
+  });
+  const first = connectTo(runner);
+  first.send(start("turn-cap", `burst:10:250:${gate}`));
+  await until(
+    () => first.messages.filter((m) => m.type === "turn.event").length === 3,
+  );
+  first.close();
+
+  // Release the burst while detached and let the turn complete.
+  writeFileSync(gate, "go");
+  await until(() => runner.runningTurnIds.length === 0);
+
+  // Verify on-disk size stayed at or below the cap.
+  const eventsDir = join(dir, "state", "events");
+  const totalBytes = readdirSync(eventsDir)
+    .filter((f) => f.endsWith(".jsonl"))
+    .reduce((sum, f) => sum + statSync(join(eventsDir, f)).size, 0);
+  expect(totalBytes).toBeLessThanOrEqual(cap);
+
+  // Reconnect from seq 3 (before the burst): must report turn.dropped, then newest events, then turn.ended.
+  const second = connectTo(runner);
+  second.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-cap", afterSeq: 3 }],
+  });
+  const dropped = second.messages.filter((m) => m.type === "turn.dropped");
+  const kept = second.messages.filter(
+    (m): m is RunnerTurnEvent => m.type === "turn.event",
+  );
+  expect(dropped).toHaveLength(1);
+  expect(kept.length).toBeGreaterThan(0);
+  // Total events = 3 initial + 10 burst + 1 result = 14.
+  expect(kept.at(-1)?.seq).toBe(14);
+  expect(dropped[0]).toEqual({
+    type: "turn.dropped",
+    turnId: "turn-cap",
+    dropped: (kept[0]?.seq as number) - 4,
+    afterSeq: 3,
+    throughSeq: (kept[0]?.seq as number) - 1,
+  });
+  expect(second.messages.at(-1)).toEqual({
+    type: "turn.ended",
+    turnId: "turn-cap",
+    outcome: { status: "completed" },
+  });
+
+  // Reconnecting with afterSeq already at 14 reports NO dropped events.
+  const third = connectTo(runner);
+  third.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-cap", afterSeq: 14 }],
+  });
+  expect(third.messages).toEqual([
+    {
+      type: "turn.ended",
+      turnId: "turn-cap",
+      outcome: { status: "completed" },
+    },
+  ]);
+
+  third.send({ type: "turn.ack", turnId: "turn-cap" });
+  expect(readdirSync(eventsDir)).toEqual([]);
+});
+
+test("a single event larger than eventBufferMaxBytes is reported as dropped on reconnect", async () => {
+  const gate = join(dir, "huge-gate");
+  // Cap smaller than the 1000-byte burst event, larger than normal init/result events.
+  const runner = makeRunner({
+    detachTimeoutMs: 5000,
+    eventBufferMaxBytes: 600,
+  });
+  const first = connectTo(runner);
+  first.send(start("turn-huge", `burst:1:1000:${gate}`));
+  await until(
+    () => first.messages.filter((m) => m.type === "turn.event").length === 3,
+  );
+  first.close();
+
+  writeFileSync(gate, "go");
+  await until(() => runner.runningTurnIds.length === 0);
+
+  const second = connectTo(runner);
+  second.send({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-huge", afterSeq: 3 }],
+  });
+  // Event 4 (1000 bytes > 600 cap) was dropped; event 5 (result) was kept.
+  expect(second.messages.map((m) => m.type)).toEqual([
+    "turn.dropped",
+    "turn.event",
+    "turn.ended",
+  ]);
+  expect(second.messages[0]).toEqual({
+    type: "turn.dropped",
+    turnId: "turn-huge",
+    dropped: 1,
+    afterSeq: 3,
+    throughSeq: 4,
+  });
+  expect(
+    second.messages[1]?.type === "turn.event" && second.messages[1].seq,
+  ).toBe(5);
+  second.send({ type: "turn.ack", turnId: "turn-huge" });
 });

@@ -130,47 +130,67 @@ export const ClaudeCodeEventSchema = z.union([
 export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
 
 // Turn messages. They travel as newline-delimited JSON, one message per line,
-// on a husk's `agent-events` stream channel: `turn.start`, `turn.stop`, and
-// `turn.ack` from the control plane to the agent runner, and `turn.started`,
-// `turn.event`, and `turn.ended` back. The control plane forwards the last
-// three to the browser unchanged.
+// on a husk's `agent-events` stream channel: `turn.resume`, `turn.start`,
+// `turn.stop`, and `turn.ack` from the control plane to the agent runner, and
+// `turn.started`, `turn.event`, `turn.dropped`, and `turn.ended` back. The
+// control plane forwards `turn.started`, `turn.event`, and `turn.ended` to the
+// browser, and surfaces `turn.dropped` as a thread notice.
 //
-// A turn's outcome is delivered the way a job's result is:
+// Turn survival across an `hd-server` restart (#305):
 //
 // - The runner keeps each turn's `turn.ended` until the control plane sends
 //   `turn.ack` for it, and remembers every turn ID for the life of the husk.
-//   It keeps both on the husk's disk, so they survive a husk stop and a
-//   restart of the runner. It writes in this order, waiting for each write to
-//   reach the disk: a turn's ID before it starts that turn's Claude Code
-//   process, and a turn's outcome before it sends `turn.ended`. A crash then
-//   never leaves a started turn the runner has no record of, so a resent
+//   It also stores each turn's `turn.event` lines (each with a 1-based `seq`
+//   per turn) on the husk's disk up to `TURN_EVENT_BUFFER_MAX_BYTES` (64 MiB),
+//   so events survive both a dropped channel and a runner restart. It writes
+//   in this order, waiting for each write to reach the disk: a turn's ID
+//   before it starts that turn's Claude Code process, each `turn.event` before
+//   it sends it, and a turn's outcome before it sends `turn.ended`. A crash
+//   then never leaves a started turn the runner has no record of, so a resent
 //   `turn.start` cannot run a turn twice.
+// - If a turn's stored events go over the disk cap, the runner drops the oldest
+//   events to keep the newest events and the outcome.
 // - A turn that was running when the runner's process ended (a husk stop, a
 //   crash) ends as `failed` with the reason `RUNNER_RESTARTED_REASON` when the
-//   runner starts again. A husk pause is not a stop: it keeps the runner's
-//   processes and memory, and a running turn carries on after the wake.
+//   runner starts again; its stored events stay on disk until `turn.ack`. A
+//   husk pause is not a stop: it keeps the runner's processes and memory, and
+//   a running turn carries on after the wake.
 // - A deleted husk takes this memory with it. The control plane fails any
 //   turn on it that has no outcome itself, with the reason
 //   `HUSK_DELETED_REASON`.
-// - When the `agent-events` channel closes, for any reason, the host agent
-//   closes its local connection to the runner, and the runner stops the
-//   Claude Code process of any running turn and ends that turn as `failed`
-//   with the reason `AGENT_EVENTS_CLOSED_REASON`. Events not yet sent are
-//   lost; the Claude Code session keeps everything, so the next turn resumes
-//   it.
-// - On every new `agent-events` channel, the runner first sends every
-//   `turn.ended` not yet acked, oldest first.
-// - The control plane may resend `turn.start` for a turn it has no outcome
-//   for. The runner starts a turn ID it has not seen, and answers a turn ID
-//   that has ended with its `turn.ended` again. A running turn ID starts
-//   nothing.
-// - The control plane stores the first `turn.ended` for each turn ID, acks
-//   every copy, and forwards only the first to browsers, so a browser never
-//   sees the same `turn.ended` twice.
+// - When the `agent-events` channel closes, the runner keeps running turns
+//   alive for up to `AGENT_EVENTS_DETACH_TIMEOUT_MS` (5 minutes) and keeps
+//   writing their events (and outcome, if they finish) to disk. If no new
+//   channel opens within that window, the runner stops every running turn and
+//   ends it as `failed` with `AGENT_EVENTS_CLOSED_REASON`.
+// - As its first message on every new `agent-events` channel, the control plane
+//   sends `turn.resume` with each turn it still considers running and the last
+//   `turn.event` `seq` it stored for it (0 if none). For each listed turn, the
+//   runner replays `turn.started` (if `afterSeq === 0`), any `turn.dropped`
+//   gaps and stored `turn.event` lines with `seq > afterSeq`, and `turn.ended`
+//   if the turn has already ended, then resumes streaming live events. For any
+//   other unacked ended turn, the runner sends `turn.ended` oldest first. Any
+//   still-running turn not listed in `turn.resume` is stopped, because the
+//   control plane already ended it while away.
+// - The control plane may resend `turn.start` for a turn whose `turn.started`
+//   it has not stored yet. The runner starts a turn ID it has not seen, and
+//   answers an unacked ended turn ID with its `turn.ended` again. A running
+//   turn ID starts nothing.
+// - The control plane drops duplicate `turn.started`, drops any `turn.event`
+//   with `seq` at or below its last stored sequence number, stores only the
+//   first `turn.ended` for each turn ID, and sends `turn.ack` for every stored
+//   outcome. On `turn.ack`, the runner forgets the outcome and deletes the
+//   turn's stored events from disk.
 
-/** The `failed` reason for a turn whose `agent-events` channel closed. */
+/** How long the runner keeps running turns alive with no open `agent-events` channel (5 minutes). */
+export const AGENT_EVENTS_DETACH_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Default maximum bytes on disk for one turn's stored events (64 MiB). */
+export const TURN_EVENT_BUFFER_MAX_BYTES = 64 * 1024 * 1024;
+
+/** The `failed` reason for a turn whose `agent-events` channel did not reopen in time. */
 export const AGENT_EVENTS_CLOSED_REASON =
-  "The connection to the husk dropped while the turn was running.";
+  "The connection to the husk dropped and did not reopen in time while the turn was running.";
 
 /** The `failed` reason for a turn that was running when the runner's process ended. */
 export const RUNNER_RESTARTED_REASON =
@@ -193,6 +213,25 @@ export const HUSK_STOPPED_REASON = "The husk stopped.";
  */
 export const ModelChoiceSchema = z.enum(["opus", "sonnet", "haiku"]);
 export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
+
+/** One turn's replay cursor in `turn.resume`. */
+export const TurnCursorSchema = z.strictObject({
+  turnId: IdSchema,
+  /** Last `turn.event` sequence number stored by the control plane (0 if none). */
+  afterSeq: z.int().min(0),
+});
+export type TurnCursor = z.infer<typeof TurnCursorSchema>;
+
+/**
+ * First message the control plane sends on each new `agent-events` channel.
+ * Lists each turn the control plane still considers running on this husk with
+ * the last `turn.event` sequence number it stored for it.
+ */
+export const TurnResumeSchema = z.strictObject({
+  type: z.literal("turn.resume"),
+  turns: z.array(TurnCursorSchema),
+});
+export type TurnResume = z.infer<typeof TurnResumeSchema>;
 
 /** Starts a turn, unless the runner has already seen `turnId`. */
 export const TurnStartSchema = z.strictObject({
@@ -257,13 +296,37 @@ export const TurnStartedSchema = z.strictObject({
 });
 export type TurnStarted = z.infer<typeof TurnStartedSchema>;
 
-/** One Claude Code event, unchanged. */
+/** One Claude Code event, unchanged. `seq` counts events of one turn from 1. */
 export const TurnEventSchema = z.strictObject({
   type: z.literal("turn.event"),
   turnId: IdSchema,
+  /** Per-turn sequence number, from 1. Optional only for events stored before protocol v11. */
+  seq: z.int().min(1).optional(),
   event: ClaudeCodeEventSchema,
 });
 export type TurnEvent = z.infer<typeof TurnEventSchema>;
+
+/** A `turn.event` as the runner sends it on `agent-events`: `seq` is required. */
+export const RunnerTurnEventSchema = TurnEventSchema.extend({
+  seq: z.int().min(1),
+});
+export type RunnerTurnEvent = z.infer<typeof RunnerTurnEventSchema>;
+
+/**
+ * Sent by the runner on replay when events after the control plane's `afterSeq`
+ * were dropped to stay under the disk size cap.
+ */
+export const TurnDroppedSchema = z.strictObject({
+  type: z.literal("turn.dropped"),
+  turnId: IdSchema,
+  /** How many events in `[afterSeq + 1, throughSeq]` were lost. */
+  dropped: z.int().min(1),
+  /** Sequence number right before the gap (0 if event 1 was lost). */
+  afterSeq: z.int().min(0),
+  /** Last sequence number lost in this gap. */
+  throughSeq: z.int().min(1),
+});
+export type TurnDropped = z.infer<typeof TurnDroppedSchema>;
 
 export const TurnEndedSchema = z.strictObject({
   type: z.literal("turn.ended"),
@@ -274,13 +337,23 @@ export type TurnEnded = z.infer<typeof TurnEndedSchema>;
 
 /** What the control plane sends the agent runner. */
 export const AgentRunnerInputSchema = z.discriminatedUnion("type", [
+  TurnResumeSchema,
   TurnStartSchema,
   TurnStopSchema,
   TurnAckSchema,
 ]);
 export type AgentRunnerInput = z.infer<typeof AgentRunnerInputSchema>;
 
-/** What the agent runner sends back, and what the browser receives. */
+/** What the agent runner sends to the control plane on `agent-events`. */
+export const AgentRunnerOutputSchema = z.discriminatedUnion("type", [
+  TurnStartedSchema,
+  RunnerTurnEventSchema,
+  TurnDroppedSchema,
+  TurnEndedSchema,
+]);
+export type AgentRunnerOutput = z.infer<typeof AgentRunnerOutputSchema>;
+
+/** What the control plane stores and forwards to browsers. */
 export const AgentEventSchema = z.discriminatedUnion("type", [
   TurnStartedSchema,
   TurnEventSchema,

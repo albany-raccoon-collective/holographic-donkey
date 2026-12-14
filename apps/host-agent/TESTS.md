@@ -44,3 +44,10 @@ After a pause and wake, and after a stop and start, the services are `ready` aga
 ## Terminal
 
 It opens `terminal` channels to a husk: it checks that typed input runs in the shell, that `systemctl --user is-system-running` in the shell says `running` (#265), that `tmux list-clients` shows the open's size and then the resize's size, that each pane is `husk`'s and in `hd-terminal.service`, that two channels share the session, that output over the credit window waits for credit and then arrives, that `exit` in the last window closes the channels and a new open gets a new `main` in the unit, and that a pause closes the channel with `The husk paused.` and the windows are back after the wake.
+
+## Turn survival across a dropped host connection
+
+It spawns a husk with a stand-in script for Claude Code, starts a turn, and drops the host connection after two events (#305).
+While the host connection is down, the turn prints two more events to the runner's disk buffer.
+After the host reconnects, the test opens a new `agent-events` channel with `turn.resume` from sequence number 2 and checks that events 3 and 4 replay in order, that event 5 and `turn.ended` arrive live, and that `turn.ack` removes the stored event files from `/var/lib/hd-runner/events`.
+It then starts a second turn that completes while the host connection is down, and checks that `turn.resume` replays its missed events before `turn.ended` and cleans up after `turn.ack`.

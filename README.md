@@ -14,7 +14,7 @@ Nothing here is usable yet, so there is nothing to install.
 Agents in a project push to its GitHub repo, so GitHub must keep them off the base branch.
 Give each project's base branch a GitHub rule that blocks force-push and deletion, with no bypass for admins.
 A repository ruleset that targets the branch, with "Restrict deletions" and "Block force pushes" on and an empty bypass list, does this.
-Classic branch protection does it only with "Do not allow bypassing the above settings" (include administrators) on, but the server's check cannot see classic protection, so use a ruleset.
+Classic branch protection does it only with "Do not allow bypassing the above settings" (include administrators) on.
 The server reads the branch's rules when a project is created and when the Projects page opens, and the web UI shows a warning if force-push or deletion is not blocked, or if it cannot read the rules.
 The warning does not block the project.
 

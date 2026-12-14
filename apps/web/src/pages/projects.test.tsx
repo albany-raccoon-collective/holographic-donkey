@@ -127,6 +127,8 @@ describe("githubAppSetupPrompt", () => {
       "The server has no webhook URL.",
       "Contents: Read and write.",
       "Pull requests: Read and write.",
+      "Administration: Read-only.",
+      "Administration: Read-only lets the server read classic branch protection and ruleset bypass lists",
       "GITHUB_APP_ID:",
       "GITHUB_APP_SLUG:",
       "GITHUB_APP_CLIENT_ID:",
@@ -253,10 +255,20 @@ describe("project template", () => {
   });
 
   describe("base branch rules (#43)", () => {
-    const withRules = async (branchRules: unknown) => {
+    const withRules = async (branchRules: Record<string, unknown>) => {
       net.answer("GET /api/projects/proj-1/branch-rules", {
         status: 200,
-        body: { branchRules },
+        body: {
+          branchRules:
+            branchRules.status === "read"
+              ? {
+                  forcePushBypass: [],
+                  deletionBypass: [],
+                  fullCheck: true,
+                  ...branchRules,
+                }
+              : branchRules,
+        },
       });
       const page = await openProjects(me.id);
       await settle();
@@ -280,7 +292,7 @@ describe("project template", () => {
           forcePushBlocked: false,
           deletionBlocked: true,
         }),
-      ).toContain("GitHub does not block force-push on main.");
+      ).toContain("GitHub does not block force-push on main for everyone.");
       net = resetNetwork();
       expect(
         await withRules({
@@ -288,7 +300,7 @@ describe("project template", () => {
           forcePushBlocked: true,
           deletionBlocked: false,
         }),
-      ).toContain("GitHub does not block deletion on main.");
+      ).toContain("GitHub does not block deletion on main for everyone.");
       net = resetNetwork();
       expect(
         await withRules({
@@ -296,7 +308,62 @@ describe("project template", () => {
           forcePushBlocked: false,
           deletionBlocked: false,
         }),
-      ).toContain("GitHub does not block force-push or deletion on main.");
+      ).toContain(
+        "GitHub does not block force-push or deletion on main for everyone.",
+      );
+    });
+
+    test("names each bypass (#295)", async () => {
+      const text = await withRules({
+        status: "read",
+        forcePushBlocked: false,
+        deletionBlocked: false,
+        forcePushBypass: ["ruleset"],
+        deletionBypass: ["classic"],
+      });
+      expect(text).toContain(
+        "People or apps on its bypass list can bypass the ruleset that blocks force-push.",
+      );
+      expect(text).toContain(
+        "Admins can bypass the classic branch protection that blocks deletion, because it does not include administrators.",
+      );
+      expect(text).not.toContain("ruleset that blocks deletion");
+      net = resetNetwork();
+      const both = await withRules({
+        status: "read",
+        forcePushBlocked: false,
+        deletionBlocked: false,
+        forcePushBypass: ["ruleset"],
+        deletionBypass: ["ruleset"],
+      });
+      expect(both).toContain(
+        "People or apps on its bypass list can bypass the ruleset that blocks force-push and deletion.",
+      );
+    });
+
+    test("says that classic protection and bypass lists were not checked, and never says not protected (#295)", async () => {
+      for (const blocked of [false, true]) {
+        net = resetNetwork();
+        const text = await withRules({
+          status: "read",
+          forcePushBlocked: blocked,
+          deletionBlocked: blocked,
+          fullCheck: false,
+        });
+        expect(text).toContain(
+          "the server could not check classic branch protection and ruleset bypass lists",
+        );
+        expect(text).toContain("Administration: Read-only");
+        expect(text).toContain(
+          blocked
+            ? "the rules that the server read block force-push and deletion on main"
+            : "the rules that the server read do not block force-push or deletion on main",
+        );
+        expect(text).not.toContain("not protected");
+      }
+      const link =
+        document.querySelector<HTMLAnchorElement>(".branch-warning a");
+      expect(link?.href).toContain("deploy/README.md");
     });
 
     test("says the rules are unknown, not unprotected, when the server cannot read them", async () => {

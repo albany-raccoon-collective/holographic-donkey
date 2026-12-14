@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import {
   ApiError,
   api,
+  type BranchBypass,
   type BranchRules,
   errorText,
   type HuskSize,
@@ -192,7 +193,8 @@ export function githubAppSetupPrompt(origin: string): string {
    - Homepage URL: ${origin}
    - Callback URL: ${origin}/api/github/callback
    - Webhook: clear "Active". The server has no webhook URL. GitHub cannot reach it on the LAN, so it polls GitHub.
-   - Repository permissions: Contents: Read and write. Pull requests: Read and write. GitHub adds Metadata: Read-only.
+   - Repository permissions: Contents: Read and write. Pull requests: Read and write. Administration: Read-only. GitHub adds Metadata: Read-only.
+   - Administration: Read-only lets the server read classic branch protection and ruleset bypass lists, to check that GitHub blocks force-push and deletion of each project's base branch. The app cannot change any setting with it.
 2. Generate a client secret and a private key for the app. Do not print them, and do not commit them.
 3. Set these environment variables for the server:
    - GITHUB_APP_ID: the App ID.
@@ -331,18 +333,66 @@ function BranchRulesWarning({ project }: { project: Project }) {
       </p>
     );
   }
-  const open = [
-    !rules.forcePushBlocked && "force-push",
-    !rules.deletionBlocked && "deletion",
-  ].filter(Boolean);
+  const actions = [
+    {
+      name: "force-push",
+      blocked: rules.forcePushBlocked,
+      bypass: rules.forcePushBypass,
+    },
+    {
+      name: "deletion",
+      blocked: rules.deletionBlocked,
+      bypass: rules.deletionBypass,
+    },
+  ];
+  const open = actions.filter((action) => !action.blocked);
+  const names = open.map((action) => action.name).join(" or ");
+  const byKind = (kind: BranchBypass) =>
+    open
+      .filter((action) => action.bypass.includes(kind))
+      .map((action) => action.name)
+      .join(" and ");
+  const rulesetBypass = byKind("ruleset");
+  const classicBypass = byKind("classic");
+  const bypasses = [
+    rulesetBypass &&
+      `People or apps on its bypass list can bypass the ruleset that blocks ${rulesetBypass}. `,
+    classicBypass &&
+      `Admins can bypass the classic branch protection that blocks ${classicBypass}, because it does not include administrators. `,
+  ]
+    .filter(Boolean)
+    .join("");
+  if (!rules.fullCheck) {
+    // A failed read never makes the branch "not protected" (#295).
+    return (
+      <p className="branch-warning" role="status">
+        <strong>Base branch rules partly checked:</strong>{" "}
+        {open.length > 0
+          ? `the rules that the server read do not block ${names} on `
+          : "the rules that the server read block force-push and deletion on "}
+        {branch}, but the server could not check classic branch protection and
+        ruleset bypass lists. {bypasses}Give the GitHub App the Administration:
+        Read-only permission, as the{" "}
+        <a href={APP_SETUP_DOCS} target="_blank" rel="noreferrer">
+          app setup steps
+        </a>{" "}
+        say.
+      </p>
+    );
+  }
   if (open.length === 0) return null;
   return (
     <p className="branch-warning" role="status">
-      <strong>Base branch not protected:</strong> GitHub does not block{" "}
-      {open.join(" or ")} on {branch}. {fix}
+      <strong>Base branch not protected:</strong> GitHub does not block {names}{" "}
+      on {branch} for everyone. {bypasses}
+      {fix}
     </p>
   );
 }
+
+/** The GitHub App setup steps, which list the permissions the app needs. */
+const APP_SETUP_DOCS =
+  "https://github.com/albany-raccoon-collective/holographic-donkey/blob/main/deploy/README.md#install";
 
 /** The short form of a commit, as GitHub shows it. */
 const shortCommit = (commit: string | null) => commit?.slice(0, 7) ?? "unknown";

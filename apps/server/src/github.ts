@@ -75,14 +75,43 @@ export interface GithubApp {
     etag?: string,
   ): Promise<{ commit: string; etag: string | null } | "not-modified">;
   /**
-   * The types of the active ruleset rules on a branch, such as `deletion`
-   * and `non_fast_forward`, read with a read installation token (#43).
+   * What GitHub says about a branch's protection (#43, #295). It throws only
+   * if the active ruleset rules cannot be read.
    */
-  branchRules(
+  branchProtection(
     installationId: number,
     repo: string,
     branch: string,
-  ): Promise<string[]>;
+  ): Promise<BranchProtection>;
+}
+
+/** The rule types that block force-push and deletion of a branch. */
+export const GUARD_RULES = ["non_fast_forward", "deletion"] as const;
+
+/** Classic branch protection, from `GET .../branches/{branch}/protection`. */
+export interface ClassicProtection {
+  /** `allow_force_pushes.enabled` */
+  allowForcePushes: boolean;
+  /** `allow_deletions.enabled` */
+  allowDeletions: boolean;
+  /** `enforce_admins.enabled`: the protection applies to admins too. */
+  enforceAdmins: boolean;
+}
+
+/**
+ * A branch's protection as GitHub returns it. An `Error` value is a part
+ * that the app could not read, for example without Administration read.
+ */
+export interface BranchProtection {
+  /** The active ruleset rules on the branch, with the ID of each rule's ruleset. */
+  rules: { type: string; rulesetId: number }[];
+  /** Classic protection, or null if the branch has none. */
+  classic: ClassicProtection | null | Error;
+  /**
+   * For each ruleset with a `GUARD_RULES` rule: true if its bypass list has
+   * an actor.
+   */
+  bypass: Map<number, boolean | Error>;
 }
 
 /**
@@ -112,6 +141,9 @@ export function repoPermissions(permission: RepoAccess) {
       return { contents: "read" };
   }
 }
+
+const asError = (error: unknown) =>
+  error instanceof Error ? error : new Error(String(error));
 
 export class GithubError extends Error {
   override name = "GithubError";
@@ -203,6 +235,14 @@ export class RealGithubApp implements GithubApp {
     repo: string,
     permission: RepoAccess,
   ): Promise<{ token: string; expiresAt: Date }> {
+    return this.mint(installationId, repo, repoPermissions(permission));
+  }
+
+  private async mint(
+    installationId: number,
+    repo: string,
+    permissions: Record<string, string | undefined>,
+  ): Promise<{ token: string; expiresAt: Date }> {
     const { token: jwt } = await githubAppJwt({
       id: this.config.appId,
       privateKey: this.config.privateKey,
@@ -212,7 +252,7 @@ export class RealGithubApp implements GithubApp {
       "POST",
       `/app/installations/${installationId}/access_tokens`,
       jwt,
-      { repositories: [name], permissions: repoPermissions(permission) },
+      { repositories: [name], permissions },
     )) as { token: string; expires_at: string };
     return { token: result.token, expiresAt: new Date(result.expires_at) };
   }
@@ -252,28 +292,128 @@ export class RealGithubApp implements GithubApp {
     return { commit, etag: response.headers.get("etag") };
   }
 
-  async branchRules(
+  async branchProtection(
     installationId: number,
     repo: string,
     branch: string,
-  ): Promise<string[]> {
+  ): Promise<BranchProtection> {
     const { token } = await this.installationToken(
       installationId,
       repo,
       "read",
     );
     const ref = branch.split("/").map(encodeURIComponent).join("/");
-    const types: string[] = [];
+    const rules: BranchProtection["rules"] = [];
     for (let page = 1; page <= 10; page++) {
-      const rules = (await this.call(
+      const found = (await this.call(
         "GET",
         `/repos/${repo}/rules/branches/${ref}?per_page=100&page=${page}`,
         token,
-      )) as { type: string }[];
-      types.push(...rules.map((rule) => rule.type));
-      if (rules.length < 100) break;
+      )) as { type: string; ruleset_id: number }[];
+      rules.push(
+        ...found.map((rule) => ({
+          type: rule.type,
+          rulesetId: rule.ruleset_id,
+        })),
+      );
+      if (found.length < 100) break;
     }
-    return types;
+    const ids = [
+      ...new Set(
+        rules
+          .filter((rule) =>
+            (GUARD_RULES as readonly string[]).includes(rule.type),
+          )
+          .map((rule) => rule.rulesetId),
+      ),
+    ];
+    // Classic protection and bypass lists need Administration read (#295).
+    // Without it, GitHub refuses the token, and both stay unread.
+    let admin: string;
+    try {
+      admin = (
+        await this.mint(installationId, repo, { administration: "read" })
+      ).token;
+    } catch (error) {
+      const unread = asError(error);
+      return {
+        rules,
+        classic: unread,
+        bypass: new Map(ids.map((id) => [id, unread])),
+      };
+    }
+    const [classic, ...bypass] = await Promise.all([
+      this.classicProtection(admin, repo, ref).catch(asError),
+      ...ids.map((id) => this.rulesetBypass(admin, repo, id).catch(asError)),
+    ]);
+    return {
+      rules,
+      classic: classic ?? null,
+      bypass: new Map(ids.map((id, i) => [id, bypass[i] as boolean | Error])),
+    };
+  }
+
+  /** Classic protection of the branch `ref`, or null if it has none. */
+  private async classicProtection(
+    token: string,
+    repo: string,
+    ref: string,
+  ): Promise<ClassicProtection | null> {
+    const path = `/repos/${repo}/branches/${ref}/protection`;
+    const response = await fetch(`${this.api}${path}`, {
+      headers: this.headers(`Bearer ${token}`),
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      message?: string;
+      enforce_admins?: { enabled?: boolean };
+      allow_force_pushes?: { enabled?: boolean };
+      allow_deletions?: { enabled?: boolean };
+    };
+    // GitHub answers 404 for a missing branch too, so only this message
+    // means that the branch has no classic protection.
+    if (response.status === 404 && data.message === "Branch not protected") {
+      return null;
+    }
+    if (!response.ok) {
+      throw new GithubError(
+        `GitHub GET /repos/${repo}/branches/:branch/protection returned ${response.status}`,
+        response.status,
+      );
+    }
+    const enforceAdmins = data.enforce_admins?.enabled;
+    const allowForcePushes = data.allow_force_pushes?.enabled;
+    const allowDeletions = data.allow_deletions?.enabled;
+    if (
+      typeof enforceAdmins !== "boolean" ||
+      typeof allowForcePushes !== "boolean" ||
+      typeof allowDeletions !== "boolean"
+    ) {
+      throw new GithubError(
+        "GitHub did not return the branch protection fields.",
+      );
+    }
+    return { enforceAdmins, allowForcePushes, allowDeletions };
+  }
+
+  /** True if the ruleset's bypass list has an actor. */
+  private async rulesetBypass(
+    token: string,
+    repo: string,
+    id: number,
+  ): Promise<boolean> {
+    const ruleset = (await this.call(
+      "GET",
+      `/repos/${repo}/rulesets/${id}`,
+      token,
+    )) as { bypass_actors?: unknown[] };
+    // GitHub sends `bypass_actors` only to a caller with write access to the
+    // ruleset. Without it, the bypass list is unknown, not empty.
+    if (!Array.isArray(ruleset.bypass_actors)) {
+      throw new GithubError(
+        `GitHub did not return the bypass list of ruleset ${id}.`,
+      );
+    }
+    return ruleset.bypass_actors.length > 0;
   }
 
   async scopeUserToken(

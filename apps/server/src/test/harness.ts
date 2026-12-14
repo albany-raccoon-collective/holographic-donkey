@@ -17,6 +17,7 @@ import {
 import { randomToken, SecretBox, sha256 } from "../crypto.ts";
 import { createTestDb, type Db, prepareTestDb } from "../db.ts";
 import {
+  type BranchProtection,
   type GithubApp,
   GithubError,
   type ReachableRepo,
@@ -145,15 +146,31 @@ export class FakeGithub implements GithubApp {
   }
 
   /**
-   * Each repo's base branch rule types. Default: force-push and deletion
-   * blocked. An Error value makes the read fail, as for a 403.
+   * Each repo's base branch ruleset rules. Default: ruleset 1 blocks
+   * force-push and deletion. An Error value makes the read fail, as for a 403.
    */
-  readonly rules = new Map<string, string[] | Error>();
+  readonly rules = new Map<string, BranchProtection["rules"] | Error>();
+  /** Each repo's classic protection. Default: none. Error: not read. */
+  readonly classic = new Map<string, BranchProtection["classic"]>();
+  /** Whether each ruleset ID has a bypass actor. Default: no. Error: not read. */
+  readonly bypass = new Map<number, boolean | Error>();
 
-  async branchRules(_installationId: number, repo: string, _branch: string) {
-    const rules = this.rules.get(repo) ?? ["deletion", "non_fast_forward"];
+  async branchProtection(
+    _installationId: number,
+    repo: string,
+    _branch: string,
+  ): Promise<BranchProtection> {
+    const rules = this.rules.get(repo) ?? [
+      { type: "deletion", rulesetId: 1 },
+      { type: "non_fast_forward", rulesetId: 1 },
+    ];
     if (rules instanceof Error) throw rules;
-    return rules;
+    const ids = new Set(rules.map((rule) => rule.rulesetId));
+    return {
+      rules,
+      classic: this.classic.get(repo) ?? null,
+      bypass: new Map([...ids].map((id) => [id, this.bypass.get(id) ?? false])),
+    };
   }
 
   async revokeToken(token: string, identity: "bot" | "creator") {

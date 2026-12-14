@@ -1319,19 +1319,25 @@ describe("GitHub tokens", () => {
       status: "read",
       forcePushBlocked: true,
       deletionBlocked: true,
+      forcePushBypass: [],
+      deletionBypass: [],
+      fullCheck: true,
     });
     const id = created.body.project.id as string;
     const rules = async () =>
       (await alice.client.req("GET", `/api/projects/${id}/branch-rules`)).body
         .branchRules;
-    h.github.rules.set(REPO, ["deletion", "pull_request"]);
-    expect(await rules()).toEqual({
+    h.github.rules.set(REPO, [
+      { type: "deletion", rulesetId: 1 },
+      { type: "pull_request", rulesetId: 1 },
+    ]);
+    expect(await rules()).toMatchObject({
       status: "read",
       forcePushBlocked: false,
       deletionBlocked: true,
     });
-    h.github.rules.set(REPO, ["non_fast_forward"]);
-    expect(await rules()).toEqual({
+    h.github.rules.set(REPO, [{ type: "non_fast_forward", rulesetId: 1 }]);
+    expect(await rules()).toMatchObject({
       status: "read",
       forcePushBlocked: true,
       deletionBlocked: false,
@@ -1341,6 +1347,9 @@ describe("GitHub tokens", () => {
       status: "read",
       forcePushBlocked: false,
       deletionBlocked: false,
+      forcePushBypass: [],
+      deletionBypass: [],
+      fullCheck: true,
     });
     // A read that fails is unknown, never "unprotected".
     h.github.rules.set(REPO, new Error("GitHub GET /repos returned 403"));
@@ -1349,6 +1358,115 @@ describe("GitHub tokens", () => {
     expect(
       (await bob.client.req("GET", `/api/projects/${id}/branch-rules`)).status,
     ).toBe(404);
+  });
+
+  test("the branch check reads classic protection and ruleset bypass lists (#295)", async () => {
+    const alice = await activeUser(h, "alice");
+    await connectGithub(alice, "alice-gh");
+    const created = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+    });
+    const id = created.body.project.id as string;
+    const rules = async () =>
+      (await alice.client.req("GET", `/api/projects/${id}/branch-rules`)).body
+        .branchRules;
+    const both = [
+      { type: "deletion", rulesetId: 7 },
+      { type: "non_fast_forward", rulesetId: 7 },
+    ];
+    const classic = (enforceAdmins: boolean) => ({
+      allowForcePushes: false,
+      allowDeletions: false,
+      enforceAdmins,
+    });
+
+    // Classic protection only, with enforce_admins: blocked for everyone.
+    h.github.rules.set(REPO, []);
+    h.github.classic.set(REPO, classic(true));
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: true,
+      deletionBlocked: true,
+      forcePushBypass: [],
+      deletionBypass: [],
+      fullCheck: true,
+    });
+
+    // Classic protection without enforce_admins: admins can bypass it.
+    h.github.classic.set(REPO, {
+      ...classic(false),
+      allowDeletions: true,
+    });
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: false,
+      deletionBlocked: false,
+      forcePushBypass: ["classic"],
+      deletionBypass: [],
+      fullCheck: true,
+    });
+
+    // A ruleset with a bypass actor, and no classic protection.
+    h.github.classic.set(REPO, null);
+    h.github.rules.set(REPO, both);
+    h.github.bypass.set(7, true);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: false,
+      deletionBlocked: false,
+      forcePushBypass: ["ruleset"],
+      deletionBypass: ["ruleset"],
+      fullCheck: true,
+    });
+
+    // A ruleset with no bypass actor.
+    h.github.bypass.set(7, false);
+    expect(await rules()).toMatchObject({
+      forcePushBlocked: true,
+      deletionBlocked: true,
+      fullCheck: true,
+    });
+
+    // Both: a ruleset with a bypass actor, and classic protection. Only
+    // classic protection that applies to admins blocks for everyone.
+    h.github.bypass.set(7, true);
+    h.github.classic.set(REPO, classic(false));
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: false,
+      deletionBlocked: false,
+      forcePushBypass: ["ruleset", "classic"],
+      deletionBypass: ["ruleset", "classic"],
+      fullCheck: true,
+    });
+    h.github.classic.set(REPO, classic(true));
+    expect(await rules()).toMatchObject({
+      forcePushBlocked: true,
+      deletionBlocked: true,
+      fullCheck: true,
+    });
+
+    // 403 on classic protection and the ruleset: the ruleset-only result,
+    // with fullCheck false. A bypass that GitHub may have is not seen.
+    const forbidden = new Error("GitHub POST /access_tokens returned 403");
+    h.github.classic.set(REPO, forbidden);
+    h.github.bypass.set(7, forbidden);
+    expect(await rules()).toEqual({
+      status: "read",
+      forcePushBlocked: true,
+      deletionBlocked: true,
+      forcePushBypass: [],
+      deletionBypass: [],
+      fullCheck: false,
+    });
+    // With no ruleset rules, a 403 is not "unprotected" for sure: the
+    // result says that the full check did not run.
+    h.github.rules.set(REPO, []);
+    expect(await rules()).toMatchObject({
+      forcePushBlocked: false,
+      deletionBlocked: false,
+      fullCheck: false,
+    });
   });
 
   test("the OAuth state works one time and only for its session", async () => {

@@ -246,7 +246,8 @@ At each spawn and wake, if the total is over 1 MiB, the husk starts with no secr
 The notice gives no size and names only the project secrets; the web app tells the thread creator that their personal secrets count too.
 **Known limit:** a project owner who is also a thread member can change project secrets and watch for the notice.
 That way, they can learn the total size of the creator's personal secrets, and which personal names override project names, but never a value.
-#304 tracks the fix.
+Every thread member can read the thread creator's personal secrets through the Terminal tab, so share a thread only with people you trust with them.
+#304 is closed as won't do.
 
 Deleting a project deletes its secrets. Deleting a user deletes their personal secrets.
 

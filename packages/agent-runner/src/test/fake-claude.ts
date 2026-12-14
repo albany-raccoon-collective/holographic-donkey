@@ -7,7 +7,7 @@
 // it with `is_error`, and "crash" exits without a result. Each run appends its
 // arguments, the runner's turn log at start, and its environment to
 // $FAKE_CLAUDE_LOG.
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const resume = args.includes("--resume")
@@ -54,6 +54,26 @@ for await (const chunk of process.stdin) {
     parent_tool_use_id: null,
     session_id: sessionId,
   });
+  if (text.startsWith("gate:")) {
+    // Wait for <path>.step1 to emit two more events, then <path>.done to finish.
+    const prefix = text.slice("gate:".length);
+    while (!existsSync(`${prefix}.step1`)) await Bun.sleep(10);
+    print({ type: "system", subtype: "status", status: "step1-a" });
+    print({ type: "system", subtype: "status", status: "step1-b" });
+    while (!existsSync(`${prefix}.done`)) await Bun.sleep(10);
+  }
+  if (text.startsWith("burst:")) {
+    // burst:<count>:<bytes>:<gatePath?> prints <count> events with <bytes> padding.
+    const [, countStr, sizeStr, gate] = text.split(":");
+    if (gate) {
+      while (!existsSync(gate)) await Bun.sleep(10);
+    }
+    const count = Number(countStr);
+    const pad = "x".repeat(Number(sizeStr));
+    for (let i = 1; i <= count; i++) {
+      print({ type: "system", subtype: "status", index: i, pad });
+    }
+  }
   if (text.includes("stubborn")) process.on("SIGTERM", () => {});
   if (["hang", "stubborn", "tough"].some((word) => text.includes(word))) {
     // "tough": the child ignores SIGTERM, though this process does not. The

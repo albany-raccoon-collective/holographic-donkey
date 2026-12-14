@@ -11,9 +11,10 @@ import { join } from "node:path";
 import type { Writable } from "node:stream";
 import {
   AGENT_EVENTS_CLOSED_REASON,
-  type AgentEvent,
+  AGENT_EVENTS_DETACH_TIMEOUT_MS,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
+  type AgentRunnerOutput,
   ClaudeCodeEventSchema,
   ENV_TOTAL_MAX_BYTES,
   type EnvEntry,
@@ -21,8 +22,11 @@ import {
   isReservedEnvName,
   LineDecoder,
   RUNNER_RESTARTED_REASON,
+  type RunnerTurnEvent,
+  TURN_EVENT_BUFFER_MAX_BYTES,
   type TurnEnded,
   type TurnOutcome,
+  type TurnResume,
   type TurnStart,
 } from "@holographic-donkey/protocol";
 import {
@@ -31,7 +35,7 @@ import {
   parseAgentPath,
 } from "./agent-path.ts";
 import { parseEnvFile } from "./env-file.ts";
-import { TurnLog } from "./turn-log.ts";
+import { TurnEventStore, TurnLog } from "./turn-log.ts";
 
 /** Claude Code's flags for one turn, without `--settings`, `--model`, and `--resume`. */
 export const CLAUDE_FLAGS = [
@@ -133,6 +137,10 @@ export interface AgentRunnerOptions {
   cgroupDir?: string;
   /** How long Claude Code gets to exit after SIGTERM before SIGKILL. Default 5 s. */
   killGraceMs?: number;
+  /** How long running turns stay alive with no open `agent-events` channel. Default 5 minutes. */
+  detachTimeoutMs?: number;
+  /** Maximum bytes on disk for one turn's stored events. Default 64 MiB. */
+  eventBufferMaxBytes?: number;
   /** Diagnostics. Never gets a token or message text. */
   log?: (message: string) => void;
 }
@@ -140,11 +148,13 @@ export interface AgentRunnerOptions {
 interface RunningTurn {
   start: TurnStart;
   child: ChildProcess;
+  /** Last `turn.event` sequence number assigned for this turn (0 before the first). */
+  seq: number;
   /** The turn's own cgroup directory, when the runner has `cgroupDir`. */
   cgroup?: string;
   /** The `result` event's outcome, once Claude Code printed it. */
   result?: TurnOutcome;
-  /** Set when `turn.stop` or a closed channel ends the turn first. */
+  /** Set when `turn.stop` or a detach timeout ends the turn first. */
   ended: boolean;
   /** Set when the process never started, such as a missing executable. */
   spawnFailed?: boolean;
@@ -152,10 +162,16 @@ interface RunningTurn {
 
 /** A turn whose `envFile` read has not finished, so it has no process yet. */
 interface StartingTurn {
-  /** Set when `turn.stop` or a closed channel ends the turn first. */
+  /** Set when `turn.stop` or a detach timeout ends the turn first. */
   ended: boolean;
   /** Stops the read. The turn then does not start. */
   cancel: () => void;
+}
+
+interface ActiveChannel {
+  send: (data: Uint8Array) => void;
+  /** Turns whose live events and outcome may be emitted on this channel. */
+  liveTurns: Set<string>;
 }
 
 /** The runner's end of one `agent-events` connection. */
@@ -172,9 +188,11 @@ export interface AgentEventsConnection {
  */
 export class AgentRunner {
   private readonly log: TurnLog;
+  private readonly events: TurnEventStore;
   private readonly running = new Map<string, RunningTurn>();
   private readonly starting = new Map<string, StartingTurn>();
-  private send?: (data: Uint8Array) => void;
+  private channel?: ActiveChannel;
+  private detachTimer?: ReturnType<typeof setTimeout>;
   private readonly diag: (message: string) => void;
 
   constructor(private readonly options: AgentRunnerOptions) {
@@ -188,6 +206,12 @@ export class AgentRunner {
         outcome: { status: "failed", reason: RUNNER_RESTARTED_REASON },
       });
     }
+    this.events = new TurnEventStore(
+      options.stateDir,
+      options.eventBufferMaxBytes ?? TURN_EVENT_BUFFER_MAX_BYTES,
+    );
+    // Remove event files left by turns that were already acked before a crash.
+    this.events.prune(new Set(this.log.unacked.keys()));
   }
 
   /** Turn IDs whose Claude Code process is running. */
@@ -196,13 +220,15 @@ export class AgentRunner {
   }
 
   /**
-   * Serves a new `agent-events` connection. It replaces any earlier one. The
-   * runner first resends every unacked `turn.ended`, oldest first.
+   * Serves a new `agent-events` connection. It replaces any earlier one and
+   * cancels any detach timeout. Replay waits for `turn.resume`.
    */
   attach(send: (data: Uint8Array) => void): AgentEventsConnection {
-    this.send = send;
+    clearTimeout(this.detachTimer);
+    this.detachTimer = undefined;
+    const ch: ActiveChannel = { send, liveTurns: new Set() };
+    this.channel = ch;
     const lines = new LineDecoder();
-    for (const ended of this.log.unacked.values()) this.emit(ended);
     return {
       receive: (data) => {
         for (const line of lines.push(data)) {
@@ -215,21 +241,13 @@ export class AgentRunner {
             );
             continue;
           }
-          this.receive(message);
+          this.receive(ch, message);
         }
       },
       closed: () => {
-        if (this.send !== send) return;
-        this.send = undefined;
-        for (const turnId of [
-          ...this.starting.keys(),
-          ...this.running.keys(),
-        ]) {
-          this.stop(turnId, {
-            status: "failed",
-            reason: AGENT_EVENTS_CLOSED_REASON,
-          });
-        }
+        if (this.channel !== ch) return;
+        this.channel = undefined;
+        if (this.hasActiveTurns()) this.startDetachTimer();
       },
     };
   }
@@ -239,6 +257,8 @@ export class AgentRunner {
    * starting turn, for a runner shutdown. The turns fail on the next start.
    */
   async shutdown(): Promise<void> {
+    clearTimeout(this.detachTimer);
+    this.detachTimer = undefined;
     for (const turn of this.starting.values()) {
       turn.ended = true;
       turn.cancel();
@@ -263,39 +283,124 @@ export class AgentRunner {
         this.signal(group, "SIGKILL");
       }
     }
+    this.events.close();
     this.log.close();
   }
 
-  private receive(message: AgentRunnerInput): void {
+  private hasActiveTurns(): boolean {
+    for (const turn of this.starting.values()) if (!turn.ended) return true;
+    for (const turn of this.running.values()) if (!turn.ended) return true;
+    return false;
+  }
+
+  private startDetachTimer(): void {
+    clearTimeout(this.detachTimer);
+    const timeoutMs =
+      this.options.detachTimeoutMs ?? AGENT_EVENTS_DETACH_TIMEOUT_MS;
+    this.detachTimer = setTimeout(() => {
+      this.detachTimer = undefined;
+      if (this.channel) return;
+      for (const turnId of [...this.starting.keys(), ...this.running.keys()]) {
+        this.stop(turnId, {
+          status: "failed",
+          reason: AGENT_EVENTS_CLOSED_REASON,
+        });
+      }
+    }, timeoutMs);
+    this.detachTimer.unref?.();
+  }
+
+  private receive(ch: ActiveChannel, message: AgentRunnerInput): void {
     switch (message.type) {
+      case "turn.resume":
+        this.onResume(ch, message);
+        return;
       case "turn.start": {
         const ended = this.log.unacked.get(message.turnId);
         if (ended) {
-          this.emit(ended);
+          this.emitTo(ch, ended);
           return;
         }
         // A running turn, or an ended and acked one, starts nothing.
         if (this.log.started.has(message.turnId)) return;
-        this.start(message);
+        this.start(ch, message);
         return;
       }
       case "turn.stop":
         if (
           this.running.has(message.turnId) ||
           this.starting.has(message.turnId)
-        )
+        ) {
+          ch.liveTurns.add(message.turnId);
           this.stop(message.turnId, message.outcome);
+        }
         return;
       case "turn.ack":
         this.log.saveAcked(message.turnId);
+        this.events.delete(message.turnId);
         return;
     }
   }
 
-  private start(start: TurnStart): void {
+  private onResume(ch: ActiveChannel, message: TurnResume): void {
+    const cursors = new Map(
+      message.turns.map((cursor) => [cursor.turnId, cursor.afterSeq]),
+    );
+    // Stop any running or starting turn that the control plane ended while away.
+    // Its outcome is sent once in the unacked loop below.
+    for (const turnId of [...this.starting.keys(), ...this.running.keys()]) {
+      if (!cursors.has(turnId)) {
+        this.stop(turnId, {
+          status: "failed",
+          reason: AGENT_EVENTS_CLOSED_REASON,
+        });
+      }
+    }
+    for (const [turnId, afterSeq] of cursors) {
+      const isActive = this.running.has(turnId) || this.starting.has(turnId);
+      const ended = this.log.unacked.get(turnId);
+      if (!isActive && !ended) continue;
+      if (afterSeq === 0) {
+        const started = this.log.startedInfo.get(turnId);
+        if (started) this.emitTo(ch, started);
+      }
+      const { events, lastSeq } = this.events.readAfter(turnId, afterSeq);
+      let expected = afterSeq + 1;
+      for (const item of events) {
+        if (item.seq > expected) {
+          this.emitTo(ch, {
+            type: "turn.dropped",
+            turnId,
+            dropped: item.seq - expected,
+            afterSeq: expected - 1,
+            throughSeq: item.seq - 1,
+          });
+        }
+        this.emitTo(ch, item);
+        expected = item.seq + 1;
+      }
+      if (lastSeq >= expected) {
+        this.emitTo(ch, {
+          type: "turn.dropped",
+          turnId,
+          dropped: lastSeq - expected + 1,
+          afterSeq: expected - 1,
+          throughSeq: lastSeq,
+        });
+      }
+      if (ended) this.emitTo(ch, ended);
+      else ch.liveTurns.add(turnId);
+    }
+    for (const [turnId, ended] of this.log.unacked) {
+      if (!cursors.has(turnId)) this.emitTo(ch, ended);
+    }
+  }
+
+  private start(ch: ActiveChannel, start: TurnStart): void {
     // The ID reaches the disk before the process starts.
-    this.log.saveStarted(start.turnId);
-    this.emit({
+    this.log.saveStarted(start.turnId, start.threadId, start.senderUserId);
+    ch.liveTurns.add(start.turnId);
+    this.emitTo(ch, {
       type: "turn.started",
       turnId: start.turnId,
       threadId: start.threadId,
@@ -402,7 +507,7 @@ export class AgentRunner {
       });
       return;
     }
-    const turn: RunningTurn = { start, child, cgroup, ended: false };
+    const turn: RunningTurn = { start, child, seq: 0, cgroup, ended: false };
     this.running.set(start.turnId, turn);
     if (entries) {
       const pipe = child.stdio[3] as Writable;
@@ -636,11 +741,18 @@ export class AgentRunner {
       );
       return;
     }
-    this.emit({
+    const turnEvent: RunnerTurnEvent = {
       type: "turn.event",
       turnId: turn.start.turnId,
+      seq: ++turn.seq,
       event: event.data,
-    });
+    };
+    // The event reaches the disk before it is sent, so a disconnect or
+    // runner restart cannot lose it (up to eventBufferMaxBytes).
+    this.events.append(turnEvent);
+    if (this.channel?.liveTurns.has(turn.start.turnId)) {
+      this.emitTo(this.channel, turnEvent);
+    }
     if (event.data.type !== "result") return;
     const result = event.data as {
       is_error: boolean;
@@ -755,12 +867,20 @@ export class AgentRunner {
     const ended: TurnEnded = { type: "turn.ended", turnId, outcome };
     // The outcome reaches the disk before `turn.ended` is sent.
     this.log.saveEnded(ended);
-    this.emit(ended);
+    if (this.channel?.liveTurns.has(turnId)) {
+      this.emitTo(this.channel, ended);
+    }
+    this.channel?.liveTurns.delete(turnId);
+    if (!this.hasActiveTurns()) {
+      clearTimeout(this.detachTimer);
+      this.detachTimer = undefined;
+    }
   }
 
-  private emit(message: AgentEvent): void {
+  private emitTo(ch: ActiveChannel, message: AgentRunnerOutput): void {
+    if (this.channel !== ch) return;
     try {
-      this.send?.(encodeLine(message));
+      ch.send(encodeLine(message));
     } catch {
       // The connection is closing; `closed()` follows.
     }

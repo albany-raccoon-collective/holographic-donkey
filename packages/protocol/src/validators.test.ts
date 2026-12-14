@@ -2,9 +2,13 @@ import { describe, expect, test } from "bun:test";
 import type { z } from "zod";
 import {
   AgentRunnerInputSchema,
+  AgentRunnerOutputSchema,
+  RunnerTurnEventSchema,
   TurnAckSchema,
+  TurnDroppedSchema,
   TurnEndedSchema,
   TurnEventSchema,
+  TurnResumeSchema,
   TurnStartedSchema,
   TurnStartSchema,
   TurnStopSchema,
@@ -699,6 +703,12 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     },
   ],
   [
+    "turn.resume",
+    TurnResumeSchema,
+    { type: "turn.resume", turns: [{ turnId: "turn-1", afterSeq: 2 }] },
+    { type: "turn.resume", turns: [{ turnId: "turn-1", afterSeq: -1 }] },
+  ],
+  [
     "turn.stop",
     TurnStopSchema,
     { type: "turn.stop", turnId: "turn-1", outcome: { status: "cancelled" } },
@@ -727,9 +737,59 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     {
       type: "turn.event",
       turnId: "turn-1",
+      seq: 1,
       event: { type: "future_event", x: 1 },
     },
     { type: "turn.event", turnId: "turn-1", event: { type: "assistant" } },
+  ],
+  [
+    "runner turn.event",
+    RunnerTurnEventSchema,
+    {
+      type: "turn.event",
+      turnId: "turn-1",
+      seq: 1,
+      event: { type: "future_event", x: 1 },
+    },
+    {
+      type: "turn.event",
+      turnId: "turn-1",
+      event: { type: "future_event", x: 1 },
+    },
+  ],
+  [
+    "turn.dropped",
+    TurnDroppedSchema,
+    {
+      type: "turn.dropped",
+      turnId: "turn-1",
+      dropped: 3,
+      afterSeq: 2,
+      throughSeq: 5,
+    },
+    {
+      type: "turn.dropped",
+      turnId: "turn-1",
+      dropped: 0,
+      afterSeq: 2,
+      throughSeq: 2,
+    },
+  ],
+  [
+    "runner output",
+    AgentRunnerOutputSchema,
+    {
+      type: "turn.dropped",
+      turnId: "turn-1",
+      dropped: 1,
+      afterSeq: 0,
+      throughSeq: 1,
+    },
+    {
+      type: "turn.event",
+      turnId: "turn-1",
+      event: { type: "future_event", x: 1 },
+    },
   ],
   [
     "turn.ended",

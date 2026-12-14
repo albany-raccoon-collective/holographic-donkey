@@ -100,7 +100,7 @@ type Thread = {
   } | null;
   activeTurnId: string | null;
   restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
-  notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111) or null
+  notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111), "turn-events-dropped" (#305), or null
   createdAt: string; updatedAt: string;
 };
 ```

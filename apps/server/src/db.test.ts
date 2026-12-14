@@ -122,3 +122,102 @@ test("harness restart keeps the same schema and data, and close drops it", async
     await check.close();
   }
 });
+
+test("close() with concurrent FK writes and an active transaction does not deadlock (#314)", async () => {
+  const db = await createTestDb();
+  let schema = "";
+  try {
+    schema = await currentSchema(db);
+    await db.query(
+      "INSERT INTO users (id, username, display_name, password_hash) VALUES ($1, $2, $3, $4)",
+      ["user-1", "alice", "Alice", "hash"],
+    );
+    await db.query(
+      "INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity) VALUES ($1, $2, $3, $4, $5::text::jsonb, $6)",
+      [
+        "proj-1",
+        "user-1",
+        "org/repo",
+        "main",
+        JSON.stringify({ cpu: 1, memoryMib: 1024, diskGib: 10 }),
+        "bot",
+      ],
+    );
+    await db.query(
+      "INSERT INTO threads (id, project_id, creator_user_id, title) VALUES ($1, $2, $3, $4)",
+      ["thread-1", "proj-1", "user-1", "Test thread"],
+    );
+    await db.query("INSERT INTO hosts (id, token_hash) VALUES ($1, $2)", [
+      "host-1",
+      "hash-1",
+    ]);
+
+    // Hold a lock on turn_events before touching its FK parent threads, then
+    // insert into turn_events after close() begins. If DROP SCHEMA runs before
+    // the pool closes, it locks threads first and deadlocks (40P01) on turn_events.
+    const txReady = Promise.withResolvers<void>();
+    const closeStarted = Promise.withResolvers<void>();
+    const txOutcome = db
+      .transaction(async (tx) => {
+        await tx.query("SELECT count(*) FROM turn_events");
+        txReady.resolve();
+        await closeStarted.promise;
+        await Bun.sleep(25);
+        await tx.query(
+          "INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb) RETURNING seq",
+          ["thread-1", "turn-tx", JSON.stringify({ type: "note" })],
+        );
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+
+    await txReady.promise;
+
+    const writes: Promise<unknown>[] = [];
+    for (let i = 0; i < 16; i++) {
+      writes.push(
+        db
+          .query(
+            "INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb) RETURNING seq",
+            ["thread-1", `turn-${i}`, JSON.stringify({ type: "note", i })],
+          )
+          .catch((error: unknown) => error),
+      );
+      writes.push(
+        db
+          .query(
+            "INSERT INTO templates (id, project_id, host_id, state) VALUES ($1, $2, $3, 'ready')",
+            [`tpl-${i}`, "proj-1", "host-1"],
+          )
+          .catch((error: unknown) => error),
+      );
+    }
+
+    // Yield one tick so queued writes enter the pool before close() runs.
+    await Bun.sleep(0);
+    const closing = db.close();
+    closeStarted.resolve();
+    await closing;
+
+    expect(await txOutcome).toBeUndefined();
+    const outcomes = await Promise.all(writes);
+    for (const outcome of outcomes) {
+      if (outcome instanceof Error) {
+        const errno = (outcome as { errno?: string }).errno;
+        expect(errno).not.toBe("40P01");
+        expect(outcome.message).not.toMatch(/deadlock/i);
+      }
+    }
+  } finally {
+    await db.close();
+  }
+
+  const check = await createTestDb();
+  try {
+    expect(await schemaExists(check, schema)).toBe(false);
+  } finally {
+    await check.close();
+  }
+});

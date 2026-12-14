@@ -75,6 +75,31 @@ function guardedDb(raw: Db, onClose: () => Promise<void>): Db {
   };
 }
 
+async function dropPostgresSchema(
+  serverUrl: string,
+  schema: string,
+): Promise<void> {
+  // Close the test pool before calling this, then drop from a separate admin
+  // connection so DROP SCHEMA ... CASCADE cannot deadlock with in-flight
+  // queries on the test pool (#314). Terminate any lingering non-idle backend
+  // tagged with this schema first so no abandoned transaction holds table locks.
+  const admin = new SQL(serverUrl, { max: 1 });
+  try {
+    await admin.unsafe(
+      `SELECT pg_terminate_backend(pid, 5000)
+       FROM pg_stat_activity
+       WHERE datname = current_database()
+         AND pid <> pg_backend_pid()
+         AND application_name = $1
+         AND state IS DISTINCT FROM 'idle'`,
+      [schema],
+    );
+    await admin.unsafe(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+  } finally {
+    await admin.close();
+  }
+}
+
 /**
  * A database for tests: one shared PGlite with a schema per test by default,
  * or with `HD_TEST_DATABASE_URL` set, a schema per test in that Postgres
@@ -85,23 +110,25 @@ export async function createTestDb(): Promise<Db> {
   const serverUrl = process.env.HD_TEST_DATABASE_URL;
   if (serverUrl) {
     const raw = wrapPostgres(
-      new SQL(serverUrl, { connection: { search_path: schema } }),
+      new SQL(serverUrl, {
+        connection: { search_path: schema, application_name: schema },
+      }),
     );
+    const cleanup = async () => {
+      try {
+        await raw.close();
+      } finally {
+        await dropPostgresSchema(serverUrl, schema);
+      }
+    };
     try {
       await raw.exec(`CREATE SCHEMA ${schema}`);
       await migrate(raw);
     } catch (error) {
-      await raw.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
-      await raw.close().catch(() => {});
+      await cleanup().catch(() => {});
       throw error;
     }
-    return guardedDb(raw, async () => {
-      try {
-        await raw.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-      } finally {
-        await raw.close();
-      }
-    });
+    return guardedDb(raw, cleanup);
   }
 
   // PGlite has one connection, so `search_path` is shared across the instance.
@@ -109,38 +136,28 @@ export async function createTestDb(): Promise<Db> {
   const useShared = !pgliteInUse;
   if (useShared) pgliteInUse = true;
   let pg: PGlite | undefined;
+  const cleanup = async () => {
+    try {
+      if (!pg) return;
+      if (useShared) {
+        await pg.exec(
+          `DROP SCHEMA IF EXISTS ${schema} CASCADE; SET search_path TO ''`,
+        );
+      } else {
+        await pg.close();
+      }
+    } finally {
+      if (useShared) pgliteInUse = false;
+    }
+  };
   try {
     pg = useShared ? await sharedPglite() : await startPglite();
     await pg.exec(`CREATE SCHEMA ${schema}; SET search_path TO ${schema}`);
     const raw = wrapPglite(pg);
     await migrate(raw);
-    const activePg = pg;
-    return guardedDb(raw, async () => {
-      try {
-        if (useShared) {
-          await activePg.exec(
-            `DROP SCHEMA IF EXISTS ${schema} CASCADE; SET search_path TO ''`,
-          );
-        } else {
-          await activePg.close();
-        }
-      } finally {
-        if (useShared) pgliteInUse = false;
-      }
-    });
+    return guardedDb(raw, cleanup);
   } catch (error) {
-    if (pg) {
-      if (useShared) {
-        await pg
-          .exec(
-            `DROP SCHEMA IF EXISTS ${schema} CASCADE; SET search_path TO ''`,
-          )
-          .catch(() => {});
-      } else {
-        await pg.close().catch(() => {});
-      }
-    }
-    if (useShared) pgliteInUse = false;
+    await cleanup().catch(() => {});
     throw error;
   }
 }

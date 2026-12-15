@@ -127,7 +127,9 @@ There is no separate command.
 - It stops the VM and keeps it as the template, named `tpl-<8 hex of a hash of the project ID>-<12 hex of the commit>-s<secretsVersion>`, with `limits.cpu=1` and `limits.memory=256MiB`.
   The template keeps the project ID in `user.hd.template-project` and the base VM's `volatile.uuid` in `user.hd.base-uuid`.
 - The stop is graceful (`incus stop --timeout 60`), so the template has a clean journal (#317).
-  If the guest does not shut down in 60 s, the host agent logs it, runs `sync` in the guest with a 30 s timeout, and stops the VM with `incus stop --force`.
+  If the graceful stop fails, such as when the guest does not shut down in 60 s, the host agent logs it.
+  Then, if the VM is stopped already, the save goes on.
+  If the VM still runs, the host agent runs `sync` in the guest with a 30 s timeout, and stops the VM with `incus stop --force`.
 - Only after the save, it deletes the project's older templates.
   A delete waits until no spawn copies the template, and a spawn that starts during the delete fails with `no-template`.
 - A failed build deletes its VM and saves no template.

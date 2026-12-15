@@ -48,6 +48,8 @@ const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
 const BOOT_TIMEOUT_MS = 120_000;
 /** How long `saveTemplate` waits for a graceful stop before it forces one (#317). */
 const SAVE_STOP_TIMEOUT_S = 60;
+/** How long a forced stop waits for `sync` in the guest. */
+const SYNC_TIMEOUT_MS = 30_000;
 /** Drops the guest's page cache and compacts its memory, so the guest can report it free (#156). */
 const RECLAIM_SCRIPT =
   "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory";
@@ -511,8 +513,16 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     const timeout = String(SAVE_STOP_TIMEOUT_S);
     await this.run(["stop", "--timeout", timeout, "--", name]).catch(
       async (error) => {
+        // A guest that shut down just after the timeout is stopped cleanly,
+        // and `incus stop --force` refuses a stopped VM.
+        if ((await this.instance(name))?.status === "Stopped") {
+          this.log(
+            `the graceful stop of build VM ${name} failed, but the VM is stopped: ${errorMessage(error)}`,
+          );
+          return;
+        }
         this.log(
-          `build VM ${name} did not stop in ${timeout} s, so the host agent forces the stop: ${errorMessage(error)}`,
+          `the graceful stop of build VM ${name} failed (timeout ${timeout} s), so the host agent forces the stop: ${errorMessage(error)}`,
         );
         await this.forceStop(name);
       },
@@ -626,7 +636,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
   private async forceStop(name: string): Promise<void> {
     await collect(
       [this.incus, ...this.execArgs(name, ["sync"], { user: "root" })],
-      { timeoutMs: 30_000 },
+      { timeoutMs: SYNC_TIMEOUT_MS },
     );
     await this.run(["stop", "--force", "--", name]);
   }

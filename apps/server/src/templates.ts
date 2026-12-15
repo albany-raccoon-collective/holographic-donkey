@@ -147,8 +147,22 @@ export class Templates {
 
   /** A new project: build its template on each connected host. */
   async projectCreated(projectId: string): Promise<void> {
-    for (const hostId of this.deps.hub.connectedHostIds()) {
-      await this.build(projectId, hostId);
+    const hosts = this.deps.hub.connectedHostIds();
+    if (hosts.length === 0) return;
+    const project = await one(
+      this.deps.db,
+      "SELECT * FROM projects WHERE id = $1 AND deleted_at IS NULL",
+      [projectId],
+    );
+    if (!project) return;
+    // One read for all hosts. If it fails, each build reads the head again
+    // and records the failure.
+    const commit = await this.head(project).then(
+      (head) => head.commit,
+      () => undefined,
+    );
+    for (const hostId of hosts) {
+      await this.build(projectId, hostId, commit);
     }
   }
 
@@ -503,7 +517,11 @@ export class Templates {
   }
 
   private async finished(templateId: string, result: JobResult): Promise<void> {
-    const ready = result.ok && result.output.kind === "build-template";
+    const built =
+      result.ok && result.output.kind === "build-template"
+        ? result.output.template
+        : null;
+    const ready = built !== null;
     // The host's text can hold a value, so the row holds it masked (#299).
     let error: string | undefined;
     if (!result.ok) {
@@ -527,9 +545,7 @@ export class Templates {
         [
           templateId,
           ready ? "ready" : "failed",
-          result.ok && result.output.kind === "build-template"
-            ? result.output.template
-            : null,
+          built,
           result.ok
             ? ready
               ? null

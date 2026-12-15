@@ -166,6 +166,29 @@ describe("template builds", () => {
     });
   });
 
+  test("a new project reads the base branch head once for all connected hosts", async () => {
+    const alice = await owner();
+    const one = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const two = await connectHost(h, "host-2", {
+      host: { autoComplete: false },
+    });
+    h.github.headCalls.length = 0;
+    h.github.heads.set(REPO, NEW_HEAD);
+    const projectId = await project(alice);
+    await until(
+      () => builds(one.agent).length === 1 && builds(two.agent).length === 1,
+    );
+    expect(h.github.headCalls).toHaveLength(1);
+    for (const agent of [one.agent, two.agent]) {
+      expect(await job(builds(agent)[0] as string)).toMatchObject({
+        project: { id: projectId },
+        baseCommit: NEW_HEAD,
+      });
+    }
+  });
+
   test("a build that ends while a spawn reads the templates starts no second build", async () => {
     const alice = await owner();
     const host = await connectHost(h, "host-1", {

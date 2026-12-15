@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { RealGithubApp } from "./github.ts";
 
@@ -12,6 +12,9 @@ const { privateKey } = generateKeyPairSync("rsa", {
 });
 
 let adminGranted = true;
+let mints = 0;
+let readLifetimeMs = 3_600_000;
+const revoked = new Set<string>();
 let classic: { status: number; body: unknown } = { status: 200, body: {} };
 let rulesets: Record<string, unknown> = {};
 const asked: string[] = [];
@@ -30,9 +33,19 @@ const server = Bun.serve({
         return Response.json({ message: "permissions" }, { status: 403 });
       }
       return Response.json({
-        token: permissions.administration ? "admin-token" : "read-token",
-        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        token: permissions.administration
+          ? "admin-token"
+          : `read-token-${++mints}`,
+        expires_at: new Date(
+          Date.now() +
+            (permissions.administration ? 3_600_000 : readLifetimeMs),
+        ).toISOString(),
       });
+    }
+    if (pathname === "/repos/o/r/commits/main") {
+      return revoked.has(token ?? "")
+        ? Response.json({ message: "Bad credentials" }, { status: 401 })
+        : new Response("a".repeat(40), { headers: { etag: '"head"' } });
     }
     if (pathname === "/repos/o/r/rules/branches/main") {
       return Response.json([
@@ -72,18 +85,23 @@ const server = Bun.serve({
 });
 afterAll(() => server.stop(true));
 
-const app = new RealGithubApp({
-  appId: "1",
-  slug: "hd-test",
-  clientId: "unused",
-  clientSecret: "test-secret-not-real",
-  privateKey,
-  apiUrl: `http://localhost:${server.port}`,
-});
+const makeApp = () =>
+  new RealGithubApp({
+    appId: "1",
+    slug: "hd-test",
+    clientId: "unused",
+    clientSecret: "test-secret-not-real",
+    privateKey,
+    apiUrl: `http://localhost:${server.port}`,
+  });
+const app = makeApp();
 const read = () => app.branchProtection(1, "o/r", "main");
 
 beforeEach(() => {
   adminGranted = true;
+  mints = 0;
+  readLifetimeMs = 3_600_000;
+  revoked.clear();
   asked.length = 0;
   classic = {
     status: 200,
@@ -163,4 +181,44 @@ test("a 403 on classic protection or a ruleset keeps the other reads", async () 
       [6, false],
     ]),
   );
+});
+
+describe("branchHead installation token", () => {
+  test("keeps the read token until 5 minutes before it expires, then gets a new one", async () => {
+    const fresh = makeApp();
+    // 6 minutes left: the token is reused.
+    readLifetimeMs = 6 * 60_000;
+    await fresh.branchHead(1, "o/r", "main");
+    await fresh.branchHead(1, "o/r", "main", '"head"');
+    expect(mints).toBe(1);
+    // 4 minutes left: each call gets a new token.
+    const near = makeApp();
+    readLifetimeMs = 4 * 60_000;
+    await near.branchHead(1, "o/r", "main");
+    await near.branchHead(1, "o/r", "main");
+    expect(mints).toBe(3);
+  });
+
+  test("gets a new token once after a 401 and then reads the branch", async () => {
+    const fresh = makeApp();
+    await fresh.branchHead(1, "o/r", "main");
+    revoked.add("Bearer read-token-1");
+    expect(await fresh.branchHead(1, "o/r", "main")).toEqual({
+      commit: "a".repeat(40),
+      etag: '"head"',
+    });
+    expect(mints).toBe(2);
+    // The new token is kept.
+    await fresh.branchHead(1, "o/r", "main");
+    expect(mints).toBe(2);
+  });
+
+  test("a 401 on the new token too is an error, not a loop", async () => {
+    const fresh = makeApp();
+    revoked.add("Bearer read-token-1").add("Bearer read-token-2");
+    await expect(fresh.branchHead(1, "o/r", "main")).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(mints).toBe(2);
+  });
 });

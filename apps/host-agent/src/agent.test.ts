@@ -44,6 +44,7 @@ import {
   NO_TERMINAL_REASON,
   TERMINAL_DOWN_REASON,
   TERMINAL_STALLED_REASON,
+  TOO_MANY_CHANNELS_REASON,
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import { JobFailure, spawnProcess } from "./driver.ts";
@@ -2930,6 +2931,134 @@ test("a terminal that ends after a long pause for back pressure closes with a re
   expect(failed.got.reason).toBe(
     "The terminal ended: tmux exited with code 1.",
   );
+});
+
+test("every channel close reason fits in a WebSocket close reason of 123 bytes", async () => {
+  // The control plane makes husk IDs from UUIDs. The reasons that hold a husk
+  // ID are longer for the longest ID the protocol allows (128 characters).
+  const id = "123e4567-e89b-12d3-a456-426614174000";
+  const port = 65535;
+  let checkExit = 3;
+  let failStart = false;
+  const driver = new FakeDriver({
+    exec: (_huskId, command) => ({
+      exitCode: command.join(" ").includes("hd-terminal.service")
+        ? checkExit
+        : 0,
+      stdout: "",
+      stderr: "",
+    }),
+    open: (huskId, command) => {
+      if (failStart) throw new Error("spawn EMFILE");
+      return new FakeProcess(huskId, command);
+    },
+  });
+  const openTerminalOk = driver.openTerminal.bind(driver);
+  driver.openTerminal = (...args) => {
+    if (failStart) throw new Error("spawn ENOENT");
+    return openTerminalOk(...args);
+  };
+  const { cp, wire } = await setup({ driver });
+  await cp.sendJob("chocolate", { ...spawn, huskId: id });
+  const open = (kind: "agent-events" | "portal") =>
+    kind === "portal"
+      ? cp.openStream("chocolate", { kind, huskId: id, port })
+      : cp.openStream("chocolate", { kind, huskId: id });
+
+  // A terminal in a husk without the unit, and with a server that is down.
+  openTerminal(cp, id);
+  await settle();
+  checkExit = 4;
+  openTerminal(cp, id);
+  await settle();
+  // Processes that do not start.
+  failStart = true;
+  checkExit = 0;
+  openTerminal(cp, id);
+  open("portal");
+  await settle();
+  failStart = false;
+  // Terminals that end, with and without a long pause for back pressure.
+  openTerminal(cp, id);
+  openTerminal(cp, id);
+  await settle();
+  const [stalled, ended] = driver.terminals;
+  if (!stalled || !ended) throw new Error("no terminals");
+  stalled.lastPauseMs = 30_000;
+  stalled.end(1);
+  ended.end(255);
+  // A portal where nothing listens, one that the server closes, and a runner
+  // that exits.
+  for (const [kind, code] of [
+    ["portal", 2],
+    ["portal", 0],
+    ["agent-events", 0],
+  ] as const) {
+    open(kind);
+    await settle();
+    (driver.processes.at(-1) as FakeProcess).end(code);
+  }
+  await settle();
+  // A reused channel ID, and a channel over the limit of 64.
+  const first = open("agent-events");
+  await settle();
+  wire.hostEnd.onFrame?.(
+    JSON.stringify({
+      type: "stream.open",
+      channelId: first.channelId,
+      huskId: id,
+      kind: "agent-events",
+    }),
+  );
+  for (let i = 0; i < 65; i++) open("agent-events");
+  await settle();
+  // A paused husk, and a delete.
+  await cp.sendJob("chocolate", { kind: "pause", huskId: id });
+  open("agent-events");
+  await settle();
+  await cp.sendJob("chocolate", { kind: "wake", huskId: id });
+  open("portal");
+  await settle();
+  await cp.sendJob("chocolate", { kind: "delete", huskId: id });
+  await settle();
+
+  const reasons = wire.state.framesFromHost.flatMap((frame) => {
+    if (typeof frame !== "string") return [];
+    const message = JSON.parse(frame) as { type: string; reason?: string };
+    return message.type === "stream.close" && message.reason !== undefined
+      ? [message.reason]
+      : [];
+  });
+  // The scenarios above reached each reason in the host agent.
+  expect(new Set(reasons)).toEqual(
+    new Set([
+      NO_TERMINAL_REASON,
+      TERMINAL_DOWN_REASON,
+      `could not start a process in husk ${id}`,
+      TERMINAL_STALLED_REASON,
+      "The terminal ended: tmux exited with code 255.",
+      `Nothing listens on port ${port} in husk ${id}.`,
+      `The server on port ${port} in husk ${id} closed the connection.`,
+      "The agent runner closed the connection.",
+      `channel ID ${first.channelId} was already used on this connection`,
+      TOO_MANY_CHANNELS_REASON,
+      HUSK_PAUSED_REASON,
+      `husk ${id} is not running`,
+      HUSK_DELETED_CHANNEL_REASON,
+    ]),
+  );
+  // The stop and failed-wake reasons need a backup or a failed write, so
+  // the tests of those jobs reach them; the lengths are checked here.
+  const sizes = [
+    ...reasons,
+    HUSK_STOPPED_REASON,
+    HUSK_WAKE_FAILED_CHANNEL_REASON,
+  ].map((reason) => ({
+    reason,
+    bytes: new TextEncoder().encode(reason).length,
+  }));
+  expect(sizes.filter(({ bytes }) => bytes > 123)).toEqual([]);
+  expect(wire.invalid).toEqual([]);
 });
 
 test("terminal output over the credit window arrives in order and complete, and the host agent never sends past its credit", async () => {

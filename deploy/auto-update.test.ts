@@ -1187,7 +1187,10 @@ test("a failed run pushes the status after the rollback and its restore, with th
   controlState();
   const r = sh(
     `rollback_containers() { call "rollback $1 $2"; echo rollback >>"$state_dir/pushed"; }
+# The timer is on until the failed run turns it off.
 auto_unit_dir=${dir}/units
+mkdir -p "$auto_unit_dir"; : >"$auto_unit_dir/hd-auto-update.timer"
+auto_update_off() { call "off $*"; rm -f "$auto_unit_dir/hd-auto-update.timer"; }
 main auto-update run`,
     { FAIL_HEALTH: "1", DUMP_MADE: "1" },
     true,
@@ -1235,10 +1238,56 @@ main auto-update on --approvers 42`,
   expect(last()).toMatchObject({ on: true, failed: null });
 
   // off pushes too. On a second machine, nothing is pushed.
+  // The real auto_update_off, with the units in the test dir.
   const count = pushed().length;
-  expect(sh("main auto-update off", {}, true).code).toBe(0);
+  const off = sh(
+    `. ${lib}; auto_unit_dir=${dir}/units; systemctl() { :; }
+push_status() { jq -c . "$1" >>"$state_dir/pushed"; }
+main auto-update off`,
+    {},
+    true,
+  );
+  expect(off.code).toBe(0);
   expect(pushed()).toHaveLength(count + 1);
+  expect(last()).toMatchObject({ on: false });
   writeFileSync(join(dir, "setup-state"), "set ROLE=host\n");
   sh("main auto-update off", {}, true);
   expect(pushed()).toHaveLength(count + 1);
+});
+
+test("a successful manual update clears the failure and pushes the status, and a failed one does not", () => {
+  const update = (role: string, fail = false) => {
+    writeFileSync(join(dir, "setup-state"), `set ROLE=${role}\n`);
+    writeFileSync(
+      join(dir, "auto-update.failed"),
+      "2026-12-15 03:51:31 UTC The update failed.\n",
+    );
+    rmSync(join(dir, "pushed"), { force: true });
+    return sh(
+      `ensure_base_vm() { :; }
+incus() {
+  if [[ $* == *installed-commit* ]]; then echo ${OLD}; fi
+  if [[ $* == *install.sh* && -n "${fail ? "1" : ""}" ]]; then return 1; fi
+  return 0
+}
+main update`,
+      {},
+      true,
+    );
+  };
+
+  expect(update("control").code).toBe(0);
+  expect(read("auto-update.failed")).toBe("");
+  expect(pushed()).toEqual([
+    expect.objectContaining({ on: false, failed: null }),
+  ]);
+
+  // A failed manual update keeps the failure and pushes nothing.
+  expect(update("control", true).code).not.toBe(0);
+  expect(read("auto-update.failed")).toContain("The update failed.");
+  expect(pushed()).toEqual([]);
+
+  // A second machine has no Admin page to tell.
+  expect(update("host").code).toBe(0);
+  expect(pushed()).toEqual([]);
 });

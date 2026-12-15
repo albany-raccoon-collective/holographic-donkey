@@ -1316,7 +1316,9 @@ test("templates.prune deletes every template of each named project, and only tho
   expect(driver.templates.size).toBe(5);
 
   // A project missing from the list keeps its templates. A repeated ID and
-  // a project with no template on this host change nothing.
+  // a project with no template on this host change nothing. The prune lists
+  // the instances one time for all the projects (#247).
+  const lists = driver.calls.get("listTemplates") ?? 0;
   cp.pruneTemplates("chocolate", [
     GONE_1,
     GONE_2,
@@ -1326,6 +1328,7 @@ test("templates.prune deletes every template of each named project, and only tho
   await until(() => driver.templates.size === 2);
   expect([...driver.templates.keys()].sort()).toEqual(["tpl-1", "tpl-4"]);
   expect(driver.calls.get("deleteTemplate:tpl-0")).toBe(1);
+  expect(driver.calls.get("listTemplates")).toBe(lists + 1);
 
   // A second prune of the same projects is safe and deletes nothing more.
   cp.pruneTemplates("chocolate", [GONE_1, GONE_2]);
@@ -1341,35 +1344,39 @@ test("templates.prune logs a failed delete or list and deletes the other templat
       }
     },
   });
-  // The first list of GONE_2 fails.
+  // The first list fails.
   let listFails = true;
-  const list = driver.projectTemplates.bind(driver);
-  driver.projectTemplates = async (projectId) => {
-    if (projectId === GONE_2 && listFails) {
+  const list = driver.listTemplates.bind(driver);
+  driver.listTemplates = async () => {
+    if (listFails) {
       listFails = false;
       throw new Error("incus is not answering");
     }
-    return list(projectId);
+    return list();
   };
-  // GONE_2 comes before GONE_1 in the prune, so a failed list must not stop
-  // the deletes of the next project.
-  templatesOf(driver, [GONE_1, GONE_1, GONE_2]);
+  // tpl-0 comes first, so a failed delete must not stop the next deletes.
+  templatesOf(driver, [GONE_1, GONE_1, GONE_2, LIVE]);
   const log: string[] = [];
   const { cp } = await setup({ driver, log: (line) => log.push(line) });
   cp.pruneTemplates("chocolate", [GONE_2, GONE_1]);
-  await until(() => driver.templates.size === 2);
-  expect([...driver.templates.keys()].sort()).toEqual(["tpl-0", "tpl-2"]);
-  expect(log).toContain(
-    `templates.prune: cannot list the templates of deleted project ${GONE_2}: incus is not answering`,
+  await until(() =>
+    log.includes(
+      "templates.prune: cannot list the templates: incus is not answering",
+    ),
   );
+  expect(driver.templates.size).toBe(4);
+
+  // The host agent still runs, and the next prune tries again.
+  cp.pruneTemplates("chocolate", [GONE_2, GONE_1]);
+  await until(() => driver.templates.size === 2);
+  expect([...driver.templates.keys()].sort()).toEqual(["tpl-0", "tpl-3"]);
   expect(log).toContain(
     `templates.prune: cannot delete template tpl-0 of deleted project ${GONE_1}: the disk is busy`,
   );
 
-  // The next prune tries again, and the list of GONE_2 works now.
-  cp.pruneTemplates("chocolate", [GONE_2, GONE_1]);
-  await until(() => !driver.templates.has("tpl-2"));
-  expect(driver.calls.get("deleteTemplate:tpl-0")).toBe(2);
+  // The next prune tries the failed delete again.
+  cp.pruneTemplates("chocolate", [GONE_1]);
+  await until(() => driver.calls.get("deleteTemplate:tpl-0") === 2);
 });
 
 test("templates.prune waits for a running build, then deletes the template that the build saved", async () => {

@@ -222,8 +222,11 @@ test("a saved template gets 256 MiB, 1 CPU, its project, and the base VM's UUID"
   expect(lines).toContain(
     `--project p config set -- ${name} limits.cpu=1 limits.memory=256MiB user.hd.template-project=project-1 user.hd.base-uuid=uuid-new`,
   );
-  // A husk copied from a template is not one of the project's templates.
-  expect(await driver.projectTemplates("project-1")).toEqual(["tpl-a"]);
+  // A husk copied from a template is not a template.
+  expect(await driver.listTemplates()).toEqual([
+    { name: "tpl-a", projectId: "project-1" },
+    { name: "tpl-b", projectId: "project-2" },
+  ]);
 });
 
 test("a template delete waits for a copy that runs", async () => {
@@ -338,7 +341,7 @@ esac
       .catch((e) => e);
     expect(error.message).toContain("step failed");
     expect(await driver.templateState(failed)).toBe("stale");
-    expect(await driver.projectTemplates("project-1")).toEqual([]);
+    expect(await driver.listTemplates()).toEqual([]);
     writeFileSync(log, "");
     await driver.removeBuilds();
     expect(readFileSync(log, "utf8")).toContain(`delete -f -- ${failed}`);

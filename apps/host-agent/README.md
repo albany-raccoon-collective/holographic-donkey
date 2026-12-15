@@ -137,6 +137,8 @@ There is no separate command.
   A build VM that a host agent restart left is deleted at the next build.
 - On `templates.prune` (#209), the host agent deletes every template of each named project, and no other template.
   It never deletes a template because its project is missing from the list.
+  It lists the instances one time and keeps the templates of the named projects (#247).
+  If the list fails, the host agent logs it and deletes nothing; the next `templates.prune` tries again.
   The prune runs under the build lock, so a build of a project that was deleted during the build saves its template first, and the prune then deletes it.
   A delete waits until no spawn copies the template.
   A failed delete is logged and does not stop the other deletes; the next `templates.prune` tries again.

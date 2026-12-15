@@ -549,16 +549,14 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     await this.run(["config", "unset", "--", template, BUILD_ID_KEY]);
   }
 
-  async projectTemplates(projectId: string): Promise<string[]> {
+  async listTemplates(): Promise<{ name: string; projectId: string }[]> {
     // A husk copied from a template keeps the template's keys, so skip husks.
-    return (await this.instances())
-      .filter(
-        ({ config }) =>
-          config[TEMPLATE_PROJECT_KEY] === projectId &&
-          !config[HUSK_ID_KEY] &&
-          !config[BUILD_ID_KEY],
-      )
-      .map(({ name }) => name);
+    return (await this.instances()).flatMap(({ name, config }) => {
+      const projectId = config[TEMPLATE_PROJECT_KEY];
+      return projectId && !config[HUSK_ID_KEY] && !config[BUILD_ID_KEY]
+        ? [{ name, projectId }]
+        : [];
+    });
   }
 
   async deleteTemplate(template: string): Promise<void> {

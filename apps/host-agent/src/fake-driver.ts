@@ -270,10 +270,12 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
     this.templates.set(template, made);
   }
 
-  async projectTemplates(projectId: string): Promise<string[]> {
-    return [...this.templates]
-      .filter(([, made]) => made.projectId === projectId)
-      .map(([name]) => name);
+  async listTemplates(): Promise<{ name: string; projectId: string }[]> {
+    this.calls.set("listTemplates", (this.calls.get("listTemplates") ?? 0) + 1);
+    return [...this.templates].map(([name, made]) => ({
+      name,
+      projectId: made.projectId,
+    }));
   }
 
   async deleteTemplate(template: string): Promise<void> {

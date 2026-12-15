@@ -93,8 +93,8 @@ export interface TemplateDriver {
     template: string,
     made: TemplateOrigin,
   ): Promise<void>;
-  /** The names of the project's templates on this host. */
-  projectTemplates(projectId: string): Promise<string[]>;
+  /** Every template on this host, with the project that made it, from one instance list. */
+  listTemplates(): Promise<{ name: string; projectId: string }[]>;
   /** Deletes a template once no spawn copies it. A spawn that starts later fails with `no-template`. */
   deleteTemplate(template: string): Promise<void>;
 }
@@ -203,8 +203,8 @@ export async function buildProjectTemplate(
   log(`saved template ${template}`);
 
   // Only after the save, so a spawn always finds a template of the project.
-  for (const old of await driver.projectTemplates(job.project.id)) {
-    if (old === template) continue;
+  for (const { name: old, projectId } of await driver.listTemplates()) {
+    if (projectId !== job.project.id || old === template) continue;
     try {
       await driver.deleteTemplate(old);
       log(`deleted older template ${old}`);
@@ -217,36 +217,36 @@ export async function buildProjectTemplate(
 
 /**
  * Deletes the templates of the deleted projects that `templates.prune`
- * names (#209), and no other template. A delete waits until no spawn copies
- * the template. A failure is logged and does not stop the other deletes; the
- * next `templates.prune` tries again. Returns how many templates it deleted.
+ * names (#209), and no other template. It lists the instances one time
+ * (#247). A delete waits until no spawn copies the template. A failure is
+ * logged and does not stop the other deletes; the next `templates.prune`
+ * tries again. Returns how many templates it deleted.
  */
 export async function pruneTemplates(
   driver: TemplateDriver,
   deletedProjectIds: string[],
   log: (message: string) => void,
 ): Promise<number> {
+  const deletedProjects = new Set(deletedProjectIds);
+  if (deletedProjects.size === 0) return 0;
+  let templates: { name: string; projectId: string }[];
+  try {
+    templates = await driver.listTemplates();
+  } catch (error) {
+    log(`cannot list the templates: ${errorMessage(error)}`);
+    return 0;
+  }
   let deleted = 0;
-  for (const projectId of new Set(deletedProjectIds)) {
-    let templates: string[];
+  for (const { name: template, projectId } of templates) {
+    if (!deletedProjects.has(projectId)) continue;
     try {
-      templates = await driver.projectTemplates(projectId);
+      await driver.deleteTemplate(template);
+      deleted++;
+      log(`deleted template ${template} of deleted project ${projectId}`);
     } catch (error) {
       log(
-        `cannot list the templates of deleted project ${projectId}: ${errorMessage(error)}`,
+        `cannot delete template ${template} of deleted project ${projectId}: ${errorMessage(error)}`,
       );
-      continue;
-    }
-    for (const template of templates) {
-      try {
-        await driver.deleteTemplate(template);
-        deleted++;
-        log(`deleted template ${template} of deleted project ${projectId}`);
-      } catch (error) {
-        log(
-          `cannot delete template ${template} of deleted project ${projectId}: ${errorMessage(error)}`,
-        );
-      }
     }
   }
   return deleted;

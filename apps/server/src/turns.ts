@@ -897,6 +897,8 @@ export class Turns {
     this.intervals.clear();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    // End each open wait for runner.accepts, so its sendStart finishes.
+    for (const entry of this.channels.values()) entry.reported();
     for (const timer of this.startTimers.values()) clearTimeout(timer);
     this.startTimers.clear();
   }
@@ -1731,7 +1733,10 @@ export class Turns {
   /**
    * Asks the runner to stop a turn. If the channel is closed, the runner
    * cannot hear it, so the turn ends here; a later `turn.ended` is acked
-   * and ignored.
+   * and ignored. A turn in `unsent` ends here too, and the runner still
+   * gets `turn.stop`: a resent `turn.start` can be for a turn that the
+   * runner already runs, and the runner ignores a stop for a turn it does
+   * not run.
    */
   private async stop(
     threadId: string,
@@ -1739,10 +1744,9 @@ export class Turns {
     turnId: string,
     outcome: Extract<TurnOutcome, { status: "failed" | "cancelled" }>,
   ): Promise<void> {
-    if (
-      this.unsent.delete(turnId) ||
-      !this.write(huskId, { type: "turn.stop", turnId, outcome })
-    ) {
+    const unsent = this.unsent.delete(turnId);
+    const written = this.write(huskId, { type: "turn.stop", turnId, outcome });
+    if (unsent || !written) {
       await this.end(threadId, turnId, outcome);
       this.kick(threadId);
     }

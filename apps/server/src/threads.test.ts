@@ -961,6 +961,43 @@ describe("efforts", () => {
     ]);
   });
 
+  test("a cancel during the resend wait stops a turn that the runner already runs", async () => {
+    const { alice, threadId } = await sharedThread();
+    const { host, sent, gate, release, channels } = await recordingHost({
+      autoComplete: false,
+    });
+    const reply = await send(alice, threadId, { effort: "high" });
+    const turnId = reply.body.turn.id as string;
+    await until(
+      async () => (await turns(alice, threadId))[0]?.startedAt !== null,
+    );
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    expect(runner.running.has(turnId)).toBe(true);
+    // As after a server restart before the server stored turn.started: the
+    // server resends turn.start for a turn that the runner already runs.
+    await h.db.query("UPDATE turns SET started_at = NULL WHERE id = $1", [
+      turnId,
+    ]);
+    gate.hold = true;
+    channels[0]?.close("dropped");
+    await until(
+      () => sent.filter((line) => line.type === "runner.hello").length === 2,
+      4000,
+    );
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    expect((await turns(alice, threadId))[0].status).toBe("cancelled");
+    release();
+    await until(() => !runner.running.has(turnId));
+    expect(runner.starts.get(turnId)).toBe(1);
+    expect(
+      sent.some((line) => line.type === "turn.stop" && line.turnId === turnId),
+    ).toBe(true);
+  });
+
   test("a cancel during the wait for the report on a resent turn.start sends no turn.start", async () => {
     const { alice, threadId, turnId, host, sent, starts, release } =
       await resentTurn({}, true);

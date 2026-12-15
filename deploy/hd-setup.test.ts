@@ -417,6 +417,45 @@ test("ensure_host_agent stops when HD_HUSK_TEMPLATE is missing or is not a VM na
   }
 });
 
+test("update writes HD_BASE_VM before it changes a container, and a failed write stops it before any push", () => {
+  const update = (base: string) =>
+    bash(`
+. ${hdSetup}
+calls=${dir}/calls
+backup_limit_mib='' commit='' branch=main deploy=${dir}/deploy
+id() { echo 0; }
+setting() { echo control; }
+take_lock() { :; }
+repo_settings() { :; }
+rebuild_template() { echo "rebuild_template $*" >>"$calls"; }
+incus() {
+  echo "incus $*" >>"$calls"
+  if [[ $* == *installed-commit ]]; then echo ${"a".repeat(40)}; fi
+}
+ensure_base_vm() { echo ensure_base_vm >>"$calls"; ${base}; }
+cmd_update
+`);
+  const calls = () =>
+    readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
+
+  expect(update(":").code).toBe(0);
+  let c = calls();
+  expect(c[0]).toBe("ensure_base_vm");
+  expect(c.filter((l) => l === "ensure_base_vm")).toHaveLength(1);
+  expect(c[2]).toContain("file push");
+  expect(c[2]).toContain("hd-control/");
+  const host = c.findIndex((l) => l.includes("hd-host/"));
+  expect(host).toBeGreaterThan(0);
+  expect(c[host + 1]).toEndWith("install.sh host origin/main");
+
+  rmSync(join(dir, "calls"));
+  const r = update("die 'bad template'");
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("bad template");
+  c = calls();
+  expect(c).toEqual(["ensure_base_vm"]);
+});
+
 test("ensure_backup_limit stops when hd-host cannot write host-agent.env", () => {
   const r = backupLimit("250");
   expect(r.code).toBe(1);

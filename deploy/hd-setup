@@ -1240,13 +1240,15 @@ cmd_update() {
   repo_settings
   commit=${commit:-origin/$branch}
   local name old new
+  # Before any change, so a bad HD_HUSK_TEMPLATE stops the update with no
+  # container updated. install.sh host restarts the host agent, so it reads
+  # the new value.
+  ensure_base_vm
   for name in hd-control hd-host; do
     [[ $name == hd-control && $role != control ]] && continue
     step "Update $name"
     old=$(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)
     incus file push --project hd -r "$deploy" "$name/opt/holographic-donkey/" >/dev/null
-    # install.sh restarts the host agent, so it reads the new value.
-    if [[ $name == hd-host ]]; then ensure_base_vm; fi
     incus exec --project hd "$name" -- env HD_BRANCH="$branch" \
       /opt/holographic-donkey/deploy/install.sh "${name#hd-}" "$commit"
     new=$(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)

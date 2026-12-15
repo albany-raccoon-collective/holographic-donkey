@@ -680,7 +680,7 @@ export function createFakeApi({
       waiting: "cap",
     },
   );
-  // The fake has no hosts, so this turn waits for room until it is cancelled.
+  // The fake has no host with room, so this turn waits until it is cancelled.
   seedThread("thread-8", "Find the flaky test", 3 * MIN, null);
   seedTurn(
     "turn-8",
@@ -1033,7 +1033,7 @@ export function createFakeApi({
       (t) => t.threadId === thread.id && t.status === "queued",
     );
     if (!next) return;
-    // The fake has no hosts, so a turn that waits for room keeps waiting.
+    // The fake has no host with room, so a turn that waits for room keeps waiting.
     if (next.waiting === "room") return;
     const sender = userOf(next.senderUserId);
     const cap = sender.maxConcurrentTurns ?? DEFAULT_MAX_CONCURRENT_TURNS;
@@ -1723,6 +1723,36 @@ export function createFakeApi({
       }
       return json(204, null);
     },
+    admin,
+  );
+  // The hosts: one connected but full, so a turn that waits for room keeps
+  // waiting, and one that is disconnected and never sent a report.
+  const fakeHosts = [
+    {
+      id: "chocolate",
+      connected: true,
+      connectedSince: iso(Date.now() - 2 * DAY),
+      capacity: {
+        cpus: { total: 16, free: 0 },
+        memoryMiB: { total: 63488, free: 2048 },
+        diskGiB: { total: 500, free: 312 },
+        gpus: [{ id: "0000:06:00.0", model: "RTX 4090", free: false }],
+      },
+      husks: 7,
+    },
+    {
+      id: "vanilla",
+      connected: false,
+      connectedSince: null,
+      capacity: null,
+      husks: 0,
+    },
+  ];
+  route(
+    "GET",
+    "/api/admin/hosts",
+    active,
+    () => json(200, { hosts: fakeHosts }),
     admin,
   );
   route(

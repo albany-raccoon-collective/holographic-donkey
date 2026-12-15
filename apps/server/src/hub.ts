@@ -81,6 +81,8 @@ interface Connection {
   hostId: string;
   transport: Transport;
   registered: boolean;
+  /** When the host registered on this connection, as `now()`. */
+  registeredAt?: number;
   capacity?: Capacity;
   /** Open channels on this connection. */
   channels: Map<number, StreamChannel>;
@@ -209,6 +211,13 @@ export class HostHub {
 
   capacity(hostId: string): Capacity | undefined {
     return this.connections.get(hostId)?.capacity;
+  }
+
+  /** When the host registered on its open connection, or undefined if it is not connected. */
+  connectedSince(hostId: string): Date | undefined {
+    // A connection is in the map only after it registers.
+    const at = this.connections.get(hostId)?.registeredAt;
+    return at === undefined ? undefined : new Date(at);
   }
 
   /** Opens an `agent-events` channel to a husk. Throws if the host is not connected. */
@@ -436,6 +445,7 @@ export class HostHub {
     // Accept before any await, so no other message to a registered host,
     // such as `templates.prune`, goes before `register.accepted`.
     connection.registered = true;
+    connection.registeredAt = this.now();
     this.send(connection, {
       type: "register.accepted",
       heartbeatIntervalMs: this.heartbeatMs,

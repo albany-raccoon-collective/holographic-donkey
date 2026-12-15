@@ -1,9 +1,9 @@
 import { type FormEvent, useState } from "react";
-import { type AdminUser, api, type InviteInfo } from "../api.ts";
+import { type AdminUser, api, type HostInfo, type InviteInfo } from "../api.ts";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
 /**
- * Admin: users and invite links. Every admin route needs recent
+ * Admin: hosts, users, and invite links. Every admin route needs recent
  * authentication, so loading this page can show the reauth prompt.
  */
 export function AdminPage({ currentUserId }: { currentUserId: string }) {
@@ -13,6 +13,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
         Promise.all([
           api.get<{ users: AdminUser[] }>("/api/admin/users"),
           api.get<{ invites: InviteInfo[] }>("/api/admin/invites"),
+          api.get<{ hosts: HostInfo[] }>("/api/admin/hosts"),
         ]),
       ),
     [],
@@ -26,6 +27,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
   const action = useAction();
   const users = data.data?.[0].users ?? [];
   const invites = data.data?.[1].invites ?? [];
+  const hosts = data.data?.[2].hosts ?? [];
   const nameOf = (id: string | null) =>
     users.find((user) => user.id === id)?.username ?? "unknown";
 
@@ -148,6 +150,52 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
         </table>
       </section>
       <section className="panel">
+        <h2>Hosts</h2>
+        <p className="muted small">
+          Connected is the live state of each host agent's connection. Free
+          shows the host's last capacity report.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Host</th>
+              <th>Connection</th>
+              <th>CPUs free</th>
+              <th>Memory free</th>
+              <th>Disk free</th>
+              <th>GPUs free</th>
+              <th className="num">Husks</th>
+            </tr>
+          </thead>
+          <tbody>
+            {hosts.map((host) => (
+              <tr key={host.id}>
+                <td className="mono">{host.id}</td>
+                <td>
+                  {host.connected ? (
+                    <>
+                      <span className="badge running">Connected</span>{" "}
+                      <span className="muted small">
+                        since {formatTime(host.connectedSince)}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="badge">Disconnected</span>
+                  )}
+                </td>
+                <CapacityCells capacity={host.capacity} />
+                <td className="num">{host.husks}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {data.data && hosts.length === 0 && (
+          <p className="muted">
+            No hosts yet. Add one with <code>hd host add</code>.
+          </p>
+        )}
+      </section>
+      <section className="panel">
         <h2>Users</h2>
         <p className="muted small">
           Max running turns is how many turns a user can have running at one
@@ -210,6 +258,35 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
           </tbody>
         </table>
       </section>
+    </>
+  );
+}
+
+/** The cells of a host's last capacity report, as free of total. */
+function CapacityCells({ capacity }: { capacity: HostInfo["capacity"] }) {
+  if (!capacity) {
+    return (
+      <td colSpan={4} className="muted">
+        No report yet
+      </td>
+    );
+  }
+  const gib = (mib: number) => Math.round((mib / 1024) * 10) / 10;
+  const { cpus, memoryMiB, diskGiB, gpus } = capacity;
+  return (
+    <>
+      <td>
+        {cpus.free} of {cpus.total}
+      </td>
+      <td>
+        {gib(memoryMiB.free)} of {gib(memoryMiB.total)} GiB
+      </td>
+      <td>
+        {diskGiB.free} of {diskGiB.total} GiB
+      </td>
+      <td>
+        {gpus.filter((gpu) => gpu.free).length} of {gpus.length}
+      </td>
     </>
   );
 }

@@ -1,4 +1,5 @@
 import {
+  type Capacity,
   ENV_VALUE_MAX_BYTES,
   type HuskSize,
   type ModelChoice,
@@ -188,6 +189,17 @@ export type AdminUser = User & {
   /** How many turns the user can run at one time. Null: the server default. */
   maxConcurrentTurns: number | null;
   createdAt: string;
+};
+/** A host agent, as `GET /api/admin/hosts` returns it. */
+export type HostInfo = {
+  id: string;
+  /** Whether the host agent is connected now, from the live connection. */
+  connected: boolean;
+  connectedSince: string | null;
+  /** The host's last capacity report. Null: it never sent one. */
+  capacity: Capacity | null;
+  /** How many husks are placed on the host and not deleted or failed. */
+  husks: number;
 };
 export type InviteInfo = {
   id: string;

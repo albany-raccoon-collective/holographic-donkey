@@ -1,0 +1,102 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import {
+  activeUser,
+  addHost,
+  connectHost,
+  type Harness,
+  reauth,
+  startServer,
+  until,
+} from "./test/harness.ts";
+
+let h: Harness;
+beforeEach(async () => {
+  h = await startServer();
+});
+afterEach(() => h.close());
+
+type HostView = {
+  id: string;
+  connected: boolean;
+  connectedSince: string | null;
+  capacity: { cpus: { total: number; free: number } } | null;
+  husks: number;
+};
+
+test("an admin sees each host, whether it is connected now, and its last capacity (#60)", async () => {
+  const admin = await activeUser(h, "admin", { admin: true });
+  await reauth(h, admin);
+  await addHost(h, "host-idle");
+  const registeredAt = new Date(h.clock.t).toISOString();
+  const { agent } = await connectHost(h, "host-live", {
+    host: {
+      capacity: {
+        cpus: { total: 8, free: 5 },
+        memoryMiB: { total: 16384, free: 8192 },
+        diskGiB: { total: 100, free: 60 },
+        gpus: [],
+      },
+    },
+  });
+  await until(() => h.app.services.hub.capacity("host-live") !== undefined);
+  // One live husk, one deleted husk, and one failed husk on host-live.
+  await h.db.query(
+    `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity)
+     VALUES ('p', $1, 'o/r', 'main', '{}'::jsonb, 'creator')`,
+    [admin.id],
+  );
+  for (const [n, state] of [
+    ["1", "running"],
+    ["2", "deleted"],
+    ["3", "failed"],
+  ]) {
+    await h.db.query(
+      "INSERT INTO threads (id, project_id, creator_user_id, title) VALUES ($1, 'p', $2, 't')",
+      [`thread-${n}`, admin.id],
+    );
+    await h.db.query(
+      "INSERT INTO husks (id, thread_id, host_id, state) VALUES ($1, $2, 'host-live', $3)",
+      [`husk-${n}`, `thread-${n}`, state],
+    );
+  }
+  const hosts = async () => {
+    const reply = await admin.client.req("GET", "/api/admin/hosts");
+    expect(reply.status).toBe(200);
+    return reply.body.hosts as HostView[];
+  };
+
+  expect(await hosts()).toEqual([
+    {
+      id: "host-idle",
+      connected: false,
+      connectedSince: null,
+      capacity: null,
+      husks: 0,
+    },
+    {
+      id: "host-live",
+      connected: true,
+      connectedSince: registeredAt,
+      capacity: expect.objectContaining({ cpus: { total: 8, free: 5 } }),
+      husks: 1,
+    },
+  ]);
+
+  // After the connection closes, the host is disconnected and keeps its last capacity.
+  agent.disconnect();
+  await until(() => !h.app.services.hub.isConnected("host-live"));
+  const live = (await hosts()).find((host) => host.id === "host-live");
+  expect(live).toMatchObject({
+    connected: false,
+    connectedSince: null,
+    capacity: { cpus: { total: 8, free: 5 } },
+  });
+});
+
+test("a user who is not an admin gets 403 forbidden from GET /api/admin/hosts", async () => {
+  const bob = await activeUser(h, "bob");
+  await reauth(h, bob);
+  const reply = await bob.client.req("GET", "/api/admin/hosts");
+  expect(reply.status).toBe(403);
+  expect(reply.body.error.code).toBe("forbidden");
+});

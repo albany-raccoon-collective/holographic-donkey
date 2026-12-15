@@ -70,6 +70,7 @@ function turn(id: string, change: Partial<ApiTurn> = {}): ApiTurn {
     senderUserId: alice.id,
     text: "hello",
     model: null,
+    effort: null,
     status: "completed",
     reason: null,
     waiting: null,
@@ -705,6 +706,112 @@ describe("model menu", () => {
       (e) => e.textContent,
     );
     expect(models).toEqual(["Opus", "Claude Code default"]);
+  });
+});
+
+describe("effort menu", () => {
+  const messages = "POST /api/threads/thread-1/messages";
+  type Sent = { turnId: string; model?: unknown; effort?: unknown };
+  const sentBodies = () => net.sent(messages).map((c) => c.body as Sent);
+  const menu = (page: Element, label: string) => {
+    const select = page.querySelector<HTMLSelectElement>(
+      `select[aria-label="${label}"]`,
+    );
+    if (!select) throw new Error(`no ${label} menu`);
+    return select;
+  };
+  const choose = (select: HTMLSelectElement, value: string) =>
+    step(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  async function type(page: Element, text: string) {
+    const box = page.querySelector("textarea");
+    if (!box) throw new Error("no reply box");
+    await step(() => typeInto(box, text));
+  }
+  async function clickSend(page: Element) {
+    net.answer(messages, { status: 202, body: { turn: turn("x") } });
+    await step(() => button(page, "Send").click());
+    await settle();
+  }
+  async function open(defaultEffort: string | null) {
+    net.answer("GET /api/me/default-model", {
+      status: 200,
+      body: { defaultModel: "sonnet" },
+    });
+    net.answer("GET /api/me/default-effort", {
+      status: 200,
+      body: { defaultEffort },
+    });
+    const opened = await openThread();
+    await settle();
+    return opened;
+  }
+
+  test("starts at the user's default, lists every effort, and sends it", async () => {
+    const { page } = await open("high");
+    const effort = menu(page, "Effort");
+    expect(effort.value).toBe("high");
+    expect([...effort.options].map((o) => o.textContent)).toEqual([
+      "Claude Code default",
+      "Low",
+      "Medium",
+      "High",
+      "Extra high",
+      "Max",
+    ]);
+    await type(page, "Fix the bug");
+    await clickSend(page);
+    expect(sentBodies().map((b) => [b.model, b.effort])).toEqual([
+      ["sonnet", "high"],
+    ]);
+  });
+
+  test("sends the chosen effort once, apart from the model, then goes back to the default", async () => {
+    const { page } = await open(null);
+    // Choose after typing, so a stale send callback would send the old effort.
+    await type(page, "Plan the refactor");
+    await choose(menu(page, "Effort"), "max");
+    await clickSend(page);
+    expect(menu(page, "Effort").value).toBe("");
+    await type(page, "Next step");
+    await clickSend(page);
+    // A null default sends an explicit null: Claude Code's own default.
+    expect(sentBodies().map((b) => [b.model, b.effort])).toEqual([
+      ["sonnet", "max"],
+      ["sonnet", null],
+    ]);
+  });
+
+  test("a different effort after a failed send gets a new turnId", async () => {
+    const { page } = await open("low");
+    net.answer(messages, new TypeError("Failed to fetch"));
+    await type(page, "Fix the bug");
+    await step(() => button(page, "Send").click());
+    await settle();
+    expect(menu(page, "Effort").value).toBe("low");
+    await choose(menu(page, "Effort"), "xhigh");
+    await clickSend(page);
+    const [first, second] = sentBodies();
+    expect([first?.effort, second?.effort]).toEqual(["low", "xhigh"]);
+    expect(second?.turnId).not.toBe(first?.turnId);
+  });
+
+  test("if the default fails to load, the menu shows Your default and sends no effort", async () => {
+    net.answer("GET /api/me/default-effort", {
+      status: 500,
+      body: { error: { code: "internal", message: "Database down." } },
+    });
+    const { page } = await openThread();
+    await settle();
+    expect(menu(page, "Effort").selectedOptions[0]?.textContent).toBe(
+      "Your default",
+    );
+    expect(page.textContent).toContain("Could not load your default effort");
+    await type(page, "Fix the bug");
+    await clickSend(page);
+    expect(sentBodies()[0]).not.toHaveProperty("effort");
   });
 });
 

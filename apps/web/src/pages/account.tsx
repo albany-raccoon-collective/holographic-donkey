@@ -2,12 +2,14 @@ import { type FormEvent, useState } from "react";
 import {
   type AnthropicCredential,
   api,
+  type Effort,
   type ModelChoice,
   type SessionInfo,
   type Thread,
   type Usage,
 } from "../api.ts";
 import {
+  EffortSelect,
   ErrorText,
   Field,
   formatTime,
@@ -20,8 +22,8 @@ import {
 import { SecretsEditor } from "./secrets.tsx";
 
 /**
- * Settings › Account: Anthropic credential, default model, personal secrets, usage,
- * sessions, and password.
+ * Settings › Account: Anthropic credential, default model and effort, personal
+ * secrets, usage, sessions, and password.
  */
 export function AccountPage({ onLoggedOut }: { onLoggedOut: () => void }) {
   return (
@@ -29,6 +31,7 @@ export function AccountPage({ onLoggedOut }: { onLoggedOut: () => void }) {
       <h1>Account</h1>
       <CredentialPanel />
       <DefaultModelPanel />
+      <DefaultEffortPanel />
       <section className="panel">
         <h2>Secrets</h2>
         <SecretsEditor
@@ -166,6 +169,38 @@ function DefaultModelPanel() {
           value={current.data.defaultModel}
           disabled={action.busy}
           onChange={(model) => model !== undefined && change(model)}
+        />
+      )}
+    </section>
+  );
+}
+
+function DefaultEffortPanel() {
+  const current = useLoad(
+    () => api.get<{ defaultEffort: Effort | null }>("/api/me/default-effort"),
+    [],
+  );
+  const action = useAction();
+  const change = (defaultEffort: Effort | null) =>
+    action.run(async () => {
+      await api.put("/api/me/default-effort", { defaultEffort });
+      current.reload();
+    });
+  return (
+    <section className="panel">
+      <h2>Default effort</h2>
+      <p className="muted">
+        The effort menu next to the message box starts at this effort. A higher
+        effort thinks longer and uses more tokens. Claude Code default is Claude
+        Code's own choice. Turns already queued keep their effort.
+      </p>
+      <ErrorText error={current.error ?? action.error} />
+      {current.data && (
+        <EffortSelect
+          label="Default effort"
+          value={current.data.defaultEffort}
+          disabled={action.busy}
+          onChange={(effort) => effort !== undefined && change(effort)}
         />
       )}
     </section>

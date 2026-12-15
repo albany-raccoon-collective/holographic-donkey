@@ -223,15 +223,21 @@ export class FakeHostAgent {
   readonly templatePrunes: string[][] = [];
   private transport?: Transport;
   private readonly running = new Map<string, JobMessage>();
+  /** Running jobs whose `finish` has started, such as a spawn that waits for its token. */
+  private readonly finishing = new Set<string>();
   private readonly results = new Map<string, JobResult>();
   private readonly unacked = new Set<string>();
   private readonly channels = new Channels(
     () => this.transport,
     (channelId) => this.terminalSizes.delete(channelId),
   );
+  /** Unanswered token requests, sent again after each `register.accepted`. */
   private readonly tokenRequests = new Map<
     string,
-    (response: TokenResponse["response"]) => void
+    {
+      message: TokenRequest;
+      resolve: (response: TokenResponse["response"]) => void;
+    }
   >();
   private readonly envRequests = new Map<
     string,
@@ -289,9 +295,12 @@ export class FakeHostAgent {
     this.channels.get(channelId)?.close(reason);
   }
 
-  /** Finishes every running job. Only needed with `autoComplete: false`. */
+  /**
+   * Finishes every running job. Only needed with `autoComplete: false`.
+   * A `spawn` still waits for its clone token, so await its result.
+   */
   completeJobs(): void {
-    for (const jobId of [...this.running.keys()]) this.finish(jobId);
+    for (const jobId of [...this.running.keys()]) void this.finish(jobId);
   }
 
   /** What `apiKeyHelper` in `huskId` would ask for. */
@@ -335,10 +344,16 @@ export class FakeHostAgent {
     request: TokenRequest["request"],
   ): Promise<TokenResponse["response"]> {
     const requestId = `token-${this.nextRequestId++}`;
+    const message: TokenRequest = {
+      type: "token.request",
+      requestId,
+      huskId,
+      request,
+    };
     const response = new Promise<TokenResponse["response"]>((resolve) =>
-      this.tokenRequests.set(requestId, resolve),
+      this.tokenRequests.set(requestId, { message, resolve }),
     );
-    this.send({ type: "token.request", requestId, huskId, request });
+    this.send(message);
     return response;
   }
 
@@ -354,6 +369,9 @@ export class FakeHostAgent {
       case "register.accepted":
         this.sendCapacity();
         for (const jobId of this.unacked) this.sendResult(jobId);
+        for (const pending of this.tokenRequests.values()) {
+          this.send(pending.message);
+        }
         this.registered?.(message);
         return;
       case "register.rejected":
@@ -370,7 +388,7 @@ export class FakeHostAgent {
         this.openStream(message);
         return;
       case "token.response":
-        this.tokenRequests.get(message.requestId)?.(message.response);
+        this.tokenRequests.get(message.requestId)?.resolve(message.response);
         this.tokenRequests.delete(message.requestId);
         return;
       case "env.response": {
@@ -403,15 +421,19 @@ export class FakeHostAgent {
     this.running.set(jobId, message);
     this.runs.set(jobId, (this.runs.get(jobId) ?? 0) + 1);
     if (this.options.autoComplete ?? true) {
-      queueMicrotask(() => this.finish(jobId));
+      queueMicrotask(() => void this.finish(jobId));
     }
   }
 
-  private finish(jobId: string): void {
+  private async finish(jobId: string): Promise<void> {
     const message = this.running.get(jobId);
-    if (!message) return;
+    if (!message || this.finishing.has(jobId)) return;
+    // The job stays running while it waits, so a repeated job ID does not run it again.
+    this.finishing.add(jobId);
+    const result = await this.run(message.job);
+    this.finishing.delete(jobId);
     this.running.delete(jobId);
-    this.results.set(jobId, this.run(message.job));
+    this.results.set(jobId, result);
     this.unacked.add(jobId);
     this.sendResult(jobId);
   }
@@ -432,7 +454,7 @@ export class FakeHostAgent {
     });
   }
 
-  private run(job: Job): JobResult {
+  private async run(job: Job): Promise<JobResult> {
     const error = this.options.fail?.(job);
     if (error) return { ok: false, error };
     if (job.kind === "build-template") {
@@ -466,7 +488,7 @@ export class FakeHostAgent {
       return fail("husk-not-found", `no husk ${job.huskId}`);
     }
     switch (job.kind) {
-      case "spawn":
+      case "spawn": {
         if (this.husks.has(job.huskId)) {
           return fail("invalid-state", `husk ${job.huskId} already exists`);
         }
@@ -474,6 +496,16 @@ export class FakeHostAgent {
           return fail("no-template", `no template ${job.template}`);
         }
         this.setState(job.huskId, "creating");
+        // Like the real host agent, ask for a token to clone the repo (#64).
+        const clone = await this.requestGithubToken(job.huskId, {
+          repo: job.project.repo,
+          permission: "read",
+        });
+        if (!clone.ok) {
+          const reason = `no token to clone ${job.project.repo}: ${clone.error.message}`;
+          this.setState(job.huskId, "failed", `spawn failed: ${reason}`);
+          return fail("internal", reason);
+        }
         if (
           job.restoreFrom !== undefined &&
           this.backups.has(job.restoreFrom)
@@ -496,6 +528,7 @@ export class FakeHostAgent {
               this.backups.delete(job.restoreFrom),
           },
         };
+      }
       case "pause":
         if (state !== "running") {
           return fail("invalid-state", `husk ${job.huskId} is ${state}`);

@@ -3,12 +3,13 @@ import {
   AGENT_EVENTS_DETACH_TIMEOUT_MS,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
-  type AgentRunnerOutput,
+  type AgentRunnerOutputLine,
   type ClaudeCodeEvent,
   type Effort,
   type ModelChoice,
   type RunnerTurnEvent,
   TURN_EVENT_BUFFER_MAX_BYTES,
+  TURN_START_OPTIONAL_FIELDS,
   type TurnEnded,
   type TurnOutcome,
   type TurnResume,
@@ -937,6 +938,15 @@ export interface FakeAgentRunnerOptions {
   detachTimeoutMs?: number;
   /** Maximum buffered event bytes per turn. Default 64 MiB. */
   eventBufferMaxBytes?: number;
+  /**
+   * The optional `turn.start` fields this runner accepts, which it reports in
+   * `runner.accepts`. Null acts as an older runner from before #336: it sends
+   * no `runner.accepts` and accepts no optional field. The runner ignores a
+   * `turn.start` with an optional field it does not accept, as an older
+   * runner ignores a line it cannot parse. Default: every field in
+   * `TURN_START_OPTIONAL_FIELDS`.
+   */
+  turnStartFields?: readonly string[] | null;
 }
 
 interface FakeTurnBuffer {
@@ -965,6 +975,10 @@ export class FakeAgentRunner {
   readonly acks: string[] = [];
   /** Every `turn.resume` message received, in order. */
   readonly resumes: TurnResume[] = [];
+  /** How many `runner.hello` messages the runner received. */
+  hellos = 0;
+  /** Turn IDs of each `turn.start` ignored for an optional field the runner does not accept, in order. */
+  readonly refusedStarts: string[] = [];
   /** `turn.ended` messages not yet acked, oldest first. */
   private readonly unacked = new Map<string, TurnEnded>();
   private readonly startedInfo = new Map<string, TurnStarted>();
@@ -1060,11 +1074,28 @@ export class FakeAgentRunner {
   }
 
   private receive(message: AgentRunnerInput): void {
+    const accepted =
+      this.options.turnStartFields === undefined
+        ? TURN_START_OPTIONAL_FIELDS
+        : this.options.turnStartFields;
     switch (message.type) {
+      case "runner.hello":
+        this.hellos++;
+        if (accepted !== null) {
+          this.send({ type: "runner.accepts", turnStartFields: [...accepted] });
+        }
+        return;
       case "turn.resume":
         this.onResume(message);
         return;
       case "turn.start": {
+        const refused = TURN_START_OPTIONAL_FIELDS.some(
+          (field) => message[field] !== undefined && !accepted?.includes(field),
+        );
+        if (refused) {
+          this.refusedStarts.push(message.turnId);
+          return;
+        }
         const ended = this.unacked.get(message.turnId);
         if (ended) this.send(ended);
         if (this.starts.has(message.turnId)) return;
@@ -1175,7 +1206,7 @@ export class FakeAgentRunner {
     }
   }
 
-  private send(message: AgentRunnerOutput): void {
+  private send(message: AgentRunnerOutputLine): void {
     if (this.channel && !this.channel.closed) {
       this.channel.write(encodeLine(message));
     }

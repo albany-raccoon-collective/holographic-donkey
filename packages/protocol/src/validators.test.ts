@@ -2,17 +2,24 @@ import { describe, expect, test } from "bun:test";
 import type { z } from "zod";
 import {
   AgentRunnerInputSchema,
+  AgentRunnerOutputLineSchema,
   AgentRunnerOutputSchema,
   EffortSchema,
+  type RunnerAccepts,
+  RunnerAcceptsSchema,
+  RunnerHelloSchema,
   RunnerTurnEventSchema,
+  TURN_START_OPTIONAL_FIELDS,
   TurnAckSchema,
   TurnDroppedSchema,
   TurnEndedSchema,
   TurnEventSchema,
   TurnResumeSchema,
+  type TurnStart,
   TurnStartedSchema,
   TurnStartSchema,
   TurnStopSchema,
+  withAcceptedFields,
 } from "./agent-events.ts";
 import { servicesReportExamples } from "./fixtures.ts";
 import {
@@ -793,6 +800,27 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     },
   ],
   [
+    "runner.hello",
+    RunnerHelloSchema,
+    { type: "runner.hello" },
+    { type: "runner.hello", turnStartFields: [] },
+  ],
+  [
+    "runner.accepts",
+    RunnerAcceptsSchema,
+    {
+      type: "runner.accepts",
+      turnStartFields: ["effort", "some-future-field"],
+    },
+    { type: "runner.accepts" },
+  ],
+  [
+    "runner output line",
+    AgentRunnerOutputLineSchema,
+    { type: "runner.accepts", turnStartFields: [] },
+    { type: "runner.hello" },
+  ],
+  [
     "turn.ended",
     TurnEndedSchema,
     {
@@ -1393,4 +1421,65 @@ describe("wire framing rejects malformed input", () => {
     expect(decodeStreamFrame(frame).channelId).toBe(0xfffffffe);
     expect([...decodeStreamFrame(frame).payload]).toEqual([7, 8]);
   });
+});
+
+test("TURN_START_OPTIONAL_FIELDS names every optional turn.start field, and only those", () => {
+  const optional = Object.entries(TurnStartSchema.shape)
+    .filter(([, schema]) => schema.safeParse(undefined).success)
+    .map(([name]) => name)
+    .sort();
+  expect(optional).toEqual([...TURN_START_OPTIONAL_FIELDS].sort());
+});
+
+test("the control plane sends runner.hello, and the runner answers with a line the control plane reads", () => {
+  expect(AgentRunnerInputSchema.parse({ type: "runner.hello" }).type).toBe(
+    "runner.hello",
+  );
+  // An older control plane parses only AgentRunnerOutputSchema, which refuses
+  // runner.accepts, so a runner sends it only in answer to runner.hello.
+  const accepts: RunnerAccepts = {
+    type: "runner.accepts",
+    turnStartFields: ["effort"],
+  };
+  expect(AgentRunnerOutputSchema.safeParse(accepts).success).toBe(false);
+  expect(AgentRunnerOutputLineSchema.parse(accepts)).toEqual(accepts);
+  expect(
+    AgentRunnerOutputLineSchema.parse({
+      type: "turn.ended",
+      turnId: "turn-1",
+      outcome: { status: "completed" },
+    }).type,
+  ).toBe("turn.ended");
+});
+
+test("withAcceptedFields keeps only the optional fields the runner accepts", () => {
+  const start: TurnStart = {
+    type: "turn.start",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    senderUserId: "user-alice",
+    text: "Fix the login bug",
+    resumeSessionId: "session-1",
+    model: "opus",
+    effort: "max",
+    ghToken: "test-gh-token-not-real",
+  };
+  const { effort: _, ...withoutEffort } = start;
+  // No report, or a report that does not name effort: an older runner.
+  expect(withAcceptedFields(start, [])).toEqual(withoutEffort);
+  expect("effort" in withAcceptedFields(start, [])).toBe(false);
+  expect(withAcceptedFields(start, ["some-future-field"])).toEqual(
+    withoutEffort,
+  );
+  expect(withAcceptedFields(start, ["effort"])).toEqual(start);
+  // Required fields always stay, even if the report does not name them.
+  expect(withAcceptedFields(withoutEffort, [])).toEqual(withoutEffort);
+  // The input is not changed.
+  expect(start.effort).toBe("max");
+  // An older runner parses what is left: its turn.start had no effort.
+  expect(
+    TurnStartSchema.omit({ effort: true })
+      .strict()
+      .safeParse(withAcceptedFields(start, [])).success,
+  ).toBe(true);
 });

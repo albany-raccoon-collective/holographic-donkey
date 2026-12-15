@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import {
   AGENT_EVENTS_CLOSED_REASON,
   type AgentRunnerOutput,
-  AgentRunnerOutputSchema,
+  type AgentRunnerOutputLine,
+  AgentRunnerOutputLineSchema,
   HUSK_PAUSED_REASON,
   type TurnStart,
+  withAcceptedFields,
 } from "./agent-events.ts";
 import { FakeAgentRunner, FakeControlPlane, FakeHostAgent } from "./fakes.ts";
 import { servicesReportExamples } from "./fixtures.ts";
@@ -1042,10 +1044,16 @@ test("close discards data waiting for credit; onDrain says when it is safe to cl
 });
 
 describe("turns over an agent-events channel", () => {
-  async function setup(options: { detachTimeoutMs?: number } = {}) {
+  async function setup(
+    options: {
+      detachTimeoutMs?: number;
+      turnStartFields?: readonly string[] | null;
+    } = {},
+  ) {
     const runner = new FakeAgentRunner({
       autoComplete: false,
       detachTimeoutMs: options.detachTimeoutMs,
+      turnStartFields: options.turnStartFields,
     });
     const host = new FakeHostAgent({
       hostId: "chocolate",
@@ -1064,11 +1072,11 @@ describe("turns over an agent-events channel", () => {
       kind: "agent-events",
       huskId: "husk-1",
     });
-    const received: AgentRunnerOutput[] = [];
+    const received: AgentRunnerOutputLine[] = [];
     const lines = new LineDecoder();
     channel.onData = (data) => {
       for (const line of lines.push(data)) {
-        received.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
+        received.push(AgentRunnerOutputLineSchema.parse(JSON.parse(line)));
       }
     };
     return { channel, received };
@@ -1161,6 +1169,59 @@ describe("turns over an agent-events channel", () => {
     fourth.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
     await settle();
     expect(fourth.received).toEqual([]);
+  });
+
+  test("a new runner answers runner.hello with the fields it accepts and starts a turn with effort", async () => {
+    const { runner, cp } = await setup();
+    const events = openEvents(cp);
+    events.channel.write(encodeLine({ type: "runner.hello" }));
+    events.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+    events.channel.write(encodeLine({ ...start, effort: "high" }));
+    await settle();
+    expect(runner.hellos).toBe(1);
+    expect(events.received.map((m) => m.type)).toEqual([
+      "runner.accepts",
+      "turn.started",
+    ]);
+    expect(events.received[0]).toEqual({
+      type: "runner.accepts",
+      turnStartFields: ["effort"],
+    });
+    expect(runner.efforts.get("turn-1")).toBe("high");
+    expect(runner.refusedStarts).toEqual([]);
+  });
+
+  test("an old runner sends no report and ignores a turn.start with effort, but starts one without it", async () => {
+    const { runner, cp } = await setup({ turnStartFields: null });
+    const events = openEvents(cp);
+    events.channel.write(encodeLine({ type: "runner.hello" }));
+    events.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+    const withEffort: TurnStart = { ...start, effort: "high" };
+    events.channel.write(encodeLine(withEffort));
+    await settle();
+    expect(runner.hellos).toBe(1);
+    expect(events.received).toEqual([]);
+    expect(runner.refusedStarts).toEqual(["turn-1"]);
+    expect(runner.starts.has("turn-1")).toBe(false);
+
+    // No report counts as no optional fields, so the control plane leaves effort out.
+    events.channel.write(encodeLine(withAcceptedFields(withEffort, [])));
+    await settle();
+    expect(events.received.map((m) => m.type)).toEqual(["turn.started"]);
+    expect(runner.starts.get("turn-1")).toBe(1);
+    expect(runner.efforts.get("turn-1")).toBeUndefined();
+  });
+
+  test("a runner that reports no fields says so and refuses effort", async () => {
+    const { runner, cp } = await setup({ turnStartFields: [] });
+    const events = openEvents(cp);
+    events.channel.write(encodeLine({ type: "runner.hello" }));
+    events.channel.write(encodeLine({ ...start, effort: "low" }));
+    await settle();
+    expect(events.received).toEqual([
+      { type: "runner.accepts", turnStartFields: [] },
+    ]);
+    expect(runner.refusedStarts).toEqual(["turn-1"]);
   });
 
   test("turn.stop ends a running turn with its outcome and ignores other turns", async () => {

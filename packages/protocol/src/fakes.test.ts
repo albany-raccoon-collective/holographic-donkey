@@ -1173,10 +1173,17 @@ describe("turns over an agent-events channel", () => {
         turnId: "turn-2",
         senderUserId: "user-bob",
         model: "haiku",
+        effort: "xhigh",
       }),
     );
     await settle();
     expect([...runner.running].sort()).toEqual(["turn-1", "turn-2"]);
+    expect(runner.efforts).toEqual(
+      new Map([
+        ["turn-1", undefined],
+        ["turn-2", "xhigh"],
+      ]),
+    );
     expect(runner.models).toEqual(
       new Map([
         ["turn-1", null],

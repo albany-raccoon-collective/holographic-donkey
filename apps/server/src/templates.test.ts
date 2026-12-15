@@ -761,11 +761,16 @@ describe("build tokens", () => {
       "no-active-turn",
     );
 
+    // Wait on this build's own row. The project's template view shows the
+    // newest build on any host, and host-2's build can end first (#324).
     host.agent.completeJobs();
-    other.agent.completeJobs();
-    await until(
-      async () => (await getTemplate(alice, projectId))?.state === "ready",
-    );
+    await until(async () => {
+      const rows = await h.db.query<{ state: string }>(
+        "SELECT state FROM templates WHERE build_job_id = $1",
+        [buildId],
+      );
+      return rows[0]?.state === "ready";
+    });
     await refused(
       host.agent.requestGithubToken(buildId, {
         repo: REPO,

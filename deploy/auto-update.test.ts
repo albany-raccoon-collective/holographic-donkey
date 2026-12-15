@@ -1291,3 +1291,40 @@ main update`,
   expect(update("host").code).toBe(0);
   expect(pushed()).toEqual([]);
 });
+
+test("the template rebuilds when husk/, the agent runner, or the protocol changed", () => {
+  // Runs the real rebuild_template. The in_host stub answers `git diff --quiet`
+  // like git: it fails if the changed file is under a path after `--`.
+  const rebuilt = (changed: string) => {
+    const r = sh(
+      `
+. ${lib}
+in_host() {
+  if [[ $1 == git ]]; then
+    local a seen=0
+    for a in "$@"; do
+      if [[ $seen == 1 && ( $CHANGED == "$a" || $CHANGED == "$a"/* ) ]]; then return 1; fi
+      if [[ $a == -- ]]; then seen=1; fi
+    done
+    return 0
+  fi
+  call "host $*"
+}
+rebuild_template ${OLD} ${NEW}
+`,
+      { CHANGED: changed },
+    );
+    expect(r.code).toBe(0);
+    return (
+      read("calls") ===
+      "host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh\n"
+    );
+  };
+  expect(rebuilt("husk/build-base.sh")).toBe(true);
+  rmSync(join(dir, "calls"), { force: true });
+  expect(rebuilt("packages/agent-runner/src/run.ts")).toBe(true);
+  rmSync(join(dir, "calls"), { force: true });
+  expect(rebuilt("packages/protocol/src/turn.ts")).toBe(true);
+  rmSync(join(dir, "calls"), { force: true });
+  expect(rebuilt("apps/server/src/index.ts")).toBe(false);
+});

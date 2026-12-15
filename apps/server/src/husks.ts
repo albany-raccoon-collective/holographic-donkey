@@ -274,7 +274,8 @@ export class Husks {
   /**
    * Pauses, stops, and deletes idle husks whose timers ran out. A thread
    * with an open stream counts as an interaction with a running husk, so an
-   * open thread page keeps it running. It does not wake a paused one.
+   * open thread page keeps it running, also under the thread's lock just
+   * before the pause. It does not wake a paused one.
    */
   async sweep(): Promise<void> {
     const watched = this.deps.events.watched();
@@ -327,6 +328,11 @@ export class Husks {
     const now = this.deps.now().getTime();
     switch (husk.state) {
       case "running":
+        // An open stream keeps the husk running, whatever its interaction
+        // time says. A stream-open touch can commit after the sweep's
+        // refresh and move that time back (#326).
+        if (this.deps.events.watched().includes(husk.thread_id as string))
+          return undefined;
         return now - ms(husk.last_work_at) >= s.pauseAfterWorkMs &&
           now - ms(husk.last_interaction_at) >= s.pauseAfterInteractionMs
           ? "pause"

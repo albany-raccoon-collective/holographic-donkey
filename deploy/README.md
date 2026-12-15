@@ -115,7 +115,7 @@ At the end, it prints the next steps:
 | --- | --- |
 | `install` | Sets up everything above, or repairs what is not correct |
 | `add-host` | On a second machine: only `hd-host` and the project `husks`, for an existing control plane |
-| `update [--commit <c>]` | Moves both containers to a newer commit on the branch (default: the newest), runs `migrate`, and restarts. It dumps the database first, and keeps the 5 newest pre-update dumps. If `husk/` or `packages/agent-runner/` changed, it rebuilds the template. It refuses an older commit. |
+| `update [--commit <c>]` | Moves both containers to a newer commit on the branch (default: the newest), runs `migrate`, and restarts. It dumps the database first, and keeps the 5 newest pre-update dumps. If `husk/`, `packages/agent-runner/`, or `packages/protocol/` changed, it rebuilds the template. It refuses an older commit. |
 | `auto-update on --approvers <ids>` \| `off` | Turns on or off the timer that updates by itself to the newest commit on the branch that a person approved on GitHub and that passes CI. Off by default; see [Auto-update](#auto-update). |
 | `status` | Shows the objects that `hd-setup` made, the containers, the services, for each host agent its last connect or disconnect and its last capacity report, and the state of auto-update |
 | `uninstall` | Removes every container, project, network, ACL, trusted certificate, UFW rule, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |

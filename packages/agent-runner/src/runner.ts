@@ -14,7 +14,7 @@ import {
   AGENT_EVENTS_DETACH_TIMEOUT_MS,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
-  type AgentRunnerOutput,
+  type AgentRunnerOutputLine,
   ClaudeCodeEventSchema,
   ENV_TOTAL_MAX_BYTES,
   type EnvEntry,
@@ -28,6 +28,7 @@ import {
   type TurnOutcome,
   type TurnResume,
   type TurnStart,
+  type TurnStartOptionalField,
 } from "@holographic-donkey/protocol";
 import {
   AGENT_PATH_MAX_LENGTH,
@@ -37,7 +38,7 @@ import {
 import { parseEnvFile } from "./env-file.ts";
 import { TurnEventStore, TurnLog } from "./turn-log.ts";
 
-/** Claude Code's flags for one turn, without `--settings`, `--model`, and `--resume`. */
+/** Claude Code's flags for one turn, without `--settings`, `--model`, `--effort`, and `--resume`. */
 export const CLAUDE_FLAGS = [
   "-p",
   "--input-format",
@@ -55,6 +56,14 @@ const CREDENTIAL_ENV = [
   "CLAUDE_CODE_OAUTH_TOKEN",
   "HD_TEST_CLAUDE_OAUTH_TOKEN",
 ];
+
+// The optional `turn.start` fields that `launch()` uses, which the runner
+// reports in `runner.accepts` (#336). Add a field here only with its code.
+const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = ["effort"];
+
+// Environment variables that the runner removes, because the turn sets them
+// with a flag. `CLAUDE_CODE_EFFORT_LEVEL` wins over `--effort` in Claude Code.
+const TURN_FLAG_ENV = ["CLAUDE_CODE_EFFORT_LEVEL"];
 
 // The most bytes of `envFile` the runner reads: more than 200 entries (100
 // personal and 100 project secrets) of the longest name and value can take.
@@ -95,7 +104,7 @@ export interface AgentRunnerOptions {
   anthropicBaseUrl: string;
   /** The `apiKeyHelper` command Claude Code runs to get the turn token. */
   apiKeyHelper: string;
-  /** More Claude Code flags, such as `--permission-mode`. A turn's `model` comes after them. */
+  /** More Claude Code flags, such as `--permission-mode`. A turn's `model` and `effort` come after them. */
   extraArgs?: string[];
   /** The environment for Claude Code. Default: the runner's own. Credentials are removed. */
   env?: Record<string, string | undefined>;
@@ -312,6 +321,12 @@ export class AgentRunner {
 
   private receive(ch: ActiveChannel, message: AgentRunnerInput): void {
     switch (message.type) {
+      case "runner.hello":
+        this.emitTo(ch, {
+          type: "runner.accepts",
+          turnStartFields: ACCEPTED_TURN_START_FIELDS,
+        });
+        return;
       case "turn.resume":
         this.onResume(ch, message);
         return;
@@ -448,8 +463,10 @@ export class AgentRunner {
       "--settings",
       JSON.stringify({ apiKeyHelper: this.options.apiKeyHelper }),
       ...(this.options.extraArgs ?? []),
-      // After extraArgs, so the turn's model wins over a `--model` there.
+      // After extraArgs, so the turn's model and effort win over a
+      // `--model` or `--effort` there.
       ...(start.model ? ["--model", start.model] : []),
+      ...(start.effort ? ["--effort", start.effort] : []),
       ...(start.resumeSessionId ? ["--resume", start.resumeSessionId] : []),
     ];
     const env: Record<string, string | undefined> = {
@@ -457,7 +474,7 @@ export class AgentRunner {
       ANTHROPIC_BASE_URL: this.options.anthropicBaseUrl,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     };
-    for (const name of CREDENTIAL_ENV) delete env[name];
+    for (const name of [...CREDENTIAL_ENV, ...TURN_FLAG_ENV]) delete env[name];
 
     const user = this.options.claudeUser;
     if (user) env.HOME = user.home;
@@ -877,7 +894,7 @@ export class AgentRunner {
     }
   }
 
-  private emitTo(ch: ActiveChannel, message: AgentRunnerOutput): void {
+  private emitTo(ch: ActiveChannel, message: AgentRunnerOutputLine): void {
     if (this.channel !== ch) return;
     try {
       ch.send(encodeLine(message));

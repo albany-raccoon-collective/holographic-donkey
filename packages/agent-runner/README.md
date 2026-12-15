@@ -34,8 +34,11 @@ A new connection replaces the old one.
 
 ## Turns
 
-For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --settings {"apiKeyHelper": ...}`, with `--model <model>` when the turn's `model` is not null, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.
+For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --settings {"apiKeyHelper": ...}`, with `--model <model>` when the turn's `model` is not null, `--effort <level>` when the turn has an `effort`, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.
 The `--model` comes after `HD_CLAUDE_EXTRA_ARGS`, so the turn's model wins, and each turn of a resumed session can use a different model.
+The `--effort` also comes after `HD_CLAUDE_EXTRA_ARGS`, on every turn, because Claude Code does not keep the effort on `--resume` (#225).
+The runner removes `CLAUDE_CODE_EFFORT_LEVEL` from Claude Code's environment, because that variable wins over `--effort`.
+The runner answers each `runner.hello` with `runner.accepts` and `["effort"]`, the optional `turn.start` fields it uses (#336).
 It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as a sequenced `turn.event` (`seq` starting at 1), unchanged.
 The runner writes each `turn.event` to `<stateDir>/events/` (capped at 64 MiB per turn, keeping the newest events) before sending it, and deletes the turn's event files after `turn.ack`.
 The `system/init` event carries the session ID for the next turn's `--resume`.

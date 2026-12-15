@@ -19,6 +19,8 @@ import {
   AGENT_EVENTS_CLOSED_REASON,
   type AgentRunnerInput,
   type AgentRunnerOutput,
+  type AgentRunnerOutputLine,
+  AgentRunnerOutputLineSchema,
   AgentRunnerOutputSchema,
   ENV_TOTAL_MAX_BYTES,
   ENV_VALUE_MAX_BYTES,
@@ -238,6 +240,70 @@ test("each turn of a thread runs claude with its own model, and a null model add
     args.flatMap((arg, i) => (args[i - 1] === "--model" ? [arg] : [])),
   );
   expect(models).toEqual([["sonnet", "opus"], ["sonnet", "haiku"], ["sonnet"]]);
+});
+
+test("each turn runs claude with its own effort after extraArgs, also when resumed; no effort adds no --effort, and CLAUDE_CODE_EFFORT_LEVEL never reaches claude", async () => {
+  const runner = makeRunner({
+    extraArgs: ["--effort", "medium"],
+    env: {
+      ...process.env,
+      FAKE_CLAUDE_LOG: join(dir, "claude.jsonl"),
+      FAKE_CLAUDE_STATE_DIR: join(dir, "state"),
+      CLAUDE_CODE_EFFORT_LEVEL: "low",
+    },
+  });
+  const conn = connectTo(runner);
+  conn.send({ ...start("turn-max", "one", null, "opus"), effort: "max" });
+  await until(() => conn.ended("turn-max").length === 1);
+  conn.send({ ...start("turn-xhigh", "two", "session-abc"), effort: "xhigh" });
+  await until(() => conn.ended("turn-xhigh").length === 1);
+  // A turn without effort on the same runner gets no effort from an earlier turn.
+  conn.send(start("turn-default", "three", "session-abc"));
+  await until(() => conn.ended("turn-default").length === 1);
+
+  const runs = claudeRuns();
+  // Claude Code takes the last --effort it gets.
+  const efforts = runs.map(({ args }) =>
+    args.flatMap((arg, i) => (args[i - 1] === "--effort" ? [arg] : [])),
+  );
+  expect(efforts).toEqual([["medium", "max"], ["medium", "xhigh"], ["medium"]]);
+  expect(runs[1]?.args.slice(-4)).toEqual([
+    "--effort",
+    "xhigh",
+    "--resume",
+    "session-abc",
+  ]);
+  for (const run of runs) {
+    expect(run.envNames).not.toContain("CLAUDE_CODE_EFFORT_LEVEL");
+  }
+});
+
+test("runner.hello gets runner.accepts with effort, once and before the next line is handled", () => {
+  const runner = makeRunner();
+  const lines = new LineDecoder();
+  const sent: AgentRunnerOutputLine[] = [];
+  const conn = runner.attach((data) => {
+    for (const line of lines.push(data)) {
+      sent.push(AgentRunnerOutputLineSchema.parse(JSON.parse(line)));
+    }
+  });
+  // Both lines in one chunk: the answer comes before turn.started.
+  conn.receive(
+    new Uint8Array([
+      ...encodeLine({ type: "runner.hello" } satisfies AgentRunnerInput),
+      ...encodeLine({ ...start("turn-hello"), effort: "high" }),
+    ]),
+  );
+  expect(sent.slice(0, 2)).toEqual([
+    { type: "runner.accepts", turnStartFields: ["effort"] },
+    {
+      type: "turn.started",
+      turnId: "turn-hello",
+      threadId: "thread-1",
+      senderUserId: "user-a",
+    },
+  ]);
+  expect(sent.filter((m) => m.type === "runner.accepts")).toHaveLength(1);
 });
 
 test("each turn loads envFile into Claude Code's environment, and the file cannot change the runner's values", async () => {

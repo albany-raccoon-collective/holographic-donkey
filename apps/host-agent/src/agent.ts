@@ -117,8 +117,9 @@ const LOG_TAIL_CHARS = 500;
  * (20 s worked and 30 s did not on orb-vms), so an exit after it is a stall.
  */
 const TERMINAL_STALL_MS = 20_000;
+/** A WebSocket close reason holds at most 123 bytes, so every channel close reason must fit. */
 export const TERMINAL_STALLED_REASON =
-  "The terminal stopped because the browser did not read its output for too long. Reconnect to attach to the same session again.";
+  "The terminal stopped because the browser did not read its output for too long. Reconnect to attach again.";
 /** `husk/connect.mjs --tcp` exits with this code when nothing listens on the port. */
 export const NOTHING_LISTENS_EXIT_CODE = 2;
 

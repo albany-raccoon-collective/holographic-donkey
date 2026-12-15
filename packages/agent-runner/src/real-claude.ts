@@ -9,6 +9,9 @@
 // Set HD_CLAUDE_PATH to the claude executable if it is not on PATH, and
 // HD_TEST_CLAUDE_MODEL to change the model (opus, sonnet, or haiku; default:
 // haiku). Each turn.start carries the model, as the control plane sends it.
+// Turns 1 and 2 carry an effort and turn 3 none; the test checks the effort
+// in each model request, with CLAUDE_CODE_EFFORT_LEVEL=max in the runner's
+// environment, which the runner must remove.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -26,6 +29,7 @@ import {
   type AgentEvent,
   AgentEventSchema,
   type AgentRunnerInput,
+  type Effort,
   encodeLine,
   formatEnvFile,
   generateTurnToken,
@@ -102,7 +106,25 @@ const handler = createModelProxy({
     });
   },
 });
-const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
+// The top-level `output_config.effort` of each model request, by its token.
+const requestEfforts: { token: string | null; effort?: string }[] = [];
+const proxy = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: async (request) => {
+    if (request.method === "POST" && request.url.includes("/v1/messages")) {
+      const body = (await request
+        .clone()
+        .json()
+        .catch(() => ({}))) as { output_config?: { effort?: string } };
+      requestEfforts.push({
+        token: request.headers.get("x-api-key"),
+        effort: body.output_config?.effort,
+      });
+    }
+    return handler(request);
+  },
+});
 const proxyUrl = `http://127.0.0.1:${proxy.port}/model`;
 
 // The host agent's token relay: serves the current turn's token.
@@ -159,6 +181,8 @@ const env: Record<string, string | undefined> = {
   ...process.env,
   HD_RELAY_SOCKET: relaySocket,
   CLAUDE_CONFIG_DIR: join(dir, "claude-config"),
+  // It wins over --effort in Claude Code, so the runner must remove it.
+  CLAUDE_CODE_EFFORT_LEVEL: "max",
 };
 delete env.HD_TEST_CLAUDE_OAUTH_TOKEN;
 const runner = new AgentRunner({
@@ -185,17 +209,24 @@ const server = await listenAgentRunner(runner, runnerSocket);
 // The control plane's end of the agent-events channel.
 const messages: AgentEvent[] = [];
 let invalid = 0;
+let accepts: unknown;
 const socket = connect(runnerSocket);
 await new Promise((resolve) => socket.once("connect", resolve));
 const lines = new LineDecoder();
 socket.on("data", (data: Buffer) => {
   for (const line of lines.push(data)) {
-    const parsed = AgentEventSchema.safeParse(JSON.parse(line));
+    const json = JSON.parse(line);
+    if (json.type === "runner.accepts" && accepts === undefined) {
+      accepts = json;
+      continue;
+    }
+    const parsed = AgentEventSchema.safeParse(json);
     if (parsed.success) messages.push(parsed.data);
     else invalid++;
   }
 });
 send = (message) => socket.write(encodeLine(message));
+send({ type: "runner.hello" });
 
 async function until<T>(
   get: () => T | undefined,
@@ -235,6 +266,7 @@ async function runTurn(
   senderUserId: string,
   text: string,
   during?: (turnId: string) => Promise<void>,
+  effort?: Effort,
 ): Promise<Turn> {
   const token = generateTurnToken();
   store.addToken(token, {
@@ -254,6 +286,7 @@ async function runTurn(
     resumeSessionId: sessionId,
     model,
     ghToken: null,
+    ...(effort ? { effort } : {}),
   };
   send(start);
   send(start); // A resent turn.start while the turn runs starts nothing.
@@ -291,11 +324,15 @@ try {
       "turn-1",
       "user-a",
       "My codeword is periwinkle. Create a file notes.txt containing the single word apple. Reply in one short sentence.",
+      undefined,
+      "low",
     ),
     await runTurn(
       "turn-2",
       "user-b",
       "Append a line with the word banana to notes.txt. Reply in one short sentence.",
+      undefined,
+      "high",
     ),
     await runTurn(
       "turn-3",
@@ -303,6 +340,25 @@ try {
       "Without reading any files: what is my codeword? Reply with just the word.",
     ),
   ];
+
+  check(
+    "runner.hello gets runner.accepts with effort",
+    JSON.stringify(accepts) ===
+      JSON.stringify({ type: "runner.accepts", turnStartFields: ["effort"] }),
+    accepts,
+  );
+  // Without --effort, Claude Code 2.1.337 sends its default, medium (#225).
+  const expectedEfforts = ["low", "high", "medium"];
+  for (const [i, turn] of turns.entries()) {
+    const efforts = requestEfforts
+      .filter((r) => r.token === turn.token)
+      .map((r) => r.effort);
+    check(
+      `${turn.turnId}: every model request has effort ${expectedEfforts[i]}`,
+      efforts.length > 0 && efforts.every((e) => e === expectedEfforts[i]),
+      efforts,
+    );
+  }
 
   for (const turn of turns) {
     const init = eventsOf(turn.turnId).find(

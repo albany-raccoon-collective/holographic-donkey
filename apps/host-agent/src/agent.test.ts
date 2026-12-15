@@ -2626,25 +2626,43 @@ function freePort(): number {
   return port;
 }
 
-test("a portal channel carries HTTP to a server in the husk on 127.0.0.1 or ::1, as husk", async () => {
+/** Starts a server on ::1 at a port where nothing listens on 127.0.0.1. */
+function serveOnlyOnIpv6(fetch: (request: Request) => Response) {
+  for (let tries = 0; tries < 10; tries++) {
+    const server = Bun.serve({ hostname: "::1", port: 0, fetch });
+    try {
+      // Bun.serve throws if a listener has the port on 127.0.0.1.
+      Bun.serve({
+        hostname: "127.0.0.1",
+        port: server.port,
+        fetch: () => new Response(),
+      }).stop(true);
+      return server;
+    } catch {
+      server.stop(true);
+    }
+  }
+  throw new Error("no ::1 port that is free on 127.0.0.1");
+}
+
+test("a portal channel carries HTTP to a server in the husk on 127.0.0.1, else on ::1, as husk", async () => {
+  const answer = (family: string) => (request: Request) =>
+    new Response(`${family} ${new URL(request.url).pathname}`);
+  // Listeners on both addresses of one port: the channel goes to 127.0.0.1.
+  const v4 = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: answer("v4") });
   const servers = [
-    Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: (request) => new Response(`v4 ${new URL(request.url).pathname}`),
-    }),
-    Bun.serve({
-      hostname: "::1",
-      port: 0,
-      fetch: (request) => new Response(`v6 ${new URL(request.url).pathname}`),
-    }),
+    v4,
+    Bun.serve({ hostname: "::1", port: v4.port, fetch: answer("v6") }),
+    serveOnlyOnIpv6(answer("v6")),
   ];
   try {
     const driver = portalDriver();
     const { cp, wire } = await setup({ driver });
     await cp.sendJob("chocolate", spawn);
-    for (const [index, family] of ["v4", "v6"].entries()) {
-      const port = servers[index]?.port;
+    for (const [port, family] of [
+      [v4.port, "v4"],
+      [servers[2]?.port, "v6"],
+    ] as const) {
       if (port === undefined) throw new Error("no port");
       const opened = driver.processes.length;
       const { response, reason } = await portalRequest(

@@ -187,6 +187,7 @@ Agreed on #25:
 - Each `portal` channel is one TCP connection to a port in the husk (#78 D4).
   The host agent runs `node /opt/holographic-donkey/connect.mjs --tcp <port>` as `husk` with `incus exec`, because code in the husk listens on the port.
   The script connects to `127.0.0.1:<port>`, then to `[::1]:<port>` if nothing listens on IPv4.
+  If a server listens on both addresses at the port, the channel always goes to the one on `127.0.0.1` (#350).
   The host agent passes bytes through unchanged, with the same credit rules as `agent-events`.
   A channel for a husk that is not running closes at once with `husk <id> is not running`, and starts no process.
   If nothing listens on either address, the channel closes with `Nothing listens on port <port> in husk <id>.`

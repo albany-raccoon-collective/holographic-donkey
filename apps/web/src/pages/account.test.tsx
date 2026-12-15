@@ -45,3 +45,36 @@ test("the default model control shows the default and changes it", async () => {
   ]);
   expect(select.value).toBe("opus");
 });
+
+test("the default effort control shows the default and changes it", async () => {
+  const path = "/api/me/default-effort";
+  net.answer(`GET ${path}`, { status: 200, body: { defaultEffort: "high" } });
+  const page = await render(<AccountPage onLoggedOut={() => {}} />);
+  await settle();
+  const select = page.querySelector<HTMLSelectElement>(
+    'select[aria-label="Default effort"]',
+  );
+  if (!select) throw new Error("no default effort control");
+  expect(select.value).toBe("high");
+  expect([...select.options].map((o) => o.value)).toEqual([
+    "",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+  ]);
+
+  // "Claude Code default" clears the default with an explicit null.
+  net.answer(`PUT ${path}`, { status: 200, body: { defaultEffort: null } });
+  net.answer(`GET ${path}`, { status: 200, body: { defaultEffort: null } });
+  await step(() => {
+    select.value = "";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await settle();
+  expect(net.sent(`PUT ${path}`).map((c) => c.body)).toEqual([
+    { defaultEffort: null },
+  ]);
+  expect(select.value).toBe("");
+});

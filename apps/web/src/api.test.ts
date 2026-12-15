@@ -362,3 +362,46 @@ describe("fake API model (#220)", () => {
     }
   });
 });
+
+describe("fake API effort (#225)", () => {
+  type Sent = { turn: { model: string | null; effort: string | null } };
+  const message = (api: Api, body: object) =>
+    api.post<Sent>("/api/threads/thread-1/messages", {
+      turnId: crypto.randomUUID(),
+      text: "hello",
+      ...body,
+    });
+
+  test("a message without effort uses the sender's default, as the server does", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    expect(await api.get("/api/me/default-effort")).toEqual({
+      defaultEffort: null,
+    });
+    expect((await message(api, {})).turn.effort).toBeNull();
+    expect(
+      await api.put("/api/me/default-effort", { defaultEffort: "xhigh" }),
+    ).toEqual({ defaultEffort: "xhigh" });
+    expect((await message(api, {})).turn).toMatchObject({
+      model: null,
+      effort: "xhigh",
+    });
+    expect((await message(api, { effort: "low" })).turn.effort).toBe("low");
+    expect((await message(api, { effort: null })).turn.effort).toBeNull();
+  });
+
+  test("refuses an effort that is not a level", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    for (const bad of [
+      api.put("/api/me/default-effort", { defaultEffort: "ultracode" }),
+      api.put("/api/me/default-effort", {}),
+      message(api, { effort: "bogus" }),
+    ]) {
+      expect(await bad.catch((cause: unknown) => cause)).toMatchObject({
+        status: 400,
+        code: "invalid-request",
+      });
+    }
+  });
+});

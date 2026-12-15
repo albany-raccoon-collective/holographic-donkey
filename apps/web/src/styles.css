@@ -720,8 +720,11 @@ tr.total td {
   margin-bottom: 8px;
 }
 
+/* On a phone, the model and effort menus and Send go to a second line. */
 .reply .row {
   margin-top: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 /* Hover states come last, after every rule they override. */

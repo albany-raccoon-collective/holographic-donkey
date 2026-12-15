@@ -1,5 +1,7 @@
 import {
   type AgentEvent,
+  type Effort,
+  EffortSchema,
   EnvNameSchema,
   EnvValueSchema,
   HUSK_DELETED_REASON,
@@ -93,6 +95,7 @@ type FakeTurn = {
   senderUserId: string;
   text: string;
   model: ModelChoice | null;
+  effort: Effort | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
   waiting: "cap" | "room" | "template" | null;
@@ -330,6 +333,10 @@ export function createFakeApi({
   const defaultModels = new Map<string, ModelChoice | null>([
     ["user-alice", "sonnet"],
   ]);
+  /** Each user's default effort. A user who is not here has null. */
+  const defaultEfforts = new Map<string, Effort | null>([
+    ["user-alice", "high"],
+  ]);
   const projects = new Map<string, FakeProject>();
   const secrets = new Map<string, Map<string, FakeSecret>>();
   const threads = new Map<string, FakeThread>();
@@ -470,6 +477,7 @@ export function createFakeApi({
       senderUserId,
       text,
       model,
+      effort: null,
       status,
       reason,
       waiting,
@@ -1633,6 +1641,19 @@ export function createFakeApi({
     defaultModels.set(c.me().user.id, parsed.data);
     return json(200, { defaultModel: parsed.data });
   });
+  route("GET", "/api/me/default-effort", active, (c) =>
+    json(200, { defaultEffort: defaultEfforts.get(c.me().user.id) ?? null }),
+  );
+  route("PUT", "/api/me/default-effort", active, (c) => {
+    const parsed = EffortSchema.nullable().safeParse(c.body.defaultEffort);
+    if (!parsed.success) {
+      return fail(400, "invalid-request", "defaultEffort is not an effort.", {
+        issues: [{ path: ["defaultEffort"], message: "Invalid" }],
+      });
+    }
+    defaultEfforts.set(c.me().user.id, parsed.data);
+    return json(200, { defaultEffort: parsed.data });
+  });
   route("GET", "/api/me/usage", active, (c) => {
     const me = c.me().user.id;
     const total = noUsage();
@@ -2197,6 +2218,16 @@ export function createFakeApi({
         issues: [{ path: ["model"], message: "Invalid" }],
       });
     }
+    // `effort` works in the same way as `model`.
+    const effort =
+      "effort" in c.body
+        ? EffortSchema.nullable().safeParse(c.body.effort)
+        : { success: true as const, data: defaultEfforts.get(user.id) ?? null };
+    if (!effort.success) {
+      return fail(400, "invalid-request", "effort is not an effort.", {
+        issues: [{ path: ["effort"], message: "Invalid" }],
+      });
+    }
     const existing = turns.get(turnId);
     if (existing) {
       return existing.threadId === thread.id &&
@@ -2213,6 +2244,7 @@ export function createFakeApi({
       senderUserId: user.id,
       text,
       model: model.data,
+      effort: effort.data,
       status: "queued",
       reason: null,
       waiting: null,

@@ -48,6 +48,7 @@ On a paused or stopped husk it shows "Waking the husk…" for 1 second.
 
 Alice's default model is Sonnet, and her first turn on "Codeword notes" ran with Opus.
 Bob and Carol have no default model, so the model menu starts at "Claude Code default", which is Claude Code's own choice (#220).
+Alice's default effort is High, and Bob and Carol have none, so their effort menu starts at "Claude Code default" (#225).
 
 The Services panel (#79) shows the husk's services report from the stream.
 "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services.

@@ -1,4 +1,3 @@
-import { ModelChoiceSchema } from "@holographic-donkey/protocol";
 import {
   type DependencyList,
   type ReactNode,
@@ -6,7 +5,7 @@ import {
   useEffect,
   useState,
 } from "react";
-import { errorText, type ModelChoice } from "./api.ts";
+import { type Effort, errorText, type ModelChoice } from "./api.ts";
 
 export type Loaded<T> = {
   data: T | undefined;
@@ -130,25 +129,37 @@ export function modelLabel(model: ModelChoice | null): string {
   return model === null ? "Claude Code default" : modelNames[model];
 }
 
+/** The label of each effort a sender can choose. */
+const effortNames: Record<Effort, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+};
+
 /** The option for a value that is not known yet, such as a default that did not load. */
 const UNKNOWN = "unknown";
 
 /**
- * A menu of the models. "Claude Code default" is Claude Code's own choice. While `value`
- * is undefined, the menu shows "Your default", so it never shows "Claude Code
- * default" for a model it does not know.
+ * A menu of `choices` and "Claude Code default", which is Claude Code's own
+ * choice (null). While `value` is undefined, the menu shows "Your default", so
+ * it never shows "Claude Code default" for a value it does not know.
  */
-export function ModelSelect({
+function DefaultableSelect<T extends string>({
   label,
   value,
   disabled,
   onChange,
+  names,
 }: {
   label: string;
-  value: ModelChoice | null | undefined;
+  value: T | null | undefined;
   disabled?: boolean;
-  onChange: (model: ModelChoice | null | undefined) => void;
+  onChange: (value: T | null | undefined) => void;
+  names: Record<T, string>;
 }) {
+  const choices = Object.keys(names) as T[];
   return (
     <select
       aria-label={label}
@@ -157,16 +168,33 @@ export function ModelSelect({
       onChange={(event) => {
         const next = event.target.value;
         if (next === UNKNOWN) onChange(undefined);
-        else onChange(next === "" ? null : ModelChoiceSchema.parse(next));
+        else onChange(next === "" ? null : (next as T));
       }}
     >
       {value === undefined && <option value={UNKNOWN}>Your default</option>}
-      <option value="">{modelLabel(null)}</option>
-      {ModelChoiceSchema.options.map((model) => (
-        <option key={model} value={model}>
-          {modelNames[model]}
+      <option value="">Claude Code default</option>
+      {choices.map((choice) => (
+        <option key={choice} value={choice}>
+          {names[choice]}
         </option>
       ))}
     </select>
   );
+}
+
+type SelectProps<T> = {
+  label: string;
+  value: T | null | undefined;
+  disabled?: boolean;
+  onChange: (value: T | null | undefined) => void;
+};
+
+/** A menu of the models. See `DefaultableSelect`. */
+export function ModelSelect(props: SelectProps<ModelChoice>) {
+  return <DefaultableSelect {...props} names={modelNames} />;
+}
+
+/** A menu of the Claude Code `--effort` levels. See `DefaultableSelect`. */
+export function EffortSelect(props: SelectProps<Effort>) {
+  return <DefaultableSelect {...props} names={effortNames} />;
 }

@@ -1,5 +1,6 @@
 import {
   type Capacity,
+  type Effort,
   ENV_VALUE_MAX_BYTES,
   type HuskSize,
   type ModelChoice,
@@ -29,7 +30,7 @@ export type User = {
 export type Session = { user: User; stage: Stage };
 export type AuthResult = Session & { csrfToken: string };
 
-export type { HuskSize, ModelChoice };
+export type { Effort, HuskSize, ModelChoice };
 export type Project = {
   id: string;
   repo: string;
@@ -82,6 +83,8 @@ export type ApiTurn = {
   text: string;
   /** The model the turn runs with. Null is Claude Code's own default. */
   model: ModelChoice | null;
+  /** The effort the turn runs with. Null is Claude Code's own default. */
+  effort: Effort | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
   /** Why a queued turn waits. Null when the turn is not queued. */

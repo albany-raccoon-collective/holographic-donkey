@@ -10,6 +10,7 @@ import {
   ApiError,
   type ApiTurn,
   api,
+  type Effort,
   type Husk,
   type ModelChoice,
   type Project,
@@ -24,6 +25,7 @@ import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useFollowLatest } from "../thread/useFollowLatest.ts";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
 import {
+  EffortSelect,
   ErrorText,
   formatTime,
   ModelSelect,
@@ -659,6 +661,16 @@ function ReplyBox({
   // Undefined until the default loads; then the message omits `model`, and
   // the server uses the sender's default.
   const model = chosen !== undefined ? chosen : defaultModel.data?.defaultModel;
+  const defaultEffort = useLoad(
+    () => api.get<{ defaultEffort: Effort | null }>("/api/me/default-effort"),
+    [],
+  );
+  // The effort works like the model: chosen for the next message only.
+  const [chosenEffort, setChosenEffort] = useState<Effort | null | undefined>();
+  const effort =
+    chosenEffort !== undefined
+      ? chosenEffort
+      : defaultEffort.data?.defaultEffort;
   // One turn ID per message, kept across retries so a resend starts nothing new.
   const turnId = useRef<string | null>(null);
   const action = useAction();
@@ -676,6 +688,7 @@ function ReplyBox({
             turnId: id,
             text: message,
             ...(model === undefined ? {} : { model }),
+            ...(effort === undefined ? {} : { effort }),
           },
         );
       } catch (error) {
@@ -695,9 +708,10 @@ function ReplyBox({
       turnId.current = null;
       setText("");
       setChosen(undefined);
+      setChosenEffort(undefined);
       onSent();
     });
-  }, [text, model, threadId, action, onSent]);
+  }, [text, model, effort, threadId, action, onSent]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -733,6 +747,11 @@ function ReplyBox({
           error={`Could not load your default model (${defaultModel.error}). "Your default" sends no model, so the server uses your default.`}
         />
       )}
+      {defaultEffort.error && (
+        <ErrorText
+          error={`Could not load your default effort (${defaultEffort.error}). "Your default" sends no effort, so the server uses your default.`}
+        />
+      )}
       <div className="row">
         <ErrorText error={action.error} />
         <span className="grow muted small">Ctrl+Enter to send</span>
@@ -743,6 +762,16 @@ function ReplyBox({
           onChange={(next) => {
             setChosen(next);
             // The server keeps a turn's first model, so a new model needs a new turn.
+            turnId.current = null;
+          }}
+        />
+        <EffortSelect
+          label="Effort"
+          value={effort}
+          disabled={effort === undefined && defaultEffort.loading}
+          onChange={(next) => {
+            setChosenEffort(next);
+            // The server also keeps a turn's first effort.
             turnId.current = null;
           }}
         />

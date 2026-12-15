@@ -319,11 +319,19 @@ test("a husk reuses its git token across turns, a sweeper pause revokes it, and 
   h.advance(2_500);
   await sweep();
   expect((await huskOf(threadId)).state).toBe("paused");
-  expect(gitRevoked()).toEqual([{ token: first, identity: "creator" }]);
+  // The pause also revokes the read token of the spawn's clone (#64).
+  const clone = h.github.scoped.find((s) => s.permission === "read")?.token;
+  expect(gitRevoked()).toHaveLength(2);
+  expect(gitRevoked()).toEqual(
+    expect.arrayContaining([
+      { token: first, identity: "creator" },
+      { token: clone, identity: "creator" },
+    ]),
+  );
 
   const next = await turnWithToken();
   expect(next).not.toBe(first);
-  expect(gitRevoked()).toHaveLength(1);
+  expect(gitRevoked()).toHaveLength(2);
 });
 
 test("a spawn that does not restore the backup clears the Claude Code session, and the thread says so", async () => {

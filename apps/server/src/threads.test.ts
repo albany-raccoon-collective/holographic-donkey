@@ -889,8 +889,9 @@ describe("GitHub tokens", () => {
     // The husk gets a token narrowed to the repo and permission, never the
     // creator's full user token, which stays sealed in Postgres.
     if (!ok.ok || ok.kind !== "github") throw new Error("no token");
-    expect(gitScoped()).toHaveLength(1);
-    const scoped = gitScoped()[0];
+    // The first is the spawn's clone token (#64).
+    expect(gitScoped().map((s) => s.permission)).toEqual(["read", "write"]);
+    const scoped = gitScoped()[1];
     expect(scoped).toMatchObject({
       token: ok.token,
       repo: REPO,
@@ -986,7 +987,8 @@ describe("GitHub tokens", () => {
       ok: false,
       error: { code: "repo-not-allowed" },
     });
-    expect(gitScoped()).toHaveLength(2);
+    // The spawn's clone token (#64) and the two write tokens.
+    expect(gitScoped()).toHaveLength(3);
   });
 
   test("after the project's identity changes, a husk gets a new git token, and the old one is revoked as its old identity (#43)", async () => {
@@ -1277,9 +1279,10 @@ describe("GitHub tokens", () => {
       ok: true,
       identity: { kind: "bot", login: "hd-test[bot]" },
     });
+    // The read token is the spawn's clone token (#64), which the husk reuses.
     expect(h.github.minted).toEqual([
-      { installationId: 77, repo: REPO, permission: "gh" },
       { installationId: 77, repo: REPO, permission: "read" },
+      { installationId: 77, repo: REPO, permission: "gh" },
     ]);
   });
 
@@ -1298,7 +1301,8 @@ describe("GitHub tokens", () => {
     await until(async () => runner.running.has(first));
     // Bob sent it, but gh acts as alice, the creator, with gh access only.
     const ghToken = runner.ghTokens.get(first);
-    expect(h.github.scoped).toEqual([
+    const ghScoped = () => h.github.scoped.filter((s) => s.permission === "gh");
+    expect(ghScoped()).toEqual([
       expect.objectContaining({ token: ghToken, repo: REPO, permission: "gh" }),
     ]);
     // Postgres keeps it sealed only.
@@ -1331,7 +1335,7 @@ describe("GitHub tokens", () => {
     });
     await until(async () => runner.running.has(second));
     const next = runner.ghTokens.get(second);
-    expect(next).toBe(h.github.scoped[1]?.token as string);
+    expect(next).toBe(ghScoped()[1]?.token as string);
     expect(next).not.toBe(ghToken);
     runner.finishTurns();
     await until(async () => h.github.revoked.length === 2);
@@ -1350,7 +1354,9 @@ describe("GitHub tokens", () => {
       text: "x",
     });
     await until(async () => h.github.revoked.length === 1);
+    // The spawn's clone token (#64), then the turn's gh token.
     expect(h.github.minted).toEqual([
+      { installationId: 77, repo: REPO, permission: "read" },
       { installationId: 77, repo: REPO, permission: "gh" },
     ]);
     const runner = [...host.runners.values()][0];
@@ -1723,6 +1729,18 @@ describe("husk git tokens (#43)", () => {
           (s) => s.permission === "gh" && s.token === r.token,
         ),
     );
+  /** The `read` token the spawn's clone asked for (#64), the husk's first git token. */
+  const cloneToken = () => gitScoped()[0]?.token as string;
+  /** Checks that the revoked git tokens are the clone token and `tokens`, in any order. */
+  const expectRevoked = (...tokens: string[]) => {
+    const all = [cloneToken(), ...tokens];
+    expect(gitRevoked()).toHaveLength(all.length);
+    expect(gitRevoked()).toEqual(
+      expect.arrayContaining(
+        all.map((token) => ({ token, identity: "creator" })),
+      ),
+    );
+  };
 
   test("later git commands in a husk reuse one sealed token for each permission", async () => {
     const { huskId, host, write } = await runningTurn();
@@ -1734,7 +1752,9 @@ describe("husk git tokens (#43)", () => {
     });
     if (!read.ok || read.kind !== "github") throw new Error("no token");
     expect(read.token).not.toBe(first);
-    expect(gitScoped().map((s) => s.permission)).toEqual(["write", "read"]);
+    // A read reuses the spawn's clone token.
+    expect(read.token).toBe(cloneToken());
+    expect(gitScoped().map((s) => s.permission)).toEqual(["read", "write"]);
     // Sealed: Postgres never holds the token itself.
     const stored = JSON.stringify(await storedTokens());
     expect(stored).not.toContain(first);
@@ -1775,7 +1795,7 @@ describe("husk git tokens (#43)", () => {
         state,
         at: new Date(h.clock.t).toISOString(),
       });
-      expect(gitRevoked()).toEqual([{ token, identity: "creator" }]);
+      expectRevoked(token);
       expect(await storedTokens()).toEqual([]);
     });
   }
@@ -1800,7 +1820,8 @@ describe("husk git tokens (#43)", () => {
     ).toMatchObject({ ok: false, error: { code: "no-active-turn" } });
     // The turn's end revokes its gh token, not the husk's git token.
     expect(gitRevoked()).toEqual([]);
-    expect(await storedTokens()).toHaveLength(1);
+    // The clone's read token and the write token.
+    expect(await storedTokens()).toHaveLength(2);
   });
 
   test("a thread delete revokes its husk's git tokens before the host answers", async () => {
@@ -1809,7 +1830,7 @@ describe("husk git tokens (#43)", () => {
     expect(
       (await alice.client.req("DELETE", `/api/threads/${threadId}`)).status,
     ).toBe(204);
-    expect(gitRevoked()).toEqual([{ token, identity: "creator" }]);
+    expectRevoked(token);
     expect(await storedTokens()).toEqual([]);
   });
 
@@ -1870,7 +1891,7 @@ describe("husk git tokens (#43)", () => {
     });
     await paused;
     const minted = gitScoped().at(-1)?.token as string;
-    expect(gitRevoked()).toEqual([{ token: minted, identity: "creator" }]);
+    expectRevoked(minted);
     expect(await storedTokens()).toEqual([]);
   });
 });

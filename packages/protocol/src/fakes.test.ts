@@ -17,8 +17,10 @@ import {
   encodeControl,
   encodeLine,
   encodeStreamFrame,
+  type Frame,
   LineDecoder,
   StreamChannel,
+  type Transport,
 } from "./wire.ts";
 
 /** Lets every queued frame arrive. */
@@ -30,6 +32,24 @@ function connect(host: FakeHostAgent, cp: FakeControlPlane) {
   const [hostEnd, cpEnd] = createTransportPair();
   cp.accept(cpEnd);
   return host.connect(hostEnd);
+}
+
+/** A control plane that answers by hand gives each `token.request` a dummy GitHub token. */
+function answerToken(rawCp: Transport, frame: Frame): void {
+  if (typeof frame !== "string" || !frame.includes('"token.request"')) return;
+  rawCp.send(
+    encodeControl({
+      type: "token.response",
+      requestId: JSON.parse(frame).requestId,
+      response: {
+        ok: true,
+        kind: "github",
+        token: "test-token-not-real",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        identity: { kind: "creator", login: "fake-creator" },
+      },
+    }),
+  );
 }
 
 const project = {
@@ -496,7 +516,7 @@ test("a job survives a dropped connection mid-job and runs once", async () => {
   await settle();
   expect(cp.isConnected("chocolate")).toBe(false);
 
-  // The job finishes while the host is offline, so its result has nowhere to go.
+  // The spawn's clone token request has nowhere to go while the host is offline.
   host.completeJobs();
   await settle();
   expect(cp.results).toHaveLength(0);
@@ -510,6 +530,24 @@ test("a job survives a dropped connection mid-job and runs once", async () => {
   });
   expect(host.runs.get("job-spawn")).toBe(1);
   expect(cp.stateReports.filter((r) => r.state === "creating")).toHaveLength(0);
+});
+
+test("completeJobs again while a spawn waits for its clone token does not run it again", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+
+  const result = cp.sendJob("chocolate", spawn, "job-1");
+  await settle();
+  host.completeJobs();
+  host.completeJobs();
+  expect(await result).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
+  });
+  await settle();
+  expect(cp.results.map((r) => r.result.ok)).toEqual([true]);
+  expect(host.husks.get("husk-1")).toBe("running");
 });
 
 test("a retried job ID runs once", async () => {
@@ -725,6 +763,57 @@ test("token requests from a husk reach the control plane and come back", async (
   );
 });
 
+test("a spawn asks for a read token for its project's repo before it returns, and fails if the control plane refuses (#64)", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const asked: { huskId: string; request: unknown; results: number }[] = [];
+  const cp = new FakeControlPlane({
+    tokens: ({ huskId, request }) => {
+      asked.push({ huskId, request, results: cp.results.length });
+      return huskId === "husk-1"
+        ? {
+            ok: true,
+            kind: "github",
+            token: "test-token-not-real",
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            identity: { kind: "creator", login: "fake-creator" },
+          }
+        : {
+            ok: false,
+            error: { code: "no-active-turn", message: "no turn is running" },
+          };
+    },
+  });
+  await connect(host, cp);
+
+  expect(await cp.sendJob("chocolate", spawn, "job-1")).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
+  });
+  const read = { kind: "github", repo: project.repo, permission: "read" };
+  // The request came while the spawn still ran: no result had come yet.
+  expect(asked).toEqual([{ huskId: "husk-1", request: read, results: 0 }]);
+
+  const refused = await cp.sendJob(
+    "chocolate",
+    { ...spawn, huskId: "husk-2" },
+    "job-2",
+  );
+  expect(refused).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: `no token to clone ${project.repo}: no turn is running`,
+    },
+  });
+  expect(asked.at(-1)).toEqual({ huskId: "husk-2", request: read, results: 1 });
+  expect(host.husks.get("husk-2")).toBe("failed");
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-2",
+    state: "failed",
+    reason: `spawn failed: no token to clone ${project.repo}: no turn is running`,
+  });
+});
+
 test("env requests reach the control plane and come back with the test's entries", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const seen: string[] = [];
@@ -851,7 +940,10 @@ test("a lost job.ack leads to one resent result and no rerun", async () => {
   // A control plane that answers by hand and never acks.
   const [hostEnd, rawCp] = createTransportPair();
   const fromHost: string[] = [];
-  rawCp.onFrame = (frame) => fromHost.push(frame as string);
+  rawCp.onFrame = (frame) => {
+    fromHost.push(frame as string);
+    answerToken(rawCp, frame);
+  };
   const registered = host.connect(hostEnd);
   await settle();
   rawCp.send(
@@ -884,6 +976,7 @@ test("an open for a channel ID already used on the connection is refused", async
   const closes: string[] = [];
   const echoed: number[] = [];
   rawCp.onFrame = (frame) => {
+    answerToken(rawCp, frame);
     if (typeof frame === "string") {
       if (frame.includes('"stream.close"')) closes.push(frame);
     } else {

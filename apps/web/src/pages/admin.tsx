@@ -1,9 +1,15 @@
 import { type FormEvent, useState } from "react";
-import { type AdminUser, api, type HostInfo, type InviteInfo } from "../api.ts";
+import {
+  type AdminUser,
+  type AutoUpdateInfo,
+  api,
+  type HostInfo,
+  type InviteInfo,
+} from "../api.ts";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
 /**
- * Admin: hosts, users, and invite links. Every admin route needs recent
+ * Admin: auto-update, hosts, users, and invite links. Every admin route needs recent
  * authentication, so loading this page can show the reauth prompt.
  */
 export function AdminPage({ currentUserId }: { currentUserId: string }) {
@@ -14,6 +20,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
           api.get<{ users: AdminUser[] }>("/api/admin/users"),
           api.get<{ invites: InviteInfo[] }>("/api/admin/invites"),
           api.get<{ hosts: HostInfo[] }>("/api/admin/hosts"),
+          api.get<{ autoUpdate: AutoUpdateInfo }>("/api/admin/auto-update"),
         ]),
       ),
     [],
@@ -35,6 +42,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
     <>
       <h1>Admin</h1>
       <ErrorText error={data.error ?? action.error} />
+      {data.data && <AutoUpdatePanel state={data.data[3].autoUpdate} />}
       <section className="panel">
         <h2>Invite links</h2>
         <p className="muted">
@@ -259,6 +267,52 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
         </table>
       </section>
     </>
+  );
+}
+
+/**
+ * Whether auto-update is on, and the last failed auto-update (#67). hd-setup
+ * turns auto-update off after a failure, until a person turns it on again.
+ */
+function AutoUpdatePanel({ state }: { state: AutoUpdateInfo }) {
+  return (
+    <section className="panel">
+      <h2>Auto-update</h2>
+      {state === null ? (
+        <p className="muted">
+          Auto-update is unknown. The server cannot read the status that{" "}
+          <code>hd-setup</code> writes after each auto-update check.
+        </p>
+      ) : (
+        <p>
+          Auto-update is{" "}
+          {state.on ? (
+            <span className="badge running">On</span>
+          ) : (
+            <span className="badge">Off</span>
+          )}
+          {state.lastCheck && (
+            <span className="muted small">
+              {" "}
+              Last check {formatTime(state.lastCheck)}.
+            </span>
+          )}
+        </p>
+      )}
+      {state?.failed && (
+        <>
+          <p className="error" role="alert">
+            The last auto-update failed
+            {state.failed.at && <> on {formatTime(state.failed.at)}</>}:{" "}
+            {state.failed.reason}
+          </p>
+          <p className="muted small">
+            Fix the cause, then turn auto-update on again on the machine:{" "}
+            <code>sudo deploy/hd-setup auto-update on</code>
+          </p>
+        </>
+      )}
+    </section>
   );
 }
 

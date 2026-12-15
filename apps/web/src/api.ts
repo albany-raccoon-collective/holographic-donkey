@@ -201,6 +201,17 @@ export type HostInfo = {
   /** How many husks are placed on the host and not deleted or failed. */
   husks: number;
 };
+/**
+ * The auto-update state that `hd-setup` pushes into hd-control, as
+ * `GET /api/admin/auto-update` returns it. Null: the server cannot read it.
+ */
+export type AutoUpdateInfo = {
+  on: boolean;
+  lastCheck: string | null;
+  lastResult: string | null;
+  /** The last failed auto-update, until a successful update or `on`. */
+  failed: { at: string | null; reason: string } | null;
+} | null;
 export type InviteInfo = {
   id: string;
   createdAt: string;

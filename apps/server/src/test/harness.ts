@@ -288,6 +288,7 @@ export async function startServer(
     jobTimeoutMs?: number;
     turnStartTimeoutMs?: number;
     webDistDir?: string;
+    autoUpdateStatusFile?: string;
     lifecycle?: Partial<LifecycleSettings>;
   } = {},
   kept?: Kept,
@@ -322,6 +323,7 @@ export async function startServer(
     basePollIntervalMs: 300_000,
     buildTimeoutMs: 3_600_000,
     webDistDir: options.webDistDir,
+    autoUpdateStatusFile: options.autoUpdateStatusFile,
   };
   const github = new FakeGithub(() => clock.t);
   const anthropic = new FakeAnthropic();

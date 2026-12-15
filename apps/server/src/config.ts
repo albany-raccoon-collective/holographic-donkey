@@ -41,6 +41,8 @@ export interface Config {
   buildTimeoutMs: number;
   /** The built web UI to serve, if any. */
   webDistDir?: string;
+  /** The auto-update status that `hd-setup` pushes into hd-control (#67). */
+  autoUpdateStatusFile?: string;
   github?: GithubAppConfig;
   lifecycle: LifecycleSettings;
 }
@@ -222,6 +224,8 @@ export async function loadConfig(
     basePollIntervalMs: pollMinutes * 60 * 1000,
     buildTimeoutMs: buildMinutes * 60 * 1000,
     webDistDir: env.WEB_DIST_DIR,
+    autoUpdateStatusFile:
+      env.AUTO_UPDATE_STATUS_FILE ?? "/etc/holographic-donkey/auto-update.json",
     github,
     lifecycle: lifecycle(env),
   };

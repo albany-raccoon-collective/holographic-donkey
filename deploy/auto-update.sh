@@ -39,6 +39,9 @@ auto_units=(hd-auto-update.timer hd-auto-update.service)
 auto_unit_dir=/etc/systemd/system
 # The longest time in seconds that `auto-update off` waits for a check.
 auto_off_wait=600
+# The status file in hd-control that GET /api/admin/auto-update reads (#67).
+# /etc/holographic-donkey is root:hd 0750, so hd-server can read it.
+auto_status_file=/etc/holographic-donkey/auto-update.json
 
 # --- Auto-update state: key=value lines in $state_dir/auto-update -----------
 
@@ -602,6 +605,9 @@ auto_apply() {
     return 1
   fi
   aunset UPDATING
+  # A successful update clears an old failure, so the Admin page stops
+  # showing it.
+  rm -f "$state_dir/auto-update.failed"
   auto_result "updated from ${old:0:12} to ${new:0:12}"
 }
 
@@ -720,6 +726,44 @@ auto_update_off() {
     return 1
   fi
   say "Auto-update is off."
+}
+
+# --- The status for the Admin page ------------------------------------------
+
+# Prints the state of auto-update as JSON: on or off, the last check and its
+# result, and the failure with its time and reason, or null.
+auto_status_json() {
+  local on=false last at='' reason='' failed=''
+  if [[ -f $auto_unit_dir/hd-auto-update.timer ]]; then on=true; fi
+  last=$(aget_number LAST_CHECK)
+  if [[ -n $last ]]; then last=$(date -u -d "@$last" '+%FT%TZ'); fi
+  if [[ -f $state_dir/auto-update.failed ]]; then
+    failed=1
+    reason=$(<"$state_dir/auto-update.failed")
+    # auto_fail writes "<date> <time> UTC <reason>".
+    if [[ $reason =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})\ ([0-9]{2}:[0-9]{2}:[0-9]{2})\ UTC\ (.*)$ ]]; then
+      at="${BASH_REMATCH[1]}T${BASH_REMATCH[2]}Z" reason=${BASH_REMATCH[3]}
+    fi
+  fi
+  jq -n --argjson on "$on" --arg last "$last" --arg result "$(aget LAST_RESULT)" \
+    --arg failed "$failed" --arg at "$at" --arg reason "$reason" '
+    def orNull: if . == "" then null else . end;
+    { on: $on, lastCheck: ($last | orNull), lastResult: ($result | orNull),
+      failed: (if $failed == "" then null else { at: ($at | orNull), reason: $reason } end) }'
+}
+
+push_status() {
+  incus file push --project hd --uid 0 --gid 0 --mode 0644 "$1" "hd-control$auto_status_file" >/dev/null
+}
+
+# Pushes the status into hd-control, for the Admin page. Callers run it after
+# the whole run, so after a rollback and its database restore. A failed push
+# does not fail the command: the Admin page then shows the older status.
+auto_publish() {
+  if auto_status_json >"$state_dir/auto-update.json" && push_status "$state_dir/auto-update.json"; then
+    return 0
+  fi
+  say "Warning: cannot write the auto-update status to $auto_status_file in hd-control."
 }
 
 auto_status() {

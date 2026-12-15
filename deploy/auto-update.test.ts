@@ -181,6 +181,8 @@ services_healthy() { [[ -z \${FAIL_HEALTH:-} ]]; }
 rollback_containers() { call "rollback $1 $2"; }
 rebuild_template() { call "rebuild $1 $2"; }
 auto_update_off() { call "off $*"; }
+# Records each status that the command pushes into hd-control, one JSON line.
+push_status() { jq -c . "$1" >>"$state_dir/pushed"; }
 `;
   const r = Bun.spawnSync(["bash", "-c", prelude + body], {
     env: {
@@ -1125,4 +1127,118 @@ auto_update_off ${args}`,
     "When the check ends, run again: sudo deploy/hd-setup auto-update off",
   );
   expect(hung.out).not.toContain("Auto-update is off.");
+});
+
+// The status that the Admin page shows (#67), as auto_status_json makes it.
+type Status = {
+  on: boolean;
+  lastCheck: string | null;
+  lastResult: string | null;
+  failed: { at: string | null; reason: string } | null;
+};
+const pushed = (): (Status | string)[] =>
+  read("pushed")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => (l.startsWith("{") ? JSON.parse(l) : l));
+
+test("the status holds on or off, the last check and result, and the failure with its time and reason", () => {
+  const status = (body: string): Status =>
+    JSON.parse(sh(`auto_unit_dir=${dir}/units\n${body}\nauto_status_json`).out);
+  expect(status("")).toEqual({
+    on: false,
+    lastCheck: null,
+    lastResult: null,
+    failed: null,
+  });
+  mkdirSync(join(dir, "units"));
+  writeFileSync(join(dir, "units/hd-auto-update.timer"), "");
+  writeFileSync(
+    join(dir, "auto-update.failed"),
+    `2026-12-15 03:51:31 UTC The update failed: "x" broke. Auto-update is off.\n`,
+  );
+  expect(
+    status(`aset LAST_CHECK 1765800000; aset LAST_RESULT 'failed: it broke'`),
+  ).toEqual({
+    on: true,
+    lastCheck: "2025-12-15T12:00:00Z",
+    lastResult: "failed: it broke",
+    failed: {
+      at: "2026-12-15T03:51:31Z",
+      reason: `The update failed: "x" broke. Auto-update is off.`,
+    },
+  });
+  // A failure without the time keeps all of its text as the reason.
+  writeFileSync(join(dir, "auto-update.failed"), "something odd\n");
+  expect(status("").failed).toEqual({ at: null, reason: "something odd" });
+});
+
+// The install state of a control plane with a complete gate, for main.
+const controlState = () => {
+  writeFileSync(
+    join(dir, "setup-state"),
+    `set ROLE=control\nset APPROVERS=${APPROVER_ID}\nset APPROVAL_WORKFLOW_ID=${WF_ID}\n`,
+  );
+  mkdirSync(join(dir, "src/.git"), { recursive: true });
+};
+
+test("a failed run pushes the status after the rollback and its restore, with the failure", () => {
+  controlState();
+  const r = sh(
+    `rollback_containers() { call "rollback $1 $2"; echo rollback >>"$state_dir/pushed"; }
+auto_unit_dir=${dir}/units
+main auto-update run`,
+    { FAIL_HEALTH: "1", DUMP_MADE: "1" },
+    true,
+  );
+  expect(r.code).toBe(1);
+  const [first, status, ...rest] = pushed();
+  expect([first, rest]).toEqual(["rollback", []]);
+  expect(status).toMatchObject({ on: false, lastResult: expect.any(String) });
+  const failed = (status as Status).failed;
+  expect(failed?.at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  expect(failed?.reason).toContain(
+    `failed: the services do not answer after the restart. It restored the pre-update dump ${dump}`,
+  );
+});
+
+test("the failure goes away after a successful update, or after auto-update on", () => {
+  controlState();
+  mkdirSync(join(dir, "units"));
+  writeFileSync(join(dir, "units/hd-auto-update.timer"), "");
+  const failure = () =>
+    writeFileSync(
+      join(dir, "auto-update.failed"),
+      "2026-12-15 03:51:31 UTC The update failed.\n",
+    );
+  const last = () => pushed().at(-1) as Status;
+
+  failure();
+  const run = sh(`auto_unit_dir=${dir}/units; main auto-update run`, {}, true);
+  expect(run.code).toBe(0);
+  expect(last()).toMatchObject({
+    on: true,
+    failed: null,
+    lastResult: `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  });
+
+  failure();
+  rmSync(join(dir, "pushed"));
+  const on = sh(
+    `systemctl() { :; }; install() { :; }; auto_unit_dir=${dir}/units
+main auto-update on --approvers 42`,
+    gateEnv,
+    true,
+  );
+  expect(on.code).toBe(0);
+  expect(last()).toMatchObject({ on: true, failed: null });
+
+  // off pushes too. On a second machine, nothing is pushed.
+  const count = pushed().length;
+  expect(sh("main auto-update off", {}, true).code).toBe(0);
+  expect(pushed()).toHaveLength(count + 1);
+  writeFileSync(join(dir, "setup-state"), "set ROLE=host\n");
+  sh("main auto-update off", {}, true);
+  expect(pushed()).toHaveLength(count + 1);
 });

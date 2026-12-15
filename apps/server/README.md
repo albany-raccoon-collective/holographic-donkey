@@ -54,6 +54,7 @@ Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-
 | `BUILD_TIMEOUT_MINUTES` | How long a setup template build may run. A build that has not answered by then fails, gets no more tokens, and new husks of the project start without setup. Default 60, for a slow `.agents/setup`. |
 | `BASE_BRANCH_POLL_MINUTES` | How often the server reads the base branch of each project with a thread used in the last 7 days, and builds a new setup template when it moved. Default 5. |
 | `WEB_DIST_DIR` | The built web UI to serve, if any. |
+| `AUTO_UPDATE_STATUS_FILE` | The auto-update status that `hd-setup` pushes into `hd-control` after each auto-update command, for the Admin page (#67). Default `/etc/holographic-donkey/auto-update.json`. |
 | `HUSK_PAUSE_AFTER_WORK_SECONDS` | A running husk pauses after this long without agent work (a queued or running turn) and `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` without interaction. Default 300. |
 | `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` | See above. An interaction is a message, an open thread stream, the terminal, or a portal. Default 1200. |
 | `HUSK_STOP_AFTER_SECONDS` | A paused husk stops after this long without use. A stop writes a backup on the host. Default 3600. |

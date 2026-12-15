@@ -1,8 +1,8 @@
 # The ACL on hdctl0, the bridge of the Incus project hd (hd-control and
 # hd-host). hd-setup replaces @HD_CONTROL_IP@ with the address of hd-control,
-# @HD_LAN_SUBNET@ with the LAN subnet, @HD_HUSK_SUBNET@ with the subnet of
-# hdhusk0, and @HD_REMOTE_SOURCES@ with ",<LAN subnet>" for --remote-hosts or
-# with nothing.
+# @HD_LAN_SUBNET@ with the LAN subnets (a list separated by commas),
+# @HD_HUSK_SUBNET@ with the subnet of hdhusk0, and @HD_REMOTE_SOURCES@ with
+# ",<LAN subnets>" for --remote-hosts or with nothing.
 # The bridge sets security.acls.default.ingress.action=reject and
 # security.acls.default.egress.action=allow, so the containers reach the
 # internet and the Incus API, and only these connections reach them. Other

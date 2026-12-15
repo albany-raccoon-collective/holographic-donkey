@@ -359,7 +359,12 @@ The two network ACLs hold the network rules:
   Port 8443 takes them only from `hdhusk0`, and also from the LAN subnet with `--remote-hosts`.
   Other bridges on the machine reach neither port.
   Bridge ACLs do not filter traffic between `hd-control` and `hd-host`, because they are on the same bridge.
-  The LAN subnet is the subnet of the LAN address; give `--lan-subnet` for another one.
+  The LAN subnet is the subnet of the LAN address.
+  To let more sources in, such as a VPN or a second VLAN, give `install` the full list with `--lan-subnet`, separated by commas, such as `--lan-subnet 192.168.1.0/24,100.64.0.0/10`.
+  Each entry must be in one of these ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (shared address space, which Tailscale uses), `169.254.0.0/16`, `fc00::/7`, or `fe80::/10`.
+  `hd-setup` refuses public ranges, `0.0.0.0/0`, and `::/0`, and one entry must contain the LAN address.
+  Later runs keep the list, and a new list changes the ACL.
+  With UFW active, only traffic in on the LAN interface reaches the proxy devices; see [UFW](#ufw).
 
 The ACL cannot keep husks away from the machine itself: it allows public IPv4, which includes a public address of the machine, and Incus lets DNS reach every address of the machine before the ACLs run.
 [`husk-input.nft`](husk-input.nft), loaded by `hd-husk-input.service`, lets traffic from `hdhusk0` to the machine through only for DHCP and for DNS to the bridge's own gateway, and drops the rest.

@@ -7,6 +7,7 @@ import {
   type ClaudeCodeEvent,
   encodeLine,
   type FakeAgentRunner,
+  type FakeAgentRunnerOptions,
   HUSK_DELETED_REASON,
   LineDecoder,
   type StreamChannel,
@@ -28,6 +29,8 @@ import {
 } from "./test/harness.ts";
 import {
   HOST_TIMEOUT_REASON,
+  OLD_RUNNER_EFFORT_KIND,
+  OLD_RUNNER_EFFORT_NOTICE,
   RESTORE_MESSAGE_MAX,
   RUNNER_NO_START_REASON,
   Turns,
@@ -850,6 +853,422 @@ describe("models", () => {
     expect((await bob.client.req("GET", "/api/me/default-model")).body).toEqual(
       { defaultModel: null },
     );
+  });
+});
+
+describe("efforts", () => {
+  const send = (
+    user: ActiveUser,
+    threadId: string,
+    extra: Record<string, unknown> = {},
+  ) =>
+    user.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "x",
+      ...extra,
+    });
+  const setDefault = async (user: ActiveUser, defaultEffort: unknown) =>
+    user.client.req("PUT", "/api/me/default-effort", { defaultEffort });
+  const notices = async (user: ActiveUser, threadId: string) =>
+    (await user.client.req("GET", `/api/threads/${threadId}`)).body.thread
+      .notices as { message: string; kind: string | null }[];
+  const allDone = async (user: ActiveUser, threadId: string) =>
+    (await turns(user, threadId)).every(
+      (turn: { status: string }) => turn.status === "completed",
+    );
+
+  /**
+   * A host that records each line the server sends to a runner. While
+   * `hold` is true, the runner gets no line; `release()` delivers them.
+   * The runner never gets the first `turn.start` of each turn ID in `drop`.
+   */
+  async function recordingHost(runner: FakeAgentRunnerOptions = {}) {
+    const sent: Record<string, unknown>[] = [];
+    const held: Uint8Array[] = [];
+    const deliver: ((data: Uint8Array) => void)[] = [];
+    const channels: StreamChannel[] = [];
+    const drop = new Set<string>();
+    const gate = { hold: false };
+    const host = await connectHost(h, "host-1", {
+      runner,
+      host: {
+        onStream: (open, channel) => {
+          if (open.kind !== "agent-events") return channel.close("no");
+          channels.push(channel);
+          host.runnerFor(open.huskId).attach(channel);
+          const inner = channel.onData;
+          if (inner) deliver.push(inner);
+          const lines = new LineDecoder();
+          channel.onData = (data) => {
+            for (const line of lines.push(data)) {
+              const message = JSON.parse(line);
+              sent.push(message);
+              if (message.type === "turn.start" && drop.delete(message.turnId))
+                continue;
+              const bytes = encodeLine(message);
+              if (gate.hold) held.push(bytes);
+              else inner?.(bytes);
+            }
+          };
+        },
+      },
+    });
+    const release = () => {
+      gate.hold = false;
+      for (const bytes of held.splice(0)) deliver.at(-1)?.(bytes);
+    };
+    const starts = () => sent.filter((line) => line.type === "turn.start");
+    return { host, sent, starts, gate, release, drop, channels };
+  }
+
+  /**
+   * Sends a turn whose first turn.start the runner never gets, then closes
+   * the channel, so the server opens a new one and sends turn.start again.
+   * With `holdResend`, the runner gets no line on the new channel.
+   */
+  async function resentTurn(
+    runner: FakeAgentRunnerOptions,
+    holdResend: boolean,
+  ) {
+    const { alice, threadId } = await sharedThread();
+    const recording = await recordingHost(runner);
+    const turnId = crypto.randomUUID();
+    recording.drop.add(turnId);
+    await send(alice, threadId, { turnId, effort: "high" });
+    await until(() => recording.starts().length === 1);
+    recording.gate.hold = holdResend;
+    recording.channels[0]?.close("dropped");
+    // The server reopens the channel after 1 s.
+    await until(() => recording.channels.length === 2, 4000);
+    return { alice, threadId, turnId, ...recording };
+  }
+
+  test("a turn.start sent again to an old runner posts the notice only once", async () => {
+    await h.close();
+    h = await startServer({ runnerAcceptsTimeoutMs: 200 });
+    const { alice, threadId, turnId, starts } = await resentTurn(
+      { turnStartFields: null },
+      false,
+    );
+    await until(() => allDone(alice, threadId));
+    expect(starts().map((start) => start.turnId)).toEqual([turnId, turnId]);
+    expect(starts().some((start) => "effort" in start)).toBe(false);
+    expect(await notices(alice, threadId)).toEqual([
+      expect.objectContaining({
+        message: OLD_RUNNER_EFFORT_NOTICE,
+        kind: OLD_RUNNER_EFFORT_KIND,
+      }),
+    ]);
+  });
+
+  test("a cancel during the resend wait stops a turn that the runner already runs", async () => {
+    const { alice, threadId } = await sharedThread();
+    const { host, sent, gate, release, channels } = await recordingHost({
+      autoComplete: false,
+    });
+    const reply = await send(alice, threadId, { effort: "high" });
+    const turnId = reply.body.turn.id as string;
+    await until(
+      async () => (await turns(alice, threadId))[0]?.startedAt !== null,
+    );
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    expect(runner.running.has(turnId)).toBe(true);
+    // As after a server restart before the server stored turn.started: the
+    // server resends turn.start for a turn that the runner already runs.
+    await h.db.query("UPDATE turns SET started_at = NULL WHERE id = $1", [
+      turnId,
+    ]);
+    gate.hold = true;
+    channels[0]?.close("dropped");
+    await until(
+      () => sent.filter((line) => line.type === "runner.hello").length === 2,
+      4000,
+    );
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    expect((await turns(alice, threadId))[0].status).toBe("cancelled");
+    release();
+    await until(() => !runner.running.has(turnId));
+    expect(runner.starts.get(turnId)).toBe(1);
+    expect(
+      sent.some((line) => line.type === "turn.stop" && line.turnId === turnId),
+    ).toBe(true);
+  });
+
+  test("a cancel during the wait for the report on a resent turn.start sends no turn.start", async () => {
+    const { alice, threadId, turnId, host, sent, starts, release } =
+      await resentTurn({}, true);
+    // The second runner.hello is out, so the resend waits for the report.
+    await until(
+      () => sent.filter((line) => line.type === "runner.hello").length === 2,
+    );
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    expect((await turns(alice, threadId))[0].status).toBe("cancelled");
+    release();
+    // The pump holds the thread's lock until sendStart is done.
+    await h.app.services.turns.idle();
+    expect([...host.runners.values()][0]?.hellos).toBe(2);
+    // The host gets the server's lines in order, so the next turn's
+    // turn.start comes after any resent turn.start of the cancelled turn.
+    const next = await send(alice, threadId);
+    await until(() =>
+      starts().some((start) => start.turnId === next.body.turn.id),
+    );
+    expect(starts().map((start) => start.turnId)).toEqual([
+      turnId,
+      next.body.turn.id,
+    ]);
+    expect([...host.runners.values()][0]?.starts.has(turnId)).toBe(false);
+  });
+
+  test("turn.start has the message's effort, else the sender's default; without one it has no effort key", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    const { host, sent, starts } = await recordingHost();
+    expect((await setDefault(alice, "high")).body).toEqual({
+      defaultEffort: "high",
+    });
+    const sentTurns = [
+      await send(alice, threadId, { effort: "max" }),
+      await send(alice, threadId),
+      await send(bob, threadId),
+      await send(alice, threadId, { effort: null }),
+    ];
+    for (const reply of sentTurns) expect(reply.status).toBe(202);
+    const ids = sentTurns.map((reply) => reply.body.turn.id as string);
+    await until(() => allDone(alice, threadId));
+    expect(
+      ids.map((id) => {
+        const start = starts().find((line) => line.turnId === id);
+        return start && "effort" in start ? start.effort : "no key";
+      }),
+    ).toEqual(["max", "high", "no key", "no key"]);
+    const runner = [...host.runners.values()][0];
+    expect(ids.map((id) => runner?.efforts.get(id))).toEqual([
+      "max",
+      "high",
+      undefined,
+      undefined,
+    ]);
+    expect(
+      (await turns(bob, threadId)).map(
+        (turn: { effort: unknown }) => turn.effort,
+      ),
+    ).toEqual(["max", "high", null, null]);
+    // One channel, so one runner.hello, before turn.resume.
+    expect(sent.slice(0, 2).map((line) => line.type)).toEqual([
+      "runner.hello",
+      "turn.resume",
+    ]);
+    expect(runner?.hellos).toBe(1);
+    expect(await notices(alice, threadId)).toEqual([]);
+  });
+
+  test("a turn with no effort on an old runner starts at once, with no wait for its report", async () => {
+    await h.close();
+    // Longer than `until` waits, so a wait for the report fails the test.
+    h = await startServer({ runnerAcceptsTimeoutMs: 60_000 });
+    const { alice, threadId } = await sharedThread();
+    const { host, starts } = await recordingHost({ turnStartFields: null });
+    await send(alice, threadId);
+    await send(alice, threadId, { effort: null });
+    await until(() => allDone(alice, threadId));
+    expect(starts().some((start) => "effort" in start)).toBe(false);
+    expect([...host.runners.values()][0]?.refusedStarts).toEqual([]);
+    expect(await notices(alice, threadId)).toEqual([]);
+  });
+
+  test("a turn with an effort on an old runner runs without it and shows a notice; the channel waits once", async () => {
+    await h.close();
+    const wait = 1500;
+    h = await startServer({ runnerAcceptsTimeoutMs: wait });
+    const { alice, threadId } = await sharedThread();
+    const { host, starts } = await recordingHost({ turnStartFields: null });
+    const first = await send(alice, threadId, { effort: "high" });
+    await until(() => allDone(alice, threadId), wait + 3000);
+    const sentAt = Date.now();
+    const second = await send(alice, threadId, { effort: "low" });
+    await until(() => allDone(alice, threadId));
+    // The second turn.start on the channel does not wait again.
+    expect(Date.now() - sentAt).toBeLessThan(wait);
+    const ids = [first.body.turn.id, second.body.turn.id];
+    expect(starts().map((start) => start.turnId)).toEqual(ids);
+    expect(starts().some((start) => "effort" in start)).toBe(false);
+    const runner = [...host.runners.values()][0];
+    expect(runner?.refusedStarts).toEqual([]);
+    expect(runner?.hellos).toBe(1);
+    // The turn keeps the effort its sender chose.
+    expect(
+      (await turns(alice, threadId)).map(
+        (turn: { effort: unknown }) => turn.effort,
+      ),
+    ).toEqual(["high", "low"]);
+    expect(await notices(alice, threadId)).toEqual(
+      [
+        { message: OLD_RUNNER_EFFORT_NOTICE, kind: OLD_RUNNER_EFFORT_KIND },
+        { message: OLD_RUNNER_EFFORT_NOTICE, kind: OLD_RUNNER_EFFORT_KIND },
+      ].map((notice) => expect.objectContaining(notice)),
+    );
+  });
+
+  test("a turn with an effort waits for a slow runner's report and then sends the effort", async () => {
+    const { alice, threadId } = await sharedThread();
+    const { host, starts, gate, release } = await recordingHost();
+    gate.hold = true;
+    const reply = await send(alice, threadId, { effort: "xhigh" });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    await Bun.sleep(100);
+    expect(starts()).toEqual([]);
+    release();
+    await until(() => allDone(alice, threadId));
+    expect(starts()).toEqual([
+      expect.objectContaining({ turnId: reply.body.turn.id, effort: "xhigh" }),
+    ]);
+    expect([...host.runners.values()][0]?.efforts.get(reply.body.turn.id)).toBe(
+      "xhigh",
+    );
+    expect(await notices(alice, threadId)).toEqual([]);
+  });
+
+  for (const how of ["a cancel", "a husk stop"] as const) {
+    test(`${how} during the wait for the runner's report sends no turn.start`, async () => {
+      const { alice, threadId } = await sharedThread();
+      const { host, sent, starts, gate, release } = await recordingHost();
+      gate.hold = true;
+      const reply = await send(alice, threadId, { effort: "high" });
+      const turnId = reply.body.turn.id as string;
+      // runner.hello is out, so sendStart waits for the report.
+      await until(() => sent.some((line) => line.type === "runner.hello"));
+      let cancelled: Promise<unknown> = Promise.resolve();
+      let commit = () => {};
+      if (how === "a cancel") {
+        // Hold the cancel's commit, so the turn still reads as running
+        // after the wait, and only `unsent` shows the stop.
+        const transaction = h.db.transaction;
+        let entered = false;
+        const held = new Promise<void>((resolve) => {
+          commit = resolve;
+        });
+        h.db.transaction = (async (fn) => {
+          entered = true;
+          await held;
+          return transaction(fn);
+        }) as typeof transaction;
+        cancelled = alice.client.req(
+          "POST",
+          `/api/threads/${threadId}/turns/${turnId}/cancel`,
+          {},
+        );
+        await until(() => entered);
+        h.db.transaction = transaction;
+      } else {
+        // A stop report ends the turn here and keeps the channel open.
+        const [huskId] = [...host.agent.husks.keys()] as string[];
+        await h.app.services.turns.huskState("host-1", {
+          type: "husk.state",
+          huskId: huskId as string,
+          state: "stopped",
+          at: new Date(h.clock.t).toISOString(),
+        });
+        await until(
+          async () => (await turns(alice, threadId))[0]?.status !== "running",
+        );
+      }
+      release();
+      // The pump holds the thread's lock until sendStart is done.
+      await h.app.services.turns.idle();
+      expect([...host.runners.values()][0]?.hellos).toBe(1);
+      commit();
+      await cancelled;
+      expect((await turns(alice, threadId))[0].status).toBe(
+        how === "a cancel" ? "cancelled" : "failed",
+      );
+      // The host gets the server's lines in order, so the next turn's
+      // turn.start comes after any turn.start of the stopped turn.
+      const next = await send(alice, threadId);
+      await until(() =>
+        starts().some((start) => start.turnId === next.body.turn.id),
+      );
+      expect(starts().map((start) => start.turnId)).toEqual([
+        next.body.turn.id,
+      ]);
+    });
+  }
+
+  test("an effort outside the schema gets 400 and starts no turn", async () => {
+    const { alice, threadId } = await sharedThread();
+    for (const effort of ["ultracode", "MAX", "minimal", "", 3]) {
+      const reply = await send(alice, threadId, { effort });
+      expect(reply.status).toBe(400);
+      expect(reply.body.error.code).toBe("invalid-request");
+      expect((await setDefault(alice, effort)).status).toBe(400);
+    }
+    expect((await setDefault(alice, undefined)).status).toBe(400);
+    expect(await turns(alice, threadId)).toHaveLength(0);
+    const mine = await alice.client.req("GET", "/api/me/default-effort");
+    expect(mine.body).toEqual({ defaultEffort: null });
+  });
+
+  test("a user sets and clears a default effort, and reads only their own", async () => {
+    const alice = await activeUser(h, "alice");
+    const bob = await activeUser(h, "bob");
+    const read = async (user: ActiveUser) =>
+      (await user.client.req("GET", "/api/me/default-effort")).body;
+    expect(await read(alice)).toEqual({ defaultEffort: null });
+    await setDefault(alice, "max");
+    await setDefault(bob, "low");
+    expect(
+      await h.db.query("SELECT default_effort FROM users WHERE id = $1", [
+        alice.id,
+      ]),
+    ).toEqual([{ default_effort: "max" }]);
+    expect(await read(alice)).toEqual({ defaultEffort: "max" });
+    expect(await read(bob)).toEqual({ defaultEffort: "low" });
+    expect((await setDefault(bob, null)).body).toEqual({
+      defaultEffort: null,
+    });
+    expect(await read(alice)).toEqual({ defaultEffort: "max" });
+    expect(await read(bob)).toEqual({ defaultEffort: null });
+  });
+
+  test("the turn's effort reaches Anthropic through the model proxy", async () => {
+    const { alice, threadId } = await sharedThread();
+    const { host } = await recordingHost({ autoComplete: false });
+    const reply = await send(alice, threadId, { effort: "xhigh" });
+    const turnId = reply.body.turn.id as string;
+    const [huskId] = await until(() => host.agent.husks.size === 1).then(
+      () => [...host.agent.husks.keys()] as string[],
+    );
+    const runner = host.runnerFor(huskId as string);
+    await until(() => runner.running.has(turnId));
+    // Claude Code with `--effort xhigh` sends it as `output_config.effort`
+    // (#225). The fake runner has no Claude Code, so make that call here.
+    const token = await host.agent.requestTurnToken(huskId as string);
+    if (!token.ok || token.kind !== "turn") throw new Error("no token");
+    const response = await fetch(`${h.huskBase}/model-proxy/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": token.token, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-test",
+        stream: true,
+        messages: [],
+        output_config: { effort: runner.efforts.get(turnId) },
+      }),
+    });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(JSON.parse(h.anthropic.calls.at(-1)?.body ?? "{}")).toMatchObject({
+      output_config: { effort: "xhigh" },
+    });
+    runner.finishTurns();
   });
 });
 

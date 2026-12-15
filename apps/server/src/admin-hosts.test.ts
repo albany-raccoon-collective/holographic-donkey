@@ -39,7 +39,7 @@ test("an admin sees each host, whether it is connected now, and its last capacit
     },
   });
   await until(() => h.app.services.hub.capacity("host-live") !== undefined);
-  // One live husk and one deleted husk on host-live.
+  // One live husk, one deleted husk, and one failed husk on host-live.
   await h.db.query(
     `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity)
      VALUES ('p', $1, 'o/r', 'main', '{}'::jsonb, 'creator')`,
@@ -48,6 +48,7 @@ test("an admin sees each host, whether it is connected now, and its last capacit
   for (const [n, state] of [
     ["1", "running"],
     ["2", "deleted"],
+    ["3", "failed"],
   ]) {
     await h.db.query(
       "INSERT INTO threads (id, project_id, creator_user_id, title) VALUES ($1, 'p', $2, 't')",

@@ -198,7 +198,7 @@ export type HostInfo = {
   connectedSince: string | null;
   /** The host's last capacity report. Null: it never sent one. */
   capacity: Capacity | null;
-  /** How many husks are placed on the host and not deleted. */
+  /** How many husks are placed on the host and not deleted or failed. */
   husks: number;
 };
 export type InviteInfo = {

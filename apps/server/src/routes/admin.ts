@@ -102,7 +102,7 @@ export function adminRoutes(s: Services): Route[] {
         // which only a register writes (#60).
         const rows = await s.db.query<Record<string, unknown>>(
           `SELECT h.id, h.capacity,
-             (SELECT count(*) FROM husks k WHERE k.host_id = h.id AND k.state <> 'deleted')::int AS husks
+             (SELECT count(*) FROM husks k WHERE k.host_id = h.id AND k.state NOT IN ('deleted', 'failed'))::int AS husks
            FROM hosts h ORDER BY h.id`,
         );
         return json({

@@ -268,6 +268,7 @@ const ENV = `HD_HOST_ID=chocolate
 HD_BACKUP_LIMIT_MIB=100
 
 HD_HUSK_TEMPLATE=husk-base
+HD_BASE_VM=husk-base
 `;
 const restarts = () => {
   try {
@@ -319,9 +320,10 @@ test("--backup-limit-mib adds the setting on a new line when host-agent.env has 
 // Runs ensure_host_agent with stubs for Incus, openssl, and the control
 // plane. hd-host has a host token if `token` is true. Each restart of
 // hd-host-agent records the HD_BACKUP_LIMIT_MIB line at that time, so the
-// test sees whether the restart came after the write.
-function hostAgent(token: boolean, flag: string) {
-  writeFileSync(join(dir, "host-agent.env"), ENV);
+// test sees whether the restart came after the write. host-agent.env starts
+// as `env`.
+function hostAgent(token: boolean, flag: string, env = ENV) {
+  writeFileSync(join(dir, "host-agent.env"), env);
   writeFileSync(join(dir, "ca.crt"), "ca\n");
   return bash(`
 . ${hdSetup}
@@ -336,7 +338,9 @@ openssl() { echo "sha256 Fingerprint=AB:CD"; }
 in_ctl() { if [[ $1 == runuser ]]; then echo 0; else echo hdh_test-token-not-real; fi; }
 in_host() {
   case "$1 $2" in
-  "systemctl restart") echo "restart $(grep BACKUP "$host_env")" >>${dir}/restarts ;;
+  "systemctl restart")
+    echo "restart $(grep BACKUP "$host_env")" >>${dir}/restarts
+    grep BASE_VM "$host_env" >>${dir}/base-restarts || : ;;
   "systemctl is-active") ;;
   "test -s") ${token ? ":" : "false"} ;;
   "test -f") false ;;
@@ -363,6 +367,94 @@ test.each([
     expect(restarts()).toBe(expected);
   },
 );
+
+test("ensure_host_agent writes HD_BASE_VM from HD_HUSK_TEMPLATE and restarts the host agent after the write, and a second run changes nothing", () => {
+  const env = "HD_HOST_ID=chocolate\nHD_HUSK_TEMPLATE=other-base\n";
+  const first = hostAgent(true, "", env);
+  expect(first.code).toBe(0);
+  expect(first.out).toContain("hd-host: HD_BASE_VM=other-base\n");
+  const after = readFileSync(join(dir, "host-agent.env"), "utf8");
+  expect(after).toStartWith(`${env}HD_BASE_VM=other-base\n`);
+  expect(readFileSync(join(dir, "base-restarts"), "utf8")).toBe(
+    "HD_BASE_VM=other-base\n",
+  );
+
+  // A changed template name replaces the old value.
+  const renamed = after.replace(
+    "HUSK_TEMPLATE=other-base",
+    "HUSK_TEMPLATE=new-base",
+  );
+  rmSync(join(dir, "base-restarts"));
+  expect(hostAgent(true, "", renamed).code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toStartWith(
+    "HD_HOST_ID=chocolate\nHD_HUSK_TEMPLATE=new-base\nHD_BASE_VM=new-base\n",
+  );
+  expect(readFileSync(join(dir, "base-restarts"), "utf8")).toBe(
+    "HD_BASE_VM=new-base\n",
+  );
+
+  rmSync(join(dir, "restarts"));
+  const again = hostAgent(
+    true,
+    "",
+    readFileSync(join(dir, "host-agent.env"), "utf8"),
+  );
+  expect(again.code).toBe(0);
+  expect(again.out).not.toContain("HD_BASE_VM");
+  expect(restarts()).toBe("");
+});
+
+test("ensure_host_agent stops when HD_HUSK_TEMPLATE is missing or is not a VM name, and changes nothing", () => {
+  for (const env of [
+    "HD_HOST_ID=chocolate\n",
+    "HD_HOST_ID=chocolate\nHD_HUSK_TEMPLATE='a b'\n",
+  ]) {
+    const r = hostAgent(true, "", env);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("HD_HUSK_TEMPLATE in");
+    expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(env);
+    expect(restarts()).toBe("");
+  }
+});
+
+test("update writes HD_BASE_VM before it changes a container, and a failed write stops it before any push", () => {
+  const update = (base: string) =>
+    bash(`
+. ${hdSetup}
+calls=${dir}/calls
+backup_limit_mib='' commit='' branch=main deploy=${dir}/deploy
+id() { echo 0; }
+setting() { echo control; }
+take_lock() { :; }
+repo_settings() { :; }
+rebuild_template() { echo "rebuild_template $*" >>"$calls"; }
+incus() {
+  echo "incus $*" >>"$calls"
+  if [[ $* == *installed-commit ]]; then echo ${"a".repeat(40)}; fi
+}
+ensure_base_vm() { echo ensure_base_vm >>"$calls"; ${base}; }
+cmd_update
+`);
+  const calls = () =>
+    readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
+
+  expect(update(":").code).toBe(0);
+  let c = calls();
+  expect(c[0]).toBe("ensure_base_vm");
+  expect(c.filter((l) => l === "ensure_base_vm")).toHaveLength(1);
+  expect(c[2]).toContain("file push");
+  expect(c[2]).toContain("hd-control/");
+  const host = c.findIndex((l) => l.includes("hd-host/"));
+  expect(host).toBeGreaterThan(0);
+  expect(c[host + 1]).toEndWith("install.sh host origin/main");
+
+  rmSync(join(dir, "calls"));
+  const r = update("die 'bad template'");
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("bad template");
+  c = calls();
+  expect(c).toEqual(["ensure_base_vm"]);
+});
 
 test("ensure_backup_limit stops when hd-host cannot write host-agent.env", () => {
   const r = backupLimit("250");

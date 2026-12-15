@@ -764,8 +764,25 @@ EOF
     restart_agent=1
   fi
   ensure_backup_limit
+  ensure_base_vm
   restart_host_agent
   ensure_portal_suffix
+}
+
+# build-husk-base.sh builds HD_HUSK_TEMPLATE, and the host agent copies
+# HD_BASE_VM in a template build, so both must name the same VM (#127).
+# Writes HD_BASE_VM from HD_HUSK_TEMPLATE in host-agent.env in hd-host, and
+# sets restart_agent=1 if the value changed.
+ensure_base_vm() {
+  local template
+  template=$(in_host bash -c 'set -a; . "$1"; printf %s "${HD_HUSK_TEMPLATE:-}"' _ "$host_env") ||
+    die "hd-host: cannot read HD_HUSK_TEMPLATE in $host_env."
+  [[ $template =~ ^[A-Za-z][A-Za-z0-9-]{0,62}$ ]] ||
+    die "hd-host: HD_HUSK_TEMPLATE in $host_env must be an Incus VM name, not '$template'."
+  if host_env_set HD_BASE_VM="$template"; then
+    change "hd-host: HD_BASE_VM=$template"
+    restart_agent=1
+  fi
 }
 
 # Restarts hd-host-agent one time if a step set restart_agent=1, or starts
@@ -1223,6 +1240,10 @@ cmd_update() {
   repo_settings
   commit=${commit:-origin/$branch}
   local name old new
+  # Before any change, so a bad HD_HUSK_TEMPLATE stops the update with no
+  # container updated. install.sh host restarts the host agent, so it reads
+  # the new value.
+  ensure_base_vm
   for name in hd-control hd-host; do
     [[ $name == hd-control && $role != control ]] && continue
     step "Update $name"

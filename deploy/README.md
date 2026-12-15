@@ -64,6 +64,7 @@ Each step first checks the current state, and makes no change if the state is al
 6. In `hd-control`: Postgres and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of the branch (default: `main`), the web UI, and Caddy with its own certificate authority (`tls internal`).
    It makes the credential key and runs `migrate`.
 7. In `hd-host`: the host agent, with a restricted Incus certificate that works only in the project `husks`, and a host token from the control plane.
+   It sets `HD_BASE_VM` in `host-agent.env` to the value of `HD_HUSK_TEMPLATE`, so template builds copy the VM that `build-husk-base.sh` builds; `update` and auto-update do this too.
 8. On the machine: a nightly database backup, an mDNS name for the web UI if the name ends in `.local`, and in mDNS portal mode `hd-portal-mdns.service`, which announces the portal names.
 9. Builds the husk template `husk-base` in `husks` with [`husk/build-base.sh`](../husk/build-base.sh).
    It builds it again if the portal domain changed since the last build.

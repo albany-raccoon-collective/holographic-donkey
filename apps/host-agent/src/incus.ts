@@ -46,6 +46,8 @@ const QUOTA_ERROR = /Reached maximum aggregate value/;
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
 const BOOT_TIMEOUT_MS = 120_000;
+/** How long `saveTemplate` waits for a graceful stop before it forces one (#317). */
+const SAVE_STOP_TIMEOUT_S = 60;
 /** Drops the guest's page cache and compacts its memory, so the guest can report it free (#156). */
 const RECLAIM_SCRIPT =
   "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory";
@@ -95,6 +97,8 @@ export interface IncusDriverOptions {
   incus?: string;
   /** The stopped base VM that template builds copy. Default `husk-base`. */
   base?: string;
+  /** Where the driver logs. Default `console.error`. */
+  log?: (message: string) => void;
 }
 
 type Instance = {
@@ -238,9 +242,11 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
   private readonly incus: string;
   private readonly base: string;
   private readonly copies = new TemplateCopies();
+  private readonly log: (message: string) => void;
 
   constructor(private readonly options: IncusDriverOptions) {
     this.incus = options.incus ?? "incus";
+    this.log = options.log ?? ((message) => console.error(message));
     this.base = checkInstanceName(options.base ?? DEFAULT_BASE, "the base VM");
   }
 
@@ -392,13 +398,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     const name = vmName(huskId);
     const { status, config } = await this.existing(huskId);
     if (status !== "Stopped") {
-      // A forced stop loses what the guest has not written to its disk yet,
-      // so write it first. A sync that fails or hangs does not block the stop.
-      await collect(
-        [this.incus, ...this.execArgs(name, ["sync"], { user: "root" })],
-        { timeoutMs: 30_000 },
-      );
-      await this.run(["stop", "--force", "--", name]);
+      await this.forceStop(name);
     }
     // Save the size once: a second stop must not save the shrunk size.
     if (!config[SIZE_KEY]) {
@@ -497,6 +497,9 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    * project ID, and the base VM's UUID, renames it to `template`, and drops
    * its build ID last. If a step fails, the VM keeps its build ID, so
    * `templateState` calls it stale and `removeBuilds` deletes it.
+   *
+   * The stop is graceful, so the template has a clean journal. If the guest
+   * does not shut down in SAVE_STOP_TIMEOUT_S, the stop is forced (#317).
    */
   async saveTemplate(
     buildId: string,
@@ -505,7 +508,15 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
   ): Promise<void> {
     checkInstanceName(template, "the template");
     const name = vmName(buildId);
-    await this.run(["stop", "--", name]);
+    const timeout = String(SAVE_STOP_TIMEOUT_S);
+    await this.run(["stop", "--timeout", timeout, "--", name]).catch(
+      async (error) => {
+        this.log(
+          `build VM ${name} did not stop in ${timeout} s, so the host agent forces the stop: ${errorMessage(error)}`,
+        );
+        await this.forceStop(name);
+      },
+    );
     await this.run([
       "config",
       "set",
@@ -606,6 +617,18 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     }
     // The first `--` ends incus's flags, the second starts the command.
     return [...args, "--", name, "--", ...command];
+  }
+
+  /**
+   * A forced stop loses what the guest has not written to its disk yet, so
+   * write it first. A sync that fails or hangs does not block the stop.
+   */
+  private async forceStop(name: string): Promise<void> {
+    await collect(
+      [this.incus, ...this.execArgs(name, ["sync"], { user: "root" })],
+      { timeoutMs: 30_000 },
+    );
+    await this.run(["stop", "--force", "--", name]);
   }
 
   /** `incus start` returns before the guest runs commands; wait for its agent. */

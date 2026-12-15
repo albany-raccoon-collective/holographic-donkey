@@ -214,6 +214,15 @@ export const HUSK_STOPPED_REASON = "The husk stopped.";
 export const ModelChoiceSchema = z.enum(["opus", "sonnet", "haiku"]);
 export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
 
+/**
+ * An effort that a sender can choose for a turn: a Claude Code `--effort`
+ * level. Claude Code also takes the hidden alias `ultracode`, which sends
+ * extra workflow text, so it is not a choice. The server and the web UI
+ * accept only these values too.
+ */
+export const EffortSchema = z.enum(["low", "medium", "high", "xhigh", "max"]);
+export type Effort = z.infer<typeof EffortSchema>;
+
 /** One turn's replay cursor in `turn.resume`. */
 export const TurnCursorSchema = z.strictObject({
   turnId: IdSchema,
@@ -244,6 +253,12 @@ export const TurnStartSchema = z.strictObject({
   resumeSessionId: z.string().min(1).nullable(),
   /** The model the sender chose, or null for Claude Code's own default. */
   model: ModelChoiceSchema.nullable(),
+  /**
+   * The effort the sender chose. Absent means Claude Code's own default, and
+   * null is not allowed. A message without it still parses, so an older
+   * control plane works with a newer runner.
+   */
+  effort: EffortSchema.optional(),
   /**
    * The turn's `gh` token (#264): issues and pull requests write and contents
    * read, for the project's repo only. The runner sets it as `GH_TOKEN` in

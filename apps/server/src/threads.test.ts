@@ -880,25 +880,32 @@ describe("efforts", () => {
   /**
    * A host that records each line the server sends to a runner. While
    * `hold` is true, the runner gets no line; `release()` delivers them.
+   * The runner never gets the first `turn.start` of each turn ID in `drop`.
    */
   async function recordingHost(runner: FakeAgentRunnerOptions = {}) {
     const sent: Record<string, unknown>[] = [];
     const held: Uint8Array[] = [];
     const deliver: ((data: Uint8Array) => void)[] = [];
+    const channels: StreamChannel[] = [];
+    const drop = new Set<string>();
     const gate = { hold: false };
     const host = await connectHost(h, "host-1", {
       runner,
       host: {
         onStream: (open, channel) => {
           if (open.kind !== "agent-events") return channel.close("no");
+          channels.push(channel);
           host.runnerFor(open.huskId).attach(channel);
           const inner = channel.onData;
           if (inner) deliver.push(inner);
           const lines = new LineDecoder();
           channel.onData = (data) => {
             for (const line of lines.push(data)) {
-              sent.push(JSON.parse(line));
-              const bytes = encodeLine(JSON.parse(line));
+              const message = JSON.parse(line);
+              sent.push(message);
+              if (message.type === "turn.start" && drop.delete(message.turnId))
+                continue;
+              const bytes = encodeLine(message);
               if (gate.hold) held.push(bytes);
               else inner?.(bytes);
             }
@@ -911,8 +918,78 @@ describe("efforts", () => {
       for (const bytes of held.splice(0)) deliver.at(-1)?.(bytes);
     };
     const starts = () => sent.filter((line) => line.type === "turn.start");
-    return { host, sent, starts, gate, release };
+    return { host, sent, starts, gate, release, drop, channels };
   }
+
+  /**
+   * Sends a turn whose first turn.start the runner never gets, then closes
+   * the channel, so the server opens a new one and sends turn.start again.
+   * With `holdResend`, the runner gets no line on the new channel.
+   */
+  async function resentTurn(
+    runner: FakeAgentRunnerOptions,
+    holdResend: boolean,
+  ) {
+    const { alice, threadId } = await sharedThread();
+    const recording = await recordingHost(runner);
+    const turnId = crypto.randomUUID();
+    recording.drop.add(turnId);
+    await send(alice, threadId, { turnId, effort: "high" });
+    await until(() => recording.starts().length === 1);
+    recording.gate.hold = holdResend;
+    recording.channels[0]?.close("dropped");
+    // The server reopens the channel after 1 s.
+    await until(() => recording.channels.length === 2, 4000);
+    return { alice, threadId, turnId, ...recording };
+  }
+
+  test("a turn.start sent again to an old runner posts the notice only once", async () => {
+    await h.close();
+    h = await startServer({ runnerAcceptsTimeoutMs: 200 });
+    const { alice, threadId, turnId, starts } = await resentTurn(
+      { turnStartFields: null },
+      false,
+    );
+    await until(() => allDone(alice, threadId));
+    expect(starts().map((start) => start.turnId)).toEqual([turnId, turnId]);
+    expect(starts().some((start) => "effort" in start)).toBe(false);
+    expect(await notices(alice, threadId)).toEqual([
+      expect.objectContaining({
+        message: OLD_RUNNER_EFFORT_NOTICE,
+        kind: OLD_RUNNER_EFFORT_KIND,
+      }),
+    ]);
+  });
+
+  test("a cancel during the wait for the report on a resent turn.start sends no turn.start", async () => {
+    const { alice, threadId, turnId, host, sent, starts, release } =
+      await resentTurn({}, true);
+    // The second runner.hello is out, so the resend waits for the report.
+    await until(
+      () => sent.filter((line) => line.type === "runner.hello").length === 2,
+    );
+    await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+      {},
+    );
+    expect((await turns(alice, threadId))[0].status).toBe("cancelled");
+    release();
+    // The pump holds the thread's lock until sendStart is done.
+    await h.app.services.turns.idle();
+    expect([...host.runners.values()][0]?.hellos).toBe(2);
+    // The host gets the server's lines in order, so the next turn's
+    // turn.start comes after any resent turn.start of the cancelled turn.
+    const next = await send(alice, threadId);
+    await until(() =>
+      starts().some((start) => start.turnId === next.body.turn.id),
+    );
+    expect(starts().map((start) => start.turnId)).toEqual([
+      turnId,
+      next.body.turn.id,
+    ]);
+    expect([...host.runners.values()][0]?.starts.has(turnId)).toBe(false);
+  });
 
   test("turn.start has the message's effort, else the sender's default; without one it has no effort key", async () => {
     const { alice, bob, threadId } = await sharedThread();

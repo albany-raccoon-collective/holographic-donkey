@@ -83,7 +83,7 @@ type Effort = "low" | "medium" | "high" | "xhigh" | "max"; // EffortSchema from 
 type Turn = {
   id: string; threadId: string; senderUserId: string; text: string;
   model: ModelChoice | null; // the model the turn runs with; null is Claude Code's own default
-  effort: Effort | null; // the effort the sender chose; null is Claude Code's own default. A husk with an older runner runs the turn at the default effort and adds an "old-runner-effort" notice.
+  effort: Effort | null; // the effort the sender chose; null is Claude Code's own default. A husk with an older runner runs the turn at the default effort and adds an "old-runner-effort" notice, once for each turn.
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null; // set when status is "failed"
   waiting: "cap" | "room" | "template" | null; // why a queued turn waits; null when it is not queued

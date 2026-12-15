@@ -83,8 +83,8 @@ A husk keeps the agent runner it was made with, and an older runner refuses a `t
 - The server sends `runner.hello` first on each new `agent-events` channel, and a newer runner answers with `runner.accepts` (#336).
 - A `turn.start` with an optional field, today only `effort`, waits for that answer, at most `RUNNER_ACCEPTS_TIMEOUT_MS` (5 s) and at most once for each channel.
 - A `turn.start` with no optional field does not wait.
-- The server leaves out each field that the runner did not name. If it leaves out `effort`, the turn runs at the default effort, and the thread gets a notice with `kind` `old-runner-effort`.
-- A stop during the wait ends the turn on the server, and no `turn.start` goes out.
+- The server leaves out each field that the runner did not name. If it leaves out `effort`, the turn runs at the default effort, and the thread gets a notice with `kind` `old-runner-effort`, at most once for each turn.
+- A stop during the wait ends the turn on the server, and no `turn.start` goes out, also for a resent `turn.start`.
 
 ## git tokens for husks
 

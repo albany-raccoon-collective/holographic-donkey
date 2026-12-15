@@ -1693,16 +1693,26 @@ export class Turns {
     }, this.deps.turnStartTimeoutMs ?? 60_000);
     this.startTimers.set(turnId, timer);
     if (start.effort !== undefined && message.effort === undefined) {
-      await this.deps.db.query(
-        "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
-        [
-          threadId,
-          OLD_RUNNER_EFFORT_NOTICE,
-          OLD_RUNNER_EFFORT_KIND,
-          this.deps.now(),
-        ],
-      );
-      this.onThreadChanged?.(threadId);
+      // At most one notice for each turn, also when turn.start is resent.
+      const posted = await this.deps.db.transaction(async (tx) => {
+        const first = await tx.query(
+          `UPDATE turns SET old_runner_noticed = true
+           WHERE id = $1 AND NOT old_runner_noticed RETURNING id`,
+          [turnId],
+        );
+        if (first.length !== 1) return false;
+        await tx.query(
+          "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+          [
+            threadId,
+            OLD_RUNNER_EFFORT_NOTICE,
+            OLD_RUNNER_EFFORT_KIND,
+            this.deps.now(),
+          ],
+        );
+        return true;
+      });
+      if (posted) this.onThreadChanged?.(threadId);
     }
   }
 

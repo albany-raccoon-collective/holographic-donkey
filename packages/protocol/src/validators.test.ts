@@ -3,6 +3,7 @@ import type { z } from "zod";
 import {
   AgentRunnerInputSchema,
   AgentRunnerOutputSchema,
+  EffortSchema,
   RunnerTurnEventSchema,
   TurnAckSchema,
   TurnDroppedSchema,
@@ -1158,6 +1159,29 @@ test("turn.start takes null or a model alias, and nothing else", () => {
     expect(TurnStartSchema.safeParse({ ...start, model }).success).toBe(false);
   }
   expect(TurnStartSchema.safeParse(start).success).toBe(false);
+});
+
+test("turn.start takes an optional effort from five levels, and nothing else", () => {
+  const start = {
+    type: "turn.start",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    senderUserId: "user-alice",
+    text: "Fix the login bug",
+    resumeSessionId: null,
+    model: null,
+    ghToken: null,
+  };
+  const levels = ["low", "medium", "high", "xhigh", "max"] as const;
+  for (const effort of levels) {
+    expect(EffortSchema.parse(effort)).toBe(effort);
+    expect(TurnStartSchema.parse({ ...start, effort }).effort).toBe(effort);
+  }
+  expect(TurnStartSchema.parse(start).effort).toBeUndefined();
+  for (const effort of ["", "High", "ultracode", "default", "auto", null, 1]) {
+    expect(EffortSchema.safeParse(effort).success).toBe(false);
+    expect(TurnStartSchema.safeParse({ ...start, effort }).success).toBe(false);
+  }
 });
 
 test("turn.start needs ghToken: null or a token that is not empty", () => {

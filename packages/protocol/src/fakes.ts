@@ -5,6 +5,7 @@ import {
   AgentRunnerInputSchema,
   type AgentRunnerOutput,
   type ClaudeCodeEvent,
+  type Effort,
   type ModelChoice,
   type RunnerTurnEvent,
   TURN_EVENT_BUFFER_MAX_BYTES,
@@ -954,6 +955,8 @@ export class FakeAgentRunner {
   readonly starts = new Map<string, number>();
   /** The `model` of each turn ID's `turn.start`, as the runner started it. */
   readonly models = new Map<string, ModelChoice | null>();
+  /** The `effort` of each turn ID's `turn.start`, or undefined if it had none. */
+  readonly efforts = new Map<string, Effort | undefined>();
   /** The `ghToken` of each turn ID's `turn.start`, as the runner started it. */
   readonly ghTokens = new Map<string, string | null>();
   /** Turns whose Claude Code process is running. */
@@ -1067,6 +1070,7 @@ export class FakeAgentRunner {
         if (this.starts.has(message.turnId)) return;
         this.starts.set(message.turnId, 1);
         this.models.set(message.turnId, message.model);
+        this.efforts.set(message.turnId, message.effort);
         this.ghTokens.set(message.turnId, message.ghToken);
         this.running.add(message.turnId);
         this.liveTurns.add(message.turnId);

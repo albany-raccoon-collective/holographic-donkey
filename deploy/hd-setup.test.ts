@@ -501,7 +501,8 @@ ensure_networks`,
 // --- LAN subnets (#61) ------------------------------------------------------
 
 // Runs common_settings and ensure_networks as `install` does, on a machine
-// whose eth0 has 192.168.1.20/24, with the flags in `vars`. The real
+// whose bridge br0 has the LAN address 192.168.1.20/24, and which has the
+// bridges incusbr0 and docker0, with the flags in `vars`. The real
 // ensure_acl runs; the stub of incus keeps each ACL in the file acl-<name>,
 // and logs each edit in `acl-log`. The install state stays between calls.
 function lanRun(vars = "") {
@@ -517,9 +518,14 @@ control_ip=10.77.0.10
 ${vars}
 ip() {
   case "$*" in
-  "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.20 uid 0" ;;
-  "-4 -o addr show") echo "2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0" ;;
-  "-4 route show dev eth0 proto kernel scope link") echo "192.168.1.0/24 proto kernel scope link src 192.168.1.20" ;;
+  "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev br0 src 192.168.1.20 uid 0" ;;
+  "-4 -o addr show") echo "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0" ;;
+  "-4 route show dev br0 proto kernel scope link") echo "192.168.1.0/24 proto kernel scope link src 192.168.1.20" ;;
+  "-o addr show type bridge scope global") printf '%s\\n' \\
+    "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0\\       valid_lft forever" \\
+    "5: incusbr0    inet 10.200.5.1/24 scope global incusbr0\\       valid_lft forever" \\
+    "5: incusbr0    inet6 fd42:1:2:3::1/64 scope global \\       valid_lft forever" \\
+    "6: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever" ;;
   esac
 }
 incus() {
@@ -562,7 +568,12 @@ const savedLan = () =>
 
 test("--lan-subnet takes a list of private and link-local subnets, and install keeps it", () => {
   const list =
-    "192.168.0.0/16,10.20.0.0/16,172.31.255.0/24,100.64.0.0/10,169.254.0.0/16,fd7a:115c:a1e0::/48,FE80::/10";
+    "192.168.0.0/16,10.20.0.0/16,172.31.255.0/24,100.64.0.0/10,169.254.0.0/16,fd7a:115c:a1e0::/48,FE80::/10" +
+    // Next to the bridges hdhusk0, incusbr0, and docker0, but not on them.
+    ",10.77.2.0/24,10.200.4.0/24,fd42:1:2:4::/64,172.18.0.0/16" +
+    // This is fd42:0:1:2::/64, not incusbr0's fd42:1:2:3::/64: the groups
+    // after :: come after the missing zero group.
+    ",fd42::1:2:3:0:0:0/64";
   const r = lanRun(`lan_subnet=${list} remote_hosts=1`);
   expect(r.code).toBe(0);
   expect(aclSource("443")).toBe(list);
@@ -617,12 +628,12 @@ test("--lan-subnet refuses public, open, and malformed entries before it saves o
     ["192.168.1.0/24,fd00::1::/64", notSubnet],
     ["192.168.1.0/24,fd00:1:2:3:4:5:6:7:8/64", notSubnet],
     ["192.168.1.0/24,fd00::/129", notSubnet],
-    ["192.168.1.0/24, 10.0.0.0/8", "separated by commas"],
+    ["192.168.1.0/24, 10.0.0.0/8", "without spaces"],
     ["192.168.1.0/24,,10.0.0.0/8", notSubnet],
-    ["192.168.1.0/24,10.0.0.0/8\n- action: allow", "separated by commas"],
-    ["192.168.1.0/24,", "separated by commas"],
+    ["192.168.1.0/24,10.0.0.0/8\n- action: allow", "without spaces"],
+    ["192.168.1.0/24,", "without spaces"],
     // Private, but none contains the LAN address 192.168.1.20.
-    ["192.168.2.0/24,100.64.0.0/10,fd00::/8", "contains the LAN address"],
+    ["192.168.2.0/24,100.64.0.0/10,fd7a::/16", "contains the LAN address"],
     ["192.168.1.0/28", "contains the LAN address"],
   ];
   for (const [list, why] of cases) {
@@ -633,6 +644,35 @@ test("--lan-subnet refuses public, open, and malformed entries before it saves o
     expect(savedLan()).toContain("set LAN_SUBNET=192.168.1.0/24");
     expect(aclSource("443")).toBe("192.168.1.0/24");
   }
+});
+
+test("--lan-subnet refuses an entry that overlaps a bridge on the machine, and names the bridge", () => {
+  expect(lanRun().code).toBe(0);
+  const cases: [string, string][] = [
+    // The hd bridges come from --net, so a first install refuses them too.
+    ["192.168.1.0/24,10.0.0.0/8", "the bridge hdctl0 (10.77.0.0/24)"],
+    ["192.168.1.0/24,10.77.1.128/25", "the bridge hdhusk0 (10.77.1.0/24)"],
+    ["192.168.1.0/24,10.200.0.0/16", "the bridge incusbr0 (10.200.5.1/24)"],
+    ["192.168.1.0/24,172.16.0.0/12", "the bridge docker0 (172.17.0.1/16)"],
+    ["192.168.1.0/24,fd42:1::/32", "the bridge incusbr0 (fd42:1:2:3::1/64)"],
+    // A /63 holds the bridge's /64, but the two differ in the last bit of
+    // their fourth group, so only a partial mask of that group finds it.
+    [
+      "192.168.1.0/24,fd42:1:2:2::/63",
+      "the bridge incusbr0 (fd42:1:2:3::1/64)",
+    ],
+  ];
+  for (const [list, why] of cases) {
+    const r = lanRun(`lan_subnet=${list}`);
+    expect({ list, code: r.code }).toEqual({ list, code: 1 });
+    expect(r.out).toContain(why);
+    expect(r.edits).toBe("");
+    expect(savedLan()).toContain("set LAN_SUBNET=192.168.1.0/24");
+  }
+  // With --net 10.78, 10.77.1.0/24 is no hd bridge.
+  expect(lanRun("net=10.78 lan_subnet=192.168.1.0/24,10.77.1.0/24").code).toBe(
+    0,
+  );
 });
 
 test("install refuses a saved LAN subnet that is public, and stops saving LAN_IF", () => {

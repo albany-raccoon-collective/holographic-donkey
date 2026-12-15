@@ -2,7 +2,8 @@ import {
   type AgentEvent,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
-  AgentRunnerOutputSchema,
+  AgentRunnerOutputLineSchema,
+  type Effort,
   encodeLine,
   type GithubIdentityKind,
   generateTurnToken,
@@ -12,6 +13,7 @@ import {
   LineDecoder,
   type ModelChoice,
   type Project,
+  RUNNER_ACCEPTS_TIMEOUT_MS,
   RUNNER_RESTARTED_REASON,
   type RunnerTurnEvent,
   SERVER_MASK,
@@ -20,9 +22,12 @@ import {
   type StreamChannel,
   type TokenRequest,
   type TokenResponse,
+  TURN_START_OPTIONAL_FIELDS,
   type TurnCursor,
   type TurnOutcome,
+  type TurnStart,
   type TurnTokenClaims,
+  withAcceptedFields,
 } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
@@ -53,6 +58,13 @@ export const TURN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
 /** The `thread_notices.kind` when a husk's event buffer dropped events while the server was away (#305). */
 export const TURN_EVENTS_DROPPED_KIND = "turn-events-dropped";
+
+/** The `thread_notices.kind` when a turn ran at the default effort because the husk's runner does not accept `effort` (#331). */
+export const OLD_RUNNER_EFFORT_KIND = "old-runner-effort";
+
+/** The notice for a turn that ran at the default effort on an older runner. */
+export const OLD_RUNNER_EFFORT_NOTICE =
+  "This husk's runner is older, so it used the default effort.";
 
 /** The `failed` reason for a turn whose host did not answer in time. */
 export const HOST_TIMEOUT_REASON =
@@ -120,6 +132,8 @@ export interface TurnsDeps {
    * it fails. An old runner drops a `turn.start` it cannot parse. Default 60 s.
    */
   turnStartTimeoutMs?: number;
+  /** How long a channel waits for `runner.accepts`. Default `RUNNER_ACCEPTS_TIMEOUT_MS`. */
+  runnerAcceptsTimeoutMs?: number;
   now: () => Date;
 }
 
@@ -129,6 +143,12 @@ interface AgentChannel {
   threadId: string;
   /** Agent events from one channel are handled one at a time, in order. */
   queue: Promise<void>;
+  /** The optional `turn.start` fields from the runner's `runner.accepts`, if it sent one. */
+  accepts?: readonly string[];
+  /** Ends the wait for `runner.accepts`: on the report, or when the channel closes. */
+  reported: () => void;
+  /** The one wait for `runner.accepts` on this channel, once a `turn.start` needs it. */
+  reportWait?: Promise<void>;
 }
 
 export const toUsage = (row: Row | undefined) => ({
@@ -162,6 +182,9 @@ const GIT_TOKEN_END_STATES = new Set([
 /** A `turns` row's model: null is Claude Code's own default. */
 const turnModel = (row: Row) => (row.model as ModelChoice | null) ?? null;
 
+/** A `turns` row's effort: null is Claude Code's own default. */
+const turnEffort = (row: Row) => (row.effort as Effort | null) ?? null;
+
 const iso = (value: unknown) =>
   value ? new Date(value as string).toISOString() : null;
 
@@ -185,6 +208,7 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
     senderUserId: row.sender_user_id as string,
     text: row.text as string,
     model: turnModel(row),
+    effort: turnEffort(row),
     status: row.status as TurnStatus,
     reason: (row.reason as string | null) ?? null,
     waiting:
@@ -234,9 +258,10 @@ export class Turns {
   /** How many times kickWaiting ran, so a pump can see room come back. */
   private roomKicks = 0;
   /**
-   * Running turns whose first `turn.start` is not written yet. A stop for
-   * one of them ends it here: the runner ignores a `turn.stop` for a turn
-   * that it has not seen.
+   * Running turns whose first `turn.start` is not written yet, and turns
+   * whose resent `turn.start` waits for `runner.accepts`. A stop for one of
+   * them ends it here: the runner ignores a `turn.stop` for a turn that it
+   * has not seen.
    */
   private readonly unsent = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -270,7 +295,7 @@ export class Turns {
   /**
    * Queues the turn for a message. The turn ID is the idempotency key: the
    * same turn ID again returns the same turn and starts nothing, and keeps
-   * the turn's first model.
+   * the turn's first model and effort.
    */
   async send(
     threadId: string,
@@ -278,6 +303,7 @@ export class Turns {
     turnId: string,
     text: string,
     model: ModelChoice | null,
+    effort: Effort | null,
   ) {
     await this.deps.db.transaction(async (tx) => {
       const inserted = await tx.query(
@@ -287,9 +313,9 @@ export class Turns {
       );
       if (inserted.length === 1) {
         await tx.query(
-          `INSERT INTO turns (id, thread_id, sender_user_id, status, model)
-           VALUES ($1, $2, $3, 'queued', $4)`,
-          [turnId, threadId, senderUserId, model],
+          `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort)
+           VALUES ($1, $2, $3, 'queued', $4, $5)`,
+          [turnId, threadId, senderUserId, model, effort],
         );
       }
     });
@@ -1510,6 +1536,7 @@ export class Turns {
       huskId,
       threadId,
       queue: Promise.resolve(),
+      reported: () => {},
     };
     this.channels.set(huskId, entry);
     const lines = new LineDecoder();
@@ -1527,6 +1554,7 @@ export class Turns {
       }
     };
     channel.onClose = () => {
+      entry.reported();
       if (this.channels.get(huskId) === entry) this.channels.delete(huskId);
       const timer = setTimeout(() => {
         this.timers.delete(timer);
@@ -1534,9 +1562,38 @@ export class Turns {
       }, REOPEN_DELAY_MS);
       this.timers.add(timer);
     };
-    // First message on every new channel: tell the runner each running turn's
-    // last stored sequence number so it replays missed events before live ones.
+    // First ask which optional `turn.start` fields the runner accepts (#336).
+    // Then tell it each running turn's last stored sequence number, so it
+    // replays missed events before live ones.
+    this.write(huskId, { type: "runner.hello" });
     this.write(huskId, { type: "turn.resume", turns: resumeTurns });
+  }
+
+  /**
+   * The optional `turn.start` fields that the channel's runner accepts. If
+   * the runner has sent no `runner.accepts` yet, waits for it, at most once
+   * for each channel: until the report, the channel's close, or the
+   * timeout. A runner with no report accepts no optional field.
+   */
+  private async acceptedFields(
+    entry: AgentChannel,
+  ): Promise<readonly string[]> {
+    if (!entry.accepts && !entry.channel.closed) {
+      entry.reportWait ??= new Promise<void>((resolve) => {
+        const timer = setTimeout(
+          () => entry.reported(),
+          this.deps.runnerAcceptsTimeoutMs ?? RUNNER_ACCEPTS_TIMEOUT_MS,
+        );
+        this.timers.add(timer);
+        entry.reported = () => {
+          clearTimeout(timer);
+          this.timers.delete(timer);
+          resolve();
+        };
+      });
+      await entry.reportWait;
+    }
+    return entry.accepts ?? [];
   }
 
   /**
@@ -1545,8 +1602,14 @@ export class Turns {
    * sends `turn.start` again for an unstarted turn, so the wait starts again too.
    *
    * With `first`, the turn is in `unsent` until the write. A stop before
-   * then removes it and ends the turn here, so nothing is sent. The check,
-   * the channel open, and the write have no await between them.
+   * then removes it and ends the turn here, so nothing is sent.
+   *
+   * A `turn.start` with an optional field, such as `effort`, waits for the
+   * runner's `runner.accepts` and leaves out each field the runner does not
+   * accept. During that wait the turn is in `unsent` too, also for a resend,
+   * and the turn's status is read again after it. A `turn.start` with no
+   * optional field does not wait: the check, the channel open, and the
+   * write have no await between them.
    */
   private async sendStart(
     hostId: string,
@@ -1572,7 +1635,7 @@ export class Turns {
         )
       : null;
     // A stop came while the server waited.
-    if (first && !this.unsent.delete(turnId)) return;
+    if (first && !this.unsent.has(turnId)) return;
     if (!this.channels.has(huskId)) {
       this.openChannel(
         hostId,
@@ -1581,7 +1644,8 @@ export class Turns {
         first ? [] : [{ turnId, afterSeq: Number(row.last_event_seq ?? 0) }],
       );
     }
-    const sent = this.write(huskId, {
+    const effort = turnEffort(turn);
+    const start: TurnStart = {
       type: "turn.start",
       threadId,
       turnId,
@@ -1589,8 +1653,36 @@ export class Turns {
       text: turn.text as string,
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
       model: turnModel(turn),
+      // No effort is no key: an older runner refuses any unknown key.
+      ...(effort === null ? {} : { effort }),
       ghToken,
-    });
+    };
+    let message = start;
+    const needsReport = TURN_START_OPTIONAL_FIELDS.some(
+      (field) => start[field] !== undefined,
+    );
+    if (needsReport) {
+      if (!first) this.unsent.add(turnId);
+      let running = false;
+      try {
+        const entry = this.channels.get(huskId);
+        const accepted = entry ? await this.acceptedFields(entry) : [];
+        message = withAcceptedFields(start, accepted);
+        // The turn can end during the wait, such as when its thread is deleted.
+        const now = await one(
+          this.deps.db,
+          "SELECT status FROM turns WHERE id = $1",
+          [turnId],
+        );
+        running = now?.status === "running";
+      } finally {
+        if (!running) this.unsent.delete(turnId);
+      }
+      if (!running) return;
+    }
+    // A stop came while the server waited.
+    if ((first || needsReport) && !this.unsent.delete(turnId)) return;
+    const sent = this.write(huskId, message);
     if (!sent) return;
     clearTimeout(this.startTimers.get(turnId));
     const timer = setTimeout(() => {
@@ -1600,6 +1692,18 @@ export class Turns {
       );
     }, this.deps.turnStartTimeoutMs ?? 60_000);
     this.startTimers.set(turnId, timer);
+    if (start.effort !== undefined && message.effort === undefined) {
+      await this.deps.db.query(
+        "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+        [
+          threadId,
+          OLD_RUNNER_EFFORT_NOTICE,
+          OLD_RUNNER_EFFORT_KIND,
+          this.deps.now(),
+        ],
+      );
+      this.onThreadChanged?.(threadId);
+    }
   }
 
   /** Fails a running turn that has no `turn.started`. The husk stays. */
@@ -1642,9 +1746,15 @@ export class Turns {
     return true;
   }
 
-  /** Handles one line from the runner. Every line passes AgentRunnerOutputSchema. */
+  /** Handles one line from the runner. Every line passes AgentRunnerOutputLineSchema. */
   private async receive(entry: AgentChannel, line: string): Promise<void> {
-    const event = AgentRunnerOutputSchema.parse(JSON.parse(line));
+    const event = AgentRunnerOutputLineSchema.parse(JSON.parse(line));
+    if (event.type === "runner.accepts") {
+      // Kept for the life of the channel. A late report counts for the next turn.start.
+      entry.accepts = event.turnStartFields;
+      entry.reported();
+      return;
+    }
     // A husk may only speak for turns that run on it.
     const turn = await one(
       this.deps.db,

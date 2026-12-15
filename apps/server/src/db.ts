@@ -602,6 +602,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE turns ADD COLUMN last_event_seq bigint NOT NULL DEFAULT 0;
   `,
+  // An effort for each turn (#331). Each is null (Claude Code's default) or
+  // an EffortSchema value; the API checks the value.
+  `
+  ALTER TABLE users ADD COLUMN default_effort text;
+  ALTER TABLE turns ADD COLUMN effort text;
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

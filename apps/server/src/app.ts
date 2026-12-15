@@ -66,6 +66,8 @@ export interface AppDeps {
   jobTimeoutMs?: number;
   /** How long a turn waits for `turn.started` after each `turn.start`. */
   turnStartTimeoutMs?: number;
+  /** How long a channel waits for the runner's `runner.accepts`. */
+  runnerAcceptsTimeoutMs?: number;
 }
 
 type ThreadStreamData = {
@@ -192,6 +194,7 @@ export function createApp(deps: AppDeps): App {
     secretValues: (threadId) => secrets.valuesFor(threadId),
     jobTimeoutMs: deps.jobTimeoutMs,
     turnStartTimeoutMs: deps.turnStartTimeoutMs,
+    runnerAcceptsTimeoutMs: deps.runnerAcceptsTimeoutMs,
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);

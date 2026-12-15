@@ -196,9 +196,12 @@ export class FakeGithub implements GithubApp {
 
 /** A stub of Anthropic's Messages API for the model proxy. */
 export class FakeAnthropic {
-  /** Each call's credential header, as the proxy forwarded it. */
-  readonly calls: { apiKey: string | null; authorization: string | null }[] =
-    [];
+  /** Each call's credential header and body, as the proxy forwarded them. */
+  readonly calls: {
+    apiKey: string | null;
+    authorization: string | null;
+    body: string;
+  }[] = [];
   /** The next answers: `ok` streams one message with usage; `reject` is a 401. */
   answer: "ok" | "reject" = "ok";
 
@@ -210,6 +213,7 @@ export class FakeAnthropic {
     this.calls.push({
       apiKey: headers.get("x-api-key"),
       authorization: headers.get("authorization"),
+      body: await new Response(init?.body).text(),
     });
     if (this.answer === "reject") {
       return Response.json(
@@ -287,6 +291,7 @@ export async function startServer(
   options: {
     jobTimeoutMs?: number;
     turnStartTimeoutMs?: number;
+    runnerAcceptsTimeoutMs?: number;
     webDistDir?: string;
     lifecycle?: Partial<LifecycleSettings>;
   } = {},
@@ -339,6 +344,7 @@ export async function startServer(
     heartbeatIntervalMs: 3_600_000,
     jobTimeoutMs: options.jobTimeoutMs,
     turnStartTimeoutMs: options.turnStartTimeoutMs,
+    runnerAcceptsTimeoutMs: options.runnerAcceptsTimeoutMs,
     anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
   });
   const web = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.web });

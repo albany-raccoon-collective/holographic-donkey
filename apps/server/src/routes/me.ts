@@ -1,4 +1,6 @@
 import {
+  type Effort,
+  EffortSchema,
   type ModelChoice,
   ModelChoiceSchema,
 } from "@holographic-donkey/protocol";
@@ -395,6 +397,31 @@ export function meRoutes(s: Services): Route[] {
     },
     {
       method: "GET",
+      pattern: "/api/me/default-effort",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({
+          defaultEffort: await defaultEffort(s.db, authed(ctx).user.id),
+        }),
+    },
+    {
+      method: "PUT",
+      pattern: "/api/me/default-effort",
+      access: ["active"],
+      handler: async (ctx) => {
+        const input = await body(
+          ctx,
+          z.object({ defaultEffort: EffortSchema.nullable() }),
+        );
+        await s.db.query("UPDATE users SET default_effort = $2 WHERE id = $1", [
+          authed(ctx).user.id,
+          input.defaultEffort,
+        ]);
+        return json({ defaultEffort: input.defaultEffort });
+      },
+    },
+    {
+      method: "GET",
       pattern: "/api/me/usage",
       access: ["active"],
       handler: async (ctx) => {
@@ -435,6 +462,19 @@ export async function defaultModel(
     [userId],
   );
   return row?.default_model ?? null;
+}
+
+/** The user's default effort: null means Claude Code's own default. */
+export async function defaultEffort(
+  db: Db,
+  userId: string,
+): Promise<Effort | null> {
+  const row = await one<{ default_effort: Effort | null }>(
+    db,
+    "SELECT default_effort FROM users WHERE id = $1",
+    [userId],
+  );
+  return row?.default_effort ?? null;
 }
 
 async function credentialInfo(s: Services, userId: string) {

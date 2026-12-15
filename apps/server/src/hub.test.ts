@@ -179,6 +179,28 @@ test("runs spawn, exec, pause, wake, and delete against FakeHostAgent", async ()
   expect(acks).toHaveLength(6);
 });
 
+test("a host that misses its heartbeats is closed and shows as not connected (#60)", async () => {
+  let t = Date.parse("2026-12-10T12:00:00Z");
+  const handlers = hub.handlers;
+  hub = new HostHub(
+    db,
+    new MemoryKv(),
+    createLogger(() => {}),
+    {
+      heartbeatIntervalMs: 100,
+      now: () => t,
+    },
+  );
+  hub.handlers = handlers;
+  await connect();
+  await until(() => hub.capacity("host-1") !== undefined);
+  expect(hub.connectedSince("host-1")?.getTime()).toBe(t);
+  // The fake host agent sends no heartbeats. Three intervals of silence close it.
+  t += 301;
+  await until(() => !hub.isConnected("host-1"));
+  expect(hub.connectedSince("host-1")).toBeUndefined();
+});
+
 test("a job survives a dropped connection mid-job and runs once", async () => {
   const { agent } = await connect({ autoComplete: false });
   const result = hub.jobs.run("host-1", "j-spawn", spawn("h1"));

@@ -29,7 +29,8 @@ To finish the connection, open `/dev/github-approve` in the same browser; it pla
 `/dev/events` replays the recorded agent events without logging in.
 
 Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try a Bun upgrade" is stopped and is deleted in less than 3 days, "Speed up the tests" has a new husk that could not restore the earlier one, and the turn on "Find the flaky test" waits for room.
-The fake has no hosts, so that turn waits until someone cancels it.
+The fake's one connected host, `chocolate`, has no free CPU, so that turn waits until someone cancels it.
+The Admin page lists it next to `vanilla`, a host that is not connected (#60).
 A failed restore blocks "Port the parser to Rust" (#132), so each new message fails at once.
 Its first Start fresh gets 502 `backup-delete-failed`, as if the backup's host is offline.
 The next one works, clears the block, and posts a notice in the thread.

@@ -96,6 +96,33 @@ export function adminRoutes(s: Services): Route[] {
     {
       ...admin,
       method: "GET",
+      pattern: "/api/admin/hosts",
+      handler: async () => {
+        // The connection state comes from the hub, not from last_seen_at,
+        // which only a register writes (#60).
+        const rows = await s.db.query<Record<string, unknown>>(
+          `SELECT h.id, h.capacity,
+             (SELECT count(*) FROM husks k WHERE k.host_id = h.id AND k.state <> 'deleted')::int AS husks
+           FROM hosts h ORDER BY h.id`,
+        );
+        return json({
+          hosts: rows.map((row) => {
+            const id = row.id as string;
+            const since = s.hub.connectedSince(id);
+            return {
+              id,
+              connected: since !== undefined,
+              connectedSince: since?.toISOString() ?? null,
+              capacity: row.capacity ?? null,
+              husks: Number(row.husks),
+            };
+          }),
+        });
+      },
+    },
+    {
+      ...admin,
+      method: "GET",
       pattern: "/api/admin/invites",
       handler: async () => {
         const rows = await s.db.query<Record<string, unknown>>(

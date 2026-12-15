@@ -130,6 +130,7 @@ There is no separate command.
   If the graceful stop fails, such as when the guest does not shut down in 60 s, the host agent logs it.
   Then, if the VM is stopped already, the save goes on.
   If the VM still runs, the host agent runs `sync` in the guest with a 30 s timeout, and stops the VM with `incus stop --force`.
+  If the forced stop fails but the VM is stopped, such as after a shutdown during the sync, the host agent logs it and the save goes on.
 - Only after the save, it deletes the project's older templates.
   A delete waits until no spawn copies the template, and a spawn that starts during the delete fails with `no-template`.
 - A failed build deletes its VM and saves no template.

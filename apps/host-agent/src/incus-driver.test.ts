@@ -421,6 +421,56 @@ esac
   });
 }
 
+test("a save whose VM stops during the sync before the forced stop logs it and saves", async () => {
+  const name = vmName("build:1");
+  const path = join(dir, "incus-stops-during-sync");
+  const status = join(dir, "status");
+  writeFileSync(status, "Running");
+  // The VM runs at the first status read. It stops before the forced stop,
+  // which Incus then refuses.
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *" stop --timeout "*) echo 'Error: context deadline exceeded' >&2; exit 1 ;;
+  *" stop --force "*) echo Stopped > '${status}'; echo 'Error: The instance is already stopped' >&2; exit 1 ;;
+  *"/1.0/instances/${name}?"*) echo "{\\"name\\":\\"${name}\\",\\"status\\":\\"$(cat '${status}')\\",\\"config\\":{}}" ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  const logged: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus: path,
+    base: "base",
+    log: (message) => logged.push(message),
+  });
+  writeFileSync(log, "");
+  await driver.saveTemplate("build:1", "tpl-c", {
+    projectId: "project-1",
+    baseUuid: "uuid-new",
+  });
+  const lines = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l && !l.startsWith("query "));
+  expect(lines.map((l) => l.split(" ").slice(2, 4).join(" "))).toEqual([
+    "stop --timeout",
+    "exec -T",
+    "stop --force",
+    "config set",
+    "move --",
+    "config unset",
+  ]);
+  expect(logged).toHaveLength(2);
+  expect(logged[0]).toContain("forces the stop");
+  expect(logged[1]).toContain(
+    `the forced stop of build VM ${name} failed, but the VM is stopped`,
+  );
+  expect(logged[1]).toContain("already stopped");
+});
+
 test("a save whose forced stop also fails fails, and the VM keeps its build ID", async () => {
   const path = join(dir, "incus-stop-fails");
   writeFileSync(

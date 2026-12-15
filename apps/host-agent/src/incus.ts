@@ -515,7 +515,9 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       async (error) => {
         // A guest that shut down just after the timeout is stopped cleanly,
         // and `incus stop --force` refuses a stopped VM.
-        if ((await this.instance(name))?.status === "Stopped") {
+        const stopped = async () =>
+          (await this.instance(name))?.status === "Stopped";
+        if (await stopped()) {
           this.log(
             `the graceful stop of build VM ${name} failed, but the VM is stopped: ${errorMessage(error)}`,
           );
@@ -524,7 +526,13 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
         this.log(
           `the graceful stop of build VM ${name} failed (timeout ${timeout} s), so the host agent forces the stop: ${errorMessage(error)}`,
         );
-        await this.forceStop(name);
+        // The guest can also shut down during the sync before the forced stop.
+        await this.forceStop(name).catch(async (forceError) => {
+          if (!(await stopped())) throw forceError;
+          this.log(
+            `the forced stop of build VM ${name} failed, but the VM is stopped: ${errorMessage(forceError)}`,
+          );
+        });
       },
     );
     await this.run([

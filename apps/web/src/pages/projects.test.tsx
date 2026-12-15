@@ -126,6 +126,8 @@ describe("githubAppSetupPrompt", () => {
       "Callback URL: https://hd.example.lan/api/github/callback\n",
       "The server has no webhook URL.",
       "Contents: Read and write.",
+      "Issues: Read and write.",
+      "Issues: Read and write lets husks use gh for issues and comments.",
       "Pull requests: Read and write.",
       "Administration: Read-only.",
       "Administration: Read-only lets the server read classic branch protection and ruleset bypass lists",

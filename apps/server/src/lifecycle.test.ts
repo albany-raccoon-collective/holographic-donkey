@@ -211,11 +211,48 @@ test("an idle husk pauses on its timers, an open stream keeps it running, and a 
     await sweep();
   }
   expect((await huskOf(threadId)).state).toBe("running");
+  // The stream's own touch runs on another connection, so it can commit
+  // after a sweep's refresh and move the interaction time back. The open
+  // stream still keeps the husk running (#326).
+  const query = h.db.query.bind(h.db);
+  h.db.query = async (text, params) => {
+    const rows = await query(text, params);
+    if (text.includes("SET last_interaction_at") && text.includes("ANY(")) {
+      await query("UPDATE husks SET last_interaction_at = $2 WHERE id = $1", [
+        huskId,
+        new Date(h.clock.t - 10_000),
+      ]);
+    }
+    return rows as never;
+  };
+  h.advance(1_500);
+  await sweep();
+  h.db.query = query;
+  expect((await huskOf(threadId)).state).toBe("running");
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
 
   ws.close();
   await until(() => h.app.services.events.watched().length === 0);
   h.advance(2_500);
+  // A stream that opens after the sweep picks the husk to pause, and before
+  // its touch commits, still keeps the husk running (#326).
+  let unsubscribe = () => {};
+  h.db.query = async (text, params) => {
+    // The sweep reads the husk again under the thread's lock.
+    if (text.includes("WHERE h.id = $1 AND h.host_id IS NOT NULL")) {
+      unsubscribe = h.app.services.events.subscribe(threadId, {
+        userId: alice.id,
+        sessionId: alice.client.session as string,
+        send: () => {},
+        close: () => {},
+      });
+    }
+    return query(text, params) as never;
+  };
+  await sweep();
+  h.db.query = query;
+  expect((await huskOf(threadId)).state).toBe("running");
+  unsubscribe();
   await sweep();
   expect((await huskOf(threadId)).state).toBe("paused");
   expect(fake.agent.husks.get(huskId)).toBe("paused");

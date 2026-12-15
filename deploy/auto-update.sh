@@ -430,10 +430,18 @@ rollback_containers() {
   services_healthy
 }
 
-# Rebuilds husk-base if husk/ or packages/agent-runner/ changed from $1 to $2.
+# The paths whose change makes a new husk-base. This is the one list.
+# - husk/ builds the template image.
+# - packages/agent-runner/ is the agent runner that husks run.
+# - packages/protocol/ holds the schemas that the runner builds in, such as
+#   turn.start. A protocol change that the runner does not use also rebuilds
+#   the template, which costs only build time.
+auto_rebuild_paths=(husk packages/agent-runner packages/protocol)
+
+# Rebuilds husk-base if a path in $auto_rebuild_paths changed from $1 to $2.
 rebuild_template() {
-  if [[ $1 != "$2" ]] && ! in_host git -C /opt/holographic-donkey/app diff --quiet "$1" "$2" -- husk packages/agent-runner; then
-    step "Rebuild husk-base: husk/ or packages/agent-runner/ changed"
+  if [[ $1 != "$2" ]] && ! in_host git -C /opt/holographic-donkey/app diff --quiet "$1" "$2" -- "${auto_rebuild_paths[@]}"; then
+    step "Rebuild husk-base: ${auto_rebuild_paths[*]} changed"
     in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
   fi
 }

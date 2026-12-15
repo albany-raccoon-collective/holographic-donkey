@@ -130,9 +130,10 @@ export const ClaudeCodeEventSchema = z.union([
 export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
 
 // Turn messages. They travel as newline-delimited JSON, one message per line,
-// on a husk's `agent-events` stream channel: `turn.resume`, `turn.start`,
-// `turn.stop`, and `turn.ack` from the control plane to the agent runner, and
-// `turn.started`, `turn.event`, `turn.dropped`, and `turn.ended` back. The
+// on a husk's `agent-events` stream channel: `runner.hello`, `turn.resume`,
+// `turn.start`, `turn.stop`, and `turn.ack` from the control plane to the
+// agent runner, and `runner.accepts`, `turn.started`, `turn.event`,
+// `turn.dropped`, and `turn.ended` back. The
 // control plane forwards `turn.started`, `turn.event`, and `turn.ended` to the
 // browser, and surfaces `turn.dropped` as a thread notice.
 //
@@ -163,15 +164,24 @@ export type ClaudeCodeEvent = z.infer<typeof ClaudeCodeEventSchema>;
 //   writing their events (and outcome, if they finish) to disk. If no new
 //   channel opens within that window, the runner stops every running turn and
 //   ends it as `failed` with `AGENT_EVENTS_CLOSED_REASON`.
-// - As its first message on every new `agent-events` channel, the control plane
-//   sends `turn.resume` with each turn it still considers running and the last
-//   `turn.event` `seq` it stored for it (0 if none). For each listed turn, the
+// - On every new `agent-events` channel, the control plane sends
+//   `runner.hello` first (#336), then `turn.resume` with each turn it still
+//   considers running and the last `turn.event` `seq` it stored for it (0 if
+//   none). For each listed turn, the
 //   runner replays `turn.started` (if `afterSeq === 0`), any `turn.dropped`
 //   gaps and stored `turn.event` lines with `seq > afterSeq`, and `turn.ended`
 //   if the turn has already ended, then resumes streaming live events. For any
 //   other unacked ended turn, the runner sends `turn.ended` oldest first. Any
 //   still-running turn not listed in `turn.resume` is stopped, because the
 //   control plane already ended it while away.
+// - A runner answers `runner.hello` with `runner.accepts` before it handles
+//   the next line, and sends `runner.accepts` at no other time. An older
+//   runner ignores `runner.hello` and sends nothing. The control plane counts
+//   a runner that sent no `runner.accepts` within `RUNNER_ACCEPTS_TIMEOUT_MS`
+//   as one that accepts no optional `turn.start` field, and leaves those
+//   fields out (`withAcceptedFields`). A `runner.accepts` that comes later
+//   still counts for the next `turn.start`. An older control plane sends no
+//   `runner.hello` and no optional field, so it gets no `runner.accepts`.
 // - The control plane may resend `turn.start` for a turn whose `turn.started`
 //   it has not stored yet. The runner starts a turn ID it has not seen, and
 //   answers an unacked ended turn ID with its `turn.ended` again. A running
@@ -232,7 +242,8 @@ export const TurnCursorSchema = z.strictObject({
 export type TurnCursor = z.infer<typeof TurnCursorSchema>;
 
 /**
- * First message the control plane sends on each new `agent-events` channel.
+ * The control plane's first message on each new `agent-events` channel after
+ * `runner.hello`.
  * Lists each turn the control plane still considers running on this husk with
  * the last `turn.event` sequence number it stored for it.
  */
@@ -269,6 +280,65 @@ export const TurnStartSchema = z.strictObject({
   ghToken: z.string().min(1).nullable(),
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
+
+/**
+ * Every optional field of `turn.start` (#336). A runner refuses a
+ * `turn.start` with a field it does not know, and a husk keeps the runner it
+ * was made with. So the control plane sends an optional field only to a
+ * runner that listed it in `runner.accepts`. Add each new optional
+ * `turn.start` field here.
+ */
+export const TURN_START_OPTIONAL_FIELDS = ["effort"] as const;
+export type TurnStartOptionalField =
+  (typeof TURN_START_OPTIONAL_FIELDS)[number];
+
+/**
+ * How long the control plane waits for `runner.accepts` after `runner.hello`
+ * before it counts the runner as an older one that accepts no optional field.
+ */
+export const RUNNER_ACCEPTS_TIMEOUT_MS = 5_000;
+
+/**
+ * Asks the runner which optional `turn.start` fields it accepts. The control
+ * plane sends it first on each new `agent-events` channel, before
+ * `turn.resume`. An older runner ignores it, as it ignores every line it
+ * cannot parse.
+ */
+export const RunnerHelloSchema = z.strictObject({
+  type: z.literal("runner.hello"),
+});
+export type RunnerHello = z.infer<typeof RunnerHelloSchema>;
+
+/**
+ * The runner's answer to `runner.hello`, before it handles the next line.
+ * `turnStartFields` names the optional `turn.start` fields the runner
+ * accepts, such as `["effort"]`. It is a list of strings, not of
+ * `TurnStartOptionalField`, so a newer runner's report does not fail to
+ * parse in an older control plane; the control plane ignores names it does
+ * not know. The runner sends it only after `runner.hello`, because an older
+ * control plane closes the channel on a line it cannot parse.
+ */
+export const RunnerAcceptsSchema = z.strictObject({
+  type: z.literal("runner.accepts"),
+  turnStartFields: z.array(z.string().min(1).max(64)).max(64),
+});
+export type RunnerAccepts = z.infer<typeof RunnerAcceptsSchema>;
+
+/**
+ * Removes each optional field from `start` that `accepted` does not name.
+ * Pass the `turnStartFields` of the channel's `runner.accepts`, or `[]` if
+ * the runner sent none.
+ */
+export function withAcceptedFields(
+  start: TurnStart,
+  accepted: readonly string[],
+): TurnStart {
+  const result = { ...start };
+  for (const field of TURN_START_OPTIONAL_FIELDS) {
+    if (!accepted.includes(field)) delete result[field];
+  }
+  return result;
+}
 
 const FailedSchema = z.strictObject({
   status: z.literal("failed"),
@@ -352,6 +422,7 @@ export type TurnEnded = z.infer<typeof TurnEndedSchema>;
 
 /** What the control plane sends the agent runner. */
 export const AgentRunnerInputSchema = z.discriminatedUnion("type", [
+  RunnerHelloSchema,
   TurnResumeSchema,
   TurnStartSchema,
   TurnStopSchema,
@@ -359,7 +430,7 @@ export const AgentRunnerInputSchema = z.discriminatedUnion("type", [
 ]);
 export type AgentRunnerInput = z.infer<typeof AgentRunnerInputSchema>;
 
-/** What the agent runner sends to the control plane on `agent-events`. */
+/** The turn messages the agent runner sends to the control plane on `agent-events`. */
 export const AgentRunnerOutputSchema = z.discriminatedUnion("type", [
   TurnStartedSchema,
   RunnerTurnEventSchema,
@@ -367,6 +438,16 @@ export const AgentRunnerOutputSchema = z.discriminatedUnion("type", [
   TurnEndedSchema,
 ]);
 export type AgentRunnerOutput = z.infer<typeof AgentRunnerOutputSchema>;
+
+/**
+ * Every line the agent runner sends on `agent-events`: a turn message, or
+ * `runner.accepts` in answer to `runner.hello`.
+ */
+export const AgentRunnerOutputLineSchema = z.discriminatedUnion("type", [
+  ...AgentRunnerOutputSchema.options,
+  RunnerAcceptsSchema,
+]);
+export type AgentRunnerOutputLine = z.infer<typeof AgentRunnerOutputLineSchema>;
 
 /** What the control plane stores and forwards to browsers. */
 export const AgentEventSchema = z.discriminatedUnion("type", [

@@ -40,10 +40,17 @@ beforeEach(async () => {
   );
   hub.handlers = {
     env: async () => ({ ok: true, entries: [] }),
-    token: async () => ({
-      ok: false,
-      error: { code: "no-active-turn", message: "none" },
-    }),
+    // A fake host asks for a clone token in every spawn (#64).
+    token: async (_hostId, message) =>
+      message.request.kind === "github"
+        ? {
+            ok: true,
+            kind: "github",
+            token: "test-token-not-real",
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            identity: { kind: "creator", login: "fake-creator" },
+          }
+        : { ok: false, error: { code: "no-active-turn", message: "none" } },
     huskState: async (_hostId, report) => {
       reports.push(report);
     },
@@ -93,6 +100,9 @@ async function connect(options: Partial<FakeHostAgentOptions> = {}) {
 
 async function huskRow(huskId: string, state = "creating") {
   await db.query(
+    "INSERT INTO users (id, username, display_name, password_hash) VALUES ('u', 'u', 'u', 'x') ON CONFLICT DO NOTHING",
+  );
+  await db.query(
     "INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity) SELECT 'p', id, 'o/r', 'main', '{}'::jsonb, 'creator' FROM users LIMIT 1 ON CONFLICT DO NOTHING",
   );
   await db.query(
@@ -129,6 +139,7 @@ test("runs spawn, exec, pause, wake, and delete against FakeHostAgent", async ()
   // The hub reads capacity after register's database writes.
   await until(() => hub.capacity("host-1") !== undefined);
   expect(hub.capacity("host-1")?.cpus.total).toBe(16);
+  await huskRow("h1");
   expect(await hub.jobs.run("host-1", "j-spawn", spawn("h1"))).toEqual({
     ok: true,
     output: { kind: "spawn", huskId: "h1", restored: false },
@@ -181,6 +192,7 @@ test("runs spawn, exec, pause, wake, and delete against FakeHostAgent", async ()
 
 test("a job survives a dropped connection mid-job and runs once", async () => {
   const { agent } = await connect({ autoComplete: false });
+  await huskRow("h1");
   const result = hub.jobs.run("host-1", "j-spawn", spawn("h1"));
   await Bun.sleep(1);
   expect(agent.runningJobIds).toEqual(["j-spawn"]);
@@ -197,6 +209,7 @@ test("a job survives a dropped connection mid-job and runs once", async () => {
 
 test("a job sent while the host is away is sent after it registers", async () => {
   const { agent } = await connect();
+  await huskRow("h1");
   agent.disconnect();
   await Bun.sleep(1);
   const result = hub.jobs.run("host-1", "j-spawn", spawn("h1"));
@@ -206,6 +219,7 @@ test("a job sent while the host is away is sent after it registers", async () =>
 
 test("a retried job ID runs once and gets the first result", async () => {
   const { agent } = await connect({ autoComplete: false });
+  await huskRow("h1");
   const first = hub.jobs.run("host-1", "j-spawn", spawn("h1"));
   const retry = hub.jobs.run("host-1", "j-spawn", spawn("h1"));
   await Bun.sleep(1);
@@ -262,9 +276,6 @@ test("a frame that fails the validators closes the connection", async () => {
 });
 
 test("register.husks reconciles husk state", async () => {
-  await db.query(
-    "INSERT INTO users (id, username, display_name, password_hash) VALUES ('u', 'u', 'u', 'x')",
-  );
   await huskRow("h-paused", "running");
   await huskRow("h-gone", "running");
   // The host lists h-paused as paused and does not list h-gone.

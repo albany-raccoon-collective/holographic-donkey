@@ -409,6 +409,9 @@ update_containers() {
   for name in hd-control hd-host; do
     step "Update $name"
     incus file push --project hd -r "$files" "$name/opt/holographic-donkey/" >/dev/null || return
+    # install.sh restarts the host agent, so it reads the new HD_BASE_VM. A
+    # subshell, so an error rolls back and does not stop the run.
+    if [[ $name == hd-host ]]; then (ensure_base_vm) || return; fi
     incus exec --project hd "$name" -- env HD_BRANCH="$branch" \
       /opt/holographic-donkey/deploy/install.sh "${name#hd-}" "$target" || return
   done

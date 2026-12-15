@@ -552,6 +552,30 @@ if update_containers "$HEAD" "$src/deploy"; then echo passed; else echo failed; 
   expect(calls[2]).toContain("file push");
 });
 
+test("the update writes HD_BASE_VM in hd-host before install.sh, and fails without install.sh if the write fails", () => {
+  const update = (base: string) =>
+    sh(
+      `unset -f update_containers; . ${lib}
+incus() { call "incus $*"; }
+ensure_base_vm() { call "ensure_base_vm"; ${base}; }
+if update_containers "$HEAD" "$src/deploy"; then echo passed; else echo failed; fi`,
+    );
+  expect(update(":").out).toEndWith("passed\n");
+  let calls = read("calls").trim().split("\n");
+  expect(calls).toHaveLength(5);
+  expect(calls[2]).toContain("hd-host/");
+  expect(calls[3]).toBe("ensure_base_vm");
+  expect(calls[4]).toEndWith(`install.sh host ${NEW}`);
+
+  rmSync(join(dir, "calls"));
+  // die exits; the run goes on to the rollback.
+  const r = update("die 'bad template'");
+  expect(r.out).toEndWith("failed\n");
+  calls = read("calls").trim().split("\n");
+  expect(calls).toHaveLength(4);
+  expect(calls[3]).toBe("ensure_base_vm");
+});
+
 test("a run does nothing while another update holds the lock", () => {
   const r = sh(`exec 8>"$state_dir/update.lock"; flock 8; auto_run`);
   expect(r.code).toBe(0);

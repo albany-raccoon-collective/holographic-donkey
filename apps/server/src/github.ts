@@ -155,11 +155,18 @@ export class GithubError extends Error {
   }
 }
 
+/** `branchHead` gets a new token when the kept one expires within this time. */
+const TOKEN_REUSE_MARGIN_MS = 5 * 60 * 1000;
+
 export class RealGithubApp implements GithubApp {
   private readonly api: string;
   private readonly web: string;
   readonly botLogin: string;
   readonly installUrl: string;
+  private readonly readTokens = new Map<
+    string,
+    { token: string; expiresAt: Date }
+  >();
 
   constructor(private readonly config: GithubAppConfig) {
     this.api = config.apiUrl ?? "https://api.github.com";
@@ -257,27 +264,53 @@ export class RealGithubApp implements GithubApp {
     return { token: result.token, expiresAt: new Date(result.expires_at) };
   }
 
+  /**
+   * A read token for `branchHead`, kept in memory until 5 minutes before it
+   * expires. `fresh` skips the kept token, as after a 401.
+   */
+  private async readToken(
+    installationId: number,
+    repo: string,
+    fresh: boolean,
+  ): Promise<string> {
+    const key = `${installationId}:${repo}`;
+    const kept = this.readTokens.get(key);
+    if (
+      !fresh &&
+      kept &&
+      kept.expiresAt.getTime() - Date.now() > TOKEN_REUSE_MARGIN_MS
+    ) {
+      return kept.token;
+    }
+    const minted = await this.installationToken(installationId, repo, "read");
+    this.readTokens.set(key, minted);
+    return minted.token;
+  }
+
   async branchHead(
     installationId: number,
     repo: string,
     branch: string,
     etag?: string,
   ): Promise<{ commit: string; etag: string | null } | "not-modified"> {
-    const { token } = await this.installationToken(
-      installationId,
-      repo,
-      "read",
-    );
     const ref = branch.split("/").map(encodeURIComponent).join("/");
-    // The sha media type answers with the bare SHA, and 304 for If-None-Match.
-    const response = await fetch(`${this.api}/repos/${repo}/commits/${ref}`, {
-      headers: {
-        Accept: "application/vnd.github.sha",
-        Authorization: `Bearer ${token}`,
-        "X-GitHub-Api-Version": "2022-11-28",
-        ...(etag ? { "If-None-Match": etag } : {}),
-      },
-    });
+    const read = (token: string) =>
+      // The sha media type answers with the bare SHA, and 304 for If-None-Match.
+      fetch(`${this.api}/repos/${repo}/commits/${ref}`, {
+        headers: {
+          Accept: "application/vnd.github.sha",
+          Authorization: `Bearer ${token}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+          ...(etag ? { "If-None-Match": etag } : {}),
+        },
+      });
+    let response = await read(
+      await this.readToken(installationId, repo, false),
+    );
+    // GitHub revoked the kept token early: get a new one, once.
+    if (response.status === 401) {
+      response = await read(await this.readToken(installationId, repo, true));
+    }
     if (response.status === 304) return "not-modified";
     if (!response.ok) {
       throw new GithubError(

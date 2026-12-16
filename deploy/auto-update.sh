@@ -439,7 +439,8 @@ rollback_containers() {
 # - packages/protocol/ holds the schemas that the runner builds in, such as
 #   turn.start. A protocol change that the runner does not use also rebuilds
 #   the template, which costs only build time.
-auto_rebuild_paths=(husk packages/agent-runner packages/protocol)
+# - bun.lock pins the dependencies that the runner and the template install.
+auto_rebuild_paths=(husk packages/agent-runner packages/protocol bun.lock)
 
 # Rebuilds husk-base if a path in $auto_rebuild_paths changed from $1 to $2.
 rebuild_template() {

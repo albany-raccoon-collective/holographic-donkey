@@ -1292,7 +1292,7 @@ main update`,
   expect(pushed()).toEqual([]);
 });
 
-test("the template rebuilds when husk/, the agent runner, or the protocol changed", () => {
+test("the template rebuilds when husk/, the agent runner, the protocol, or bun.lock changed", () => {
   // Runs the real rebuild_template. The in_host stub answers `git diff --quiet`
   // like git: it fails if the changed file is under a path after `--`.
   const rebuilt = (changed: string) => {
@@ -1325,6 +1325,9 @@ rebuild_template ${OLD} ${NEW}
   expect(rebuilt("packages/agent-runner/src/run.ts")).toBe(true);
   rmSync(join(dir, "calls"), { force: true });
   expect(rebuilt("packages/protocol/src/turn.ts")).toBe(true);
+  rmSync(join(dir, "calls"), { force: true });
+  rmSync(join(dir, "calls"), { force: true });
+  expect(rebuilt("bun.lock")).toBe(true);
   rmSync(join(dir, "calls"), { force: true });
   expect(rebuilt("apps/server/src/index.ts")).toBe(false);
 });

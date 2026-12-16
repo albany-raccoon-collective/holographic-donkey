@@ -521,10 +521,9 @@ ip() {
   "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev br0 src 192.168.1.20 uid 0" ;;
   "-4 -o addr show") echo "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0" ;;
   "-4 route show dev br0 proto kernel scope link") echo "192.168.1.0/24 proto kernel scope link src 192.168.1.20" ;;
-  "-o addr show type bridge scope global") printf '%s\\n' \\
+  "-4 -o addr show type bridge scope global") printf '%s\\n' \\
     "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0\\       valid_lft forever" \\
     "5: incusbr0    inet 10.200.5.1/24 scope global incusbr0\\       valid_lft forever" \\
-    "5: incusbr0    inet6 fd42:1:2:3::1/64 scope global \\       valid_lft forever" \\
     "6: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever" ;;
   esac
 }
@@ -566,14 +565,11 @@ const savedLan = () =>
     .split("\n")
     .filter((l) => l.startsWith("set LAN_"));
 
-test("--lan-subnet takes a list of private and link-local subnets, and install keeps it", () => {
+test("--lan-subnet takes a list of private and link-local IPv4 subnets, and install keeps it", () => {
   const list =
-    "192.168.0.0/16,10.20.0.0/16,172.31.255.0/24,100.64.0.0/10,169.254.0.0/16,fd7a:115c:a1e0::/48,FE80::/10" +
+    "192.168.0.0/16,10.20.0.0/16,172.31.255.0/24,100.64.0.0/10,169.254.0.0/16" +
     // Next to the bridges hdhusk0, incusbr0, and docker0, but not on them.
-    ",10.77.2.0/24,10.200.4.0/24,fd42:1:2:4::/64,172.18.0.0/16" +
-    // This is fd42:0:1:2::/64, not incusbr0's fd42:1:2:3::/64: the groups
-    // after :: come after the missing zero group.
-    ",fd42::1:2:3:0:0:0/64";
+    ",10.77.2.0/24,10.200.4.0/24,172.18.0.0/16";
   const r = lanRun(`lan_subnet=${list} remote_hosts=1`);
   expect(r.code).toBe(0);
   expect(aclSource("443")).toBe(list);
@@ -605,9 +601,12 @@ test("--lan-subnet refuses public, open, and malformed entries before it saves o
   expect(lanRun().code).toBe(0);
   const notPrivate = "is not in a private or link-local range";
   const notSubnet = "is not a subnet";
+  // Incus refuses an IPv6 source next to the IPv4 destination of hd-control.
+  const ipv6 =
+    "is an IPv6 subnet. The web UI listens only on the IPv4 LAN address, so give only IPv4 subnets.";
   const cases: [string, string][] = [
     ["0.0.0.0/0", notPrivate],
-    ["192.168.1.0/24,::/0", notPrivate],
+    ["192.168.1.0/24,::/0", ipv6],
     ["192.168.1.0/24,8.8.8.0/24", notPrivate],
     // Just outside each private range, and a private range given too wide.
     ["192.168.1.0/24,172.32.0.0/16", notPrivate],
@@ -616,24 +615,21 @@ test("--lan-subnet refuses public, open, and malformed entries before it saves o
     ["192.168.1.0/24,11.0.0.0/8", notPrivate],
     ["192.168.0.0/15", notPrivate],
     ["192.168.1.0/24,100.64.0.0/9", notPrivate],
-    ["192.168.1.0/24,fc00::/6", notPrivate],
-    ["192.168.1.0/24,fec0::/10", notPrivate],
-    ["192.168.1.0/24,fe80::/9", notPrivate],
-    ["192.168.1.0/24,2001:db8::/32", notPrivate],
+    ["192.168.1.0/24,fd7a:115c:a1e0::/48", ipv6],
+    ["192.168.1.0/24,FE80::/10", ipv6],
+    ["192.168.1.0/24,fc00::/7", ipv6],
+    ["192.168.1.0/24,2001:db8::/32", ipv6],
     ["192.168.1.0/24,192.168.2.1", notSubnet],
     ["192.168.1.0/24,192.168.2.0/33", notSubnet],
     ["192.168.1.0/24,192.168.256.0/24", notSubnet],
     ["192.168.1.0/24,192.168.01.0/24", notSubnet],
-    ["192.168.1.0/24,:fd00::1/64", notSubnet],
-    ["192.168.1.0/24,fd00::1::/64", notSubnet],
-    ["192.168.1.0/24,fd00:1:2:3:4:5:6:7:8/64", notSubnet],
-    ["192.168.1.0/24,fd00::/129", notSubnet],
+    ["192.168.1.0/24,::ffff:10.0.0.0/104", ipv6],
     ["192.168.1.0/24, 10.0.0.0/8", "without spaces"],
     ["192.168.1.0/24,,10.0.0.0/8", notSubnet],
     ["192.168.1.0/24,10.0.0.0/8\n- action: allow", "without spaces"],
     ["192.168.1.0/24,", "without spaces"],
     // Private, but none contains the LAN address 192.168.1.20.
-    ["192.168.2.0/24,100.64.0.0/10,fd7a::/16", "contains the LAN address"],
+    ["192.168.2.0/24,100.64.0.0/10", "contains the LAN address"],
     ["192.168.1.0/28", "contains the LAN address"],
   ];
   for (const [list, why] of cases) {
@@ -654,13 +650,6 @@ test("--lan-subnet refuses an entry that overlaps a bridge on the machine, and n
     ["192.168.1.0/24,10.77.1.128/25", "the bridge hdhusk0 (10.77.1.0/24)"],
     ["192.168.1.0/24,10.200.0.0/16", "the bridge incusbr0 (10.200.5.1/24)"],
     ["192.168.1.0/24,172.16.0.0/12", "the bridge docker0 (172.17.0.1/16)"],
-    ["192.168.1.0/24,fd42:1::/32", "the bridge incusbr0 (fd42:1:2:3::1/64)"],
-    // A /63 holds the bridge's /64, but the two differ in the last bit of
-    // their fourth group, so only a partial mask of that group finds it.
-    [
-      "192.168.1.0/24,fd42:1:2:2::/63",
-      "the bridge incusbr0 (fd42:1:2:3::1/64)",
-    ],
   ];
   for (const [list, why] of cases) {
     const r = lanRun(`lan_subnet=${list}`);

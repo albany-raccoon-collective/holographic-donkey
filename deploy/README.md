@@ -361,8 +361,9 @@ The two network ACLs hold the network rules:
   Bridge ACLs do not filter traffic between `hd-control` and `hd-host`, because they are on the same bridge.
   The LAN subnet is the subnet of the LAN address.
   To let more sources in, such as a VPN or a second VLAN, give `install` the full list with `--lan-subnet`, separated by commas, such as `--lan-subnet 192.168.1.0/24,100.64.0.0/10`.
-  Each entry must be in one of these ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (shared address space, which Tailscale uses), `169.254.0.0/16`, `fc00::/7`, or `fe80::/10`.
-  `hd-setup` refuses public ranges, `0.0.0.0/0`, and `::/0`, and one entry must contain the LAN address.
+  Each entry must be an IPv4 subnet in one of these ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (shared address space, which Tailscale uses), or `169.254.0.0/16`.
+  `hd-setup` refuses public ranges and `0.0.0.0/0`, and one entry must contain the LAN address.
+  It refuses IPv6 entries, because the web UI listens only on the IPv4 LAN address ([#353](https://github.com/albany-raccoon-collective/holographic-donkey/issues/353)).
   It also refuses an entry that overlaps a bridge on the machine, such as `hdctl0`, `hdhusk0`, `incusbr0`, or `docker0`, because the instances on that bridge would match the rule; the error names the bridge.
   Later runs keep the list, and a new list changes the ACL.
   With UFW active, only traffic in on the LAN interface reaches the proxy devices; see [UFW](#ufw).

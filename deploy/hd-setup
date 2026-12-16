@@ -80,8 +80,9 @@ Options:
                          the default route.
   --lan-subnet <cidrs>   install, add-host: the subnets, separated by commas,
                          that may reach the web UI (and port 8443 with
-                         --remote-hosts). Each must be private or link-local,
-                         and one must hold the LAN address.
+                         --remote-hosts). Each must be a private or
+                         link-local IPv4 subnet, and one must hold the LAN
+                         address.
                          Default: the subnet of the LAN address.
   --net <a.b>            The first two parts of the two /24 networks, a.b.0.0/24
                          and a.b.1.0/24. Default: 10.77.
@@ -1081,59 +1082,26 @@ ip4_mask() {
   printf '%s' $((($1 == 0) ? 0 : ((0xffffffff << (32 - $1)) & 0xffffffff)))
 }
 
-# The eight 16-bit groups of the IPv6 address $1, as numbers separated by
-# spaces. Fails if $1 is not groups of 1 to 4 hex digits, eight of them or
-# fewer with one :: for the missing groups.
-ip6_groups() {
-  [[ $1 =~ ^[0-9a-fA-F:]+$ && $1 != *:::* ]] || return 1
-  # read drops an empty field at the end, so refuse a single : at an end here.
-  [[ ($1 == ::* || $1 != :*) && ($1 == *:: || $1 != *:) ]] || return 1
-  local lead=$1 rest='' h=() t=() g out=()
-  if [[ $1 == *::* ]]; then
-    lead=${1%%::*} rest=${1#*::}
-    [[ $rest != *::* ]] || return 1
-  fi
-  [[ -z $lead ]] || IFS=: read -ra h <<<"$lead"
-  [[ -z $rest ]] || IFS=: read -ra t <<<"$rest"
-  for g in "${h[@]}" "${t[@]}"; do [[ $g =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1; done
-  if [[ $1 == *::* ]]; then ((${#h[@]} + ${#t[@]} <= 7)) || return 1; else ((${#h[@]} == 8)) || return 1; fi
-  for g in "${h[@]}"; do out+=($((16#$g))); done
-  while ((${#out[@]} + ${#t[@]} < 8)); do out+=(0); done
-  for g in "${t[@]}"; do out+=($((16#$g))); done
-  printf '%s' "${out[*]}"
-}
-
-# Succeeds if the subnets $1 and $2 (address/prefix, both IPv4 or both IPv6)
-# have an address in common: their first bits, as many as the shorter
-# prefix, are the same.
+# Succeeds if the IPv4 subnets $1 and $2 (address/prefix) have an address in
+# common: their first bits, as many as the shorter prefix, are the same.
 subnets_overlap() {
   local a=${1%/*} p=${1##*/} b=${2%/*} q=${2##*/} n m
   ((q < p)) && p=$q
-  if n=$(ip4_number "$a") && m=$(ip4_number "$b"); then
-    (((n & $(ip4_mask "$p")) == (m & $(ip4_mask "$p"))))
-    return
-  fi
-  local x=() y=() i bits mask
-  n=$(ip6_groups "$a") && m=$(ip6_groups "$b") || return 1
-  read -ra x <<<"$n"
-  read -ra y <<<"$m"
-  for ((i = 0; i < 8 && p > 16 * i; i++)); do
-    bits=$((p - 16 * i))
-    ((bits > 16)) && bits=16
-    mask=$(((0xffff << (16 - bits)) & 0xffff))
-    (((x[i] & mask) == (y[i] & mask))) || return 1
-  done
+  n=$(ip4_number "$a") && m=$(ip4_number "$b") || return 1
+  (((n & $(ip4_mask "$p")) == (m & $(ip4_mask "$p"))))
 }
 
 # Checks the LAN subnets $1, separated by commas, that the hd-control ACL
-# lets reach the web UI (#61). Each entry must be in a private or link-local
-# range: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 (shared
-# address space, such as Tailscale), 169.254.0.0/16, fc00::/7, or fe80::/10.
+# lets reach the web UI (#61). Each entry must be an IPv4 subnet in a private
+# or link-local range: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+# 100.64.0.0/10 (shared address space, such as Tailscale), or 169.254.0.0/16.
+# The web UI listens only on the IPv4 LAN address, and Incus refuses an IPv6
+# source next to the IPv4 destination of hd-control (IPv6 access is #353).
 # One entry must contain the LAN address $2. No entry may overlap a bridge in
 # $3, one "<name> <address>/<prefix>" on each line: the instances on that
 # bridge would match the source of the web rule. Prints the reason and fails.
 lan_subnets_check() {
-  local entries=() entry address prefix n first range base len has_lan=0
+  local entries=() entry address prefix n range base len has_lan=0
   local ranges4=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16)
   ip4_number "$2" >/dev/null || {
     echo "the LAN address $2 is not an IPv4 address."
@@ -1152,20 +1120,20 @@ lan_subnets_check() {
       echo "'$entry' is not a subnet, such as 192.168.1.0/24."
       return 1
     fi
+    if [[ $address == *:* ]]; then
+      echo "'$entry' is an IPv6 subnet. The web UI listens only on the IPv4 LAN address, so give only IPv4 subnets."
+      return 1
+    fi
     if n=$(ip4_number "$address") && ((prefix <= 32)); then
       for range in "${ranges4[@]}"; do
         base=$(ip4_number "${range%/*}") len=${range#*/}
         ((prefix >= len && (n & $(ip4_mask "$len")) == base)) && continue 2
       done
-    elif first=$(ip6_groups "$address") && ((prefix <= 128)); then
-      first=${first%% *}
-      ((prefix >= 7 && (first & 0xfe00) == 0xfc00)) && continue
-      ((prefix >= 10 && (first & 0xffc0) == 0xfe80)) && continue
     else
       echo "'$entry' is not a subnet, such as 192.168.1.0/24."
       return 1
     fi
-    echo "'$entry' is not in a private or link-local range (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, fc00::/7, fe80::/10)."
+    echo "'$entry' is not in a private or link-local range (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16)."
     return 1
   done
   local name cidr
@@ -1213,7 +1181,7 @@ common_settings() {
   local why bridges
   bridges="hdctl0 $net.0.0/24
 hdhusk0 $net.1.0/24
-$(ip -o addr show type bridge scope global | awk -v lan="$lan_if" '$2 != lan { print $2, $4 }')"
+$(ip -4 -o addr show type bridge scope global | awk -v lan="$lan_if" '$2 != lan { print $2, $4 }')"
   why=$(lan_subnets_check "$lan_subnet" "$lan_address" "$bridges") ||
     die "$why Give the LAN subnets with --lan-subnet, separated by commas."
   save_setting LAN_SUBNET "$lan_subnet"

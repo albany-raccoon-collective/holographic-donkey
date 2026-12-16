@@ -25,6 +25,8 @@ fi
 # Postgres 17 binaries for the server tests on real Postgres (#348). AGENTS.md
 # has the command. It makes its own throwaway cluster, as server-postgres.yml
 # does, so the package must not make or start a main cluster.
+# Husks run Ubuntu 24.04, which has only postgresql-16 (#362). If apt cannot
+# install postgresql-17 there, setup warns and goes on. A PGDG source is #363.
 if [ ! -x /usr/lib/postgresql/17/bin/postgres ]; then
   echo "Installing Postgres 17"
   apt_install() { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null; }
@@ -35,7 +37,8 @@ if [ ! -x /usr/lib/postgresql/17/bin/postgres ]; then
       apt_install postgresql-17
   }
   # A fresh orb can have stale package lists, so update them only if needed.
-  install_pg 2>/dev/null || { sudo apt-get update -qq && install_pg; }
+  install_pg 2>/dev/null || { sudo apt-get update -qq && install_pg; } ||
+    echo "WARNING: Postgres 17 is not available, so the Postgres test command in AGENTS.md does not work here." >&2
 fi
 
 echo "Installing dependencies with Bun $(bun --version)"

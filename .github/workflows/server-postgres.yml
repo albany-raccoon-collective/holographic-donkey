@@ -1,6 +1,6 @@
 name: Server Postgres
 
-# Runs the server tests (`bun test` in apps/server) on real Postgres 17
+# Runs the server tests (`bun test --parallel` in apps/server) on real Postgres 17
 # (#140). PGlite does not show every Postgres failure, as #137 showed.
 # The job runs on a self-hosted runner on chocolate. The runner's base image
 # has the PGDG postgresql-17 binaries in /usr/lib/postgresql/17/bin, with no
@@ -73,7 +73,7 @@ jobs:
       # Print the version, so a gap is easy to see.
       - run: bun --version
       - run: bun install --frozen-lockfile
-      - run: bun test
+      - run: bun test --parallel
         working-directory: apps/server
         env:
           HD_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres

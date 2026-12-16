@@ -22,5 +22,17 @@ if ! command -v bun >/dev/null 2>&1; then
   grep -Fqx "$path_line" "$HOME/.bashrc" 2>/dev/null || echo "$path_line" >>"$HOME/.bashrc"
 fi
 
+# Postgres 17 binaries for the server tests on real Postgres (#348). AGENTS.md
+# has the command. It makes its own throwaway cluster, as server-postgres.yml
+# does, so the package must not make or start a main cluster.
+if [ ! -x /usr/lib/postgresql/17/bin/postgres ]; then
+  echo "Installing Postgres 17"
+  apt_install() { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null; }
+  # A fresh orb can have stale package lists, so update them only if needed.
+  apt_install postgresql-common 2>/dev/null || { sudo apt-get update -qq && apt_install postgresql-common; }
+  sudo sed -i 's/^#\?\s*create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf
+  apt_install postgresql-17
+fi
+
 echo "Installing dependencies with Bun $(bun --version)"
 time bun install --frozen-lockfile

@@ -27,6 +27,7 @@ To read a failure, run its file alone: `bun test path/to/file.test.ts`.
 To run the whole suite in one process, run `bun test` with no `--parallel`.
 To run one test in a file, add `-t "<test name>"`.
 If a test fails only in the parallel run, run the suite again and tell the orchestrator. It can be a load flake.
+If you change SQL, locks, or timing in `apps/server`, also run its tests on the Postgres 17 that `.agents/setup` installs, as the `server-postgres` check does, from the repo root: `(d=$(mktemp -d); export PATH=/usr/lib/postgresql/17/bin:$PATH; initdb -D "$d" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >/dev/null && pg_ctl -D "$d" -l "$d/log" -w -o "-k $d -c listen_addresses=127.0.0.1 -c port=5433 -c fsync=off" start >/dev/null && (cd apps/server && HD_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5433/postgres bun test --parallel); s=$?; pg_ctl -D "$d" -m fast stop >/dev/null; rm -rf "$d"; exit $s)`
 
 A new orb runs `.agents/setup`, which installs Bun and the dependencies, and on `chocolate-incus` orbs adds `INCUS_CONF` to `~/.bashrc`. Elsewhere, run `bun install` first.
 

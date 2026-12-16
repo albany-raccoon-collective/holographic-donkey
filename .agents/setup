@@ -28,10 +28,14 @@ fi
 if [ ! -x /usr/lib/postgresql/17/bin/postgres ]; then
   echo "Installing Postgres 17"
   apt_install() { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null; }
+  # Keep the && chain: set -e does not apply in a function on the left of ||.
+  install_pg() {
+    apt_install postgresql-common &&
+      sudo sed -i 's/^#\?\s*create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf &&
+      apt_install postgresql-17
+  }
   # A fresh orb can have stale package lists, so update them only if needed.
-  apt_install postgresql-common 2>/dev/null || { sudo apt-get update -qq && apt_install postgresql-common; }
-  sudo sed -i 's/^#\?\s*create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf
-  apt_install postgresql-17
+  install_pg 2>/dev/null || { sudo apt-get update -qq && install_pg; }
 fi
 
 echo "Installing dependencies with Bun $(bun --version)"

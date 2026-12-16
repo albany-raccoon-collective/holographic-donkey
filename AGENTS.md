@@ -45,7 +45,7 @@ If you change SQL, locks, or timing in `apps/server`, also run its tests on Post
 )
 ```
 
-A new orb runs `.agents/setup`, which installs Bun and the dependencies, and on `chocolate-incus` orbs adds `INCUS_CONF` to `~/.bashrc`. Elsewhere, run `bun install` first.
+A new orb runs `.agents/setup`, which installs Bun, the dependencies, and Postgres 17, and on `chocolate-incus` orbs adds `INCUS_CONF` to `~/.bashrc`. Elsewhere, run `bun install` first.
 
 ## Incus in orbs
 

@@ -6,12 +6,18 @@ name: Incus
 # Each runner has its own Incus project. The runner host sets its name in
 # `HD_CI_INCUS_PROJECT`, and the first step of the job reads it.
 
+# These trigger paths and the husk-base rebuild paths (`auto_rebuild_paths`)
+# in deploy/auto-update.sh must stay in step. Both lists name husk,
+# packages/agent-runner, and packages/protocol. When you change one list,
+# change the other. bun.lock is here for #341. #342 adds it to auto-update.
 on:
   pull_request:
     paths:
       - apps/host-agent/**
       - husk/**
       - packages/agent-runner/**
+      - packages/protocol/**
+      - bun.lock
       - .github/workflows/incus.yml
   push:
     branches: [main]
@@ -19,6 +25,8 @@ on:
       - apps/host-agent/**
       - husk/**
       - packages/agent-runner/**
+      - packages/protocol/**
+      - bun.lock
       - .github/workflows/incus.yml
 
 permissions:

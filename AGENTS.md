@@ -26,7 +26,9 @@ Parallel output is hard to read, because workers print at the same time.
 To read a failure, run its file alone: `bun test path/to/file.test.ts`.
 To run the whole suite in one process, run `bun test` with no `--parallel`.
 To run one test in a file, add `-t "<test name>"`.
-If a test fails only in the parallel run, run the suite again and tell the orchestrator. It can be a load flake.
+If a test fails only in the parallel run, run the suite again. It can be a load flake.
+In the pull request, name the test and say that it fails only in parallel.
+Open an issue for the flake.
 
 A new orb runs `.agents/setup`, which installs Bun and the dependencies, and on `chocolate-incus` orbs adds `INCUS_CONF` to `~/.bashrc`. Elsewhere, run `bun install` first.
 

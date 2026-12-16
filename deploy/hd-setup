@@ -1256,6 +1256,12 @@ cmd_update() {
   rebuild_template "$old" "$new"
   # The auto-update timer runs its own copy of deploy/. Give it these files.
   if [[ -f /etc/systemd/system/hd-auto-update.timer ]]; then copy_deploy "$deploy"; fi
+  # A successful manual update counts as a successful update: it clears a
+  # failed auto-update, and the Admin page shows that (#67).
+  if [[ $role == control ]]; then
+    rm -f "$state_dir/auto-update.failed"
+    auto_publish
+  fi
 }
 
 cmd_auto_update() {
@@ -1268,13 +1274,26 @@ cmd_auto_update() {
   # waits for a check that runs, for 10 minutes at most. If the check still
   # runs then, off keeps hd-auto-update.service, stops with status 1, and
   # asks you to run off again.
+  #
+  # When the command ends, also on an error, it pushes the status into
+  # hd-control for the Admin page. A trap, so that errexit still works in
+  # the command.
+  local publish=:
+  if [[ $(setting ROLE) == control ]]; then publish=auto_publish; fi
   case "$1" in
   on)
     take_lock
+    trap "$publish" EXIT
     auto_update_on
     ;;
-  off) auto_update_off ;;
-  run) auto_run ;;
+  off)
+    trap "$publish" EXIT
+    auto_update_off
+    ;;
+  run)
+    trap "$publish" EXIT
+    auto_run
+    ;;
   *) usage ;;
   esac
 }

@@ -235,6 +235,12 @@ To turn auto-update on again after a rollback:
    This clears the reason, and the next check updates to the newest approved commit that passes CI.
 
 `hd-setup status` shows whether auto-update is on, the gate settings, the deployed commit, the newest approved commit, the newest commit that waits for approval with the link to approve it, the last check time, the last result, and any wait for idle.
+The Admin page of the web UI shows whether auto-update is on, and the time and reason of a failed auto-update (#67).
+After each `auto-update on`, `off`, and check, `hd-setup` pushes this status into `hd-control` as `/etc/holographic-donkey/auto-update.json`.
+It pushes after a rollback and its database restore, so the restore cannot remove it.
+The failure stays on the Admin page until `auto-update on`, a successful auto-update, or a successful `update`.
+`update` on the control plane's machine also pushes the status.
+If the push fails, the command goes on, and the Admin page shows the older status.
 `journalctl -u hd-auto-update` shows each step of each check.
 
 **With auto-update on, an approved commit runs as root on this machine** within 5 minutes after its CI passes: the timer runs the new commit's `deploy/` files as root.

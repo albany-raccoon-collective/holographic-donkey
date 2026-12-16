@@ -310,15 +310,18 @@ function str(body: Body, key: string): string | null {
  * which change data, and the stream WebSocket, may have. With
  * `githubApp: false`, the fake acts as a server with no GitHub App.
  * `portalDomain` is the server's `PORTAL_DOMAIN`: `local` for mDNS names.
+ * `autoUpdate` is the state that `GET /api/admin/auto-update` gives (#67).
  */
 export function createFakeApi({
   webOrigin,
   githubApp = true,
   portalDomain = "local",
+  autoUpdate = "failed",
 }: {
   webOrigin: string;
   githubApp?: boolean;
   portalDomain?: string;
+  autoUpdate?: "failed" | "on" | "unknown";
 }) {
   const users = new Map<string, FakeUser>();
   const sessions = new Map<string, FakeSession>();
@@ -1744,6 +1747,34 @@ export function createFakeApi({
       }
       return json(204, null);
     },
+    admin,
+  );
+  // An auto-update that failed and rolled back, so auto-update is off.
+  const fakeAutoUpdate = {
+    failed: {
+      on: false,
+      lastCheck: iso(Date.now() - 3 * MIN),
+      lastResult:
+        "failed: The update from 3118a3d0494e to d9350acf1b2e failed: the services do not answer after the restart. It restored the pre-update dump /var/backups/holographic-donkey/pre-update-3118a3d0494e-d9350acf1b2e.dump and runs 3118a3d0494e again. Auto-update is off.",
+      failed: {
+        at: iso(Date.now() - 3 * MIN),
+        reason:
+          "The update from 3118a3d0494e to d9350acf1b2e failed: the services do not answer after the restart. It restored the pre-update dump /var/backups/holographic-donkey/pre-update-3118a3d0494e-d9350acf1b2e.dump and runs 3118a3d0494e again.",
+      },
+    },
+    on: {
+      on: true,
+      lastCheck: iso(Date.now() - 2 * MIN),
+      lastResult: "no update: up to date at 3118a3d0494e",
+      failed: null,
+    },
+    unknown: null,
+  }[autoUpdate];
+  route(
+    "GET",
+    "/api/admin/auto-update",
+    active,
+    () => json(200, { autoUpdate: fakeAutoUpdate }),
     admin,
   );
   // The hosts: one connected but full, so a turn that waits for room keeps

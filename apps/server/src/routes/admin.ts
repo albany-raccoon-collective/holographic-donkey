@@ -13,6 +13,16 @@ import { createInvite } from "./auth.ts";
 // Every admin route needs an active admin session with a recent authentication.
 const admin = { access: ["active" as const], admin: true, reauth: true };
 
+// The status file that deploy/auto-update.sh writes (#67).
+const AUTO_UPDATE_STATUS = z.object({
+  on: z.boolean(),
+  lastCheck: z.iso.datetime().nullable(),
+  lastResult: z.string().nullable(),
+  failed: z
+    .object({ at: z.iso.datetime().nullable(), reason: z.string() })
+    .nullable(),
+});
+
 export function adminRoutes(s: Services): Route[] {
   const actor = (ctx: unknown) => (ctx as AuthedCtx).auth.user.id;
   return [
@@ -91,6 +101,28 @@ export function adminRoutes(s: Services): Route[] {
           ip: ctx.ip,
         });
         return noContent();
+      },
+    },
+    {
+      ...admin,
+      method: "GET",
+      pattern: "/api/admin/auto-update",
+      handler: async () => {
+        // hd-setup on the machine pushes this file after each auto-update
+        // command. A missing or bad file is an unknown state, not an error.
+        const path = s.config.autoUpdateStatusFile;
+        let autoUpdate: z.infer<typeof AUTO_UPDATE_STATUS> | null = null;
+        try {
+          if (path) {
+            const parsed = AUTO_UPDATE_STATUS.safeParse(
+              await Bun.file(path).json(),
+            );
+            if (parsed.success) autoUpdate = parsed.data;
+          }
+        } catch {
+          // Missing, unreadable, or not JSON.
+        }
+        return json({ autoUpdate });
       },
     },
     {

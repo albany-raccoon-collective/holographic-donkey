@@ -78,8 +78,12 @@ Options:
                          control plane, for the husk template.
   --lan-address <ip>     This machine's LAN address. Default: the address of
                          the default route.
-  --lan-subnet <cidr>    The LAN that may reach the web UI (and port 8443 with
-                         --remote-hosts). Default: the subnet of the LAN address.
+  --lan-subnet <cidrs>   install, add-host: the subnets, separated by commas,
+                         that may reach the web UI (and port 8443 with
+                         --remote-hosts). Each must be a private or
+                         link-local IPv4 subnet, and one must hold the LAN
+                         address.
+                         Default: the subnet of the LAN address.
   --net <a.b>            The first two parts of the two /24 networks, a.b.0.0/24
                          and a.b.1.0/24. Default: 10.77.
   --projects <n>         install, add-host: the number of projects to plan a
@@ -414,7 +418,7 @@ ensure_ufw() {
     fi
   fi
   # Remove a rule that an earlier run or version recorded but this run does
-  # not want, such as the proxy rules without `in on` from 8af52e2.
+  # not want, such as proxy rules without `in on` from an earlier version.
   local line
   while read -r line; do
     printf '%s\n' "${ufw_wanted[@]}" | grep -qxF -- "$line" && continue
@@ -1063,6 +1067,94 @@ save_limits() {
   save_setting HUSK_DISK "$husk_disk"
 }
 
+# The IPv4 address $1 (a.b.c.d, without leading zeros) as a number. Fails
+# for any other text.
+ip4_number() {
+  local o='(0|[1-9][0-9]{0,2})'
+  [[ $1 =~ ^$o\.$o\.$o\.$o$ ]] || return 1
+  local a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
+  ((a < 256 && b < 256 && c < 256 && d < 256)) || return 1
+  printf '%s' $(((a << 24) | (b << 16) | (c << 8) | d))
+}
+
+# The IPv4 netmask of the prefix length $1, as a number.
+ip4_mask() {
+  printf '%s' $((($1 == 0) ? 0 : ((0xffffffff << (32 - $1)) & 0xffffffff)))
+}
+
+# Succeeds if the IPv4 subnets $1 and $2 (address/prefix) have an address in
+# common: their first bits, as many as the shorter prefix, are the same.
+subnets_overlap() {
+  local a=${1%/*} p=${1##*/} b=${2%/*} q=${2##*/} n m
+  ((q < p)) && p=$q
+  n=$(ip4_number "$a") && m=$(ip4_number "$b") || return 1
+  (((n & $(ip4_mask "$p")) == (m & $(ip4_mask "$p"))))
+}
+
+# Checks the LAN subnets $1, separated by commas, that the hd-control ACL
+# lets reach the web UI (#61). Each entry must be an IPv4 subnet in a private
+# or link-local range: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+# 100.64.0.0/10 (shared address space, such as Tailscale), or 169.254.0.0/16.
+# The web UI listens only on the IPv4 LAN address, and Incus refuses an IPv6
+# source next to the IPv4 destination of hd-control (IPv6 access is #353).
+# One entry must contain the LAN address $2. No entry may overlap a bridge in
+# $3, one "<name> <address>/<prefix>" on each line: the instances on that
+# bridge would match the source of the web rule. Prints the reason and fails.
+lan_subnets_check() {
+  local entries=() entry address prefix n range base len has_lan=0
+  local ranges4=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16)
+  ip4_number "$2" >/dev/null || {
+    echo "the LAN address $2 is not an IPv4 address."
+    return 1
+  }
+  # read stops at a newline and drops one empty field at the end, so refuse
+  # those here. The list goes into the YAML of the ACL.
+  [[ $1 =~ ^[0-9a-fA-F.:/,]+$ && $1 != *, ]] || {
+    echo "give the LAN subnets as a list separated by commas, without spaces, such as 192.168.1.0/24,100.64.0.0/10."
+    return 1
+  }
+  IFS=, read -ra entries <<<"$1"
+  for entry in "${entries[@]}"; do
+    address=${entry%/*} prefix=${entry##*/}
+    if [[ $entry != */* || ! $prefix =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
+      echo "'$entry' is not a subnet, such as 192.168.1.0/24."
+      return 1
+    fi
+    if [[ $address == *:* ]]; then
+      echo "'$entry' is an IPv6 subnet. The web UI listens only on the IPv4 LAN address, so give only IPv4 subnets."
+      return 1
+    fi
+    if n=$(ip4_number "$address") && ((prefix <= 32)); then
+      for range in "${ranges4[@]}"; do
+        base=$(ip4_number "${range%/*}") len=${range#*/}
+        ((prefix >= len && (n & $(ip4_mask "$len")) == base)) && continue 2
+      done
+    else
+      echo "'$entry' is not a subnet, such as 192.168.1.0/24."
+      return 1
+    fi
+    echo "'$entry' is not in a private or link-local range (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16)."
+    return 1
+  done
+  local name cidr
+  while read -r name cidr; do
+    [[ -n $cidr ]] || continue
+    for entry in "${entries[@]}"; do
+      if subnets_overlap "$entry" "$cidr"; then
+        echo "'$entry' overlaps the bridge $name ($cidr) on this machine, so its instances would reach the web UI."
+        return 1
+      fi
+    done
+  done <<<"$3"
+  for entry in "${entries[@]}"; do
+    subnets_overlap "$entry" "$2/32" && has_lan=1
+  done
+  ((has_lan)) || {
+    echo "no LAN subnet in '$1' contains the LAN address $2."
+    return 1
+  }
+}
+
 common_settings() {
   net=${net:-$(setting NET)}
   net=${net:-10.77}
@@ -1073,15 +1165,25 @@ common_settings() {
   lan_address=${lan_address:-$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
   [[ -n $lan_address ]] || die "give the LAN address with --lan-address."
   save_setting LAN_ADDRESS "$lan_address"
-  # The interface that holds the LAN address, and its subnet. UFW lets only
-  # traffic in on this interface use the proxy devices, and the hd-control
-  # ACL lets only this subnet reach them.
+  # The interface that holds the LAN address, and the LAN subnets. UFW lets
+  # only traffic in on this interface use the proxy devices, and the
+  # hd-control ACL lets only these subnets reach them. Each run finds the
+  # interface again, so the state does not keep it; an older version saved it.
   lan_if=$(ip -4 -o addr show | awk -v a="$lan_address" '{ split($4, p, "/"); if (p[1] == a) { print $2; exit } }')
   [[ -n $lan_if ]] || die "no interface has the LAN address $lan_address."
-  save_setting LAN_IF "$lan_if"
+  sed -i '/^set LAN_IF=/d' "$state"
   lan_subnet=${lan_subnet:-$(setting LAN_SUBNET)}
   lan_subnet=${lan_subnet:-$(ip -4 route show dev "$lan_if" proto kernel scope link | awk -v a="$lan_address" '$0 ~ "src " a "( |$)" { print $1; exit }')}
-  [[ $lan_subnet =~ ^[0-9.]+/[0-9]+$ ]] || die "give the LAN subnet with --lan-subnet, such as 192.168.1.0/24."
+  [[ -n $lan_subnet ]] || die "give the LAN subnets with --lan-subnet, such as 192.168.1.0/24."
+  # The bridges on this machine, read now, and the two hd bridges, which a
+  # first install has not made yet. A bridge that holds the LAN address is
+  # the LAN itself, so it does not count.
+  local why bridges
+  bridges="hdctl0 $net.0.0/24
+hdhusk0 $net.1.0/24
+$(ip -4 -o addr show type bridge scope global | awk -v lan="$lan_if" '$2 != lan { print $2, $4 }')"
+  why=$(lan_subnets_check "$lan_subnet" "$lan_address" "$bridges") ||
+    die "$why Give the LAN subnets with --lan-subnet, separated by commas."
   save_setting LAN_SUBNET "$lan_subnet"
   host_id=${host_id:-$(setting HOST_ID)}
   host_id=${host_id:-$(hostname -s)}

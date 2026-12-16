@@ -365,7 +365,14 @@ The two network ACLs hold the network rules:
   Port 8443 takes them only from `hdhusk0`, and also from the LAN subnet with `--remote-hosts`.
   Other bridges on the machine reach neither port.
   Bridge ACLs do not filter traffic between `hd-control` and `hd-host`, because they are on the same bridge.
-  The LAN subnet is the subnet of the LAN address; give `--lan-subnet` for another one.
+  The LAN subnet is the subnet of the LAN address.
+  To let more sources in, such as a VPN or a second VLAN, give `install` the full list with `--lan-subnet`, separated by commas, such as `--lan-subnet 192.168.1.0/24,100.64.0.0/10`.
+  Each entry must be an IPv4 subnet in one of these ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (shared address space, which Tailscale uses), or `169.254.0.0/16`.
+  `hd-setup` refuses public ranges and `0.0.0.0/0`, and one entry must contain the LAN address.
+  It refuses IPv6 entries, because the web UI listens only on the IPv4 LAN address ([#353](https://github.com/albany-raccoon-collective/holographic-donkey/issues/353)).
+  It also refuses an entry that overlaps a bridge on the machine, such as `hdctl0`, `hdhusk0`, `incusbr0`, or `docker0`, because the instances on that bridge would match the rule; the error names the bridge.
+  Later runs keep the list, and a new list changes the ACL.
+  With UFW active, only traffic in on the LAN interface reaches the proxy devices; see [UFW](#ufw).
 
 The ACL cannot keep husks away from the machine itself: it allows public IPv4, which includes a public address of the machine, and Incus lets DNS reach every address of the machine before the ACLs run.
 [`husk-input.nft`](husk-input.nft), loaded by `hd-husk-input.service`, lets traffic from `hdhusk0` to the machine through only for DHCP and for DNS to the bridge's own gateway, and drops the rest.
@@ -398,7 +405,7 @@ The credential key is a file, so it is never in the database dumps.
 | `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update and its approval gate, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus or GitHub. The gate's workflow is `.github/workflows/deploy-approval.yml`. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-portal-mdns`, `hd-portal-mdns.service` | The mDNS names of the portals, on the machine, in mDNS portal mode |
-| `hd-setup.test.ts` | Tests the husk limits and the portal steps without Incus |
+| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, and the portal steps without Incus |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
 ## Names on the LAN

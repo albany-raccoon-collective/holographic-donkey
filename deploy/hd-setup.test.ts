@@ -498,6 +498,188 @@ ensure_networks`,
   expect(r.stdout.toString()).not.toContain("wrote");
 });
 
+// --- LAN subnets (#61) ------------------------------------------------------
+
+// Runs common_settings and ensure_networks as `install` does, on a machine
+// whose bridge br0 has the LAN address 192.168.1.20/24, and which has the
+// bridges incusbr0 and docker0, with the flags in `vars`. The real
+// ensure_acl runs; the stub of incus keeps each ACL in the file acl-<name>,
+// and logs each edit in `acl-log`. The install state stays between calls.
+function lanRun(vars = "") {
+  const r = Bun.spawnSync(
+    [
+      "bash",
+      "-c",
+      `set -euo pipefail
+. ${hdSetup}
+deploy=${import.meta.dir} net='' changes=0 state=${dir}/setup-state
+lan_address='' lan_subnet='' host_id=hd-test commit='' branch=main remote_hosts=0
+control_ip=10.77.0.10
+${vars}
+ip() {
+  case "$*" in
+  "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev br0 src 192.168.1.20 uid 0" ;;
+  "-4 -o addr show") echo "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0" ;;
+  "-4 route show dev br0 proto kernel scope link") echo "192.168.1.0/24 proto kernel scope link src 192.168.1.20" ;;
+  "-4 -o addr show type bridge scope global") printf '%s\\n' \\
+    "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0\\       valid_lft forever" \\
+    "5: incusbr0    inet 10.200.5.1/24 scope global incusbr0\\       valid_lft forever" \\
+    "6: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever" ;;
+  esac
+}
+incus() {
+  [[ $1 == network && $2 == acl ]] || return 1
+  case $3 in
+  show) [[ -f ${dir}/acl-$4 ]] ;;
+  create) touch ${dir}/acl-$4 ;;
+  edit) cat >${dir}/acl-$4; echo "edit $4" >>${dir}/acl-log ;;
+  esac
+}
+repo_settings() { repo_url=https://example.invalid/hd.git; }
+ensure_bridge() { :; }; ensure_api() { :; }; put_unit() { :; }; put_text() { :; }
+common_settings
+ensure_networks`,
+    ],
+    { env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
+  );
+  const log = join(dir, "acl-log");
+  const edits = existsSync(log) ? readFileSync(log, "utf8") : "";
+  if (existsSync(log)) rmSync(log);
+  return {
+    code: r.exitCode,
+    out: r.stdout.toString() + r.stderr.toString(),
+    edits,
+  };
+}
+
+// The sources of the rule for `port` in the rendered hd-control ACL.
+const aclSource = (port: string) => {
+  const text = readFileSync(join(dir, "acl-hd-control"), "utf8");
+  const m = text.match(
+    new RegExp(`source: "([^"]*)"\\n[^\\n]*\\n\\s*destination_port: "${port}"`),
+  );
+  return m?.[1];
+};
+const savedLan = () =>
+  readFileSync(join(dir, "setup-state"), "utf8")
+    .split("\n")
+    .filter((l) => l.startsWith("set LAN_"));
+
+test("--lan-subnet takes a list of private and link-local IPv4 subnets, and install keeps it", () => {
+  const list =
+    "192.168.0.0/16,10.20.0.0/16,172.31.255.0/24,100.64.0.0/10,169.254.0.0/16" +
+    // Next to the bridges hdhusk0, incusbr0, and docker0, but not on them.
+    ",10.77.2.0/24,10.200.4.0/24,172.18.0.0/16";
+  const r = lanRun(`lan_subnet=${list} remote_hosts=1`);
+  expect(r.code).toBe(0);
+  expect(aclSource("443")).toBe(list);
+  expect(aclSource("8443")).toBe(`10.77.1.0/24,${list}`);
+  expect(savedLan()).toEqual([
+    "set LAN_ADDRESS=192.168.1.20",
+    `set LAN_SUBNET=${list}`,
+  ]);
+  // A run without the flag keeps the list and does not edit the ACL.
+  const again = lanRun("remote_hosts=1");
+  expect(again.code).toBe(0);
+  expect(again.edits).not.toContain("edit hd-control");
+  expect(aclSource("443")).toBe(list);
+});
+
+test("install updates the ACL when the list of LAN subnets changes", () => {
+  expect(lanRun().code).toBe(0);
+  expect(aclSource("443")).toBe("192.168.1.0/24");
+  expect(aclSource("8443")).toBe("10.77.1.0/24");
+  const r = lanRun("lan_subnet=192.168.1.0/24,100.64.0.0/10");
+  expect(r.code).toBe(0);
+  expect(r.edits).toBe("edit hd-control\n");
+  expect(aclSource("443")).toBe("192.168.1.0/24,100.64.0.0/10");
+  // hd-husks does not use the LAN subnets, so it does not change.
+  expect(r.edits).not.toContain("hd-husks");
+});
+
+test("--lan-subnet refuses public, open, and malformed entries before it saves or changes anything", () => {
+  expect(lanRun().code).toBe(0);
+  const notPrivate = "is not in a private or link-local range";
+  const notSubnet = "is not a subnet";
+  // Incus refuses an IPv6 source next to the IPv4 destination of hd-control.
+  const ipv6 =
+    "is an IPv6 subnet. The web UI listens only on the IPv4 LAN address, so give only IPv4 subnets.";
+  const cases: [string, string][] = [
+    ["0.0.0.0/0", notPrivate],
+    ["192.168.1.0/24,::/0", ipv6],
+    ["192.168.1.0/24,8.8.8.0/24", notPrivate],
+    // Just outside each private range, and a private range given too wide.
+    ["192.168.1.0/24,172.32.0.0/16", notPrivate],
+    ["192.168.1.0/24,172.15.0.0/16", notPrivate],
+    ["192.168.1.0/24,100.128.0.0/10", notPrivate],
+    ["192.168.1.0/24,11.0.0.0/8", notPrivate],
+    ["192.168.0.0/15", notPrivate],
+    ["192.168.1.0/24,100.64.0.0/9", notPrivate],
+    ["192.168.1.0/24,fd7a:115c:a1e0::/48", ipv6],
+    ["192.168.1.0/24,FE80::/10", ipv6],
+    ["192.168.1.0/24,fc00::/7", ipv6],
+    ["192.168.1.0/24,2001:db8::/32", ipv6],
+    ["192.168.1.0/24,192.168.2.1", notSubnet],
+    ["192.168.1.0/24,192.168.2.0/33", notSubnet],
+    ["192.168.1.0/24,192.168.256.0/24", notSubnet],
+    ["192.168.1.0/24,192.168.01.0/24", notSubnet],
+    ["192.168.1.0/24,::ffff:10.0.0.0/104", ipv6],
+    ["192.168.1.0/24, 10.0.0.0/8", "without spaces"],
+    ["192.168.1.0/24,,10.0.0.0/8", notSubnet],
+    ["192.168.1.0/24,10.0.0.0/8\n- action: allow", "without spaces"],
+    ["192.168.1.0/24,", "without spaces"],
+    // Private, but none contains the LAN address 192.168.1.20.
+    ["192.168.2.0/24,100.64.0.0/10", "contains the LAN address"],
+    ["192.168.1.0/28", "contains the LAN address"],
+  ];
+  for (const [list, why] of cases) {
+    const r = lanRun(`lan_subnet=$'${list.replaceAll("'", "\\'")}'`);
+    expect({ list, code: r.code }).toEqual({ list, code: 1 });
+    expect(r.out).toContain(why);
+    expect(r.edits).toBe("");
+    expect(savedLan()).toContain("set LAN_SUBNET=192.168.1.0/24");
+    expect(aclSource("443")).toBe("192.168.1.0/24");
+  }
+});
+
+test("--lan-subnet refuses an entry that overlaps a bridge on the machine, and names the bridge", () => {
+  expect(lanRun().code).toBe(0);
+  const cases: [string, string][] = [
+    // The hd bridges come from --net, so a first install refuses them too.
+    ["192.168.1.0/24,10.0.0.0/8", "the bridge hdctl0 (10.77.0.0/24)"],
+    ["192.168.1.0/24,10.77.1.128/25", "the bridge hdhusk0 (10.77.1.0/24)"],
+    ["192.168.1.0/24,10.200.0.0/16", "the bridge incusbr0 (10.200.5.1/24)"],
+    ["192.168.1.0/24,172.16.0.0/12", "the bridge docker0 (172.17.0.1/16)"],
+  ];
+  for (const [list, why] of cases) {
+    const r = lanRun(`lan_subnet=${list}`);
+    expect({ list, code: r.code }).toEqual({ list, code: 1 });
+    expect(r.out).toContain(why);
+    expect(r.edits).toBe("");
+    expect(savedLan()).toContain("set LAN_SUBNET=192.168.1.0/24");
+  }
+  // With --net 10.78, 10.77.1.0/24 is no hd bridge.
+  expect(lanRun("net=10.78 lan_subnet=192.168.1.0/24,10.77.1.0/24").code).toBe(
+    0,
+  );
+});
+
+test("install refuses a saved LAN subnet that is public, and stops saving LAN_IF", () => {
+  writeFileSync(
+    join(dir, "setup-state"),
+    "set LAN_IF=eth0\nset LAN_SUBNET=0.0.0.0/0\n",
+  );
+  const r = lanRun();
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(
+    "hd-setup: '0.0.0.0/0' is not in a private or link-local range",
+  );
+  expect(existsSync(join(dir, "acl-hd-control"))).toBe(false);
+  const ok = lanRun("lan_subnet=192.168.1.0/24");
+  expect(ok.code).toBe(0);
+  expect(savedLan()).not.toContain("set LAN_IF=eth0");
+});
+
 // --- Portals (#160) ---------------------------------------------------------
 
 const lib = join(import.meta.dir, "lib.sh");

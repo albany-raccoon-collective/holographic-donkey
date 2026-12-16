@@ -1199,7 +1199,7 @@ common_settings() {
   local why bridges
   bridges="hdctl0 $net.0.0/24
 hdhusk0 $net.1.0/24
-$(ip -4 -o addr show type bridge scope global | awk -v lan="$lan_if" '$2 != lan { print $2, $4 }')"
+$(ip -o addr show type bridge scope global | awk -v lan="$lan_if" '$3 == "inet" && $2 != lan { print $2, $4 }')"
   why=$(lan_subnets_check "$lan_subnet" "$lan_address" "$bridges") ||
     die "$why Give the LAN subnets with --lan-subnet, separated by commas."
   save_setting LAN_SUBNET "$lan_subnet"

@@ -495,6 +495,7 @@ If UFW is active when `install` or `add-host` runs, `hd-setup` adds the rules th
 - On the control plane's machine: routed traffic from each LAN subnet and out on `hdctl0` to port 443 of `hd-control` (and 8443 with `--remote-hosts`), for the proxy devices.
   The rule has no input interface, so a LAN subnet that arrives on another interface, such as `tailscale0` or a VLAN interface, gets this path too.
   Traffic from the bridges of other Incus projects does not get this path, because `hd-setup` refuses a LAN subnet that overlaps a bridge on the machine.
+  `hd-setup` checks the bridges only when it runs, so a bridge made after `install` inside a listed LAN subnet gets this UFW path to `hd-control`, as it already gets a path through the ACL.
 
 Husks get nothing else on the machine: `husk-input.nft` drops all other traffic from `hdhusk0` to the machine before UFW sees it, also for a port that UFW opens to everyone.
 A rule that UFW already had stays yours, and `uninstall` keeps it.

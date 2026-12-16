@@ -521,9 +521,17 @@ ip() {
   "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev br0 src 192.168.1.20 uid 0" ;;
   "-4 -o addr show") echo "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0" ;;
   "-4 route show dev br0 proto kernel scope link") echo "192.168.1.0/24 proto kernel scope link src 192.168.1.20" ;;
+  # As iproute2 6.1 prints it: with -4, ip ignores \`type bridge\` and also
+  # lists tailscale0 (#338). Without -4, it lists IPv6 addresses too.
   "-4 -o addr show type bridge scope global") printf '%s\\n' \\
     "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0\\       valid_lft forever" \\
+    "4: tailscale0    inet 100.101.102.103/32 scope global tailscale0\\       valid_lft forever" \\
     "5: incusbr0    inet 10.200.5.1/24 scope global incusbr0\\       valid_lft forever" \\
+    "6: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever" ;;
+  "-o addr show type bridge scope global") printf '%s\\n' \\
+    "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0\\       valid_lft forever" \\
+    "5: incusbr0    inet 10.200.5.1/24 scope global incusbr0\\       valid_lft forever" \\
+    "5: incusbr0    inet6 fd42:1::1/64 scope global\\       valid_lft forever" \\
     "6: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever" ;;
   esac
 }
@@ -662,6 +670,13 @@ test("--lan-subnet refuses an entry that overlaps a bridge on the machine, and n
   expect(lanRun("net=10.78 lan_subnet=192.168.1.0/24,10.77.1.0/24").code).toBe(
     0,
   );
+});
+
+test("--lan-subnet accepts the Tailscale range, because tailscale0 is no bridge (#338)", () => {
+  const r = lanRun("lan_subnet=192.168.1.0/24,100.64.0.0/10");
+  expect(r.out).not.toContain("tailscale0");
+  expect(r.code).toBe(0);
+  expect(aclSource("443")).toBe("192.168.1.0/24,100.64.0.0/10");
 });
 
 test("install refuses a saved LAN subnet that is public, and stops saving LAN_IF", () => {

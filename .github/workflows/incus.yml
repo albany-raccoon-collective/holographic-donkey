@@ -7,9 +7,9 @@ name: Incus
 # `HD_CI_INCUS_PROJECT`, and the first step of the job reads it.
 
 # These trigger paths and the husk-base rebuild paths (`auto_rebuild_paths`)
-# in deploy/auto-update.sh must stay in step. Both lists name husk,
-# packages/agent-runner, and packages/protocol. When you change one list,
-# change the other. bun.lock is here for #341. #342 adds it to auto-update.
+# in deploy/auto-update.sh must stay in step. Both lists must name husk,
+# packages/agent-runner, packages/protocol, and bun.lock. When you change one
+# list, change the other.
 on:
   pull_request:
     paths:

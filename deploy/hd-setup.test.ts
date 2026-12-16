@@ -680,6 +680,84 @@ test("install refuses a saved LAN subnet that is public, and stops saving LAN_IF
   expect(savedLan()).not.toContain("set LAN_IF=eth0");
 });
 
+// --- UFW route rules for the LAN subnets (#338) -----------------------------
+
+// Runs ensure_ufw for the control plane with the flags in `vars`. The stub of
+// ufw is active and keeps its rules in the file ufw-rules, as words without
+// a change, in the form that `ufw show added` prints. The install state and
+// the rules stay between calls.
+function ufwRun(vars: string) {
+  const rules = join(dir, "ufw-rules");
+  if (!existsSync(rules)) writeFileSync(rules, "");
+  const r = Bun.spawnSync(
+    [
+      "bash",
+      "-c",
+      `set -euo pipefail
+. ${hdSetup}
+state=${dir}/setup-state changes=0 net=10.77 role=control
+api_host=10.77.0.1 api_port=8443 control_ip=10.77.0.10 remote_hosts=0
+${vars}
+ufw() {
+  case "$*" in
+  status) echo "Status: active" ;;
+  "show added") echo "Added user rules:"; sed 's/^/ufw /' ${rules} ;;
+  "route delete "*) grep -vxF -- "route \${*:3}" ${rules} >${rules}.new || true; mv ${rules}.new ${rules} ;;
+  "delete "*) grep -vxF -- "\${*:2}" ${rules} >${rules}.new || true; mv ${rules}.new ${rules} ;;
+  *) echo "$*" >>${rules} ;;
+  esac
+}
+ensure_ufw
+echo "changes=$changes"`,
+    ],
+    { env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
+  );
+  return {
+    code: r.exitCode,
+    out: r.stdout.toString() + r.stderr.toString(),
+    proxy: readFileSync(rules, "utf8")
+      .split("\n")
+      .filter((l) => l.includes("to 10.77.0.10")),
+  };
+}
+
+test("with UFW active, each LAN subnet gets a route rule to hd-control on any interface, and the old rule on the LAN interface goes", () => {
+  // An install from before #338: the 443 rule only in on the LAN interface.
+  const old =
+    "route allow in on br0 out on hdctl0 to 10.77.0.10 port 443 proto tcp";
+  writeFileSync(join(dir, "ufw-rules"), `${old}\n`);
+  writeFileSync(join(dir, "setup-state"), `ufw ${old}\n`);
+  const flags =
+    "lan_subnet=192.168.1.0/24,100.64.0.0/10,10.20.30.40/16,10.9.9.9/32 remote_hosts=1";
+  const r = ufwRun(flags);
+  expect(r.code).toBe(0);
+  // UFW keeps only the network address, and writes a /32 as an address.
+  const sources = [
+    "192.168.1.0/24",
+    "100.64.0.0/10",
+    "10.20.0.0/16",
+    "10.9.9.9",
+  ];
+  expect(r.proxy).toEqual(
+    sources.flatMap((s) =>
+      ["443", "8443"].map(
+        (port) =>
+          `route allow out on hdctl0 from ${s} to 10.77.0.10 port ${port} proto tcp`,
+      ),
+    ),
+  );
+  // A second run finds each rule. A shorter list removes the rules of the
+  // subnet that left it, and of 8443 without --remote-hosts.
+  expect(ufwRun(flags).out).toContain("changes=0");
+  const shorter = ufwRun("lan_subnet=192.168.1.0/24");
+  expect(shorter.proxy).toEqual([
+    "route allow out on hdctl0 from 192.168.1.0/24 to 10.77.0.10 port 443 proto tcp",
+  ]);
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).not.toContain(
+    "100.64.0.0/10",
+  );
+});
+
 // --- Portals (#160) ---------------------------------------------------------
 
 const lib = join(import.meta.dir, "lib.sh");

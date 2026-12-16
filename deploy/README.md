@@ -372,7 +372,7 @@ The two network ACLs hold the network rules:
   It refuses IPv6 entries, because the web UI listens only on the IPv4 LAN address ([#353](https://github.com/albany-raccoon-collective/holographic-donkey/issues/353)).
   It also refuses an entry that overlaps a bridge on the machine, such as `hdctl0`, `hdhusk0`, `incusbr0`, or `docker0`, because the instances on that bridge would match the rule; the error names the bridge.
   Later runs keep the list, and a new list changes the ACL.
-  With UFW active, only traffic in on the LAN interface reaches the proxy devices; see [UFW](#ufw).
+  With UFW active, only traffic from the LAN subnets reaches the proxy devices, on any interface; see [UFW](#ufw).
 
 The ACL cannot keep husks away from the machine itself: it allows public IPv4, which includes a public address of the machine, and Incus lets DNS reach every address of the machine before the ACLs run.
 [`husk-input.nft`](husk-input.nft), loaded by `hd-husk-input.service`, lets traffic from `hdhusk0` to the machine through only for DHCP and for DNS to the bridge's own gateway, and drops the rest.
@@ -492,8 +492,9 @@ If UFW is active when `install` or `add-host` runs, `hd-setup` adds the rules th
   On `hdhusk0`, the `hd-husks` ACL still filters that traffic, so husks reach only the husk listener and the internet.
   On `hdctl0`, the ACL lets all outgoing traffic through, so `hd-control` and `hd-host` reach the internet, the LAN, and other bridges, the same as without UFW.
 - On `hdctl0` only: the Incus API port, so `hd-host` reaches Incus.
-- On the control plane's machine: routed traffic in on the LAN interface and out on `hdctl0` to port 443 of `hd-control` (and 8443 with `--remote-hosts`), for the proxy devices.
-  Traffic from other interfaces, such as the bridges of other Incus projects, does not get this path.
+- On the control plane's machine: routed traffic from each LAN subnet and out on `hdctl0` to port 443 of `hd-control` (and 8443 with `--remote-hosts`), for the proxy devices.
+  The rule has no input interface, so a LAN subnet that arrives on another interface, such as `tailscale0` or a VLAN interface, gets this path too.
+  Traffic from the bridges of other Incus projects does not get this path, because `hd-setup` refuses a LAN subnet that overlaps a bridge on the machine.
 
 Husks get nothing else on the machine: `husk-input.nft` drops all other traffic from `hdhusk0` to the machine before UFW sees it, also for a port that UFW opens to everyone.
 A rule that UFW already had stays yours, and `uninstall` keeps it.

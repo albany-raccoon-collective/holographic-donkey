@@ -28,7 +28,9 @@ To run the whole suite in one process, run `bun test` with no `--parallel`.
 To run one test in a file, add `-t "<test name>"`.
 If a test fails only in the parallel run, run the suite again. It can be a load flake.
 In the pull request, name the test and say that it fails only in parallel.
-Open an issue for the flake.
+Before you open an issue, search the open issues for the test name: `gh issue list --search "<test name> in:title,body"`.
+If an issue exists, add the run link and the failure output to it as a comment.
+If none exists, open an issue for the flake.
 If you change SQL, locks, or timing in `apps/server`, also run its tests on Postgres 17 from the repo root, as the `server-postgres` check does:
 
 ```sh

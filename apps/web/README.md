@@ -16,7 +16,7 @@ The fake has three accounts, each with the password `periwinkle-notes-2026`:
 
 | Username | Has |
 | --- | --- |
-| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN`, the secret `PS1` with a name that became reserved after it was stored, and a ready setup template, a project whose template build failed, the recorded thread shared with Bob ("Codeword notes", with four seed portals on ports 5173, 6006, 8080, and 20417), and one thread for each husk lifecycle state |
+| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN`, the secret `PS1` with a name that became reserved after it was stored, and a ready setup template, a project whose template build failed, the recorded thread shared with Bob ("Codeword notes", with five seed portals on ports 4321, 5173, 6006, 8080, and 20417), and one thread for each husk lifecycle state |
 | `bob` | An authenticator app and an Anthropic credential, no GitHub, and a cap of 1 running turn. His turn on "Bob's long refactor" runs until someone cancels it, so his turn on "Bob's docs pass" waits for the cap. |
 | `carol` | No second factor, so login goes to setup |
 
@@ -55,7 +55,9 @@ The Services panel (#79) shows the husk's services report from the stream.
 "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services.
 "Tidy the README" has a paused husk that kept its last report, so its panel starts with "The husk is not running. This is the last report."
 The other threads have no report yet, so they show no panel.
-On "Codeword notes", the Portals panel (#230) has two portals that services added, one with a title of almost 200 characters, and two that members added.
+On "Codeword notes", the Portals panel (#230) has three portals that services added, one with a title of almost 200 characters, and two that members added.
+The services on ports 5173, 6006, and 20417 declare a portal, so their rows say "Comes from the service" and have no Delete (#237).
+The service portal on port 4321 has no service in the report, so its row keeps Delete.
 
 `bun run build` writes the production files to `dist/`.
 

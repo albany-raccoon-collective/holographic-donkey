@@ -347,7 +347,12 @@ export function ThreadView({
       </div>
       {terminalShown && <TerminalTab threadId={thread.id} />}
       <SharePanel thread={thread} me={me} />
-      <PortalsPanel threadId={thread.id} members={thread.members} me={me} />
+      <PortalsPanel
+        threadId={thread.id}
+        members={thread.members}
+        me={me}
+        services={stream.services}
+      />
       <ServicesPanel
         report={stream.services}
         huskRunning={husk?.state === "running"}

@@ -260,7 +260,7 @@ describe("fake API portals (#78 D7)", () => {
     expect(await outcome(api.post(base, { port: 3000 }))).toBe("404 not-found");
     expect(await outcome(api.delete(`${base}/3000`))).toBe("404 not-found");
     expect(await ports(api, "/api/threads/thread-1/portals")).toEqual([
-      5173, 6006, 8080, 20417,
+      4321, 5173, 6006, 8080, 20417,
     ]);
   });
 });

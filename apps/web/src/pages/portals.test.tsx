@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import type { Portal, User } from "../api.ts";
+import { servicesReportExamples } from "@holographic-donkey/protocol";
+import type { Portal, ServicesView, User } from "../api.ts";
 import {
   button,
   type FakeFetch,
@@ -44,10 +45,23 @@ beforeEach(() => {
   net = resetNetwork();
 });
 
-async function openPanel(first: Portal[]) {
+const view = (report: Omit<ServicesView, "updatedAt">): ServicesView => ({
+  ...report,
+  updatedAt: "2026-12-12T15:05:00.000Z",
+});
+
+async function openPanel(
+  first: Portal[],
+  services: ServicesView | null = null,
+) {
   net.answer(`GET ${base}`, { status: 200, body: { portals: first } });
   const page = await render(
-    <PortalsPanel threadId="thread-1" members={[alice, bob]} me={alice} />,
+    <PortalsPanel
+      threadId="thread-1"
+      members={[alice, bob]}
+      me={alice}
+      services={services}
+    />,
   );
   await settle();
   return page;
@@ -172,7 +186,12 @@ describe("Portals panel", () => {
       body: { error: { code: "internal", message: "Server error." } },
     });
     const page = await render(
-      <PortalsPanel threadId="thread-1" members={[alice, bob]} me={alice} />,
+      <PortalsPanel
+        threadId="thread-1"
+        members={[alice, bob]}
+        me={alice}
+        services={null}
+      />,
     );
     await settle();
     expect(page.querySelector("[role=alert]")?.textContent).toBeTruthy();
@@ -202,5 +221,64 @@ describe("Portals panel", () => {
     expect(full.querySelector('input[aria-label="Port"]')).toBeNull();
     expect(full.textContent).toContain("Delete one to add another");
     expect(button(full, "Delete").disabled).toBe(false);
+  });
+
+  test("shows no Delete on a portal that a live service declares, and keeps it on the rest", async () => {
+    // everyState: `web` (5173) and `docs` (20417) declare a portal. `api`
+    // (3000) and `db-admin` (8080) have a port but no portal.
+    const live = view(servicesReportExamples.everyState);
+    const rows = [
+      // A member's portal on a service port comes back too, so it has no Delete.
+      portal(5173, alice.id, "App"),
+      portal(20417, null, "Docs"),
+      // A member's portal on a service port that declares no portal.
+      portal(3000, bob.id),
+      // A service portal whose service is gone from the report.
+      portal(4321, null, "Retired preview"),
+    ];
+    const page = await openPanel(rows, live);
+    const row = (port: number) => {
+      const found = [...page.querySelectorAll("li")].find((li) =>
+        li.textContent?.includes(`Port ${port} `),
+      );
+      if (!found) throw new Error(`no row for port ${port}`);
+      return found;
+    };
+    for (const [port, name] of [
+      [5173, "web"],
+      [20417, "docs"],
+    ] as const) {
+      expect(row(port).querySelector("button")).toBeNull();
+      expect(row(port).textContent).toContain(
+        `Comes from the service ${name}. It comes back while the service declares a portal.`,
+      );
+    }
+    for (const port of [3000, 4321]) {
+      expect(button(row(port), "Delete").disabled).toBe(false);
+      expect(row(port).textContent).not.toContain("Comes from the service");
+    }
+
+    // A stale portal still deletes.
+    net.answer(`DELETE ${base}/4321`, { status: 204 });
+    net.answer(`GET ${base}`, {
+      status: 200,
+      body: { portals: rows.slice(0, 3) },
+    });
+    await step(() => button(row(4321), "Delete").click());
+    await settle();
+    expect(net.sent(`DELETE ${base}/4321`)).toHaveLength(1);
+  });
+
+  test("keeps Delete on every row before the first report and when the file has an error", async () => {
+    const rows = [portal(5173, alice.id), portal(20417, null)];
+    for (const services of [
+      null,
+      view(servicesReportExamples.configError),
+      view(servicesReportExamples.none),
+    ]) {
+      const page = await openPanel(rows, services);
+      expect(page.querySelectorAll("li button")).toHaveLength(2);
+      expect(page.textContent).not.toContain("Comes from the service");
+    }
   });
 });

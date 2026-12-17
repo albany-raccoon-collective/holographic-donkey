@@ -196,9 +196,9 @@ A call can name a model and an effort, with the same values as `POST /api/thread
 - Fit: yes, it is the web API rule.
 - Source: Amp.
 
-**U6. Each husk call result stays under 40,000 characters, and a larger read returns a page with `nextAfterSeq`.**
+**U6. Each husk call result stays at or under 20,000 characters, and a larger read returns a page with `nextAfterSeq`.**
 Claude Code writes a larger MCP result to a file in the husk's home (#374 finding), where it stays after the turn and where the terminal can read it.
-Below the limit, Claude Code keeps the result in its context and writes no file.
+Claude Code spills a result over 25,000 tokens or over 50,000 characters. A token holds at least one character, so 20,000 characters stay under both limits, also for dense text such as base64 or CJK. Claude Code then keeps the result in its context and writes no file.
 The phase 4 read tools already page by sequence number, so the agent reads the rest with the next call.
 - Door: yes, one revert removes the cap.
 - Sensitive: no. It adds no right, and it keeps less data on the husk's disk.
@@ -228,7 +228,7 @@ They change only the husk side, and the decided plan stays. #374 checked this ag
 - opencode and pi both read `AGENTS.md`, and both fall back to `CLAUDE.md` ([opencode instructions](https://opencode.ai/docs/instructions), [pi README](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/README.md)). The managed `CLAUDE.md` is a Claude Code policy path, so each harness needs its own global instruction file.
 - Model names in a call (U4) are Claude Code aliases today. A start or send to a thread of another harness needs that harness's model names. The work that adds a harness owns this.
 - Before a second harness runs in a husk at all, HD needs four things that #367 does not add (#374): an adapter that converts the harness's events to one HD event schema, because the web UI reads Claude Code stream-json; model and effort names for each harness; a session and resume model that fits each harness; and model proxy work for vendors other than Anthropic. The work that adds a harness owns these.
-- The 40,000-character result cap (U6) also keeps opencode and pi from writing large results to disk, if they have a similar spill rule.
+- The 20,000-character result cap (U6) also keeps opencode and pi from writing large results to disk, if they have a similar spill rule.
 - Which harness a started thread uses is not part of this design. The child uses the project's harness, as a thread that a person starts.
 - Option D1 C depends on Claude Code's `apiKeyHelper` token, and D1 D depends on one runner. Both are weaker with more than one harness, which adds to the case for D1 A.
 
@@ -260,7 +260,7 @@ The `needs-spec` issues below hold the work. Each links #367, depends on the pha
 
 ## Not verified
 
-- The 25,000-token spill rule was read in the Claude Code docs in #374, not tested with `hd-mcp`. 40,000 characters is a margin below the 50,000-character limit, not a measurement.
+- The 25,000-token spill rule was read in the Claude Code docs in #374, not tested with `hd-mcp`. The 20,000-character cap assumes that a token holds at least one character; this was not measured.
 
 - No code was built or run. The deadlock in D4 B follows from the documented cap rule; it was not reproduced.
 - The phase 4 tools are not built, so their names and shapes here are from PLAN.md, not code.

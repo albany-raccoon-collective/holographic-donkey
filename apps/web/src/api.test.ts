@@ -490,6 +490,7 @@ describe("fake API model (#220)", () => {
     await logIn(api, "bob");
     expect(await api.get("/api/me/default-model")).toEqual({
       defaultModel: null,
+      observedDefaultModel: "claude-sonnet-5-5",
     });
     expect((await message(api, {})).turn.model).toBeNull();
     expect(

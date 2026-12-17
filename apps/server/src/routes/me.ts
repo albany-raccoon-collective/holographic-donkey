@@ -376,8 +376,20 @@ export function meRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/me/default-model",
       access: ["active"],
-      handler: async (ctx) =>
-        json({ defaultModel: await defaultModel(s.db, authed(ctx).user.id) }),
+      handler: async (ctx) => {
+        const row = await one<{
+          default_model: ModelChoice | null;
+          observed_default_model: string | null;
+        }>(
+          s.db,
+          "SELECT default_model, observed_default_model FROM users WHERE id = $1",
+          [authed(ctx).user.id],
+        );
+        return json({
+          defaultModel: row?.default_model ?? null,
+          observedDefaultModel: row?.observed_default_model ?? null,
+        });
+      },
     },
     {
       method: "PUT",

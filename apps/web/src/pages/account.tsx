@@ -145,7 +145,10 @@ function CredentialPanel() {
 function DefaultModelPanel() {
   const current = useLoad(
     () =>
-      api.get<{ defaultModel: ModelChoice | null }>("/api/me/default-model"),
+      api.get<{
+        defaultModel: ModelChoice | null;
+        observedDefaultModel: string | null;
+      }>("/api/me/default-model"),
     [],
   );
   const action = useAction();
@@ -167,6 +170,7 @@ function DefaultModelPanel() {
         <ModelSelect
           label="Default model"
           value={current.data.defaultModel}
+          observedDefault={current.data.observedDefaultModel ?? null}
           disabled={action.busy}
           onChange={(model) => model !== undefined && change(model)}
         />

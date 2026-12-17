@@ -46,6 +46,21 @@ test("the default model control shows the default and changes it", async () => {
   expect(select.value).toBe("opus");
 });
 
+test("the default model control names the model that Claude Code's default last ran (#386)", async () => {
+  net.answer("GET /api/me/default-model", {
+    status: 200,
+    body: { defaultModel: null, observedDefaultModel: "claude-opus-5-5" },
+  });
+  const page = await render(<AccountPage onLoggedOut={() => {}} />);
+  await settle();
+  const select = page.querySelector<HTMLSelectElement>(
+    'select[aria-label="Default model"]',
+  );
+  expect(select?.selectedOptions[0]?.textContent).toBe(
+    "Claude Code default (Opus)",
+  );
+});
+
 test("the default effort control shows the default and changes it", async () => {
   const path = "/api/me/default-effort";
   net.answer(`GET ${path}`, { status: 200, body: { defaultEffort: "high" } });

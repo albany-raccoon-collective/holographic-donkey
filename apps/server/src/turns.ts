@@ -1689,7 +1689,7 @@ export class Turns {
     // A husk may only speak for turns that run on it.
     const turn = await one(
       this.deps.db,
-      "SELECT thread_id, status, reason, started_at, last_event_seq FROM turns WHERE id = $1 AND husk_id = $2",
+      "SELECT thread_id, sender_user_id, model, status, reason, started_at, last_event_seq FROM turns WHERE id = $1 AND husk_id = $2",
       [event.turnId, entry.huskId],
     );
     if (!turn) {
@@ -1754,6 +1754,21 @@ export class Turns {
           await this.deps.db.query(
             "UPDATE threads SET claude_session_id = $2 WHERE id = $1",
             [threadId, raw.session_id],
+          );
+        }
+        // The model of a turn with Claude Code's default names that default
+        // in the sender's model menus (#386).
+        if (
+          raw.type === "system" &&
+          raw.subtype === "init" &&
+          turn.model === null &&
+          typeof raw.model === "string" &&
+          raw.model.length > 0 &&
+          raw.model.length <= 200
+        ) {
+          await this.deps.db.query(
+            "UPDATE users SET observed_default_model = $2 WHERE id = $1",
+            [turn.sender_user_id, raw.model],
           );
         }
         const stored = await this.storeTurnEvent(threadId, event);

@@ -170,7 +170,7 @@ The invite link in the web UI is `<WEB_ORIGIN>/invite/<token>`.
 | `GET /api/me/anthropic-credential` | | `{ credential: { kind: "api-key" \| "subscription", last4, updatedAt } \| null }` | The value never comes back. |
 | `PUT /api/me/anthropic-credential` | `{ kind, value }` | `{ credential }` | **(reauth)** Stores it encrypted. Shows only the last 4 characters after this. |
 | `DELETE /api/me/anthropic-credential` | | 204 | **(reauth)** |
-| `GET /api/me/default-model` | | `{ defaultModel: ModelChoice \| null }` | The model of this user's messages that have no `model`. null, the value for a new user, means Claude Code's own default. |
+| `GET /api/me/default-model` | | `{ defaultModel: ModelChoice \| null, observedDefaultModel: string \| null }` | `defaultModel` is the model of this user's messages that have no `model`. null, the value for a new user, means Claude Code's own default. `observedDefaultModel` is the model ID, such as `claude-sonnet-5-5`, from the `system`/`init` event of this user's latest turn with a null model. It is null until such a turn starts. |
 | `PUT /api/me/default-model` | `{ defaultModel: ModelChoice \| null }` | `{ defaultModel }` | 400 `invalid-request` for a value that is not in `ModelChoice` and not null. Turns already queued keep their model. |
 | `GET /api/me/default-effort` | | `{ defaultEffort: Effort \| null }` | The effort of this user's messages that have no `effort`. null, the value for a new user, means Claude Code's own default. |
 | `PUT /api/me/default-effort` | `{ defaultEffort: Effort \| null }` | `{ defaultEffort }` | null clears the default. 400 `invalid-request` for a value that is not in `Effort` and not null. Turns already queued keep their effort. |

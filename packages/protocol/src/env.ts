@@ -3,7 +3,8 @@ import { z } from "zod";
 // Secrets in a husk's environment (#80). The control plane gives a husk's
 // entries to its host agent only in `env.response` (host-protocol.ts). Values
 // never travel in a job, a job result, Redis, a log, an audit row, or an error
-// message.
+// message. This module also has the portal URL pattern (#162), which
+// `env.response` carries with the entries, and husk.ts exports again.
 
 /**
  * The file that holds a husk's secrets, owner `husk`, mode 0600. The host
@@ -145,4 +146,54 @@ export function formatEnvFile(entries: readonly EnvEntry[]): string {
     lines.push(`${entry.name}="${value}"`);
   }
   return `${lines.join("\n")}\n`;
+}
+
+/** The placeholder for the port in a portal URL pattern (#162). */
+export const PORTAL_URL_PORT = "{port}";
+
+/** The longest portal URL pattern, in characters. */
+export const PORTAL_URL_PATTERN_MAX_LENGTH = 300;
+
+/**
+ * A husk's portal URL pattern (#162), such as
+ * `https://<thread>-p{port}.<domain>/`. `portalUrlFor()` gives the public
+ * URL of one husk port, which `hd-services` sets as `PUBLIC_URL`. The
+ * pattern starts with `https://` and has `PORTAL_URL_PORT` exactly once, in
+ * the first label of the host. With `1` in place of `PORTAL_URL_PORT`, it is
+ * a URL with only a host and the path `/`: no user, port, query, or
+ * fragment. It must also be in the form `URL` gives it, so it ends with `/`
+ * and has no upper-case letters, as Amp's `PUBLIC_URL` does.
+ */
+export const PortalUrlPatternSchema = z
+  .string()
+  .max(PORTAL_URL_PATTERN_MAX_LENGTH)
+  .startsWith("https://")
+  .refine(
+    (pattern) => pattern.split(PORTAL_URL_PORT).length === 2,
+    `expected ${PORTAL_URL_PORT} exactly once`,
+  )
+  .refine(
+    // No `.` or `/` between `https://` and the placeholder.
+    (pattern) => /^https:\/\/[^./]*\{port\}/.test(pattern),
+    `expected ${PORTAL_URL_PORT} in the first label of the host`,
+  )
+  .refine((pattern) => {
+    const filled = pattern.replace(PORTAL_URL_PORT, "1");
+    if (!URL.canParse(filled)) return false;
+    const url = new URL(filled);
+    return (
+      url.href === filled &&
+      url.username === "" &&
+      url.password === "" &&
+      url.port === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === ""
+    );
+  }, "expected an https URL with only a host and the path /");
+export type PortalUrlPattern = z.infer<typeof PortalUrlPatternSchema>;
+
+/** The public URL of `port` in a husk: the pattern with the port in place. */
+export function portalUrlFor(pattern: PortalUrlPattern, port: number): string {
+  return pattern.replace(PORTAL_URL_PORT, String(port));
 }

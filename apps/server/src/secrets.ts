@@ -247,7 +247,9 @@ export class Secrets {
       });
     }
     const entries = [...values.values()];
-    if (envBytes(entries) <= ENV_TOTAL_MAX_BYTES) return { ok: true, entries };
+    // #380 sets portalUrl and threadId.
+    if (envBytes(entries) <= ENV_TOTAL_MAX_BYTES)
+      return { ok: true, entries, portalUrl: null, threadId: null };
     // Too large for a process environment (#111). The husk gets an env file
     // with no entries, and every member sees a notice. The notice gives no
     // total, because the total includes the creator's personal secrets.
@@ -261,7 +263,7 @@ export class Secrets {
       ],
     );
     this.onThreadChanged?.(husk.thread_id);
-    return { ok: true, entries: [] };
+    return { ok: true, entries: [], portalUrl: null, threadId: null };
   }
 
   /**
@@ -382,7 +384,7 @@ export class Secrets {
         "UPDATE templates SET secrets_version = $2 WHERE id = $1",
         [build.id, build.secrets_version],
       );
-      return { ok: true, entries };
+      return { ok: true, entries, portalUrl: null, threadId: null };
     });
     if (failedProjectId) await this.onBuildFailed?.(failedProjectId);
     return answer;

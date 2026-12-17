@@ -402,6 +402,8 @@ describe("env.request", () => {
         { name: "PROJECT_ONLY", value: PROJECT_VALUE },
         { name: "SHARED", value: PERSONAL_VALUE },
       ],
+      portalUrl: null,
+      threadId: null,
     });
 
     // The lists mark the reserved secrets, and the user can delete them (#119).
@@ -567,6 +569,8 @@ describe("total cap (#111)", () => {
     expect(await host.agent.requestEnv(huskId as string)).toEqual({
       ok: true,
       entries: [],
+      portalUrl: null,
+      threadId: null,
     });
     const seen = await notices(bob);
     expect(seen).toEqual([

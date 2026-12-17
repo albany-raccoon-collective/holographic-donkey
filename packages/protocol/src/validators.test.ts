@@ -48,6 +48,8 @@ import {
   TokenResponseSchema,
 } from "./host-protocol.ts";
 import {
+  PortalUrlPatternSchema,
+  portalUrlFor,
   RelayTokenRequestSchema,
   RelayTokenResponseSchema,
   relayTokenStatus,
@@ -888,18 +890,29 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       requestId: "env-1",
       ok: true,
       entries: [{ name: "NPM_TOKEN", value: "test-token-not-real" }],
+      portalUrl: "https://t-1-p{port}.local/",
+      threadId: "t-1",
     },
     {
       type: "env.response",
       requestId: "env-1",
       ok: true,
       entries: [{ name: "NPM-TOKEN", value: "test-token-not-real" }],
+      portalUrl: "https://t-1-p{port}.local/",
+      threadId: "t-1",
     },
   ],
   [
     "env.response (a name twice)",
     EnvResponseSchema,
-    { type: "env.response", requestId: "env-1", ok: true, entries: [] },
+    {
+      type: "env.response",
+      requestId: "env-1",
+      ok: true,
+      entries: [],
+      portalUrl: null,
+      threadId: null,
+    },
     {
       type: "env.response",
       requestId: "env-1",
@@ -908,6 +921,8 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
         { name: "A", value: "1" },
         { name: "A", value: "2" },
       ],
+      portalUrl: null,
+      threadId: null,
     },
   ],
   [
@@ -976,11 +991,85 @@ test("env messages travel only from the host agent to the control plane and back
     requestId: "env-1",
     ok: true,
     entries: [],
+    portalUrl: null,
+    threadId: null,
   };
   expect(HostMessageSchema.safeParse(request).success).toBe(true);
   expect(ControlPlaneMessageSchema.safeParse(request).success).toBe(false);
   expect(ControlPlaneMessageSchema.safeParse(response).success).toBe(true);
   expect(HostMessageSchema.safeParse(response).success).toBe(false);
+});
+
+test("an env.response with ok: true needs portalUrl and threadId, and each can be null", () => {
+  const answer = {
+    type: "env.response",
+    requestId: "env-1",
+    ok: true,
+    entries: [],
+    portalUrl: "https://t-1-p{port}.local/",
+    threadId: "t-1",
+  };
+  const parse = (value: object) => EnvResponseSchema.safeParse(value).success;
+  expect(parse(answer)).toBe(true);
+  expect(parse({ ...answer, portalUrl: null, threadId: null })).toBe(true);
+  const { portalUrl: _, ...noPortalUrl } = answer;
+  expect(parse(noPortalUrl)).toBe(false);
+  const { threadId: __, ...noThreadId } = answer;
+  expect(parse(noThreadId)).toBe(false);
+  expect(parse({ ...answer, portalUrl: "https://t-1-p8080.local/" })).toBe(
+    false,
+  );
+  expect(parse({ ...answer, threadId: "" })).toBe(false);
+});
+
+test("a portal URL pattern is an https origin with {port} once, in the first host label", () => {
+  const valid = [
+    "https://t-p{port}.local/",
+    "https://0f6e2b1c-1111-4222-8333-444455556666-p{port}.husks.example.com/",
+    "https://{port}.local/",
+    "https://p{port}/",
+    `https://${"a".repeat(300 - "https://-p{port}.local/".length)}-p{port}.local/`,
+  ];
+  for (const pattern of valid) {
+    expect([
+      pattern,
+      PortalUrlPatternSchema.safeParse(pattern).success,
+    ]).toEqual([pattern, true]);
+  }
+  const refused = [
+    "http://x-p{port}.local/",
+    "https://x-p.local/",
+    "https://x-p{port}-{port}.local/",
+    "https://x.p{port}.local/",
+    "https://x-p{port}.local/app/",
+    "https://x-p{port}.local/?a=1",
+    "https://x-p{port}.local/#a",
+    "https://u@x-p{port}.local/",
+    "https://u:p@x-p{port}.local/",
+    "https://:p@x-p{port}.local/",
+    "https://x-p{port}.local:8443/",
+    "https://x-p{port}.local",
+    "https://X-p{port}.local/",
+    "https://x-p{port}.local/{port}",
+    "https://x p{port}.local/",
+    `https://${"a".repeat(301 - "https://-p{port}.local/".length)}-p{port}.local/`,
+  ];
+  for (const pattern of refused) {
+    expect([
+      pattern,
+      PortalUrlPatternSchema.safeParse(pattern).success,
+    ]).toEqual([pattern, false]);
+  }
+});
+
+test("portalUrlFor() puts the port in place of {port}", () => {
+  expect(portalUrlFor("https://t-p{port}.local/", 5173)).toBe(
+    "https://t-p5173.local/",
+  );
+  // The port goes in the host only, never in a second place.
+  expect(portalUrlFor("https://t1-p{port}.p1.local/", 80)).toBe(
+    "https://t1-p80.p1.local/",
+  );
 });
 
 test("templates.prune takes 0 to 10000 project UUIDs, and only the control plane sends it", () => {

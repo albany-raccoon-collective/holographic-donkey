@@ -30,6 +30,31 @@ export const TERMINAL_TMUX_SOCKET = "hd-terminal";
 /** The one shared tmux session on `TERMINAL_TMUX_SOCKET` in each husk. */
 export const TERMINAL_SESSION = "main";
 
+/**
+ * The husk's portal URL pattern (#162), from `portalUrl` in `env.response`.
+ * The host agent writes it at each spawn and wake, before `hd-services
+ * ensure`, and removes it when `portalUrl` is null. `hd-services` sets
+ * `PUBLIC_URL` and the `publicURL` references from it with `portalUrlFor()`.
+ */
+export const PORTAL_URL_PATH = "/etc/holographic-donkey/portal-url";
+
+/**
+ * The husk's thread ID (#162), from `threadId` in `env.response`. The host
+ * agent writes it at each spawn and wake, before `hd-services ensure`.
+ * `hd-services` sets it as `AMP_THREAD_ID` for every service.
+ */
+export const THREAD_ID_PATH = "/etc/holographic-donkey/thread-id";
+
+// The portal URL pattern rules live in env.ts, which host-protocol.ts
+// imports. This module imports host-protocol.ts, so defining them here
+// would make an import cycle.
+export {
+  PORTAL_URL_PORT,
+  type PortalUrlPattern,
+  PortalUrlPatternSchema,
+  portalUrlFor,
+} from "./env.ts";
+
 /** Where the host agent clones the project's repo; Claude Code runs there. */
 export const HUSK_REPO_PATH = "/workspace/repo";
 

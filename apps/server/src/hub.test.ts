@@ -39,7 +39,12 @@ beforeEach(async () => {
     createLogger(() => {}),
   );
   hub.handlers = {
-    env: async () => ({ ok: true, entries: [] }),
+    env: async () => ({
+      ok: true,
+      entries: [],
+      portalUrl: null,
+      threadId: null,
+    }),
     // A fake host asks for a clone token in every spawn (#64).
     token: async (_hostId, message) =>
       message.request.kind === "github"
@@ -355,7 +360,12 @@ test("a portal open waits for a free slot for a limited time, and a limited numb
     { portalWaitMs: 100 },
   );
   hub.handlers = {
-    env: async () => ({ ok: true, entries: [] }),
+    env: async () => ({
+      ok: true,
+      entries: [],
+      portalUrl: null,
+      threadId: null,
+    }),
     token: async () => ({
       ok: false,
       error: { code: "no-active-turn", message: "none" },

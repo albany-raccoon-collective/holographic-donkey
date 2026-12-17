@@ -1462,7 +1462,12 @@ test("a build gives setup the project's secrets in a root 0600 file, never in ar
     tokens: projectTokens,
     env: (request) => {
       asked.push(request.huskId);
-      return { ok: true, entries: SETUP_SECRETS };
+      return {
+        ok: true,
+        entries: SETUP_SECRETS,
+        portalUrl: null,
+        threadId: null,
+      };
     },
   });
   const log: string[] = [];
@@ -1532,7 +1537,12 @@ test("setup output that prints a secret reaches the log and the job result only 
   const driver = buildDriver({ setup: { exitCode: 3, stdout, stderr } });
   const cp = new FakeControlPlane({
     tokens: projectTokens,
-    env: () => ({ ok: true, entries: SETUP_SECRETS }),
+    env: () => ({
+      ok: true,
+      entries: SETUP_SECRETS,
+      portalUrl: null,
+      threadId: null,
+    }),
   });
   const { cp: control } = await setup({
     driver,
@@ -1564,7 +1574,12 @@ test("a value with \\r\\n line ends reaches the log and the job result only mask
   const driver = buildDriver({ setup: { exitCode: 1, stdout, stderr } });
   const cp = new FakeControlPlane({
     tokens: projectTokens,
-    env: () => ({ ok: true, entries: [{ name: "CRLF_KEY", value }] }),
+    env: () => ({
+      ok: true,
+      entries: [{ name: "CRLF_KEY", value }],
+      portalUrl: null,
+      threadId: null,
+    }),
   });
   await setup({ driver, cp, log: (message) => log.push(message) });
   const result = await cp.sendJob("chocolate", build(COMMIT_A), "b1");
@@ -1724,7 +1739,7 @@ test("spawn and wake write the husk's secrets to its env file, and no value leak
     tokens: projectTokens,
     env: (request): EnvAnswer =>
       request.huskId === "husk-1"
-        ? { ok: true, entries }
+        ? { ok: true, entries, portalUrl: null, threadId: null }
         : { ok: false, error: { code: "husk-not-found", message: "no husk" } },
   });
   // Run the env file script on this machine, with the env file in a scratch
@@ -1829,6 +1844,8 @@ test("a wake whose env.request fails leaves the husk paused, with a reason and n
   let answer: EnvAnswer = {
     ok: true,
     entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+    portalUrl: null,
+    threadId: null,
   };
   const cp = new FakeControlPlane({ tokens: projectTokens, env: () => answer });
   const { driver, wire } = await setup({ cp });
@@ -1856,7 +1873,7 @@ test("a wake whose env.request fails leaves the husk paused, with a reason and n
   expect(cp.stateReports.length).toBe(reports);
 
   // A later wake with an answer works.
-  answer = { ok: true, entries: [] };
+  answer = { ok: true, entries: [], portalUrl: null, threadId: null };
   expect(
     (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
   ).toBe(true);
@@ -1896,6 +1913,8 @@ test("a wake whose env file write fails removes the old file, or pauses or stops
       env: () => ({
         ok: true,
         entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+        portalUrl: null,
+        threadId: null,
       }),
     });
     const { wire } = await setup({ driver, cp });
@@ -1997,6 +2016,8 @@ test("a wake of a husk that already runs writes the env file again without a new
   let answer: EnvAnswer = {
     ok: true,
     entries: [{ name: "PROBE_TOKEN", value: "secret-not-real" }],
+    portalUrl: null,
+    threadId: null,
   };
   const driver = new FakeDriver();
   driver.husks.set("husk-1", {

@@ -866,7 +866,12 @@ export class FakeControlPlane {
         this.send(hostId, {
           type: "env.response",
           requestId: message.requestId,
-          ...(this.options.env?.(message) ?? { ok: true, entries: [] }),
+          ...(this.options.env?.(message) ?? {
+            ok: true,
+            entries: [],
+            portalUrl: null,
+            threadId: null,
+          }),
         });
         return;
       case "register":

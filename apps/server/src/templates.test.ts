@@ -904,6 +904,8 @@ describe("secrets for setup", () => {
         { name: "PROJECT_ONLY", value: "p2" },
         { name: "SHARED", value: PROJECT_VALUE },
       ],
+      portalUrl: null,
+      threadId: null,
     });
     const saved = await h.db.query<{ secrets_version: number }>(
       "SELECT secrets_version FROM templates WHERE build_job_id = $1",

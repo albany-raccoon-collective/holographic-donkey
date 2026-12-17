@@ -862,23 +862,23 @@ button.link:hover:not(:disabled) {
   font-size: 14px;
 }
 
-.service-ready {
+.tone-ok {
   color: var(--ok);
 }
 
-.service-starting {
+.tone-accent {
   color: var(--accent);
 }
 
-.service-stopped {
+.tone-muted {
   color: var(--muted);
 }
 
-.service-unhealthy {
+.tone-warn {
   color: var(--warn);
 }
 
-.service-failed {
+.tone-bad {
   color: var(--bad);
 }
 
@@ -976,6 +976,10 @@ button.link:hover:not(:disabled) {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 13px;
+}
+
+.services > .notice {
+  margin: 0 0 8px;
 }
 
 .services > p:last-child {

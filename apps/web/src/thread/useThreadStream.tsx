@@ -1,4 +1,7 @@
-import { ServicesReportSchema } from "@holographic-donkey/protocol";
+import {
+  ServicesReportSchema,
+  TimestampSchema,
+} from "@holographic-donkey/protocol";
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import type { ApiTurn, ServicesView, StreamFrame, Thread } from "../api.ts";
@@ -159,10 +162,12 @@ const ThreadSchema = z.looseObject({
   notices: z.array(z.looseObject({ message: z.string(), at: z.string() })),
 });
 
-// The report comes from an untrusted husk, so it gets the full protocol check.
+// The report comes from an untrusted husk, so its fields get the protocol's
+// check, and `updatedAt` must be a timestamp. The object itself is loose: an
+// extra top-level field does not fail the frame, as in every other frame.
 const ServicesViewSchema = z.looseObject({
   ...ServicesReportSchema.shape,
-  updatedAt: z.string(),
+  updatedAt: TimestampSchema,
 });
 
 /**

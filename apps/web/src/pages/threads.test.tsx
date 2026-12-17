@@ -374,8 +374,48 @@ describe("thread stream", () => {
     );
     expect(panel()?.textContent).toContain("Ready");
     expect(panel()?.textContent).not.toContain("Failed");
+    // A report whose `updatedAt` is not a timestamp is skipped.
+    await step(() =>
+      socket.send({
+        ...report({ ...service, state: "failed" }),
+        services: {
+          configError: null,
+          services: [{ ...service, state: "failed" }],
+          updatedAt: "yesterday",
+        },
+      }),
+    );
+    expect(panel()?.textContent).toContain("Ready");
     await step(() => socket.send({ type: "services", services: null }));
     expect(panel()).toBeNull();
+  });
+
+  test("marks the services report as the last one when the husk is not running", async () => {
+    const { page, socket } = await openThread();
+    const note = () =>
+      page.querySelector("[aria-label=Services] [role=note]")?.textContent;
+    const husk = (state: string) => ({
+      type: "thread",
+      thread: thread({ husk: { ...thread().husk, state } as Thread["husk"] }),
+    });
+    await step(() =>
+      socket.send({
+        type: "services",
+        services: {
+          configError: null,
+          services: [],
+          updatedAt: "2026-12-12T15:05:00.000Z",
+        },
+      }),
+    );
+    expect(note()).toBeUndefined();
+    await step(() => socket.send(husk("paused")));
+    expect(note()).toBe("The husk is not running. This is the last report.");
+    expect(page.querySelector("[aria-label=Services]")?.textContent).toContain(
+      "Updated",
+    );
+    await step(() => socket.send(husk("running")));
+    expect(note()).toBeUndefined();
   });
 
   test("skips a malformed thread frame instead of crashing", async () => {

@@ -10,6 +10,9 @@ name: Incus
 # in deploy/auto-update.sh must stay in step. Both lists must name husk,
 # packages/agent-runner, packages/protocol, and bun.lock. When you change one
 # list, change the other.
+# `.agents/setup` is the one path that only `test-incus` needs. The
+# build-template test runs it, and husk-base does not. So it is in the trigger
+# paths and not in `auto_rebuild_paths`.
 on:
   pull_request:
     paths:
@@ -18,6 +21,7 @@ on:
       - packages/agent-runner/**
       - packages/protocol/**
       - bun.lock
+      - .agents/setup
       - .github/workflows/incus.yml
   push:
     branches: [main]
@@ -27,6 +31,7 @@ on:
       - packages/agent-runner/**
       - packages/protocol/**
       - bun.lock
+      - .agents/setup
       - .github/workflows/incus.yml
 
 permissions:

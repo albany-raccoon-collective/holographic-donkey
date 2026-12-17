@@ -42,7 +42,7 @@ const waitTexts: Record<string, string> = {
   cap: "Waits: you already have your maximum number of running turns. The terminal connects when one of your turns ends.",
   room: "Waits: no host has room for a husk now. The terminal connects when room comes back.",
   template:
-    "Waits: the project's setup script runs in a new template. The terminal connects when the template is ready. This can take some minutes.",
+    "Waits: the project is being prepared. The terminal connects when it is ready. This can take some minutes.",
 };
 
 /** Why the terminal waits, in words. */

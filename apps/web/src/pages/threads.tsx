@@ -46,6 +46,7 @@ const huskLabels: Record<string, string> = {
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
 /** The delete warning shows in the last 3 days before the husk is deleted. */
 const DELETE_WARNING_MS = 3 * DAY_MS;
 
@@ -61,17 +62,21 @@ function huskLabel(husk: Husk | null, preparing: boolean): string {
 const SECRETS_TOO_LARGE_FOR_CREATOR =
   "The husk's secrets are over the 1 MiB limit, so the husk started without them. Your personal secrets and the project secrets count toward this limit.";
 
+/** Why the next turn waits while the project is prepared, in words. */
+const TEMPLATE_WAIT_TEXT =
+  "The project is being prepared. The next turn starts when it is ready. This can take some minutes.";
+
 /** Why a queued turn waits, in words. */
 function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
   switch (turn.waiting) {
     case "cap":
       return isMe
-        ? "Waits: you already have your maximum number of running turns. This turn starts when one of your turns ends."
-        : `Waits: ${name} already has their maximum number of running turns. This turn starts when one of their turns ends.`;
+        ? "You already have your maximum number of running turns. This turn starts when one of your turns ends."
+        : `${name} already has their maximum number of running turns. This turn starts when one of their turns ends.`;
     case "room":
-      return "Waits: no host has room for a husk now, or the host with this thread's saved work is full or offline. This turn starts when room comes back.";
+      return "No host has room for a husk now, or the host with this thread's saved work is full or offline. This turn starts when room comes back.";
     case "template":
-      return "Waits: the project's setup script runs in a new template. This turn starts when the template is ready. This can take some minutes.";
+      return TEMPLATE_WAIT_TEXT;
     default:
       return null;
   }
@@ -290,8 +295,16 @@ export function ThreadView({
     (turn) => turn.status === "queued" && turn.waiting === "template",
   );
   const deletesAt = husk?.deletesAt ? Date.parse(husk.deletesAt) : null;
-  const deleteSoon =
-    deletesAt !== null && deletesAt - Date.now() <= DELETE_WARNING_MS;
+  // The page can stay open past the start of the delete warning, so read the
+  // time again every minute.
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (deletesAt === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), MINUTE_MS);
+    return () => clearInterval(timer);
+  }, [deletesAt]);
+  const deleteSoon = deletesAt !== null && deletesAt - now <= DELETE_WARNING_MS;
   // The server sends false only when the agent lost earlier turns (#128).
   const forgot = husk?.restored === false;
 
@@ -452,10 +465,9 @@ export function ThreadView({
         )}
         {forgot && (
           <p className="husk-callout" role="note">
-            This thread has a new husk, and the earlier husk could not be
-            restored. The agent does not remember the earlier turns of this
-            thread, and changes that were not pushed are not in the new husk.
-            Tell the agent again what it must know.
+            The agent does not remember the earlier turns of this thread, and
+            changes that were not pushed are gone. Tell the agent again what it
+            must know.
           </p>
         )}
         {deleteSoon && husk?.deletesAt && (
@@ -485,8 +497,7 @@ function HuskNote({
 }) {
   let text: string | null = null;
   if (preparing) {
-    text =
-      "The project's setup script runs in a new template. The first turn starts when the template is ready.";
+    text = TEMPLATE_WAIT_TEXT;
   } else if (husk?.state === "paused") {
     text = `The husk is paused, and its programs are kept. A message wakes it at once.${
       husk.stopsAt
@@ -495,7 +506,7 @@ function HuskNote({
     }`;
   } else if (husk?.state === "stopped") {
     text =
-      "The husk is stopped, and the programs that ran in it ended. A message starts it again in about 10 seconds. Then the repo's .agents/resume script runs again.";
+      "The husk is stopped, and the programs that ran in it ended. A message starts it again in about 10 seconds.";
   }
   return text ? <p className="husk-note muted small">{text}</p> : null;
 }
@@ -799,8 +810,11 @@ const noSecrets = Promise.resolve(false);
  * for this user to warn about.
  */
 async function creatorHasSecrets(projectId: string): Promise<boolean> {
+  // The server does not send reserved secrets to the husk.
   const count = (path: string) =>
-    api.get<{ secrets: SecretInfo[] }>(path).then((r) => r.secrets.length);
+    api
+      .get<{ secrets: SecretInfo[] }>(path)
+      .then((r) => r.secrets.filter((secret) => !secret.reserved).length);
   const [mine, project] = await Promise.all([
     count("/api/me/secrets"),
     count(`/api/projects/${encodeURIComponent(projectId)}/secrets`).catch(

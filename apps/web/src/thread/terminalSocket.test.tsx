@@ -192,7 +192,7 @@ describe("TerminalSocket", () => {
       { kind: "waiting", text: "Starting a husk now…" },
       {
         kind: "waiting",
-        text: "Waits: the project's setup script runs in a new template. The terminal connects when the template is ready. This can take some minutes.",
+        text: "Waits: the project is being prepared. The terminal connects when it is ready. This can take some minutes.",
       },
       { kind: "waiting", text: "Waiting for the husk…" },
       { kind: "connected" },

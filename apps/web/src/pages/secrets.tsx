@@ -85,7 +85,7 @@ export function SecretsEditor({
                   updated {formatTime(secret.updatedAt)}
                 </div>
                 {secret.reserved && (
-                  <div className="error">
+                  <div className="notice">
                     Not sent to husks: this name is reserved.
                   </div>
                 )}

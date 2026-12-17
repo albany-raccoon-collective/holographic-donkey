@@ -4,8 +4,10 @@ name: Review gate
 # commit status on the pull request's head commit. The merge queue tests a
 # new merge commit, which has no such status, so this job gives the queue its
 # `review/agent` check. It passes only if the pull request's current head has
-# `review/agent` = success. The queue's group size must be 1, because the
-# queue ref names only one pull request.
+# `review/agent` = success. Each queue entry gets its own `merge_group` run
+# and ref, so the gate of each pull request runs. The ruleset setting
+# "Require all queue entries to pass required checks" keeps a failed entry
+# out of the queue.
 
 on:
   merge_group:

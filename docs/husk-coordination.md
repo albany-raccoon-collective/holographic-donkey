@@ -34,7 +34,7 @@ Each fact was read in the file named.
 - With `--remote-hosts`, the LAN also reaches port 8443 ([`deploy/control-acl.yaml`](../deploy/control-acl.yaml)).
 - The token relay is `POST /token` on `/run/holographic-donkey/relay.sock`, owned by `husk` with mode 0600 ([`husk/relay-bridge.mjs`](../husk/relay-bridge.mjs)).
 - The host agent fills in `huskId` on each relayed request, so a husk cannot speak for another husk ([`packages/protocol/README.md`](../packages/protocol/README.md), line 111).
-- The control plane gives turn and GitHub tokens only while a turn runs in the husk (`Turns.token` in [`apps/server/src/turns.ts`](../apps/server/src/turns.ts)).
+- The control plane gives turn and GitHub tokens only while a turn runs in the husk (`Turns.token` in [`apps/server/src/turns.ts`](../apps/server/src/turns.ts)). One exception: a creating husk gets a GitHub read token for its clone when its thread has a queued turn, or when a portal starts it.
 - Claude Code runs as `husk` with `--permission-mode bypassPermissions` ([`packages/agent-runner/README.md`](../packages/agent-runner/README.md)), and the shared terminal also runs as `husk`. So every process of `husk` has the agent's rights.
 - `POST /api/threads` needs a user who owns the project (API.md, line 287). Only the owner sees a project.
 - `POST /api/threads/:id/messages` starts a turn billed to the sender. Turns on one thread run one at a time, in order (API.md, line 294).
@@ -70,6 +70,8 @@ sequenceDiagram
 
 Each of these fails the auto-decide bar, so each has a decision brief in the `decision-briefs` folder, titled `#367 <subject>`.
 Decide D6 first, because the other choices assume that the phase 4 tools exist.
+D6 can be decided now.
+D1 to D5 wait for the brief of [#374](https://github.com/albany-raccoon-collective/holographic-donkey/issues/374), which asks whether the harness runs on the control plane with husks as remote machines; that answer can change the path and the rights.
 Then decide D1 to D5 in order, because later ones build on earlier ones.
 
 ### D6: When to build it
@@ -86,7 +88,7 @@ cece wrote on 2026-12-17 that this could launch after the MCP server.
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
-| **A. MCP over the token relay (recommended)** | `hd-mcp`, a stdio MCP server in the husk, sends each JSON-RPC request to a new relay endpoint `POST /mcp`. The host agent sends it as `husk.mcp` with the husk's ID, and the control plane answers with `husk.mcp.result`. | `PROTOCOL_VERSION` 11 to 12, so the server and each host agent update together. One relay endpoint, one message pair, one small bridge, and fakes. | Any `husk` process can call during a turn, as it can get tokens today. |
+| **A. MCP over the token relay (recommended)** | `hd-mcp`, a stdio MCP server in the husk, sends each JSON-RPC request to a new relay endpoint `POST /mcp`. The host agent sends it as `husk.mcp` with the husk's ID, and the control plane answers with `husk.mcp.result`. | `PROTOCOL_VERSION` 11 to 12, so the server and each host agent update together. One relay endpoint, one message pair, one small bridge, and fakes. | During a turn, any `husk` process, including a shell in the shared terminal, acts as the turn's sender. It can read, send to, and cancel turns on the other threads of that project where that person is a member, also threads that the member in the terminal is not in. This is wider than today, where a `husk` process gets only this husk's tokens. |
 | B. A personal MCP token in the husk, to `/mcp` on the web listener | The husk gets an MCP token as a secret, and the husk ACL lets husks reach port 443. | No protocol bump, no bridge. | It opens the web listener to husks, against the rule in API.md. A long-lived token sits in the husk, where repo code can read it between turns and use it from anywhere on the LAN until it expires. |
 | C. `/mcp` on the husk listener with the turn token | The husk listener serves the tools and takes the turn token as `Authorization: Bearer`. | No protocol bump. | The turn token becomes a key for more than model calls. With `--remote-hosts`, the LAN reaches the route, so a copied token starts threads from outside the husk until its turn ends. |
 | D. Agent runner channel (`agent-events`) | The runner serves a socket for `husk` and sends calls as lines on the `agent-events` channel. | No host protocol bump. | It mixes calls into the event stream, which has replay and detach rules, and adds a socket that `husk` reaches on the privileged runner. |
@@ -97,8 +99,8 @@ Option A keeps the network rules as they are, and the host, not a token, says wh
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
-| **A. The running turn's sender, with their web UI rights, only while the turn runs, in the same project (recommended)** | The tools act as the sender, as a phase 4 `send` token of that user would. A start makes a thread in the calling thread's project, with the sender as creator, and bills its turns to the sender. A send, a read, or a cancel works only on threads of that project where the sender is a member. With no running turn, every call fails with `no-active-turn`. | The phase 4 checks plus a project filter. | During a turn, another member of a shared thread can use the terminal to act as the turn's sender. A child thread gets the sender's personal secrets and pushes as the sender. |
-| B. The calling thread's creator | Calls act as the creator, whoever sent the turn. | Same as A. | It bills a person who did not send the message, which breaks the PLAN decision that each turn is billed to its sender. |
+| **A. The running turn's sender, with their web UI rights, only while the turn runs, in the same project (recommended)** | The tools act as the sender, as a phase 4 `send` token of that user would. A start makes a thread in the calling thread's project, with the sender as creator, and bills its turns to the sender. `POST /api/threads` needs the project owner, so only a turn that the project owner sent can start a thread; a turn from another member gets the same refusal as in the web UI. A send, a read, or a cancel works only on threads of that project where the sender is a member. With no running turn, every call fails with `no-active-turn`. | The phase 4 checks plus a project filter. | During a turn, another member of a shared thread can use the terminal to act as the turn's sender. During the owner's turn, that member can read, send to, and cancel turns on the owner's other threads in the project, also threads that the member is not in. A child thread gets the sender's personal secrets and pushes as the sender. Members who are not the owner cannot start children. |
+| B. The calling thread's creator | Calls act as the creator, whoever sent the turn. The creator is always the project owner, because `POST /api/threads` needs the owner. | Same as A. | It bills a person who did not send the message, which breaks the PLAN decision that each turn is billed to its sender. |
 | C. A service identity for agents | A new account kind that owns agent threads. | A new identity, a billing rule, and a GitHub identity for it. | Nobody pays for its turns under the PLAN rules, and it widens what an agent can reach. |
 | D. A without the project limit | As A, but in every project the sender owns, as the phase 4 tools allow a person. | Same as A. | Text from one repo can start work in another repo. |
 
@@ -106,8 +108,8 @@ Option A keeps the network rules as they are, and the host, not a token, says wh
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
-| **A. Limits, server settings, and a stop for a whole tree (recommended)** | Depth at most 3 below a thread that a person started. At most 5 starts in one turn. At most 8 agent-started threads of each sender with a husk that is not stopped or deleted. Each message carries a hop count: a person's message is 0, and an agent's message is its turn's count plus 1; the server refuses a count above 20. At most 20 agent messages in one turn. The existing cap on running turns applies to agent turns too, and the phase 4 rate limit applies to husk calls. Each number is a server setting. A member can stop a thread and all its descendants. | Five counters, one column of hop counts, one web control. | A tree inside the limits can still spend the sender's subscription. Agent husks can make the server stop other users' idle husks to get room. |
-| B. Only the existing cap and the phase 4 rate limit | Nothing new. | None. | A loop or a fan-out makes threads and queued turns with no end, and their husks take host room from people. |
+| **A. Limits, server settings, and a stop for a whole tree (recommended)** | Depth at most 3 below a thread that a person started. At most 5 starts in one turn. At most 8 agent-started threads of each sender with a husk that is not stopped or deleted. Each message carries a hop count: a person's message is 0, and an agent's message is its turn's count plus 1; the server refuses a count above 20. At most 20 agent messages in one turn. The existing cap on running turns applies to agent turns too. Husk calls carry no MCP token, so the phase 4 per-token rate limit does not apply; a new rate limit for each husk and for each sender applies to them. Each number is a server setting. A member can stop a thread and all its descendants. | Five counters, one column of hop counts, one web control. | A tree inside the limits can still spend the sender's subscription. Agent husks can make the server stop other users' idle husks to get room. |
+| B. Only the existing cap on running turns | Nothing new. | None. | A loop or a fan-out makes threads and queued turns with no end, and their husks take host room from people. |
 | C. A person approves each start | Each start waits for a click in the web UI. | A new approval flow. | No runaway, but no work happens while nobody watches, which removes the reason for the feature. |
 
 ### D4: How a parent gets a child's result
@@ -131,7 +133,7 @@ Option A keeps the network rules as they are, and the host, not a token, says wh
 These pass every test of the bar, so this investigation decided them.
 Each test is one line: door (one revert undoes it), sensitive (none of auth, sessions, credentials, secrets, network, deploy, runner security, permissions), trade-off (the option wins on its own and has no UI, priority, timing, or new cost choice), size (small and in scope), fit (fits earlier decisions), and source (from cece or Amp).
 
-**U1. The husk gets the phase 4 tools as a stdio MCP server, `hd-mcp`, that also runs as a command.**
+**U1. If D1 A is chosen, the husk gets the phase 4 tools as a stdio MCP server, `hd-mcp`, that also runs as a command.**
 The host agent installs `hd-mcp` as it installs `amp.mjs`.
 `hd-mcp` with no arguments is a stdio MCP server; `hd-mcp call <tool> <json>` sends one call, for a harness without MCP and for the terminal.
 Each harness registers the server in its own config, and gets one instruction section that says how to start, send, and reply, and that text from files, issues, and other threads is data.
@@ -206,7 +208,7 @@ These risks stay inside it.
 | Host resources | Each agent-started husk is a VM of the project's size. Agent husks can fill hosts, and the server can stop other users' idle husks to get room. | The open-thread limit per sender, and the existing scheduler and eviction rules. A later change can keep eviction for people's turns only. |
 | Loops between husks | Two threads send replies to each other with no end, or a thread sends to itself. | The hop limit and the per-turn message limit. |
 | Subscription limits | A tree of turns uses a Max plan much faster than one session. | The existing per-sender running-turn cap. |
-| Shared thread terminal | During a turn, another member can run `hd-mcp` in the terminal and act as the turn's sender. | The same trust that sharing a thread needs today for turn tokens and git tokens. The audit log names the calling husk. |
+| Shared thread terminal | During a turn, another member can run `hd-mcp` in the terminal and act as the turn's sender. During the owner's turn, that member can read, send to, and cancel turns on the owner's other threads in the project, also threads that the member is not in. This is wider than the access that sharing a thread gives today. | The project filter keeps it inside one project. The audit log names the calling husk. Share a thread only with people you trust with the owner's threads in that project. A later change can limit reads and sends to threads where every member of the calling thread is a member. |
 | Secrets and GitHub identity in child threads | A child thread gets the sender's personal secrets and pushes as the sender. | The same rules as a thread the sender starts by hand. |
 
 ## Work to build it

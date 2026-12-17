@@ -326,7 +326,8 @@ export class Templates {
       deleted.map((row) => row.id as string),
     );
     const rows = await this.deps.db.query(
-      `SELECT tp.*, p.repo, p.base_branch, p.husk_size, p.github_identity
+      `SELECT tp.id, tp.project_id, tp.host_id, tp.base_commit, tp.build_job_id, tp.secrets_version,
+         p.repo, p.base_branch, p.husk_size, p.github_identity
        FROM templates tp JOIN projects p ON p.id = tp.project_id
        WHERE tp.host_id = $1 AND tp.state = 'building'`,
       [hostId],
@@ -464,8 +465,8 @@ export class Templates {
     );
     const row = await one(
       this.deps.db,
-      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at, secrets_version, reason)
-       VALUES ($1, $2, $3, $4, $5, 'building', $6, $7, $8)
+      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at, secrets_version, reason, repo)
+       VALUES ($1, $2, $3, $4, $5, 'building', $6, $7, $8, $9)
        ON CONFLICT (project_id, host_id) WHERE state = 'building' DO NOTHING
        RETURNING *`,
       [
@@ -477,6 +478,7 @@ export class Templates {
         new Date(this.deps.now().getTime() + this.deps.buildTimeoutMs),
         project.secrets_version,
         outdated ? "secrets-changed" : null,
+        project.repo,
       ],
     );
     if (!row) return;
@@ -541,7 +543,7 @@ export class Templates {
         tx,
         `UPDATE templates SET state = $2, name = $3, reason = $4, built_at = $5
        WHERE id = $1 AND state = 'building'
-       RETURNING project_id, host_id, base_commit, secrets_version`,
+       RETURNING project_id, host_id, base_commit, secrets_version, repo`,
         [
           templateId,
           ready ? "ready" : "failed",
@@ -573,11 +575,12 @@ export class Templates {
       this.deps.log.warn("template build failed", { projectId, hostId });
     }
     // The branch moved during the build: build its newest commit. A project
-    // secret changed after the build read the secrets: build again, at the
-    // newest commit the poll saw, or at the same commit.
+    // secret changed after the build read the secrets, or the owner re-pointed
+    // the project during the build (#228): build again, at the newest commit
+    // the poll saw, or at the same commit.
     const project = await one(
       this.deps.db,
-      `SELECT secrets_version,
+      `SELECT secrets_version, repo,
          CASE WHEN head_branch = base_branch THEN head_commit END AS head_commit
        FROM projects WHERE id = $1`,
       [projectId],
@@ -588,7 +591,12 @@ export class Templates {
         : undefined;
     const outdated =
       project && Number(done.secrets_version) < Number(project.secrets_version);
-    if ((moved || outdated) && this.deps.hub.isConnected(hostId)) {
+    const repointed =
+      project &&
+      done.repo !== null &&
+      (done.repo as string).toLowerCase() !==
+        (project.repo as string).toLowerCase();
+    if ((moved || outdated || repointed) && this.deps.hub.isConnected(hostId)) {
       await this.build(
         projectId,
         hostId,

@@ -508,6 +508,41 @@ describe("re-point a project (#208)", () => {
     });
   });
 
+  test("a re-point during a build builds once more from the new name after that build ends (#228)", async () => {
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const alice = await owner();
+    const projectId = await project(alice);
+    await until(() => builds(host.agent).length === 1);
+    const first = builds(host.agent)[0] as string;
+    expect(await job(first)).toMatchObject({ project: { repo: REPO } });
+
+    h.github.reach.set("alice-gh", moved());
+    expect((await repoPoint(alice, projectId, MOVED)).status).toBe(200);
+    // One build per project per host at a time.
+    await delivered("host-1", host.agent);
+    expect(builds(host.agent)).toHaveLength(1);
+
+    host.agent.completeJobs();
+    await until(() => builds(host.agent).length === 2);
+    expect(await job(builds(host.agent)[1] as string)).toMatchObject({
+      project: { id: projectId, repo: MOVED },
+      baseCommit: DEFAULT_HEAD,
+    });
+    // The second build has the new name: no third build.
+    host.agent.completeJobs();
+    await until(async () => {
+      const rows = await h.db.query(
+        "SELECT 1 FROM templates WHERE project_id = $1 AND state = 'building'",
+        [projectId],
+      );
+      return rows.length === 0;
+    });
+    await delivered("host-1", host.agent);
+    expect(builds(host.agent)).toHaveLength(2);
+  });
+
   test("a re-point to another repo ID, by another user, or to a repo out of reach fails and changes nothing", async () => {
     const host = await connectHost(h, "host-1");
     const alice = await owner();

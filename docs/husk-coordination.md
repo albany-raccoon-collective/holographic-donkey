@@ -127,7 +127,7 @@ Risk accepted: text from one repo can start work in another repo of the sender, 
   - at most 8 agent-started threads of each sender with a husk that is not stopped or deleted;
   - at most 20 agent messages in one turn;
   - a hop count of at most 20;
-  - at most 60 husk calls a minute for each husk, and 120 a minute for each sender.
+  - a call rate limit for each husk and each sender, with a start value that [#371](https://github.com/albany-raccoon-collective/holographic-donkey/issues/371) sets. The proposal for #371 is 60 calls a minute for each husk and 120 for each sender; these values are not decided.
   None of them limits which threads can talk to each other.
 
 | Option | What changes | Cost | Risk left |

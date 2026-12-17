@@ -53,6 +53,15 @@ async function openPanel(first: Portal[]) {
   return page;
 }
 
+/** The Delete button of one portal row. */
+function deleteButton(page: Element, port: number): HTMLButtonElement {
+  const row = [...page.querySelectorAll("li")].find((li) =>
+    li.textContent?.includes(`Port ${port} `),
+  );
+  if (!row) throw new Error(`no row for port ${port}`);
+  return button(row, "Delete");
+}
+
 async function addPort(page: Element, value: string) {
   const input = page.querySelector('input[aria-label="Port"]');
   if (!input) throw new Error("no port field");
@@ -94,8 +103,7 @@ describe("Portals panel", () => {
       expect(link.getAttribute("rel")).toBe("noopener noreferrer");
     }
     expect(
-      (page.querySelector('input[aria-label="Port"]') as HTMLInputElement)
-        .value,
+      page.querySelector<HTMLInputElement>('input[aria-label="Port"]')?.value,
     ).toBe("");
 
     net.answer(`DELETE ${base}/8080`, { status: 204 });
@@ -103,8 +111,7 @@ describe("Portals panel", () => {
       status: 200,
       body: { portals: [portal(5173)] },
     });
-    const remove = page.querySelector('[aria-label="Delete portal 8080"]');
-    await step(() => (remove as HTMLButtonElement).click());
+    await step(() => deleteButton(page, 8080).click());
     await settle();
     expect(net.sent(`DELETE ${base}/8080`)).toHaveLength(1);
     expect(page.querySelectorAll("a")).toHaveLength(1);
@@ -130,6 +137,48 @@ describe("Portals panel", () => {
     // A user who left the thread is still "a former member".
     expect(rows[2]).toContain("added by a former member");
     expect(rows[2]).not.toContain("…");
+  });
+
+  test("loads the list again when a person opens the panel", async () => {
+    const page = await openPanel([portal(3000)]);
+    expect(net.sent(`GET ${base}`)).toHaveLength(1);
+    // Another member added a portal while the panel was closed.
+    net.answer(`GET ${base}`, {
+      status: 200,
+      body: { portals: [portal(3000), portal(4000, bob.id)] },
+    });
+    const details = page.querySelector("details");
+    if (!details) throw new Error("no panel");
+    // Closing it loads nothing. Opening it does.
+    await step(() => {
+      details.open = false;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    await settle();
+    expect(net.sent(`GET ${base}`)).toHaveLength(1);
+    await step(() => {
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    await settle();
+    expect(net.sent(`GET ${base}`)).toHaveLength(2);
+    expect(page.textContent).toContain("Portals (2)");
+    expect(page.textContent).toContain("added by Bob");
+  });
+
+  test("shows an alert when the list does not load, and no form to add", async () => {
+    net.answer(`GET ${base}`, {
+      status: 500,
+      body: { error: { code: "internal", message: "Server error." } },
+    });
+    const page = await render(
+      <PortalsPanel threadId="thread-1" members={[alice, bob]} me={alice} />,
+    );
+    await settle();
+    expect(page.querySelector("[role=alert]")?.textContent).toBeTruthy();
+    expect(page.textContent).toContain("Portals (…)");
+    expect(page.textContent).not.toContain("No portals yet");
+    expect(button(page, "Add portal").disabled).toBe(true);
   });
 
   test("shows the limit error, and hides the form at 16 portals", async () => {

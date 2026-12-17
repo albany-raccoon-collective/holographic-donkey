@@ -198,6 +198,69 @@ describe("fake API secrets", () => {
   });
 });
 
+describe("fake API portals (#78 D7)", () => {
+  type PortalList = { portals: { port: number; url: string }[] };
+  const base = "/api/threads/thread-2/portals";
+  const outcome = (request: Promise<unknown>) =>
+    request.then(
+      () => null,
+      (error: ApiError) => `${error.status} ${error.code}`,
+    );
+  const ports = async (api: Api, path = base) =>
+    (await api.get<PortalList>(path)).portals.map((p) => p.port);
+
+  test("lists, adds in port order, and deletes, with 204 for a port that is not registered", async () => {
+    const { api } = setup();
+    await logIn(api);
+    expect(await ports(api)).toEqual([]);
+    const added = await api.post<{ portal: { url: string } }>(base, {
+      port: 8080,
+    });
+    expect(added.portal.url).toBe("https://thread-2-p8080.local/");
+    await api.post(base, { port: 3000 });
+    // The same port again is not a second portal.
+    await api.post(base, { port: 3000 });
+    expect(await ports(api)).toEqual([3000, 8080]);
+    await api.delete(`${base}/3000`);
+    expect(await ports(api)).toEqual([8080]);
+    // Deleting twice, or a port that was never added, is 204 as well.
+    await api.delete(`${base}/3000`);
+    await api.delete(`${base}/9999`);
+    expect(await ports(api)).toEqual([8080]);
+  });
+
+  test("refuses a port outside 1 to 65535, and a thread with 16 portals", async () => {
+    const { api } = setup();
+    await logIn(api);
+    for (const port of [0, 65536, 1.5, "80", null]) {
+      expect(await outcome(api.post(base, { port }))).toBe("400 invalid-port");
+    }
+    await api.post(base, { port: 1 });
+    await api.post(base, { port: 65535 });
+    for (let port = 3000; port < 3014; port++) {
+      await api.post(base, { port });
+    }
+    expect(await ports(api)).toHaveLength(16);
+    expect(await outcome(api.post(base, { port: 4000 }))).toBe(
+      "409 portal-limit",
+    );
+    // A port that is already there is not over the limit.
+    await api.post(base, { port: 3000 });
+    expect(await ports(api)).toHaveLength(16);
+  });
+
+  test("answers 404 to a user who is not a member, and seeds the Codeword portals", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    expect(await outcome(api.get(base))).toBe("404 not-found");
+    expect(await outcome(api.post(base, { port: 3000 }))).toBe("404 not-found");
+    expect(await outcome(api.delete(`${base}/3000`))).toBe("404 not-found");
+    expect(await ports(api, "/api/threads/thread-1/portals")).toEqual([
+      5173, 6006, 8080, 20417,
+    ]);
+  });
+});
+
 describe("fake API re-point (#208)", () => {
   test("follows the same repo to a new name, and refuses like the server", async () => {
     const { api } = setup();

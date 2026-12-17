@@ -14,7 +14,12 @@ import {
   streamJsonExamples,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
-import type { ServicesView } from "../src/api.ts";
+import {
+  MAX_PORT,
+  MAX_PORTALS,
+  MIN_PORT,
+  type ServicesView,
+} from "../src/api.ts";
 import {
   createFakeTerminals,
   parseTerminalSize,
@@ -206,8 +211,8 @@ const REAUTH_MS = 10 * 60 * 1000;
 const STOP_AFTER_MS = 60 * 60 * 1000;
 const DELETE_AFTER_MS = 7 * DAY;
 const DEFAULT_MAX_CONCURRENT_TURNS = 2;
-/** The most portals in one thread (#78 D7). */
-const MAX_PORTALS = 16;
+/** The server's `PORTAL_DOMAIN`: `local` for mDNS names. */
+const PORTAL_DOMAIN = "local";
 /** How long a fake template build takes. */
 const BUILD_MS = 20_000;
 const COMMON_PASSWORDS = new Set([
@@ -309,18 +314,15 @@ function str(body: Body, key: string): string | null {
  * `webOrigin` is the spec's `WEB_ORIGIN`: the only `Origin` that requests
  * which change data, and the stream WebSocket, may have. With
  * `githubApp: false`, the fake acts as a server with no GitHub App.
- * `portalDomain` is the server's `PORTAL_DOMAIN`: `local` for mDNS names.
  * `autoUpdate` is the state that `GET /api/admin/auto-update` gives (#67).
  */
 export function createFakeApi({
   webOrigin,
   githubApp = true,
-  portalDomain = "local",
   autoUpdate = "failed",
 }: {
   webOrigin: string;
   githubApp?: boolean;
-  portalDomain?: string;
   autoUpdate?: "failed" | "on" | "unknown";
 }) {
   const users = new Map<string, FakeUser>();
@@ -2161,12 +2163,13 @@ export function createFakeApi({
   });
   const portalView = (threadId: string, p: FakePortal) => ({
     port: p.port,
-    url: `https://${threadId}-p${p.port}.${portalDomain}/`,
+    url: `https://${threadId}-p${p.port}.${PORTAL_DOMAIN}/`,
     title: p.title,
     createdBy: p.createdBy,
     createdAt: p.createdAt,
   });
-  const threadPortals = (threadId: string) => {
+  /** The thread's portals, as a list that the caller can change. */
+  const portalsToChange = (threadId: string) => {
     const found = portals.get(threadId) ?? [];
     portals.set(threadId, found);
     return found;
@@ -2175,7 +2178,7 @@ export function createFakeApi({
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();
     return json(200, {
-      portals: threadPortals(thread.id)
+      portals: (portals.get(thread.id) ?? [])
         .toSorted((a, b) => a.port - b.port)
         .map((p) => portalView(thread.id, p)),
     });
@@ -2187,12 +2190,12 @@ export function createFakeApi({
     if (
       typeof port !== "number" ||
       !Number.isInteger(port) ||
-      port < 1 ||
-      port > 65535
+      port < MIN_PORT ||
+      port > MAX_PORT
     ) {
       return fail(400, "invalid-port", "The port is not valid.");
     }
-    const all = threadPortals(thread.id);
+    const all = portalsToChange(thread.id);
     const found = all.find((p) => p.port === port);
     if (found) return json(200, { portal: portalView(thread.id, found) });
     if (all.length >= MAX_PORTALS) {
@@ -2210,10 +2213,10 @@ export function createFakeApi({
   route("DELETE", "/api/threads/:id/portals/:port", active, (c) => {
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();
-    const all = threadPortals(thread.id);
+    // A port that is not registered answers 204 too (#78 Scope B).
+    const all = portals.get(thread.id) ?? [];
     const at = all.findIndex((p) => String(p.port) === c.params[1]);
-    if (at < 0) return notFound();
-    all.splice(at, 1);
+    if (at >= 0) all.splice(at, 1);
     return json(204, null);
   });
   route("GET", "/api/threads/:id/services", active, (c) => {

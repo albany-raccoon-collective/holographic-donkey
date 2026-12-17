@@ -269,7 +269,9 @@ function applyToolProgress(
     typeof name !== "string" ||
     typeof seconds !== "number" ||
     !Number.isSafeInteger(seconds) ||
-    seconds < 0
+    // A 0-second event, such as `agent_api_retry`, is a placeholder: it would
+    // show "running 0s" on a tool that has not reported a time yet.
+    seconds <= 0
   ) {
     return timeline;
   }

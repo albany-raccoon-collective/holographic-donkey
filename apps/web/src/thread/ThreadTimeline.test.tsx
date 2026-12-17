@@ -190,6 +190,11 @@ describe("ThreadTimeline", () => {
       const kept = render([...messages, placeholder]).turns[0];
       expect(kept).toContain("running 30s");
       expect(kept).not.toContain("running 0s");
+      // As the first event, it leaves the tool at "running", with no time.
+      const first = render([...[started("turn-1"), toolUse], placeholder])
+        .turns[0];
+      expect(first).toContain("running<");
+      expect(first).not.toContain("running 0s");
     });
 
     test("ignores an event with no match or with missing or bad fields", () => {

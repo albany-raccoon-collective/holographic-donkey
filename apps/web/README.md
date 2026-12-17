@@ -1,7 +1,6 @@
 # Web
 
-The React web UI: thread list, live agent output, reply box, sharing, login, connecting GitHub, and creating projects.
-Later it gains the terminal and portal tabs.
+The React web UI: thread list, live agent output, reply box, terminal, services and portals panels, sharing, login, connecting GitHub, and creating projects.
 
 Owned by the **web UI** track (`track:web`).
 See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks).
@@ -17,7 +16,7 @@ The fake has three accounts, each with the password `periwinkle-notes-2026`:
 
 | Username | Has |
 | --- | --- |
-| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN`, the secret `PS1` with a name that became reserved after it was stored, and a ready setup template, a project whose template build failed, the recorded thread shared with Bob, and one thread for each husk lifecycle state |
+| `alice` | Admin, an authenticator app and a passkey, GitHub, an Anthropic credential, a project with the secret `NPM_TOKEN`, the secret `PS1` with a name that became reserved after it was stored, and a ready setup template, a project whose template build failed, the recorded thread shared with Bob ("Codeword notes", with four seed portals on ports 5173, 6006, 8080, and 20417), and one thread for each husk lifecycle state |
 | `bob` | An authenticator app and an Anthropic credential, no GitHub, and a cap of 1 running turn. His turn on "Bob's long refactor" runs until someone cancels it, so his turn on "Bob's docs pass" waits for the cap. |
 | `carol` | No second factor, so login goes to setup |
 

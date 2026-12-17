@@ -186,6 +186,26 @@ test("a replaced husk's report leaves the thread, and its later reports are igno
   stream.ws.close();
 });
 
+test("a stopped husk's report is forgotten, as the host agent forgets it", async () => {
+  const { alice, host1, threadId } = await setup();
+  host1.agent.reportServices(HUSK, servicesReportExamples.everyState);
+  await until(() => h.app.services.huskServices.latest(HUSK) !== undefined);
+  const stream = await openStream(alice, threadId);
+  await until(() => stream.services().length === 1);
+  expect(stream.services()[0]?.services).not.toBeNull();
+
+  await h.app.services.turns.huskState("host-1", {
+    type: "husk.state",
+    huskId: HUSK,
+    state: "stopped",
+    at: new Date(h.clock.t).toISOString(),
+  });
+  await until(() => stream.services().length === 2);
+  expect(stream.services()[1]?.services).toBeNull();
+  expect((await get(alice, threadId)).body).toEqual({ services: null });
+  stream.ws.close();
+});
+
 test("a deleted husk's report is forgotten", async () => {
   const { alice, host1, threadId } = await setup();
   host1.agent.reportServices(HUSK, servicesReportExamples.everyState);

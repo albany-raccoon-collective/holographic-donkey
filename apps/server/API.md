@@ -98,7 +98,7 @@ type Thread = {
     lastUsedAt: string; // the later of the last agent work and the last interaction
     stopsAt: string | null; // when a paused husk stops, if nobody uses it first
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
-    restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns
+    restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns; null: no earlier husk of the thread ran a turn
   } | null;
   activeTurnId: string | null;
   restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
@@ -299,7 +299,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 
 ### Husk services
 
-A husk runs the entries of the repo's `.amp/services.yaml` (#79). The host agent sends a report when the health of a service changes. The server keeps only the latest report of each husk, in memory. After a server restart, the report is `null` until the host agent sends it again. The server forgets a husk's report when the husk is deleted. The web UI shows health only: no route starts, restarts, or stops a service.
+A husk runs the entries of the repo's `.amp/services.yaml` (#79). The host agent sends a report when the health of a service changes. The server keeps only the latest report of each husk, in memory. After a server restart, the report is `null` until the host agent sends it again. The server forgets a husk's report when the husk stops, is deleted, or fails. The web UI shows health only: no route starts, restarts, or stops a service.
 
 ```ts
 type ServicesView = {
@@ -331,7 +331,7 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | `agent-event` | `seq`, `event` | `event` is an `AgentEvent` (`turn.started`, `turn.event`, or `turn.ended`) from `packages/protocol`, unchanged. Each turn has at most one `turn.ended`. |
 | `turn` | `turn` | A turn is queued, starts, ends, or gets usage. |
 | `thread` | `thread` | The husk state, members, title, active turn, `restoreFailed`, or notices changed. |
-| `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk is deleted (`null`). |
+| `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk stops, is deleted, or fails (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.
 

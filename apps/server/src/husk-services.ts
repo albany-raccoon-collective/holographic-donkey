@@ -3,22 +3,14 @@ import type {
   ServiceStatus,
 } from "@holographic-donkey/protocol";
 import { type Db, one } from "./db.ts";
-import type { ThreadEvents } from "./events.ts";
-import { CURRENT } from "./husks.ts";
+import type { ServicesView, ThreadEvents } from "./events.ts";
+import { currentHuskId } from "./husks.ts";
 
 // Husk services health (#79, #152). The host agent forwards each husk's
 // `hd-services watch` report. The server keeps the latest report per husk in
 // memory only: after a restart, the host agent sends it again after
 // `register`. Members see it on the thread stream and with
 // `GET /api/threads/:id/services`.
-
-/** The API's `ServicesView` shape (see API.md). */
-export interface ServicesView {
-  configError: string | null;
-  services: ServiceStatus[];
-  /** When the server received the report. */
-  updatedAt: string;
-}
 
 export class HuskServices {
   private readonly latestByHusk = new Map<
@@ -34,27 +26,35 @@ export class HuskServices {
   private readonly pending = new Map<string, symbol>();
 
   /**
-   * Keeps a husk's report and sends it to the thread's members. The hub
-   * already checked that the husk is on the sending host. Only the
-   * thread's current husk counts: a report from a deleted, failed, or
-   * replaced husk changes nothing.
+   * Keeps a husk's report and sends it to the thread's members. Only a
+   * husk on the sending host counts, and only the thread's current husk:
+   * a report from a deleted, failed, or replaced husk changes nothing.
    */
   async report(hostId: string, message: HuskServicesReport): Promise<void> {
     const { huskId } = message;
     const token = Symbol(huskId);
     this.pending.set(huskId, token);
-    const husk = await one<{ thread_id: string }>(
-      this.deps.db,
-      "SELECT thread_id FROM husks WHERE id = $1 AND host_id = $2",
-      [huskId, hostId],
-    );
-    const current =
-      husk &&
-      (await one<{ id: string }>(this.deps.db, CURRENT, [husk.thread_id]));
-    // A `forget` during the reads removed the token: the husk is gone.
-    if (this.pending.get(huskId) !== token) return;
-    this.pending.delete(huskId);
-    if (!husk || current?.id !== huskId) return;
+    let husk: { thread_id: string } | undefined;
+    let current: { id: string } | undefined;
+    // A `forget` during the reads removes the token: the husk stopped or
+    // is gone. A later report replaces it. A read that throws removes it.
+    let live = false;
+    try {
+      husk = await one<{ thread_id: string }>(
+        this.deps.db,
+        "SELECT thread_id FROM husks WHERE id = $1 AND host_id = $2",
+        [huskId, hostId],
+      );
+      current =
+        husk &&
+        (await one<{ id: string }>(this.deps.db, currentHuskId("$1"), [
+          husk.thread_id,
+        ]));
+    } finally {
+      live = this.pending.get(huskId) === token;
+      if (live) this.pending.delete(huskId);
+    }
+    if (!live || !husk || current?.id !== huskId) return;
     const view: ServicesView = {
       configError: message.configError,
       services: message.services,
@@ -78,14 +78,17 @@ export class HuskServices {
 
   /** The latest report of the thread's current husk, or null. */
   async forThread(threadId: string): Promise<ServicesView | null> {
-    const husk = await one<{ id: string }>(this.deps.db, CURRENT, [threadId]);
+    const husk = await one<{ id: string }>(this.deps.db, currentHuskId("$1"), [
+      threadId,
+    ]);
     return (husk && this.latest(husk.id)) ?? null;
   }
 
   /**
-   * Forgets the report of a husk that was deleted or failed, and tells the
-   * thread's members. The thread gets a new husk only after that, so its
-   * members never see the report of a replaced husk.
+   * Forgets the report of a husk that stopped, was deleted, or failed, and
+   * tells the thread's members, as the host agent forgets it at stop. The
+   * thread gets a new husk only after that, so its members never see the
+   * report of a replaced husk. A woken husk sends a new report.
    */
   forget(huskId: string): void {
     this.pending.delete(huskId);

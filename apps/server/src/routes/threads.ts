@@ -16,7 +16,7 @@ import {
   notFound,
   type Route,
 } from "../http.ts";
-import { lastUsed } from "../husks.ts";
+import { idleDeadlines, lastUsed } from "../husks.ts";
 import type { Services } from "../services.ts";
 import { turnViews } from "../turns.ts";
 import { USERNAME } from "./auth.ts";
@@ -64,9 +64,9 @@ export async function threadView(
     "SELECT * FROM husks WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
     [threadId],
   );
-  const used = husk ? lastUsed(husk) : 0;
-  const at = (ms: number) => new Date(used + ms).toISOString();
-  const idle = husk?.state === "paused" || husk?.state === "stopped";
+  const deadlines = husk ? idleDeadlines(husk, settings) : undefined;
+  const iso = (ms: number | null | undefined) =>
+    ms == null ? null : new Date(ms).toISOString();
   const active = await one<{ id: string }>(
     db,
     "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running' LIMIT 1",
@@ -89,9 +89,9 @@ export async function threadView(
     husk: husk
       ? {
           state: husk.state as string,
-          lastUsedAt: new Date(used).toISOString(),
-          stopsAt: husk.state === "paused" ? at(settings.stopAfterMs) : null,
-          deletesAt: idle ? at(settings.deleteAfterMs) : null,
+          lastUsedAt: new Date(lastUsed(husk)).toISOString(),
+          stopsAt: iso(deadlines?.stopsAt),
+          deletesAt: iso(deadlines?.deletesAt),
           restored: (husk.restored as boolean | null) ?? null,
         }
       : null,
@@ -445,6 +445,23 @@ export function threadRoutes(s: Services): Route[] {
         return json({
           events,
           nextAfterSeq: events.at(-1)?.seq ?? query.data.afterSeq,
+        });
+      },
+    },
+    {
+      // The services health of the thread's husk (#152). Read only: the web
+      // UI starts no service.
+      method: "GET",
+      pattern: "/api/threads/:id/services",
+      access: ["active"],
+      handler: async (ctx) => {
+        const thread = await memberThread(
+          s.db,
+          user(ctx).id,
+          ctx.params.id as string,
+        );
+        return json({
+          services: await s.huskServices.forThread(thread.id as string),
         });
       },
     },

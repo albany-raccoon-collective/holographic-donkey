@@ -365,7 +365,10 @@ ensure_api() {
 }
 
 # True if UFW has the rule, in the words that `ufw show added` prints.
-ufw_has() { ufw show added 2>/dev/null | grep -qxF "ufw $*"; }
+# In this file, grep after a pipe reads all its input (no -q): `grep -q`
+# stops at the first match, the writer can then get SIGPIPE, and pipefail
+# makes the test false although it matched (#393).
+ufw_has() { ufw show added 2>/dev/null | grep -xF "ufw $*" >/dev/null; }
 
 # Deletes one UFW rule. Route rules use `ufw route delete`.
 ufw_delete() {
@@ -410,7 +413,7 @@ ufw_subnet() {
 # this machine, so other bridges get no path to hd-control. Husks get nothing
 # on the machine beyond DHCP and DNS, the same as husk-input.nft lets through.
 ensure_ufw() {
-  if ! command -v ufw >/dev/null || ! ufw status | grep -qx 'Status: active'; then return; fi
+  if ! command -v ufw >/dev/null || ! ufw status | grep -x 'Status: active' >/dev/null; then return; fi
   step "UFW"
   ufw_wanted=()
   local bridge gw
@@ -439,7 +442,7 @@ ensure_ufw() {
   # list.
   local line
   while read -r line; do
-    printf '%s\n' "${ufw_wanted[@]}" | grep -qxF -- "$line" && continue
+    printf '%s\n' "${ufw_wanted[@]}" | grep -xF -- "$line" >/dev/null && continue
     if ufw_has "${line#ufw }"; then
       ufw_delete "${line#ufw }"
       change "UFW: removed ${line#ufw }"

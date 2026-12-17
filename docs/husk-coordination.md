@@ -190,11 +190,11 @@ These risks stay inside it.
 
 The `needs-spec` issues below hold the work. Each links #367, and each waits for the decisions that its Open questions name.
 
-- Contracts: `husk.call` and `husk.result`, the relay's `POST /call` body, `PROTOCOL_VERSION` 12, and fakes.
-- Host: the relay endpoint, the host agent forward, the `hd-thread` command, and its managed `CLAUDE.md` section.
-- Control plane: the calls, the sender rules, the source and parent records, and the audit rows.
-- Control plane: the limits, their settings, and the tree stop.
-- Web: the source mark, the parent and children links, and the tree stop control.
+- [#368](https://github.com/albany-raccoon-collective/holographic-donkey/issues/368) Contracts: `husk.call` and `husk.result`, the relay's `POST /call` body, `PROTOCOL_VERSION` 12, and fakes.
+- [#369](https://github.com/albany-raccoon-collective/holographic-donkey/issues/369) Host: the relay endpoint, the host agent forward, the `hd-thread` command, and its managed `CLAUDE.md` section.
+- [#370](https://github.com/albany-raccoon-collective/holographic-donkey/issues/370) Control plane: the calls, the sender rules, the source and parent records, and the audit rows.
+- [#371](https://github.com/albany-raccoon-collective/holographic-donkey/issues/371) Control plane: the limits, their settings, and the tree stop.
+- [#372](https://github.com/albany-raccoon-collective/holographic-donkey/issues/372) Web: the source mark, the parent and children links, and the tree stop control.
 
 ## Not verified
 

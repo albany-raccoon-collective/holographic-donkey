@@ -238,6 +238,67 @@ test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
   expect(warn("")).toBe(false);
 });
 
+// In these tests, a stub writes more than a pipe holds after the line that
+// counts, so a reader that stops early (`grep -q`, `head`, awk `exit`) makes
+// the stub fail with SIGPIPE, and pipefail fails the step (#397).
+test("install takes the first storage pool when the machine has more than one", () => {
+  const r = bash(`. ${hdSetup}
+state=${dir}/setup-state
+apt-get() { :; }
+wait_for() { :; }
+incus() {
+  case "$*" in
+  version) echo "Server version: 7.6" ;;
+  "storage list -f csv -c n") printf '%s\\n' first second; printf '%1048576s\\n' '' ;;
+  "storage show first") ;;
+  *) return 1 ;;
+  esac
+}
+ensure_incus`);
+  expect(r.out).toContain("Storage pool: first\n");
+  expect(r.code).toBe(0);
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toContain(
+    "set POOL=first\n",
+  );
+});
+
+test("proxy_device stops when a program listens on the port on all addresses, and not on another address", () => {
+  const run = (first: string) =>
+    bash(`. ${hdSetup}
+lan_address=192.168.1.20 control_ip=10.77.0.10
+exists() { return 1; }
+ensure_device() { echo "device $*"; }
+ss() {
+  echo "LISTEN 0 4096 ${first}:8443 0.0.0.0:*"
+  printf 'LISTEN 0 4096 10.9.9.9:%s 0.0.0.0:*\\n' $(seq 100000)
+}
+proxy_device hd-api 8443`);
+  const busy = run("0.0.0.0");
+  expect(busy.out).toContain("a program listens on port 8443");
+  expect(busy.out).not.toContain("device ");
+  expect(busy.code).toBe(1);
+  const free = run("10.9.9.8");
+  expect(free.out).toContain("device hd config hd-control hd-api proxy");
+  expect(free.code).toBe(0);
+});
+
+test("add_zabbly_repo names the first fingerprint of a wrong key and stops", () => {
+  const r = bash(`. ${join(import.meta.dir, "lib.sh")}
+ZABBLY_FINGERPRINT=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
+apt-get() { :; }
+curl() { echo key >"\${@: -1}"; }
+gpg() {
+  echo "fpr:::::::::1111222233334444555566667777888899990000:"
+  echo "fpr:::::::::AAAA:"
+  printf '%1048576s\\n' ''
+}
+add_zabbly_repo`);
+  expect(r.out).toContain(
+    "has the fingerprint 1111222233334444555566667777888899990000, not 4EFC",
+  );
+  expect(r.code).toBe(1);
+});
+
 // Runs backup_limit_ok, ensure_backup_limit, and restart_host_agent as
 // install does, on a stub host-agent.env, with in_host running the command
 // here and recording each restart of hd-host-agent.
@@ -505,6 +566,8 @@ ensure_networks`,
 // bridges incusbr0 and docker0, with the flags in `vars`. The real
 // ensure_acl runs; the stub of incus keeps each ACL in the file acl-<name>,
 // and logs each edit in `acl-log`. The install state stays between calls.
+// The address and route lists end with a blank line of 1 MiB, so an awk
+// that exits at the first match makes the stub fail with SIGPIPE (#397).
 function lanRun(vars = "") {
   const r = Bun.spawnSync(
     [
@@ -519,8 +582,8 @@ ${vars}
 ip() {
   case "$*" in
   "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev br0 src 192.168.1.20 uid 0" ;;
-  "-4 -o addr show") echo "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0" ;;
-  "-4 route show dev br0 proto kernel scope link") echo "192.168.1.0/24 proto kernel scope link src 192.168.1.20" ;;
+  "-4 -o addr show") echo "2: br0    inet 192.168.1.20/24 brd 192.168.1.255 scope global br0"; printf '%1048576s\\n' '' ;;
+  "-4 route show dev br0 proto kernel scope link") echo "192.168.1.0/24 proto kernel scope link src 192.168.1.20"; printf '%1048576s\\n' '' ;;
   # As iproute2 6.1 prints it: with -4, ip ignores \`type bridge\` and also
   # lists tailscale0 (#338). Without -4, it lists IPv6 addresses too.
   "-4 -o addr show type bridge scope global") printf '%s\\n' \\

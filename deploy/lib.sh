@@ -140,7 +140,7 @@ add_zabbly_repo() {
   local key fpr
   key=$(mktemp)
   curl -fsSL https://pkgs.zabbly.com/key.asc -o "$key"
-  fpr=$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }') || fpr=
+  fpr=$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '!f && $1 == "fpr" { print $10; f = 1 }') || fpr=
   if [[ -z $fpr ]]; then
     rm -f "$key"
     echo "The Zabbly key from https://pkgs.zabbly.com/key.asc is not a valid key. Stopped." >&2

@@ -330,7 +330,7 @@ ensure_incus() {
   pool=$(setting POOL)
   if [[ -z $pool ]]; then
     pool=$(incus profile device get default root pool 2>/dev/null || true)
-    pool=${pool:-$(incus storage list -f csv -c n | head -n 1)}
+    pool=${pool:-$(incus storage list -f csv -c n | sed -n 1p)}
   fi
   if [[ -z $pool ]]; then
     pool=hd
@@ -365,9 +365,11 @@ ensure_api() {
 }
 
 # True if UFW has the rule, in the words that `ufw show added` prints.
-# In this file, grep after a pipe reads all its input (no -q): `grep -q`
-# stops at the first match, the writer can then get SIGPIPE, and pipefail
-# makes the test false although it matched (#393).
+# In this file, a command after a pipe reads all its input: no `grep -q`,
+# `head`, or awk `exit`. A reader that stops early can make the writer get
+# SIGPIPE, and pipefail then fails the pipeline although the reader got its
+# answer (#393).
+# Send grep to /dev/null, and use `sed -n 1p` for the first line (#397).
 ufw_has() { ufw show added 2>/dev/null | grep -xF "ufw $*" >/dev/null; }
 
 # Deletes one UFW rule. Route rules use `ufw route delete`.
@@ -569,7 +571,7 @@ proxy_device() {
   if ! exists --project hd config device get hd-control "$name" type; then
     # Only a listener on the LAN address or on all addresses conflicts.
     if ss -ltnH "( sport = :$port )" | awk '{ print $4 }' |
-      grep -qE "^(\\*|0\\.0\\.0\\.0|\\[::\\]|${lan_address//./\\.}):$port\$"; then
+      grep -E "^(\\*|0\\.0\\.0\\.0|\\[::\\]|${lan_address//./\\.}):$port\$" >/dev/null; then
       die "a program listens on port $port of this machine. Stop it, or ask for help on the issue tracker."
     fi
   fi
@@ -1190,11 +1192,11 @@ common_settings() {
   # route rules and the hd-control ACL let only these subnets reach the proxy
   # devices. Each run finds the interface again, so the state does not keep
   # it; an older version saved it.
-  lan_if=$(ip -4 -o addr show | awk -v a="$lan_address" '{ split($4, p, "/"); if (p[1] == a) { print $2; exit } }')
+  lan_if=$(ip -4 -o addr show | awk -v a="$lan_address" '!f { split($4, p, "/"); if (p[1] == a) { print $2; f = 1 } }')
   [[ -n $lan_if ]] || die "no interface has the LAN address $lan_address."
   sed -i '/^set LAN_IF=/d' "$state"
   lan_subnet=${lan_subnet:-$(setting LAN_SUBNET)}
-  lan_subnet=${lan_subnet:-$(ip -4 route show dev "$lan_if" proto kernel scope link | awk -v a="$lan_address" '$0 ~ "src " a "( |$)" { print $1; exit }')}
+  lan_subnet=${lan_subnet:-$(ip -4 route show dev "$lan_if" proto kernel scope link | awk -v a="$lan_address" '!f && $0 ~ "src " a "( |$)" { print $1; f = 1 }')}
   [[ -n $lan_subnet ]] || die "give the LAN subnets with --lan-subnet, such as 192.168.1.0/24."
   # The bridges on this machine, read now, and the two hd bridges, which a
   # first install has not made yet. A bridge that holds the LAN address is

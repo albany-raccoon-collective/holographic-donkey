@@ -30,8 +30,10 @@ import {
   type HuskState,
   type Job,
   type JobResult,
+  PORTAL_URL_PATH,
   STREAM_INITIAL_WINDOW,
   servicesReportExamples,
+  THREAD_ID_PATH,
   type TokenRequest,
   type TokenResponse,
   type Transport,
@@ -191,6 +193,7 @@ async function setup(
     store?: JobStore;
     cp?: FakeControlPlane;
     log?: (message: string) => void;
+    tokenTimeoutMs?: number;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -200,6 +203,7 @@ async function setup(
     driver,
     store: options.store,
     log: options.log ?? (() => {}),
+    tokenTimeoutMs: options.tokenTimeoutMs,
   });
   agents.push(agent);
   await agent.init();
@@ -1840,6 +1844,125 @@ test("spawn and wake write the husk's secrets to its env file, and no value leak
   expect(wire.invalid).toEqual([]);
 });
 
+test("spawn and wake write the portal URL and thread ID files as root before hd-services ensure, and remove them when null", async () => {
+  const threadId = "0f6e2b1c-1111-4222-8333-444455556666";
+  let answer: EnvAnswer = {
+    ok: true,
+    entries: [],
+    portalUrl: `https://${threadId}-p{port}.local/`,
+    threadId,
+  };
+  const cp = new FakeControlPlane({ tokens: projectTokens, env: () => answer });
+  // The backup of a stop finds no repo.
+  const driver = new FakeDriver({
+    exec: (_husk, command) => ({
+      exitCode: 0,
+      stdout: command.includes("--input-type=module") ? '{"repo":false}\n' : "",
+      stderr: "",
+    }),
+  });
+  const { wire } = await setup({ driver, cp });
+  /** What the job ran, in order: the file writes and hd-services ensure. */
+  const steps = () => {
+    const out = driver.execs.flatMap(({ command, options }) => {
+      if (command.includes("--boot")) return ["ensure"];
+      const path = [PORTAL_URL_PATH, THREAD_ID_PATH].find((p) =>
+        command.includes(p),
+      );
+      if (!path) return [];
+      expect(options.user).toBe("root");
+      return [`${command.at(-1)} ${path} ${JSON.stringify(options.stdin)}`];
+    });
+    driver.execs.length = 0;
+    return out;
+  };
+  const written = [
+    `write ${PORTAL_URL_PATH} "https://${threadId}-p{port}.local/\\n"`,
+    `write ${THREAD_ID_PATH} "${threadId}\\n"`,
+  ];
+
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  expect(steps()).toEqual([...written, "ensure"]);
+
+  // A wake of a stopped husk writes them again before ensure.
+  expect(
+    (await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  steps();
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(steps()).toEqual([...written, "ensure"]);
+
+  // A wake from paused runs no ensure, but writes the files. A null field
+  // removes its file, so an old value does not stay.
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  answer = { ok: true, entries: [], portalUrl: null, threadId: null };
+  steps();
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(steps()).toEqual([
+    `remove ${PORTAL_URL_PATH} ""`,
+    `remove ${THREAD_ID_PATH} ""`,
+  ]);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a failed write of the portal URL file fails the spawn, and a bad pattern fails it before any write", async () => {
+  // The write of the pattern file fails.
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      command.includes(PORTAL_URL_PATH)
+        ? { exitCode: 1, stdout: "", stderr: "read-only file system" }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: () => ({
+      ok: true,
+      entries: [],
+      portalUrl: "https://t-p{port}.local/",
+      threadId: null,
+    }),
+  });
+  await setup({ driver, cp });
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  expect(result.error.message).toContain(
+    `writing ${PORTAL_URL_PATH} failed: read-only file system`,
+  );
+  expect(driver.execs.some((e) => e.command.includes("--boot"))).toBe(false);
+  for (const agent of agents.splice(0)) agent.stop();
+
+  // A pattern that is not valid (a port in the host) fails the spawn, and
+  // the husk gets no file. The frame check refuses it before the host
+  // agent's own check, so the request gets no answer.
+  const bad = new FakeControlPlane({
+    tokens: projectTokens,
+    env: () => ({
+      ok: true,
+      entries: [],
+      portalUrl: "https://t-p{port}.local:8443/",
+      threadId: null,
+    }),
+  });
+  const { driver: badDriver } = await setup({ cp: bad, tokenTimeoutMs: 200 });
+  const refused = await bad.sendJob("chocolate", spawn);
+  expect(refused.ok).toBe(false);
+  expect(
+    badDriver.execs.some(
+      (e) =>
+        e.command.includes(PORTAL_URL_PATH) ||
+        e.command.includes(HUSK_ENV_PATH) ||
+        e.command.includes("--boot"),
+    ),
+  ).toBe(false);
+  await settle();
+  expect(bad.stateReports.at(-1)?.state).toBe("failed");
+});
+
 test("a wake whose env.request fails leaves the husk paused, with a reason and no value", async () => {
   let answer: EnvAnswer = {
     ok: true,
@@ -2031,8 +2154,7 @@ test("a wake of a husk that already runs writes the env file again without a new
     (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
   ).toBe(true);
   expect(driver.calls.get("wake:husk-1")).toBeUndefined();
-  const write = driver.execs.at(-1);
-  expect(write?.command).toContain(HUSK_ENV_PATH);
+  const write = driver.execs.find((e) => e.command.includes(HUSK_ENV_PATH));
   expect(write?.options.stdin).toContain("PROBE_TOKEN");
 
   // If the env.request fails, the running VM loses its old file.

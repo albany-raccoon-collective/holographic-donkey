@@ -26,6 +26,16 @@ It writes `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=<suffix>` to `/etc/holographic
 The `hd-svc-*` units run their script with `bash -l`, so services get the value through `husk-env.sh`.
 Vite 6.1 and later then accept the portal name in `Host`.
 
+At each spawn and wake, the host agent writes the husk's portal URL pattern to `/etc/holographic-donkey/portal-url` and its thread ID to `/etc/holographic-donkey/thread-id` (#162), from `env.response`, as root, mode 0644.
+It removes a file when the control plane sends null for it, such as when portals are off.
+`hd-services` reads both files at each `ensure`, `restart`, and `watch` check.
+Every service gets `AMP_THREAD_ID` when the thread ID file exists.
+A service with a portal gets `PUBLIC_URL`, the pattern with its port, such as `https://<thread id>-p<port>.<domain>/`, when the pattern file exists; code reads it at runtime, as in Amp.
+`${services.<name>.publicURL}` in an `env` value gives the same URL for the named service, also for a port that `hd-services` picked, and the other text in the value stays.
+Without the pattern file, a service whose `env` uses a `publicURL` reference is `failed` and does not start.
+The values are in the unit's start script, so a new pattern changes the unit's hash, and the next `ensure` restarts the service.
+The services report has no URL; the control plane makes every URL that the web UI shows.
+
 `build-base.sh` also writes `XDG_RUNTIME_DIR=/run/user/1500` and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1500/bus` in `agent-runner.env` (#265).
 The runner passes them to Claude Code and its commands, so `systemctl --user` works there, as it does in `husk-env.sh` shells.
 A husk from an older base VM or template has neither change: rebuild the template, or use Start fresh.

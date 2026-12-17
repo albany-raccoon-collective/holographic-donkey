@@ -182,6 +182,9 @@ Agreed on #25:
   If a wake fails after the VM runs, the host agent removes the old file as root; if that fails, it pauses the VM, and then stops it with `incus stop --force`, and the state reason says which.
   The write and the remove time out after 30 s.
   With no entries, the file has only its header, so a removed secret leaves the husk.
+- After the env file, the host agent writes `portalUrl` from the same answer to `/etc/holographic-donkey/portal-url` and `threadId` to `/etc/holographic-donkey/thread-id` (#162), as root, mode 0644, one line each, with a rename from a temporary file.
+  It removes a file when its field is null, and checks `portalUrl` again with `PortalUrlPatternSchema`.
+  A failed write fails the job, as a failed env file write does, so `hd-services ensure` always reads the current files.
   The host agent skips reserved names.
   Values never go into a job result, a log, a command's arguments, or an error message.
 - Each `portal` channel is one TCP connection to a port in the husk (#78 D4).

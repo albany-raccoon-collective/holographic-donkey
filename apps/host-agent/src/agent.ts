@@ -19,6 +19,7 @@ import {
   type JobOutput,
   type JobResult,
   LineDecoder,
+  PortalUrlPatternSchema,
   PROTOCOL_VERSION,
   type RegisterAccepted,
   type RegisterRejected,
@@ -48,6 +49,7 @@ import {
   installHuskFiles,
   REPO_DIR,
   writeEnvFile,
+  writeHuskIdentity,
 } from "./husk-files.ts";
 import { JobStore } from "./job-store.ts";
 import {
@@ -127,8 +129,15 @@ type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
 /** The body of `env.response`, without `type` and `requestId`. */
 type EnvAnswer =
-  | { ok: true; entries: EnvEntry[] }
+  | {
+      ok: true;
+      entries: EnvEntry[];
+      portalUrl: string | null;
+      threadId: string | null;
+    }
   | { ok: false; error: EnvError };
+/** What a husk gets from `env.request`: its env file entries and the files of #162. */
+type HuskEnv = Omit<Extract<EnvAnswer, { ok: true }>, "ok">;
 type RegisterReply = RegisterAccepted | RegisterRejected;
 
 const TokenAskSchema = TokenRequestSchema.shape.request;
@@ -473,7 +482,7 @@ export class HostAgent {
             return answer.token;
           },
           // The same rule for the project's secrets (#80 D8).
-          secrets: () => this.huskEnv(jobId),
+          secrets: async () => (await this.huskEnv(jobId)).entries,
           log: (message) => this.log(`build ${jobId}: ${message}`),
         });
         void this.sendCapacity();
@@ -512,7 +521,7 @@ export class HostAgent {
           const wasStopped = this.husks.get(huskId) === "stopped";
           // Get the secrets before the VM runs: if this fails, the husk
           // stays paused or stopped.
-          const entries = running ? undefined : await this.huskEnv(huskId);
+          const env = running ? undefined : await this.huskEnv(huskId);
           try {
             if (!running) await this.driver.wake(huskId);
           } catch (error) {
@@ -524,10 +533,7 @@ export class HostAgent {
             await this.wakeFailed(huskId, error);
           }
           try {
-            await this.writeEnv(
-              huskId,
-              entries ?? (await this.huskEnv(huskId)),
-            );
+            await this.writeEnv(huskId, env ?? (await this.huskEnv(huskId)));
           } catch (error) {
             await this.wakeFailed(huskId, error);
           }
@@ -826,10 +832,12 @@ export class HostAgent {
 
   /**
    * Gets the entries for a husk's env file with `env.request`, without
-   * reserved names. It throws if the control plane refuses or does not answer.
-   * The error has the control plane's message, which never contains a value.
+   * reserved names, and its portal URL pattern and thread ID. It throws if
+   * the control plane refuses or does not answer, or if the pattern is not
+   * valid. The error has the control plane's message, which never contains a
+   * value.
    */
-  private async huskEnv(huskId: string): Promise<EnvEntry[]> {
+  private async huskEnv(huskId: string): Promise<HuskEnv> {
     const answer = await this.ask((requestId) => ({
       type: "env.request",
       requestId,
@@ -845,11 +853,30 @@ export class HostAgent {
         `skipped reserved names for husk ${huskId}: ${skipped.map((e) => e.name).join(", ")}`,
       );
     }
-    return answer.entries.filter((e) => !isReservedEnvName(e.name));
+    // The frame was checked already; check the pattern again before a
+    // root-owned file in the husk holds it.
+    if (
+      answer.portalUrl !== null &&
+      !PortalUrlPatternSchema.safeParse(answer.portalUrl).success
+    ) {
+      throw new Error(
+        `the control plane sent a portal URL pattern that is not valid for husk ${huskId}`,
+      );
+    }
+    return {
+      entries: answer.entries.filter((e) => !isReservedEnvName(e.name)),
+      portalUrl: answer.portalUrl,
+      threadId: answer.threadId,
+    };
   }
 
-  private writeEnv(huskId: string, entries: EnvEntry[]): Promise<void> {
-    return writeEnvFile(this.driver, huskId, entries);
+  /**
+   * Writes the husk's env file, then its portal URL pattern and thread ID
+   * files (#162), before `hd-services ensure` reads them.
+   */
+  private async writeEnv(huskId: string, env: HuskEnv): Promise<void> {
+    await writeEnvFile(this.driver, huskId, env.entries);
+    await writeHuskIdentity(this.driver, huskId, env);
   }
 
   /**

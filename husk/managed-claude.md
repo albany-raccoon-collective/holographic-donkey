@@ -15,6 +15,8 @@ If a repo's docs say `amp orb services ensure`, you may run it as written, but `
 - `hd-services restart [name...]`: restart services.
 - `hd-services stop [name...]`: stop services. They stay stopped when the husk starts again.
 
+Every service gets `PORT` and `AMP_THREAD_ID`. A service with a portal also gets `PUBLIC_URL`, its public origin with a `/` at the end, and `${services.<name>.publicURL}` in `env` gives that URL for the named service. Code reads `PUBLIC_URL` at runtime; do not write a portal host name into the repo. When portals are off, `PUBLIC_URL` is not set, and a service whose `env` uses `publicURL` does not start. A request from the husk to its own `PUBLIC_URL` may not connect, so use `http://127.0.0.1:$PORT` there.
+
 ## Terminal
 
 People in this thread can watch and type in a shared tmux session: the session `main` on the socket `hd-terminal`. A command that you start there keeps running after your turn ends. You may start long-running processes there, such as dev servers.

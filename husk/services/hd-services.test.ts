@@ -260,3 +260,30 @@ test("with a portal URL pattern, services get PUBLIC_URL, AMP_THREAD_ID, and the
       "env needs the public URL of site, but this husk has no portal URLs yet",
   });
 });
+
+test("ensure of one service gives a port to the service that its env refers to, also when that service never ran", async () => {
+  const threadId = "0f6e2b1c-1111-4222-8333-444455556666";
+  const stateDir = join(home, ".local/state/hd-services");
+  rmSync(stateDir, { recursive: true, force: true });
+  const site = spec({ name: "site", port: null, portal: { title: "site" } });
+  const api = spec({
+    name: "api",
+    port: 20002,
+    env: { FRONTEND_URL: "${services.site.publicURL}api" },
+    needsPublicUrl: ["site"],
+  });
+  expect(
+    await apply(
+      { names: ["api"], restart: false, keepStopped: false },
+      config(site, api),
+      { portalUrl: `https://${threadId}-p{port}.local/`, threadId },
+    ),
+  ).toBeNull();
+  const sitePort = JSON.parse(
+    readFileSync(join(stateDir, "ports.json"), "utf8"),
+  ).site;
+  expect(sitePort).toBeGreaterThanOrEqual(20000);
+  expect(readFileSync(join(stateDir, "hd-svc-api.sh"), "utf8")).toContain(
+    `export FRONTEND_URL='https://${threadId}-p${sitePort}.local/api'`,
+  );
+});

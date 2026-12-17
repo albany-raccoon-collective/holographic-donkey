@@ -156,7 +156,7 @@ test.skipIf(!enabled)(
       heartbeatIntervalMs: 60_000,
       env: (request) =>
         request.huskId === huskId
-          ? { ok: true, entries: secrets }
+          ? { ok: true, entries: secrets, portalUrl: null, threadId: null }
           : {
               ok: false,
               error: { code: "husk-not-found", message: "wrong husk" },
@@ -1074,7 +1074,12 @@ sleep 5
       }),
       env: (request) => {
         envAsked.push(request.huskId);
-        return { ok: true, entries: [{ name: "PROBE_SETUP", value }] };
+        return {
+          ok: true,
+          entries: [{ name: "PROBE_SETUP", value }],
+          portalUrl: null,
+          threadId: null,
+        };
       },
     });
     const [hostEnd, cpEnd] = createTransportPair();
@@ -1383,6 +1388,8 @@ test.skipIf(!enabled)(
       env: () => ({
         ok: true,
         entries: [{ name: "PROBE_SVC", value: SERVICE_SECRET }],
+        portalUrl: null,
+        threadId: null,
       }),
     });
     const [hostEnd, cpEnd] = createTransportPair();
@@ -1553,7 +1560,7 @@ test.skipIf(!enabled)(
     const cp = new FakeControlPlane({
       tokens,
       heartbeatIntervalMs: 60_000,
-      env: () => ({ ok: true, entries: [] }),
+      env: () => ({ ok: true, entries: [], portalUrl: null, threadId: null }),
     });
     // A middle link that can hold back stream.credit, to make the host
     // agent wait for credit.
@@ -1760,7 +1767,7 @@ test.if(enabled)(
     const log: string[] = [];
     const cp = new FakeControlPlane({
       tokens,
-      env: () => ({ ok: true, entries: [] }),
+      env: () => ({ ok: true, entries: [], portalUrl: null, threadId: null }),
     });
     const agent = new HostAgent({
       hostId: "incus-test",

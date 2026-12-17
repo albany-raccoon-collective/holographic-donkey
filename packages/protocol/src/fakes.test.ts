@@ -826,6 +826,8 @@ test("env requests reach the control plane and come back with the test's entries
         ? {
             ok: true,
             entries: [{ name: "NPM_TOKEN", value: "test-token-not-real" }],
+            portalUrl: "https://t-1-p{port}.local/",
+            threadId: "t-1",
           }
         : {
             ok: false,
@@ -841,6 +843,8 @@ test("env requests reach the control plane and come back with the test's entries
   expect(await host.requestEnv("husk-1")).toEqual({
     ok: true,
     entries: [{ name: "NPM_TOKEN", value: "test-token-not-real" }],
+    portalUrl: "https://t-1-p{port}.local/",
+    threadId: "t-1",
   });
   expect(await host.requestEnv("husk-2")).toEqual({
     ok: false,
@@ -853,7 +857,12 @@ test("by default the control plane answers env requests with no entries", async 
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();
   await connect(host, cp);
-  expect(await host.requestEnv("husk-1")).toEqual({ ok: true, entries: [] });
+  expect(await host.requestEnv("husk-1")).toEqual({
+    ok: true,
+    entries: [],
+    portalUrl: null,
+    threadId: null,
+  });
 });
 
 test("a host agent with the protocol version before this one is rejected", async () => {
@@ -864,7 +873,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(11);
+  expect(PROTOCOL_VERSION).toBe(12);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

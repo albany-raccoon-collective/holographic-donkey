@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EnvEntrySchema } from "./env.ts";
+import { EnvEntrySchema, PortalUrlPatternSchema } from "./env.ts";
 import {
   GithubTokenRequestSchema,
   GithubTokenResponseSchema,
@@ -684,6 +684,13 @@ export const EnvResponseSchema = z.discriminatedUnion("ok", [
           new Set(entries.map((e) => e.name)).size === entries.length,
         "expected each name at most once",
       ),
+    /**
+     * The husk's portal URL pattern (#162). Null for a template build, and
+     * when portals are off.
+     */
+    portalUrl: PortalUrlPatternSchema.nullable(),
+    /** The husk's thread ID (#162), for `AMP_THREAD_ID`. Null for a template build. */
+    threadId: IdSchema.nullable(),
   }),
   z.strictObject({
     type: z.literal("env.response"),

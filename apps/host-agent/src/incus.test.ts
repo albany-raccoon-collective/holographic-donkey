@@ -746,17 +746,28 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
       ).not.toContain("fallback PATH");
       // #238: the build's write script replaces a file, a folder, or a link
       // that setup (root) left at the path, and leaves root:root 644. A link
-      // stays a link: its target does not change.
+      // stays a link: its target does not change. The file starts as
+      // husk:husk 600, so the check shows that the script sets the owner and
+      // the mode. The link at the temporary file `.new` points outside the
+      // folder: the script must not write through it, and the final file must
+      // be a regular file, not the link. The target is in husk's home, not in
+      // /tmp: the sticky /tmp and protected_regular would make root's write
+      // through the link fail, and a failed write hides a changed target.
       await asRoot(
-        "printf target > /tmp/hd-link-target && chown husk:husk /tmp/hd-link-target && chmod 600 /tmp/hd-link-target",
+        "printf target > /home/husk/hd-link-target && chown husk:husk /home/husk/hd-link-target && chmod 600 /home/husk/hd-link-target",
       );
       for (const plant of [
-        `printf planted > ${AGENT_PATH_FILE}`,
+        `printf planted > ${AGENT_PATH_FILE} && chown husk:husk ${AGENT_PATH_FILE} && chmod 600 ${AGENT_PATH_FILE}`,
         `mkdir ${AGENT_PATH_FILE} && touch ${AGENT_PATH_FILE}/x`,
-        `ln -s /tmp/hd-link-target ${AGENT_PATH_FILE}`,
+        `ln -s /home/husk/hd-link-target ${AGENT_PATH_FILE}`,
+        `ln -s /home/husk/hd-link-target ${AGENT_PATH_FILE}.new`,
       ]) {
         expect(
-          (await asRoot(`rm -rf -- ${AGENT_PATH_FILE} && ${plant}`)).exitCode,
+          (
+            await asRoot(
+              `rm -rf -- ${AGENT_PATH_FILE} ${AGENT_PATH_FILE}.new && ${plant}`,
+            )
+          ).exitCode,
         ).toBe(0);
         const write = await driver.exec(
           husk1,
@@ -775,7 +786,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
       expect(
         (
           await asRoot(
-            "stat -c '%U:%G %a' /tmp/hd-link-target; cat /tmp/hd-link-target",
+            "stat -c '%U:%G %a' /home/husk/hd-link-target; cat /home/husk/hd-link-target",
           )
         ).stdout,
       ).toBe("husk:husk 600\ntarget");

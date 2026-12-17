@@ -140,6 +140,11 @@ describe("secrets editor", () => {
     await settle();
     const mark = "Not sent to husks: this name is reserved.";
     expect(row(page, "PS1").textContent).toContain(mark);
+    // The mark is information, not a failure, so it is not red.
+    expect(row(page, "PS1").querySelector(".notice")?.textContent).toContain(
+      mark,
+    );
+    expect(row(page, "PS1").querySelector(".error")).toBeNull();
     expect(row(page, "NPM_TOKEN").textContent).not.toContain(mark);
     // The server refuses a new value for the name, so only Delete is offered.
     expect(() => button(row(page, "PS1"), "Replace")).toThrow();

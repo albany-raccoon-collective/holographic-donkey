@@ -653,6 +653,21 @@ export function createFakeApi({
       at: Date.now() - 12 * MIN,
     },
   );
+  // The turns have events, so the page shows them above the lost-memory note.
+  const thread5 = threads.get("thread-5");
+  const turn5a = turns.get("turn-5a");
+  const turn5b = turns.get("turn-5b");
+  if (thread5 && turn5a && turn5b)
+    thread5.events = [turn5a, turn5b]
+      .flatMap((turn) => [
+        ...script(turn),
+        {
+          type: "turn.ended" as const,
+          turnId: turn.id,
+          outcome: { status: "completed" as const },
+        },
+      ])
+      .map((event, i) => ({ seq: i + 1, event }));
   // Bob's cap is 1. His turn on thread-6 runs until someone cancels it, so
   // his turn on thread-7 waits for the cap.
   seedThread(

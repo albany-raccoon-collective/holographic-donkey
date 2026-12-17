@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setSystemTime,
+  test,
+} from "bun:test";
 import type { ApiTurn, Thread, User } from "../api.ts";
 import {
   button,
@@ -884,6 +891,22 @@ describe("share warning", () => {
     expect(note(page)).toBe(warning);
   });
 
+  test("does not show when every secret has a reserved name", async () => {
+    // The server does not send reserved secrets to the husk.
+    const reserved = (name: string) => ({
+      status: 200,
+      body: {
+        secrets: [{ name, updatedAt: "2026-12-10T00:00Z", reserved: true }],
+      },
+    });
+    net.answer("GET /api/me/secrets", reserved("PS1"));
+    net.answer("GET /api/projects/proj-1/secrets", reserved("PATH"));
+    const { page } = await openThread();
+    await settle();
+    expect(note(page)).toBeUndefined();
+    expect(button(page, "Share").disabled).toBe(false);
+  });
+
   test("does not show without secrets", async () => {
     net.answer("GET /api/me/secrets", secretsAnswer());
     // A creator who does not own the project gets 404: no project secrets.
@@ -1092,6 +1115,31 @@ describe("husk lifecycle", () => {
     expect(early.page.textContent).not.toContain(deleteNote);
   });
 
+  test("shows the warning when the page stays open past the start of the 3 days", async () => {
+    const deletesAt = new Date(Date.now() + 72 * HOUR + 60_000).toISOString();
+    const minuteTimers: (() => void)[] = [];
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = ((fn: () => void, ms?: number, ...rest: []) => {
+      if (ms === 60_000) minuteTimers.push(fn);
+      return realSetInterval(fn, ms, ...rest);
+    }) as typeof setInterval;
+    try {
+      const { page } = await openThread(
+        thread({ husk: husk({ state: "stopped", deletesAt }) }),
+      );
+      expect(page.textContent).not.toContain(deleteNote);
+      expect(minuteTimers.length).toBeGreaterThan(0);
+      setSystemTime(new Date(Date.now() + 2 * 60_000));
+      await step(() => {
+        for (const tick of minuteTimers) tick();
+      });
+      expect(page.textContent).toContain(deleteNote);
+    } finally {
+      setSystemTime();
+      globalThis.setInterval = realSetInterval;
+    }
+  });
+
   test("shows why each queued turn waits, and preparing the project", async () => {
     const waits = (["cap", "room", "template"] as const).map((waiting) =>
       turn(`t-${waiting}`, { status: "queued", waiting }),
@@ -1100,11 +1148,14 @@ describe("husk lifecycle", () => {
     const card = (id: string) =>
       page.querySelector(`[data-turn-id="${id}"]`)?.textContent ?? "";
     expect(card("t-cap")).toContain("your maximum number of running turns");
-    expect(card("t-room")).toContain("no host has room");
+    expect(card("t-room")).toContain("No host has room");
     expect(card("t-room")).toContain(
       "the host with this thread's saved work is full or offline",
     );
-    expect(card("t-template")).toContain("the template is ready");
+    expect(card("t-template")).toContain("The project is being prepared.");
+    // The badge says "Waiting", so the text does not start with "Waits:".
+    for (const id of ["t-cap", "t-room", "t-template"])
+      expect(card(id)).not.toContain("Waits:");
     expect(page.querySelector(".thread-head")?.textContent).toContain(
       "Preparing the project",
     );

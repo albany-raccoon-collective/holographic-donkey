@@ -139,6 +139,11 @@ export type Husk = {
   /** False: the husk could not restore the thread's earlier husk. */
   restored: boolean | null;
 };
+/** The most portals in one thread (#78 D7). */
+export const MAX_PORTALS = 16;
+/** The lowest and highest port that a portal can use. */
+export const MIN_PORT = 1;
+export const MAX_PORT = 65535;
 /** A port of the thread's husk that members open at `url` (#78 D7). */
 export type Portal = {
   port: number;
@@ -421,8 +426,8 @@ const errorTexts: Record<string, string> = {
     "This thread has no failed restore now, so there is nothing to start fresh from.",
   "backup-delete-failed":
     "The host did not delete the saved work, so nothing changed. The host can be offline. Try again later.",
-  "invalid-port": "A port is a whole number from 1 to 65535.",
-  "portal-limit": "This thread has 16 portals, the maximum. Delete one first.",
+  "invalid-port": `A port is a whole number from ${MIN_PORT} to ${MAX_PORT}.`,
+  "portal-limit": `This thread has ${MAX_PORTALS} portals, the maximum. Delete one first.`,
   "project-has-threads": "Delete the threads of this project first.",
   "reauth-required": "You must confirm your identity to do this.",
   "user-not-found": "No user has that username.",

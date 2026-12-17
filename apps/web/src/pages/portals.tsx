@@ -1,9 +1,14 @@
 import { type FormEvent, useState } from "react";
-import { api, type Portal, type User } from "../api.ts";
+import {
+  api,
+  MAX_PORT,
+  MAX_PORTALS,
+  MIN_PORT,
+  type Portal,
+  type User,
+} from "../api.ts";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
-/** The most portals in one thread (#78 D7). */
-export const MAX_PORTALS = 16;
 /** The most characters of a portal title that the list shows (#230). */
 export const MAX_TITLE_LENGTH = 80;
 
@@ -45,25 +50,29 @@ export function PortalsPanel({
         ? "you"
         : (names.get(id) ?? "a former member");
 
+  // Add and delete share one rule: the list loads again after a failed change
+  // too. Every member can change the portals, so a failure such as the limit
+  // being reached, or a portal that another member already deleted, means the
+  // list on screen is out of date. SecretsEditor reloads only after success,
+  // because a failed save there leaves the stored secrets as they were.
+  const change = (request: () => Promise<unknown>, done?: () => void) =>
+    action.run(async () => {
+      try {
+        await request();
+        done?.();
+      } finally {
+        loaded.reload();
+      }
+    });
   const add = (event: FormEvent) => {
     event.preventDefault();
-    action.run(async () => {
-      try {
-        await api.post(base, { port: Number(port) });
-        setPort("");
-      } finally {
-        loaded.reload();
-      }
-    });
+    change(
+      () => api.post(base, { port: Number(port) }),
+      () => setPort(""),
+    );
   };
   const remove = (portal: Portal) =>
-    action.run(async () => {
-      try {
-        await api.delete(`${base}/${portal.port}`);
-      } finally {
-        loaded.reload();
-      }
-    });
+    change(() => api.delete(`${base}/${portal.port}`));
 
   return (
     // Another member can add a portal, so the list loads again on each open.
@@ -126,8 +135,8 @@ export function PortalsPanel({
             type="number"
             aria-label="Port"
             placeholder="Port, such as 5173"
-            min={1}
-            max={65535}
+            min={MIN_PORT}
+            max={MAX_PORT}
             step={1}
             required
             value={port}

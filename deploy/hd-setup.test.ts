@@ -700,10 +700,14 @@ test("install refuses a saved LAN subnet that is public, and stops saving LAN_IF
 // Runs ensure_ufw for the control plane with the flags in `vars`. The stub of
 // ufw is active and keeps its rules in the file ufw-rules, as words without
 // a change, in the form that `ufw show added` prints. The install state and
-// the rules stay between calls.
+// the rules stay between calls. `status` and `show added` end with a blank
+// line of 1 MiB, more than a pipe and grep's buffer hold, so a grep that
+// stops at the first match makes the stub fail with SIGPIPE every time, not
+// only under load (#393).
 function ufwRun(vars: string) {
   const rules = join(dir, "ufw-rules");
   if (!existsSync(rules)) writeFileSync(rules, "");
+  const pad = "printf '%1048576s\\n' ''";
   const r = Bun.spawnSync(
     [
       "bash",
@@ -715,8 +719,8 @@ api_host=10.77.0.1 api_port=8443 control_ip=10.77.0.10 remote_hosts=0
 ${vars}
 ufw() {
   case "$*" in
-  status) echo "Status: active" ;;
-  "show added") echo "Added user rules:"; sed 's/^/ufw /' ${rules} ;;
+  status) echo "Status: active"; ${pad} ;;
+  "show added") echo "Added user rules:"; sed 's/^/ufw /' ${rules}; ${pad} ;;
   "route delete "*) grep -vxF -- "route \${*:3}" ${rules} >${rules}.new || true; mv ${rules}.new ${rules} ;;
   "delete "*) grep -vxF -- "\${*:2}" ${rules} >${rules}.new || true; mv ${rules}.new ${rules} ;;
   *) echo "$*" >>${rules} ;;

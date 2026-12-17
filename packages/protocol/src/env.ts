@@ -8,8 +8,9 @@ import { z } from "zod";
 /**
  * The file that holds a husk's secrets, owner `husk`, mode 0600. The host
  * agent writes it with `formatEnvFile()` at each spawn and wake. Login and
- * interactive shells, the agent runner, and systemd units with
- * `EnvironmentFile=-/home/husk/.env` read it.
+ * interactive shells and the agent runner read it. The `hd-svc-*` service
+ * units do not use `EnvironmentFile=`: their start script sources the file
+ * with `set -a`, as the shells do (#79).
  */
 export const HUSK_ENV_PATH = "/home/husk/.env";
 
@@ -124,8 +125,8 @@ export const ENV_FILE_HEADER =
  * Makes the text of an env file: `ENV_FILE_HEADER`, then one `NAME="value"`
  * line for each entry, in the given order, without `export`. In the value, a
  * backslash goes before each `\`, `"`, `$`, and backtick, and a newline stays
- * as it is. Bash reads the file with `set -a; . file; set +a`, and systemd
- * with `EnvironmentFile=`. With no entries, the file has only the header.
+ * as it is. Bash reads the file with `set -a; . file; set +a`, and so do the
+ * start scripts of service units. With no entries, the file has only the header.
  *
  * It throws if an entry's name or value is not valid; the error names the
  * entry, never its value. It does not skip reserved names: callers drop them

@@ -406,6 +406,26 @@ test("a spawn that does not restore the backup clears the Claude Code session, a
   expect(fake.resumed).toEqual([null, null]);
 });
 
+test("a spawn after a husk that failed before any turn ran does not say that the agent forgot turns", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host({
+    fail: failOnce("internal", (job) => job.kind === "spawn"),
+  });
+  const threadId = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  expect((await huskOf(threadId)).state).toBe("failed");
+  // No turn ran in the failed husk, so the new husk lost no memory.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(2);
+  expect((await threadOf(alice, threadId)).husk.restored).toBeNull();
+});
+
 test("a husk with a queued or running turn is never paused, stopped, or deleted", async () => {
   const { alice, newThread } = await setup();
   const fake = await host();

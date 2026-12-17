@@ -1315,12 +1315,15 @@ export class Turns {
       }
       return { id: husk.id as string, hostId };
     }
-    // An earlier husk of the thread had the Claude Code session files. The
-    // newest backup of the thread goes into the new husk. A failed husk
-    // between them does not hide it.
+    // An earlier husk of the thread that ran a turn had the Claude Code
+    // session files. A husk that failed before any turn ran had none, so
+    // the new husk lost nothing from it. The newest backup of the thread
+    // goes into the new husk. A failed husk between them does not hide it.
     const earlier = await one(
       this.deps.db,
-      "SELECT 1 FROM husks WHERE thread_id = $1 AND id <> $2 LIMIT 1",
+      `SELECT 1 FROM husks h WHERE h.thread_id = $1 AND h.id <> $2
+         AND EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
+       LIMIT 1`,
       [threadId, husk?.id ?? ""],
     );
     const previous = await one(
@@ -1486,19 +1489,19 @@ export class Turns {
       );
       thread.restore_retried_at = null;
     }
+    // The backup is gone from its host after a restore attempt there. A
+    // backup on another host stays recorded, so a thread delete removes it.
+    if (restoreFrom) {
+      await this.deps.db.query(
+        "UPDATE husks SET backup_host_id = NULL WHERE id = $1",
+        [restoreFrom],
+      );
+    }
     if (earlier) {
       const restored =
         result.output.kind === "spawn" &&
         restoreFrom !== undefined &&
         result.output.restored;
-      // The backup is gone from its host after a restore attempt there. A
-      // backup on another host stays recorded, so a thread delete removes it.
-      if (restoreFrom) {
-        await this.deps.db.query(
-          "UPDATE husks SET backup_host_id = NULL WHERE id = $1",
-          [restoreFrom],
-        );
-      }
       await this.deps.db.query("UPDATE husks SET restored = $2 WHERE id = $1", [
         huskId,
         restored,

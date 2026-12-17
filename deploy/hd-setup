@@ -121,7 +121,11 @@ change() {
   changes=$((changes + 1))
   printf '  + %s\n' "$*"
 }
+# Keeps the message in die_message, so the EXIT trap of `auto-update on` can
+# record it.
+die_message=''
 die() {
+  die_message=$*
   printf 'hd-setup: %s\n' "$*" >&2
   exit 1
 }
@@ -1402,13 +1406,14 @@ cmd_auto_update() {
   #
   # When the command ends, also on an error, it pushes the status into
   # hd-control for the Admin page. A trap, so that errexit still works in
-  # the command.
-  local publish=:
-  if [[ $(setting ROLE) == control ]]; then publish=auto_publish; fi
+  # the command. A failed on also records its failure; a busy lock does not
+  # count, because the trap starts after the lock.
+  local publish=: on_exit=:
+  if [[ $(setting ROLE) == control ]]; then publish=auto_publish on_exit=auto_on_exit; fi
   case "$1" in
   on)
     take_lock
-    trap "$publish" EXIT
+    trap "$on_exit" EXIT
     auto_update_on
     ;;
   off)

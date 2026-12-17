@@ -232,10 +232,11 @@ To turn auto-update on again after a rollback:
 1. Read the reason in `sudo ~/holographic-donkey/deploy/hd-setup status` and the steps in `journalctl -u hd-auto-update`.
 2. Fix the cause, usually with a new commit on the branch.
 3. Run `sudo ~/holographic-donkey/deploy/hd-setup auto-update on`.
-   This clears the reason, and the next check updates to the newest approved commit that passes CI.
+   When it has installed the timer, it clears the reason, and the next check updates to the newest approved commit that passes CI.
 
 `hd-setup status` shows whether auto-update is on, the gate settings, the deployed commit, the newest approved commit, the newest commit that waits for approval with the link to approve it, the last check time, the last result, and any wait for idle.
 The Admin page of the web UI shows whether auto-update is on, and the time and reason of a failed auto-update (#67).
+If `auto-update on` fails, it writes its error as the reason, unless an older reason is there, so the Admin page shows it too (#354).
 After each `auto-update on`, `off`, and check, `hd-setup` pushes this status into `hd-control` as `/etc/holographic-donkey/auto-update.json`.
 It pushes after a rollback and its database restore, so the restore cannot remove it.
 The failure stays on the Admin page until `auto-update on`, a successful auto-update, or a successful `update`.

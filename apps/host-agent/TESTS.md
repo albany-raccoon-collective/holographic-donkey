@@ -7,11 +7,13 @@ Each section below describes one test, in the order they run.
 ## Spawn, access, and secrets
 
 It spawns a husk from the template, runs `exec`, checks the git credential helper (read for a fetch, write only for a push, refused for another repo), that `husk` has no sudo, and the socket owners, opens an `agent-events` channel to the runner, opens `portal` channels to HTTP servers that `husk` runs on `127.0.0.1` and on `::1` and checks that `connect.mjs` runs as `husk`, checks that a port where nothing listens closes its channel with a reason, checks that a login shell of `husk` has `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (set `HD_PORTAL_HOST_SUFFIX` if the base VM was built with another suffix), checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it.
+It checks that `/usr/bin/claude --version` gives the version that `build-base.sh` pins, and that the runner has `HD_CLAUDE_PATH=/usr/bin/claude` (#238).
 It also spawns the husk with test secrets and checks that `/home/husk/.env` is `husk:husk` 0600, that `hd-runner` cannot read it, that login and interactive bash shells of `husk` and a systemd unit with `EnvironmentFile=` read each value back exactly, and that a secret removed while the husk is paused is gone after the wake.
 
 ## Template build
 
 It runs `build-template` jobs for this repo: it checks the template's limits, that a husk from it has the Bun that `.agents/setup` installs, that the recorded `PATH` file is root's and `husk` cannot change it, and that a stand-in for Claude Code started by the runner finds `bun` by name in a non-interactive shell (#226) and gets `running` from `systemctl --user is-system-running` in `sh` (#265), that a second build at another commit replaces the first, that `templates.prune` of a deleted project deletes that project's template while a spawn copies it, and the spawn succeeds, and that a spawn from a template of another base VM fails with `no-template`.
+The stand-in also checks that its `PATH` is the recorded file and that the runner logged no fallback `PATH`, and the test checks that the build's write script replaces a file, a folder, or a link at the recorded `PATH` file with a `root:root 644` file (#238).
 It keeps at most three VMs.
 
 ## Stop and restore

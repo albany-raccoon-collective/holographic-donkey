@@ -29,3 +29,6 @@ Vite 6.1 and later then accept the portal name in `Host`.
 `build-base.sh` also writes `XDG_RUNTIME_DIR=/run/user/1500` and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1500/bus` in `agent-runner.env` (#265).
 The runner passes them to Claude Code and its commands, so `systemctl --user` works there, as it does in `husk-env.sh` shells.
 A husk from an older base VM or template has neither change: rebuild the template, or use Start fresh.
+
+`agent-runner.service` sets `HD_CLAUDE_PATH=/usr/bin/claude`, so the runner always starts the pinned Claude Code, even if another `claude` is earlier in the recorded PATH (#238).
+`HD_CLAUDE_PATH` in `agent-runner.env` wins over it.

@@ -10,7 +10,10 @@
  */
 export const AGENT_PATH_FILE = "/etc/holographic-donkey/agent-path";
 
-/** The longest PATH that the host agent records and the runner accepts. */
+/**
+ * The longest PATH, in UTF-8 bytes, that the host agent records and the
+ * runner accepts.
+ */
 export const AGENT_PATH_MAX_LENGTH = 8192;
 
 /**
@@ -27,11 +30,13 @@ export const FALLBACK_PATH_DIRS = [
 
 /**
  * The PATH in `text` if it is only absolute folders separated by `:`, with no
- * control characters and at most AGENT_PATH_MAX_LENGTH characters. Otherwise
- * undefined. An empty folder means the current folder, so it is refused.
+ * control characters and at most AGENT_PATH_MAX_LENGTH bytes in UTF-8, the
+ * unit of the runner's file size check. Otherwise undefined. An empty folder
+ * means the current folder, so it is refused.
  */
 export function parseAgentPath(text: string): string | undefined {
-  if (text.length === 0 || text.length > AGENT_PATH_MAX_LENGTH) return;
+  if (text.length === 0) return;
+  if (Buffer.byteLength(text, "utf8") > AGENT_PATH_MAX_LENGTH) return;
   // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it refuses.
   if (/[\x00-\x1f\x7f]/.test(text)) return;
   if (!text.split(":").every((dir) => dir.startsWith("/"))) return;

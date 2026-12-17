@@ -36,6 +36,7 @@ import {
   vmName,
 } from "./incus.ts";
 import { backupFile, RESUME_LOG } from "./lifecycle.ts";
+import { WRITE_AGENT_PATH_SCRIPT } from "./template.ts";
 
 // Runs the host agent against a real Incus host, with FakeControlPlane in
 // place of the control plane. Opt in with `bun run test:incus` in
@@ -340,6 +341,25 @@ test.skipIf(!enabled)(
         type: "turn.started",
         turnId: "turn-1",
       });
+
+      // #238: the image has the Claude Code that build-base.sh pins at
+      // /usr/bin/claude, and the runner starts it by that path.
+      const pinned = /@anthropic-ai\/claude-code@(\S+)/.exec(
+        await Bun.file(
+          new URL("../../../husk/build-base.sh", import.meta.url),
+        ).text(),
+      )?.[1];
+      expect(pinned).toMatch(/^\d+\.\d+\.\d+$/);
+      const version = await root(["/usr/bin/claude", "--version"]);
+      expect(version.stdout).toStartWith(`${pinned} `);
+      const runnerEnv = await root([
+        "sh",
+        "-c",
+        'tr "\\0" "\\n" < /proc/$(systemctl show -p MainPID --value agent-runner.service)/environ',
+      ]);
+      expect(runnerEnv.stdout.split("\n")).toContain(
+        "HD_CLAUDE_PATH=/usr/bin/claude",
+      );
 
       // The runner started Claude Code as husk, with no capabilities.
       let claude: string[] = [];
@@ -664,7 +684,9 @@ test.skipIf(!enabled)(
       // because its stdin is a socket, so sh (dash) checks that
       // agent-runner.env alone gives XDG_RUNTIME_DIR and
       // DBUS_SESSION_BUS_ADDRESS for systemctl --user (#265).
+      // It also writes its own PATH (#238).
       const probe = `#!/bin/sh
+printf %s "$PATH" > /tmp/claude-path
 bash -c 'command -v bun && bun --version' > /tmp/path-probe 2>&1
 bash -c 'gh --version | head -n 1; printf "%s\\n" "$GH_TOKEN"' > /tmp/gh-probe 2>&1
 sh -c 'systemctl --user is-system-running' > /tmp/systemd-probe 2>&1
@@ -715,6 +737,48 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
         /^gh version \d+\.\d+\.\d+ .*\ntest-gh-token-not-real\n$/,
       );
       expect((await asRoot("cat /tmp/systemd-probe")).stdout).toBe("running\n");
+      // The stand-in got the recorded PATH, not the fallback list (#238).
+      const recorded = (await asRoot(`cat ${AGENT_PATH_FILE}`)).stdout;
+      expect((await asRoot("cat /tmp/claude-path")).stdout).toBe(recorded);
+      expect(
+        (await asRoot("journalctl -u agent-runner.service --no-pager -o cat"))
+          .stdout,
+      ).not.toContain("fallback PATH");
+      // #238: the build's write script replaces a file, a folder, or a link
+      // that setup (root) left at the path, and leaves root:root 644. A link
+      // stays a link: its target does not change.
+      await asRoot(
+        "printf target > /tmp/hd-link-target && chown husk:husk /tmp/hd-link-target && chmod 600 /tmp/hd-link-target",
+      );
+      for (const plant of [
+        `printf planted > ${AGENT_PATH_FILE}`,
+        `mkdir ${AGENT_PATH_FILE} && touch ${AGENT_PATH_FILE}/x`,
+        `ln -s /tmp/hd-link-target ${AGENT_PATH_FILE}`,
+      ]) {
+        expect(
+          (await asRoot(`rm -rf -- ${AGENT_PATH_FILE} && ${plant}`)).exitCode,
+        ).toBe(0);
+        const write = await driver.exec(
+          husk1,
+          ["bash", "-c", WRITE_AGENT_PATH_SCRIPT, "bash", AGENT_PATH_FILE],
+          { user: "root", stdin: recorded },
+        );
+        expect(write.exitCode).toBe(0);
+        expect(
+          (
+            await asRoot(
+              `stat -c '%F %U:%G %a' -- ${AGENT_PATH_FILE}; cat ${AGENT_PATH_FILE}`,
+            )
+          ).stdout,
+        ).toBe(`regular file root:root 644\n${recorded}`);
+      }
+      expect(
+        (
+          await asRoot(
+            "stat -c '%U:%G %a' /tmp/hd-link-target; cat /tmp/hd-link-target",
+          )
+        ).stdout,
+      ).toBe("husk:husk 600\ntarget");
       // A shell of husk outside the turn, such as the terminal's, has no token.
       const shell = await driver.exec(
         husk1,

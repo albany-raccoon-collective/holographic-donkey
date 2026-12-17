@@ -5,7 +5,7 @@ import type { AuditLog } from "./audit.ts";
 import { type Db, one } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { HostHub } from "./hub.ts";
-import { CURRENT, JOB_TIMEOUT_MS } from "./husks.ts";
+import { currentHuskId, JOB_TIMEOUT_MS } from "./husks.ts";
 import type { Logger } from "./log.ts";
 import type { Turns } from "./turns.ts";
 
@@ -262,11 +262,7 @@ export class Terminal {
   /** Records `terminal.opened` with the thread's current husk, if any. */
   private async recordOpen(): Promise<void> {
     const { threadId, userId, ip } = this.ws.data;
-    const husk = await one(
-      this.deps.db,
-      `SELECT id FROM husks WHERE id = (${CURRENT})`,
-      [threadId],
-    );
+    const husk = await one(this.deps.db, currentHuskId("$1"), [threadId]);
     await this.deps.audit.record({
       action: "terminal.opened",
       actorUserId: userId,
@@ -285,7 +281,7 @@ export class Terminal {
     while (!this.closing) {
       const husk = await one(
         db,
-        `SELECT state FROM husks WHERE id = (${CURRENT})`,
+        `SELECT state FROM husks WHERE id = (${currentHuskId("$1")})`,
         [threadId],
       );
       const state = husk?.state as string | undefined;

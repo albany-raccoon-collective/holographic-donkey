@@ -1,5 +1,12 @@
-import type { AgentEvent } from "@holographic-donkey/protocol";
-import type { ServicesView } from "./husk-services.ts";
+import type { AgentEvent, ServiceStatus } from "@holographic-donkey/protocol";
+
+/** The API's `ServicesView` shape (see API.md): a husk's latest services report. */
+export interface ServicesView {
+  configError: string | null;
+  services: ServiceStatus[];
+  /** When the server received the report. */
+  updatedAt: string;
+}
 
 /** One message on the browser's thread WebSocket (see API.md). */
 export type StreamMessage =

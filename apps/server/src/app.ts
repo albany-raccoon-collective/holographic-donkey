@@ -31,7 +31,6 @@ import { Portals } from "./portals.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
-import { huskServiceRoutes } from "./routes/husk-services.ts";
 import { meRoutes } from "./routes/me.ts";
 import { projectRoutes } from "./routes/projects.ts";
 import { secretRoutes } from "./routes/secrets.ts";
@@ -199,7 +198,7 @@ export function createApp(deps: AppDeps): App {
   });
   templates.kick = (threadId) => turns.kick(threadId);
   const huskServices = new HuskServices({ db, events, now });
-  turns.onHuskGone = (huskId) => huskServices.forget(huskId);
+  turns.onHuskDown = (huskId) => huskServices.forget(huskId);
   const portals = new Portals({
     config,
     db,
@@ -280,7 +279,6 @@ export function createApp(deps: AppDeps): App {
     ...projectRoutes(services),
     ...secretRoutes(services),
     ...threadRoutes(services),
-    ...huskServiceRoutes(services),
     ...portals.routes(),
   );
 

@@ -68,7 +68,7 @@ export interface HubHandlers {
    */
   env(hostId: string, huskId: string): Promise<EnvAnswer>;
   huskState(hostId: string, report: HuskStateReport): Promise<void>;
-  /** A husk's services report, for a husk on this host. */
+  /** A husk's services report. The handler checks that the husk is on this host. */
   huskServices(hostId: string, report: HuskServicesReport): Promise<void>;
   /** Called after a host reports its capacity, which may show new room. */
   capacity(hostId: string): void;
@@ -569,16 +569,10 @@ export class HostHub {
         if (husk) await this.handlers?.huskState(hostId, message);
         return;
       }
-      case "husk.services": {
-        // The same check as husk.state: only a husk on this host.
-        const husk = await one(
-          this.db,
-          "SELECT 1 FROM husks WHERE id = $1 AND host_id = $2",
-          [message.huskId, hostId],
-        );
-        if (husk) await this.handlers?.huskServices(hostId, message);
+      case "husk.services":
+        // The handler drops a report for a husk on another host.
+        await this.handlers?.huskServices(hostId, message);
         return;
-      }
       case "stream.credit":
         connection.channels.get(message.channelId)?.granted(message.bytes);
         return;

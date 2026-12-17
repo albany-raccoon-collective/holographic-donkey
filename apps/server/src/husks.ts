@@ -72,8 +72,43 @@ export const lastUsed = (husk: Row) =>
 /** A husk with no queued or running turn on its thread. */
 const IDLE = `NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = h.thread_id AND q.status IN ('queued', 'running'))`;
 
-/** The thread's newest husk that is not deleted or failed. */
-export const CURRENT = `SELECT id FROM husks WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed') ORDER BY created_at DESC LIMIT 1`;
+/**
+ * SQL that selects the ID of the thread's current husk: its newest husk that
+ * is not deleted or failed. `threadParam` is the query parameter that holds
+ * the thread ID, such as `$1`.
+ */
+export const currentHuskId = (threadParam: string) =>
+  `SELECT id FROM husks WHERE thread_id = ${threadParam} AND state NOT IN ('deleted', 'failed') ORDER BY created_at DESC LIMIT 1`;
+
+/** The lifecycle action for a husk in each state, if the husk is idle. */
+const NEXT_ACTION: Record<string, LifecycleAction> = {
+  running: "pause",
+  paused: "stop",
+  stopped: "delete",
+};
+
+/** The husk's state after each lifecycle action. */
+const STATE_AFTER = {
+  pause: "paused",
+  stop: "stopped",
+  delete: "deleted",
+} as const;
+
+/**
+ * When the sweeper stops and deletes an idle husk, in epoch milliseconds, if
+ * nobody uses it first. Each is null while the husk is in another state.
+ */
+export function idleDeadlines(
+  husk: Row,
+  settings: LifecycleSettings,
+): { stopsAt: number | null; deletesAt: number | null } {
+  const used = lastUsed(husk);
+  const idle = husk.state === "paused" || husk.state === "stopped";
+  return {
+    stopsAt: husk.state === "paused" ? used + settings.stopAfterMs : null,
+    deletesAt: idle ? used + settings.deleteAfterMs : null,
+  };
+}
 
 export class Husks {
   /**
@@ -84,6 +119,8 @@ export class Husks {
   /** How many `capacity` reports each host sent. */
   private readonly reports = new Map<string, number>();
   private timer?: ReturnType<typeof setInterval>;
+  /** True while a sweep of the sweeper runs. */
+  private sweeping = false;
 
   constructor(private readonly deps: HusksDeps) {}
 
@@ -94,7 +131,7 @@ export class Husks {
   async touch(threadId: string, portal = false): Promise<void> {
     await this.deps.db.query(
       `UPDATE husks SET last_interaction_at = $2${portal ? ", last_portal_at = $2" : ""}
-       WHERE id = (${CURRENT})`,
+       WHERE id = (${currentHuskId("$1")})`,
       [threadId, this.deps.now()],
     );
   }
@@ -105,7 +142,7 @@ export class Husks {
    */
   async worked(threadId: string, db: Db = this.deps.db): Promise<void> {
     await db.query(
-      `UPDATE husks SET last_work_at = $2 WHERE id = (${CURRENT})`,
+      `UPDATE husks SET last_work_at = $2 WHERE id = (${currentHuskId("$1")})`,
       [threadId, this.deps.now()],
     );
   }
@@ -140,7 +177,7 @@ export class Husks {
       const husk = await one(
         this.deps.db,
         `SELECT h.* FROM husks h JOIN threads t ON t.id = h.thread_id
-         WHERE h.id = (${CURRENT}) AND t.deleted_at IS NULL`,
+         WHERE h.id = (${currentHuskId("$1")}) AND t.deleted_at IS NULL`,
         [threadId],
       );
       if (!husk?.host_id) return undefined;
@@ -210,19 +247,19 @@ export class Husks {
    * Frees room on one of `hostIds`: stops the paused husk with the oldest
    * last use, or else deletes the stopped husk with the oldest last use. It
    * skips a husk with a queued or running turn, or with an interaction in
-   * the eviction window, and the husks of `forThreadId`. Returns false if
-   * nothing can go. The eviction runs in the background; the host's next
+   * the eviction window, and the husks of `forThreadId`. If nothing can go,
+   * it does nothing. The eviction runs in the background; the host's next
    * `capacity` report shows the room and starts the waiting turns.
    */
-  async evict(hostIds: string[], forThreadId: string): Promise<boolean> {
+  async evict(hostIds: string[], forThreadId: string): Promise<void> {
     const hosts = hostIds.filter((id) => this.deps.hub.isConnected(id));
     const now = this.deps.now().getTime();
     for (const id of hosts) {
       const entry = this.evicting.get(id);
-      if (entry && now - entry.since < EVICTION_SETTLE_MS) return true;
+      if (entry && now - entry.since < EVICTION_SETTLE_MS) return;
       if (entry) this.evicting.delete(id);
     }
-    if (hosts.length === 0) return false;
+    if (hosts.length === 0) return;
     const husk = await one(
       this.deps.db,
       `SELECT h.* FROM husks h
@@ -233,7 +270,7 @@ export class Husks {
        LIMIT 1`,
       [hosts, this.evictionCutoff(), forThreadId],
     );
-    if (!husk) return false;
+    if (!husk) return;
     const hostId = husk.host_id as string;
     const entry = { since: now };
     const reportsBefore = this.reports.get(hostId) ?? 0;
@@ -250,12 +287,9 @@ export class Husks {
           husk.id as string,
           husk.thread_id as string,
           (current) =>
+            current.state !== "running" &&
             ms(current.last_interaction_at) <= this.evictionCutoff().getTime()
-              ? current.state === "paused"
-                ? "stop"
-                : current.state === "stopped"
-                  ? "delete"
-                  : undefined
+              ? NEXT_ACTION[current.state as string]
               : undefined,
         );
       } catch (error) {
@@ -268,7 +302,6 @@ export class Husks {
         this.evicting.delete(hostId);
       }
     })();
-    return true;
   }
 
   /**
@@ -308,13 +341,21 @@ export class Husks {
     this.deps.onRoom();
   }
 
-  /** Runs sweep every `sweepIntervalMs` until close(). */
+  /**
+   * Runs sweep every `sweepIntervalMs` until close(). It skips a sweep while
+   * the previous sweep runs, so a slow host does not get the same
+   * lifecycle job again from each skipped sweep.
+   */
   startSweeper(): void {
     clearInterval(this.timer);
     this.timer = setInterval(() => {
-      void this.sweep().catch((error) =>
-        this.deps.log.error("husk sweep failed", { error }),
-      );
+      if (this.sweeping) return;
+      this.sweeping = true;
+      void this.sweep()
+        .catch((error) => this.deps.log.error("husk sweep failed", { error }))
+        .finally(() => {
+          this.sweeping = false;
+        });
     }, this.deps.settings.sweepIntervalMs);
   }
 
@@ -326,24 +367,22 @@ export class Husks {
   private due(husk: Row): LifecycleAction | undefined {
     const s = this.deps.settings;
     const now = this.deps.now().getTime();
-    switch (husk.state) {
-      case "running":
-        // An open stream keeps the husk running, whatever its interaction
-        // time says. A stream-open touch can commit after the sweep's
-        // refresh and move that time back (#326).
-        if (this.deps.events.watched().includes(husk.thread_id as string))
-          return undefined;
-        return now - ms(husk.last_work_at) >= s.pauseAfterWorkMs &&
-          now - ms(husk.last_interaction_at) >= s.pauseAfterInteractionMs
-          ? "pause"
-          : undefined;
-      case "paused":
-        return now - lastUsed(husk) >= s.stopAfterMs ? "stop" : undefined;
-      case "stopped":
-        return now - lastUsed(husk) >= s.deleteAfterMs ? "delete" : undefined;
-      default:
+    const action = NEXT_ACTION[husk.state as string];
+    if (!action) return undefined;
+    if (action === "pause") {
+      // An open stream keeps the husk running, whatever its interaction
+      // time says. A stream-open touch can commit after the sweep's
+      // refresh and move that time back (#326).
+      if (this.deps.events.watched().includes(husk.thread_id as string))
         return undefined;
+      return now - ms(husk.last_work_at) >= s.pauseAfterWorkMs &&
+        now - ms(husk.last_interaction_at) >= s.pauseAfterInteractionMs
+        ? action
+        : undefined;
     }
+    const { stopsAt, deletesAt } = idleDeadlines(husk, s);
+    const at = action === "stop" ? stopsAt : deletesAt;
+    return at !== null && now >= at ? action : undefined;
   }
 
   private evictionCutoff(): Date {
@@ -400,12 +439,7 @@ export class Husks {
       await this.deps.huskState(hostId, {
         type: "husk.state",
         huskId,
-        state:
-          action === "pause"
-            ? "paused"
-            : action === "stop"
-              ? "stopped"
-              : "deleted",
+        state: STATE_AFTER[action],
         at: this.deps.now().toISOString(),
       });
       return true;

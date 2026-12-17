@@ -29,6 +29,7 @@ import {
   type TurnTokenClaims,
   withAcceptedFields,
 } from "@holographic-donkey/protocol";
+import { SenderCaps } from "./caps.ts";
 import type { LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one, type Row } from "./db.ts";
@@ -41,7 +42,8 @@ import {
 } from "./github.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
-import { Husks, runJob } from "./husks.ts";
+import { currentHuskId, Husks, runJob } from "./husks.ts";
+import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import type { Templates } from "./templates.ts";
 
@@ -222,37 +224,13 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
   }));
 }
 
-/**
- * Runs `fn` after every earlier `fn` queued under the same key, as a lock.
- * The returned promise has `fn`'s result; the queue goes on after a failure.
- */
-function chain<T>(
-  locks: Map<string, Promise<void>>,
-  key: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const result = (locks.get(key) ?? Promise.resolve()).then(fn);
-  const next = result.then(
-    () => {},
-    () => {},
-  );
-  locks.set(key, next);
-  void next.then(() => {
-    if (locks.get(key) === next) locks.delete(key);
-  });
-  return result;
-}
-
 export class Turns {
   readonly husks: Husks;
   private readonly channels = new Map<string, AgentChannel>();
   private readonly locks = new Map<string, Promise<void>>();
   /** Git token reads, mints, and revokes of each husk run one at a time. */
   private readonly gitLocks = new Map<string, Promise<void>>();
-  /** The cap check of each sender runs one at a time. */
-  private readonly senderLocks = new Map<string, Promise<void>>();
-  /** Turns of each sender that passed the cap and are not running yet. */
-  private readonly starting = new Map<string, number>();
+  private readonly caps: SenderCaps;
   /** Threads whose husk a portal starts with no turn. */
   private readonly portalStarts = new Set<string>();
   /** How many times kickWaiting ran, so a pump can see room come back. */
@@ -273,8 +251,8 @@ export class Turns {
   >();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
-  /** Called when a husk becomes `deleted` or `failed`. */
-  onHuskGone?: (huskId: string) => void;
+  /** Called when a husk becomes `stopped`, `deleted`, or `failed`. */
+  onHuskDown?: (huskId: string) => void;
 
   constructor(private readonly deps: TurnsDeps) {
     this.husks = new Husks({
@@ -289,6 +267,12 @@ export class Turns {
       huskState: (hostId, report) => this.huskState(hostId, report),
       onRoom: () => this.kickWaiting(),
       onThreadChanged: (threadId) => this.onThreadChanged?.(threadId),
+    });
+    this.caps = new SenderCaps({
+      db: deps.db,
+      settings: deps.settings,
+      waitForCap: (turnId) => this.setWaiting(turnId, "cap"),
+      kick: (threadId) => this.kick(threadId),
     });
   }
 
@@ -354,7 +338,7 @@ export class Turns {
         await this.publishEnded(threadId, turnId, { status: "cancelled" });
         this.kick(threadId);
         // A cancelled turn can hold a cap slot while it starts.
-        await this.kickSender(row.sender_user_id as string);
+        await this.caps.kickSender(row.sender_user_id as string);
       }
     } else if (row.status === "running") {
       await this.stop(threadId, row.husk_id as string, turnId, {
@@ -495,8 +479,12 @@ export class Turns {
     if (GIT_TOKEN_END_STATES.has(report.state)) {
       await this.revokeGitTokens(report.huskId);
     }
-    if (report.state === "deleted" || report.state === "failed") {
-      this.onHuskGone?.(report.huskId);
+    if (
+      report.state === "stopped" ||
+      report.state === "deleted" ||
+      report.state === "failed"
+    ) {
+      this.onHuskDown?.(report.huskId);
     }
     // A husk that is gone, failed, or stopped has no running turn. A
     // stopped husk's runner reports the same outcome when it restarts.
@@ -538,16 +526,26 @@ export class Turns {
   /** Kicks each thread whose next turn waits for room, oldest first. */
   kickWaiting(): void {
     this.roomKicks++;
+    this.kickQueued("room");
+  }
+
+  /**
+   * Kicks each thread with a queued turn that waits for `waiting`, oldest
+   * first. With `sender`, only the threads of that sender's turns.
+   */
+  private kickQueued(waiting: TurnWaiting, sender?: string): void {
     void this.deps.db
       .query<{ thread_id: string }>(
-        `SELECT thread_id FROM turns WHERE status = 'queued' AND waiting = 'room'
+        `SELECT thread_id FROM turns WHERE status = 'queued' AND waiting = $1
+           ${sender ? "AND sender_user_id = $2" : ""}
          GROUP BY thread_id ORDER BY min(queued_at)`,
+        sender ? [waiting, sender] : [waiting],
       )
       .then((rows) => {
         for (const { thread_id } of rows) this.kick(thread_id);
       })
       .catch((error) =>
-        this.deps.log.error("waiting turns not started", { error }),
+        this.deps.log.error("waiting turns not started", { waiting, error }),
       );
   }
 
@@ -726,7 +724,7 @@ export class Turns {
     | { refused: string }
     | { gone: true }
   > {
-    return chain(this.gitLocks, huskId, async () => {
+    return withKeyLock(this.gitLocks, huskId, async () => {
       const context = gitContext(huskId, permission);
       const old = await one(
         this.deps.db,
@@ -786,7 +784,7 @@ export class Turns {
    * deleted, and when its thread is deleted. It waits for a mint in flight.
    */
   revokeGitTokens(huskId: string): Promise<void> {
-    return chain(this.gitLocks, huskId, async () => {
+    return withKeyLock(this.gitLocks, huskId, async () => {
       const rows = await this.deps.db.query(
         "DELETE FROM husk_git_tokens WHERE husk_id = $1 RETURNING *",
         [huskId],
@@ -922,50 +920,7 @@ export class Turns {
 
   /** Runs `fn` after every pump and husk action already queued for the thread. */
   private withThread<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
-    return chain(this.locks, threadId, fn);
-  }
-
-  /**
-   * Takes a cap slot for the sender's turn, or records that the turn waits
-   * for `cap`. A sender's turns take slots in the order they were queued.
-   */
-  private async takeSlot(turn: Row): Promise<boolean> {
-    const sender = turn.sender_user_id as string;
-    return chain(this.senderLocks, sender, async () => {
-      const { cap, used } = await this.capUse(sender);
-      // An older turn of this sender that waits for the cap goes first.
-      const older = await one(
-        this.deps.db,
-        `SELECT thread_id FROM turns
-         WHERE sender_user_id = $1 AND status = 'queued' AND waiting = 'cap'
-           AND thread_id <> $2 AND (queued_at, id) < ($3, $4)
-         ORDER BY queued_at, id LIMIT 1`,
-        [sender, turn.thread_id, turn.queued_at, turn.id],
-      );
-      if (used >= cap || older) {
-        await this.setWaiting(turn.id as string, "cap");
-        if (older && used < cap) this.kick(older.thread_id as string);
-        return false;
-      }
-      this.starting.set(sender, (this.starting.get(sender) ?? 0) + 1);
-      return true;
-    });
-  }
-
-  /** The sender's cap, and the slots that running and starting turns use. */
-  private async capUse(sender: string): Promise<{ cap: number; used: number }> {
-    const row = await one(
-      this.deps.db,
-      `SELECT u.max_concurrent_turns,
-         (SELECT count(*) FROM turns WHERE sender_user_id = u.id AND status = 'running')::int AS running
-       FROM users u WHERE u.id = $1`,
-      [sender],
-    );
-    const cap = Number(
-      row?.max_concurrent_turns ?? this.deps.settings.maxConcurrentTurns,
-    );
-    const used = Number(row?.running ?? 0) + (this.starting.get(sender) ?? 0);
-    return { cap, used };
+    return withKeyLock(this.locks, threadId, fn);
   }
 
   /**
@@ -990,38 +945,20 @@ export class Turns {
           error: restoreFailedReason(thread.restore_failed_message as string),
         };
       }
-      const slot = await chain(this.senderLocks, userId, async () => {
-        const { cap, used } = await this.capUse(userId);
-        const waiting = await one(
-          this.deps.db,
-          `SELECT 1 FROM turns
-           WHERE sender_user_id = $1 AND status = 'queued' AND waiting = 'cap'`,
-          [userId],
-        );
-        if (used >= cap || waiting) return false;
-        this.starting.set(userId, (this.starting.get(userId) ?? 0) + 1);
-        return true;
-      });
-      if (!slot) return "cap";
+      if (!(await this.caps.takeForStart(userId))) return "cap";
       this.portalStarts.add(threadId);
       let outcome: HuskOutcome;
       try {
         outcome = await this.ensureHusk(thread, crypto.randomUUID());
       } finally {
         this.portalStarts.delete(threadId);
-        this.releaseSlot(userId);
+        this.caps.release(userId);
       }
-      await this.kickSender(userId);
+      await this.caps.kickSender(userId);
       if ("waiting" in outcome) return outcome.waiting;
       if ("failed" in outcome) return { error: outcome.failed };
       return "running";
     });
-  }
-
-  private releaseSlot(sender: string): void {
-    const left = (this.starting.get(sender) ?? 1) - 1;
-    if (left > 0) this.starting.set(sender, left);
-    else this.starting.delete(sender);
   }
 
   /** Records why a queued turn waits, and tells browsers if it changed. */
@@ -1039,29 +976,7 @@ export class Turns {
 
   /** An admin changed a sender's cap: start the turns that may now run. */
   capChanged(sender: string): void {
-    void this.deps.db
-      .query<{ thread_id: string }>(
-        `SELECT thread_id FROM turns
-         WHERE sender_user_id = $1 AND status = 'queued' AND waiting = 'cap'
-         GROUP BY thread_id ORDER BY min(queued_at)`,
-        [sender],
-      )
-      .then((rows) => {
-        for (const { thread_id } of rows) this.kick(thread_id);
-      })
-      .catch((error) => this.deps.log.error("cap kick failed", { error }));
-  }
-
-  /** A sender's turn ended: start the sender's oldest turn that waits for the cap. */
-  private async kickSender(sender: string): Promise<void> {
-    const next = await one(
-      this.deps.db,
-      `SELECT thread_id FROM turns
-       WHERE sender_user_id = $1 AND status = 'queued' AND waiting = 'cap'
-       ORDER BY queued_at, id LIMIT 1`,
-      [sender],
-    );
-    if (next) this.kick(next.thread_id as string);
+    this.kickQueued("cap", sender);
   }
 
   private async pump(threadId: string): Promise<void> {
@@ -1123,14 +1038,14 @@ export class Turns {
     }
     const sender = next.sender_user_id as string;
     // The cap comes before a spawn or a wake, so a turn over it holds no room.
-    if (!(await this.takeSlot(next))) return;
+    if (!(await this.caps.take(next))) return;
     try {
       await this.startTurn(thread, next);
     } finally {
-      this.releaseSlot(sender);
+      this.caps.release(sender);
     }
     // The slot is free again if the turn failed or waits for room.
-    await this.kickSender(sender);
+    await this.caps.kickSender(sender);
   }
 
   /** Puts the thread's husk on a host and starts the turn in it. */
@@ -1288,8 +1203,7 @@ export class Turns {
     const threadId = thread.id as string;
     const husk = await one(
       this.deps.db,
-      `SELECT * FROM husks WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed')
-       ORDER BY created_at DESC LIMIT 1`,
+      `SELECT * FROM husks WHERE id = (${currentHuskId("$1")})`,
       [threadId],
     );
     const fail = (reason: string): HuskOutcome => ({ failed: reason });
@@ -1315,12 +1229,15 @@ export class Turns {
       }
       return { id: husk.id as string, hostId };
     }
-    // An earlier husk of the thread had the Claude Code session files. The
-    // newest backup of the thread goes into the new husk. A failed husk
-    // between them does not hide it.
+    // An earlier husk of the thread that ran a turn had the Claude Code
+    // session files. A husk that failed before any turn ran had none, so
+    // the new husk lost nothing from it. The newest backup of the thread
+    // goes into the new husk. A failed husk between them does not hide it.
     const earlier = await one(
       this.deps.db,
-      "SELECT 1 FROM husks WHERE thread_id = $1 AND id <> $2 LIMIT 1",
+      `SELECT 1 FROM husks h WHERE h.thread_id = $1 AND h.id <> $2
+         AND EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
+       LIMIT 1`,
       [threadId, husk?.id ?? ""],
     );
     const previous = await one(
@@ -1424,7 +1341,7 @@ export class Turns {
       );
       // The spawn may have cloned with a read token.
       await this.revokeGitTokens(huskId);
-      this.onHuskGone?.(huskId);
+      this.onHuskDown?.(huskId);
       if (result.error.code === "restore-failed") {
         // The host keeps the failed husk and the backup. The failed husk
         // still holds room, so delete it. Without keepBackup is safe: the
@@ -1486,19 +1403,19 @@ export class Turns {
       );
       thread.restore_retried_at = null;
     }
+    // The backup is gone from its host after a restore attempt there. A
+    // backup on another host stays recorded, so a thread delete removes it.
+    if (restoreFrom) {
+      await this.deps.db.query(
+        "UPDATE husks SET backup_host_id = NULL WHERE id = $1",
+        [restoreFrom],
+      );
+    }
     if (earlier) {
       const restored =
         result.output.kind === "spawn" &&
         restoreFrom !== undefined &&
         result.output.restored;
-      // The backup is gone from its host after a restore attempt there. A
-      // backup on another host stays recorded, so a thread delete removes it.
-      if (restoreFrom) {
-        await this.deps.db.query(
-          "UPDATE husks SET backup_host_id = NULL WHERE id = $1",
-          [restoreFrom],
-        );
-      }
       await this.deps.db.query("UPDATE husks SET restored = $2 WHERE id = $1", [
         huskId,
         restored,
@@ -2004,7 +1921,7 @@ export class Turns {
       "SELECT sender_user_id FROM turns WHERE id = $1",
       [turnId],
     );
-    if (turn) await this.kickSender(turn.sender_user_id as string);
+    if (turn) await this.caps.kickSender(turn.sender_user_id as string);
     return true;
   }
 

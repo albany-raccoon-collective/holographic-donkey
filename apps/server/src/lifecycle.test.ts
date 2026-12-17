@@ -295,7 +295,10 @@ test("a paused husk stops, a stopped one is deleted with its backup kept, and th
   await sweep();
   expect((await huskOf(threadId)).state).toBe("stopped");
   expect(fake.agent.backups.has(first)).toBe(true);
-  h.advance(30_000);
+  h.advance(20_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(10_000);
   await sweep();
   expect(fake.agent.husks.get(first)).toBe("deleted");
   expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
@@ -406,6 +409,26 @@ test("a spawn that does not restore the backup clears the Claude Code session, a
   expect(fake.resumed).toEqual([null, null]);
 });
 
+test("a spawn after a husk that failed before any turn ran does not say that the agent forgot turns", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host({
+    fail: failOnce("internal", (job) => job.kind === "spawn"),
+  });
+  const threadId = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  expect((await huskOf(threadId)).state).toBe("failed");
+  // No turn ran in the failed husk, so the new husk lost no memory.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(2);
+  expect((await threadOf(alice, threadId)).husk.restored).toBeNull();
+});
+
 test("a husk with a queued or running turn is never paused, stopped, or deleted", async () => {
   const { alice, newThread } = await setup();
   const fake = await host();
@@ -422,9 +445,7 @@ test("a husk with a queued or running turn is never paused, stopped, or deleted"
     await sweep();
   }
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
-  expect(await h.app.services.turns.husks.evict(["host-1"], "other")).toBe(
-    false,
-  );
+  await h.app.services.turns.husks.evict(["host-1"], "other");
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
 });
 
@@ -560,10 +581,10 @@ test("a turn starts when its eviction makes room before the turn is marked as wa
   const hold = holdStatements("UPDATE turns SET waiting");
   const held = h.db.query;
   h.db.query = ((text: string, params?: unknown[]) => {
-    const result = text.includes("waiting = 'room'")
-      ? query(text, params)
-      : held(text, params);
-    if (text.includes("waiting = 'room'")) roomReads.push(result);
+    // The read of the turns that wait for room, in kickWaiting.
+    const roomRead = text.includes("waiting = $1") && params?.[0] === "room";
+    const result = roomRead ? query(text, params) : held(text, params);
+    if (roomRead) roomReads.push(result);
     return result;
   }) as typeof h.db.query;
   try {
@@ -1134,4 +1155,27 @@ test("the first restore failure survives a server restart", async () => {
   } finally {
     restarted.close();
   }
+});
+
+test("the sweeper skips a sweep while the previous sweep runs", async () => {
+  await setup({ ...SHORT, sweepIntervalMs: 5 });
+  const husks = h.app.services.turns.husks;
+  let calls = 0;
+  let release = () => {};
+  // A slow sweep, as when a host is slow to answer a lifecycle job.
+  husks.sweep = () => {
+    calls++;
+    return new Promise<void>((resolve) => {
+      release = resolve;
+    });
+  };
+  husks.startSweeper();
+  await until(() => calls === 1);
+  // About 20 intervals pass while the first sweep runs.
+  await Bun.sleep(100);
+  expect(calls).toBe(1);
+  release();
+  // The next interval after the first sweep ends starts a sweep again.
+  await until(() => calls === 2);
+  husks.close();
 });

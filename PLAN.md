@@ -229,6 +229,7 @@ Gate: a Claude Code session on another LAN machine starts a thread, reads the ev
 ### Phase 5 (proposed): Husks that coordinate
 
 A thread in a husk can start new threads and send messages to other threads, so a builder can start a reviewer and the reviewer can report back.
+It comes after phase 4 and gives the agent in each husk the phase 4 MCP tools, through the husk's token relay.
 [docs/husk-coordination.md](docs/husk-coordination.md) has the options and the recommendation ([#367](https://github.com/albany-raccoon-collective/holographic-donkey/issues/367)).
 This phase waits for cece's decisions D1 to D6 in that document.
 

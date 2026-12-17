@@ -4,21 +4,24 @@ Dec 17, 2026 · investigation for [#367](https://github.com/albany-raccoon-colle
 
 ## Recommendation
 
-Give the agent in a husk one command, `hd-thread`, that starts a new thread, sends a message to a thread, and reads a thread's status.
-The command calls the husk's token relay, and the host agent passes each call to the control plane with the husk's ID, as it does for tokens today.
-The control plane acts as the sender of the running turn, with the same rights that this user has in the web UI, and only while that turn runs.
+Build this after the phase 4 MCP server, and give the agent in each husk the same MCP tools that phase 4 gives a person.
+The husk reaches the tools through its token relay, not over the network: a small MCP server in the husk, `hd-mcp`, passes each tool call to the relay, and the host agent passes it to the control plane with the husk's ID.
+The control plane runs the phase 4 tool code as the sender of the husk's running turn, with that user's web UI rights, only while that turn runs, and only in the calling thread's project.
 A child sends its report back as a message, which starts a new turn on the parent; no turn blocks to wait for another thread.
 Limits on depth, starts, open agent threads, and message hops stop runaway trees and loops.
 
 Confidence: **medium**.
 The code paths and network rules below were read on `main` at `9637dae`.
 Nothing was built or measured: this is a design, and the issue's scope excludes implementation.
+The phase 4 tools are planned in PLAN.md and not built yet, so their final shape can change details here.
 The recommendation changes if cece wants husks to act when no turn runs (see D2), or wants a blocking wait (see D4).
 
 ## Why this matters now
 
 A builder thread that starts a reviewer thread, and a reviewer that reports back, is how this repo is built in Amp today.
 Holographic Donkey cannot do this yet: a husk reaches only the model proxy and the token relay, and husks cannot reach each other.
+Phase 4 already plans MCP tools that start threads, send messages, and read status for a person's MCP client.
+If husk coordination launches after phase 4, it needs only a new way for a husk to call those tools and the rules that make agent calls safe, not a second API.
 The rest of this document gives the facts that limit the design, the options for each open choice, the risks that stay, and the work to build it.
 
 ## Facts the design must fit
@@ -40,41 +43,53 @@ Each fact was read in the file named.
 - To make room for a new husk, the server can stop or delete another user's idle husk (API.md, line 110).
 - Personal secrets go to the husks of threads that the user created (API.md, line 226).
 - `PROTOCOL_VERSION` is 11, and the control plane accepts only a host agent with the same version ([`packages/protocol/src/versioning.ts`](../packages/protocol/src/versioning.ts)).
-- Phase 4 (PLAN.md) plans MCP tools that "call the same server code as the web API". No phase 4 issue exists yet, and the phase 3 epics #77 to #81 are still open.
+- Phase 4 (PLAN.md) plans MCP tools to list projects and threads, read a thread's events and status, start a thread, send a message, and cancel a turn. They "call the same server code as the web API". `/mcp` is on the web listener and takes only a personal MCP token. No phase 4 issue exists yet, and the phase 3 epics #77 to #81 are still open.
+- Claude Code can load an MCP server from managed settings (`managedMcpServers`) or from `--mcp-config`, next to the repo's `.mcp.json` ([Claude Code MCP docs](https://code.claude.com/docs/en/mcp)).
 - In Amp, `create_thread` starts a thread with a prompt, `send_thread_message` sends to a thread, and the received message carries a line that names the sending thread. A reply goes only when the prompt asks for it, to the thread ID that the prompt names.
 
 ## The flow
 
 ```mermaid
 sequenceDiagram
-    participant B as Builder husk (Claude Code)
+    participant B as Builder husk (Claude Code + hd-mcp)
     participant HA as Host agent
-    participant CP as Control plane
+    participant CP as Control plane (phase 4 tool code)
     participant R as Reviewer husk
-    B->>HA: hd-thread start (relay POST /call)
-    HA->>CP: husk.call {huskId, call}
+    B->>HA: tools/call start_thread (relay POST /mcp)
+    HA->>CP: husk.mcp {huskId, JSON-RPC request}
     CP->>CP: running turn of huskId → sender; checks and limits
-    CP-->>HA: husk.result {threadId}
-    HA-->>B: 200 {threadId}
+    CP-->>HA: husk.mcp.result {threadId}
+    HA-->>B: JSON-RPC result
     Note over B: The builder ends its turn.
     CP->>R: new thread, first turn (sender = builder's sender)
-    R->>CP: hd-thread send <builder> "report" (through its host agent)
+    R->>CP: tools/call send_message <builder> "report" (through its host agent)
     CP->>B: queued turn on the builder thread, wakes its husk
 ```
 
 ## Decisions for cece
 
 Each of these fails the auto-decide bar, so each has a decision brief in the `decision-briefs` folder, titled `#367 <subject>`.
-Decide them in this order, because later ones build on earlier ones.
+Decide D6 first, because the other choices assume that the phase 4 tools exist.
+Then decide D1 to D5 in order, because later ones build on earlier ones.
 
-### D1: The path from a husk to the control plane
+### D6: When to build it
+
+cece wrote on 2026-12-17 that this could launch after the MCP server.
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
-| **A. Token relay and host protocol (recommended)** | The relay gets `POST /call`. The host agent sends it as a new `husk.call` message with the husk's ID, and the control plane answers with `husk.result`. | `PROTOCOL_VERSION` 11 to 12, so the server and each host agent update together. One relay endpoint, one message pair, and fakes. | Any `husk` process can call during a turn, as it can get tokens today. |
-| B. HTTP route on the husk listener with the turn token | A new `/husk-api/*` route on `HUSK_LISTEN`, which takes the turn token as `Authorization: Bearer`. | No protocol bump. | The turn token becomes a key for more than model calls. With `--remote-hosts`, the LAN reaches the route, so a copied token can start threads from outside the husk until its turn ends. It breaks the rule that husks reach only the model proxy. |
-| C. Agent runner channel (`agent-events`) | The runner serves a socket for `husk` and sends calls as lines on the `agent-events` channel. | No host protocol bump, because the host agent passes these bytes through. | It mixes calls into the event stream, which has replay and detach rules. It adds a socket that `husk` can reach to the privileged runner. The calls work only while the channel is open. |
-| D. Phase 4 MCP server with a personal token in the husk | Husks reach `/mcp` on the web listener with an MCP token that is stored as a secret. | Waits for phase 4. | It opens the web listener to husks and puts a long-lived token in the husk, where repo code can read it between turns. |
+| **A. A new phase 5, after phase 4 (recommended)** | Phase 5 starts when the phase 4 gate passes and D1 to D5 are decided. It reuses the phase 4 tools, their access checks, and their tests. | Four small tracks: contracts, host, control plane, web. | Delivery waits for phases 3 and 4. |
+| B. In parallel with phase 4, after the phase 3 gate | Phase 4 and phase 5 share the tool code; the first phase to start builds it. | The same work, but two phases change the tool code at one time. | Merge conflicts and a tool shape that changes under two tracks. |
+| C. Now, before the phase 3 gate | A separate husk API, because the tools do not exist. | A second API next to phase 4. | It changes `packages/protocol` and the relay while phase 3 work still changes them, and the separate API must later move to the tools. |
+
+### D1: The path from a husk to the tools
+
+| Option | What changes | Cost | Risk left |
+| --- | --- | --- | --- |
+| **A. MCP over the token relay (recommended)** | `hd-mcp`, a stdio MCP server in the husk, sends each JSON-RPC request to a new relay endpoint `POST /mcp`. The host agent sends it as `husk.mcp` with the husk's ID, and the control plane answers with `husk.mcp.result`. | `PROTOCOL_VERSION` 11 to 12, so the server and each host agent update together. One relay endpoint, one message pair, one small bridge, and fakes. | Any `husk` process can call during a turn, as it can get tokens today. |
+| B. A personal MCP token in the husk, to `/mcp` on the web listener | The husk gets an MCP token as a secret, and the husk ACL lets husks reach port 443. | No protocol bump, no bridge. | It opens the web listener to husks, against the rule in API.md. A long-lived token sits in the husk, where repo code can read it between turns and use it from anywhere on the LAN until it expires. |
+| C. `/mcp` on the husk listener with the turn token | The husk listener serves the tools and takes the turn token as `Authorization: Bearer`. | No protocol bump. | The turn token becomes a key for more than model calls. With `--remote-hosts`, the LAN reaches the route, so a copied token starts threads from outside the husk until its turn ends. |
+| D. Agent runner channel (`agent-events`) | The runner serves a socket for `husk` and sends calls as lines on the `agent-events` channel. | No host protocol bump. | It mixes calls into the event stream, which has replay and detach rules, and adds a socket that `husk` reaches on the privileged runner. |
 
 Option A keeps the network rules as they are, and the host, not a token, says which husk calls.
 
@@ -82,25 +97,25 @@ Option A keeps the network rules as they are, and the host, not a token, says wh
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
-| **A. The running turn's sender, with their web UI rights, only while the turn runs, in the same project (recommended)** | A start makes a thread in the calling thread's project, with the sender as creator, and bills its turns to the sender. A send or a read works only on threads of that project where the sender is a member. With no running turn, every call fails with `no-active-turn`. | Same checks as the web API. | During a turn, another member of a shared thread can use the terminal to act as the turn's sender. A child thread gets the sender's personal secrets and pushes as the sender. |
+| **A. The running turn's sender, with their web UI rights, only while the turn runs, in the same project (recommended)** | The tools act as the sender, as a phase 4 `send` token of that user would. A start makes a thread in the calling thread's project, with the sender as creator, and bills its turns to the sender. A send, a read, or a cancel works only on threads of that project where the sender is a member. With no running turn, every call fails with `no-active-turn`. | The phase 4 checks plus a project filter. | During a turn, another member of a shared thread can use the terminal to act as the turn's sender. A child thread gets the sender's personal secrets and pushes as the sender. |
 | B. The calling thread's creator | Calls act as the creator, whoever sent the turn. | Same as A. | It bills a person who did not send the message, which breaks the PLAN decision that each turn is billed to its sender. |
 | C. A service identity for agents | A new account kind that owns agent threads. | A new identity, a billing rule, and a GitHub identity for it. | Nobody pays for its turns under the PLAN rules, and it widens what an agent can reach. |
-| D. A without the project limit | As A, but in any project the sender owns. | Same as A. | Text from one repo can start work in another repo. |
+| D. A without the project limit | As A, but in every project the sender owns, as the phase 4 tools allow a person. | Same as A. | Text from one repo can start work in another repo. |
 
 ### D3: Limits on trees and loops
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
-| **A. Limits, server settings, and a stop for a whole tree (recommended)** | Depth at most 3 below a thread that a person started. At most 5 starts in one turn. At most 8 agent-started threads of each sender with a husk that is not stopped or deleted. Each message carries a hop count: a person's message is 0, and an agent's message is its turn's count plus 1; the server refuses a count above 20. At most 20 agent messages in one turn. The existing cap on running turns applies to agent turns too. Each number is a server setting. A member can stop a thread and all its descendants. | Five counters, one column of hop counts, one web control. | A tree inside the limits can still spend the sender's subscription. Agent husks can make the server stop other users' idle husks to get room. |
-| B. Only the existing cap on running turns | Nothing new. | None. | A loop or a fan-out makes threads and queued turns with no end, and their husks take host room from people. |
+| **A. Limits, server settings, and a stop for a whole tree (recommended)** | Depth at most 3 below a thread that a person started. At most 5 starts in one turn. At most 8 agent-started threads of each sender with a husk that is not stopped or deleted. Each message carries a hop count: a person's message is 0, and an agent's message is its turn's count plus 1; the server refuses a count above 20. At most 20 agent messages in one turn. The existing cap on running turns applies to agent turns too, and the phase 4 rate limit applies to husk calls. Each number is a server setting. A member can stop a thread and all its descendants. | Five counters, one column of hop counts, one web control. | A tree inside the limits can still spend the sender's subscription. Agent husks can make the server stop other users' idle husks to get room. |
+| B. Only the existing cap and the phase 4 rate limit | Nothing new. | None. | A loop or a fan-out makes threads and queued turns with no end, and their husks take host room from people. |
 | C. A person approves each start | Each start waits for a click in the web UI. | A new approval flow. | No runaway, but no work happens while nobody watches, which removes the reason for the feature. |
 
 ### D4: How a parent gets a child's result
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
-| **A. Messages only (recommended)** | The child sends its report to the parent with `hd-thread send`. The message queues a new turn on the parent and wakes its husk. A turn can read a thread's status, but cannot wait. | Nothing more than D1. | The parent's turn ends before the report comes, so a person sees two turns. A child that never reports leaves the parent idle; the parent's thread shows the child's status. |
-| B. A blocking wait | `hd-thread wait` holds the parent's turn open until the child ends or a timeout. | A wait call and a timeout. | The parent's turn holds one of the sender's running-turn slots (default 2), so the child can queue with `waiting: "cap"` until the wait times out. The parent's husk stays running. |
+| **A. Messages only (recommended)** | The child sends its report to the parent with the send tool. The message queues a new turn on the parent and wakes its husk. A turn can read a thread's status and events with the phase 4 read tools, but cannot wait. | Nothing more than D1. | The parent's turn ends before the report comes, so a person sees two turns. A child that never reports leaves the parent idle; the parent's thread shows the child's status. |
+| B. A blocking wait | A wait tool holds the parent's turn open until the child ends or a timeout. | A wait tool and a timeout. | The parent's turn holds one of the sender's running-turn slots (default 2), so the child can queue with `waiting: "cap"` until the wait times out. The parent's husk stays running. |
 | C. Both, with a short wait limit | As B, with a wait of at most 10 minutes. | As B. | The same deadlock, but shorter. |
 
 ### D5: How agent messages and thread trees show
@@ -111,46 +126,39 @@ Option A keeps the network rules as they are, and the host, not a token, says wh
 | B. Text header only | Only the header line in the message text. | Smallest. | People cannot filter or follow trees, and a header is easy to fake in a person's message. |
 | C. An "agent" sender | Agent messages show a pseudo-user as sender. | A pseudo-user. | It hides who pays, against the PLAN billing rule. |
 
-### D6: When to build it
-
-| Option | What changes | Cost | Risk left |
-| --- | --- | --- | --- |
-| **A. A new phase 5, after the phase 3 gate, which can run in parallel with phase 4 (recommended)** | Phase 5 starts when the phase 3 gate passes and D1 to D5 are decided. Phase 4 and phase 5 share the server functions that start threads and send messages; the first phase to start builds them. | Three to four tracks of work: contracts, host, control plane, web. | The plan grows before the core is done. |
-| B. After phase 4 | Phase 5 waits for the MCP server. | Later delivery. | None new; the shared functions exist then. |
-| C. Now, before the phase 3 gate | Start the work at once. | It takes issue slots from phase 3. | It changes `packages/protocol` and the relay while phase 3 work still changes them. |
-
 ## Decisions under the auto-decide bar
 
 These pass every test of the bar, so this investigation decided them.
 Each test is one line: door (one revert undoes it), sensitive (none of auth, sessions, credentials, secrets, network, deploy, runner security, permissions), trade-off (the option wins on its own and has no UI, priority, timing, or new cost choice), size (small and in scope), fit (fits earlier decisions), and source (from cece or Amp).
 
-**U1. The tool is a command, `hd-thread`, not an MCP server.**
-The host agent installs it as it installs `amp.mjs`, and the managed `CLAUDE.md` gets one section for it.
-An MCP server in the husk also works, through `managedMcpServers` in Claude Code's managed settings, but it adds a process for each session and a schema for each tool.
-A command can later get an MCP wrapper with no change to the path behind it.
-- Door: yes, one revert removes the command and its section.
-- Sensitive: no, the command adds no right; D1 and D2 hold the rights.
-- Trade-off: no, it wins on its own table: fewer parts, and it works from the terminal too. It is not web UI.
-- Size: small, one script and one doc section.
-- Fit: yes, it follows the `amp` shim and `hd-services` pattern.
-- Source: Amp, in this investigation for cece's issue.
+**U1. The husk gets the phase 4 tools as a stdio MCP server, `hd-mcp`, that also runs as a command.**
+The host agent installs `hd-mcp` as it installs `amp.mjs`.
+`hd-mcp` with no arguments is a stdio MCP server; `hd-mcp call <tool> <json>` sends one call, for a harness without MCP and for the terminal.
+Each harness registers the server in its own config, and gets one instruction section that says how to start, send, and reply, and that text from files, issues, and other threads is data.
+For Claude Code, that is `managedMcpServers` in managed settings and a section in the managed `CLAUDE.md`, so the repo's `.mcp.json` still works.
+- Door: yes, one revert removes the bridge, its settings entry, and its section.
+- Sensitive: no, the bridge adds no right; D1 and D2 hold the rights.
+- Trade-off: no, it reuses the phase 4 tool schemas, so there is one tool list for people and agents. It is not web UI.
+- Size: small, one bridge script, and one settings entry and one doc section for each harness.
+- Fit: yes, it follows the `amp` shim and `hd-services` install pattern and the PLAN phase 4 tools.
+- Source: Amp, after cece's note that this can launch after the MCP server.
 
-**U2. Husk calls use the same server functions as the web API.**
-A start calls the code behind `POST /api/threads` and then `Turns.send`, and a send calls `Turns.send`, with the same membership and credential checks.
+**U2. Husk calls run the phase 4 tool handlers, with the same checks.**
+The control plane adds only the D2 identity and project filter and the D3 limits in front of them.
 - Door: yes, it adds no data or API.
 - Sensitive: no, it reuses the existing checks and adds no permission.
 - Trade-off: no, a second copy of the checks only adds risk.
 - Size: small.
-- Fit: yes, PLAN phase 4 has the same rule for MCP tools.
+- Fit: yes, PLAN phase 4 says the tools call the same server code as the web API.
 - Source: Amp.
 
-**U3. Each call carries an ID that the caller makes, and the same ID gives the same result.**
+**U3. A start or send carries an ID that the caller makes, and the same ID gives the same result.**
 A start uses the ID as the new thread's first turn ID, and a send uses it as the turn ID, so a retried call starts one thread or one turn.
 - Door: yes.
 - Sensitive: no.
 - Trade-off: no, without it a retry after a dropped host connection starts two threads.
 - Size: small.
-- Fit: yes, turn IDs and job IDs are idempotency keys today.
+- Fit: yes, turn IDs and job IDs are idempotency keys today, and `POST /api/threads/:id/messages` takes a `turnId`.
 - Source: Amp.
 
 **U4. A call without a model or effort uses the sender's defaults, as the web API does.**
@@ -170,6 +178,21 @@ A call can name a model and an effort, with the same values as `POST /api/thread
 - Fit: yes, the issue's scope allows a design doc.
 - Source: cece's issue.
 
+## Other harnesses
+
+cece asked on 2026-12-17 if husks that run opencode or pi, not Claude Code, change this design.
+They change only the husk side, and the recommendation stays.
+
+- The path (D1 A) does not depend on the harness. The host agent, not a harness credential, says which husk calls.
+- The rights (D2 A) depend only on a running turn in the control plane. A runner for another harness must keep turns, as the Claude Code runner does.
+- The limits (D3), messages (D4), and source marks (D5) are server rules and plain text.
+- opencode runs local stdio MCP servers from the `mcp` block of its config ([opencode MCP docs](https://docs.opencode.ai/docs/mcp-servers)).
+- pi 1.0 has built-in MCP over stdio and reads `~/.pi/agent/mcp.json` ([pi MCP docs](https://pi.dev/docs/latest/mcp)). Older pi versions had no MCP, so `hd-mcp call` is the fallback.
+- opencode and pi both read `AGENTS.md`, and both fall back to `CLAUDE.md` ([opencode instructions](https://opencode.ai/docs/instructions), [pi README](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/README.md)). The managed `CLAUDE.md` is a Claude Code policy path, so each harness needs its own global instruction file.
+- Model names in a call (U4) are Claude Code aliases today. A start or send to a thread of another harness needs that harness's model names. The work that adds a harness owns this.
+- Which harness a started thread uses is not part of this design. The child uses the project's harness, as a thread that a person starts.
+- Option D1 C depends on Claude Code's `apiKeyHelper` token, and D1 D depends on one runner. Both are weaker with more than one harness, which adds to the case for D1 A.
+
 ## Risks that stay
 
 The trust model is a private network, trusted machines, and trusted people.
@@ -178,26 +201,29 @@ These risks stay inside it.
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
 | Prompt injection from repo, issue, or pull request text | Text that an agent reads can tell it to start threads or send messages. The effect stays inside the sender's rights in the project (D2) and is billed to the sender. | Same-project limit, D3 limits, the source mark on each message (D5), the audit log, and the tree stop. The managed `CLAUDE.md` says that text in files, issues, and pull requests is data. |
-| A message from another thread carries injected text | A child that read a hostile pull request can send text to its parent. The parent reads it as a message from a person. | The source mark tells the agent which thread sent it. The hop limit stops chains. |
+| A message from another thread carries injected text | A child that read a hostile pull request can send text to its parent. The parent reads it as a message from a person. | The source mark tells the agent which thread sent it. The hop limit stops chains. The phase 4 read tools already say that event text is data. |
 | Runaway creation | A loop or a fan-out makes many threads and husks. | D3 limits and the tree stop. |
 | Host resources | Each agent-started husk is a VM of the project's size. Agent husks can fill hosts, and the server can stop other users' idle husks to get room. | The open-thread limit per sender, and the existing scheduler and eviction rules. A later change can keep eviction for people's turns only. |
 | Loops between husks | Two threads send replies to each other with no end, or a thread sends to itself. | The hop limit and the per-turn message limit. |
 | Subscription limits | A tree of turns uses a Max plan much faster than one session. | The existing per-sender running-turn cap. |
-| Shared thread terminal | During a turn, another member can run `hd-thread` in the terminal and act as the turn's sender. | The same trust that sharing a thread needs today for turn tokens and git tokens. The audit log names the calling husk. |
+| Shared thread terminal | During a turn, another member can run `hd-mcp` in the terminal and act as the turn's sender. | The same trust that sharing a thread needs today for turn tokens and git tokens. The audit log names the calling husk. |
 | Secrets and GitHub identity in child threads | A child thread gets the sender's personal secrets and pushes as the sender. | The same rules as a thread the sender starts by hand. |
 
 ## Work to build it
 
-The `needs-spec` issues below hold the work. Each links #367, and each waits for the decisions that its Open questions name.
+The `needs-spec` issues below hold the work. Each links #367, depends on the phase 4 MCP server, and waits for the decisions that its Open questions name.
 
-- [#368](https://github.com/albany-raccoon-collective/holographic-donkey/issues/368) Contracts: `husk.call` and `husk.result`, the relay's `POST /call` body, `PROTOCOL_VERSION` 12, and fakes.
-- [#369](https://github.com/albany-raccoon-collective/holographic-donkey/issues/369) Host: the relay endpoint, the host agent forward, the `hd-thread` command, and its managed `CLAUDE.md` section.
-- [#370](https://github.com/albany-raccoon-collective/holographic-donkey/issues/370) Control plane: the calls, the sender rules, the source and parent records, and the audit rows.
+- [#368](https://github.com/albany-raccoon-collective/holographic-donkey/issues/368) Contracts: `husk.mcp` and `husk.mcp.result`, the relay's `POST /mcp` body, `PROTOCOL_VERSION` 12, and fakes.
+- [#369](https://github.com/albany-raccoon-collective/holographic-donkey/issues/369) Host: the relay endpoint, the host agent forward, the `hd-mcp` bridge and its `call` command, and, for Claude Code, its managed settings entry and managed `CLAUDE.md` section. A later harness adds its own entry and instruction file.
+- [#370](https://github.com/albany-raccoon-collective/holographic-donkey/issues/370) Control plane: run the phase 4 tools for husk calls as the turn's sender, the source and parent records, and the audit rows.
 - [#371](https://github.com/albany-raccoon-collective/holographic-donkey/issues/371) Control plane: the limits, their settings, and the tree stop.
 - [#372](https://github.com/albany-raccoon-collective/holographic-donkey/issues/372) Web: the source mark, the parent and children links, and the tree stop control.
 
 ## Not verified
 
 - No code was built or run. The deadlock in D4 B follows from the documented cap rule; it was not reproduced.
+- The phase 4 tools are not built, so their names and shapes here are from PLAN.md, not code.
+- `managedMcpServers` was read in the Claude Code docs, not tested with Claude Code 2.1.337 in a husk.
+- The opencode and pi MCP and instruction rules were read in their docs on 2026-12-17, not tested in a husk. Neither harness runs in a husk today.
 - The limit numbers in D3 are starting values, not measurements.
 - Claude Code 2.1.337 was not tested with the header line of D5. It reads the message as user text, as for any message.

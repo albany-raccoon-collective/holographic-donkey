@@ -6,7 +6,7 @@ import {
   setSystemTime,
   test,
 } from "bun:test";
-import type { ApiTurn, Thread, User } from "../api.ts";
+import type { ApiTurn, Portal, Thread, User } from "../api.ts";
 import {
   button,
   type FakeFetch,
@@ -122,10 +122,11 @@ async function openThread(
   t = thread(),
   turns: ApiTurn[] = [],
   me: User = alice,
+  portals: Portal[] = [],
 ) {
   net.answer(`GET /api/threads/${t.id}/portals`, {
     status: 200,
-    body: { portals: [] },
+    body: { portals },
   });
   const page = await render(
     <ThreadView
@@ -343,6 +344,49 @@ describe("thread stream", () => {
       expect(sessionEnded).toBe(0);
     });
   }
+
+  test("hides Delete on a portal when the stream's report has a service on its port", async () => {
+    const onPort = (port: number): Portal => ({
+      port,
+      url: `https://thread-1-p${port}.local/`,
+      title: null,
+      createdBy: null,
+      createdAt: "2026-12-10T00:00:00Z",
+    });
+    const { page, socket } = await openThread(thread(), [], alice, [
+      onPort(5173),
+      onPort(4321),
+    ]);
+    const deletes = () =>
+      [...page.querySelectorAll("button")].map((b) =>
+        b.getAttribute("aria-label"),
+      );
+    // No report yet: both rows keep Delete.
+    expect(deletes()).toContain("Delete portal 5173");
+    expect(deletes()).toContain("Delete portal 4321");
+    await step(() =>
+      socket.send({
+        type: "services",
+        services: {
+          configError: null,
+          services: [
+            {
+              name: "web",
+              state: "ready",
+              port: 5173,
+              restarts: 0,
+              message: null,
+              since: "2026-12-12T15:04:05.000Z",
+              portal: { title: "App" },
+            },
+          ],
+          updatedAt: "2026-12-12T15:05:00.000Z",
+        },
+      }),
+    );
+    expect(deletes()).not.toContain("Delete portal 5173");
+    expect(deletes()).toContain("Delete portal 4321");
+  });
 
   test("shows the latest services report, and skips one that breaks the schema", async () => {
     const { page, socket } = await openThread();

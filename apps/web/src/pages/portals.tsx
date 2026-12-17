@@ -5,6 +5,7 @@ import {
   MAX_PORTALS,
   MIN_PORT,
   type Portal,
+  type ServicesView,
   type User,
 } from "../api.ts";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
@@ -26,15 +27,23 @@ function shortTitle(title: string) {
  * Every member can add and delete them. A link opens in a new tab, and the
  * new page gets no `window.opener` and no `Referer`, because the husk is
  * untrusted.
+ *
+ * A port that a service in the live services report declares with a `portal`
+ * entry has no Delete (#237): the server adds it again with the next report,
+ * so a delete would only seem to work. Every other row keeps Delete,
+ * including a service portal whose service has left `services.yaml`, and
+ * every row before the first report.
  */
 export function PortalsPanel({
   threadId,
   members,
   me,
+  services,
 }: {
   threadId: string;
   members: User[];
   me: User;
+  services: ServicesView | null;
 }) {
   const base = `/api/threads/${encodeURIComponent(threadId)}/portals`;
   const loaded = useLoad(() => api.get<{ portals: Portal[] }>(base), [base]);
@@ -42,6 +51,13 @@ export function PortalsPanel({
   const action = useAction();
   const portals = loaded.data?.portals ?? [];
   const full = portals.length >= MAX_PORTALS;
+  // Port to the name of the service that declares a portal on it.
+  const serviceOf = new Map<number, string>();
+  for (const service of services?.services ?? []) {
+    if (service.port !== null && service.portal !== null) {
+      serviceOf.set(service.port, service.name);
+    }
+  }
   const names = new Map(members.map((m) => [m.id, m.displayName]));
   const addedBy = (id: string | null) =>
     id === null
@@ -111,15 +127,23 @@ export function PortalsPanel({
                 {formatTime(portal.createdAt)}
               </div>
             </div>
-            <button
-              type="button"
-              className="danger small"
-              aria-label={`Delete portal ${portal.port}`}
-              disabled={action.busy}
-              onClick={() => remove(portal)}
-            >
-              Delete
-            </button>
+            {serviceOf.has(portal.port) ? (
+              <p className="muted small portal-service">
+                Comes from the service{" "}
+                <span className="mono">{serviceOf.get(portal.port)}</span>. It
+                comes back while the service declares a portal.
+              </p>
+            ) : (
+              <button
+                type="button"
+                className="danger small"
+                aria-label={`Delete portal ${portal.port}`}
+                disabled={action.busy}
+                onClick={() => remove(portal)}
+              >
+                Delete
+              </button>
+            )}
           </li>
         ))}
       </ul>

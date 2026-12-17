@@ -679,6 +679,14 @@ tr.total td {
   overflow-wrap: anywhere;
 }
 
+/* The note that takes the place of Delete on a live service portal. A service
+   name can have 32 characters and no spaces. */
+.portal-service {
+  flex: 0 1 14em;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 /* A title from a husk can have no spaces. */
 .portal-title {
   font-weight: 600;

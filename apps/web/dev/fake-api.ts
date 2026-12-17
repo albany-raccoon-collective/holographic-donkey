@@ -575,6 +575,14 @@ export function createFakeApi({
       createdBy: null,
       createdAt: iso(Date.now() - DAY),
     },
+    // A service portal whose service has left `services.yaml` (#237): the
+    // report has no service on 4321, so its row keeps Delete.
+    {
+      port: 4321,
+      title: "Retired preview",
+      createdBy: null,
+      createdAt: iso(Date.now() - 2 * DAY),
+    },
   ]);
   threads.set("thread-2", {
     id: "thread-2",

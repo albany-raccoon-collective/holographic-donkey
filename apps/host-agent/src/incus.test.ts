@@ -21,8 +21,10 @@ import {
   type Job,
   type JobResult,
   LineDecoder,
+  PORTAL_URL_PATH,
   STREAM_INITIAL_WINDOW,
   type StreamChannel,
+  THREAD_ID_PATH,
   type TokenRequest,
   type TokenResponse,
 } from "@holographic-donkey/protocol";
@@ -1419,6 +1421,9 @@ const SERVICES_YAML = `services:
       FROM_FILE: 'q"uo''te $HOME \\back slash'
 `;
 const FROM_FILE = `q"uo'te $HOME \\back slash`;
+// The husk's thread ID and portal URL pattern in env.response (#162).
+const SERVICE_THREAD_ID = "0f6e2b1c-1111-4222-8333-444455556666";
+const SERVICE_PORTAL_URL = `https://${SERVICE_THREAD_ID}-p{port}.local/`;
 // A dummy secret with quotes, $, a backslash, and spaces.
 const SERVICE_SECRET = `a'b "c" $HOME \${PATH} \\ d  e `;
 
@@ -1463,8 +1468,8 @@ test.skipIf(!enabled)(
       env: () => ({
         ok: true,
         entries: [{ name: "PROBE_SVC", value: SERVICE_SECRET }],
-        portalUrl: null,
-        threadId: null,
+        portalUrl: SERVICE_PORTAL_URL,
+        threadId: SERVICE_THREAD_ID,
       }),
     });
     const [hostEnd, cpEnd] = createTransportPair();
@@ -1488,7 +1493,12 @@ test.skipIf(!enabled)(
     };
     const root = (script: string) =>
       svcDriver.exec(id, ["bash", "-c", script], { user: "root" });
-    type Report = { name: string; state: string; message: string | null }[];
+    type Report = {
+      name: string;
+      state: string;
+      port: number | null;
+      message: string | null;
+    }[];
     const status = async (): Promise<Report> =>
       JSON.parse((await exec(["hd-services", "status", "--json"])).stdout)
         .services;
@@ -1551,6 +1561,20 @@ test.skipIf(!enabled)(
         SERVICE_SECRET,
       );
       expect((await root("cat /home/husk/svc-env")).stdout).toBe(FROM_FILE);
+
+      // The pattern file is root's, mode 0644, and `web` (portal: true)
+      // got PUBLIC_URL and AMP_THREAD_ID from it (#162).
+      expect(
+        (await root(`stat -c '%U:%G %a' ${PORTAL_URL_PATH} ${THREAD_ID_PATH}`))
+          .stdout,
+      ).toBe("root:root 644\nroot:root 644\n");
+      const webPort = (await status()).find((s) => s.name === "web")?.port;
+      const webEnv = await root(
+        "tr '\\0' '\\n' < /proc/$(pgrep -u husk -f http.server | head -1)/environ | grep -E '^(PUBLIC_URL|AMP_THREAD_ID)=' | sort",
+      );
+      expect(webEnv.stdout).toBe(
+        `AMP_THREAD_ID=${SERVICE_THREAD_ID}\nPUBLIC_URL=https://${SERVICE_THREAD_ID}-p${webPort}.local/\n`,
+      );
 
       // The managed CLAUDE.md is root's and only readable by husk.
       expect(

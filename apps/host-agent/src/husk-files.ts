@@ -2,7 +2,9 @@ import {
   type EnvEntry,
   formatEnvFile,
   HUSK_ENV_PATH,
+  PORTAL_URL_PATH,
   type Project,
+  THREAD_ID_PATH,
 } from "@holographic-donkey/protocol";
 import ampShim from "../../../husk/amp.mjs" with { type: "text" };
 import connectScript from "../../../husk/connect.mjs" with { type: "text" };
@@ -229,6 +231,58 @@ export async function writeEnvFile(
   );
   if (output.exitCode !== 0) {
     throw new Error(`writing ${HUSK_ENV_PATH} failed: ${outputError(output)}`);
+  }
+}
+
+// Replaces a file as root, mode 0644, in a root-owned 0755 folder, so husk
+// can read it but not change it. The text comes on stdin, goes to a new file
+// next to the target, and `mv -T` renames it over the target. With "remove"
+// as the second argument, it removes the file instead.
+const WRITE_ROOT_FILE_SCRIPT = `set -eu
+install -d -o root -g root -m 755 -- "$(dirname -- "$1")"
+if [ "$2" = remove ]; then rm -f -- "$1"; exit 0; fi
+tmp=$(mktemp "$1.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+chmod 644 "$tmp"
+mv -fT -- "$tmp" "$1"`;
+
+/**
+ * Writes the husk's portal URL pattern to `PORTAL_URL_PATH` and its thread ID
+ * to `THREAD_ID_PATH` (#162), as root, mode 0644, with one line each. It
+ * removes a file when its value is null, so an old value does not stay.
+ * `hd-services` reads both files.
+ */
+export async function writeHuskIdentity(
+  driver: HuskDriver,
+  huskId: string,
+  identity: { portalUrl: string | null; threadId: string | null },
+): Promise<void> {
+  for (const [path, value] of [
+    [PORTAL_URL_PATH, identity.portalUrl],
+    [THREAD_ID_PATH, identity.threadId],
+  ] as const) {
+    const output = await driver.exec(
+      huskId,
+      [
+        "bash",
+        "-c",
+        WRITE_ROOT_FILE_SCRIPT,
+        "bash",
+        path,
+        value === null ? "remove" : "write",
+      ],
+      {
+        user: "root",
+        stdin: value === null ? "" : `${value}\n`,
+        timeoutMs: ENV_FILE_TIMEOUT_MS,
+      },
+    );
+    if (output.exitCode !== 0) {
+      throw new Error(
+        `${value === null ? "removing" : "writing"} ${path} failed: ${outputError(output)}`,
+      );
+    }
   }
 }
 

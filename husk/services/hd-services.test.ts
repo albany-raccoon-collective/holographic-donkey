@@ -170,3 +170,120 @@ test("ensure restarts a running service only when its spec changed, and the unit
   expect(changed).toContain(`try-restart --no-block -- ${unit}`);
   expect(changed).toContain("daemon-reload");
 });
+
+test("with a portal URL pattern, services get PUBLIC_URL, AMP_THREAD_ID, and their publicURL references; without it, a referencing service is failed", async () => {
+  const threadId = "0f6e2b1c-1111-4222-8333-444455556666";
+  const pattern = `https://${threadId}-p{port}.local/`;
+  // Each service prints what it got, so the test runs its start script.
+  const print =
+    'printf "%s|" "${PUBLIC_URL-unset}" "${AMP_THREAD_ID-unset}" "${FRONTEND_URL-unset}"';
+  // `site` has a portal and a port that hd-services picks.
+  const site = spec({
+    name: "site",
+    port: null,
+    portal: { title: "site" },
+    command: print,
+    cwd: root,
+  });
+  const api = spec({
+    name: "api",
+    port: 20002,
+    command: print,
+    cwd: root,
+    env: { FRONTEND_URL: "x ${services.site.publicURL}api y" },
+    needsPublicUrl: ["site"],
+  });
+  const worker = spec({
+    name: "worker",
+    port: 20003,
+    command: print,
+    cwd: root,
+  });
+  const all = config(site, api, worker);
+  const stateDir = join(home, ".local/state/hd-services");
+  const run = (name: string) =>
+    Bun.spawnSync(["bash", join(stateDir, `hd-svc-${name}.sh`)], {
+      env: { HOME: home, PATH: process.env.PATH },
+    }).stdout.toString();
+  const unitText = (name: string) =>
+    readFileSync(
+      join(home, ".config/systemd/user", `hd-svc-${name}.service`),
+      "utf8",
+    );
+  const ensure = (identity: {
+    portalUrl: string | null;
+    threadId: string | null;
+  }) => apply({ names: [], restart: false, keepStopped: false }, all, identity);
+
+  expect(await ensure({ portalUrl: pattern, threadId })).toBeNull();
+  const sitePort = JSON.parse(
+    readFileSync(join(stateDir, "ports.json"), "utf8"),
+  ).site;
+  expect(sitePort).toBeGreaterThanOrEqual(20000);
+  const siteUrl = `https://${threadId}-p${sitePort}.local/`;
+  expect(run("site")).toBe(`${siteUrl}|${threadId}|unset|`);
+  expect(run("api")).toBe(`unset|${threadId}|x ${siteUrl}api y|`);
+  expect(run("worker")).toBe(`unset|${threadId}|unset|`);
+  const report = await new Monitor(
+    () => all,
+    () => new Map(),
+    () => ({ portalUrl: pattern, threadId }),
+  ).report();
+  expect(report.services.find((s) => s.name === "api")?.state).toBe("stopped");
+
+  // A new pattern changes the unit's hash, so ensure restarts the service.
+  const before = unitText("site");
+  writeFileSync(calls, "");
+  await ensure({ portalUrl: "https://other-p{port}.example.lan/", threadId });
+  expect(unitText("site")).not.toBe(before);
+  expect(readFileSync(calls, "utf8")).toContain(
+    "try-restart --no-block -- hd-svc-site.service hd-svc-api.service",
+  );
+  expect(run("site")).toBe(
+    `https://other-p${sitePort}.example.lan/|${threadId}|unset|`,
+  );
+
+  // Without the files: no PUBLIC_URL or AMP_THREAD_ID, and api is failed
+  // with no unit.
+  const none = { portalUrl: null, threadId: null };
+  expect(await ensure(none)).toBeNull();
+  expect(run("site")).toBe("unset|unset|unset|");
+  expect(() => unitText("api")).toThrow();
+  const failed = await new Monitor(
+    () => all,
+    () => new Map(),
+    () => none,
+  ).report();
+  expect(failed.services.find((s) => s.name === "api")).toMatchObject({
+    state: "failed",
+    message:
+      "env needs the public URL of site, but this husk has no portal URLs yet",
+  });
+});
+
+test("ensure of one service gives a port to the service that its env refers to, also when that service never ran", async () => {
+  const threadId = "0f6e2b1c-1111-4222-8333-444455556666";
+  const stateDir = join(home, ".local/state/hd-services");
+  rmSync(stateDir, { recursive: true, force: true });
+  const site = spec({ name: "site", port: null, portal: { title: "site" } });
+  const api = spec({
+    name: "api",
+    port: 20002,
+    env: { FRONTEND_URL: "${services.site.publicURL}api" },
+    needsPublicUrl: ["site"],
+  });
+  expect(
+    await apply(
+      { names: ["api"], restart: false, keepStopped: false },
+      config(site, api),
+      { portalUrl: `https://${threadId}-p{port}.local/`, threadId },
+    ),
+  ).toBeNull();
+  const sitePort = JSON.parse(
+    readFileSync(join(stateDir, "ports.json"), "utf8"),
+  ).site;
+  expect(sitePort).toBeGreaterThanOrEqual(20000);
+  expect(readFileSync(join(stateDir, "hd-svc-api.sh"), "utf8")).toContain(
+    `export FRONTEND_URL='https://${threadId}-p${sitePort}.local/api'`,
+  );
+});

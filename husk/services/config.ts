@@ -37,7 +37,7 @@ const SERVICE_KEYS = new Set([
 ]);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** `${services.<name>.publicURL}` in an `env` value. */
-const PUBLIC_URL_REF = /\$\{services\.([^.}]*)\.publicURL\}/g;
+export const PUBLIC_URL_REF = /\$\{services\.([^.}]*)\.publicURL\}/g;
 
 export interface ServiceSpec {
   name: string;

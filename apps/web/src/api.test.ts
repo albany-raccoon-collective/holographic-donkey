@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { createFakeApi, FAKE_PASSWORD } from "../dev/fake-api.ts";
+import {
+  createFakeApi,
+  FAKE_PASSWORD,
+  type StreamData,
+} from "../dev/fake-api.ts";
 import {
   type AnthropicCredential,
   Api,
@@ -258,6 +262,92 @@ describe("fake API portals (#78 D7)", () => {
     expect(await ports(api, "/api/threads/thread-1/portals")).toEqual([
       5173, 6006, 8080, 20417,
     ]);
+  });
+});
+
+describe("fake API services report (#79)", () => {
+  type Report = { configError: string | null; services: { name: string }[] };
+  type Reply = { services: (Report & { updatedAt: string }) | null };
+  const outcome = (request: Promise<unknown>) =>
+    request.then(
+      () => null,
+      (error: ApiError) => `${error.status} ${error.code}`,
+    );
+  const path = (id: string) => `/api/threads/${id}/services`;
+
+  test("the GET route answers each thread's last report, or null before the first", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const names = async (id: string) =>
+      (await api.get<Reply>(path(id))).services?.services.map((s) => s.name);
+    expect((await names("thread-1"))?.slice(0, 5)).toEqual([
+      "web",
+      "api",
+      "worker",
+      "docs",
+      "db-admin",
+    ]);
+    // A paused husk keeps its report.
+    expect(await names("thread-3")).toEqual([
+      "web",
+      "api",
+      "worker",
+      "docs",
+      "db-admin",
+    ]);
+    const broken = await api.get<Reply>(path("thread-5"));
+    expect(broken.services?.configError).toContain(".amp/services.yaml");
+    expect(broken.services?.services).toEqual([]);
+    expect(await names("thread-6")).toEqual([]);
+    expect((await api.get<Reply>(path("thread-6"))).services?.configError).toBe(
+      null,
+    );
+    expect((await api.get<Reply>(path("thread-2"))).services).toBeNull();
+    // `updatedAt` is a timestamp.
+    const { services } = await api.get<Reply>(path("thread-1"));
+    expect(new Date(services?.updatedAt ?? "").toISOString()).toBe(
+      services?.updatedAt ?? "",
+    );
+  });
+
+  test("answers 404 to a user who is not a member", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    expect(await outcome(api.get(path("thread-2")))).toBe("404 not-found");
+    expect((await api.get<Reply>(path("thread-6"))).services?.services).toEqual(
+      [],
+    );
+  });
+
+  test("the stream sends the report as its last frame on open, and null when there is none", async () => {
+    const { fake } = setup();
+    const lastFrame = (threadId: string) => {
+      const frames: unknown[] = [];
+      const data: StreamData = {
+        threadId,
+        userId: "user-alice",
+        sid: "sid",
+        // Past every stored event, so only the report frame is left.
+        afterSeq: Number.MAX_SAFE_INTEGER,
+        terminal: null,
+      };
+      fake.websocket.open?.({
+        data,
+        send: (text: string) => frames.push(JSON.parse(text)),
+      } as never);
+      return frames;
+    };
+    const [web] = lastFrame("thread-1") as {
+      type: string;
+      services: Report & { updatedAt: string };
+    }[];
+    expect(web?.type).toBe("services");
+    expect(web?.services.services[0]?.name).toBe("web");
+    expect(typeof web?.services.updatedAt).toBe("string");
+    expect(lastFrame("thread-2")).toEqual([
+      { type: "services", services: null },
+    ]);
+    expect(lastFrame("thread-5")).toHaveLength(1);
   });
 });
 

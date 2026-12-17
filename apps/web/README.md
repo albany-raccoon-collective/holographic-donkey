@@ -53,6 +53,7 @@ Alice's default effort is High, and Bob and Carol have none, so their effort men
 
 The Services panel (#79) shows the husk's services report from the stream.
 "Codeword notes" has one service in each state, "Speed up the tests" has a `.amp/services.yaml` with an error, and "Bob's long refactor" has no services.
+"Tidy the README" has a paused husk that kept its last report, so its panel starts with "The husk is not running. This is the last report."
 The other threads have no report yet, so they show no panel.
 On "Codeword notes", the Portals panel (#230) has two portals that services added, one with a title of almost 200 characters, and two that members added.
 

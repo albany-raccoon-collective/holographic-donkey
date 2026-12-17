@@ -8,9 +8,12 @@ import { ServicesPanel } from "./ServicesPanel.tsx";
 
 const updatedAt = "2026-12-12T15:05:00.000Z";
 
-function render(report: ServicesReport) {
+function render(report: ServicesReport, huskRunning = true) {
   const markup = renderToStaticMarkup(
-    <ServicesPanel services={{ ...report, updatedAt }} />,
+    <ServicesPanel
+      report={{ ...report, updatedAt }}
+      huskRunning={huskRunning}
+    />,
   );
   // One string per service row, by name.
   const rows = new Map(
@@ -24,7 +27,9 @@ function render(report: ServicesReport) {
 
 describe("ServicesPanel", () => {
   test("shows nothing before the first report", () => {
-    expect(renderToStaticMarkup(<ServicesPanel services={null} />)).toBe("");
+    expect(
+      renderToStaticMarkup(<ServicesPanel report={null} huskRunning />),
+    ).toBe("");
   });
 
   test("shows each service's state, port, restarts, and message", () => {
@@ -69,9 +74,18 @@ describe("ServicesPanel", () => {
       "0",
       "GET /healthz returned 503 three times in a row.",
     ]);
-    // Each state has its own class, so each has its own color.
-    for (const state of ["ready", "starting", "failed", "stopped", "unhealthy"])
-      expect(markup).toContain(`service-state service-${state}`);
+    // Each state has its own color class.
+    for (const [state, tone] of [
+      ["Ready", "ok"],
+      ["Starting", "accent"],
+      ["Failed", "bad"],
+      ["Stopped", "muted"],
+      ["Unhealthy", "warn"],
+    ])
+      expect(markup).toContain(
+        `<span class="service-state tone-${tone}">${state}</span>`,
+      );
+    expect(markup).not.toContain("The husk is not running");
     expect(markup).not.toContain('role="alert"');
     expect(markup).not.toContain("has no services");
   });
@@ -110,6 +124,20 @@ describe("ServicesPanel", () => {
     });
     expect(markup).toContain("bad YAML");
     expect([...rows.keys()]).toEqual(["web"]);
+  });
+
+  test("marks the report as the last one when the husk is not running", () => {
+    const { markup, rows } = render(servicesReportExamples.everyState, false);
+    expect(markup).toContain(
+      '<p class="notice" role="note">The husk is not running. This is the last report.</p>',
+    );
+    // The report and its time stay.
+    expect(rows.size).toBe(5);
+    expect(markup).toContain("Updated ");
+    // The note comes before the table.
+    expect(markup.indexOf("not running")).toBeLessThan(
+      markup.indexOf("<table"),
+    );
   });
 
   test("says when the repo has no services", () => {

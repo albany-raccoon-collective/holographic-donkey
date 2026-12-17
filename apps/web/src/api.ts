@@ -6,7 +6,7 @@ import {
   type ModelChoice,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
-  type ServiceStatus,
+  type ServicesReport,
 } from "@holographic-donkey/protocol";
 import type {
   PublicKeyCredentialCreationOptionsJSON,
@@ -235,11 +235,7 @@ export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
  * The latest services report of a thread's husk (#79 D8). Every string in it
  * comes from the husk, which is untrusted.
  */
-export type ServicesView = {
-  configError: string | null;
-  services: ServiceStatus[];
-  updatedAt: string;
-};
+export type ServicesView = ServicesReport & { updatedAt: string };
 
 /** One text frame on the thread stream WebSocket. */
 export type StreamFrame =

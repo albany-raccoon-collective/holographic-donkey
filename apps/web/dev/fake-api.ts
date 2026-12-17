@@ -610,11 +610,14 @@ export function createFakeApi({
       events: [],
       ...rest,
     });
-  seedThread("thread-3", "Tidy the README", 40 * MIN, {
-    state: "paused",
-    lastUsedAt: Date.now() - 40 * MIN,
-    restored: null,
-  });
+  // A paused husk keeps its last services report, which the panel marks.
+  seedThread(
+    "thread-3",
+    "Tidy the README",
+    40 * MIN,
+    { state: "paused", lastUsedAt: Date.now() - 40 * MIN, restored: null },
+    { services: servicesView(servicesReportExamples.everyState) },
+  );
   seedThread("thread-4", "Try a Bun upgrade", 5 * DAY, {
     state: "stopped",
     lastUsedAt: Date.now() - 5 * DAY - 2 * 60 * MIN,

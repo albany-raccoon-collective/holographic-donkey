@@ -14,6 +14,8 @@ It also spawns the husk with test secrets and checks that `/home/husk/.env` is `
 
 It runs `build-template` jobs for this repo: it checks the template's limits, that a husk from it has the Bun that `.agents/setup` installs, that the recorded `PATH` file is root's and `husk` cannot change it, and that a stand-in for Claude Code started by the runner finds `bun` by name in a non-interactive shell (#226) and gets `running` from `systemctl --user is-system-running` in `sh` (#265), that a second build at another commit replaces the first, that `templates.prune` of a deleted project deletes that project's template while a spawn copies it, and the spawn succeeds, and that a spawn from a template of another base VM fails with `no-template`.
 The stand-in also checks that its `PATH` is the recorded file and that the runner logged no fallback `PATH`, and the test checks that the build's write script replaces a file, a folder, or a link at the recorded `PATH` file with a `root:root 644` file (#238).
+The planted file starts as `husk:husk 600`, so the check shows that the script sets the owner and the mode.
+It also plants a link at `agent-path.new` to a file in husk's home, and checks that the target does not change and that `agent-path` ends as a regular file.
 It keeps at most three VMs.
 
 ## Stop and restore

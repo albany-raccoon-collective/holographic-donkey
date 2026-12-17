@@ -1,6 +1,6 @@
 # Husks that coordinate: husk-to-husk messages and husks that start husks
 
-Dec 17, 2026 · investigation for [#367](https://github.com/albany-raccoon-collective/holographic-donkey/issues/367) · status: **decided** by cece on 2026-12-17, except D3 Q2 (the other limits), which waits for cece
+Dec 17, 2026 · investigation for [#367](https://github.com/albany-raccoon-collective/holographic-donkey/issues/367) · status: **decided** by cece on 2026-12-17, including D3 Q2
 
 ## Decided plan
 
@@ -9,7 +9,7 @@ The husk reaches the tools through its token relay, not over the network: a smal
 The control plane runs the phase 4 tool code as the sender of the husk's running turn, with that user's web UI rights, only while that turn runs, on every thread that the sender can reach, also shared threads in projects of other owners (D2 D).
 A child sends its report back as a message, which starts a new turn on the parent; no turn blocks to wait for another thread.
 The parent and child links are for cleanup and display only: no stop or archive goes from a parent to its children, and every husk can find and message every other thread that the sender can reach. The server tracks depth but does not cap it (D3).
-The other limits from D3 A wait for cece's answer to D3 Q2.
+Five other limits from D3 A stay as server settings (D3 Q2).
 
 Confidence: **medium**.
 The code paths and network rules below were read on `main` at `9637dae`.
@@ -74,7 +74,7 @@ sequenceDiagram
 Each of these fails the auto-decide bar, so each has a decision brief in the `decision-briefs` folder, titled `#367 <subject>`.
 cece decided all six on 2026-12-17.
 Each section starts with the decision. The tables keep the options and the recommendation that cece saw.
-One question is still open: D3 Q2, which of the other D3 A limits stay.
+cece also decided D3 Q2: the five other D3 A limits stay.
 
 ### D6: When to build it
 
@@ -122,7 +122,13 @@ Risk accepted: text from one repo can start work in another repo of the sender, 
 - No stop, pause, or archive goes from a parent to its children. There is no tree stop.
 - Every thread can find and message every other thread that the sender can reach, in or out of its tree.
 - The server tracks depth, the distance from a thread to its farthest ancestor, and shows it. Depth has no cap.
-- **Open, D3 Q2:** which of the other A limits stay: starts per turn, open agent threads per sender, messages per turn, hop count, and the call rate limit for each husk and each sender. Until cece answers, the design has only the existing cap on running turns.
+- **Decided, D3 Q2:** all five other A limits stay, as server settings with these start values:
+  - at most 5 starts in one turn;
+  - at most 8 agent-started threads of each sender with a husk that is not stopped or deleted;
+  - at most 20 agent messages in one turn;
+  - a hop count of at most 20;
+  - at most 60 husk calls a minute for each husk, and 120 a minute for each sender.
+  None of them limits which threads can talk to each other.
 
 | Option | What changes | Cost | Risk left |
 | --- | --- | --- | --- |
@@ -170,7 +176,7 @@ So `hd-mcp` is the only harness-specific part that #367 adds to the husk, and if
 - Source: Amp, after cece's note that this can launch after the MCP server.
 
 **U2. Husk calls run the phase 4 tool handlers, with the same checks.**
-The control plane adds only the D2 identity and the D3 limits that Q2 keeps in front of them.
+The control plane adds only the D2 identity and the D3 limits in front of them.
 - Door: yes, it adds no data or API.
 - Sensitive: no, it reuses the existing checks and adds no permission.
 - Trade-off: no, a second copy of the checks only adds risk.
@@ -241,11 +247,11 @@ These risks stay inside it.
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
-| Prompt injection from repo, issue, or pull request text | Text that an agent reads can tell it to start threads or send messages. The effect reaches every thread that the sender can reach, also shared threads in projects of other owners (D2 D) and is billed to the sender. | The source mark on each message (D5), the audit log, and the D3 limits that Q2 keeps. There is no project filter and no tree stop. The managed `CLAUDE.md` says that text in files, issues, and pull requests is data. |
-| A message from another thread carries injected text | A child that read a hostile pull request can send text to its parent. The parent reads it as a message from a person. | The source mark tells the agent which thread sent it. A hop limit stops chains only if Q2 keeps it. The phase 4 read tools already say that event text is data. |
-| Runaway creation | A loop or a fan-out makes many threads and husks. | The existing running-turn cap, depth shown in the web UI, and the D3 limits that Q2 keeps. No tree stop: a person stops each thread. |
-| Host resources | Each agent-started husk is a VM of the project's size. Agent husks can fill hosts, and the server can stop other users' idle husks to get room. | The open-thread limit per sender if Q2 keeps it, and the existing scheduler and eviction rules. A later change can keep eviction for people's turns only. |
-| Loops between husks | Two threads send replies to each other with no end, or a thread sends to itself. | The hop limit and the per-turn message limit, if Q2 keeps them. Otherwise only the running-turn cap slows a loop. |
+| Prompt injection from repo, issue, or pull request text | Text that an agent reads can tell it to start threads or send messages. The effect reaches every thread that the sender can reach, also shared threads in projects of other owners (D2 D) and is billed to the sender. | The source mark on each message (D5), the audit log, and the D3 limits. There is no project filter and no tree stop. The managed `CLAUDE.md` says that text in files, issues, and pull requests is data. |
+| A message from another thread carries injected text | A child that read a hostile pull request can send text to its parent. The parent reads it as a message from a person. | The source mark tells the agent which thread sent it. The hop limit stops chains. The phase 4 read tools already say that event text is data. |
+| Runaway creation | A loop or a fan-out makes many threads and husks. | The existing running-turn cap, depth shown in the web UI, the starts and open-thread limits, and the call rate limit. No tree stop: a person stops each thread. |
+| Host resources | Each agent-started husk is a VM of the project's size. Agent husks can fill hosts, and the server can stop other users' idle husks to get room. | The open-thread limit per sender, and the existing scheduler and eviction rules. A later change can keep eviction for people's turns only. |
+| Loops between husks | Two threads send replies to each other with no end, or a thread sends to itself. | The hop limit and the per-turn message limit. |
 | Subscription limits | A tree of turns uses a Max plan much faster than one session. | The existing per-sender running-turn cap. |
 | Shared thread terminal | During a turn, another member can run `hd-mcp` in the terminal and act as the turn's sender. During a turn, the terminal or any `husk` process acts as the sender on every thread that the sender can reach, also shared threads in projects of other owners: it can read, send to, and cancel turns there, also on threads that the member is not in. This is wider than the access that sharing a thread gives today. | The audit log names the calling husk. Share a thread only with people you trust with all of your threads. A later change can limit reads and sends to threads where every member of the calling thread is a member. |
 | Secrets and GitHub identity in child threads | A child thread gets the sender's personal secrets and pushes as the sender. | The same rules as a thread the sender starts by hand. |
@@ -257,7 +263,7 @@ The `needs-spec` issues below hold the work. Each links #367, depends on the pha
 - [#368](https://github.com/albany-raccoon-collective/holographic-donkey/issues/368) Contracts: `husk.mcp` and `husk.mcp.result`, the relay's `POST /mcp` body, `PROTOCOL_VERSION` 12, and fakes.
 - [#369](https://github.com/albany-raccoon-collective/holographic-donkey/issues/369) Host: the relay endpoint, the host agent forward, the `hd-mcp` bridge and its `call` command, and, for Claude Code, its managed settings entry and managed `CLAUDE.md` section. A later harness adds its own entry and instruction file.
 - [#370](https://github.com/albany-raccoon-collective/holographic-donkey/issues/370) Control plane: run the phase 4 tools for husk calls as the turn's sender, the source and parent records, and the audit rows.
-- [#371](https://github.com/albany-raccoon-collective/holographic-donkey/issues/371) Control plane: depth tracking, and the limits that D3 Q2 keeps, with their settings.
+- [#371](https://github.com/albany-raccoon-collective/holographic-donkey/issues/371) Control plane: depth tracking, and the five D3 limits with their settings.
 - [#372](https://github.com/albany-raccoon-collective/holographic-donkey/issues/372) Web: the source mark, the parent and children links, and the depth.
 
 ## Not verified

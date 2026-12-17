@@ -15,7 +15,7 @@ Confidence: **medium**.
 The code paths and network rules below were read on `main` at `9637dae`.
 Nothing was built or measured: this is a design, and the issue's scope excludes implementation.
 The phase 4 tools are planned in PLAN.md and not built yet, so their final shape can change details here.
-cece chose [#374](https://github.com/albany-raccoon-collective/holographic-donkey/issues/374) A on 2026-12-17: the harness stays in the husk. That keeps D1 A, and D2 to D6 do not depend on it. #374 has one open question: whether to check that choice again before #369 starts and before a second harness is added.
+cece chose [#374](https://github.com/albany-raccoon-collective/holographic-donkey/issues/374) A on 2026-12-17: the harness stays in the husk. That keeps D1 A, and D2 to D6 do not depend on it. cece also decided that this choice gets no new check before #369 or before a second harness. #374 is closed.
 
 ## Why this matters now
 

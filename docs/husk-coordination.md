@@ -44,7 +44,7 @@ Each fact was read in the file named.
 - To make room for a new husk, the server can stop or delete another user's idle husk (API.md, line 110).
 - Personal secrets go to the husks of threads that the user created (API.md, line 226).
 - cece chose #374 A: the harness stays in the husk. #374 found that a later move of the harness to the control plane removes the `hd-mcp` bridge and the relay's `POST /mcp`, but keeps the control plane part (#370) and D2 to D5 ([#374 decision](https://github.com/albany-raccoon-collective/holographic-donkey/issues/374#issuecomment-7791243265)).
-- Claude Code writes an MCP result over 25,000 tokens or 50,000 characters to a file under `~/.claude/projects/` on the machine where it runs ([Claude Code MCP docs](https://code.claude.com/docs/en/mcp), found in #374). In a husk, that is `/home/husk`, which every `husk` process and the terminal can read.
+- Claude Code writes an MCP result over 25,000 tokens or 50,000 characters to a file under `~/.claude/projects/` on the machine where it runs ([Claude Code MCP docs](https://code.claude.com/docs/en/mcp), found in the [#374 brief](https://ampcode.com/artifacts/decision-briefs/374-where-the-harness-runs-48b60f00-14ea-4b5f-9023-1719b8d1c9e0)). In a husk, that is `/home/husk`, which every `husk` process and the terminal can read.
 - `PROTOCOL_VERSION` is 11, and the control plane accepts only a host agent with the same version ([`packages/protocol/src/versioning.ts`](../packages/protocol/src/versioning.ts)).
 - Phase 4 (PLAN.md) plans MCP tools to list projects and threads, read a thread's events and status, start a thread, send a message, and cancel a turn. They "call the same server code as the web API". `/mcp` is on the web listener and takes only a personal MCP token. No phase 4 issue exists yet, and the phase 3 epics #77 to #81 are still open.
 - Claude Code can load an MCP server from managed settings (`managedMcpServers`) or from `--mcp-config`, next to the repo's `.mcp.json` ([Claude Code MCP docs](https://code.claude.com/docs/en/mcp)).
@@ -196,17 +196,6 @@ A call can name a model and an effort, with the same values as `POST /api/thread
 - Fit: yes, it is the web API rule.
 - Source: Amp.
 
-**U6. Each husk call result stays at or under 20,000 characters, and a larger read returns a page with `nextAfterSeq`.**
-Claude Code writes a larger MCP result to a file in the husk's home (#374 finding), where it stays after the turn and where the terminal can read it.
-Claude Code spills a result over 25,000 tokens or over 50,000 characters. A token holds at least one character, so 20,000 characters stay under both limits, also for dense text such as base64 or CJK. Claude Code then keeps the result in its context and writes no file.
-The phase 4 read tools already page by sequence number, so the agent reads the rest with the next call.
-- Door: yes, one revert removes the cap.
-- Sensitive: no. It adds no right, and it keeps less data on the husk's disk.
-- Trade-off: no. It only changes the size of one tool page, which an agent sees and a person does not.
-- Size: small, one check in the `husk.mcp` handler.
-- Fit: yes, the phase 4 read tools page by sequence number.
-- Source: Amp, from the #374 finding.
-
 **U5. The plan is this document, with a short pointer in PLAN.md.**
 - Door: yes, docs only.
 - Sensitive: no.
@@ -214,6 +203,19 @@ The phase 4 read tools already page by sequence number, so the agent reads the r
 - Size: small.
 - Fit: yes, the issue's scope allows a design doc.
 - Source: cece's issue.
+
+**U6. Each husk call result stays at or under 20,000 characters, and a larger read returns a page with `nextAfterSeq`.**
+Claude Code writes a larger MCP result to a file in the husk's home (#374 finding), where it stays after the turn and where the terminal can read it.
+Claude Code spills a result over 25,000 tokens or over 50,000 characters. A token holds at least one character, so 20,000 characters stay under both limits, also for dense text such as base64 or CJK. Claude Code then keeps the result in its context and writes no file.
+A result with an image always goes to a file, so husk call results carry text only.
+One event that is larger than the cap comes back cut to the cap, with a mark that says it was cut; #370 gives the exact rule.
+The phase 4 read tools already page by sequence number, so the agent reads the rest with the next call.
+- Door: yes, one revert removes the cap.
+- Sensitive: no. It adds no right, and it keeps less data on the husk's disk.
+- Trade-off: no. It only changes the size of one tool page, which an agent sees and a person does not.
+- Size: small, one check in the `husk.mcp` handler.
+- Fit: yes, the phase 4 read tools page by sequence number.
+- Source: Amp, from the #374 finding.
 
 ## Other harnesses
 
@@ -227,7 +229,7 @@ They change only the husk side, and the decided plan stays. #374 checked this ag
 - pi 1.0 has built-in MCP over stdio and reads `~/.pi/agent/mcp.json` ([pi MCP docs](https://pi.dev/docs/latest/mcp)). Older pi versions had no MCP, so `hd-mcp call` is the fallback.
 - opencode and pi both read `AGENTS.md`, and both fall back to `CLAUDE.md` ([opencode instructions](https://opencode.ai/docs/instructions), [pi README](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/README.md)). The managed `CLAUDE.md` is a Claude Code policy path, so each harness needs its own global instruction file.
 - Model names in a call (U4) are Claude Code aliases today. A start or send to a thread of another harness needs that harness's model names. The work that adds a harness owns this.
-- Before a second harness runs in a husk at all, HD needs four things that #367 does not add (#374): an adapter that converts the harness's events to one HD event schema, because the web UI reads Claude Code stream-json; model and effort names for each harness; a session and resume model that fits each harness; and model proxy work for vendors other than Anthropic. The work that adds a harness owns these.
+- Before a second harness runs in a husk at all, HD needs four things that #367 does not add ([#374 brief](https://ampcode.com/artifacts/decision-briefs/374-where-the-harness-runs-48b60f00-14ea-4b5f-9023-1719b8d1c9e0)): an adapter that converts the harness's events to one HD event schema, because the web UI reads Claude Code stream-json; model and effort names for each harness; a session and resume model that fits each harness; and model proxy work for vendors other than Anthropic. The work that adds a harness owns these.
 - The 20,000-character result cap (U6) also keeps opencode and pi from writing large results to disk, if they have a similar spill rule.
 - Which harness a started thread uses is not part of this design. The child uses the project's harness, as a thread that a person starts.
 - Option D1 C depends on Claude Code's `apiKeyHelper` token, and D1 D depends on one runner. Both are weaker with more than one harness, which adds to the case for D1 A.

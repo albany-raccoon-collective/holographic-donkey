@@ -3,7 +3,7 @@
 # both use. Source it; it does not run on its own.
 
 # The Zabbly signing key for the Incus packages. add_zabbly_repo stops if the
-# downloaded key has another fingerprint.
+# downloaded file has another key, or more than one key.
 ZABBLY_FINGERPRINT=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
 
 # A file from deploy/ with each @NAME@ replaced by the value of $NAME.
@@ -138,14 +138,24 @@ add_zabbly_repo() {
   apt-get update -q
   apt-get install -yq curl ca-certificates gnupg
   local key fpr
+  local -a fprs
   key=$(mktemp)
   curl -fsSL https://pkgs.zabbly.com/key.asc -o "$key"
-  fpr=$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '!f && $1 == "fpr" { print $10; f = 1 }') || fpr=
-  if [[ -z $fpr ]]; then
+  # apt trusts each key in the file, so the file must hold only the Zabbly key.
+  # Each pub record starts a key; the fpr record after it is the key's
+  # fingerprint. The fpr records of its subkeys follow sub records.
+  mapfile -t fprs < <(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "pub" { p = 1 } $1 == "fpr" && p { print $10; p = 0 }')
+  if ((${#fprs[@]} == 0)); then
     rm -f "$key"
     echo "The Zabbly key from https://pkgs.zabbly.com/key.asc is not a valid key. Stopped." >&2
     exit 1
   fi
+  if ((${#fprs[@]} > 1)); then
+    rm -f "$key"
+    echo "The file https://pkgs.zabbly.com/key.asc has ${#fprs[@]} keys, not only the Zabbly key. Stopped." >&2
+    exit 1
+  fi
+  fpr=${fprs[0]}
   if [[ $fpr != "$ZABBLY_FINGERPRINT" ]]; then
     rm -f "$key"
     echo "The Zabbly key has the fingerprint $fpr, not $ZABBLY_FINGERPRINT. Stopped." >&2

@@ -206,6 +206,15 @@ test("a stopped husk's report is forgotten, as the host agent forgets it", async
   stream.ws.close();
 });
 
+test("a report sent during the wake of a stopped husk is kept", async () => {
+  const { host1 } = await setup();
+  // The host agent starts the services watcher before the wake job
+  // returns, so the report comes while the row still says stopped.
+  await h.db.query("UPDATE husks SET state = 'stopped' WHERE id = $1", [HUSK]);
+  host1.agent.reportServices(HUSK, servicesReportExamples.everyState);
+  await until(() => h.app.services.huskServices.latest(HUSK) !== undefined);
+});
+
 test("a deleted husk's report is forgotten", async () => {
   const { alice, host1, threadId } = await setup();
   host1.agent.reportServices(HUSK, servicesReportExamples.everyState);

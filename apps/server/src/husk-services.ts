@@ -42,22 +42,22 @@ export class HuskServices {
     if (!husk) return;
     const token = Symbol(huskId);
     this.pending.set(huskId, token);
-    let current: { id: string; state: string } | undefined;
+    let current: { id: string } | undefined;
     // A `forget` during the read removes the token: the husk stopped or
     // is gone. A later report replaces it. A read that throws removes it.
-    // A stop before the token was set shows in the husk's state.
+    // A stop cannot come before the token: the hub handles one host's
+    // frames one at a time, so this report is handled before that host's
+    // stop `job.result`, and the host sends no report after the stop.
     let live = false;
     try {
-      current = await one<{ id: string; state: string }>(
-        this.deps.db,
-        `SELECT id, state FROM husks WHERE id = (${currentHuskId("$1")})`,
-        [husk.thread_id],
-      );
+      current = await one<{ id: string }>(this.deps.db, currentHuskId("$1"), [
+        husk.thread_id,
+      ]);
     } finally {
       live = this.pending.get(huskId) === token;
       if (live) this.pending.delete(huskId);
     }
-    if (!live || current?.id !== huskId || current.state === "stopped") return;
+    if (!live || current?.id !== huskId) return;
     const view: ServicesView = {
       configError: message.configError,
       services: message.services,

@@ -295,6 +295,7 @@ export async function startServer(
     webDistDir?: string;
     autoUpdateStatusFile?: string;
     lifecycle?: Partial<LifecycleSettings>;
+    portalDomain?: string;
   } = {},
   kept?: Kept,
 ): Promise<Harness> {
@@ -317,7 +318,7 @@ export async function startServer(
   };
   const config: Config = {
     webOrigin: WEB_ORIGIN,
-    portalDomain: "husks.example-portals.lan",
+    portalDomain: options.portalDomain ?? "husks.example-portals.lan",
     webListen: { hostname: "127.0.0.1", port: 0 },
     huskListen: { hostname: "127.0.0.1", port: 0 },
     portalListen: { hostname: "127.0.0.1", port: 0 },

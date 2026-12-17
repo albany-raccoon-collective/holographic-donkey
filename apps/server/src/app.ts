@@ -209,6 +209,7 @@ export function createApp(deps: AppDeps): App {
     huskServices,
     now,
   });
+  secrets.portalPattern = (threadId) => portals.urlPattern(threadId);
   huskServices.onReport = (threadId, reported) =>
     portals.registerServices(threadId, reported);
   const terminals = new Terminals({

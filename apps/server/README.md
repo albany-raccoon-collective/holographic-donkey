@@ -35,6 +35,8 @@ Each husk has at most 32 open portal channels; an idle channel closes after 30 s
 `/portal-names` lists one registered name on each line, for the service that announces them with Avahi.
 API.md has the login rules.
 A service with a `portal` entry in the husk's services report registers its port by itself (#161), and when nothing answers on a port, the page shows the health of the service on that port.
+`env.response` gives a husk its thread ID and its portal URL pattern, `https://<thread id>-p{port}.<PORTAL_DOMAIN>/`, from the same rule as the portal links (#162).
+The pattern is null when the last label of `PORTAL_DOMAIN` is `invalid` (portals off), and for a domain that does not give a canonical URL, such as a Unicode domain; the server then logs `no portal URL pattern for husks`.
 
 The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the husk listener.
 Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-proxy`.

@@ -312,7 +312,6 @@ function zabblyKey(...files: string[]) {
       .map((f) => readFileSync(join(import.meta.dir, "testdata", f), "utf8"))
       .join(""),
   );
-  mkdirSync(join(dir, "gnupg"), { mode: 0o700 });
   return bash(
     `. ${join(import.meta.dir, "lib.sh")}
 apt-get() { :; }
@@ -321,7 +320,7 @@ install() {
   if [[ $1 == -m ]]; then cp "$3" ${dir}/trusted.asc; exit 0; fi
 }
 add_zabbly_repo`,
-    { GNUPGHOME: join(dir, "gnupg") },
+    { GNUPGHOME: mkdtempSync(join(dir, "gnupg-")) },
   );
 }
 
@@ -335,16 +334,19 @@ test("add_zabbly_repo trusts the real Zabbly key", () => {
   );
 });
 
+// other-secret-stub.asc is a test-only key from `gpg -a --export-secret-subkeys`:
+// a gnu-dummy stub without secret material. gpg lists it as sec, not pub, and
+// apt 3 (sqv) trusts it.
 test("add_zabbly_repo stops if the file has the Zabbly key and a second key", () => {
   for (const files of [
     ["zabbly-key.asc", "other-key.asc"],
     ["other-key.asc", "zabbly-key.asc"],
+    ["zabbly-key.asc", "other-secret-stub.asc"],
   ]) {
     const r = zabblyKey(...files);
     expect(r.out).toContain("key.asc has 2 keys, not only the Zabbly key");
     expect(r.code).toBe(1);
     expect(existsSync(trusted())).toBe(false);
-    rmSync(join(dir, "gnupg"), { recursive: true });
   }
 });
 

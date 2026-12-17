@@ -49,6 +49,7 @@ Each step first checks the current state, and makes no change if the state is al
 
 1. Installs Incus from the Zabbly packages, if it is missing.
    It stops if the Zabbly signing key does not have the fingerprint in [`lib.sh`](lib.sh).
+   It also stops if the key file has any other key.
    If Incus has no storage pool, it makes the pool `hd` (driver `dir`).
    It warns if the Incus server is older than 7.6: older versions do not give the memory that a husk's guest frees back to the host ([#156](https://github.com/albany-raccoon-collective/holographic-donkey/issues/156)).
 2. Makes two network ACLs and two bridges: `hdctl0` (`10.77.0.0/24`) for the containers, and `hdhusk0` (`10.77.1.0/24`) for the husks.
@@ -405,7 +406,8 @@ The credential key is a file, so it is never in the database dumps.
 | `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update and its approval gate, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus or GitHub. The gate's workflow is `.github/workflows/deploy-approval.yml`. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-portal-mdns`, `hd-portal-mdns.service` | The mDNS names of the portals, on the machine, in mDNS portal mode |
-| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, and the portal steps without Incus |
+| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, and the portal steps without Incus. It also tests the check of the Zabbly key with real gpg. |
+| `testdata/` | Key files for the tests of the Zabbly key: the real Zabbly key, and two test-only keys without secret material |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
 ## Names on the LAN

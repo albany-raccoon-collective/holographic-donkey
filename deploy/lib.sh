@@ -137,28 +137,25 @@ add_zabbly_repo() {
   if [[ -f /etc/apt/sources.list.d/zabbly-incus-stable.sources ]]; then return; fi
   apt-get update -q
   apt-get install -yq curl ca-certificates gnupg
-  local key fpr
+  local key problem=
   local -a fprs
   key=$(mktemp)
   curl -fsSL https://pkgs.zabbly.com/key.asc -o "$key"
   # apt trusts each key in the file, so the file must hold only the Zabbly key.
-  # Each pub record starts a key; the fpr record after it is the key's
-  # fingerprint. The fpr records of its subkeys follow sub records.
-  mapfile -t fprs < <(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "pub" { p = 1 } $1 == "fpr" && p { print $10; p = 0 }')
+  # Each pub record starts a key, and so does each sec record: apt 3 (sqv)
+  # also trusts a key in secret-key form. The fpr record after it is the key's
+  # fingerprint. The fpr records of its subkeys follow sub and ssb records.
+  mapfile -t fprs < <(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "pub" || $1 == "sec" { p = 1 } $1 == "fpr" && p { print $10; p = 0 }')
   if ((${#fprs[@]} == 0)); then
-    rm -f "$key"
-    echo "The Zabbly key from https://pkgs.zabbly.com/key.asc is not a valid key. Stopped." >&2
-    exit 1
+    problem="The Zabbly key from https://pkgs.zabbly.com/key.asc is not a valid key."
+  elif ((${#fprs[@]} > 1)); then
+    problem="The file https://pkgs.zabbly.com/key.asc has ${#fprs[@]} keys, not only the Zabbly key."
+  elif [[ ${fprs[0]} != "$ZABBLY_FINGERPRINT" ]]; then
+    problem="The Zabbly key has the fingerprint ${fprs[0]}, not $ZABBLY_FINGERPRINT."
   fi
-  if ((${#fprs[@]} > 1)); then
+  if [[ -n $problem ]]; then
     rm -f "$key"
-    echo "The file https://pkgs.zabbly.com/key.asc has ${#fprs[@]} keys, not only the Zabbly key. Stopped." >&2
-    exit 1
-  fi
-  fpr=${fprs[0]}
-  if [[ $fpr != "$ZABBLY_FINGERPRINT" ]]; then
-    rm -f "$key"
-    echo "The Zabbly key has the fingerprint $fpr, not $ZABBLY_FINGERPRINT. Stopped." >&2
+    echo "$problem Stopped." >&2
     exit 1
   fi
   install -d -m 0755 /etc/apt/keyrings

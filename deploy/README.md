@@ -300,7 +300,7 @@ Agents cannot make them, because they have no Administration permission on the r
    Then a workflow on another branch cannot use the environment.
 4. Turn off **Allow administrators to bypass configured protection rules**.
    Then a repo admin cannot run the job of the environment without a review.
-   The timer deploys only a commit with an `approved` entry from a listed approver ID, and this setting also removes the bypass itself.
+   Nobody tested what the review record shows after a bypass, so do not trust the timer to stop one.
 
 The gate settings are per install, so a fork can use the gate with its own reviewers: `--approvers <ids>` (numeric user IDs, separated by commas), `--approval-env <name>` (default: `chocolate`), and `--approval-workflow <path>` (default: `.github/workflows/deploy-approval.yml`).
 The environment name in the workflow file must be the same as `--approval-env`.

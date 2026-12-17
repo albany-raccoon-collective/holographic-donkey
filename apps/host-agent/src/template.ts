@@ -364,7 +364,7 @@ const PATH_MARK = "__HD_AGENT_PATH__";
 // Writes AGENT_PATH_FILE as root, 0644, in a root-owned folder, so husk
 // cannot change it. It first deletes what is there, which setup could have
 // made. With no text on stdin, it only deletes.
-const WRITE_AGENT_PATH_SCRIPT = `set -eu
+export const WRITE_AGENT_PATH_SCRIPT = `set -eu
 install -d -o root -g root -m 755 -- "$(dirname -- "$1")"
 rm -rf -- "$1" "$1.new"
 text=$(cat)

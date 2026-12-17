@@ -26,7 +26,7 @@ A new connection replaces the old one.
 | --- | --- |
 | `HD_MODEL_PROXY_URL` | Required. Claude Code's `ANTHROPIC_BASE_URL`: the model proxy on the control plane's `HUSK_LISTEN` port, such as `http://<control plane>:<HUSK_LISTEN port>/model`, not the web origin. |
 | `HD_AGENT_RUNNER_STATE_DIR` | `/var/lib/hd-runner` |
-| `HD_CLAUDE_PATH` | `claude` (pin Claude Code 2.1.337) |
+| `HD_CLAUDE_PATH` | `claude` (pin Claude Code 2.1.337). `agent-runner.service` sets `/usr/bin/claude` (#238). |
 | `HD_WORKSPACE` | `/workspace/repo` |
 | `HD_CLAUDE_USER` | `husk`. It must not be the runner's own user. |
 | `HD_API_KEY_HELPER` | `/usr/local/bin/hd-api-key-helper` (`husk/api-key-helper.sh`) |

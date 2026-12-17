@@ -62,6 +62,11 @@ Environment=HD_AGENT_RUNNER_STATE_DIR=/var/lib/hd-runner
 Environment=HD_API_KEY_HELPER=/usr/local/bin/hd-api-key-helper
 Environment=HD_WORKSPACE=/workspace/repo
 Environment=HD_CLAUDE_USER=husk
+# The pinned Claude Code from build-base.sh, by its full path (#238). The
+# runner gives Claude Code the recorded PATH, so a `claude` that setup or the
+# agent puts earlier in that PATH, such as ~/.local/bin/claude, would win over
+# `claude` by name. agent-runner.env can set another path: it wins over these.
+Environment=HD_CLAUDE_PATH=/usr/bin/claude
 EnvironmentFile=/etc/holographic-donkey/agent-runner.env
 ExecStart=/usr/local/bin/hd-agent-runner
 Restart=always

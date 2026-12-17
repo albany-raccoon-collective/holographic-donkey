@@ -34,6 +34,12 @@ test("parseAgentPath() takes only absolute folders separated by `:`", () => {
   const longest = `/${"a".repeat(AGENT_PATH_MAX_LENGTH - 1)}`;
   expect(parseAgentPath(longest)).toBe(longest);
   expect(parseAgentPath(`${longest}b`)).toBeUndefined();
+  // The limit is in UTF-8 bytes, as the runner's file size check is: "é" is
+  // 2 bytes, so this is 8193 bytes in 4097 characters.
+  const wide = `/${"é".repeat(AGENT_PATH_MAX_LENGTH / 2)}`;
+  expect(wide.length).toBeLessThan(AGENT_PATH_MAX_LENGTH);
+  expect(parseAgentPath(wide)).toBeUndefined();
+  expect(parseAgentPath(wide.slice(0, -1))).toBe(wide.slice(0, -1));
 });
 
 test("fallbackPath() keeps the runner's PATH first, then adds the fixed folders in the home", () => {

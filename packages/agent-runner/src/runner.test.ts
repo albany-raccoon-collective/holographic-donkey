@@ -34,6 +34,7 @@ import {
   type RunnerTurnEvent,
   type TurnEnded,
 } from "@holographic-donkey/protocol";
+import { AGENT_PATH_MAX_LENGTH } from "./agent-path.ts";
 import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
 import { listenAgentRunner } from "./server.ts";
 import { TurnLog } from "./turn-log.ts";
@@ -465,6 +466,9 @@ test("a pathFile that is missing or not valid gives Claude Code the runner's PAT
   expect(await turn("turn-text")).toBe(fallback);
   writeFileSync(pathFile, `bin:${process.env.PATH}`);
   expect(await turn("turn-relative")).toBe(fallback);
+  // A list of absolute folders, but one byte over the limit.
+  writeFileSync(pathFile, `/${"a".repeat(AGENT_PATH_MAX_LENGTH)}`);
+  expect(await turn("turn-long")).toBe(fallback);
   rmSync(pathFile);
   mkdirSync(pathFile);
   expect(await turn("turn-dir")).toBe(fallback);
@@ -472,6 +476,7 @@ test("a pathFile that is missing or not valid gives Claude Code the runner's PAT
     `turn turn-missing: Claude Code gets the fallback PATH, not ${pathFile}: it does not exist`,
     `turn turn-text: Claude Code gets the fallback PATH, not ${pathFile}: it is not a list of absolute folders`,
     `turn turn-relative: Claude Code gets the fallback PATH, not ${pathFile}: it is not a list of absolute folders`,
+    `turn turn-long: Claude Code gets the fallback PATH, not ${pathFile}: it is too long`,
     `turn turn-dir: Claude Code gets the fallback PATH, not ${pathFile}: it is not a regular file`,
   ]);
 });

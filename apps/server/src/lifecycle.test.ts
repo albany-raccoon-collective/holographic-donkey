@@ -295,7 +295,10 @@ test("a paused husk stops, a stopped one is deleted with its backup kept, and th
   await sweep();
   expect((await huskOf(threadId)).state).toBe("stopped");
   expect(fake.agent.backups.has(first)).toBe(true);
-  h.advance(30_000);
+  h.advance(20_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(10_000);
   await sweep();
   expect(fake.agent.husks.get(first)).toBe("deleted");
   expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([

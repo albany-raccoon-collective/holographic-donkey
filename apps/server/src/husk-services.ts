@@ -32,29 +32,32 @@ export class HuskServices {
    */
   async report(hostId: string, message: HuskServicesReport): Promise<void> {
     const { huskId } = message;
+    // The host check comes before the token, so a report from another
+    // host cannot replace the token of a valid report and drop it.
+    const husk = await one<{ thread_id: string }>(
+      this.deps.db,
+      "SELECT thread_id FROM husks WHERE id = $1 AND host_id = $2",
+      [huskId, hostId],
+    );
+    if (!husk) return;
     const token = Symbol(huskId);
     this.pending.set(huskId, token);
-    let husk: { thread_id: string } | undefined;
-    let current: { id: string } | undefined;
-    // A `forget` during the reads removes the token: the husk stopped or
+    let current: { id: string; state: string } | undefined;
+    // A `forget` during the read removes the token: the husk stopped or
     // is gone. A later report replaces it. A read that throws removes it.
+    // A stop before the token was set shows in the husk's state.
     let live = false;
     try {
-      husk = await one<{ thread_id: string }>(
+      current = await one<{ id: string; state: string }>(
         this.deps.db,
-        "SELECT thread_id FROM husks WHERE id = $1 AND host_id = $2",
-        [huskId, hostId],
+        `SELECT id, state FROM husks WHERE id = (${currentHuskId("$1")})`,
+        [husk.thread_id],
       );
-      current =
-        husk &&
-        (await one<{ id: string }>(this.deps.db, currentHuskId("$1"), [
-          husk.thread_id,
-        ]));
     } finally {
       live = this.pending.get(huskId) === token;
       if (live) this.pending.delete(huskId);
     }
-    if (!live || !husk || current?.id !== huskId) return;
+    if (!live || current?.id !== huskId || current.state === "stopped") return;
     const view: ServicesView = {
       configError: message.configError,
       services: message.services,

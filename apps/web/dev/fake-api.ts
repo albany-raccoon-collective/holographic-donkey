@@ -338,6 +338,13 @@ export function createFakeApi({
   const defaultModels = new Map<string, ModelChoice | null>([
     ["user-alice", "sonnet"],
   ]);
+  /**
+   * The system/init model of each user's latest turn with Claude Code's
+   * default (#386). A user who is not here has null.
+   */
+  const observedDefaultModels = new Map<string, string>([
+    ["user-bob", streamJsonExamples.systemInit.model],
+  ]);
   /** Each user's default effort. A user who is not here has null. */
   const defaultEfforts = new Map<string, Effort | null>([
     ["user-alice", "high"],
@@ -1099,6 +1106,13 @@ export function createFakeApi({
     broadcast(thread, { type: "turn", turn: next });
     touch(thread);
     const steps = script(next);
+    // Like the server, keep the system/init model of a default turn (#386).
+    if (next.model === null) {
+      observedDefaultModels.set(
+        next.senderUserId,
+        streamJsonExamples.systemInit.model,
+      );
+    }
     let i = 0;
     const tick = () => {
       if (next.status !== "running") return;
@@ -1660,7 +1674,10 @@ export function createFakeApi({
     { reauth: true },
   );
   route("GET", "/api/me/default-model", active, (c) =>
-    json(200, { defaultModel: defaultModels.get(c.me().user.id) ?? null }),
+    json(200, {
+      defaultModel: defaultModels.get(c.me().user.id) ?? null,
+      observedDefaultModel: observedDefaultModels.get(c.me().user.id) ?? null,
+    }),
   );
   route("PUT", "/api/me/default-model", active, (c) => {
     const parsed = ModelChoiceSchema.nullable().safeParse(c.body.defaultModel);

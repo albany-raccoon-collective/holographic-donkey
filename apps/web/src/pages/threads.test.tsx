@@ -701,10 +701,13 @@ describe("model menu", () => {
     await step(() => button(page, "Send").click());
     await settle();
   }
-  async function open(defaultModel: string | null) {
+  async function open(
+    defaultModel: string | null,
+    observedDefaultModel: string | null = null,
+  ) {
     net.answer("GET /api/me/default-model", {
       status: 200,
-      body: { defaultModel },
+      body: { defaultModel, observedDefaultModel },
     });
     const opened = await openThread();
     await settle();
@@ -716,6 +719,22 @@ describe("model menu", () => {
     expect(menu(page).value).toBe("haiku");
     await send(page, "Fix the bug");
     expect(sentModels()).toEqual(["haiku"]);
+  });
+
+  test("names the model that Claude Code's default last ran, and nothing before one ran (#386)", async () => {
+    const label = (page: Element) =>
+      [...menu(page).options].find((o) => o.value === "")?.textContent;
+    const cases: [string | null, string][] = [
+      [null, "Claude Code default"],
+      ["claude-sonnet-5-5", "Claude Code default (Sonnet)"],
+      ["claude-3-5-haiku-20241022", "Claude Code default (Haiku)"],
+      ["claude-fable-5-2", "Claude Code default (claude-fable-5-2)"],
+    ];
+    for (const [observed, expected] of cases) {
+      const { page } = await open("opus", observed);
+      expect(label(page)).toBe(expected);
+      page.remove();
+    }
   });
 
   test("sends the chosen model once, then goes back to the default", async () => {

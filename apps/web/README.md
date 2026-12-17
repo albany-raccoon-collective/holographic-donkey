@@ -49,6 +49,7 @@ On a paused or stopped husk it shows "Waking the husk…" for 1 second.
 
 Alice's default model is Sonnet, and her first turn on "Codeword notes" ran with Opus.
 Bob and Carol have no default model, so the model menu starts at "Claude Code default", which is Claude Code's own choice (#220).
+Bob's model menus show "Claude Code default (Sonnet)", as if his last turn with Claude Code's default ran Sonnet; Alice's show "Claude Code default" alone until she sends a turn with it (#386).
 Alice's default effort is High, and Bob and Carol have none, so their effort menu starts at "Claude Code default" (#225).
 
 The Services panel (#79) shows the husk's services report from the stream.

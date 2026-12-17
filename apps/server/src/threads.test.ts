@@ -823,7 +823,10 @@ describe("models", () => {
     expect((await setDefault(alice, undefined)).status).toBe(400);
     expect(await turns(alice, threadId)).toHaveLength(0);
     const mine = await alice.client.req("GET", "/api/me/default-model");
-    expect(mine.body).toEqual({ defaultModel: null });
+    expect(mine.body).toEqual({
+      defaultModel: null,
+      observedDefaultModel: null,
+    });
   });
 
   test("the default persists, and each user reads and changes only their own", async () => {
@@ -831,7 +834,7 @@ describe("models", () => {
     const bob = await activeUser(h, "bob");
     expect(
       (await alice.client.req("GET", "/api/me/default-model")).body,
-    ).toEqual({ defaultModel: null });
+    ).toEqual({ defaultModel: null, observedDefaultModel: null });
     await setDefault(alice, "opus");
     await setDefault(bob, "haiku");
     // Postgres keeps it, not the session.
@@ -842,17 +845,72 @@ describe("models", () => {
     ).toEqual([{ default_model: "opus" }]);
     expect(
       (await alice.client.req("GET", "/api/me/default-model")).body,
-    ).toEqual({ defaultModel: "opus" });
+    ).toEqual({ defaultModel: "opus", observedDefaultModel: null });
     expect((await bob.client.req("GET", "/api/me/default-model")).body).toEqual(
-      { defaultModel: "haiku" },
+      { defaultModel: "haiku", observedDefaultModel: null },
     );
     await setDefault(bob, null);
     expect(
       (await alice.client.req("GET", "/api/me/default-model")).body,
-    ).toEqual({ defaultModel: "opus" });
+    ).toEqual({ defaultModel: "opus", observedDefaultModel: null });
     expect((await bob.client.req("GET", "/api/me/default-model")).body).toEqual(
-      { defaultModel: null },
+      { defaultModel: null, observedDefaultModel: null },
     );
+  });
+
+  test("the default-model reply names the model of the user's latest turn with Claude Code's default (#386)", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    // Each turn's system/init names the model that its text gives.
+    await connectHost(h, "host-1", {
+      runner: {
+        events: (start) => [
+          {
+            type: "system",
+            subtype: "init",
+            session_id: "s-386",
+            model: start.text,
+          },
+        ],
+      },
+    });
+    const observed = async (user: ActiveUser) =>
+      (await user.client.req("GET", "/api/me/default-model")).body
+        .observedDefaultModel;
+    const run = async (
+      user: ActiveUser,
+      text: string,
+      extra: Record<string, unknown> = {},
+    ) => {
+      const reply = await send(user, threadId, { text, ...extra });
+      expect(reply.status).toBe(202);
+      await until(async () =>
+        (await turns(user, threadId)).every(
+          (turn: { status: string }) => turn.status === "completed",
+        ),
+      );
+    };
+    expect(await observed(alice)).toBeNull();
+    // A chosen model, or a default that is a chosen model, names nothing.
+    await run(alice, "claude-opus-5-5", { model: "opus" });
+    await setDefault(alice, "haiku");
+    await run(alice, "claude-haiku-5-5");
+    expect(await observed(alice)).toBeNull();
+    await run(alice, "claude-sonnet-5-5", { model: null });
+    await run(bob, "claude-fable-5-2");
+    expect(await observed(alice)).toBe("claude-sonnet-5-5");
+    expect(await observed(bob)).toBe("claude-fable-5-2");
+    await run(alice, "claude-opus-5-5", { model: "opus" });
+    expect(await observed(alice)).toBe("claude-sonnet-5-5");
+    // The latest default turn wins.
+    await run(alice, "claude-sonnet-6", { model: null });
+    expect(await observed(alice)).toBe("claude-sonnet-6");
+    expect(await observed(bob)).toBe("claude-fable-5-2");
+    expect(
+      (await alice.client.req("GET", "/api/me/default-model")).body,
+    ).toEqual({
+      defaultModel: "haiku",
+      observedDefaultModel: "claude-sonnet-6",
+    });
   });
 });
 

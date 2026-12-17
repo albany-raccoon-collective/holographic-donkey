@@ -129,6 +129,20 @@ export function modelLabel(model: ModelChoice | null): string {
   return model === null ? "Claude Code default" : modelNames[model];
 }
 
+/**
+ * The label of "Claude Code default" in a model menu. `observed` is the model
+ * ID that the default last ran, such as `claude-sonnet-5-5`; the label shows
+ * its alias if it has one, else the ID. null means not known yet.
+ */
+export function defaultModelLabel(observed: string | null): string {
+  if (observed === null) return "Claude Code default";
+  const alias = /^claude-(?:.*-)?(opus|sonnet|haiku)(?:-|$)/.exec(
+    observed,
+  )?.[1];
+  const name = alias ? modelNames[alias as ModelChoice] : observed;
+  return `Claude Code default (${name})`;
+}
+
 /** The label of each effort a sender can choose. */
 const effortNames: Record<Effort, string> = {
   low: "Low",
@@ -152,12 +166,14 @@ function DefaultableSelect<T extends string>({
   disabled,
   onChange,
   names,
+  defaultLabel = "Claude Code default",
 }: {
   label: string;
   value: T | null | undefined;
   disabled?: boolean;
   onChange: (value: T | null | undefined) => void;
   names: Record<T, string>;
+  defaultLabel?: string;
 }) {
   const choices = Object.keys(names) as T[];
   return (
@@ -172,7 +188,7 @@ function DefaultableSelect<T extends string>({
       }}
     >
       {value === undefined && <option value={UNKNOWN}>Your default</option>}
-      <option value="">Claude Code default</option>
+      <option value="">{defaultLabel}</option>
       {choices.map((choice) => (
         <option key={choice} value={choice}>
           {names[choice]}
@@ -189,9 +205,21 @@ type SelectProps<T> = {
   onChange: (value: T | null | undefined) => void;
 };
 
-/** A menu of the models. See `DefaultableSelect`. */
-export function ModelSelect(props: SelectProps<ModelChoice>) {
-  return <DefaultableSelect {...props} names={modelNames} />;
+/**
+ * A menu of the models. See `DefaultableSelect`. `observedDefault` names the
+ * model of "Claude Code default"; see `defaultModelLabel`.
+ */
+export function ModelSelect({
+  observedDefault,
+  ...props
+}: SelectProps<ModelChoice> & { observedDefault: string | null }) {
+  return (
+    <DefaultableSelect
+      {...props}
+      names={modelNames}
+      defaultLabel={defaultModelLabel(observedDefault)}
+    />
+  );
 }
 
 /** A menu of the Claude Code `--effort` levels. See `DefaultableSelect`. */

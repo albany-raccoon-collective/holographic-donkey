@@ -672,7 +672,10 @@ function ReplyBox({
   const [text, setText] = useState("");
   const defaultModel = useLoad(
     () =>
-      api.get<{ defaultModel: ModelChoice | null }>("/api/me/default-model"),
+      api.get<{
+        defaultModel: ModelChoice | null;
+        observedDefaultModel: string | null;
+      }>("/api/me/default-model"),
     [],
   );
   // The model chosen for the next message only. Undefined means the default.
@@ -777,6 +780,7 @@ function ReplyBox({
         <ModelSelect
           label="Model"
           value={model}
+          observedDefault={defaultModel.data?.observedDefaultModel ?? null}
           disabled={model === undefined && defaultModel.loading}
           onChange={(next) => {
             setChosen(next);

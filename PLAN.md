@@ -226,6 +226,13 @@ The MCP tools call the same server code as the web API, so the two always give t
 
 Gate: a Claude Code session on another LAN machine starts a thread, reads the events of its turn to the end, and replies, with each turn billed to the token's owner.
 
+### Phase 5 (proposed): Husks that coordinate
+
+A thread in a husk can start new threads and send messages to other threads, so a builder can start a reviewer and the reviewer can report back.
+It comes after phase 4 and gives the agent in each husk the phase 4 MCP tools, through the husk's token relay.
+[docs/husk-coordination.md](docs/husk-coordination.md) has the options and the recommendation ([#367](https://github.com/albany-raccoon-collective/holographic-donkey/issues/367)).
+cece decided D1 to D6, including D3 Q2, on 2026-12-17.
+
 ## Risks and decisions
 
 **Risks**

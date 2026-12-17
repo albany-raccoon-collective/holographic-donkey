@@ -1,9 +1,12 @@
 import http from "node:http";
 import { Duplex } from "node:stream";
-import type {
-  ServiceState,
-  ServiceStatus,
-  StreamChannel,
+import {
+  PORTAL_URL_PORT,
+  type PortalUrlPattern,
+  PortalUrlPatternSchema,
+  type ServiceState,
+  type ServiceStatus,
+  type StreamChannel,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import { SESSION_IDLE_MS } from "./auth/sessions.ts";
@@ -334,8 +337,26 @@ export class Portals {
     });
   }
 
-  hostFor(threadId: string, port: number): string {
+  hostFor(threadId: string, port: number | typeof PORTAL_URL_PORT): string {
     return `${threadId}-p${port}.${this.domain}`;
+  }
+
+  /**
+   * The thread's portal URL pattern for `env.response` (#162), from
+   * `hostFor`, so it gives the same URLs as `view`. Null when portals are
+   * off: the last label of `PORTAL_DOMAIN` is `invalid` (RFC 6761), as in
+   * `PORTALS_OFF` in `deploy/lib.sh`. Also null, with a log line, for a
+   * domain that `PortalUrlPatternSchema` refuses, such as a Unicode domain.
+   */
+  urlPattern(threadId: string): PortalUrlPattern | null {
+    if (this.domain.split(".").at(-1) === "invalid") return null;
+    const pattern = `https://${this.hostFor(threadId, PORTAL_URL_PORT)}/`;
+    if (PortalUrlPatternSchema.safeParse(pattern).success) return pattern;
+    this.deps.log.warn("no portal URL pattern for husks", {
+      reason: "PORTAL_DOMAIN does not give a canonical portal URL",
+      portalDomain: this.domain,
+    });
+    return null;
   }
 
   /** The portal of a `Host` header or a name, if it has the portal form. */

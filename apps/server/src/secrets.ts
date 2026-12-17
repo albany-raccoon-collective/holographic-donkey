@@ -5,6 +5,7 @@ import {
   EnvNameSchema,
   EnvValueSchema,
   isReservedEnvName,
+  type PortalUrlPattern,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
   type SecretMaskEntry,
@@ -84,6 +85,8 @@ export class Secrets {
   onThreadChanged?: (threadId: string) => void;
   /** Called after a template build fails, so waiting turns can spawn without setup. */
   onBuildFailed?: (projectId: string) => Promise<void> | void;
+  /** A thread's portal URL pattern for `env.response` (#162), from `Portals.urlPattern`. */
+  portalPattern?: (threadId: string) => PortalUrlPattern | null;
 
   constructor(
     private readonly deps: {
@@ -200,7 +203,8 @@ export class Secrets {
    * and the thread creator's personal secrets; the personal value wins.
    * Reserved names are skipped. If the entries are over
    * `ENV_TOTAL_MAX_BYTES`, it gives no entries and posts a
-   * `SECRETS_TOO_LARGE` notice in the thread (#111).
+   * `SECRETS_TOO_LARGE` notice in the thread (#111). Each answer has the
+   * thread ID and the portal URL pattern (#162), also with no entries.
    */
   async envFor(hostId: string, huskId: string): Promise<EnvAnswer> {
     const build = await one(
@@ -247,9 +251,12 @@ export class Secrets {
       });
     }
     const entries = [...values.values()];
-    // #380 sets portalUrl and threadId.
+    const huskFields = {
+      portalUrl: this.portalPattern?.(husk.thread_id) ?? null,
+      threadId: husk.thread_id,
+    };
     if (envBytes(entries) <= ENV_TOTAL_MAX_BYTES)
-      return { ok: true, entries, portalUrl: null, threadId: null };
+      return { ok: true, entries, ...huskFields };
     // Too large for a process environment (#111). The husk gets an env file
     // with no entries, and every member sees a notice. The notice gives no
     // total, because the total includes the creator's personal secrets.
@@ -263,7 +270,7 @@ export class Secrets {
       ],
     );
     this.onThreadChanged?.(husk.thread_id);
-    return { ok: true, entries: [], portalUrl: null, threadId: null };
+    return { ok: true, entries: [], ...huskFields };
   }
 
   /**

@@ -3,6 +3,7 @@ import {
   ENV_TOTAL_MAX_BYTES,
   ENV_VALUE_MAX_BYTES,
   type EnvAnswer,
+  portalUrlFor,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
 } from "@holographic-donkey/protocol";
@@ -402,8 +403,8 @@ describe("env.request", () => {
         { name: "PROJECT_ONLY", value: PROJECT_VALUE },
         { name: "SHARED", value: PERSONAL_VALUE },
       ],
-      portalUrl: null,
-      threadId: null,
+      portalUrl: `https://${threadId}-p{port}.husks.example-portals.lan/`,
+      threadId,
     });
 
     // The lists mark the reserved secrets, and the user can delete them (#119).
@@ -490,6 +491,86 @@ describe("env.request", () => {
   });
 });
 
+describe("portal URL pattern (#162)", () => {
+  /** A running husk's env.response and the thread's URL for port 3000. */
+  async function huskAnswer(portalDomain: string) {
+    await h.close();
+    h = await startServer({ portalDomain });
+    const alice = await activeUser(h, "alice");
+    await alice.client.req("PUT", "/api/me/anthropic-credential", {
+      kind: "api-key",
+      value: "sk-ant-api03-test-key-not-real",
+    });
+    const projectId = await project(alice);
+    const thread = await alice.client.req("POST", "/api/threads", {
+      projectId,
+      title: "Portals",
+    });
+    const threadId = thread.body.thread.id as string;
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Hello",
+    });
+    await until(async () => host.agent.husks.size === 1);
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const base = `/api/threads/${threadId}/portals`;
+    expect((await alice.client.req("POST", base, { port: 3000 })).status).toBe(
+      201,
+    );
+    const portals = (await alice.client.req("GET", base)).body.portals as {
+      port: number;
+      url: string;
+    }[];
+    return {
+      threadId,
+      answer: await host.agent.requestEnv(huskId as string),
+      url: portals.find((p) => p.port === 3000)?.url,
+    };
+  }
+
+  test("is the thread's portal URL with {port}, for mDNS and DNS mode, from the same rule as the portal links", async () => {
+    for (const [portalDomain, domain] of [
+      ["local", "local"],
+      ["husks.example.lan", "husks.example.lan"],
+      ["*.Husks.Example.LAN", "husks.example.lan"],
+    ] as const) {
+      const { threadId, answer, url } = await huskAnswer(portalDomain);
+      const pattern = `https://${threadId}-p{port}.${domain}/`;
+      expect(answer).toEqual({
+        ok: true,
+        entries: [],
+        portalUrl: pattern,
+        threadId,
+      });
+      expect(portalUrlFor(pattern, 3000)).toBe(url as string);
+    }
+  });
+
+  test("is null with portals off and for a domain the schema refuses, and the thread ID stays", async () => {
+    const off = await huskAnswer("husks.hd-portals.invalid");
+    expect(off.answer).toEqual({
+      ok: true,
+      entries: [],
+      portalUrl: null,
+      threadId: off.threadId,
+    });
+    expect(h.lines.join("\n")).not.toContain("no portal URL pattern");
+
+    // URL gives this host in punycode, so the pattern is not canonical.
+    const unicode = await huskAnswer("husks.bücher.example");
+    expect(unicode.answer).toEqual({
+      ok: true,
+      entries: [],
+      portalUrl: null,
+      threadId: unicode.threadId,
+    });
+    expect(h.lines.join("\n")).toContain("no portal URL pattern");
+  });
+});
+
 describe("total cap (#111)", () => {
   test("saves always work; over ENV_TOTAL_MAX_BYTES, the husk gets no entries and members see a notice without a personal size", async () => {
     expect(ENV_TOTAL_MAX_BYTES).toBe(1_048_576);
@@ -569,8 +650,8 @@ describe("total cap (#111)", () => {
     expect(await host.agent.requestEnv(huskId as string)).toEqual({
       ok: true,
       entries: [],
-      portalUrl: null,
-      threadId: null,
+      portalUrl: `https://${threadId}-p{port}.husks.example-portals.lan/`,
+      threadId,
     });
     const seen = await notices(bob);
     expect(seen).toEqual([

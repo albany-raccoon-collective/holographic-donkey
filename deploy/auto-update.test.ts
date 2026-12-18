@@ -1052,6 +1052,8 @@ systemctl() { :; }; install() { :; }; main auto-update on --approvers 42`,
   expect(read("calls")).toBe("");
   expect(read("api")).toBe("");
   expect(setting("APPROVERS")).toBe(String(APPROVER_ID));
+  // A busy lock is not a failure of on.
+  expect(read("auto-update.failed")).toBe("");
 });
 
 test("auto-update off stops the timer first, and waits for a check that runs, up to a limit", () => {
@@ -1253,6 +1255,66 @@ main auto-update off`,
   writeFileSync(join(dir, "setup-state"), "set ROLE=host\n");
   sh("main auto-update off", {}, true);
   expect(pushed()).toHaveLength(count + 1);
+});
+
+test("a failed auto-update on records its error for the Admin page, and keeps an older failure", () => {
+  const older = "2026-12-15 03:51:31 UTC The update failed.\n";
+  const on = (args: string, body = "") => {
+    controlState();
+    rmSync(join(dir, "pushed"), { force: true });
+    return sh(
+      `systemctl() { :; }; install() { :; }; auto_unit_dir=${dir}/units
+${body}
+main auto-update on ${args}`,
+      gateEnv,
+      true,
+    );
+  };
+  const failure = () => (pushed().at(-1) as Status).failed;
+  const time = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+
+  // A bad setting: the message of die is the reason.
+  let r = on("--approvers 1 --approval-env staging");
+  expect(r.code).toBe(1);
+  expect(failure()?.reason).toBe(
+    "`auto-update on` failed: the environment staging does not exist in albany-raccoon-collective/holographic-donkey, or GitHub does not answer. Make the environment first; see deploy/README.md.",
+  );
+  expect(failure()?.at).toMatch(time);
+  expect(read("auto-update.failed")).toMatch(
+    /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC `auto-update on` failed: the environment staging/,
+  );
+
+  // A failed step without die gives its exit status.
+  rmSync(join(dir, "auto-update.failed"));
+  r = on("--approvers 42", "put_unit() { return 3; }");
+  expect(r.code).toBe(3);
+  expect(failure()?.reason).toBe(
+    "`auto-update on` failed: it stopped with status 3. Look at its output.",
+  );
+
+  // An older failure stays, also when on fails after the gate.
+  for (const [args, body] of [
+    ["--approvers 1 --approval-env staging", ""],
+    ["--approvers 42", "put_unit() { return 3; }"],
+  ]) {
+    writeFileSync(join(dir, "auto-update.failed"), older);
+    r = on(args, body);
+    expect([args, r.code]).toEqual([args, args.includes("staging") ? 1 : 3]);
+    expect(read("auto-update.failed")).toBe(older);
+    expect(failure()).toEqual({
+      at: "2026-12-15T03:51:31Z",
+      reason: "The update failed.",
+    });
+  }
+
+  // A second machine records nothing.
+  rmSync(join(dir, "auto-update.failed"));
+  writeFileSync(join(dir, "setup-state"), "set ROLE=host\n");
+  rmSync(join(dir, "pushed"), { force: true });
+  r = sh("main auto-update on --approvers 42", gateEnv, true);
+  expect(r.code).toBe(1);
+  expect(read("auto-update.failed")).toBe("");
+  expect(read("pushed")).toBe("");
 });
 
 test("a successful manual update clears the failure and pushes the status, and a failed one does not", () => {

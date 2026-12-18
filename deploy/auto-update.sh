@@ -675,10 +675,6 @@ auto_update_on() {
   # The timer runs this copy, so a change to the clone that you run
   # hd-setup from does not change it.
   copy_deploy "$deploy"
-  if [[ -f $state_dir/auto-update.failed ]]; then
-    rm -f "$state_dir/auto-update.failed"
-    change "cleared the failed update"
-  fi
   if ! cmp -s "$deploy/hd-auto-update.service" /etc/systemd/system/hd-auto-update.service; then
     install -m 0644 "$deploy/hd-auto-update.service" /etc/systemd/system/hd-auto-update.service
     systemctl daemon-reload
@@ -686,6 +682,12 @@ auto_update_on() {
   fi
   made "unit hd-auto-update.service"
   put_unit hd-auto-update.timer "$deploy/hd-auto-update.timer"
+  # Only an on that worked clears the failure, so the Admin page keeps
+  # showing it until then.
+  if [[ -f $state_dir/auto-update.failed ]]; then
+    rm -f "$state_dir/auto-update.failed"
+    change "cleared the failed update"
+  fi
   say "Auto-update is on. It follows $branch of $gh_repo, and deploys a commit only after a person with the GitHub user ID $approvers approves it in the environment $approval_env."
 }
 
@@ -773,6 +775,19 @@ auto_publish() {
     return 0
   fi
   say "Warning: cannot write the auto-update status to $auto_status_file in hd-control."
+}
+
+# The EXIT trap of `auto-update on` on the control plane. If on failed, it
+# writes the reason to the failure file, so the Admin page shows it (#354).
+# An older failure stays, because it tells more. Then it pushes the status.
+auto_on_exit() {
+  local code=$?
+  if ((code != 0)) && [[ ! -f $state_dir/auto-update.failed ]]; then
+    printf '%s %s\n' "$(date -u '+%F %T UTC')" \
+      "\`auto-update on\` failed: ${die_message:-it stopped with status $code. Look at its output.}" \
+      >"$state_dir/auto-update.failed"
+  fi
+  auto_publish
 }
 
 auto_status() {

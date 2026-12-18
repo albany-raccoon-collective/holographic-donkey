@@ -282,13 +282,15 @@ proxy_device hd-api 8443`);
   expect(free.code).toBe(0);
 });
 
-test("add_zabbly_repo names the first fingerprint of a wrong key and stops", () => {
+test("add_zabbly_repo names the fingerprint of a wrong key, not of its subkey, and stops", () => {
   const r = bash(`. ${join(import.meta.dir, "lib.sh")}
 ZABBLY_FINGERPRINT=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
 apt-get() { :; }
 curl() { echo key >"\${@: -1}"; }
 gpg() {
+  echo "pub:-:3072:1:5555666677778888:1692754370:::-:::scESC:"
   echo "fpr:::::::::1111222233334444555566667777888899990000:"
+  echo "sub:-:3072:1:AAAABBBBCCCCDDDD:1692754370::::::e:"
   echo "fpr:::::::::AAAA:"
   printf '%1048576s\\n' ''
 }
@@ -297,6 +299,64 @@ add_zabbly_repo`);
     "has the fingerprint 1111222233334444555566667777888899990000, not 4EFC",
   );
   expect(r.code).toBe(1);
+});
+
+// Runs add_zabbly_repo with real gpg on a key file made of the files in
+// deploy/testdata. The stub `install` copies the key that apt would trust to
+// trusted.asc and stops there, before the function writes to /etc.
+function zabblyKey(...files: string[]) {
+  const keyFile = join(dir, "key.asc");
+  writeFileSync(
+    keyFile,
+    files
+      .map((f) => readFileSync(join(import.meta.dir, "testdata", f), "utf8"))
+      .join(""),
+  );
+  return bash(
+    `. ${join(import.meta.dir, "lib.sh")}
+apt-get() { :; }
+curl() { cp ${keyFile} "\${@: -1}"; }
+install() {
+  if [[ $1 == -m ]]; then cp "$3" ${dir}/trusted.asc; exit 0; fi
+}
+add_zabbly_repo`,
+    { GNUPGHOME: mkdtempSync(join(dir, "gnupg-")) },
+  );
+}
+
+const trusted = () => join(dir, "trusted.asc");
+
+test("add_zabbly_repo trusts the real Zabbly key", () => {
+  const r = zabblyKey("zabbly-key.asc");
+  expect(r.code).toBe(0);
+  expect(readFileSync(trusted(), "utf8")).toBe(
+    readFileSync(join(import.meta.dir, "testdata/zabbly-key.asc"), "utf8"),
+  );
+});
+
+// other-secret-stub.asc is a test-only key from `gpg -a --export-secret-subkeys`:
+// a gnu-dummy stub without secret material. gpg lists it as sec, not pub, and
+// apt 3 (sqv) trusts it.
+test("add_zabbly_repo stops if the file has the Zabbly key and a second key", () => {
+  for (const files of [
+    ["zabbly-key.asc", "other-key.asc"],
+    ["other-key.asc", "zabbly-key.asc"],
+    ["zabbly-key.asc", "other-secret-stub.asc"],
+  ]) {
+    const r = zabblyKey(...files);
+    expect(r.out).toContain("key.asc has 2 keys, not only the Zabbly key");
+    expect(r.code).toBe(1);
+    expect(existsSync(trusted())).toBe(false);
+  }
+});
+
+test("add_zabbly_repo stops if the file does not have the Zabbly key", () => {
+  const other = zabblyKey("other-key.asc");
+  expect(other.out).toContain(
+    "The Zabbly key has the fingerprint 15AE355E02CBD5EC89C53A25FB30C34C315CBBCC, not 4EFC590696CB15B87C73A3AD82CC8797C838DCFD. Stopped.",
+  );
+  expect(other.code).toBe(1);
+  expect(existsSync(trusted())).toBe(false);
 });
 
 // Runs backup_limit_ok, ensure_backup_limit, and restart_host_agent as

@@ -21,7 +21,8 @@ class ErrorBoundary extends Component<
       <main className="page">
         <h1>Something went wrong</h1>
         <p>
-          This screen stopped with an error. <a href="/">Go to your threads</a>
+          This screen stopped with an error.{" "}
+          <a href="/">Go to the start page</a>
         </p>
       </main>
     );

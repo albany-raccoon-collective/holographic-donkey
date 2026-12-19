@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { App } from "./App.tsx";
-import type { User } from "./api.ts";
+import type { Thread, User } from "./api.ts";
 import {
   type FakeFetch,
+  FakeSocket,
   render,
   resetNetwork,
   settle,
@@ -75,7 +76,7 @@ describe("next after login", () => {
     const page = await openWithNext(`?next=${encodeURIComponent(AUTHORIZE)}`);
     await logIn(page);
     expect(replaced).toEqual([AUTHORIZE]);
-    // The thread list does not flash up while the browser leaves.
+    // The threads do not flash up while the browser leaves.
     expect(page.textContent).not.toContain("Log out");
   });
 
@@ -88,7 +89,7 @@ describe("next after login", () => {
     ["/api/portals/authorize/../../evil"],
     [" /api/portals/authorize?host=x"],
     ["//evil.example/api/portals/authorize?host=x"],
-  ])("ignores next=%s and shows the thread list", async (value) => {
+  ])("ignores next=%s and shows the threads", async (value) => {
     // `value` goes in the address as written, so `%2F%2F` is one decoding deep.
     const page = await openWithNext(`?next=${value}`);
     await logIn(page);
@@ -105,10 +106,58 @@ describe("next after login", () => {
     expect(page.textContent).toContain("Log out");
   });
 
-  test("stays on the thread list when next is missing", async () => {
+  test("stays on the threads when next is missing", async () => {
     const page = await openWithNext("");
     await logIn(page);
     expect(replaced).toEqual([]);
     expect(page.textContent).toContain("Log out");
+  });
+});
+
+describe("sidebar", () => {
+  test("loads the threads again when the open thread's stream changes its turn", async () => {
+    const t: Thread = {
+      id: "thread-1",
+      projectId: "proj-1",
+      repo: "owner/repo",
+      title: "Fix the cache",
+      creatorUserId: alice.id,
+      members: [alice],
+      husk: null,
+      activeTurnId: "turn-1",
+      restoreFailed: null,
+      notices: [],
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    };
+    history.replaceState(null, "", "/threads/thread-1");
+    net.answer("GET /api/session", {
+      status: 200,
+      body: { user: alice, stage: "active", csrfToken: "t" },
+    });
+    net.answer("GET /api/threads", { status: 200, body: { threads: [t] } });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: t },
+    });
+    net.answer("GET /api/threads/thread-1/turns", {
+      status: 200,
+      body: { turns: [] },
+    });
+    const page = await render(<App />);
+    await settle();
+    const group = () =>
+      page.querySelector("[aria-label=Threads] section h2")?.textContent;
+    expect(group()).toBe("Active");
+
+    const socket = FakeSocket.all.at(-1);
+    if (!socket) throw new Error("no socket");
+    await step(() => socket.open());
+    const ended = { ...t, activeTurnId: null };
+    net.answer("GET /api/threads", { status: 200, body: { threads: [ended] } });
+    await step(() => socket.send({ type: "thread", thread: ended }));
+    await settle();
+    expect(net.sent("GET /api/threads")).toHaveLength(2);
+    expect(group()).toBe("Inactive");
   });
 });

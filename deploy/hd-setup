@@ -1086,14 +1086,15 @@ plan_limits() {
     # take real memory from the running husks, not from the stopped ones.
     husks=$(((real - 4) / 4))
     if ((husks < 1)); then husks=1; fi
-    # With --husk-memory, the free memory does not give the running count:
-    # it stays unknown unless --running-husks gives it.
-    if [[ -z $husk_memory ]]; then
-      husk_running=${husk_running:-$(((real - 4 - husk_paused) / 4))}
+    # Only a plan of all four limits takes the running count from the free
+    # memory. With any --husk-* limit, the count stays unknown unless
+    # --running-husks gives it.
+    if [[ -z $husk_running && -z $husk_cpu$husk_memory$husk_instances$husk_disk ]]; then
+      husk_running=$(((real - 4 - husk_paused) / 4))
       if ((husk_running < 1)); then husk_running=1; fi
-      if ((4 * husk_running + husk_paused + 4 > real)); then
-        die "this machine has $real GiB of real memory for husks. That does not fit $husk_running running husk(s) of 4 GiB, $husk_paused paused husk(s) of 1 GiB, and one template build of 4 GiB. Give fewer husks with --paused-husks or --running-husks. Nothing was changed."
-      fi
+    fi
+    if [[ -z $husk_memory && -n $husk_running ]] && ((4 * husk_running + husk_paused + 4 > real)); then
+      die "this machine has $real GiB of real memory for husks. That does not fit $husk_running running husk(s) of 4 GiB, $husk_paused paused husk(s) of 1 GiB, and one template build of 4 GiB. Give fewer husks with --paused-husks or --running-husks. Nothing was changed."
     fi
     local plan_running=${husk_running:-$husks}
     husk_need "$projects" "$plan_running" "$husks" "$husk_paused"

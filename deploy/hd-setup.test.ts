@@ -281,6 +281,32 @@ test("with only --husk-memory and 0 paused husks, the plan passes as before and 
   expect(paused.out).toContain("Give it with --running-husks.");
 });
 
+test.each([
+  [40, "husk_disk=100GiB", { HUSK_DISK: "100GiB" }],
+  [40, "husk_instances=7", { HUSK_INSTANCES: "7" }],
+])(
+  "at %p GiB free, only %p with 0 paused husks passes as before and keeps no running count",
+  (free, vars, expected) => {
+    const r = plan(free, vars);
+    expect(r.code).toBe(0);
+    const limits = saved();
+    expect(limits).toMatchObject({ ...expected, HUSK_PAUSED: "0" });
+    expect(limits.HUSK_RUNNING).toBeUndefined();
+  },
+);
+
+test("at 20 GiB free, only husk_cpu=9 plans the other limits as main does", () => {
+  expect(plan(20, "husk_cpu=9").code).toBe(0);
+  expect(saved()).toEqual({
+    HUSK_PROJECTS: "2",
+    HUSK_CPU: "9",
+    HUSK_MEMORY: "15GiB",
+    HUSK_INSTANCES: "8",
+    HUSK_DISK: "120GiB",
+    HUSK_PAUSED: "0",
+  });
+});
+
 test("limits from before the running count keep no count, so the host agent gets none", () => {
   writeFileSync(
     join(dir, "setup-state"),

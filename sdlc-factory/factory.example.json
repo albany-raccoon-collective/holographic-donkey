@@ -1,0 +1,59 @@
+{
+  "repo": "OWNER/NAME",
+  "defaultBranch": "main",
+  "decider": {
+    "name": "Alex",
+    "github": "alex-github-login"
+  },
+  "writingStyle": "ASD-STE100 Simplified Technical English",
+  "checkCommand": "npm test",
+  "requiredChecks": ["check"],
+  "statusTokenSecret": "REVIEW_STATUS_TOKEN",
+  "planDoc": "PLAN.md",
+  "limits": {
+    "slots": 2,
+    "optimizationSlots": 1,
+    "decidedQueue": 4,
+    "activeThreads": 10,
+    "optimizationIssuesWaiting": 5
+  },
+  "models": {
+    "mechanical": "anthropic/claude-sonnet-5-5"
+  },
+  "tracks": [
+    {
+      "label": "track:app",
+      "description": "The application",
+      "directories": ["src"]
+    },
+    {
+      "label": "track:tooling",
+      "description": "Repo tooling, CI, and templates",
+      "directories": [".github", ".agents/skills"]
+    }
+  ],
+  "restrictedDirectories": [],
+  "researchLabel": "spike",
+  "extraLabels": [],
+  "sensitiveAreas": [
+    "auth and sessions",
+    "credentials and secrets",
+    "network isolation",
+    "the deploy approval gate",
+    "CI runner security",
+    "permissions"
+  ],
+  "deepReviewPaths": [],
+  "flakyTestRerun": "",
+  "mergeQueue": {
+    "enabled": true,
+    "rulesetName": "protect-default-branch"
+  },
+  "deploy": {
+    "enabled": false,
+    "environment": "production",
+    "workflow": ".github/workflows/deploy-approval.yml",
+    "runsOn": ["ubuntu-latest"],
+    "reviewers": ["alex-github-login"]
+  }
+}

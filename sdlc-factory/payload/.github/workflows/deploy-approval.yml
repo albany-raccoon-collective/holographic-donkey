@@ -1,0 +1,26 @@
+name: Deploy approval
+
+# The deploy gate. Each push to the default branch starts this job. The job
+# waits for a person to approve it in the GitHub environment
+# `__DEPLOY_ENV__`, which has required reviewers and deploys only from the
+# default branch. Your deploy tool reads the approval record of this run
+# (GET /repos/{repo}/actions/runs/{run_id}/approvals) before it deploys.
+# The job itself does no work.
+#
+# An approval of a commit also approves every commit before it that is not
+# deployed yet, changes to .github/workflows/ included. Read those changes
+# before you approve.
+
+on:
+  push:
+    branches: [__DEFAULT_BRANCH__]
+
+permissions: {}
+
+jobs:
+  approve:
+    environment: __DEPLOY_ENV__
+    runs-on: __DEPLOY_RUNS_ON__
+    timeout-minutes: 5
+    steps:
+      - run: echo "A person approved the deploy of ${GITHUB_SHA}."

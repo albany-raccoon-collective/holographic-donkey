@@ -1,0 +1,116 @@
+{
+  "repo": "albany-raccoon-collective/holographic-donkey",
+  "defaultBranch": "main",
+  "decider": {
+    "name": "cece",
+    "github": "ceceradio"
+  },
+  "writingStyle": "ASD-STE100 Simplified Technical English",
+  "checkCommand": "bun run check",
+  "requiredChecks": ["check", "server-postgres"],
+  "statusTokenSecret": "HD_REVIEW_STATUS_TOKEN",
+  "planDoc": "PLAN.md",
+  "limits": {
+    "slots": 2,
+    "optimizationSlots": 1,
+    "decidedQueue": 4,
+    "activeThreads": 10,
+    "optimizationIssuesWaiting": 5
+  },
+  "models": {
+    "mechanical": "anthropic/claude-sonnet-5-5"
+  },
+  "tracks": [
+    {
+      "label": "track:control-plane",
+      "color": "1d76db",
+      "description": "Control plane track",
+      "directories": ["apps/server"]
+    },
+    {
+      "label": "track:web",
+      "color": "fbca04",
+      "description": "Web UI track",
+      "directories": ["apps/web"]
+    },
+    {
+      "label": "track:host",
+      "color": "0e8a16",
+      "description": "Host track",
+      "directories": ["apps/host-agent", "husk"]
+    },
+    {
+      "label": "track:agent",
+      "color": "5319e7",
+      "description": "Agent track",
+      "directories": [
+        "packages/model-proxy",
+        "packages/agent-runner",
+        "husk/apiKeyHelper"
+      ]
+    },
+    {
+      "label": "track:tooling",
+      "color": "bfd4f2",
+      "description": "Repo tooling, CI, and templates",
+      "directories": [".github", ".agents/skills", "deploy", "docs/README.md"]
+    },
+    {
+      "label": "track:contracts",
+      "color": "b60205",
+      "description": "Shared contracts in packages/protocol, owned by the orchestrator",
+      "directories": ["packages/protocol"]
+    }
+  ],
+  "restrictedDirectories": [
+    {
+      "path": "packages/protocol",
+      "onlyLabel": "track:contracts"
+    }
+  ],
+  "researchLabel": "spike",
+  "extraLabels": [
+    {
+      "name": "phase:0",
+      "color": "c5def5",
+      "description": "Phase 0: spike and tooling"
+    },
+    {
+      "name": "phase:1",
+      "color": "c5def5",
+      "description": "Phase 1: contracts and specs"
+    },
+    {
+      "name": "phase:2",
+      "color": "c5def5",
+      "description": "Phase 2: core"
+    },
+    {
+      "name": "phase:3",
+      "color": "c5def5",
+      "description": "Phase 3: inside the husk and lifecycle"
+    }
+  ],
+  "sensitiveAreas": [
+    "auth and sessions",
+    "credentials and secrets",
+    "network isolation (ACL, firewall, nft)",
+    "the deploy approval gate",
+    "CI runner security",
+    "permissions",
+    "breaking changes to packages/protocol or the HTTP API"
+  ],
+  "deepReviewPaths": ["deploy/", "husk/", "packages/protocol/"],
+  "flakyTestRerun": "bun test <file> -t \"<name>\" --rerun-each 20",
+  "mergeQueue": {
+    "enabled": true,
+    "rulesetName": "protect-main"
+  },
+  "deploy": {
+    "enabled": true,
+    "environment": "chocolate",
+    "workflow": ".github/workflows/deploy-approval.yml",
+    "runsOn": ["self-hosted", "linux", "x64", "incus"],
+    "reviewers": ["ceceradio"]
+  }
+}

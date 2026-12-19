@@ -8,6 +8,7 @@ Owned by the **tooling** track (`track:tooling`).
 
 - A machine with Ubuntu 24.04 or Debian 12, root access, and a LAN address.
   Husks are VMs, so the CPU must support virtualization (KVM).
+  The containers and the husks run Ubuntu 26.04 on either machine OS.
 - At least 16 GiB of free memory: 6 GiB for the control plane, 2 GiB for the host agent and the system, 4 GiB for one husk, and 4 GiB for a template build.
   Each 4 GiB more gives room for one more running husk.
   `install` stops before it changes anything if the machine is too small when it chooses the limits.
@@ -61,10 +62,10 @@ Each step first checks the current state, and makes no change if the state is al
    If UFW is active, it adds the UFW rules that the bridges need; see [UFW](#ufw).
 4. Makes two restricted Incus projects: `hd` for the containers, and `husks` for the husk VMs, with the limits you chose.
    The husks' network device has port isolation, so husks do not reach each other.
-5. Makes two unprivileged Ubuntu 24.04 containers in `hd`: `hd-control` (`10.77.0.10`, 2 CPU, 6 GiB) and `hd-host` (`10.77.0.11`, 1 CPU, 1 GiB).
+5. Makes two unprivileged Ubuntu 26.04 containers in `hd`: `hd-control` (`10.77.0.10`, 2 CPU, 6 GiB) and `hd-host` (`10.77.0.11`, 1 CPU, 1 GiB).
    A proxy device sends port 443 of the LAN address to Caddy in `hd-control`.
    In mDNS portal mode, a second proxy device makes the root-only socket for the portal names; see [Portals](#portals).
-6. In `hd-control`: Postgres and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of the branch (default: `main`), the web UI, and Caddy with its own certificate authority (`tls internal`).
+6. In `hd-control`: Postgres 18 and Redis on localhost only, Bun at the version in `package.json` (checked against [`bun.sha256`](bun.sha256)), the server from a checkout of the branch (default: `main`), the web UI, and Caddy with its own certificate authority (`tls internal`).
    It makes the credential key and runs `migrate`.
 7. In `hd-host`: the host agent, with a restricted Incus certificate that works only in the project `husks`, and a host token from the control plane.
    It sets `HD_BASE_VM` in `host-agent.env` to the value of `HD_HUSK_TEMPLATE`, so template builds copy the VM that `build-husk-base.sh` builds; `update` and auto-update do this too.
@@ -121,6 +122,7 @@ At the end, it prints the next steps:
 | `add-host` | On a second machine: only `hd-host` and the project `husks`, for an existing control plane |
 | `update [--commit <c>]` | Moves both containers to a newer commit on the branch (default: the newest), runs `migrate`, and restarts. It dumps the database first, and keeps the 5 newest pre-update dumps. If `husk/`, `packages/agent-runner/`, `packages/protocol/`, or `bun.lock` changed, it rebuilds the template. It refuses an older commit. |
 | `auto-update on --approvers <ids>` \| `off` | Turns on or off the timer that updates by itself to the newest commit on the branch that a person approved on GitHub and that passes CI. Off by default; see [Auto-update](#auto-update). |
+| `upgrade-control` \| `upgrade-control finish` \| `upgrade-control undo` | Moves an older `hd-control` to a new Ubuntu 26.04 container with Postgres 18 and keeps the old one, stopped, as `hd-control-old`; see [Upgrade hd-control to Ubuntu 26.04](#upgrade-hd-control-to-ubuntu-2604). `finish` deletes the old container, and `undo` goes back to it. |
 | `status` | Shows the objects that `hd-setup` made, the containers, the services, for each host agent its last connect or disconnect and its last capacity report, and the state of auto-update |
 | `uninstall` | Removes every container, project, network, ACL, trusted certificate, UFW rule, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |
 
@@ -343,6 +345,45 @@ Auto-update runs only on the control plane's machine, because it reads the runni
 **A second machine (`add-host`) does not update by itself.**
 After each auto-update, run `sudo ~/holographic-donkey/deploy/hd-setup update` on each second machine, so its host agent runs the same commit as the control plane.
 
+## Upgrade hd-control to Ubuntu 26.04
+
+An install from before [#407](https://github.com/albany-raccoon-collective/holographic-donkey/issues/407) has Ubuntu 24.04 containers, so `hd-control` runs Postgres 16.
+`update` and auto-update keep these containers, and still update them in place.
+They never make a new container: after an `update`, `hd-setup` prints a line that tells you to run `upgrade-control`.
+New containers, from `install` or `add-host`, are Ubuntu 26.04.
+
+`upgrade-control` moves `hd-control` to a new Ubuntu 26.04 container with Postgres 18, at the same commit:
+
+1. It stops if a turn runs, or if `hd-control` already runs Ubuntu 26.04.
+2. It stops `hd-server`, and copies from `hd-control` a database dump, `/etc/holographic-donkey` (the settings and the credential key), Caddy's data (with the root certificate that devices and `hd-host` trust), and the Redis data (the job queue).
+   It keeps the dump on the machine as `/var/backups/holographic-donkey/upgrade-<commit>-<time>.dump`.
+   The other files stay on the machine only until they are in the new container, so the credential key is never next to the dumps.
+3. It stops the old container and renames it to `hd-control-old`.
+   It does not delete or change its data.
+   The new container takes its MAC address and its address `10.77.0.10`, so the DHCP lease and the proxy devices go with them.
+   The old container does not start at a reboot.
+4. It makes the new `hd-control`, with the same devices, and runs `install.sh control` with `HD_MOVE_DIR`.
+   `install.sh` puts the files in place before the services start, and restores the dump through the `HD_RESTORE_DUMP` path.
+5. It checks that the new container has the same Caddy root certificate, that `hd-server` answers, and that `hd-host` connects again.
+
+If a step fails, `upgrade-control` deletes the new container, gives the old one its name, address, and MAC address again, and starts it.
+The old container has its own database, as it was before the upgrade, so nothing is lost.
+The project `hd` gets room for the third container (2 CPU, 6 GiB, 1 instance) while `hd-control-old` exists.
+
+When the new `hd-control` works for you, delete the old container with `upgrade-control finish`.
+To go back to the old container later, run `upgrade-control undo`.
+It dumps the database of the new container to `/var/backups/holographic-donkey/undo-<time>.dump` first, because the old container does not have the changes made after the upgrade.
+`undo` also repairs an upgrade or a rollback that a kill or a reboot stopped in the middle.
+`install` and `uninstall` stop while `hd-control-old` exists, because they could lose its data: run `finish` or `undo` first.
+After `undo`, run `update`, so that `hd-control` runs the same commit as `hd-host` again.
+An existing `hd-host` stays on Ubuntu 24.04: it has no database, and `upgrade-control` does not move it.
+The web UI is down from the dump until the new `hd-server` starts: 1 to 2 minutes in the tests, with a small database.
+Do not start a turn before `upgrade-control` ends: the new `hd-server` answers during the last checks, and a rollback after them loses that turn.
+Run `upgrade-control` in `tmux` or `screen`, so that a dropped SSH session does not stop it.
+If a signal stops it, the rollback still runs.
+The machine needs free disk for a second `hd-control` (about 5 GiB) until `finish`.
+The nightly backup fails if it runs during the upgrade, because `hd-control` is stopped then.
+
 ## A second machine
 
 On the control plane's machine, install with `--remote-hosts`, so host agents on other machines can reach the husk listener on port 8443 of its LAN address.
@@ -433,7 +474,7 @@ The credential key is a file, so it is never in the database dumps.
 | `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update and its approval gate, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus or GitHub. The gate's workflow is `.github/workflows/deploy-approval.yml`. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-portal-mdns`, `hd-portal-mdns.service` | The mDNS names of the portals, on the machine, in mDNS portal mode |
-| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, and the portal steps without Incus. It also tests the check of the Zabbly key with real gpg. |
+| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, the portal steps, and the steps of `upgrade-control` without Incus. It also tests the check of the Zabbly key with real gpg. |
 | `testdata/` | Key files for the tests of the Zabbly key: the real Zabbly key, and two test-only keys without secret material |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
@@ -504,7 +545,7 @@ The server refuses a portal domain on the registrable domain of the web host, su
 It compares the last two labels of the two names, so it also refuses two names that share a public suffix with two labels, such as `co.uk`.
 
 Caddy 2.8 and later deprecate `ask` in `on_demand_tls`.
-Ubuntu 24.04 has Caddy 2.6.2, which does not have the replacement.
+Ubuntu 24.04 and 26.04 both have Caddy 2.6.2, which does not have the replacement.
 Before you upgrade Caddy, change the `Caddyfile` to the `permission http` module, and test again that Caddy issues no certificate when `/tls-ask` does not answer.
 
 ## Docker
@@ -565,6 +606,23 @@ With 4 paused husks, 1 husk runs at a time, or 2 while no template build runs, a
 ```sh
 sudo ~/holographic-donkey/deploy/hd-setup install --paused-husks 4 --running-husks 1 \
   --husk-cpu 18 --husk-memory 27GiB --husk-instances 11 --husk-disk 180GiB
+```
+
+Chocolate's `hd-control` is from before [#407](https://github.com/albany-raccoon-collective/holographic-donkey/issues/407), with Ubuntu 24.04 and Postgres 16.
+Move it to Ubuntu 26.04 and Postgres 18 one time, when no turn runs, in `tmux`.
+If auto-update already deployed the newest commit, `update` installs the same commit again.
+
+```sh
+git -C ~/holographic-donkey pull
+sudo ~/holographic-donkey/deploy/hd-setup update
+sudo ~/holographic-donkey/deploy/hd-setup upgrade-control
+```
+
+Then open the web UI and check it.
+When it works, delete the old container:
+
+```sh
+sudo ~/holographic-donkey/deploy/hd-setup upgrade-control finish
 ```
 
 Make one change by hand, because `ci-vms` is not part of Holographic Donkey.

@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -1626,4 +1627,264 @@ test("hd-portal-mdns announces portal names up to its cap, and stops the ones th
   // A stop of the service stops each avahi-publish.
   await Bun.sleep(200);
   expect(read()).toContain(`stop ${THREAD}-p65535.local`);
+});
+
+// Runs the steps of upgrade-control with a stub of Incus that keeps each
+// instance in a directory: its image, MAC address, address, autostart, and
+// state. The stub copies three behaviors of real Incus that #407 found:
+// - It refuses an address or a MAC address that another instance has, also
+//   a stopped one.
+// - A change of the address writes the dnsmasq entry of the instance with
+//   the MAC address that it has then. An unset of the address gives an
+//   instance without a MAC address a new one.
+// - At a start, DHCP gives the fixed address only if the entry of the
+//   instance has its MAC address and no other entry has it.
+// The first call makes the old install: hd-control and hd-host on 24.04.
+const OLD_MAC = "10:66:6a:d3:42:14";
+// `install` is the body of install_app, the install in the new container.
+const INSTALL_FAILS = "echo 'install failed' >&2; return 1";
+function upgrade(body: string, install = ":") {
+  const state = join(dir, "state");
+  for (const d of ["inst", "dns", "state"])
+    mkdirSync(join(dir, d), { recursive: true });
+  return bash(`
+if ((EUID == 0)); then echo "refusing to run as root" >&2; exit 3; fi
+. ${hdSetup}
+state_dir=${state} state=${state}/setup-state backups=${dir}/backups
+health_tries=1 health_settle=0 assume_yes=1 remote_hosts=0
+I=${dir}/inst N=${dir}/dns P=${dir}/project
+v() { cat "$I/$1/$2" 2>/dev/null || true; }
+others_have() {
+  local f
+  for f in "$I"/*/"$1"; do
+    [[ $f != "$I/$2/$1" && -s $f && $(<"$f") == "$3" ]] && return 0
+  done
+  return 1
+}
+entry() {
+  if [[ -n $(v "$1" addr) ]]; then echo "$(v "$1" mac),$(v "$1" addr)"; else v "$1" mac; fi >"$N/$1"
+}
+incus() {
+  [[ $1 == --project ]] && shift 2
+  local n kv m ip
+  case "$1 $2" in
+  "init --project")
+    n=$5
+    mkdir "$I/$n"
+    echo "$4" >"$I/$n/image"
+    echo STOPPED >"$I/$n/state"
+    echo "10:66:6a:00:00:$((RANDOM % 90 + 10))" >"$I/$n/mac"
+    for kv in "\${@:6}"; do
+      case $kv in
+      volatile.eth0.hwaddr=*)
+        if others_have mac "$n" "\${kv#*=}"; then rm -rf "\${I:?}/$n"; echo "MAC address already defined" >&2; return 1; fi
+        echo "\${kv#*=}" >"$I/$n/mac" ;;
+      boot.autostart=*) echo "\${kv#*=}" >"$I/$n/autostart" ;;
+      esac
+    done ;;
+  "info "*) [[ -d $I/$2 ]] ;;
+  "project get") sed -n "s/^$4=//p" "$P" ;;
+  "project set") sed -i "/^\${4%%=*}=/d" "$P" && echo "$4" >>"$P" ;;
+  "config get")
+    case $4 in
+    volatile.eth0.hwaddr) v "$3" mac ;;
+    boot.autostart) v "$3" autostart ;;
+    image.release) if [[ $(v "$3" image) == *26.04 ]]; then echo resolute; else echo noble; fi ;;
+    *) v "$3" "$4" ;;
+    esac ;;
+  "config set")
+    case $4 in
+    volatile.eth0.hwaddr=*)
+      if others_have mac "$3" "\${4#*=}"; then echo "MAC address already defined" >&2; return 1; fi
+      echo "\${4#*=}" >"$I/$3/mac" ;;
+    boot.autostart=*) echo "\${4#*=}" >"$I/$3/autostart" ;;
+    *) echo "\${4#*=}" >"$I/$3/\${4%%=*}" ;;
+    esac ;;
+  "config unset") : >"$I/$3/mac" ;;
+  "config device")
+    case $3 in
+    get) if [[ $6 == type ]]; then echo nic; else v "$4" addr; fi ;;
+    set | override)
+      if others_have addr "$4" "\${6#*=}"; then echo "IP address already defined" >&2; return 1; fi
+      echo "\${6#*=}" >"$I/$4/addr"
+      entry "$4" ;;
+    unset)
+      : >"$I/$4/addr"
+      [[ -s $I/$4/mac ]] || echo "10:66:6a:ff:00:$((RANDOM % 90 + 10))" >"$I/$4/mac"
+      entry "$4" ;;
+    esac ;;
+  "start "*)
+    m=$(v "$2" mac) ip=10.77.0.99
+    if [[ $(cat "$N/$2" 2>/dev/null) == "$m,"* ]] && ! grep -lx -- "$m.*" "$N"/* | grep -vqx "$N/$2"; then ip=$(v "$2" addr); fi
+    echo RUNNING >"$I/$2/state"
+    echo "$ip" >"$I/$2/ip" ;;
+  "stop "*) echo STOPPED >"$I/$2/state" && : >"$I/$2/ip" ;;
+  "restart --force") return 1 ;;
+  "rename "*) mv "$I/$2" "$I/$3" && mv "$N/$2" "$N/$3" ;;
+  "delete --force") rm -rf "\${I:?}/$3" "\${N:?}/$3" ;;
+  "list "*) if [[ $6 == s ]]; then v "$2" state; else echo "$(v "$2" ip) (eth0)"; fi ;;
+  "exec --project") [[ $(v "$4" state) == RUNNING ]] ;;
+  "file pull") touch "\${@: -1}hd.dump" "\${@: -1}files.tar" ;;
+  "file push") ;;
+  *) echo "incus stub: $*" >&2; return 1 ;;
+  esac
+}
+mk() {
+  mkdir -p "$I/$1"
+  echo images:ubuntu/24.04 >"$I/$1/image"
+  echo "$2" >"$I/$1/mac"
+  echo "$3" >"$I/$1/addr"
+  echo true >"$I/$1/autostart"
+  entry "$1"
+  incus start "$1"
+}
+if [[ ! -f $P ]]; then
+  printf 'set ROLE=control\\nset NET=10.77\\nset LAN_ADDRESS=192.168.1.20\\nset HOST_ID=chocolate\\n' >"$state"
+  printf 'limits.cpu=3\\nlimits.memory=7GiB\\nlimits.instances=2\\n' >"$P"
+  echo ROOT >"$state_dir/caddy-root.crt"
+  mk hd-control ${OLD_MAC} 10.77.0.10
+  mk hd-host 10:66:6a:12:27:ed 10.77.0.11
+fi
+in_ctl() {
+  case "$*" in
+  *os-release*) v hd-control image | sed 's|.*/||' ;;
+  *installed-commit*) echo ${"a".repeat(40)} ;;
+  *root.crt*) echo ROOT ;;
+  esac
+}
+in_host() { :; }
+running_turns() { echo 0; }
+server_answers() { [[ $(v hd-control state) == RUNNING ]]; }
+host_registered() { :; }
+proxy_device() { :; }
+ensure_portal_names_device() { :; }
+install_app() { ${install}; }
+id() { echo 0; }
+${body}
+`);
+}
+const inst = (name: string, key: string) => {
+  try {
+    return readFileSync(join(dir, "inst", name, key), "utf8").trim();
+  } catch {
+    return "";
+  }
+};
+const hdLimits = () => readFileSync(join(dir, "project"), "utf8");
+const upgradeState = () => readFileSync(join(dir, "state/setup-state"), "utf8");
+
+test("upgrade-control moves hd-control to 26.04 at its address, keeps the old one stopped, and finish deletes it", () => {
+  const r = upgrade("upgrade_control");
+  expect(r.code).toBe(0);
+  expect(inst("hd-control", "image")).toBe("images:ubuntu/26.04");
+  expect(inst("hd-control", "ip")).toBe("10.77.0.10");
+  expect(inst("hd-control", "mac")).toBe(OLD_MAC);
+  expect(inst("hd-control-old", "image")).toBe("images:ubuntu/24.04");
+  expect(inst("hd-control-old", "state")).toBe("STOPPED");
+  expect(inst("hd-control-old", "autostart")).toBe("false");
+  expect(inst("hd-control-old", "addr")).toBe("");
+  // Room for the stopped old container: 2 CPU, 6 GiB, and 1 instance more.
+  expect(hdLimits()).toContain("limits.cpu=5\n");
+  expect(hdLimits()).toContain("limits.memory=13GiB\n");
+  expect(hdLimits()).toContain("limits.instances=3\n");
+  expect(upgradeState()).toContain("instance hd/hd-control-old\n");
+  expect(
+    readdirSync(join(dir, "backups")).filter((f) =>
+      f.startsWith("upgrade-aaaaaaaaaaaa-"),
+    ),
+  ).toHaveLength(1);
+
+  expect(upgrade("upgrade_control").out).toContain(
+    "hd-control-old exists from an earlier upgrade",
+  );
+
+  expect(upgrade("upgrade_finish").code).toBe(0);
+  expect(existsSync(join(dir, "inst", "hd-control-old"))).toBe(false);
+  expect(hdLimits()).toContain("limits.instances=2\n");
+  expect(hdLimits()).toContain("limits.memory=7GiB\n");
+  expect(upgradeState()).not.toContain("hd-control-old");
+  expect(upgradeState()).not.toContain("OLD_CONTROL_MAC");
+  expect(inst("hd-control", "ip")).toBe("10.77.0.10");
+
+  const again = upgrade("upgrade_control");
+  expect(again.code).toBe(0);
+  expect(again.out).toContain("hd-control already runs Ubuntu 26.04.");
+});
+
+test.each([
+  ["a failed install", "upgrade_control", INSTALL_FAILS, 1],
+  // A dropped SSH session. bash runs the EXIT trap with $? = 0, and after
+  // the trap it ends with the signal, so it has no exit code.
+  [
+    "a SIGHUP during the install",
+    "upgrade_control",
+    "kill -HUP $$; sleep 0.2",
+    null,
+  ],
+  ["undo after an upgrade", "upgrade_control; upgrade_undo", ":", 0],
+  // A dropped SSH session can send SIGHUP again, here at the start of the
+  // rollback.
+  [
+    "a second SIGHUP during the rollback",
+    `eval "$(declare -f upgrade_back | sed '1s/upgrade_back/upgrade_back_real/')"
+     upgrade_back() { kill -HUP $$; sleep 0.2; upgrade_back_real; }
+     upgrade_control`,
+    "kill -HUP $$; sleep 0.2",
+    null,
+  ],
+  // A kill of the rollback after the rename, before the MAC address and the
+  // address: hd-control-old is gone, and undo finishes the steps.
+  [
+    "undo after a rollback that stopped after the rename",
+    `upgrade_control
+     incus --project hd delete --force hd-control
+     incus --project hd rename hd-control-old hd-control
+     upgrade_undo`,
+    ":",
+    0,
+  ],
+])(
+  "%s puts the old hd-control back at its address, with its MAC address and autostart",
+  (_, body, install, code) => {
+    const r = upgrade(body as string, install as string);
+    expect(r.code).toBe(code as number | null);
+    if (install === INSTALL_FAILS) expect(r.out).toContain("install failed");
+    expect(r.out).toContain("The old hd-control runs again");
+    expect(inst("hd-control", "image")).toBe("images:ubuntu/24.04");
+    expect(inst("hd-control", "state")).toBe("RUNNING");
+    expect(inst("hd-control", "ip")).toBe("10.77.0.10");
+    expect(inst("hd-control", "mac")).toBe(OLD_MAC);
+    expect(inst("hd-control", "autostart")).toBe("true");
+    expect(existsSync(join(dir, "inst", "hd-control-old"))).toBe(false);
+    expect(hdLimits()).toContain("limits.instances=2\n");
+    expect(upgradeState()).not.toContain("hd-control-old");
+    expect(upgradeState()).not.toContain("OLD_CONTROL_MAC");
+  },
+);
+
+test.each(["cmd_install", "cmd_uninstall"])(
+  "%s stops while hd-control-old exists, and changes nothing",
+  (cmd) => {
+    expect(upgrade("upgrade_control").code).toBe(0);
+    const before = upgradeState();
+    const r = upgrade(cmd);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("an upgrade of hd-control is open");
+    expect(r.out).toContain("upgrade-control finish");
+    expect(upgradeState()).toBe(before);
+    expect(inst("hd-control-old", "state")).toBe("STOPPED");
+  },
+);
+
+test("after a finish that a kill stopped after the delete, undo changes nothing, and finish removes the old record", () => {
+  expect(upgrade("upgrade_control").code).toBe(0);
+  const r = upgrade(`incus --project hd delete --force hd-control-old
+upgrade_undo`);
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("nothing to go back to");
+  expect(inst("hd-control", "image")).toBe("images:ubuntu/26.04");
+  expect(inst("hd-control", "ip")).toBe("10.77.0.10");
+  expect(upgrade("upgrade_finish").code).toBe(1);
+  expect(upgradeState()).not.toContain("OLD_CONTROL_MAC");
+  expect(upgradeState()).not.toContain("hd-control-old");
 });

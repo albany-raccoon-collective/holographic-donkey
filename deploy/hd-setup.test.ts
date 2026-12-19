@@ -1641,7 +1641,9 @@ test("hd-portal-mdns announces portal names up to its cap, and stops the ones th
 //   instance has its MAC address and no other entry has it.
 // The first call makes the old install: hd-control and hd-host on 24.04.
 const OLD_MAC = "10:66:6a:d3:42:14";
-function upgrade(body: string, installFails = false) {
+// `install` is the body of install_app, the install in the new container.
+const INSTALL_FAILS = "echo 'install failed' >&2; return 1";
+function upgrade(body: string, install = ":") {
   const state = join(dir, "state");
   for (const d of ["inst", "dns", "state"])
     mkdirSync(join(dir, d), { recursive: true });
@@ -1750,7 +1752,8 @@ server_answers() { [[ $(v hd-control state) == RUNNING ]]; }
 host_registered() { :; }
 proxy_device() { :; }
 ensure_portal_names_device() { :; }
-install_app() { ${installFails ? "echo 'install failed' >&2; return 1" : ":"}; }
+install_app() { ${install}; }
+id() { echo 0; }
 ${body}
 `);
 }
@@ -1803,14 +1806,33 @@ test("upgrade-control moves hd-control to 26.04 at its address, keeps the old on
 });
 
 test.each([
-  ["a failed install", "upgrade_control", true],
-  ["undo after an upgrade", "upgrade_control; upgrade_undo", false],
+  ["a failed install", "upgrade_control", INSTALL_FAILS, 1],
+  // A dropped SSH session. bash runs the EXIT trap with $? = 0, and after
+  // the trap it ends with the signal, so it has no exit code.
+  [
+    "a SIGHUP during the install",
+    "upgrade_control",
+    "kill -HUP $$; sleep 0.2",
+    null,
+  ],
+  ["undo after an upgrade", "upgrade_control; upgrade_undo", ":", 0],
+  // A kill of the rollback after the rename, before the MAC address and the
+  // address: hd-control-old is gone, and undo finishes the steps.
+  [
+    "undo after a rollback that stopped after the rename",
+    `upgrade_control
+     incus --project hd delete --force hd-control
+     incus --project hd rename hd-control-old hd-control
+     upgrade_undo`,
+    ":",
+    0,
+  ],
 ])(
   "%s puts the old hd-control back at its address, with its MAC address and autostart",
-  (_, body, fails) => {
-    const r = upgrade(body as string, fails as boolean);
-    expect(r.code).toBe(fails ? 1 : 0);
-    if (fails) expect(r.out).toContain("install failed");
+  (_, body, install, code) => {
+    const r = upgrade(body as string, install as string);
+    expect(r.code).toBe(code as number | null);
+    if (install === INSTALL_FAILS) expect(r.out).toContain("install failed");
     expect(r.out).toContain("The old hd-control runs again");
     expect(inst("hd-control", "image")).toBe("images:ubuntu/24.04");
     expect(inst("hd-control", "state")).toBe("RUNNING");
@@ -1821,5 +1843,19 @@ test.each([
     expect(hdLimits()).toContain("limits.instances=2\n");
     expect(upgradeState()).not.toContain("hd-control-old");
     expect(upgradeState()).not.toContain("OLD_CONTROL_MAC");
+  },
+);
+
+test.each(["cmd_install", "cmd_uninstall"])(
+  "%s stops while hd-control-old exists, and changes nothing",
+  (cmd) => {
+    expect(upgrade("upgrade_control").code).toBe(0);
+    const before = upgradeState();
+    const r = upgrade(cmd);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("an upgrade of hd-control is open");
+    expect(r.out).toContain("upgrade-control finish");
+    expect(upgradeState()).toBe(before);
+    expect(inst("hd-control-old", "state")).toBe("STOPPED");
   },
 );

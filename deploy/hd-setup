@@ -31,6 +31,8 @@ key_keep=/var/backups/holographic-donkey-key
 image=images:ubuntu/26.04
 # The old hd-control, which upgrade-control keeps stopped until finish or undo.
 old_control=hd-control-old
+# The size of hd-control, in CPU and GiB of memory.
+control_cpu=2 control_gib=6
 meminfo=/proc/meminfo
 control_internal_name=hd-control.internal
 portal_names_device=hd-portal-names
@@ -548,13 +550,13 @@ ensure_project() {
   ensure_device "$name" profile default root disk pool="$pool" path=/ size="$root_size"
 }
 
-# The limits of the project hd: hd-control (2 CPU, 6 GiB) and hd-host
+# The limits of the project hd: hd-control ($control_cpu CPU, $control_gib GiB) and hd-host
 # (1 CPU, 1 GiB). Incus counts a stopped container, so the limits also hold
 # the old hd-control while upgrade-control keeps it.
 hd_project_limits() {
   local cpu=1 memory=1 instances=1
-  if [[ $role == control ]]; then cpu=3 memory=7 instances=2; fi
-  if exists --project hd info "$old_control"; then cpu=$((cpu + 2)) memory=$((memory + 6)) instances=$((instances + 1)); fi
+  if [[ $role == control ]]; then cpu=$((cpu + control_cpu)) memory=$((memory + control_gib)) instances=2; fi
+  if exists --project hd info "$old_control"; then cpu=$((cpu + control_cpu)) memory=$((memory + control_gib)) instances=$((instances + 1)); fi
   printf '%s\n' "limits.cpu=$cpu" "limits.memory=${memory}GiB" "limits.instances=$instances"
 }
 
@@ -647,7 +649,7 @@ ensure_portal_names_device() {
 ensure_containers() {
   step "Containers"
   if [[ $role == control ]]; then
-    ensure_container hd-control "$net.0.10" 2 6GiB
+    ensure_container hd-control "$net.0.10" "$control_cpu" "${control_gib}GiB"
     proxy_device hd-web 443
     if [[ $remote_hosts == 1 ]]; then proxy_device hd-husk 8443; fi
     ensure_portal_names_device
@@ -1390,10 +1392,16 @@ host_registered() {
 upgrade_control() {
   local release running work dump
   local root=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
-  if exists --project hd info "$old_control"; then
-    die "$old_control exists from an earlier upgrade. If hd-control works, delete the old container: sudo deploy/hd-setup upgrade-control finish. To go back to it: sudo deploy/hd-setup upgrade-control undo"
+  if upgrade_open; then
+    die "$old_control exists from an earlier upgrade, or its rollback did not end. If hd-control works, delete the old container: sudo deploy/hd-setup upgrade-control finish. To go back to it: sudo deploy/hd-setup upgrade-control undo"
   fi
   exists --project hd info hd-control || die "hd-control does not exist. Run install first."
+  # A kill after the stop of hd-control and before the rename leaves it
+  # stopped. Its hd-server is enabled, so a start brings it back.
+  if [[ $(incus --project hd list hd-control -f csv -c s) != RUNNING ]]; then
+    incus --project hd start hd-control
+    wait_for 60 in_ctl true || die "hd-control does not start."
+  fi
   release=$(control_release) || die "cannot read the Ubuntu release of hd-control."
   if [[ $release == "${image##*/}" ]]; then
     say "hd-control already runs Ubuntu $release."
@@ -1430,9 +1438,9 @@ upgrade_control() {
   # dnsmasq keeps the DHCP lease of the address for the MAC address of the
   # old container, so the new one takes that MAC address. Incus refuses an
   # address or a MAC address that another NIC has, also on a stopped
-  # instance, so the old container gives up both. A change of the address
-  # writes the dnsmasq entry with the MAC address of that time, so the MAC
-  # address goes first: else the old entry keeps it, and dnsmasq gives the
+  # instance. So the old container gives up both. A change of the address
+  # writes the dnsmasq entry with the MAC address of that time. So the MAC
+  # address goes first. Else the old entry keeps it, and dnsmasq gives the
   # new container no fixed address. A reboot must not start the old
   # container. upgrade_back gives the three settings back.
   save_setting OLD_CONTROL_MAC "$(incus --project hd config get "$old_control" volatile.eth0.hwaddr)"
@@ -1442,7 +1450,7 @@ upgrade_control() {
   converge_hd_limits
 
   step "New hd-control on $image"
-  ensure_container hd-control "$control_ip" 2 6GiB volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)"
+  ensure_container hd-control "$control_ip" "$control_cpu" "${control_gib}GiB" volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)"
   wait_for 30 control_has_address || die "the new hd-control did not get the address $control_ip."
   proxy_device hd-web 443
   if [[ $remote_hosts == 1 ]]; then proxy_device hd-husk 8443; fi
@@ -1469,36 +1477,39 @@ upgrade_control() {
 
 # The EXIT trap of upgrade_control. After a failure, the old hd-control runs
 # again with its own data. $1 is the work directory on this machine.
+# Each run of this trap is a failure, because the success path removes it
+# first. When a signal such as SIGHUP ends bash, $? is 0 here, so the exit
+# status is 1 then.
 upgrade_on_exit() {
   local code=$?
   trap - EXIT
   rm -rf "$1"
-  ((code == 0)) && return 0
   set +e
   say ""
   say "The upgrade failed. hd-setup puts the old hd-control back."
   upgrade_back
-  exit "$code"
+  exit $((code == 0 ? 1 : code))
 }
 
 # Puts the old hd-control back, if upgrade_control kept it: deletes the new
 # hd-control, gives the old one its name and address again, and starts it
 # and hd-server. The old one has its database as it was before the upgrade.
-# Returns 1 if hd-server does not answer.
+# Returns 1 if a step fails or hd-server does not answer. It is safe to run
+# again: OLD_CONTROL_MAC stays in the install state until the old container
+# has its MAC address and address again.
 upgrade_back() {
   if exists --project hd info "$old_control"; then
-    if exists --project hd info hd-control; then incus --project hd delete --force hd-control; fi
-    incus --project hd rename "$old_control" hd-control
-    unmade "instance hd/$old_control"
-    # The MAC address first, so the dnsmasq entry of the address has it.
-    if [[ -n $(setting OLD_CONTROL_MAC) ]]; then
-      incus --project hd config set hd-control volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)"
-    fi
-    incus --project hd config device set hd-control eth0 ipv4.address="$control_ip"
-    incus --project hd config set hd-control boot.autostart=true
-    sed -i '/^set OLD_CONTROL_MAC=/d' "$state"
-    converge_hd_limits
+    if exists --project hd info hd-control; then incus --project hd delete --force hd-control || return 1; fi
+    incus --project hd rename "$old_control" hd-control || return 1
   fi
+  if [[ -n $(setting OLD_CONTROL_MAC) ]]; then
+    # The MAC address first, so the dnsmasq entry of the address has it.
+    incus --project hd config set hd-control volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)" || return 1
+    incus --project hd config device set hd-control eth0 ipv4.address="$control_ip" || return 1
+    incus --project hd config set hd-control boot.autostart=true || return 1
+  fi
+  forget_old_control
+  converge_hd_limits
   if [[ $(incus --project hd list hd-control -f csv -c s) != RUNNING ]]; then incus --project hd start hd-control; fi
   wait_for 60 in_ctl true
   in_ctl systemctl start hd-server
@@ -1524,23 +1535,45 @@ upgrade_finish() {
     die "the new hd-control does not answer, so $old_control stays. To go back to it: sudo deploy/hd-setup upgrade-control undo"
   fi
   incus --project hd delete --force "$old_control"
-  unmade "instance hd/$old_control"
-  sed -i '/^set OLD_CONTROL_MAC=/d' "$state"
+  forget_old_control
   converge_hd_limits
   say "Deleted $old_control."
 }
 
-# Goes back to the old hd-control after an upgrade, or after an upgrade that
-# stopped in the middle. The changes in the new hd-control go to a dump.
+# Removes the records of the old hd-control from the install state.
+forget_old_control() {
+  unmade "instance hd/$old_control"
+  sed -i '/^set OLD_CONTROL_MAC=/d' "$state"
+}
+
+# True while an upgrade keeps the old hd-control, or while a rollback that a
+# kill stopped has not given it its MAC address and address again.
+upgrade_open() {
+  [[ -n $(setting OLD_CONTROL_MAC) ]] || { command -v incus >/dev/null && exists --project hd info "$old_control"; }
+}
+
+# install and uninstall stop while an upgrade is open: install could give
+# hd-host the CA and token of a new hd-control, and uninstall could delete the
+# only copy of the credential key, in hd-control-old.
+check_no_open_upgrade() {
+  if upgrade_open; then
+    die "an upgrade of hd-control is open: $old_control exists, or a rollback did not end. Nothing was changed. If hd-control works, run: sudo deploy/hd-setup upgrade-control finish. To go back to the old container, run: sudo deploy/hd-setup upgrade-control undo"
+  fi
+}
+
+# Goes back to the old hd-control after an upgrade. It also repairs an
+# upgrade or a rollback that stopped in the middle. The changes in the new
+# hd-control go to a dump.
 upgrade_undo() {
-  exists --project hd info "$old_control" || die "$old_control does not exist, so there is nothing to go back to."
+  upgrade_open || die "$old_control does not exist, so there is nothing to go back to."
   upgrade_settings
   if [[ $assume_yes != 1 ]]; then
     local answer
     read -rp "The old hd-control has the data from before the upgrade. Changes after the upgrade are not in it. Type yes: " answer </dev/tty
     [[ $answer == yes ]] || die "stopped."
   fi
-  if exists --project hd info hd-control && in_ctl test -f /opt/holographic-donkey/installed-commit; then
+  if exists --project hd info "$old_control" && exists --project hd info hd-control &&
+    in_ctl test -f /opt/holographic-donkey/installed-commit; then
     local file
     file=$backups/undo-$(date -u +%Y%m%dT%H%M%SZ).dump
     install -d -m 0700 "$backups"
@@ -1560,6 +1593,7 @@ upgrade_undo() {
 cmd_install() {
   role=control
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  check_no_open_upgrade
   backup_limit_ok
   plan_limits
   preflight control
@@ -1778,6 +1812,7 @@ cmd_status() {
 cmd_uninstall() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   [[ -f $state ]] || die "nothing is installed."
+  check_no_open_upgrade
   if [[ $assume_yes != 1 ]]; then
     local answer
     read -rp "Delete the containers, the husks, and the projects hd and husks? Type yes: " answer </dev/tty

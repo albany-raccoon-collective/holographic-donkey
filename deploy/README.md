@@ -373,10 +373,14 @@ The project `hd` gets room for the third container (2 CPU, 6 GiB, 1 instance) wh
 When the new `hd-control` works for you, delete the old container with `upgrade-control finish`.
 To go back to the old container later, run `upgrade-control undo`.
 It dumps the database of the new container to `/var/backups/holographic-donkey/undo-<time>.dump` first, because the old container does not have the changes made after the upgrade.
-`undo` also repairs an upgrade that a kill or a reboot stopped in the middle.
+`undo` also repairs an upgrade or a rollback that a kill or a reboot stopped in the middle.
+`install` and `uninstall` stop while `hd-control-old` exists, because they could lose its data: run `finish` or `undo` first.
 After `undo`, run `update`, so that `hd-control` runs the same commit as `hd-host` again.
 An existing `hd-host` stays on Ubuntu 24.04: it has no database, and `upgrade-control` does not move it.
-The web UI is down from the dump until the new `hd-server` starts: about 2 minutes in a test with a small database.
+The web UI is down from the dump until the new `hd-server` starts: 1 to 2 minutes in the tests, with a small database.
+Do not start a turn before `upgrade-control` ends: the new `hd-server` answers during the last checks, and a rollback after them loses that turn.
+Run `upgrade-control` in `tmux` or `screen`, so that a dropped SSH session does not stop it.
+If a signal stops it, the rollback still runs.
 The machine needs free disk for a second `hd-control` (about 5 GiB) until `finish`.
 The nightly backup fails if it runs during the upgrade, because `hd-control` is stopped then.
 
@@ -605,7 +609,7 @@ sudo ~/holographic-donkey/deploy/hd-setup install --paused-husks 4 --running-hus
 ```
 
 Chocolate's `hd-control` is from before [#407](https://github.com/albany-raccoon-collective/holographic-donkey/issues/407), with Ubuntu 24.04 and Postgres 16.
-Move it to Ubuntu 26.04 and Postgres 18 one time, at a moment with no running turns.
+Move it to Ubuntu 26.04 and Postgres 18 one time, when no turn runs, in `tmux`.
 If auto-update already deployed the newest commit, `update` installs the same commit again.
 
 ```sh

@@ -8,6 +8,8 @@
 #   hd-setup update     move to a newer commit on the branch and migrate
 #   hd-setup auto-update on|off|run
 #                       update by itself to approved commits that pass CI
+#   hd-setup upgrade-control [finish|undo]
+#                       move hd-control to a new Ubuntu 26.04 container
 #   hd-setup status     show what runs
 #   hd-setup uninstall  remove what install or add-host made
 #
@@ -25,7 +27,14 @@ state_dir=/var/lib/holographic-donkey
 state=$state_dir/setup-state
 backups=/var/backups/holographic-donkey
 key_keep=/var/backups/holographic-donkey-key
-image=images:ubuntu/24.04
+# The image of new containers. upgrade-control moves an older hd-control to it.
+image=images:ubuntu/26.04
+# The image.release key that Incus sets for a container of $image.
+image_release=resolute
+# The old hd-control, which upgrade-control keeps stopped until finish or undo.
+old_control=hd-control-old
+# The size of hd-control, in CPU and GiB of memory.
+control_cpu=2 control_gib=6
 meminfo=/proc/meminfo
 control_internal_name=hd-control.internal
 portal_names_device=hd-portal-names
@@ -58,6 +67,10 @@ Commands:
              Turn on or off the timer that updates to the newest commit on
              the branch that a person approved on GitHub, when its CI
              passes and no turn runs. Off by default.
+  upgrade-control [finish|undo]
+             Move hd-control to a new container on Ubuntu 26.04 and
+             Postgres 18, with its data. The old one stays, stopped, as
+             hd-control-old. finish deletes it, and undo goes back to it.
   status     Show the containers, projects, services, and connection.
   uninstall  Remove what install or add-host made. Keeps a final database
              dump and the credential key unless you give --purge.
@@ -361,7 +374,7 @@ ensure_api() {
   if [[ -z $address ]]; then
     address=$gateway:8443
     made "config core.https_address"
-    incus config set core.https_address "$address"
+    incus config set "core.https_address=$address"
     change "Incus API on $address"
   fi
   api_port=${address##*:}
@@ -539,10 +552,20 @@ ensure_project() {
   ensure_device "$name" profile default root disk pool="$pool" path=/ size="$root_size"
 }
 
+# The limits of the project hd: hd-control ($control_cpu CPU, $control_gib GiB) and hd-host
+# (1 CPU, 1 GiB). Incus counts a stopped container, so the limits also hold
+# the old hd-control while upgrade-control keeps it.
+hd_project_limits() {
+  local cpu=1 memory=1 instances=1
+  if [[ $role == control ]]; then cpu=$((cpu + control_cpu)) memory=$((memory + control_gib)) instances=2; fi
+  if exists --project hd info "$old_control"; then cpu=$((cpu + control_cpu)) memory=$((memory + control_gib)) instances=$((instances + 1)); fi
+  printf '%s\n' "limits.cpu=$cpu" "limits.memory=${memory}GiB" "limits.instances=$instances"
+}
+
 ensure_projects() {
   step "Projects"
-  local hd_limits=(limits.cpu=1 limits.memory=1GiB limits.instances=1)
-  if [[ $role == control ]]; then hd_limits=(limits.cpu=3 limits.memory=7GiB limits.instances=2); fi
+  local hd_limits
+  mapfile -t hd_limits < <(hd_project_limits)
   ensure_project hd hdctl0 20GiB restricted.devices.proxy=allow "${hd_limits[@]}"
   ensure_project husks hdhusk0 10GiB limits.cpu="$husk_cpu" limits.memory="$husk_memory" \
     limits.instances="$husk_instances" limits.disk="$husk_disk"
@@ -551,12 +574,14 @@ ensure_projects() {
   ensure_device husks profile default eth0 nic network=hdhusk0 name=eth0 security.port_isolation=true
 }
 
+# ensure_container <name> <address> <cpu> <memory> [<key=value> for a new container]
 ensure_container() {
-  local name=$1 address=$2 cpu=$3 memory=$4
+  local name=$1 address=$2 cpu=$3 memory=$4 kv extra=()
+  for kv in "${@:5}"; do extra+=(-c "$kv"); done
   made "instance hd/$name"
   if ! exists --project hd info "$name"; then
     incus init --project hd "$image" "$name" -c limits.cpu="$cpu" \
-      -c limits.memory="$memory" -c boot.autostart=true
+      -c limits.memory="$memory" -c boot.autostart=true "${extra[@]}"
     change "container $name"
   fi
   converge --project hd config "$name" -- limits.cpu="$cpu" limits.memory="$memory" boot.autostart=true
@@ -626,7 +651,7 @@ ensure_portal_names_device() {
 ensure_containers() {
   step "Containers"
   if [[ $role == control ]]; then
-    ensure_container hd-control "$net.0.10" 2 6GiB
+    ensure_container hd-control "$net.0.10" "$control_cpu" "${control_gib}GiB"
     proxy_device hd-web 443
     if [[ $remote_hosts == 1 ]]; then proxy_device hd-husk 8443; fi
     ensure_portal_names_device
@@ -1320,11 +1345,268 @@ summary() {
   if ((changes == 0)); then say "No changes: the setup was already correct."; else say "$changes changes."; fi
 }
 
+# --- Upgrade of hd-control (#407) -----------------------------------------
+
+# The directory in the old and the new hd-control for the files that move.
+upgrade_dir=/var/lib/hd-upgrade
+
+# The Ubuntu release of hd-control, such as 24.04.
+control_release() {
+  # shellcheck disable=SC2016 # it expands in hd-control
+  in_ctl sh -c '. /etc/os-release && printf %s "$VERSION_ID"'
+}
+
+# The settings of the control container from the install state.
+upgrade_settings() {
+  role=control
+  repo_settings
+  net=$(setting NET) lan_address=$(setting LAN_ADDRESS) host_id=$(setting HOST_ID)
+  [[ -n $net && -n $lan_address && -n $host_id ]] || die "the install state has no NET, LAN_ADDRESS, or HOST_ID. Run install first."
+  portal_domain=$(setting PORTAL_DOMAIN)
+  portal_domain=${portal_domain:-$PORTALS_OFF}
+  if [[ $(setting REMOTE_HOSTS) == 1 ]]; then remote_hosts=1; fi
+  control_ip=$net.0.10
+}
+
+converge_hd_limits() {
+  local limits
+  mapfile -t limits < <(hd_project_limits)
+  converge project hd -- "${limits[@]}"
+}
+
+# True when hd-control has its address. The proxy devices and the dnsmasq
+# name hd-control.internal use it.
+control_has_address() {
+  [[ $(incus --project hd list hd-control -f csv -c 4) == "$control_ip "* ]]
+}
+
+# True when hd-server logged a register of this machine's host agent.
+host_registered() {
+  in_ctl journalctl -u hd-server --no-pager -o cat |
+    jq -eR --arg id "$host_id" 'fromjson? | select(.hostId == $id and .message == "host registered")' >/dev/null
+}
+
+# Moves hd-control to a new container on $image with its data: the database
+# through a dump, which install.sh restores with HD_RESTORE_DUMP, and the
+# settings, the credential key, Caddy's root certificate, and the Redis data.
+# The old container stays, stopped, as $old_control. If a step fails, the
+# EXIT trap puts the old container back.
+upgrade_control() {
+  local release running work dump
+  local root=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+  if upgrade_open; then
+    die "$old_control exists from an earlier upgrade, or its rollback did not end. If hd-control works, delete the old container: sudo deploy/hd-setup upgrade-control finish. To go back to it: sudo deploy/hd-setup upgrade-control undo"
+  fi
+  exists --project hd info hd-control || die "hd-control does not exist. Run install first."
+  # A kill after the stop of hd-control and before the rename leaves it
+  # stopped. Its hd-server is enabled, so a start brings it back.
+  if [[ $(incus --project hd list hd-control -f csv -c s) != RUNNING ]]; then
+    incus --project hd start hd-control
+    wait_for 60 in_ctl true || die "hd-control does not start."
+  fi
+  release=$(control_release) || die "cannot read the Ubuntu release of hd-control."
+  if [[ $release == "${image##*/}" ]]; then
+    say "hd-control already runs Ubuntu $release."
+    return 0
+  fi
+  upgrade_settings
+  commit=$(in_ctl cat /opt/holographic-donkey/installed-commit) && is_sha "$commit" ||
+    die "cannot read the installed commit in hd-control."
+  running=$(running_turns) && is_number "$running" || die "cannot count the running turns."
+  ((running == 0)) || die "$running turn(s) run. Run upgrade-control again when no turn runs. Nothing was changed."
+  [[ -s $state_dir/caddy-root.crt ]] || die "$state_dir/caddy-root.crt is missing. Run install first."
+
+  dump=$backups/upgrade-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ).dump
+  work=$(mktemp -d)
+  # shellcheck disable=SC2064 # $work expands now
+  trap "upgrade_on_exit '$work'" EXIT
+  step "Copy the data of hd-control (Ubuntu $release)"
+  # hd-server stops first, so the data does not change after the copy.
+  in_ctl systemctl stop hd-server
+  in_ctl redis-cli SAVE >/dev/null
+  # shellcheck disable=SC2016 # it expands in hd-control
+  in_ctl sh -c 'set -e; rm -rf "$1"; install -d -m 0700 "$1"; cd "$1"
+    runuser -u postgres -- pg_dump --format=custom hd >hd.dump
+    tar -C / -cpf files.tar etc/holographic-donkey var/lib/caddy/.local/share/caddy var/lib/redis/dump.rdb' sh "$upgrade_dir"
+  incus file pull --project hd "hd-control$upgrade_dir/hd.dump" "hd-control$upgrade_dir/files.tar" "$work/"
+  install -d -m 0700 "$backups"
+  install -m 0600 "$work/hd.dump" "$dump"
+  say "Dumped the database to $dump"
+
+  step "Keep the old container as $old_control"
+  incus --project hd stop hd-control
+  made "instance hd/$old_control"
+  incus --project hd rename hd-control "$old_control"
+  # dnsmasq keeps the DHCP lease of the address for the MAC address of the
+  # old container, so the new one takes that MAC address. Incus refuses an
+  # address or a MAC address that another NIC has, also on a stopped
+  # instance. So the old container gives up both. A change of the address
+  # writes the dnsmasq entry with the MAC address of that time. So the MAC
+  # address goes first. Else the old entry keeps it, and dnsmasq gives the
+  # new container no fixed address. A reboot must not start the old
+  # container. upgrade_back gives the three settings back.
+  save_setting OLD_CONTROL_MAC "$(incus --project hd config get "$old_control" volatile.eth0.hwaddr)"
+  incus --project hd config unset "$old_control" volatile.eth0.hwaddr
+  incus --project hd config device unset "$old_control" eth0 ipv4.address
+  incus --project hd config set "$old_control" boot.autostart=false
+  converge_hd_limits
+
+  step "New hd-control on $image"
+  ensure_container hd-control "$control_ip" "$control_cpu" "${control_gib}GiB" volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)"
+  wait_for 30 control_has_address || die "the new hd-control did not get the address $control_ip."
+  proxy_device hd-web 443
+  if [[ $remote_hosts == 1 ]]; then proxy_device hd-husk 8443; fi
+  ensure_portal_names_device
+  in_ctl install -d -m 0700 "$upgrade_dir"
+  incus file push --project hd "$work/hd.dump" "$work/files.tar" "hd-control$upgrade_dir/" >/dev/null
+  # files.tar has the credential key, which must not stay next to the dumps.
+  rm -rf "$work"
+  install_app hd-control control HD_MOVE_DIR="$upgrade_dir" HD_REPO_URL="$repo_url" HD_BRANCH="$branch"
+  in_ctl rm -rf "$upgrade_dir"
+
+  step "Check the new hd-control"
+  in_ctl cat "$root" | cmp -s - "$state_dir/caddy-root.crt" ||
+    die "the new hd-control has another Caddy root certificate."
+  server_healthy || die "hd-server in the new hd-control does not answer."
+  # The host agent connects again now, not after its next try.
+  in_host systemctl restart hd-host-agent
+  wait_for 120 host_registered || die "hd-host did not connect to the new hd-control."
+  trap - EXIT
+  say "hd-control runs Ubuntu $(control_release) and Postgres $(in_ctl runuser -u postgres -- psql -Atc 'SHOW server_version' | cut -d' ' -f1), with the data of the old one."
+  say "The old container $old_control is stopped and kept. When hd-control works for you, delete it: sudo deploy/hd-setup upgrade-control finish"
+  say "To go back to it, which loses the changes made after now: sudo deploy/hd-setup upgrade-control undo"
+}
+
+# The EXIT trap of upgrade_control. After a failure, the old hd-control runs
+# again with its own data. $1 is the work directory on this machine.
+# Each run of this trap is a failure, because the success path removes it
+# first. When a signal such as SIGHUP ends bash, $? is 0 here, so the exit
+# status is 1 then.
+upgrade_on_exit() {
+  local code=$?
+  trap - EXIT
+  # A dropped SSH session can send SIGHUP more than one time. The rollback
+  # must not stop at the second one.
+  trap '' HUP INT TERM
+  rm -rf "$1"
+  set +e
+  say ""
+  say "The upgrade failed. hd-setup puts the old hd-control back."
+  upgrade_back
+  exit $((code == 0 ? 1 : code))
+}
+
+# Puts the old hd-control back, if upgrade_control kept it: deletes the new
+# hd-control, gives the old one its name and address again, and starts it
+# and hd-server. The old one has its database as it was before the upgrade.
+# Returns 1 if a step fails or hd-server does not answer. It is safe to run
+# again: OLD_CONTROL_MAC stays in the install state until the old container
+# has its MAC address and address again.
+upgrade_back() {
+  if exists --project hd info "$old_control"; then
+    if exists --project hd info hd-control; then incus --project hd delete --force hd-control || return 1; fi
+    incus --project hd rename "$old_control" hd-control || return 1
+  fi
+  if [[ -n $(setting OLD_CONTROL_MAC) ]]; then
+    # The MAC address first, so the dnsmasq entry of the address has it.
+    incus --project hd config set hd-control volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)" || return 1
+    incus --project hd config device set hd-control eth0 ipv4.address="$control_ip" || return 1
+    incus --project hd config set hd-control boot.autostart=true || return 1
+  fi
+  forget_old_control
+  converge_hd_limits
+  if [[ $(incus --project hd list hd-control -f csv -c s) != RUNNING ]]; then incus --project hd start hd-control; fi
+  wait_for 60 in_ctl true
+  in_ctl systemctl start hd-server
+  in_ctl rm -rf "$upgrade_dir"
+  in_host systemctl restart hd-host-agent
+  if ! wait_for 30 control_has_address; then
+    say "The old hd-control runs again, but not at its address $control_ip. Read: sudo incus list --project hd"
+    return 1
+  fi
+  if server_healthy; then
+    say "The old hd-control runs again, with its database as it was before the upgrade."
+    return 0
+  fi
+  say "The old hd-control does not answer. Read the log: sudo incus exec --project hd hd-control -- journalctl -u hd-server -n 50"
+  return 1
+}
+
+# Deletes the old hd-control after an upgrade, if the new one answers.
+upgrade_finish() {
+  if ! exists --project hd info "$old_control"; then
+    upgrade_open || forget_old_control
+    die "$old_control does not exist, so there is nothing to delete."
+  fi
+  upgrade_settings
+  if ! in_ctl test -f /opt/holographic-donkey/installed-commit || ! wait_for 30 server_answers; then
+    die "the new hd-control does not answer, so $old_control stays. To go back to it: sudo deploy/hd-setup upgrade-control undo"
+  fi
+  incus --project hd delete --force "$old_control"
+  forget_old_control
+  converge_hd_limits
+  say "Deleted $old_control."
+}
+
+# Removes the records of the old hd-control from the install state.
+forget_old_control() {
+  unmade "instance hd/$old_control"
+  sed -i '/^set OLD_CONTROL_MAC=/d' "$state"
+}
+
+# True while an upgrade keeps the old hd-control, or while a rollback that a
+# kill stopped has not given it its MAC address and address again.
+upgrade_open() {
+  if command -v incus >/dev/null && exists --project hd info "$old_control"; then return 0; fi
+  # A record without hd-control-old is from a rollback that stopped after the
+  # rename, so hd-control is the old container. After a finish that stopped
+  # after the delete, hd-control is the new container, and the record is old.
+  [[ -n $(setting OLD_CONTROL_MAC) ]] &&
+    [[ $(incus --project hd config get hd-control image.release 2>/dev/null) != "$image_release" ]]
+}
+
+# install and uninstall stop while an upgrade is open: install could give
+# hd-host the CA and token of a new hd-control, and uninstall could delete the
+# only copy of the credential key, in hd-control-old.
+check_no_open_upgrade() {
+  if upgrade_open; then
+    die "an upgrade of hd-control is open: $old_control exists, or a rollback did not end. Nothing was changed. If hd-control works, run: sudo deploy/hd-setup upgrade-control finish. To go back to the old container, run: sudo deploy/hd-setup upgrade-control undo"
+  fi
+}
+
+# Goes back to the old hd-control after an upgrade. It also repairs an
+# upgrade or a rollback that stopped in the middle. The changes in the new
+# hd-control go to a dump.
+upgrade_undo() {
+  upgrade_open || die "$old_control does not exist, so there is nothing to go back to."
+  upgrade_settings
+  if [[ $assume_yes != 1 ]]; then
+    local answer
+    read -rp "The old hd-control has the data from before the upgrade. Changes after the upgrade are not in it. Type yes: " answer </dev/tty
+    [[ $answer == yes ]] || die "stopped."
+  fi
+  if exists --project hd info "$old_control" && exists --project hd info hd-control &&
+    in_ctl test -f /opt/holographic-donkey/installed-commit; then
+    local file
+    file=$backups/undo-$(date -u +%Y%m%dT%H%M%SZ).dump
+    install -d -m 0700 "$backups"
+    in_ctl systemctl stop hd-server || true
+    if (umask 077 && in_ctl runuser -u postgres -- pg_dump --format=custom hd >"$file"); then
+      say "Dumped the database of the new hd-control (Postgres 18) to $file"
+    else
+      rm -f "$file"
+      say "Warning: cannot dump the database of the new hd-control."
+    fi
+  fi
+  upgrade_back || die "the rollback did not end. Read the messages above, and run undo again."
+}
+
 # --- Commands ------------------------------------------------------------
 
 cmd_install() {
   role=control
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  check_no_open_upgrade
   backup_limit_ok
   plan_limits
   preflight control
@@ -1432,6 +1714,9 @@ cmd_update() {
     new=$(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)
   done
   rebuild_template "$old" "$new"
+  if [[ $role == control ]] && [[ $(control_release || true) != "${image##*/}" ]]; then
+    say "hd-control runs an older Ubuntu than ${image##*/}. To move it to Ubuntu ${image##*/} and Postgres 18, run: sudo deploy/hd-setup upgrade-control"
+  fi
   # The auto-update timer runs its own copy of deploy/. Give it these files.
   if [[ -f /etc/systemd/system/hd-auto-update.timer ]]; then copy_deploy "$deploy"; fi
   # A successful manual update counts as a successful update: it clears a
@@ -1440,6 +1725,18 @@ cmd_update() {
     rm -f "$state_dir/auto-update.failed"
     auto_publish
   fi
+}
+
+cmd_upgrade_control() {
+  [[ $(id -u) == 0 ]] || die "run hd-setup as root."
+  [[ $(setting ROLE) == control ]] || die "upgrade-control runs only on the control plane's machine."
+  take_lock
+  case "$1" in
+  "") upgrade_control ;;
+  finish) upgrade_finish ;;
+  undo) upgrade_undo ;;
+  *) usage ;;
+  esac
 }
 
 cmd_auto_update() {
@@ -1528,6 +1825,7 @@ cmd_status() {
 cmd_uninstall() {
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   [[ -f $state ]] || die "nothing is installed."
+  check_no_open_upgrade
   if [[ $assume_yes != 1 ]]; then
     local answer
     read -rp "Delete the containers, the husks, and the projects hd and husks? Type yes: " answer </dev/tty
@@ -1647,10 +1945,14 @@ main() {
   command=${1:-}
   [[ -n $command ]] || usage
   shift
-  auto_action=''
+  action=''
   if [[ $command == auto-update ]]; then
-    auto_action=${1:-}
-    [[ -n $auto_action ]] || usage
+    action=${1:-}
+    [[ -n $action ]] || usage
+    shift
+  fi
+  if [[ $command == upgrade-control && $# -gt 0 && $1 != -* ]]; then
+    action=$1
     shift
   fi
   assume_yes=0 remote_hosts=0 purge=0
@@ -1692,7 +1994,8 @@ main() {
   install) cmd_install ;;
   add-host) cmd_add_host ;;
   update) cmd_update ;;
-  auto-update) cmd_auto_update "$auto_action" ;;
+  auto-update) cmd_auto_update "$action" ;;
+  upgrade-control) cmd_upgrade_control "$action" ;;
   status) cmd_status ;;
   uninstall) cmd_uninstall ;;
   *) usage ;;

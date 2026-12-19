@@ -396,4 +396,36 @@ describe("ThreadTimeline", () => {
     // Without the page's sender, the turn still renders.
     expect(render([ended]).markup).toContain("Unknown sender");
   });
+
+  test("links a URL of this site in a failed turn's reason, and only such a URL (#437)", () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "location");
+    Object.defineProperty(globalThis, "location", {
+      value: { origin: "https://hd.example.lan" },
+      configurable: true,
+    });
+    try {
+      const reason =
+        "Rebuild on the Projects page: https://hd.example.lan/projects\n\nBuild error: see https://evil.example.lan/projects and https://hd.example.lan//evil.example.lan/x and https://hd.example.lan/\\evil.example.lan";
+      const { markup } = render([
+        {
+          type: "turn.ended",
+          turnId: "turn-1",
+          outcome: { status: "failed", reason },
+        },
+      ]);
+      expect(markup).toContain(
+        'Projects page: <a href="https://hd.example.lan/projects">https://hd.example.lan/projects</a>\n\nBuild error: see https://evil.example.lan/projects and ',
+      );
+      // A path that starts with // or \ stays on this site's origin.
+      const hrefs = [...markup.matchAll(/<a href="([^"]*)"/g)].map((m) => m[1]);
+      expect(hrefs).toEqual([
+        "https://hd.example.lan/projects",
+        "https://hd.example.lan//evil.example.lan/x",
+        "https://hd.example.lan//evil.example.lan",
+      ]);
+    } finally {
+      if (saved) Object.defineProperty(globalThis, "location", saved);
+      else Reflect.deleteProperty(globalThis, "location");
+    }
+  });
 });

@@ -10,6 +10,7 @@ import {
   type Frame,
   type HostMessage,
   type HuskServicesReport,
+  type HuskSize,
   type HuskStateReport,
   type Job,
   PROTOCOL_VERSION,
@@ -99,6 +100,8 @@ export class HostHub {
   private readonly connections = new Map<string, Connection>();
   /** Room reserved for husks placed since a host's last capacity report. */
   private readonly reserved = new Map<string, Capacity>();
+  /** The husk ID and size of each reservation in `reserved`, by host. */
+  private readonly reservedFor = new Map<string, Map<string, HuskSize>>();
   /** Open portal channels of each husk, and the opens that wait for a slot. */
   private readonly portalSlots = new Map<
     string,
@@ -172,9 +175,15 @@ export class HostHub {
   /**
    * Picks a connected host with room for `need`, and reserves the room.
    * `prefer` gets the husk if it has room, such as the host with a backup.
-   * With `only`, no other host gets it.
+   * With `only`, no other host gets it. `huskId` names the reservation for
+   * `unplace`.
    */
-  place(need: Need, prefer?: string, only = false): string | undefined {
+  place(
+    need: Need,
+    prefer?: string,
+    only = false,
+    huskId?: string,
+  ): string | undefined {
     const candidates: Candidate[] = [];
     for (const connection of this.connections.values()) {
       const capacity =
@@ -190,8 +199,37 @@ export class HostHub {
     if (hostId) {
       const current = candidates.find((c) => c.hostId === hostId)?.capacity;
       if (current) this.reserved.set(hostId, reserve(current, need));
+      if (current && huskId) {
+        const husks = this.reservedFor.get(hostId) ?? new Map();
+        husks.set(huskId, need.size);
+        this.reservedFor.set(hostId, husks);
+      }
     }
     return hostId;
+  }
+
+  /**
+   * Gives back the room that `place` reserved for a husk that the server
+   * did not spawn. After a capacity report, the reservation is gone, and
+   * this changes nothing.
+   */
+  unplace(hostId: string, huskId: string): void {
+    const size = this.reservedFor.get(hostId)?.get(huskId);
+    const current = this.reserved.get(hostId);
+    if (!size || !current) return;
+    this.reservedFor.get(hostId)?.delete(huskId);
+    this.reserved.set(
+      hostId,
+      // A negative size adds the room back.
+      reserve(current, {
+        size: {
+          cpus: -size.cpus,
+          memoryMiB: -size.memoryMiB,
+          diskGiB: -size.diskGiB,
+        },
+        gpus: 0,
+      }),
+    );
   }
 
   /** The hosts that are connected and registered. */
@@ -546,6 +584,7 @@ export class HostHub {
       case "capacity":
         connection.capacity = message.capacity;
         this.reserved.delete(hostId);
+        this.reservedFor.delete(hostId);
         await this.db.query(
           "UPDATE hosts SET capacity = $2::text::jsonb WHERE id = $1",
           [hostId, JSON.stringify(message.capacity)],
@@ -701,6 +740,7 @@ export class HostHub {
     if (this.connections.get(connection.hostId) !== connection) return;
     this.connections.delete(connection.hostId);
     this.reserved.delete(connection.hostId);
+    this.reservedFor.delete(connection.hostId);
     if (connection.registered) {
       this.log.info("host disconnected", { hostId: connection.hostId });
       this.handlers?.disconnected(connection.hostId);

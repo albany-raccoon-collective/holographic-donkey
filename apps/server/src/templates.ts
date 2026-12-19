@@ -44,6 +44,8 @@ export interface TemplatesDeps {
   github?: GithubApp;
   /** The base VM without setup, `HUSK_TEMPLATE`. */
   huskTemplate: string;
+  /** The web UI's origin, for the link to the Projects page. */
+  webOrigin: string;
   /** How long a build may run before it fails. */
   buildTimeoutMs: number;
   now: () => Date;
@@ -62,6 +64,14 @@ const toJobProject = (row: Row): Project => ({
   githubIdentity: row.github_identity as Project["githubIdentity"],
   nestedIncus: row.nested_incus as boolean,
 });
+
+/**
+ * Why a husk of a project with nested Incus does not start after its newest
+ * build failed (#437). The Projects page shows the build's log and has the
+ * Rebuild button.
+ */
+export const nestedBuildFailedReason = (reason: string, webOrigin: string) =>
+  `The husk did not start: nested Incus is on, and the newest setup template build failed. A husk without the template has no Incus. A turn can start after a build works. The project owner can rebuild on the Projects page, which shows the build log: ${webOrigin}/projects\n\nBuild error: ${reason}`;
 
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -99,27 +109,30 @@ export class Templates {
    * is out of date when its secrets version is lower than its project's
    * (#97), or when its nested Incus setting is not the project's (#422): a
    * spawn never copies it. If no current template is ready and the
-   * newest build failed, `HUSK_TEMPLATE` without setup. Otherwise "wait": a
-   * build runs, or this starts one.
+   * newest build failed, `HUSK_TEMPLATE` without setup. With nested Incus
+   * on, `HUSK_TEMPLATE` has no Incus, so the husk does not start: `failed`
+   * holds the build error for the user (#437). Otherwise "wait": a build
+   * runs, or this starts one.
    */
   async choose(
     projectId: string,
     hostId: string,
-  ): Promise<TemplateChoice | "wait"> {
+  ): Promise<TemplateChoice | "wait" | { failed: string }> {
     await this.expireBuilds();
     // One statement, so both rows come from one snapshot. With two, a build
     // that ends between them looks like an out-of-date template (#276).
     const rows = await this.deps.db.query(
-      `(SELECT 'ready' AS pick, tp.id, tp.name, tp.state
+      `(SELECT 'ready' AS pick, tp.id, tp.name, tp.state, tp.reason, p.nested_incus
         FROM templates tp JOIN projects p ON p.id = tp.project_id
         WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state = 'ready'
           AND tp.secrets_version >= p.secrets_version
           AND tp.nested_incus = p.nested_incus
         ORDER BY tp.created_at DESC LIMIT 1)
        UNION ALL
-       (SELECT 'newest', id, name, state FROM templates
-        WHERE project_id = $1 AND host_id = $2 AND state <> 'gone'
-        ORDER BY created_at DESC LIMIT 1)`,
+       (SELECT 'newest', tp.id, tp.name, tp.state, tp.reason, p.nested_incus
+        FROM templates tp JOIN projects p ON p.id = tp.project_id
+        WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state <> 'gone'
+        ORDER BY tp.created_at DESC LIMIT 1)`,
       [projectId, hostId],
     );
     const ready = rows.find((row) => row.pick === "ready");
@@ -127,6 +140,14 @@ export class Templates {
       return { template: ready.name as string, templateId: ready.id as string };
     }
     const newest = rows.find((row) => row.pick === "newest");
+    if (newest?.state === "failed" && newest.nested_incus) {
+      return {
+        failed: nestedBuildFailedReason(
+          (newest.reason as string | null) ?? "no reason given",
+          this.deps.webOrigin,
+        ),
+      };
+    }
     if (newest?.state === "failed") {
       return { template: this.deps.huskTemplate, templateId: null };
     }

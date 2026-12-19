@@ -46,6 +46,13 @@ const QUOTA_ERROR = /Reached maximum aggregate value/;
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
 const BOOT_TIMEOUT_MS = 120_000;
+/** How long spawn and wake wait for DNS in the guest, as `husk/build-base.sh` does (#445). */
+const DNS_TIMEOUT_MS = 120_000;
+const DNS_INTERVAL_MS = 1_000;
+/** A host that every husk resolves: the clone of a project goes there. */
+const DNS_PROBE_HOST = "github.com";
+/** One `getent` that hangs must not stop the wait from ending. */
+const DNS_PROBE_TIMEOUT_MS = 10_000;
 /** How long `saveTemplate` waits for a graceful stop before it forces one (#317). */
 const SAVE_STOP_TIMEOUT_S = 60;
 /** How long a forced stop waits for `sync` in the guest. */
@@ -101,6 +108,10 @@ export interface IncusDriverOptions {
   base?: string;
   /** Where the driver logs. Default `console.error`. */
   log?: (message: string) => void;
+  /** How long spawn and wake wait for DNS in the guest. Default 120 s. Tests shorten it. */
+  dnsTimeoutMs?: number;
+  /** The pause between two DNS checks. Default 1 s. Tests shorten it. */
+  dnsIntervalMs?: number;
 }
 
 type Instance = {
@@ -333,6 +344,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     }
     await this.run(["start", "--", name]);
     await this.waitForAgent(name);
+    await this.waitForDns(name);
   }
 
   async reclaim(huskId: string): Promise<void> {
@@ -394,6 +406,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     // `incus start` resumes a frozen VM and boots a stopped one.
     await this.run(["start", "--", name]);
     await this.waitForAgent(name);
+    await this.waitForDns(name);
   }
 
   async stop(huskId: string): Promise<void> {
@@ -661,6 +674,35 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     throw new JobFailure(
       "timeout",
       `VM ${name} did not answer incus exec within ${BOOT_TIMEOUT_MS} ms`,
+    );
+  }
+
+  /**
+   * The agent answers before the guest's network works, and a clone that
+   * starts then fails with "Could not resolve host" (#445). Wait until
+   * `getent hosts` resolves, once a second, as `husk/build-base.sh` does.
+   */
+  private async waitForDns(name: string): Promise<void> {
+    const timeoutMs = this.options.dnsTimeoutMs ?? DNS_TIMEOUT_MS;
+    const intervalMs = this.options.dnsIntervalMs ?? DNS_INTERVAL_MS;
+    const deadline = Date.now() + timeoutMs;
+    const argv = [
+      this.incus,
+      ...this.execArgs(name, ["getent", "hosts", DNS_PROBE_HOST], {
+        user: "root",
+      }),
+    ];
+    while (true) {
+      const { exitCode } = await collect(argv, {
+        timeoutMs: DNS_PROBE_TIMEOUT_MS,
+      });
+      if (exitCode === 0) return;
+      if (Date.now() >= deadline) break;
+      await Bun.sleep(intervalMs);
+    }
+    throw new JobFailure(
+      "timeout",
+      `no DNS in the husk: VM ${name} did not resolve ${DNS_PROBE_HOST} within ${timeoutMs} ms`,
     );
   }
 

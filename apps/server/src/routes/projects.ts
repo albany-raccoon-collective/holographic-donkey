@@ -24,6 +24,12 @@ import { templateView } from "../templates.ts";
 import { reachableRepos } from "./github.ts";
 
 const DEFAULT_SIZE = { cpus: 2, memoryMiB: 4096, diskGiB: 20 };
+/**
+ * The default size with nested Incus on (#422). A full `test:incus` run in a
+ * 4 CPU, 6 GiB nested husk peaked at 4678 MiB and 16 to 18 GiB of disk; 8 GiB
+ * leaves room for Claude Code.
+ */
+const NESTED_SIZE = { cpus: 4, memoryMiB: 8192, diskGiB: 30 };
 const BRANCH = z.string().min(1).max(255);
 
 export const toProject = (row: Row) => ({
@@ -32,6 +38,7 @@ export const toProject = (row: Row) => ({
   baseBranch: row.base_branch as string,
   huskSize: row.husk_size,
   githubIdentity: row.github_identity as "creator" | "bot",
+  nestedIncus: row.nested_incus as boolean,
   ownerUserId: row.owner_user_id as string,
   createdAt: new Date(row.created_at as string).toISOString(),
 });
@@ -166,23 +173,28 @@ export function projectRoutes(s: Services): Route[] {
             baseBranch: BRANCH.optional(),
             huskSize: HuskSizeSchema.optional(),
             githubIdentity: GithubIdentityKindSchema.optional(),
+            nestedIncus: z.boolean().optional(),
           }),
         );
         const found = await reachable(s, user(ctx).id, input.repo);
+        const nested = input.nestedIncus ?? false;
         const row = await one(
           s.db,
-          `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at, github_repo_id)
-           VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9) RETURNING *`,
+          `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at, github_repo_id, nested_incus)
+           VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9, $10) RETURNING *`,
           [
             crypto.randomUUID(),
             user(ctx).id,
             found.repo,
             input.baseBranch ?? found.defaultBranch,
-            JSON.stringify(input.huskSize ?? DEFAULT_SIZE),
+            JSON.stringify(
+              input.huskSize ?? (nested ? NESTED_SIZE : DEFAULT_SIZE),
+            ),
             input.githubIdentity ?? "creator",
             found.installationId,
             s.now(),
             found.id,
+            nested,
           ],
         );
         await s.templates.projectCreated(row?.id as string);
@@ -231,6 +243,7 @@ export function projectRoutes(s: Services): Route[] {
             baseBranch: BRANCH.optional(),
             huskSize: HuskSizeSchema.optional(),
             githubIdentity: GithubIdentityKindSchema.optional(),
+            nestedIncus: z.boolean().optional(),
           }),
         );
         const row = await ownedProject(
@@ -262,26 +275,43 @@ export function projectRoutes(s: Services): Route[] {
           (name) => !same(name, repo),
         );
         if (!same(oldRepo, repo)) previous.push(oldRepo);
+        const nested = input.nestedIncus ?? (row.nested_incus as boolean);
+        const nestedChanged = nested !== row.nested_incus;
+        // Turning nested Incus on without a size raises each part of the
+        // size to at least NESTED_SIZE. Turning it off keeps the size.
+        const old = row.husk_size as typeof DEFAULT_SIZE;
+        const size =
+          input.huskSize ??
+          (nestedChanged && nested
+            ? {
+                cpus: Math.max(old.cpus, NESTED_SIZE.cpus),
+                memoryMiB: Math.max(old.memoryMiB, NESTED_SIZE.memoryMiB),
+                diskGiB: Math.max(old.diskGiB, NESTED_SIZE.diskGiB),
+              }
+            : old);
         const updated = await one(
           s.db,
           `UPDATE projects SET base_branch = $2, husk_size = $3::text::jsonb, github_identity = $4,
-             repo = $5, installation_id = $6, github_repo_id = $7, previous_repos = $8::text::jsonb
+             repo = $5, installation_id = $6, github_repo_id = $7, previous_repos = $8::text::jsonb,
+             nested_incus = $9
            WHERE id = $1 RETURNING *`,
           [
             row.id,
             input.baseBranch ?? row.base_branch,
-            JSON.stringify(input.huskSize ?? row.husk_size),
+            JSON.stringify(size),
             input.githubIdentity ?? row.github_identity,
             repo,
             moved?.installationId ?? row.installation_id,
             moved?.id ?? row.github_repo_id,
             JSON.stringify(previous),
+            nested,
           ],
         );
         if (
-          moved &&
-          (moved.repo !== oldRepo ||
-            moved.installationId !== Number(row.installation_id))
+          nestedChanged ||
+          (moved &&
+            (moved.repo !== oldRepo ||
+              moved.installationId !== Number(row.installation_id)))
         ) {
           await s.templates.rebuild(row.id as string);
         }

@@ -1410,3 +1410,192 @@ describe("templates.prune", () => {
     expect(list).not.toContain(live as string);
   });
 });
+
+describe("nested Incus (#422)", () => {
+  const NESTED_SIZE = { cpus: 4, memoryMiB: 8192, diskGiB: 30 };
+  const patch = (user: ActiveUser, projectId: string, input: object) =>
+    user.client.req("PATCH", `/api/projects/${projectId}`, input);
+  const spawnJob = async (agent: { runs: Map<string, number> }) =>
+    (await job(spawns(agent)[0] as string)) as unknown;
+
+  test("with the setting off, the project keeps the default size, and its build and spawn send nestedIncus false", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1");
+    const reply = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+    });
+    expect(reply.body.project).toMatchObject({
+      nestedIncus: false,
+      huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+    });
+    const projectId = reply.body.project.id;
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(() => spawns(host.agent).length === 1);
+    expect(await job(builds(host.agent)[0] as string)).toMatchObject({
+      project: { nestedIncus: false },
+    });
+    expect(await spawnJob(host.agent)).toMatchObject({
+      project: { nestedIncus: false },
+      size: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+    });
+  });
+
+  test("a project made with the setting on gets the nested size, and its build and spawn send nestedIncus true", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1");
+    const reply = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+      nestedIncus: true,
+    });
+    expect(reply.status).toBe(201);
+    expect(reply.body.project).toMatchObject({
+      nestedIncus: true,
+      huskSize: NESTED_SIZE,
+    });
+    const projectId = reply.body.project.id;
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(() => spawns(host.agent).length === 1);
+    expect(await job(builds(host.agent)[0] as string)).toMatchObject({
+      kind: "build-template",
+      project: { nestedIncus: true, huskSize: NESTED_SIZE },
+    });
+    expect(await spawnJob(host.agent)).toMatchObject({
+      project: { nestedIncus: true },
+      size: NESTED_SIZE,
+    });
+  });
+
+  test("an explicit size wins over the nested size", async () => {
+    const alice = await owner();
+    const size = { cpus: 3, memoryMiB: 6144, diskGiB: 25 };
+    const reply = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+      nestedIncus: true,
+      huskSize: size,
+    });
+    expect(reply.body.project).toMatchObject({
+      nestedIncus: true,
+      huskSize: size,
+    });
+    const changed = await patch(alice, reply.body.project.id, {
+      nestedIncus: false,
+    });
+    expect(changed.body.project).toMatchObject({
+      nestedIncus: false,
+      huskSize: size,
+    });
+  });
+
+  test("turning the setting on raises each part of the size to the nested size, rebuilds, and a spawn never copies the template built without it", async () => {
+    const alice = await owner();
+    const created = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+      huskSize: { cpus: 8, memoryMiB: 4096, diskGiB: 20 },
+    });
+    const projectId = created.body.project.id;
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    await readyTemplate(h, projectId, "host-1", "tpl-plain");
+    const on = await patch(alice, projectId, { nestedIncus: true });
+    expect(on.status).toBe(200);
+    expect(on.body.project).toMatchObject({
+      nestedIncus: true,
+      huskSize: { cpus: 8, memoryMiB: 8192, diskGiB: 30 },
+    });
+    await until(() => builds(host.agent).length === 1);
+    expect(await job(builds(host.agent)[0] as string)).toMatchObject({
+      project: { nestedIncus: true },
+    });
+
+    // The rebuild runs, and the only ready template has no Incus.
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(async () => {
+      const [turn] = await turns(alice, threadId);
+      return turn?.status === "queued" && turn.waiting === "template";
+    });
+    expect(spawns(host.agent)).toHaveLength(0);
+    await until(async () => {
+      host.agent.completeJobs();
+      return spawns(host.agent).length === 1;
+    });
+    expect(await spawnJob(host.agent)).toMatchObject({
+      template: `template-${projectId}-${DEFAULT_HEAD.slice(0, 12)}-s0`,
+      project: { nestedIncus: true },
+    });
+  });
+
+  test("turning the setting off keeps the size and rebuilds; the same value does not rebuild", async () => {
+    const alice = await owner();
+    const created = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+      nestedIncus: true,
+    });
+    const projectId = created.body.project.id;
+    const host = await connectHost(h, "host-1");
+    await readyTemplate(h, projectId, "host-1", "tpl-nested");
+    await h.db.query(
+      "UPDATE templates SET nested_incus = true WHERE project_id = $1",
+      [projectId],
+    );
+    const same = await patch(alice, projectId, { nestedIncus: true });
+    expect(same.status).toBe(200);
+    await delivered("host-1", host.agent);
+    expect(builds(host.agent)).toHaveLength(0);
+
+    const off = await patch(alice, projectId, { nestedIncus: false });
+    expect(off.body.project).toMatchObject({
+      nestedIncus: false,
+      huskSize: NESTED_SIZE,
+    });
+    await until(() => builds(host.agent).length === 1);
+    expect(await job(builds(host.agent)[0] as string)).toMatchObject({
+      project: { nestedIncus: false },
+    });
+  });
+
+  test("only the owner can change the setting: another user gets 404, and nothing changes or builds", async () => {
+    const alice = await owner();
+    const bob = await owner("bob");
+    const projectId = await project(alice);
+    const host = await connectHost(h, "host-1");
+    await readyTemplate(h, projectId, "host-1", "tpl-plain");
+    const denied = await patch(bob, projectId, { nestedIncus: true });
+    expect(denied.status).toBe(404);
+    await delivered("host-1", host.agent);
+    expect(builds(host.agent)).toHaveLength(0);
+    expect(
+      (await alice.client.req("GET", `/api/projects/${projectId}`)).body
+        .project,
+    ).toMatchObject({
+      nestedIncus: false,
+      huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+    });
+  });
+
+  test("a change during a build builds once more with the new setting when the build ends", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const projectId = await project(alice);
+    await until(() => builds(host.agent).length === 1);
+    expect((await patch(alice, projectId, { nestedIncus: true })).status).toBe(
+      200,
+    );
+    // The build runs, so the change starts no second build yet.
+    await delivered("host-1", host.agent);
+    expect(builds(host.agent)).toHaveLength(1);
+    host.agent.completeJobs();
+    await until(() => builds(host.agent).length === 2);
+    expect(await job(builds(host.agent)[1] as string)).toMatchObject({
+      project: { nestedIncus: true },
+    });
+    expect(await job(builds(host.agent)[0] as string)).toMatchObject({
+      project: { nestedIncus: false },
+    });
+  });
+});

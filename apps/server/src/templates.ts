@@ -60,8 +60,7 @@ const toJobProject = (row: Row): Project => ({
   baseBranch: row.base_branch as string,
   huskSize: row.husk_size as HuskSize,
   githubIdentity: row.github_identity as Project["githubIdentity"],
-  // No database column yet (#422).
-  nestedIncus: false,
+  nestedIncus: row.nested_incus as boolean,
 });
 
 const errorText = (error: unknown) =>
@@ -98,7 +97,8 @@ export class Templates {
    * The template for a new husk of the project on `hostId`: the newest ready
    * one that is not out of date, also while a newer build runs. A template
    * is out of date when its secrets version is lower than its project's
-   * (#97): a spawn never copies it. If no current template is ready and the
+   * (#97), or when its nested Incus setting is not the project's (#422): a
+   * spawn never copies it. If no current template is ready and the
    * newest build failed, `HUSK_TEMPLATE` without setup. Otherwise "wait": a
    * build runs, or this starts one.
    */
@@ -114,6 +114,7 @@ export class Templates {
         FROM templates tp JOIN projects p ON p.id = tp.project_id
         WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state = 'ready'
           AND tp.secrets_version >= p.secrets_version
+          AND tp.nested_incus = p.nested_incus
         ORDER BY tp.created_at DESC LIMIT 1)
        UNION ALL
        (SELECT 'newest', id, name, state FROM templates
@@ -329,7 +330,7 @@ export class Templates {
     );
     const rows = await this.deps.db.query(
       `SELECT tp.id, tp.project_id, tp.host_id, tp.base_commit, tp.build_job_id, tp.secrets_version,
-         p.repo, p.base_branch, p.husk_size, p.github_identity
+         p.repo, p.base_branch, p.husk_size, p.github_identity, tp.nested_incus
        FROM templates tp JOIN projects p ON p.id = tp.project_id
        WHERE tp.host_id = $1 AND tp.state = 'building'`,
       [hostId],
@@ -467,8 +468,8 @@ export class Templates {
     );
     const row = await one(
       this.deps.db,
-      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at, secrets_version, reason, repo)
-       VALUES ($1, $2, $3, $4, $5, 'building', $6, $7, $8, $9)
+      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at, secrets_version, reason, repo, nested_incus)
+       VALUES ($1, $2, $3, $4, $5, 'building', $6, $7, $8, $9, $10)
        ON CONFLICT (project_id, host_id) WHERE state = 'building' DO NOTHING
        RETURNING *`,
       [
@@ -481,6 +482,7 @@ export class Templates {
         project.secrets_version,
         outdated ? "secrets-changed" : null,
         project.repo,
+        project.nested_incus,
       ],
     );
     if (!row) return;
@@ -545,7 +547,7 @@ export class Templates {
         tx,
         `UPDATE templates SET state = $2, name = $3, reason = $4, built_at = $5
        WHERE id = $1 AND state = 'building'
-       RETURNING project_id, host_id, base_commit, secrets_version, repo`,
+       RETURNING project_id, host_id, base_commit, secrets_version, repo, nested_incus`,
         [
           templateId,
           ready ? "ready" : "failed",
@@ -578,11 +580,12 @@ export class Templates {
     }
     // The branch moved during the build: build its newest commit. A project
     // secret changed after the build read the secrets, or the owner re-pointed
-    // the project during the build (#228): build again, at the newest commit
-    // the poll saw, or at the same commit.
+    // the project (#228) or changed its nested Incus setting (#422) during
+    // the build: build again, at the newest commit the poll saw, or at the
+    // same commit.
     const project = await one(
       this.deps.db,
-      `SELECT secrets_version, repo,
+      `SELECT secrets_version, repo, nested_incus,
          CASE WHEN head_branch = base_branch THEN head_commit END AS head_commit
        FROM projects WHERE id = $1`,
       [projectId],
@@ -598,7 +601,11 @@ export class Templates {
       done.repo !== null &&
       (done.repo as string).toLowerCase() !==
         (project.repo as string).toLowerCase();
-    if ((moved || outdated || repointed) && this.deps.hub.isConnected(hostId)) {
+    const nested = project && done.nested_incus !== project.nested_incus;
+    if (
+      (moved || outdated || repointed || nested) &&
+      this.deps.hub.isConnected(hostId)
+    ) {
       await this.build(
         projectId,
         hostId,

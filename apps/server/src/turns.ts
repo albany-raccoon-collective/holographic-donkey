@@ -933,7 +933,7 @@ export class Turns {
     return this.withThread(threadId, async () => {
       const thread = await one(
         this.deps.db,
-        `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity
+        `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity, p.nested_incus
          FROM threads t JOIN projects p ON p.id = t.project_id
          WHERE t.id = $1 AND t.deleted_at IS NULL`,
         [threadId],
@@ -982,7 +982,7 @@ export class Turns {
   private async pump(threadId: string): Promise<void> {
     const thread = await one(
       this.deps.db,
-      `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity, p.installation_id
+      `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity, p.installation_id, p.nested_incus
        FROM threads t JOIN projects p ON p.id = t.project_id
        WHERE t.id = $1 AND t.deleted_at IS NULL`,
       [threadId],
@@ -1287,8 +1287,7 @@ export class Turns {
       baseBranch: thread.base_branch as string,
       huskSize: size,
       githubIdentity: thread.github_identity as Project["githubIdentity"],
-      // No database column yet (#422).
-      nestedIncus: false,
+      nestedIncus: thread.nested_incus as boolean,
     };
     const choice = await this.deps.templates.choose(project.id, hostId);
     if (choice === "wait") return { waiting: "template" };

@@ -374,7 +374,10 @@ When the new `hd-control` works for you, delete the old container with `upgrade-
 To go back to the old container later, run `upgrade-control undo`.
 It dumps the database of the new container to `/var/backups/holographic-donkey/undo-<time>.dump` first, because the old container does not have the changes made after the upgrade.
 `undo` also repairs an upgrade that a kill or a reboot stopped in the middle.
+After `undo`, run `update`, so that `hd-control` runs the same commit as `hd-host` again.
 An existing `hd-host` stays on Ubuntu 24.04: it has no database, and `upgrade-control` does not move it.
+The web UI is down from the dump until the new `hd-server` starts: about 2 minutes in a test with a small database.
+The machine needs free disk for a second `hd-control` (about 5 GiB) until `finish`.
 The nightly backup fails if it runs during the upgrade, because `hd-control` is stopped then.
 
 ## A second machine
@@ -467,7 +470,7 @@ The credential key is a file, so it is never in the database dumps.
 | `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update and its approval gate, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus or GitHub. The gate's workflow is `.github/workflows/deploy-approval.yml`. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-portal-mdns`, `hd-portal-mdns.service` | The mDNS names of the portals, on the machine, in mDNS portal mode |
-| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, and the portal steps without Incus. It also tests the check of the Zabbly key with real gpg. |
+| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, the portal steps, and the steps of `upgrade-control` without Incus. It also tests the check of the Zabbly key with real gpg. |
 | `testdata/` | Key files for the tests of the Zabbly key: the real Zabbly key, and two test-only keys without secret material |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
@@ -599,6 +602,23 @@ With 4 paused husks, 1 husk runs at a time, or 2 while no template build runs, a
 ```sh
 sudo ~/holographic-donkey/deploy/hd-setup install --paused-husks 4 --running-husks 1 \
   --husk-cpu 18 --husk-memory 27GiB --husk-instances 11 --husk-disk 180GiB
+```
+
+Chocolate's `hd-control` is from before [#407](https://github.com/albany-raccoon-collective/holographic-donkey/issues/407), with Ubuntu 24.04 and Postgres 16.
+Move it to Ubuntu 26.04 and Postgres 18 one time, at a moment with no running turns.
+If auto-update already deployed the newest commit, `update` installs the same commit again.
+
+```sh
+git -C ~/holographic-donkey pull
+sudo ~/holographic-donkey/deploy/hd-setup update
+sudo ~/holographic-donkey/deploy/hd-setup upgrade-control
+```
+
+Then open the web UI and check it.
+When it works, delete the old container:
+
+```sh
+sudo ~/holographic-donkey/deploy/hd-setup upgrade-control finish
 ```
 
 Make one change by hand, because `ci-vms` is not part of Holographic Donkey.

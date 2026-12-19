@@ -361,7 +361,7 @@ ensure_api() {
   if [[ -z $address ]]; then
     address=$gateway:8443
     made "config core.https_address"
-    incus config set core.https_address "$address"
+    incus config set "core.https_address=$address"
     change "Incus API on $address"
   fi
   api_port=${address##*:}

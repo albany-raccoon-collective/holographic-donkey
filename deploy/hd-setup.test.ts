@@ -1627,3 +1627,20 @@ test("hd-portal-mdns announces portal names up to its cap, and stops the ones th
   await Bun.sleep(200);
   expect(read()).toContain(`stop ${THREAD}-p65535.local`);
 });
+
+test("ensure_api sets core.https_address as key=value, as Incus asks", () => {
+  const r = bash(`. ${hdSetup}
+state=${dir}/setup-state gateway=10.77.0.1
+incus() {
+  case "$*" in
+  "config get core.https_address") ;;
+  "config set core.https_address=10.77.0.1:8443") echo "incus $*" ;;
+  *) echo "bad incus call: $*"; return 1 ;;
+  esac
+}
+ensure_api
+echo "url=$api_url"`);
+  expect(r.out).toContain("incus config set core.https_address=10.77.0.1:8443");
+  expect(r.out).toContain("url=https://10.77.0.1:8443");
+  expect(r.code).toBe(0);
+});

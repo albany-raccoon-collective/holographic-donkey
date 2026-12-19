@@ -63,8 +63,8 @@ const restoreId = `${huskId}-restore`;
 const memoryId = `${huskId}-memory`;
 const terminalId = `${huskId}-term`;
 const restartId = `${huskId}-restart`;
-// The running count test (#408) has two awake husks, one paused husk, and
-// one that it never spawns.
+// The running count test (#408) has a running husk, a husk that only its
+// driver lists as running, a paused husk, and one that it never spawns.
 const limitIds = ["a", "b", "c", "d"].map((n) => `${huskId}-limit-${n}`);
 const testHusks = new Set([
   huskId,
@@ -2146,18 +2146,35 @@ test.skipIf(!enabled)(
       memoryMiB: 1024,
       diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
     };
+    // The project's disk limit holds the base VM and two copies, so free
+    // the templates and husks that earlier tests left for afterAll.
+    for (const id of made.husks) await driver.remove(id).catch(() => {});
+    for (const name of made.templates) {
+      await driver.deleteTemplate(name).catch(() => {});
+    }
+    made.husks.clear();
+    made.templates.clear();
     // Husks made without spawn jobs, so the test needs no clone. The host
-    // agent finds them at init: a and b run, and c is paused.
-    for (const id of [a, b, c]) {
+    // agent finds them at init: a runs, and c is paused. b has no VM, but
+    // the driver lists it as running, so the guard counts it as awake.
+    for (const id of [a, c]) {
       await driver.spawn(id, template, size);
       await installHuskFiles(driver, id);
     }
     await driver.pause(c);
+    class ListedDriver extends IncusDriver {
+      override async list() {
+        return [
+          ...(await super.list()),
+          { huskId: b, state: "running" as const },
+        ];
+      }
+    }
     const log: string[] = [];
     const agent = new HostAgent({
       hostId: "incus-test",
       hostAgentVersion: "test",
-      driver,
+      driver: new ListedDriver({ project, base: template }),
       runningHusks: 1,
       log: (message) => log.push(message),
     });
@@ -2182,7 +2199,7 @@ test.skipIf(!enabled)(
       result.ok ? "ok" : `${result.error.code}: ${result.error.message}`;
     const full = `no-capacity: ${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`;
     try {
-      // a and b are awake: the count, and the room of a template build.
+      // a and b count as awake: the count, and the room of a template build.
       expect(
         refused(await cp.sendJob("incus-test", { kind: "wake", huskId: c })),
       ).toBe(full);
@@ -2211,7 +2228,6 @@ test.skipIf(!enabled)(
       expect(status(a)).toBe("Frozen");
       output(await cp.sendJob("incus-test", { kind: "wake", huskId: c }));
       expect(status(c)).toBe("Running");
-      expect(status(b)).toBe("Running");
     } finally {
       agent.stop();
       for (const id of limitIds) await driver.remove(id).catch(() => {});

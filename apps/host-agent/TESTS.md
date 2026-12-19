@@ -58,6 +58,8 @@ It then starts a second turn that completes while the host connection is down, a
 
 ## Running count
 
-For #408, it makes three husks without spawn jobs, pauses one, and starts the host agent with a running count of 1.
-With two husks awake, a wake of the paused husk and a spawn fail with `no-capacity`, the paused VM stays `Frozen`, and the spawn makes no VM.
+For #408, it first deletes the templates and husks that earlier tests left, so the base VM and two copies fit the project's disk limit.
+It makes two husks without spawn jobs, pauses one, and starts the host agent with a running count of 1.
+Its driver also lists a third husk with no VM as running, so two husks count as awake.
+Then a wake of the paused husk and a spawn fail with `no-capacity`, the paused VM stays `Frozen`, and the spawn makes no VM.
 After a pause job of a running husk, the wake of the paused husk succeeds.

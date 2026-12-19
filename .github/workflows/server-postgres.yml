@@ -1,9 +1,9 @@
 name: Server Postgres
 
-# Runs the server tests (`bun test --parallel` in apps/server) on real Postgres 17
-# (#140). PGlite does not show every Postgres failure, as #137 showed.
+# Runs the server tests (`bun test --parallel` in apps/server) on real Postgres 18
+# (#140, #407). PGlite does not show every Postgres failure, as #137 showed.
 # The job runs on a self-hosted runner on chocolate. The runner's base image
-# has the PGDG postgresql-17 binaries in /usr/lib/postgresql/17/bin, with no
+# has the PGDG postgresql-18 binaries in /usr/lib/postgresql/18/bin, with no
 # cluster and no service. The job makes its own cluster as the runner user
 # and starts Postgres in the job. Each job gets a fresh runner container, so
 # nothing stays behind.
@@ -50,15 +50,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Start Postgres 17
+      - name: Start Postgres 18
         run: |
           set -euo pipefail
-          bin=/usr/lib/postgresql/17/bin
+          bin=/usr/lib/postgresql/18/bin
           if [[ ! -x $bin/postgres ]]; then
-            echo "::error::$bin/postgres is missing. The base image of the chocolate runner slots must have the PGDG package postgresql-17. Runner: $RUNNER_NAME."
+            echo "::error::$bin/postgres is missing. The base image of the chocolate runner slots must have the PGDG package postgresql-18. Runner: $RUNNER_NAME."
             exit 1
           fi
-          PG_ROOT=$RUNNER_TEMP/pg17
+          PG_ROOT=$RUNNER_TEMP/pg18
           echo "PG_ROOT=$PG_ROOT" >> "$GITHUB_ENV"
           mkdir -p "$PG_ROOT/socket"
           "$bin/postgres" --version

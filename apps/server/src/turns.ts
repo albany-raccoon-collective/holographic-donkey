@@ -1330,7 +1330,9 @@ export class Turns {
     ) {
       // The host has no such template. The husk was never made, so the next
       // spawn gets a new husk ID and the template that the new build makes.
+      // The host sends no capacity report for it, so give back its room.
       await this.deps.db.query("DELETE FROM husks WHERE id = $1", [huskId]);
+      this.deps.hub.unplace(hostId, huskId);
       this.onThreadChanged?.(threadId);
       await this.deps.templates.missing(choice.templateId);
       return { waiting: "template" };
@@ -1338,10 +1340,13 @@ export class Turns {
     if (!result.ok) {
       if (result.error.code === "no-capacity") {
         // The host had no room after all. Forget this husk and make room.
+        // The host refuses before it makes anything, and sends no capacity
+        // report, so give back the room that `place` reserved.
         await this.deps.db.query(
           "DELETE FROM husks WHERE id = $1 AND state = 'creating'",
           [huskId],
         );
+        this.deps.hub.unplace(hostId, huskId);
         this.onThreadChanged?.(threadId);
         await this.husks.evict([hostId], threadId, awakeLimit(result.error));
         return waitForRoom();

@@ -327,8 +327,20 @@ describe("template builds", () => {
   test("a no-template spawn failure builds a new template, and the turn waits and then starts", async () => {
     const alice = await owner();
     const projectId = await project(alice);
-    // The host has no templates, as after husk-base changed.
-    const host = await connectHost(h, "host-1", { host: { templates: [] } });
+    // The host has no templates, as after husk-base changed. It has room
+    // for one husk and sends no new capacity report, so the second spawn
+    // starts only if the first husk gave back its room (#446).
+    const host = await connectHost(h, "host-1", {
+      host: {
+        templates: [],
+        capacity: {
+          cpus: { total: 4, free: 4 },
+          memoryMiB: { total: 6000, free: 6000 },
+          diskGiB: { total: 30, free: 30 },
+          gpus: [],
+        },
+      },
+    });
     const old = await readyTemplate(h, projectId, "host-1", "tpl-old");
     const threadId = await thread(alice, projectId);
     await send(alice, threadId);

@@ -854,6 +854,32 @@ test("a spawn that fails with no-capacity drops its husk, evicts an idle husk, a
   expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(3);
 });
 
+test("a spawn that fails with no-capacity gives back its room without a capacity report (#446)", async () => {
+  const { alice, newThread } = await setup();
+  // Room for one husk. The host refuses the first spawn before it makes
+  // anything, as its awake-count guard does, and sends no capacity report.
+  let spawns = 0;
+  const fake = await host({
+    memoryMiB: 6000,
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns === 1
+        ? { code: "no-capacity", message: "test no-capacity" }
+        : undefined,
+  });
+  const threadId = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.waiting === "room",
+  );
+  // A kick without a capacity report, such as from another husk's state.
+  h.app.services.turns.kickWaiting();
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status !== "queued";
+  });
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(2);
+});
+
 test("with a running count, a refused spawn or wake pauses the idle running husk with the oldest use, never one with a running turn (#408)", async () => {
   const { alice, newThread } = await setup();
   // Three turns at once, so the turn cap does not hold one back.

@@ -2440,6 +2440,90 @@ describe("husk git tokens (#43)", () => {
     expectRevoked(answer.token);
     expect(await storedTokens()).toEqual([]);
   });
+
+  // PGlite has one connection, so no second transaction can hold a row
+  // while the mint's INSERT runs. The server-postgres check runs this test.
+  test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
+    "a pause during the mint's INSERT statement still revokes the token, on Postgres (#418)",
+    async () => {
+      const { huskId, host } = await runningTurn();
+      // A second connection holds an uncommitted row with the mint's key.
+      // The mint's INSERT then waits inside its one statement, after its
+      // EXISTS saw the husk as running.
+      let rollback = () => {};
+      const rolledBack = new Promise<void>((resolve) => {
+        rollback = resolve;
+      });
+      let blocking = () => {};
+      const blocked = new Promise<void>((resolve) => {
+        blocking = resolve;
+      });
+      const blocker = h.db
+        .transaction(async (tx) => {
+          await tx.query(
+            `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at)
+             VALUES ($1, 'write', 'blocker', 'creator', 'blocker', $2, $3)`,
+            [huskId, REPO, new Date(h.clock.t + 3_600_000)],
+          );
+          blocking();
+          await rolledBack;
+          throw new Error("roll back the blocker");
+        })
+        .catch(() => {});
+      await blocked;
+      // See when the pause's UPDATE returns, and wait for any DELETE it sends.
+      const query = h.db.query.bind(h.db);
+      const deletes: Promise<unknown>[] = [];
+      let updated = () => {};
+      const pauseUpdated = new Promise<void>((resolve) => {
+        updated = resolve;
+      });
+      h.db.query = <T>(text: string, params?: unknown[]) => {
+        const rows = query<T>(text, params);
+        if (text.startsWith("DELETE FROM husk_git_tokens")) deletes.push(rows);
+        if (
+          text.includes("UPDATE husks SET state") &&
+          params?.[1] === "paused"
+        ) {
+          void rows.then(updated);
+        }
+        return rows;
+      };
+      const reply = host.agent.requestGithubToken(huskId, {
+        repo: REPO,
+        permission: "write",
+      });
+      await until(
+        async () =>
+          (
+            await h.db.query(
+              `SELECT 1 FROM pg_stat_activity
+               WHERE application_name = current_setting('application_name')
+                 AND wait_event_type = 'Lock'
+                 AND query LIKE 'INSERT INTO husk_git_tokens%'`,
+            )
+          ).length === 1,
+      );
+      const paused = h.app.services.turns.huskState("host-1", {
+        type: "husk.state",
+        huskId,
+        state: "paused",
+        at: new Date(h.clock.t).toISOString(),
+      });
+      await pauseUpdated;
+      // From its UPDATE to its DELETE, the pause runs only microtasks. So
+      // after one macrotask, the pause waits on the lock or has sent its
+      // DELETE. Let that DELETE finish before the mint's INSERT can.
+      await new Promise((resolve) => setImmediate(resolve));
+      await Promise.all(deletes);
+      rollback();
+      await blocker;
+      const [answer] = await Promise.all([reply, paused]);
+      if (!answer.ok || answer.kind !== "github") throw new Error("no token");
+      expect(await storedTokens()).toEqual([]);
+      expectRevoked(answer.token);
+    },
+  );
 });
 
 describe("turn tokens are wiped on every way a turn ends", () => {

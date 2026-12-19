@@ -1,0 +1,7 @@
+== Nested KVM in hd266-outer
+model name	: AMD Ryzen 9 7940HS w/ Radeon 780M Graphics
+cpu flags: svm
+crw-rw---- 1 root kvm 10, 232 Dec 19 02:45 /dev/kvm
+kvm_amd               212992  0
+kvm                  1404928  1 kvm_amd
+kvm_amd nested=1

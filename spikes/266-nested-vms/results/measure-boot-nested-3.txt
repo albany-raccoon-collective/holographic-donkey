@@ -1,0 +1,10 @@
+outer free -m before:
+               total        used        free      shared  buff/cache   available
+Mem:            3843         456        1831          24        1829        3387
+Swap:              0           0           0
+Error: User does not have permission for project "default"
+run	launch_s	agent_s	systemd_s	guest_used_mib	guest_avail_mib	qemu_rss_mib
+1	6.0	29.1	29.2	203	625	391
+2	4.8	24.8	24.9	211	617	404
+3	5.4	24.4	24.7	217	611	410
+spikes/266-nested-vms/measure-boot.sh: line 29: kill: (5011) - No such process

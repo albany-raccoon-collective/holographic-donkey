@@ -1,0 +1,19 @@
+outer free -m before:
+               total        used        free      shared  buff/cache   available
+Mem:            3843         473        1504          24        2143        3369
+Swap:              0           0           0
+run	launch_s	agent_s	systemd_s	guest_used_mib	guest_avail_mib	qemu_rss_mib
+1	5.5	25.8	25.9	204	624	391
+2	5.3	29.1	29.2	198	630	396
+3	4.9	25.1	25.3	205	622	394
+4	5.1	31.8	32.0	199	629	390
+5	4.5	27.9	28.0	197	631	390
+outer memory.usage seen by the host: max 3649 MiB over 117 samples
+
+DIRECT
+run	launch_s	agent_s	systemd_s	guest_used_mib	guest_avail_mib	qemu_rss_mib
+1	0.6	11.0	11.1	201	622	-
+2	0.6	13.1	13.2	202	621	-
+3	0.5	10.4	10.5	203	620	-
+4	0.6	10.5	10.5	202	621	-
+5	1.0	12.5	12.6	201	622	-

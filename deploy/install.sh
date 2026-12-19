@@ -124,7 +124,11 @@ if [[ $role == control ]]; then
     # by name, because the users have other IDs in this container.
     systemctl stop caddy redis-server
     tar -C / -xpf "$HD_MOVE_DIR/files.tar"
-    HD_RESTORE_DUMP=$HD_MOVE_DIR/hd.dump
+    # pg_restore runs as postgres, so the dump goes where the pre-update
+    # dumps are.
+    install -d -m 0700 -o postgres -g postgres /var/backups/holographic-donkey
+    HD_RESTORE_DUMP=/var/backups/holographic-donkey/moved-from-old-control.dump
+    install -m 0600 -o postgres -g postgres "$HD_MOVE_DIR/hd.dump" "$HD_RESTORE_DUMP"
     echo "Moved the files of the old hd-control from $HD_MOVE_DIR"
   fi
   install -d -m 0750 -o root -g hd "$etc"

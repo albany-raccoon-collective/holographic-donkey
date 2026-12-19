@@ -570,12 +570,14 @@ ensure_projects() {
   ensure_device husks profile default eth0 nic network=hdhusk0 name=eth0 security.port_isolation=true
 }
 
+# ensure_container <name> <address> <cpu> <memory> [<key=value> for a new container]
 ensure_container() {
-  local name=$1 address=$2 cpu=$3 memory=$4
+  local name=$1 address=$2 cpu=$3 memory=$4 kv extra=()
+  for kv in "${@:5}"; do extra+=(-c "$kv"); done
   made "instance hd/$name"
   if ! exists --project hd info "$name"; then
     incus init --project hd "$image" "$name" -c limits.cpu="$cpu" \
-      -c limits.memory="$memory" -c boot.autostart=true
+      -c limits.memory="$memory" -c boot.autostart=true "${extra[@]}"
     change "container $name"
   fi
   converge --project hd config "$name" -- limits.cpu="$cpu" limits.memory="$memory" boot.autostart=true
@@ -1342,7 +1344,7 @@ summary() {
 # --- Upgrade of hd-control (#407) -----------------------------------------
 
 # The directory in the old and the new hd-control for the files that move.
-upgrade_dir=/var/backups/holographic-donkey/upgrade
+upgrade_dir=/var/lib/hd-upgrade
 
 # The Ubuntu release of hd-control, such as 24.04.
 control_release() {
@@ -1366,6 +1368,12 @@ converge_hd_limits() {
   local limits
   mapfile -t limits < <(hd_project_limits)
   converge project hd -- "${limits[@]}"
+}
+
+# True when hd-control has its address. The proxy devices and the dnsmasq
+# name hd-control.internal use it.
+control_has_address() {
+  [[ $(incus --project hd list hd-control -f csv -c 4) == "$control_ip "* ]]
 }
 
 # True when hd-server logged a register of this machine's host agent.
@@ -1419,15 +1427,23 @@ upgrade_control() {
   incus --project hd stop hd-control
   made "instance hd/$old_control"
   incus --project hd rename hd-control "$old_control"
-  # Incus refuses an address that another NIC has, also on a stopped
-  # instance. A reboot must not start the old container. upgrade_back
-  # gives both settings back.
+  # dnsmasq keeps the DHCP lease of the address for the MAC address of the
+  # old container, so the new one takes that MAC address. Incus refuses an
+  # address or a MAC address that another NIC has, also on a stopped
+  # instance, so the old container gives up both. A change of the address
+  # writes the dnsmasq entry with the MAC address of that time, so the MAC
+  # address goes first: else the old entry keeps it, and dnsmasq gives the
+  # new container no fixed address. A reboot must not start the old
+  # container. upgrade_back gives the three settings back.
+  save_setting OLD_CONTROL_MAC "$(incus --project hd config get "$old_control" volatile.eth0.hwaddr)"
+  incus --project hd config unset "$old_control" volatile.eth0.hwaddr
   incus --project hd config device unset "$old_control" eth0 ipv4.address
   incus --project hd config set "$old_control" boot.autostart=false
   converge_hd_limits
 
   step "New hd-control on $image"
-  ensure_container hd-control "$control_ip" 2 6GiB
+  ensure_container hd-control "$control_ip" 2 6GiB volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)"
+  wait_for 30 control_has_address || die "the new hd-control did not get the address $control_ip."
   proxy_device hd-web 443
   if [[ $remote_hosts == 1 ]]; then proxy_device hd-husk 8443; fi
   ensure_portal_names_device
@@ -1474,8 +1490,13 @@ upgrade_back() {
     if exists --project hd info hd-control; then incus --project hd delete --force hd-control; fi
     incus --project hd rename "$old_control" hd-control
     unmade "instance hd/$old_control"
+    # The MAC address first, so the dnsmasq entry of the address has it.
+    if [[ -n $(setting OLD_CONTROL_MAC) ]]; then
+      incus --project hd config set hd-control volatile.eth0.hwaddr="$(setting OLD_CONTROL_MAC)"
+    fi
     incus --project hd config device set hd-control eth0 ipv4.address="$control_ip"
     incus --project hd config set hd-control boot.autostart=true
+    sed -i '/^set OLD_CONTROL_MAC=/d' "$state"
     converge_hd_limits
   fi
   if [[ $(incus --project hd list hd-control -f csv -c s) != RUNNING ]]; then incus --project hd start hd-control; fi
@@ -1483,6 +1504,10 @@ upgrade_back() {
   in_ctl systemctl start hd-server
   in_ctl rm -rf "$upgrade_dir"
   in_host systemctl restart hd-host-agent
+  if ! wait_for 30 control_has_address; then
+    say "The old hd-control runs again, but not at its address $control_ip. Read: sudo incus list --project hd"
+    return 1
+  fi
   if server_healthy; then
     say "The old hd-control runs again, with its database as it was before the upgrade."
     return 0
@@ -1500,6 +1525,7 @@ upgrade_finish() {
   fi
   incus --project hd delete --force "$old_control"
   unmade "instance hd/$old_control"
+  sed -i '/^set OLD_CONTROL_MAC=/d' "$state"
   converge_hd_limits
   say "Deleted $old_control."
 }

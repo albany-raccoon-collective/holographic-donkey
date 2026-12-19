@@ -656,6 +656,49 @@ tr.total td {
   margin-bottom: 2px;
 }
 
+/* The thread page fills the window and does not scroll. Only the part between
+   the tabs and the composer scrolls (#450). */
+#root:has(.thread-page) {
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.page:has(> .thread-page) {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.thread-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 24px;
+}
+
+/* The same column as other pages: 860 px less 16 px on each side. */
+.thread-head,
+.thread-page > .thread-tabs,
+.composer {
+  width: calc(100% - 32px);
+  max-width: 828px;
+  margin-inline: auto;
+}
+
+/* The scroll part is full width, so its scroll bar is at the window edge. */
+.thread-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 max(16px, calc((100% - 828px) / 2)) 16px;
+}
+
 .thread-head {
   display: flex;
   align-items: flex-start;
@@ -703,11 +746,8 @@ tr.total td {
 }
 
 .composer {
-  position: sticky;
-  bottom: 0;
-  margin-top: 16px;
-  padding: 12px 0 8px;
-  background: var(--bg);
+  position: relative;
+  padding: 8px 0 12px;
 }
 
 /* Shows above the composer while the user reads earlier output. */

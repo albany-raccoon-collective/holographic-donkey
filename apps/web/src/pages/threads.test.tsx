@@ -477,32 +477,53 @@ describe("thread stream", () => {
 });
 
 describe("follow the newest content", () => {
-  // happy-dom has no layout, so the page height here grows with its text, and
-  // window.scrollTo clamps and fires "scroll" as a browser does.
+  // happy-dom has no layout, so the height of the scroll part here grows with
+  // its text, and its scrollTo clamps and fires "scroll" as a browser does.
   const VIEW = 600;
-  const pageHeight = () => 10 * (document.body.textContent?.length ?? 0);
-  const root = () => document.documentElement;
-  const gap = () => pageHeight() - (window.scrollY + VIEW);
-  const scrollTo = (top: number) => {
-    root().scrollTop = Math.max(0, Math.min(top, pageHeight() - VIEW));
-    window.dispatchEvent(new Event("scroll"));
+  const part = () => {
+    const element = document.querySelector<HTMLElement>(".thread-scroll");
+    if (!element) throw new Error("no scroll part");
+    return element;
   };
-  const userScroll = (top: number) => step(() => scrollTo(top));
-  let original: typeof window.scrollTo;
+  const height = (element: HTMLElement) =>
+    10 * (element.textContent?.length ?? 0);
+  const pageHeight = () => height(part());
+  const scrollY = () => part().scrollTop;
+  const gap = () => pageHeight() - (scrollY() + VIEW);
+  const scrollTo = (element: HTMLElement, top: number) => {
+    element.scrollTop = Math.max(0, Math.min(top, height(element) - VIEW));
+    element.dispatchEvent(new Event("scroll"));
+  };
+  const userScroll = (top: number) => step(() => scrollTo(part(), top));
+  const stubs = ["scrollHeight", "clientHeight", "scrollTo"];
+  let saved: (PropertyDescriptor | undefined)[] = [];
   beforeEach(() => {
-    original = window.scrollTo;
-    Object.defineProperty(root(), "scrollHeight", {
+    const proto = HTMLElement.prototype;
+    saved = stubs.map((name) => Object.getOwnPropertyDescriptor(proto, name));
+    Object.defineProperty(proto, "scrollHeight", {
       configurable: true,
-      get: pageHeight,
+      get(this: HTMLElement) {
+        return height(this);
+      },
     });
-    window.innerHeight = VIEW;
-    root().scrollTop = 0;
-    window.scrollTo = ((options: ScrollToOptions) =>
-      scrollTo(options.top ?? 0)) as typeof window.scrollTo;
+    Object.defineProperty(proto, "clientHeight", {
+      configurable: true,
+      get: () => VIEW,
+    });
+    Object.defineProperty(proto, "scrollTo", {
+      configurable: true,
+      value(this: HTMLElement, options: ScrollToOptions) {
+        scrollTo(this, options.top ?? 0);
+      },
+    });
   });
   afterEach(() => {
-    delete (root() as { scrollHeight?: number }).scrollHeight;
-    window.scrollTo = original;
+    const proto = HTMLElement.prototype;
+    stubs.forEach((name, i) => {
+      const descriptor = saved[i];
+      if (descriptor) Object.defineProperty(proto, name, descriptor);
+      else delete (proto as unknown as Record<string, unknown>)[name];
+    });
   });
 
   const delta = (turnId: string, text: string) =>
@@ -558,7 +579,7 @@ describe("follow the newest content", () => {
     expect(gap()).toBe(0);
 
     // Up by less than 40 px still counts as the bottom.
-    await userScroll(window.scrollY - 30);
+    await userScroll(scrollY() - 30);
     await step(() => socket.send(delta("turn-1", "z".repeat(100))));
     expect(gap()).toBe(0);
     expect(jump(page)).toBeUndefined();
@@ -567,15 +588,15 @@ describe("follow the newest content", () => {
   test("scrolled up, new content does not move the view, and Jump to latest goes to the bottom", async () => {
     const { page, socket } = await streaming();
     expect(jump(page)).toBeUndefined();
-    await userScroll(window.scrollY - 1000);
-    const y = window.scrollY;
+    await userScroll(scrollY() - 1000);
+    const y = scrollY();
     expect(jump(page)).toBeDefined();
 
     await step(() => socket.send(delta("turn-1", "y".repeat(100))));
     await step(() =>
       socket.send(claude("turn-1", assistant([{ type: "text", text: "new" }]))),
     );
-    expect(window.scrollY).toBe(y);
+    expect(scrollY()).toBe(y);
     expect(gap()).toBeGreaterThan(1000);
 
     await step(() => jump(page)?.click());

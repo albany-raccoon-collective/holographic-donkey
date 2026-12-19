@@ -1576,6 +1576,41 @@ describe("nested Incus (#422)", () => {
     });
   });
 
+  test("a build resent after a host registers keeps the setting it started with, and the build after it uses the project's", async () => {
+    const alice = await owner();
+    const projectId = await project(alice);
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    // A build that started with the setting on; the project has it off now.
+    const id = crypto.randomUUID();
+    await h.db.query(
+      `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, expires_at, secrets_version, repo, nested_incus)
+       VALUES ($1, $2, 'host-1', $3, $4, 'building', $5, 0, $6, true)`,
+      [
+        id,
+        projectId,
+        DEFAULT_HEAD,
+        `build:${id}`,
+        new Date(h.clock.t + 60 * 60 * 1000),
+        REPO,
+      ],
+    );
+    await h.app.services.templates.hostRegistered("host-1");
+    await until(() => host.agent.runs.has(`build:${id}`));
+    expect(await job(`build:${id}`)).toMatchObject({
+      project: { nestedIncus: true },
+    });
+    host.agent.completeJobs();
+    await until(async () => {
+      const rows = await h.db.query(
+        "SELECT 1 FROM templates WHERE project_id = $1 AND state = 'building' AND nested_incus = false",
+        [projectId],
+      );
+      return rows.length === 1;
+    });
+  });
+
   test("a change during a build builds once more with the new setting when the build ends", async () => {
     const alice = await owner();
     const host = await connectHost(h, "host-1", {

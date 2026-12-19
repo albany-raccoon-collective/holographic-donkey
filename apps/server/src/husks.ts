@@ -1,6 +1,7 @@
 import type {
   HuskStateReport,
   Job,
+  JobError,
   JobResult,
 } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
@@ -13,13 +14,26 @@ import type { Logger } from "./log.ts";
 // turn on its thread ended) and the last interaction (a message, an open
 // thread stream, the terminal, or a portal). The sweeper pauses, stops, and
 // deletes idle husks on timers, and eviction stops or deletes idle husks
-// when a spawn or a wake needs room. Neither touches a husk whose thread has
+// when a spawn or a wake needs room, or pauses one when the host has its
+// planned number of awake husks (#408). Neither touches a husk whose thread has
 // a queued or running turn. Each action runs under the thread's lock, so it
 // never runs at the same time as the thread's turn pump.
 
 export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 /** An eviction that got no `capacity` report in this time stops blocking the next one. */
 const EVICTION_SETTLE_MS = 60 * 1000;
+
+/**
+ * The start of the host agent's `no-capacity` message when the host has its
+ * planned number of awake husks (#408), as `AWAKE_LIMIT_MESSAGE` in
+ * apps/host-agent/src/agent.ts. Then only a pause makes room.
+ */
+export const AWAKE_LIMIT_MESSAGE =
+  "The host has its planned number of awake husks";
+
+/** True if a job failed because the host has no room for one more awake husk. */
+export const awakeLimit = (error: JobError) =>
+  error.code === "no-capacity" && error.message.startsWith(AWAKE_LIMIT_MESSAGE);
 
 export type LifecycleAction = "pause" | "stop" | "delete";
 
@@ -116,6 +130,12 @@ export class Husks {
    * `capacity` report. A turn waits for it, and does not start a second one.
    */
   private readonly evicting = new Map<string, { since: number }>();
+  /**
+   * How many wakes of each husk and key the host refused with `no-capacity`.
+   * The job queue and the host keep a job's result by its ID, so the next
+   * try with the same key needs a new job ID to wake the husk.
+   */
+  private readonly refusedWakes = new Map<string, number>();
   /** How many `capacity` reports each host sent. */
   private readonly reports = new Map<string, number>();
   private timer?: ReturnType<typeof setInterval>;
@@ -203,17 +223,23 @@ export class Husks {
     huskId: string,
     hostId: string,
     threadId: string,
-    /** Names the job, so a retry joins the same wake. Default: a new one. */
-    key: string = crypto.randomUUID(),
+    /**
+     * Names the job, so a retry joins the same wake. After a `no-capacity`
+     * refusal, the next try of the key sends a new job. Default: a new one.
+     */
+    key?: string,
   ): Promise<WakeOutcome> {
+    const name = `${huskId}:${key ?? crypto.randomUUID()}`;
+    const refused = this.refusedWakes.get(name) ?? 0;
     const result = await runJob(
       this.deps.hub,
       this.deps.jobTimeoutMs,
       hostId,
-      `wake:${huskId}:${key}`,
+      `wake:${name}${refused > 0 ? `:${refused}` : ""}`,
       { kind: "wake", huskId },
     );
     if (result === "timeout") return "timeout";
+    this.refusedWakes.delete(name);
     // A husk that already runs needs no wake, as when another wake for it
     // finished first. The host agent names the state in the message.
     const running =
@@ -222,7 +248,8 @@ export class Husks {
       result.error.message === `husk ${huskId} is running`;
     if (!result.ok && !running) {
       if (result.error.code === "no-capacity") {
-        await this.evict([hostId], threadId);
+        if (key) this.refusedWakes.set(name, refused + 1);
+        await this.evict([hostId], threadId, awakeLimit(result.error));
         return "no-room";
       }
       return { error: result.error.message };
@@ -245,13 +272,20 @@ export class Husks {
 
   /**
    * Frees room on one of `hostIds`: stops the paused husk with the oldest
-   * last use, or else deletes the stopped husk with the oldest last use. It
-   * skips a husk with a queued or running turn, or with an interaction in
-   * the eviction window, and the husks of `forThreadId`. If nothing can go,
-   * it does nothing. The eviction runs in the background; the host's next
+   * last use, or else deletes the stopped husk with the oldest last use.
+   * With `awake`, when the host has its planned number of awake husks
+   * (#408), it pauses the running husk with the oldest last use instead,
+   * and skips a husk whose thread has an open stream. It skips a husk with
+   * a queued or running turn, or with an interaction in the eviction
+   * window, and the husks of `forThreadId`. If nothing can go, it does
+   * nothing. The eviction runs in the background; the host's next
    * `capacity` report shows the room and starts the waiting turns.
    */
-  async evict(hostIds: string[], forThreadId: string): Promise<void> {
+  async evict(
+    hostIds: string[],
+    forThreadId: string,
+    awake = false,
+  ): Promise<void> {
     const hosts = hostIds.filter((id) => this.deps.hub.isConnected(id));
     const now = this.deps.now().getTime();
     for (const id of hosts) {
@@ -260,15 +294,23 @@ export class Husks {
       if (entry) this.evicting.delete(id);
     }
     if (hosts.length === 0) return;
+    // An open thread stream keeps a running husk awake, as in the sweep.
     const husk = await one(
       this.deps.db,
       `SELECT h.* FROM husks h
-       WHERE h.host_id = ANY($1::text[]) AND h.state IN ('paused', 'stopped')
-         AND h.last_interaction_at <= $2 AND h.thread_id <> $3 AND ${IDLE}
+       WHERE h.host_id = ANY($1::text[]) AND h.state = ANY($4::text[])
+         AND h.last_interaction_at <= $2 AND h.thread_id <> $3
+         AND h.thread_id <> ALL($5::text[]) AND ${IDLE}
        ORDER BY h.state = 'paused' DESC,
          greatest(h.last_work_at, h.last_interaction_at), h.id
        LIMIT 1`,
-      [hosts, this.evictionCutoff(), forThreadId],
+      [
+        hosts,
+        this.evictionCutoff(),
+        forThreadId,
+        awake ? ["running"] : ["paused", "stopped"],
+        awake ? this.deps.events.watched() : [],
+      ],
     );
     if (!husk) return;
     const hostId = husk.host_id as string;
@@ -287,7 +329,12 @@ export class Husks {
           husk.id as string,
           husk.thread_id as string,
           (current) =>
-            current.state !== "running" &&
+            (awake
+              ? current.state === "running" &&
+                !this.deps.events
+                  .watched()
+                  .includes(current.thread_id as string)
+              : current.state !== "running") &&
             ms(current.last_interaction_at) <= this.evictionCutoff().getTime()
               ? NEXT_ACTION[current.state as string]
               : undefined,

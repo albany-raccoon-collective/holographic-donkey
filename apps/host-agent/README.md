@@ -74,6 +74,24 @@ The script refuses a bad path, such as one with `..`, and a directory on the way
 
 Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
 
+## Running count
+
+`HD_RUNNING_HUSKS` is the planned number of husks that run at the same time (#408).
+`hd-setup` writes it to `host-agent.env`; see [deploy/README.md](../../deploy/README.md#paused-husks).
+`run` does not start if the value is not a whole number from 1 to 999999.
+With no value, the host agent limits no awake husks, as before #408.
+
+- A husk is awake while it runs, while its spawn runs, and while its wake runs. A paused or stopped husk is not awake.
+- The host agent allows the count of awake husks, and one more while no template build runs, because the plan keeps room for one build.
+  This keeps to the real memory plan: the count of husks and one build, or one more husk in the room of the build.
+  Before #408, Incus could fit more awake husks, such as on a new host whose planned stopped husks do not exist yet, but more husks than this do not fit the real memory.
+- A `spawn` or a `wake` of a paused or stopped husk over the limit fails with `no-capacity`, before it changes anything.
+  The message starts with `The host has its planned number of awake husks` (`AWAKE_LIMIT_MESSAGE`), and the control plane then pauses an idle running husk.
+- Two wakes at the same time cannot take the same slot: a wake holds its slot from its start, and a failed wake gives it back.
+- A `build-template` job waits until no more husks are awake than the count, and while it waits or runs, no husk takes its room.
+- A `stop` of a paused husk resumes it for the backup without a slot, because the stop frees the room again soon after.
+- After a `pause`, `stop`, `delete`, or build, the host agent sends `capacity` also if the numbers did not change, because Incus counts a paused husk's memory, and the report starts the turns that wait for room.
+
 ## Terminal
 
 A `terminal` channel attaches to the shared tmux session of `hd-terminal.service` in the husk (#77).

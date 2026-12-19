@@ -69,6 +69,7 @@ type HuskSize = { cpus: number; memoryMiB: number; diskGiB: number };
 type Project = {
   id: string; repo: string; baseBranch: string; huskSize: HuskSize;
   githubIdentity: "creator" | "bot"; ownerUserId: string; createdAt: string;
+  nestedIncus: boolean; // #422: the template installs Incus, so husks can launch VMs; off by default
   template: Template | null; // null until the first build starts
 }; // ProjectSchema from packages/protocol, plus ownerUserId, createdAt, and template
 type Template = {
@@ -208,10 +209,10 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
 | `GET /api/projects` | | `{ projects: Project[] }` | |
-| `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }`, `creator`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
+| `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }` (`{ cpus: 4, memoryMiB: 8192, diskGiB: 30 }` with `nestedIncus`), `creator`, `false`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
 | `GET /api/projects/:id/branch-rules` | | `{ branchRules }` | Owner only. `branchRules` is `{ status: "read", forcePushBlocked, deletionBlocked, forcePushBypass, deletionBypass, fullCheck }`, or `{ status: "unknown" }` when the server cannot read the base branch's GitHub rules (#43). `*Blocked` is true only if GitHub blocks the action for everyone. `*Bypass` lists the rules that block the action but that some actors can bypass: `"ruleset"` (a bypass list) or `"classic"` (classic protection without `enforce_admins`). `fullCheck` is false if the server could not read classic protection or a ruleset's bypass list, so the answer is from the rulesets only (#295). `POST /api/projects` returns `branchRules` next to `project` too. |
-| `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity? }` | `{ project }` | `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
+| `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | `{ project }` | A change of `nestedIncus` rebuilds the project's setup templates, and no husk copies a template built with the other setting. Husks that exist keep their template; only new husks get the new setting. Turning it on without `huskSize` raises each part of the size to at least 4 CPU, 8192 MiB, and 30 GiB; turning it off keeps the size. `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. Each host deletes the project's setup templates: a connected host at once, an offline host when it connects again. |
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
 

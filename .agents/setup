@@ -22,23 +22,43 @@ if ! command -v bun >/dev/null 2>&1; then
   grep -Fqx "$path_line" "$HOME/.bashrc" 2>/dev/null || echo "$path_line" >>"$HOME/.bashrc"
 fi
 
-# Postgres 17 binaries for the server tests on real Postgres (#348). AGENTS.md
-# has the command. It makes its own throwaway cluster, as server-postgres.yml
-# does, so the package must not make or start a main cluster.
-# Husks run Ubuntu 24.04, which has only postgresql-16 (#362). If apt cannot
-# install postgresql-17 there, setup warns and goes on. A PGDG source is #363.
-if [ ! -x /usr/lib/postgresql/17/bin/postgres ]; then
-  echo "Installing Postgres 17"
+# Postgres 18 binaries for the server tests on real Postgres (#348, #407).
+# AGENTS.md has the command. It makes its own throwaway cluster, as
+# server-postgres.yml does, so the package must not make or start a main cluster.
+# Orbs run Debian 13, which has no postgresql-18, so setup adds the PGDG apt
+# source there (#407). It uses the PGDG key that Debian's postgresql-common
+# packages ship, and checks its fingerprint first.
+# Other systems get postgresql-18 from their own apt sources. Husks run Ubuntu
+# 24.04, which has only postgresql-16 (#362), so setup warns and goes on there.
+if [ ! -x /usr/lib/postgresql/18/bin/postgres ]; then
+  echo "Installing Postgres 18"
+  os_id="$(. /etc/os-release && echo "$ID")"
+  pgdg_sources=/etc/apt/sources.list.d/pgdg.sources
   apt_install() { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null; }
-  # Keep the && chain: set -e does not apply in a function on the left of ||.
+  add_pgdg() {
+    local key=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+    local want=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+    local got
+    # The file must hold exactly one primary key, with the PGDG fingerprint.
+    got="$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "pub" { n++ } $1 == "fpr" && !f { f = $10 } END { if (n == 1) print f }')"
+    if [ "$got" != "$want" ]; then
+      echo "The PGDG key $key has fingerprint '$got', not $want." >&2
+      return 1
+    fi
+    printf 'Types: deb\nURIs: https://apt.postgresql.org/pub/repos/apt\nSuites: %s-pgdg\nComponents: main\nSigned-By: %s\n' \
+      "$(. /etc/os-release && echo "$VERSION_CODENAME")" "$key" | sudo tee "$pgdg_sources" >/dev/null &&
+      sudo apt-get update -qq
+  }
+  # Keep the && chains: set -e does not apply in a function on the left of ||.
   install_pg() {
     apt_install postgresql-common &&
       sudo sed -i 's/^#\?\s*create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf &&
-      apt_install postgresql-17
+      { [ "$os_id" != debian ] || [ -e "$pgdg_sources" ] || add_pgdg; } &&
+      apt_install postgresql-18
   }
   # A fresh orb can have stale package lists, so update them only if needed.
   install_pg 2>/dev/null || { sudo apt-get update -qq && install_pg; } ||
-    echo "WARNING: Postgres 17 is not available, so the Postgres test command in AGENTS.md does not work here." >&2
+    echo "WARNING: Postgres 18 is not available, so the Postgres test command in AGENTS.md does not work here." >&2
 fi
 
 echo "Installing dependencies with Bun $(bun --version)"

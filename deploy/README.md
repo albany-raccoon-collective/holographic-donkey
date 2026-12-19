@@ -377,7 +377,8 @@ It dumps the database of the new container to `/var/backups/holographic-donkey/u
 `undo` also repairs an upgrade or a rollback that a kill or a reboot stopped in the middle.
 `install` and `uninstall` stop while `hd-control-old` exists, because they could lose its data: run `finish` or `undo` first.
 After `undo`, run `update`, so that `hd-control` runs the same commit as `hd-host` again.
-`upgrade-control` does not move `hd-host`. `upgrade-host` moves it; see [Upgrade hd-host to Ubuntu 26.04](#upgrade-hd-host-to-ubuntu-2604).
+`upgrade-control` does not move `hd-host`.
+`upgrade-host` moves it; see [Upgrade hd-host to Ubuntu 26.04](#upgrade-hd-host-to-ubuntu-2604).
 The web UI is down from the dump until the new `hd-server` starts: 1 to 2 minutes in the tests, with a small database.
 Do not start a turn before `upgrade-control` ends: the new `hd-server` answers during the last checks, and a rollback after them loses that turn.
 Run `upgrade-control` in `tmux` or `screen`, so that a dropped SSH session does not stop it.
@@ -408,7 +409,8 @@ After an `update`, `hd-setup` prints a line that tells you to run `upgrade-host`
 5. It checks that Incus trusts the client certificate of the new container, that the host agent can use the Incus API, and that the host agent registers again.
    The trust entry has the fingerprint of the client key, so the key must stay the same.
    On the control plane's machine, a new `host registered` line in the log of `hd-server` shows the register.
-   On a second machine, the host agent must hold a connection to the control plane for 10 seconds, with no refusal in its log.
+   On a second machine, the host agent must hold a connection to port 8443 of `CONTROL_ADDRESS` for 10 seconds, with no refusal in its log.
+   A connection to the Incus API, also on port 8443, does not count.
 
 The husks are VMs in the project `husks` on the machine, not in `hd-host`, so they stay as they are.
 If a step fails, or a signal stops `upgrade-host`, it deletes the new container, gives the old one its name, address, and MAC address again, and starts it.
@@ -417,11 +419,24 @@ The project `hd` gets room for the third container (1 CPU, 1 GiB, 1 instance) wh
 When the new `hd-host` works for you, delete the old container with `upgrade-host finish`.
 To go back to the old container later, run `upgrade-host undo`.
 It copies the state of the host agent in the new container to `/var/backups/holographic-donkey/undo-host-<time>.tar` first, because the old container does not have the husk backups made after the upgrade.
+Each husk backup is one file in `var/lib/holographic-donkey/backups/` in that tar file.
+To put one back in `hd-host`, list the files with `sudo tar -tf <tar file>`, then run:
+
+```sh
+sudo tar -xOf <tar file> var/lib/holographic-donkey/backups/<file> |
+  sudo incus exec --project hd hd-host -- runuser -u hdhost -- sh -c 'cat >/var/lib/holographic-donkey/backups/<file>'
+```
+
 `undo` also repairs an upgrade or a rollback that a kill or a reboot stopped in the middle.
+After a `kill -9`, run `upgrade-host undo`, then delete the work directory if it is there: `sudo find /tmp -maxdepth 2 -name files.tar`.
+That `files.tar` has the host token and the Incus client key.
 `install`, `add-host`, and `uninstall` stop while `hd-host-old` exists: run `finish` or `undo` first.
 `upgrade-control` stops while `hd-host-old` exists, and `upgrade-host` stops while `hd-control-old` exists, so only one upgrade is open at a time.
 No husk can start or stop while the host agent is down: about 1 minute in the tests.
 Run `upgrade-host` in `tmux` or `screen`, so that a dropped SSH session does not stop it.
+The machine needs free disk for two more copies of `/var/lib/holographic-donkey` during the upgrade, one in `/tmp` and one in the new container.
+The husk backups make most of it, each up to `HD_BACKUP_LIMIT_MIB` (default 100 MiB).
+`hd-host-old` keeps its copy until `finish`.
 
 ## A second machine
 

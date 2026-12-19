@@ -1800,6 +1800,16 @@ in_host() {
   "systemctl stop hd-host-agent") echo stopped >"$I/hd-host/agent" ;;
   "systemctl "*start" hd-host-agent") rm -f "$I/hd-host/agent" ;;
   *is-active*hd-host-agent) [[ $(v hd-host agent) != stopped ]] ;;
+  # conns has the destinations of the connections, such as 10.77.0.1:8443.
+  # The filter is ss's: ( dst = <address> and dport = :<port> ).
+  "ss "*)
+    local f=\${*: -1} dst='' port=''
+    if [[ $f == *"dst = "* ]]; then dst=\${f#*dst = } && dst=\${dst%% *}; fi
+    if [[ $f == *"dport = :"* ]]; then port=\${f#*dport = :} && port=\${port%% *}; fi
+    while read -r c; do
+      [[ -z $dst || \${c%:*} == "$dst" ]] && [[ -z $port || \${c#*:} == "$port" ]] && echo "0 0 10.77.0.11:40000 $c"
+    done < <(cat "$I/hd-host/conns" 2>/dev/null) ;;
+  *"journalctl -u hd-host-agent"*) cat "$I/hd-host/agent.log" 2>/dev/null || true ;;
   esac
 }
 cert_fingerprint() { cat >/dev/null; echo fp-of-hd-host; }
@@ -2069,5 +2079,48 @@ test.each(["cmd_install", "cmd_add_host", "cmd_uninstall"])(
     expect(r.out).toContain("upgrade-host finish");
     expect(upgradeState()).toBe(before);
     expect(inst("hd-host-old", "state")).toBe("STOPPED");
+  },
+);
+
+// On a second machine (ROLE=host), hd-setup cannot read the log of hd-server.
+// The new host agent must hold a connection to the control plane, which is
+// CONTROL_ADDRESS. A connection to the Incus API (10.77.0.1:8443) does not
+// count. The install in the new hd-host writes its connections and its log.
+const SECOND = `sed -i 's/^set ROLE=control$/set ROLE=host/' "$state"
+echo "set CONTROL_ADDRESS=192.168.1.30" >>"$state"
+sleep() { :; }
+upgrade_host`;
+const connects = (conns: string, log = "") =>
+  `[[ $* == *HD_MOVE_DIR=* ]] || return 1; printf '%s\\n' ${conns} >"$I/hd-host/conns"; printf '%s\\n' '${log}' >"$I/hd-host/agent.log"`;
+
+test("on a second machine, upgrade-host passes when the host agent holds a connection to the control plane", () => {
+  const r = upgrade(SECOND, connects("10.77.0.1:8443 192.168.1.30:8443"));
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("hd-host runs Ubuntu 26.04");
+  expect(inst("hd-host", "image")).toBe("images:ubuntu/26.04");
+  expect(inst("hd-host-old", "state")).toBe("STOPPED");
+});
+
+test.each([
+  [
+    "only connections to the Incus API",
+    connects("10.77.0.1:8443 10.77.0.1:8443"),
+  ],
+  [
+    "a refusal in the log of the host agent",
+    connects("192.168.1.30:8443", "stopping: unknown host token"),
+  ],
+])(
+  "on a second machine, upgrade-host fails with %s, and puts the old hd-host back",
+  (_, install) => {
+    const r = upgrade(SECOND, install);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("did not register with the control plane");
+    expect(r.out).toContain("The old hd-host runs again");
+    expect(inst("hd-host", "image")).toBe("images:ubuntu/24.04");
+    expect(inst("hd-host", "ip")).toBe("10.77.0.11");
+    expect(inst("hd-host", "mac")).toBe(HOST_MAC);
+    expect(existsSync(join(dir, "inst", "hd-host-old"))).toBe(false);
+    expect(upgradeState()).not.toContain("OLD_HOST_MAC");
   },
 );

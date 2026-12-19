@@ -1671,6 +1671,12 @@ upgrade_host_settings() {
   net=$(setting NET) host_id=$(setting HOST_ID)
   [[ -n $role && -n $net && -n $host_id ]] || die "the install state has no ROLE, NET, or HOST_ID. Run install or add-host first."
   host_ip=$net.0.11
+  # On a second machine, hd-control.internal in hd-host is the LAN address of
+  # the control plane (raw.dnsmasq of hdctl0).
+  if [[ $role != control ]]; then
+    control_address=$(setting CONTROL_ADDRESS)
+    [[ -n $control_address ]] || die "the install state has no CONTROL_ADDRESS. Run add-host first."
+  fi
 }
 
 host_has_address() {
@@ -1680,15 +1686,18 @@ host_has_address() {
 # True when the host agent in the new hd-host registered with the control
 # plane. On the control plane's machine, hd-server logs the register, and
 # only a line after the time $1 counts. On a second machine, hd-setup cannot
-# read that log. There, the host agent must have a connection to port 8443,
-# and its log must have no refusal ("stopping: ...").
+# read that log. There, the host agent must have a connection to port 8443
+# of the control plane, and its log must have no refusal ("stopping: ...").
+# The Incus API is on port 8443 of this machine too, and the host agent
+# holds connections to it, so the check filters on the control plane's
+# address.
 host_agent_registered() {
   if [[ $role == control ]]; then
     host_registered "$1"
     return
   fi
   in_host systemctl is-active --quiet hd-host-agent &&
-    [[ -n $(in_host ss -Htn state established '( dport = :8443 )') ]] &&
+    [[ -n $(in_host ss -Htn state established "( dst = $control_address and dport = :8443 )") ]] &&
     ! in_host journalctl -u hd-host-agent --no-pager -o cat | grep -F 'stopping:' >/dev/null
 }
 

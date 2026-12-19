@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Installs or updates Holographic Donkey in an Ubuntu 24.04 container.
+# Installs or updates Holographic Donkey in an Ubuntu 26.04 container. An
+# install from before #407 has Ubuntu 24.04 containers, and this script still
+# updates them.
 #
 # Usage: install.sh control <commit>   in hd-control: the server, Postgres, Redis, Caddy
 #        install.sh host <commit>      in hd-host: the host agent and the Incus client
@@ -24,6 +26,12 @@
 # commit and makes no dump. With HD_RESTORE_DUMP=<dump> (control only), it
 # stops hd-server and restores the dump into a new database before `migrate`.
 # It stops if the dump does not exist.
+#
+# `hd-setup upgrade-control` installs a new hd-control with HD_MOVE_DIR=<dir>
+# (control only). <dir> has files.tar, the settings and the Caddy and Redis
+# data of the old hd-control, and hd.dump, its database. The files go in
+# place before the services use them, and hd.dump goes through the
+# HD_RESTORE_DUMP path.
 set -euo pipefail
 
 role=${1:-}
@@ -109,6 +117,20 @@ if [[ $role == control ]]; then
   step "Service user, Postgres, and Redis"
   id hd >/dev/null 2>&1 ||
     useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin hd
+  if [[ -n ${HD_MOVE_DIR:-} ]]; then
+    # Caddy's data has the root certificate that devices and hd-host trust,
+    # and Redis has the job queue. The services are stopped, so Redis does
+    # not write its empty data over the file. tar gives each file its owner
+    # by name, because the users have other IDs in this container.
+    systemctl stop caddy redis-server
+    tar -C / -xpf "$HD_MOVE_DIR/files.tar"
+    # pg_restore runs as postgres, so the dump goes where the pre-update
+    # dumps are.
+    install -d -m 0700 -o postgres -g postgres /var/backups/holographic-donkey
+    HD_RESTORE_DUMP=/var/backups/holographic-donkey/moved-from-old-control.dump
+    install -m 0600 -o postgres -g postgres "$HD_MOVE_DIR/hd.dump" "$HD_RESTORE_DUMP"
+    echo "Moved the files of the old hd-control from $HD_MOVE_DIR"
+  fi
   install -d -m 0750 -o root -g hd "$etc"
   # Ubuntu's defaults already listen only on localhost. Check it, so a
   # changed default does not open them to the bridge.
@@ -131,11 +153,20 @@ if [[ $role == control ]]; then
     render "$deploy/server.env.example" DB_PASSWORD HD_WEB_HOST HD_PORTAL_DOMAIN_FIRST \
       HD_PORTAL_LISTEN HD_INTERNAL_LISTEN >"$etc/server.env"
     umask 022
+    echo "Wrote $etc/server.env. Add the GitHub App settings to it."
+  fi
+  # A first install, or a new hd-control with the server.env of an old one:
+  # the role gets the password from DATABASE_URL in server.env.
+  if [[ $(runuser -u postgres -- psql -Atc "SELECT 1 FROM pg_roles WHERE rolname = 'hd'") != 1 ]]; then
+    DB_PASSWORD=$(sed -n 's|^DATABASE_URL=postgres://hd:\([0-9a-f]\{1,\}\)@.*|\1|p' "$etc/server.env")
+    if [[ -z $DB_PASSWORD ]]; then
+      echo "DATABASE_URL in $etc/server.env has no password that install.sh wrote." >&2
+      exit 1
+    fi
     # The password goes on stdin, so it is not in the process list.
     runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 \
       <<<"CREATE ROLE hd LOGIN PASSWORD '$DB_PASSWORD'; CREATE DATABASE hd OWNER hd;"
     unset DB_PASSWORD
-    echo "Wrote $etc/server.env. Add the GitHub App settings to it."
   fi
   chown root:root "$etc/server.env"
   chmod 0600 "$etc/server.env"
@@ -159,8 +190,9 @@ if [[ $role == control ]]; then
       exit 1
     fi
     step "Restore $HD_RESTORE_DUMP"
-    # A new database, so no table of the failed update stays.
-    systemctl stop hd-server
+    # A new database, so no table of the failed update stays. A new
+    # hd-control has no hd-server yet.
+    if [[ -f /etc/systemd/system/hd-server.service ]]; then systemctl stop hd-server; fi
     runuser -u postgres -- dropdb --if-exists --force hd
     runuser -u postgres -- createdb --owner hd hd
     runuser -u postgres -- pg_restore --exit-on-error --dbname hd "$HD_RESTORE_DUMP"

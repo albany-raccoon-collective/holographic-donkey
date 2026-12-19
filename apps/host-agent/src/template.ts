@@ -7,6 +7,7 @@ import {
   SETUP_OUTPUT_MASK,
   SecretMask,
 } from "@holographic-donkey/protocol";
+import zabblyLib from "../../../deploy/lib.sh" with { type: "text" };
 import runnerUnit from "../../../husk/agent-runner.service" with {
   type: "text",
 };
@@ -21,6 +22,9 @@ import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey
   type: "text",
 };
 import terminalUnit from "../../../husk/hd-terminal.service" with {
+  type: "text",
+};
+import installIncusScript from "../../../husk/install-incus.sh" with {
   type: "text",
 };
 import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
@@ -102,16 +106,28 @@ export interface TemplateDriver {
 /**
  * The template name for a build. A rebuild at the same commit after a
  * secret change gets a new name, so the build never replaces a template
- * that a spawn can copy. Valid as an Incus instance name, and at most 44
- * characters.
+ * that a spawn can copy. A template with nested Incus ends in `-n`, so a
+ * change of the setting also gets a new name. Valid as an Incus instance
+ * name, and at most 46 characters.
  */
 export function templateName(job: BuildTemplateJob): string {
   const project = new Bun.CryptoHasher("sha256")
     .update(job.project.id)
     .digest("hex")
     .slice(0, 8);
-  return `tpl-${project}-${job.baseCommit.slice(0, 12)}-s${job.secretsVersion}`;
+  const nested = job.project.nestedIncus ? "-n" : "";
+  return `tpl-${project}-${job.baseCommit.slice(0, 12)}-s${job.secretsVersion}${nested}`;
 }
+
+/** How long the Incus install of a nested Incus build can take. */
+export const INSTALL_INCUS_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * The install of Incus from Zabbly in a build VM of a project with nested
+ * Incus on (#417): `add_zabbly_repo` from deploy/lib.sh, then
+ * husk/install-incus.sh.
+ */
+export const INSTALL_INCUS_SCRIPT = `${zabblyLib}\n${installIncusScript}`;
 
 /**
  * The files that the agent runner, the token relay, and the terminal depend
@@ -171,6 +187,7 @@ export async function buildProjectTemplate(
     log(`cloning ${job.project.repo} at ${job.baseCommit}`);
     await cloneRepo(driver, buildId, job.project, await cloneToken());
     await checkout(driver, buildId, job);
+    if (job.project.nestedIncus) await installIncus(driver, buildId, log);
     let entries: EnvEntry[];
     try {
       entries = await secrets();
@@ -269,6 +286,29 @@ async function checkout(
       `commit ${job.baseCommit} is not on ${baseBranch}: ${tail(output.stderr)}`,
     );
   }
+}
+
+/**
+ * Installs Incus as root before `.agents/setup`, so setup can use it. The
+ * clone ran before, so the VM has DNS.
+ */
+async function installIncus(
+  driver: HuskDriver,
+  buildId: string,
+  log: (message: string) => void,
+): Promise<void> {
+  log("installing Incus for nested Incus");
+  const output = await driver.exec(
+    buildId,
+    ["bash", "-c", INSTALL_INCUS_SCRIPT],
+    { user: "root", timeoutMs: INSTALL_INCUS_TIMEOUT_MS },
+  );
+  if (output.exitCode !== 0) {
+    throw new Error(
+      `installing Incus for nested Incus failed with exit code ${output.exitCode}: ${tail(output.stderr)}`,
+    );
+  }
+  log(tail(output.stdout));
 }
 
 // Writes SETUP_ENV_PATH as root with mode 0600. The text comes on stdin.

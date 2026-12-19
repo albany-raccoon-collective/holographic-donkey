@@ -62,6 +62,8 @@ const restoreId = `${huskId}-restore`;
 const memoryId = `${huskId}-memory`;
 const terminalId = `${huskId}-term`;
 const restartId = `${huskId}-restart`;
+// The nested Incus test (#417) spawns a husk with Incus in it.
+const nestedId = `${huskId}-nested`;
 const testHusks = new Set([
   huskId,
   stopId,
@@ -69,6 +71,7 @@ const testHusks = new Set([
   memoryId,
   terminalId,
   restartId,
+  nestedId,
 ]);
 
 const driver = new IncusDriver({ project, base: template });
@@ -1279,6 +1282,163 @@ sleep 5
     expect(text.includes(githubToken)).toBe(false);
     // Setup printed the value; the log has it masked.
     expect(text).toContain("setup sees [secret PROBE_SETUP]");
+  },
+  1_200_000,
+);
+
+test.skipIf(!enabled)(
+  "a build with nested Incus on gives the husk Incus, and husk boots a test VM inside it as Claude Code would (#417)",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    // A fast stand-in for the repo's .agents/setup: it shows that Incus is
+    // installed before setup runs.
+    class NestedDriver extends IncusDriver {
+      override async exec(
+        id: string,
+        command: string[],
+        options: Parameters<IncusDriver["exec"]>[2],
+      ) {
+        if (command[2]?.includes("exec ./.agents/setup")) {
+          const write = await super.exec(
+            id,
+            [
+              "bash",
+              "-c",
+              "mkdir -p .agents && cat > .agents/setup && chmod 755 .agents/setup",
+            ],
+            {
+              user: "root",
+              cwd: "/workspace/repo",
+              stdin: "#!/bin/sh\nincus version > /home/husk/setup-incus\n",
+            },
+          );
+          if (write.exitCode !== 0) throw new Error(write.stderr);
+        }
+        return super.exec(id, command, options);
+      }
+    }
+    const nestedDriver = new NestedDriver({ project, base: template });
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver: nestedDriver,
+      backupDir,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const cp = new FakeControlPlane({
+      heartbeatIntervalMs: 60_000,
+      tokens: (request) =>
+        request.huskId.startsWith("build:")
+          ? tokens({ ...request, huskId })
+          : tokens(request),
+    });
+    const [hostEnd, cpEnd] = createTransportPair();
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+
+    const stamp = Date.now();
+    // The husk holds its own Incus, about 0.5 GiB, and a 1 GiB test VM.
+    const size = { cpus: 2, memoryMiB: 3072, diskGiB: 10 };
+    const nestedProject = {
+      id: `nested-incus-test-${stamp}`,
+      repo: REPO,
+      baseBranch: "main",
+      huskSize: size,
+      githubIdentity: "creator" as const,
+      nestedIncus: true,
+    };
+    const heads = Bun.spawnSync([
+      "git",
+      "ls-remote",
+      `https://github.com/${REPO}.git`,
+      "refs/heads/main",
+    ]);
+    const head = heads.stdout.toString().split("\t")[0] ?? "";
+    expect(head).toMatch(/^[0-9a-f]{40}$/);
+    // As Claude Code runs (see the services test): in a copy of the runner
+    // unit's sandbox, as husk through setpriv with no supplementary groups.
+    const asAgent = (script: string) =>
+      nestedDriver.exec(
+        nestedId,
+        [
+          "bash",
+          "-c",
+          `systemd-run --quiet --wait --pipe \\
+  -p User=hd-runner -p Group=hd-runner \\
+  -p AmbientCapabilities='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
+  -p CapabilityBoundingSet='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
+  -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \\
+  -p ReadWritePaths='/workspace/repo /home/husk /tmp' -p PrivateDevices=yes \\
+  -p ReadOnlyPaths='/sys/kernel /sys/devices /sys/module /sys/power /sys/firmware /sys/block /sys/bus /sys/class /sys/dev /sys/fs' \\
+  -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \\
+  -p WorkingDirectory=/workspace/repo \\
+  setpriv --reuid=husk --regid=husk --clear-groups --no-new-privs \\
+    --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- \\
+  env HOME=/home/husk bash -euc "$1"`,
+          "bash",
+          script,
+        ],
+        { user: "root", timeoutMs: 600_000 },
+      );
+    try {
+      const out = output(
+        await cp.sendJob(
+          "incus-test",
+          {
+            kind: "build-template",
+            project: nestedProject,
+            baseCommit: head,
+            secretsVersion: 0,
+          },
+          `build:${stamp}:nested`,
+        ),
+      );
+      if (out.kind !== "build-template") throw new Error("not a build result");
+      made.templates.add(out.template);
+      expect(out.template.endsWith("-s0-n")).toBe(true);
+
+      output(
+        await cp.sendJob("incus-test", {
+          kind: "spawn",
+          huskId: nestedId,
+          project: nestedProject,
+          template: out.template,
+          size,
+          gpus: 0,
+        }),
+      );
+      const setupSaw = await nestedDriver.exec(
+        nestedId,
+        ["cat", "/home/husk/setup-incus"],
+        { user: "root" },
+      );
+      expect(setupSaw.stdout).toContain("Server version:");
+
+      const before = await memoryUsageMiB();
+      const started = Date.now();
+      const launched = await asAgent(`id -G
+incus launch images:ubuntu/24.04 t1 --vm -c limits.cpu=1 -c limits.memory=1GiB -q
+for i in $(seq 300); do incus exec t1 -- true 2>/dev/null && break; sleep 1; done
+incus exec t1 -- cat /proc/sys/kernel/hostname
+incus info | sed -n 's/^ *project: //p'
+incus config get t1 limits.memory`);
+      console.error(`nested VM ready in ${Date.now() - started} ms`);
+      if (launched.exitCode !== 0) throw new Error(launched.stderr);
+      // husk has only its own group, and its test VM runs in its restricted
+      // project.
+      expect(launched.stdout).toBe("1500\nt1\nuser-1500\n1GiB\n");
+      // The test VM uses the husk's own memory: the host project counts the
+      // husk's size and nothing more.
+      expect(await memoryUsageMiB()).toBe(before);
+      const deleted = await asAgent("incus delete -f t1");
+      expect(deleted.exitCode).toBe(0);
+    } finally {
+      agent.stop();
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+    expect(log.join("\n").includes(githubToken)).toBe(false);
   },
   1_200_000,
 );

@@ -31,6 +31,14 @@ Last, it checks that a wake that Incus refuses for lack of quota fails with `no-
 It builds a template whose `.agents/setup` writes a test secret to a file, prints it, and copies the env to `/home/husk/.env`: it checks that no process on the host has the value in its arguments while setup runs, that the log has the value only masked, that a copy of the template has the value in the file and has no `/home/husk/.env`, `setup.env`, or the `hd-svc-*` unit that setup wrote, and that a rebuild with a higher `secretsVersion` gets a new name and deletes the older template.
 It keeps at most three VMs.
 
+## Nested Incus
+
+For #417, it builds a template of a project with `nestedIncus` on, with a stand-in `.agents/setup` that records `incus version`, and checks that the name ends in `-n` and that setup saw Incus.
+It spawns a 2 CPU, 3 GiB husk from the template.
+In a copy of the runner unit's sandbox, as `husk` through `setpriv` with no supplementary groups, as Claude Code runs, it launches a 1 CPU, 1 GiB `images:ubuntu/24.04` VM, waits until `incus exec` works, and deletes it.
+It checks that the VM is in `husk`'s restricted project `user-1500`, and that the host project's memory usage does not change, so the test VM uses the husk's own size.
+The host needs nested KVM.
+
 ## Memory reclaim
 
 For #156, it spawns a 4 GiB husk, checks that the guest has free-page reporting (bit 5 of the balloon features), fills its cache with a 3000 MiB file, and pauses it with and without `reclaim`.

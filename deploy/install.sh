@@ -27,11 +27,14 @@
 # stops hd-server and restores the dump into a new database before `migrate`.
 # It stops if the dump does not exist.
 #
-# `hd-setup upgrade-control` installs a new hd-control with HD_MOVE_DIR=<dir>
-# (control only). <dir> has files.tar, the settings and the Caddy and Redis
-# data of the old hd-control, and hd.dump, its database. The files go in
-# place before the services use them, and hd.dump goes through the
-# HD_RESTORE_DUMP path.
+# `hd-setup upgrade-control` installs a new hd-control with HD_MOVE_DIR=<dir>.
+# <dir> has files.tar, the settings and the Caddy and Redis data of the old
+# hd-control, and hd.dump, its database. The files go in place before the
+# services use them, and hd.dump goes through the HD_RESTORE_DUMP path.
+# `hd-setup upgrade-host` installs a new hd-host with HD_MOVE_DIR=<dir>. There,
+# <dir> has files.tar, the settings, the host token, the Incus client key, and
+# the state of the old hd-host. The files go in place before the host agent
+# starts.
 set -euo pipefail
 
 role=${1:-}
@@ -218,6 +221,12 @@ else
   step "Service user"
   id hdhost >/dev/null 2>&1 ||
     useradd --system --user-group --home-dir /var/lib/holographic-donkey --shell /usr/sbin/nologin hdhost
+  if [[ -n ${HD_MOVE_DIR:-} ]]; then
+    # tar gives each file its owner by name, because hdhost can have another
+    # ID in this container.
+    tar -C / -xpf "$HD_MOVE_DIR/files.tar"
+    echo "Moved the files of the old hd-host from $HD_MOVE_DIR"
+  fi
   install -d -m 0755 -o root -g root "$etc"
   # The Incus client config with the restricted certificate for `husks`.
   install -d -m 0700 -o hdhost -g hdhost "$etc/incus"

@@ -747,7 +747,7 @@ test("ensure_host_agent stops when HD_HUSK_TEMPLATE is missing or is not a VM na
 });
 
 test("update writes HD_BASE_VM before it changes a container, and a failed write stops it before any push", () => {
-  const update = (base: string) =>
+  const update = (base: string, release = "24.04") =>
     bash(`
 . ${hdSetup}
 calls=${dir}/calls
@@ -760,6 +760,7 @@ rebuild_template() { echo "rebuild_template $*" >>"$calls"; }
 incus() {
   echo "incus $*" >>"$calls"
   if [[ $* == *installed-commit ]]; then echo ${"a".repeat(40)}; fi
+  if [[ $* == *os-release* ]]; then echo ${release}; fi
 }
 ensure_base_vm() { echo ensure_base_vm >>"$calls"; ${base}; }
 cmd_update
@@ -767,8 +768,13 @@ cmd_update
   const calls = () =>
     readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
 
-  expect(update(":").code).toBe(0);
+  const first = update(":");
+  expect(first.code).toBe(0);
+  // update never moves a 24.04 container. It says how to move it.
+  expect(first.out).toContain("run: sudo deploy/hd-setup upgrade-host");
+  expect(first.out).toContain("run: sudo deploy/hd-setup upgrade-control");
   let c = calls();
+  expect(c.filter((l) => l.includes("init"))).toEqual([]);
   expect(c[0]).toBe("ensure_base_vm");
   expect(c.filter((l) => l === "ensure_base_vm")).toHaveLength(1);
   expect(c[2]).toContain("file push");
@@ -783,6 +789,11 @@ cmd_update
   expect(r.out).toContain("bad template");
   c = calls();
   expect(c).toEqual(["ensure_base_vm"]);
+
+  const current = update(":", "26.04");
+  expect(current.code).toBe(0);
+  expect(current.out).not.toContain("upgrade-host");
+  expect(current.out).not.toContain("upgrade-control");
 });
 
 test("ensure_backup_limit stops when hd-host cannot write host-agent.env", () => {
@@ -1734,14 +1745,23 @@ incus() {
     m=$(v "$2" mac) ip=10.77.0.99
     if [[ $(cat "$N/$2" 2>/dev/null) == "$m,"* ]] && ! grep -lx -- "$m.*" "$N"/* | grep -vqx "$N/$2"; then ip=$(v "$2" addr); fi
     echo RUNNING >"$I/$2/state"
+    rm -f "$I/$2/agent"
     echo "$ip" >"$I/$2/ip" ;;
   "stop "*) echo STOPPED >"$I/$2/state" && : >"$I/$2/ip" ;;
   "restart --force") return 1 ;;
   "rename "*) mv "$I/$2" "$I/$3" && mv "$N/$2" "$N/$3" ;;
   "delete --force") rm -rf "\${I:?}/$3" "\${N:?}/$3" ;;
   "list "*) if [[ $6 == s ]]; then v "$2" state; else echo "$(v "$2" ip) (eth0)"; fi ;;
-  "exec --project") [[ $(v "$4" state) == RUNNING ]] ;;
+  "exec --project")
+    [[ $(v "$4" state) == RUNNING ]] || return 1
+    case "$*" in
+    *os-release*) v "$4" image | sed 's|.*/||' ;;
+    # A new container has no install, and install.sh runs install_body.
+    *"test -f /opt/holographic-donkey/installed-commit"*) return 1 ;;
+    *install.sh*) install_body "$@" ;;
+    esac ;;
   "file pull") touch "\${@: -1}hd.dump" "\${@: -1}files.tar" ;;
+  "config trust") [[ $4 == fp-of-hd-host ]] ;;
   "file push") ;;
   *) echo "incus stub: $*" >&2; return 1 ;;
   esac
@@ -1762,20 +1782,42 @@ if [[ ! -f $P ]]; then
   mk hd-control ${OLD_MAC} 10.77.0.10
   mk hd-host 10:66:6a:12:27:ed 10.77.0.11
 fi
+# hd-server logged the register of the old host agent. The new hd-host
+# logs one only if its install made the file registered.
 in_ctl() {
   case "$*" in
-  *os-release*) v hd-control image | sed 's|.*/||' ;;
   *installed-commit*) echo ${"a".repeat(40)} ;;
   *root.crt*) echo ROOT ;;
+  *journalctl*--since*) if [[ -f $I/hd-host/registered ]]; then echo '{"hostId":"chocolate","message":"host registered"}'; fi ;;
+  *journalctl*) echo '{"hostId":"chocolate","message":"host registered"}' ;;
   esac
 }
-in_host() { :; }
+# The host agent in hd-host is enabled, so it runs after each start.
+in_host() {
+  [[ $(v hd-host state) == RUNNING ]] || return 1
+  case "$*" in
+  *installed-commit*) echo ${"a".repeat(40)} ;;
+  "systemctl stop hd-host-agent") echo stopped >"$I/hd-host/agent" ;;
+  "systemctl "*start" hd-host-agent") rm -f "$I/hd-host/agent" ;;
+  *is-active*hd-host-agent) [[ $(v hd-host agent) != stopped ]] ;;
+  # conns has the destinations of the connections, such as 10.77.0.1:8443.
+  # The filter is ss's: ( dst = <address> and dport = :<port> ).
+  "ss "*)
+    local f=\${*: -1} dst='' port=''
+    if [[ $f == *"dst = "* ]]; then dst=\${f#*dst = } && dst=\${dst%% *}; fi
+    if [[ $f == *"dport = :"* ]]; then port=\${f#*dport = :} && port=\${port%% *}; fi
+    while read -r c; do
+      [[ -z $dst || \${c%:*} == "$dst" ]] && [[ -z $port || \${c#*:} == "$port" ]] && echo "0 0 10.77.0.11:40000 $c"
+    done < <(cat "$I/hd-host/conns" 2>/dev/null) ;;
+  *"journalctl -u hd-host-agent"*) cat "$I/hd-host/agent.log" 2>/dev/null || true ;;
+  esac
+}
+cert_fingerprint() { cat >/dev/null; echo fp-of-hd-host; }
 running_turns() { echo 0; }
 server_answers() { [[ $(v hd-control state) == RUNNING ]]; }
-host_registered() { :; }
 proxy_device() { :; }
 ensure_portal_names_device() { :; }
-install_app() { ${install}; }
+install_body() { ${install}; }
 id() { echo 0; }
 ${body}
 `);
@@ -1815,7 +1857,9 @@ test("upgrade-control moves hd-control to 26.04 at its address, keeps the old on
     "hd-control-old exists from an earlier upgrade",
   );
 
-  expect(upgrade("upgrade_finish").code).toBe(0);
+  expect(
+    upgrade("upgrade_finish hd-control upgrade_settings control_works").code,
+  ).toBe(0);
   expect(existsSync(join(dir, "inst", "hd-control-old"))).toBe(false);
   expect(hdLimits()).toContain("limits.instances=2\n");
   expect(hdLimits()).toContain("limits.memory=7GiB\n");
@@ -1901,7 +1945,182 @@ upgrade_undo`);
   expect(r.out).toContain("nothing to go back to");
   expect(inst("hd-control", "image")).toBe("images:ubuntu/26.04");
   expect(inst("hd-control", "ip")).toBe("10.77.0.10");
-  expect(upgrade("upgrade_finish").code).toBe(1);
+  expect(
+    upgrade("upgrade_finish hd-control upgrade_settings control_works").code,
+  ).toBe(1);
   expect(upgradeState()).not.toContain("OLD_CONTROL_MAC");
   expect(upgradeState()).not.toContain("hd-control-old");
 });
+
+// The install in the new hd-host: it gets HD_MOVE_DIR, and its host agent
+// registers.
+const HOST_MAC = "10:66:6a:12:27:ed";
+const HOST_INSTALL = `[[ $* == *HD_MOVE_DIR=/var/lib/hd-upgrade* ]] || return 1; touch "$I/hd-host/registered"`;
+
+test("upgrade-host moves hd-host to 26.04 at its address, keeps the old one stopped, and finish deletes it", () => {
+  const r = upgrade("upgrade_host", HOST_INSTALL);
+  expect(r.code).toBe(0);
+  expect(inst("hd-host", "image")).toBe("images:ubuntu/26.04");
+  expect(inst("hd-host", "ip")).toBe("10.77.0.11");
+  expect(inst("hd-host", "mac")).toBe(HOST_MAC);
+  expect(inst("hd-host-old", "image")).toBe("images:ubuntu/24.04");
+  expect(inst("hd-host-old", "state")).toBe("STOPPED");
+  expect(inst("hd-host-old", "autostart")).toBe("false");
+  expect(inst("hd-host-old", "addr")).toBe("");
+  // hd-control does not move.
+  expect(inst("hd-control", "image")).toBe("images:ubuntu/24.04");
+  // Room for the stopped old container: 1 CPU, 1 GiB, and 1 instance more.
+  expect(hdLimits()).toContain("limits.cpu=4\n");
+  expect(hdLimits()).toContain("limits.memory=8GiB\n");
+  expect(hdLimits()).toContain("limits.instances=3\n");
+  expect(upgradeState()).toContain("instance hd/hd-host-old\n");
+  expect(upgradeState()).toContain(`set OLD_HOST_MAC=${HOST_MAC}\n`);
+
+  expect(upgrade("upgrade_host").out).toContain(
+    "hd-host-old exists from an earlier upgrade",
+  );
+  const control = upgrade("upgrade_control");
+  expect(control.code).toBe(1);
+  expect(control.out).toContain("an upgrade of hd-host is open");
+  expect(inst("hd-control", "image")).toBe("images:ubuntu/24.04");
+
+  expect(
+    upgrade("upgrade_finish hd-host upgrade_host_settings host_works").code,
+  ).toBe(0);
+  expect(existsSync(join(dir, "inst", "hd-host-old"))).toBe(false);
+  expect(hdLimits()).toContain("limits.cpu=3\n");
+  expect(hdLimits()).toContain("limits.memory=7GiB\n");
+  expect(hdLimits()).toContain("limits.instances=2\n");
+  expect(upgradeState()).not.toContain("hd-host-old");
+  expect(upgradeState()).not.toContain("OLD_HOST_MAC");
+
+  const again = upgrade("upgrade_host");
+  expect(again.code).toBe(0);
+  expect(again.out).toContain("hd-host already runs Ubuntu 26.04.");
+});
+
+test("upgrade-host refuses while an upgrade of hd-control is open, and changes nothing", () => {
+  expect(upgrade("upgrade_control").code).toBe(0);
+  const r = upgrade("upgrade_host", HOST_INSTALL);
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("an upgrade of hd-control is open");
+  expect(inst("hd-host", "image")).toBe("images:ubuntu/24.04");
+  expect(existsSync(join(dir, "inst", "hd-host-old"))).toBe(false);
+});
+
+test.each([
+  ["a failed install", "upgrade_host", INSTALL_FAILS, 1],
+  // The host agent is stopped, and hd-host is not renamed yet.
+  [
+    "a failed copy",
+    `eval "$(declare -f incus | sed '1s/incus/incus_real/')"
+     incus() { if [[ $1 == file && $2 == pull ]]; then return 1; fi; incus_real "$@"; }
+     upgrade_host`,
+    HOST_INSTALL,
+    1,
+  ],
+  [
+    "a SIGHUP during the install",
+    "upgrade_host",
+    "kill -HUP $$; sleep 0.2",
+    null,
+  ],
+  // The old register line in the log of hd-server does not count.
+  [
+    "a host agent that does not register again",
+    "sleep() { :; }; upgrade_host",
+    `[[ $* == *HD_MOVE_DIR=* ]]`,
+    1,
+  ],
+  [
+    "a client certificate that Incus does not trust",
+    "cert_fingerprint() { cat >/dev/null; echo other; }; upgrade_host",
+    HOST_INSTALL,
+    1,
+  ],
+  ["undo after an upgrade", "upgrade_host; upgrade_host_undo", HOST_INSTALL, 0],
+  [
+    "undo after a rollback that stopped after the rename",
+    `upgrade_host
+     incus --project hd delete --force hd-host
+     incus --project hd rename hd-host-old hd-host
+     upgrade_host_undo`,
+    HOST_INSTALL,
+    0,
+  ],
+])(
+  "upgrade-host: %s puts the old hd-host back at its address, with its MAC address and autostart",
+  (_, body, install, code) => {
+    const r = upgrade(body as string, install as string);
+    expect(r.code).toBe(code as number | null);
+    if (install === INSTALL_FAILS) expect(r.out).toContain("install failed");
+    expect(r.out).toContain("The old hd-host runs again");
+    expect(inst("hd-host", "image")).toBe("images:ubuntu/24.04");
+    expect(inst("hd-host", "state")).toBe("RUNNING");
+    expect(inst("hd-host", "ip")).toBe("10.77.0.11");
+    expect(inst("hd-host", "mac")).toBe(HOST_MAC);
+    expect(inst("hd-host", "autostart")).toBe("true");
+    expect(inst("hd-host", "agent")).not.toBe("stopped");
+    expect(existsSync(join(dir, "inst", "hd-host-old"))).toBe(false);
+    expect(hdLimits()).toContain("limits.instances=2\n");
+    expect(upgradeState()).not.toContain("hd-host-old");
+    expect(upgradeState()).not.toContain("OLD_HOST_MAC");
+  },
+);
+
+test.each(["cmd_install", "cmd_add_host", "cmd_uninstall"])(
+  "%s stops while hd-host-old exists, and changes nothing",
+  (cmd) => {
+    expect(upgrade("upgrade_host", HOST_INSTALL).code).toBe(0);
+    const before = upgradeState();
+    const r = upgrade(cmd);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("an upgrade of hd-host is open");
+    expect(r.out).toContain("upgrade-host finish");
+    expect(upgradeState()).toBe(before);
+    expect(inst("hd-host-old", "state")).toBe("STOPPED");
+  },
+);
+
+// On a second machine (ROLE=host), hd-setup cannot read the log of hd-server.
+// The new host agent must hold a connection to the control plane, which is
+// CONTROL_ADDRESS. A connection to the Incus API (10.77.0.1:8443) does not
+// count. The install in the new hd-host writes its connections and its log.
+const SECOND = `sed -i 's/^set ROLE=control$/set ROLE=host/' "$state"
+echo "set CONTROL_ADDRESS=192.168.1.30" >>"$state"
+sleep() { :; }
+upgrade_host`;
+const connects = (conns: string, log = "") =>
+  `[[ $* == *HD_MOVE_DIR=* ]] || return 1; printf '%s\\n' ${conns} >"$I/hd-host/conns"; printf '%s\\n' '${log}' >"$I/hd-host/agent.log"`;
+
+test("on a second machine, upgrade-host passes when the host agent holds a connection to the control plane", () => {
+  const r = upgrade(SECOND, connects("10.77.0.1:8443 192.168.1.30:8443"));
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("hd-host runs Ubuntu 26.04");
+  expect(inst("hd-host", "image")).toBe("images:ubuntu/26.04");
+  expect(inst("hd-host-old", "state")).toBe("STOPPED");
+});
+
+test.each([
+  [
+    "only connections to the Incus API",
+    connects("10.77.0.1:8443 10.77.0.1:8443"),
+  ],
+  [
+    "a refusal in the log of the host agent",
+    connects("192.168.1.30:8443", "stopping: unknown host token"),
+  ],
+])(
+  "on a second machine, upgrade-host fails with %s, and puts the old hd-host back",
+  (_, install) => {
+    const r = upgrade(SECOND, install);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("did not register with the control plane");
+    expect(r.out).toContain("The old hd-host runs again");
+    expect(inst("hd-host", "image")).toBe("images:ubuntu/24.04");
+    expect(inst("hd-host", "ip")).toBe("10.77.0.11");
+    expect(inst("hd-host", "mac")).toBe(HOST_MAC);
+    expect(existsSync(join(dir, "inst", "hd-host-old"))).toBe(false);
+    expect(upgradeState()).not.toContain("OLD_HOST_MAC");
+  },
+);

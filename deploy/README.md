@@ -123,6 +123,7 @@ At the end, it prints the next steps:
 | `update [--commit <c>]` | Moves both containers to a newer commit on the branch (default: the newest), runs `migrate`, and restarts. It dumps the database first, and keeps the 5 newest pre-update dumps. If `husk/`, `packages/agent-runner/`, `packages/protocol/`, or `bun.lock` changed, it rebuilds the template. It refuses an older commit. |
 | `auto-update on --approvers <ids>` \| `off` | Turns on or off the timer that updates by itself to the newest commit on the branch that a person approved on GitHub and that passes CI. Off by default; see [Auto-update](#auto-update). |
 | `upgrade-control` \| `upgrade-control finish` \| `upgrade-control undo` | Moves an older `hd-control` to a new Ubuntu 26.04 container with Postgres 18 and keeps the old one, stopped, as `hd-control-old`; see [Upgrade hd-control to Ubuntu 26.04](#upgrade-hd-control-to-ubuntu-2604). `finish` deletes the old container, and `undo` goes back to it. |
+| `upgrade-host` \| `upgrade-host finish` \| `upgrade-host undo` | Moves an older `hd-host` to a new Ubuntu 26.04 container with its host token, Incus client key, settings, and state, and keeps the old one, stopped, as `hd-host-old`; see [Upgrade hd-host to Ubuntu 26.04](#upgrade-hd-host-to-ubuntu-2604). `finish` deletes the old container, and `undo` goes back to it. |
 | `status` | Shows the objects that `hd-setup` made, the containers, the services, for each host agent its last connect or disconnect and its last capacity report, and the state of auto-update |
 | `uninstall` | Removes every container, project, network, ACL, trusted certificate, UFW rule, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |
 
@@ -376,13 +377,66 @@ It dumps the database of the new container to `/var/backups/holographic-donkey/u
 `undo` also repairs an upgrade or a rollback that a kill or a reboot stopped in the middle.
 `install` and `uninstall` stop while `hd-control-old` exists, because they could lose its data: run `finish` or `undo` first.
 After `undo`, run `update`, so that `hd-control` runs the same commit as `hd-host` again.
-An existing `hd-host` stays on Ubuntu 24.04: it has no database, and `upgrade-control` does not move it.
+`upgrade-control` does not move `hd-host`.
+`upgrade-host` moves it; see [Upgrade hd-host to Ubuntu 26.04](#upgrade-hd-host-to-ubuntu-2604).
 The web UI is down from the dump until the new `hd-server` starts: 1 to 2 minutes in the tests, with a small database.
 Do not start a turn before `upgrade-control` ends: the new `hd-server` answers during the last checks, and a rollback after them loses that turn.
 Run `upgrade-control` in `tmux` or `screen`, so that a dropped SSH session does not stop it.
 If a signal stops it, the rollback still runs.
 The machine needs free disk for a second `hd-control` (about 5 GiB) until `finish`.
 The nightly backup fails if it runs during the upgrade, because `hd-control` is stopped then.
+
+## Upgrade hd-host to Ubuntu 26.04
+
+An install from before [#407](https://github.com/albany-raccoon-collective/holographic-donkey/issues/407) also has an Ubuntu 24.04 `hd-host`.
+`update` and auto-update keep it, and still update it in place.
+After an `update`, `hd-setup` prints a line that tells you to run `upgrade-host`.
+`upgrade-host` runs on the control plane's machine and on a second machine (`add-host`).
+
+`upgrade-host` moves `hd-host` to a new Ubuntu 26.04 container, at the same commit:
+
+1. It stops if an upgrade of `hd-control` is open, or if `hd-host` already runs Ubuntu 26.04.
+   On the control plane's machine, it also stops if a turn runs.
+   A second machine cannot read the turns, so run it there when no turn runs on that machine.
+2. It stops `hd-host-agent`, and copies from `hd-host` the directories `/etc/holographic-donkey` and `/var/lib/holographic-donkey`.
+   They hold the host token, the Incus client key, `host-agent.env`, the CA file, and the state of the host agent, with the backups of stopped husks.
+   `hd-host` has no database.
+   The copy stays on the machine only until it is in the new container, because it has the host token.
+3. It stops the old container and renames it to `hd-host-old`, as `upgrade-control` does with `hd-control`.
+   The new container takes its MAC address and its address `10.77.0.11`.
+   The old container does not start at a reboot.
+4. It makes the new `hd-host` and runs `install.sh host` with `HD_MOVE_DIR`, which puts the files in place before the host agent starts.
+5. It checks that Incus trusts the client certificate of the new container, that the host agent can use the Incus API, and that the host agent registers again.
+   The trust entry has the fingerprint of the client key, so the key must stay the same.
+   On the control plane's machine, a new `host registered` line in the log of `hd-server` shows the register.
+   On a second machine, the host agent must hold a connection to port 8443 of `CONTROL_ADDRESS` for 10 seconds, with no refusal in its log.
+   A connection to the Incus API, also on port 8443, does not count.
+
+The husks are VMs in the project `husks` on the machine, not in `hd-host`, so they stay as they are.
+If a step fails, or a signal stops `upgrade-host`, it deletes the new container, gives the old one its name, address, and MAC address again, and starts it.
+The project `hd` gets room for the third container (1 CPU, 1 GiB, 1 instance) while `hd-host-old` exists.
+
+When the new `hd-host` works for you, delete the old container with `upgrade-host finish`.
+To go back to the old container later, run `upgrade-host undo`.
+It copies the state of the host agent in the new container to `/var/backups/holographic-donkey/undo-host-<time>.tar` first, because the old container does not have the husk backups made after the upgrade.
+Each husk backup is one file in `var/lib/holographic-donkey/backups/` in that tar file.
+To put one back in `hd-host`, list the files with `sudo tar -tf <tar file>`, then run:
+
+```sh
+sudo tar -xOf <tar file> var/lib/holographic-donkey/backups/<file> |
+  sudo incus exec --project hd hd-host -- runuser -u hdhost -- sh -c 'cat >/var/lib/holographic-donkey/backups/<file>'
+```
+
+`undo` also repairs an upgrade or a rollback that a kill or a reboot stopped in the middle.
+After a `kill -9`, run `upgrade-host undo`, then delete the work directory if it is there: `sudo find /tmp -maxdepth 2 -name files.tar`.
+That `files.tar` has the host token and the Incus client key.
+`install`, `add-host`, and `uninstall` stop while `hd-host-old` exists: run `finish` or `undo` first.
+`upgrade-control` stops while `hd-host-old` exists, and `upgrade-host` stops while `hd-control-old` exists, so only one upgrade is open at a time.
+No husk can start or stop while the host agent is down: about 1 minute in the tests.
+Run `upgrade-host` in `tmux` or `screen`, so that a dropped SSH session does not stop it.
+The machine needs free disk for two more copies of `/var/lib/holographic-donkey` during the upgrade, one in `/tmp` and one in the new container.
+The husk backups make most of it, each up to `HD_BACKUP_LIMIT_MIB` (default 100 MiB).
+`hd-host-old` keeps its copy until `finish`.
 
 ## A second machine
 
@@ -474,7 +528,7 @@ The credential key is a file, so it is never in the database dumps.
 | `auto-update.sh`, `hd-auto-update.service`, `hd-auto-update.timer` | Auto-update and its approval gate, on the control plane's machine. `auto-update.test.ts` tests its decisions without Incus or GitHub. The gate's workflow is `.github/workflows/deploy-approval.yml`. |
 | `hd-mdns.service` | The mDNS name of the web UI, on the machine |
 | `hd-portal-mdns`, `hd-portal-mdns.service` | The mDNS names of the portals, on the machine, in mDNS portal mode |
-| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, the portal steps, and the steps of `upgrade-control` without Incus. It also tests the check of the Zabbly key with real gpg. |
+| `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, the portal steps, and the steps of `upgrade-control` and `upgrade-host` without Incus. It also tests the check of the Zabbly key with real gpg. |
 | `testdata/` | Key files for the tests of the Zabbly key: the real Zabbly key, and two test-only keys without secret material |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
 
@@ -624,6 +678,26 @@ When it works, delete the old container:
 ```sh
 sudo ~/holographic-donkey/deploy/hd-setup upgrade-control finish
 ```
+
+Chocolate's `hd-host` is from before #407 too, with Ubuntu 24.04.
+Move it after `upgrade-control finish`, one time, when no turn runs, in `tmux`:
+
+```sh
+git -C ~/holographic-donkey pull
+sudo ~/holographic-donkey/deploy/hd-setup update
+sudo ~/holographic-donkey/deploy/hd-setup upgrade-host
+```
+
+It prints `hd-host runs Ubuntu 26.04` at the end.
+Then run `sudo ~/holographic-donkey/deploy/hd-setup status`.
+Check that it shows `hd-host: active`, and under Hosts a line `chocolate: host registered at <time>` with a time after the upgrade.
+When it works, delete the old container:
+
+```sh
+sudo ~/holographic-donkey/deploy/hd-setup upgrade-host finish
+```
+
+If something is wrong before `finish`, go back to the old container with `sudo ~/holographic-donkey/deploy/hd-setup upgrade-host undo`.
 
 Make one change by hand, because `ci-vms` is not part of Holographic Donkey.
 Lower its memory, so a CI job and the husks fit at the same time, and record it with its undo step in `/home/cece/incus-setup/UNDO.md`:

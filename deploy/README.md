@@ -420,7 +420,7 @@ It copies the state of the host agent in the new container to `/var/backups/holo
 `undo` also repairs an upgrade or a rollback that a kill or a reboot stopped in the middle.
 `install`, `add-host`, and `uninstall` stop while `hd-host-old` exists: run `finish` or `undo` first.
 `upgrade-control` stops while `hd-host-old` exists, and `upgrade-host` stops while `hd-control-old` exists, so only one upgrade is open at a time.
-No husk can start or stop while the host agent is down: about 2 minutes in the tests.
+No husk can start or stop while the host agent is down: about 1 minute in the tests.
 Run `upgrade-host` in `tmux` or `screen`, so that a dropped SSH session does not stop it.
 
 ## A second machine

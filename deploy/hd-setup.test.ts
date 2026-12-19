@@ -96,6 +96,8 @@ test("install --yes fits husk-base, two templates, the husks running and stopped
     HUSK_MEMORY: "19712MiB",
     HUSK_INSTANCES: "10",
     HUSK_DISK: "160GiB",
+    HUSK_PAUSED: "0",
+    HUSK_RUNNING: "3",
   });
   const shapes = [
     BASE,
@@ -178,6 +180,178 @@ test("the chocolate command in README.md fits two projects with two husks runnin
   ).toBe(true);
 });
 
+// In the limits, a paused husk counts the same as a running husk (#199).
+const PAUSED: Shape = RUNNING;
+
+test("--paused-husks moves real memory from running husks to paused husks, 1 GiB each, and counts each one in full in the limits", () => {
+  // 20 GiB free leaves 12 GiB of real memory, as on chocolate: today 2
+  // running husks, 2 stopped husks, and a build.
+  expect(plan(20).code).toBe(0);
+  expect(saved()).toEqual({
+    HUSK_PROJECTS: "2",
+    HUSK_CPU: "12",
+    HUSK_MEMORY: "15GiB",
+    HUSK_INSTANCES: "8",
+    HUSK_DISK: "120GiB",
+    HUSK_PAUSED: "0",
+    HUSK_RUNNING: "2",
+  });
+
+  // 4 paused husks take 4 GiB of the 12, so 1 husk runs, and the 2 stopped
+  // husks stay. The numbers are the ones in the #199 brief.
+  writeFileSync(join(dir, "setup-state"), "");
+  const r = plan(20, "husk_paused=4");
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("Husks planned: 1 running, 4 paused.");
+  const limits = saved();
+  expect(limits).toEqual({
+    HUSK_PROJECTS: "2",
+    HUSK_CPU: "18",
+    HUSK_MEMORY: "27GiB",
+    HUSK_INSTANCES: "11",
+    HUSK_DISK: "180GiB",
+    HUSK_PAUSED: "4",
+    HUSK_RUNNING: "1",
+  });
+  const shapes = [
+    BASE,
+    ...times(2, TEMPLATE),
+    RUNNING,
+    ...times(4, PAUSED),
+    ...times(2, STOPPED),
+    BUILD,
+  ];
+  expect(fits(limits, shapes)).toBe(true);
+  expect(fits(limits, [...shapes, PAUSED])).toBe(false);
+});
+
+test("more paused husks than the real memory holds next to one running husk stop the run and change nothing", () => {
+  // 12 GiB of real memory: 4 for the build, 4 for one running husk, and 4
+  // paused husks of 1 GiB. A fifth one does not fit.
+  const r = plan(20, "husk_paused=5");
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(
+    "That does not fit 1 running husk(s) of 4 GiB, 5 paused husk(s) of 1 GiB",
+  );
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
+  // A smaller running count gives no room either.
+  expect(plan(20, "husk_paused=8 husk_running=2").code).toBe(1);
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
+});
+
+test("with --husk-* limits, --paused-husks needs --running-husks, and the limits must fit both counts", () => {
+  const limits =
+    "husk_paused=4 husk_cpu=18 husk_memory=27GiB husk_instances=11 husk_disk=180GiB";
+  const missing = plan(40, limits);
+  expect(missing.code).toBe(1);
+  expect(missing.out).toContain("Give it with --running-husks.");
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
+
+  // 2 running and 4 paused husks need 31232 MiB, more than 27 GiB.
+  const big = plan(40, `${limits} husk_running=2`);
+  expect(big.code).toBe(1);
+  expect(big.out).toContain("2 running husk(s), 4 paused husk(s)");
+  expect(big.out).toContain("Give at least 18 CPU, 31232MiB, 10 instances");
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
+
+  expect(plan(40, `${limits} husk_running=1`).code).toBe(0);
+  expect(saved()).toMatchObject({ HUSK_PAUSED: "4", HUSK_RUNNING: "1" });
+  // A later run keeps both counts.
+  expect(plan(12).code).toBe(0);
+  expect(saved()).toMatchObject({ HUSK_PAUSED: "4", HUSK_RUNNING: "1" });
+});
+
+test("with only --husk-memory and 0 paused husks, the plan passes as before and keeps no running count", () => {
+  // 20 GiB free leaves 12 GiB of real memory, so the other limits plan 2
+  // running and 2 stopped husks, as on main.
+  const r = plan(20, "husk_memory=12GiB");
+  expect(r.code).toBe(0);
+  expect(saved()).toEqual({
+    HUSK_PROJECTS: "2",
+    HUSK_CPU: "12",
+    HUSK_MEMORY: "12GiB",
+    HUSK_INSTANCES: "8",
+    HUSK_DISK: "120GiB",
+    HUSK_PAUSED: "0",
+  });
+  // With paused husks, the count must come from --running-husks.
+  writeFileSync(join(dir, "setup-state"), "");
+  const paused = plan(20, "husk_memory=27GiB husk_paused=4");
+  expect(paused.code).toBe(1);
+  expect(paused.out).toContain("Give it with --running-husks.");
+});
+
+test.each([
+  [40, "husk_disk=100GiB", { HUSK_DISK: "100GiB" }],
+  [40, "husk_instances=7", { HUSK_INSTANCES: "7" }],
+])(
+  "at %p GiB free, only %p with 0 paused husks passes as before and keeps no running count",
+  (free, vars, expected) => {
+    const r = plan(free, vars);
+    expect(r.code).toBe(0);
+    const limits = saved();
+    expect(limits).toMatchObject({ ...expected, HUSK_PAUSED: "0" });
+    expect(limits.HUSK_RUNNING).toBeUndefined();
+  },
+);
+
+test("at 20 GiB free, only husk_cpu=9 plans the other limits as main does", () => {
+  expect(plan(20, "husk_cpu=9").code).toBe(0);
+  expect(saved()).toEqual({
+    HUSK_PROJECTS: "2",
+    HUSK_CPU: "9",
+    HUSK_MEMORY: "15GiB",
+    HUSK_INSTANCES: "8",
+    HUSK_DISK: "120GiB",
+    HUSK_PAUSED: "0",
+  });
+});
+
+test("limits from before the running count keep no count, so the host agent gets none", () => {
+  writeFileSync(
+    join(dir, "setup-state"),
+    "set HUSK_PROJECTS=2\nset HUSK_CPU=12\nset HUSK_MEMORY=15GiB\nset HUSK_INSTANCES=8\nset HUSK_DISK=120GiB\n",
+  );
+  const r = plan(40);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("Husks planned: not given running, 0 paused.");
+  expect(saved().HUSK_RUNNING).toBeUndefined();
+});
+
+test("the paused chocolate command in README.md fits 1 running, 4 paused, and 2 stopped husks in 12 GiB of real memory", () => {
+  const readme = readFileSync(join(import.meta.dir, "README.md"), "utf8");
+  const m = readme.match(
+    /--paused-husks (\d+) --running-husks (\d+) \\\n\s+--husk-cpu (\d+) --husk-memory (\S+) --husk-instances (\d+) --husk-disk (\S+)/,
+  );
+  expect(m).not.toBeNull();
+  const [, paused, running, cpu, memory, instances, disk] =
+    m as RegExpMatchArray;
+  const r = plan(
+    40,
+    `projects=2 husk_paused=${paused} husk_running=${running} husk_cpu=${cpu} husk_memory=${memory} husk_instances=${instances} husk_disk=${disk}`,
+  );
+  expect(r.code).toBe(0);
+  expect(
+    fits(saved(), [
+      BASE,
+      ...times(2, TEMPLATE),
+      ...times(Number(running), RUNNING),
+      ...times(Number(paused), PAUSED),
+      ...times(2, STOPPED),
+      BUILD,
+    ]),
+  ).toBe(true);
+  // On 12 GiB of real memory, as on chocolate, hd-setup's own real-memory
+  // check passes, and it plans the same memory limit.
+  writeFileSync(join(dir, "setup-state"), "");
+  const real = plan(
+    20,
+    `projects=2 husk_paused=${paused} husk_running=${running} husk_cpu=${cpu} husk_instances=${instances} husk_disk=${disk}`,
+  );
+  expect(real.code).toBe(0);
+  expect(saved().HUSK_MEMORY).toBe(memory);
+});
+
 test("a machine without room for one husk and one build stops", () => {
   const r = plan(15);
   expect(r.code).toBe(1);
@@ -193,6 +367,9 @@ test.each([
     "--husk-disk",
   ],
   ["a memory size without a unit", "husk_memory=16", "--husk-memory"],
+  ["a paused count with a leading 0", "husk_paused=04", "--paused-husks"],
+  ["a negative paused count", "husk_paused=-1", "--paused-husks"],
+  ["a running count of 0", "husk_running=0", "--running-husks"],
 ])("%s stops the run and changes nothing", (_, vars, flag) => {
   const limits = `husk_cpu=15 husk_memory=20GiB husk_instances=10 husk_disk=160GiB ${vars}`;
   const before = readFileSync(join(dir, "setup-state"), "utf8");
@@ -359,10 +536,10 @@ test("add_zabbly_repo stops if the file does not have the Zabbly key", () => {
   expect(existsSync(trusted())).toBe(false);
 });
 
-// Runs backup_limit_ok, ensure_backup_limit, and restart_host_agent as
-// install does, on a stub host-agent.env, with in_host running the command
-// here and recording each restart of hd-host-agent.
-function backupLimit(flag: string) {
+// Runs backup_limit_ok, ensure_backup_limit, ensure_running_husks, and
+// restart_host_agent as install does, on a stub host-agent.env, with in_host
+// running the command here and recording each restart of hd-host-agent.
+function backupLimit(flag: string, running = "") {
   const body = `
 set -euo pipefail
 . ${hdSetup}
@@ -372,9 +549,10 @@ in_host() {
     if [[ $2 == restart ]]; then echo "$*" >>${dir}/restarts; fi
   else "$@"; fi
 }
-changes=0 backup_limit_mib='${flag}' restart_agent=0
+changes=0 backup_limit_mib='${flag}' husk_running='${running}' restart_agent=0
 backup_limit_ok
 ensure_backup_limit
+ensure_running_husks
 restart_host_agent
 summary
 `;
@@ -422,6 +600,27 @@ test("--backup-limit-mib writes HD_BACKUP_LIMIT_MIB and restarts the host agent,
   expect(restarts()).toBe("systemctl restart hd-host-agent\n");
 });
 
+test("the planned running count goes to HD_RUNNING_HUSKS and restarts the host agent, and a second run or no count changes nothing", () => {
+  writeFileSync(join(dir, "host-agent.env"), ENV);
+  const first = backupLimit("", "3");
+  expect(first.code).toBe(0);
+  expect(first.out).toContain("hd-host: HD_RUNNING_HUSKS=3\n");
+  const env = readFileSync(join(dir, "host-agent.env"), "utf8");
+  expect(env).toBe(`${ENV}HD_RUNNING_HUSKS=3\n`);
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+
+  expect(backupLimit("", "3").out).toContain("No changes");
+  expect(backupLimit("", "").out).toContain("No changes");
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(env);
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n");
+
+  expect(backupLimit("", "1").code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toBe(
+    `${ENV}HD_RUNNING_HUSKS=1\n`,
+  );
+  expect(restarts()).toBe("systemctl restart hd-host-agent\n".repeat(2));
+});
+
 test("--backup-limit-mib adds the setting to a host-agent.env from before the setting", () => {
   writeFileSync(join(dir, "host-agent.env"), "HD_HOST_ID=chocolate\n");
   expect(backupLimit("1").code).toBe(0);
@@ -443,7 +642,7 @@ test("--backup-limit-mib adds the setting on a new line when host-agent.env has 
 // hd-host-agent records the HD_BACKUP_LIMIT_MIB line at that time, so the
 // test sees whether the restart came after the write. host-agent.env starts
 // as `env`.
-function hostAgent(token: boolean, flag: string, env = ENV) {
+function hostAgent(token: boolean, flag: string, env = ENV, running = "") {
   writeFileSync(join(dir, "host-agent.env"), env);
   writeFileSync(join(dir, "ca.crt"), "ca\n");
   return bash(`
@@ -451,7 +650,7 @@ function hostAgent(token: boolean, flag: string, env = ENV) {
 state=${dir}/setup-state host_env=${dir}/host-agent.env ca_file=${dir}/ca.crt
 role=control host_id=chocolate portal_domain=local api_url=https://10.77.0.1:8443
 repo_url=https://example.invalid/repo.git branch=main
-changes=0 backup_limit_mib='${flag}'
+changes=0 backup_limit_mib='${flag}' husk_running='${running}'
 install_app() { :; }
 sync_host_file() { :; }
 exists() { :; }
@@ -460,7 +659,7 @@ in_ctl() { if [[ $1 == runuser ]]; then echo 0; else echo hdh_test-token-not-rea
 in_host() {
   case "$1 $2" in
   "systemctl restart")
-    echo "restart $(grep BACKUP "$host_env")" >>${dir}/restarts
+    echo "restart $(grep -E 'BACKUP|RUNNING' "$host_env" | paste -sd ' ')" >>${dir}/restarts
     grep BASE_VM "$host_env" >>${dir}/base-restarts || : ;;
   "systemctl is-active") ;;
   "test -s") ${token ? ":" : "false"} ;;
@@ -488,6 +687,14 @@ test.each([
     expect(restarts()).toBe(expected);
   },
 );
+
+test("ensure_host_agent writes HD_RUNNING_HUSKS before its one restart", () => {
+  const r = hostAgent(true, "", ENV, "2");
+  expect(r.code).toBe(0);
+  expect(restarts()).toBe(
+    "restart HD_BACKUP_LIMIT_MIB=100 HD_RUNNING_HUSKS=2\n",
+  );
+});
 
 test("ensure_host_agent writes HD_BASE_VM from HD_HUSK_TEMPLATE and restarts the host agent after the write, and a second run changes nothing", () => {
   const env = "HD_HOST_ID=chocolate\nHD_HUSK_TEMPLATE=other-base\n";

@@ -1754,7 +1754,12 @@ incus() {
   "list "*) if [[ $6 == s ]]; then v "$2" state; else echo "$(v "$2" ip) (eth0)"; fi ;;
   "exec --project")
     [[ $(v "$4" state) == RUNNING ]] || return 1
-    if [[ $* == *os-release* ]]; then v "$4" image | sed 's|.*/||'; fi ;;
+    case "$*" in
+    *os-release*) v "$4" image | sed 's|.*/||' ;;
+    # A new container has no install, and install.sh runs install_body.
+    *"test -f /opt/holographic-donkey/installed-commit"*) return 1 ;;
+    *install.sh*) install_body "$@" ;;
+    esac ;;
   "file pull") touch "\${@: -1}hd.dump" "\${@: -1}files.tar" ;;
   "config trust") [[ $4 == fp-of-hd-host ]] ;;
   "file push") ;;
@@ -1802,7 +1807,7 @@ running_turns() { echo 0; }
 server_answers() { [[ $(v hd-control state) == RUNNING ]]; }
 proxy_device() { :; }
 ensure_portal_names_device() { :; }
-install_app() { ${install}; }
+install_body() { ${install}; }
 id() { echo 0; }
 ${body}
 `);

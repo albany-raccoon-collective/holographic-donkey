@@ -669,8 +669,10 @@ ensure_containers() {
 }
 
 # Runs install.sh in a container, unless it already installed a commit.
+# The local is not named role: the EXIT trap of an upgrade can run in this
+# function, and hd_project_limits reads the global role.
 install_app() {
-  local name=$1 role=$2
+  local name=$1 app_role=$2
   shift 2
   if incus exec --project hd "$name" -- test -f /opt/holographic-donkey/installed-commit; then
     say "$name: installed $(incus exec --project hd "$name" -- cat /opt/holographic-donkey/installed-commit)"
@@ -678,7 +680,7 @@ install_app() {
   fi
   incus exec --project hd "$name" -- mkdir -p /opt/holographic-donkey
   incus file push --project hd -r "$deploy" "$name/opt/holographic-donkey/" >/dev/null
-  incus exec --project hd "$name" -- env "$@" /opt/holographic-donkey/deploy/install.sh "$role" "$commit"
+  incus exec --project hd "$name" -- env "$@" /opt/holographic-donkey/deploy/install.sh "$app_role" "$commit"
   change "$name: installed $commit"
 }
 
@@ -1779,7 +1781,10 @@ upgrade_host_back() {
   put_back hd-host "$host_ip" || return 1
   wait_for 60 in_host true
   in_host rm -rf "$upgrade_dir"
-  in_host systemctl start hd-host-agent
+  # The host agent is enabled, so a start of hd-host starts it too. If
+  # hd-host did not stop, this start is needed. It tries again until systemd
+  # in hd-host answers.
+  wait_for 30 in_host systemctl start hd-host-agent
   if ! wait_for 30 host_has_address; then
     say "The old hd-host runs again, but not at its address $host_ip. Read: sudo incus list --project hd"
     return 1

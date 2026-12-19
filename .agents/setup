@@ -29,7 +29,8 @@ fi
 # source there (#407). It uses the PGDG key that Debian's postgresql-common
 # packages ship, and checks its fingerprint first.
 # Other systems get postgresql-18 from their own apt sources. Husks run Ubuntu
-# 24.04, which has only postgresql-16 (#362), so setup warns and goes on there.
+# 26.04, which has postgresql-18 (#407). On a system without it, such as
+# Ubuntu 24.04, setup warns and goes on.
 if [ ! -x /usr/lib/postgresql/18/bin/postgres ]; then
   echo "Installing Postgres 18"
   os_id="$(. /etc/os-release && echo "$ID")"

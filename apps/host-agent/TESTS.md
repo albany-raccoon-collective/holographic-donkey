@@ -16,6 +16,7 @@ It runs `build-template` jobs for this repo: it checks the template's limits, th
 The stand-in also checks that its `PATH` is the recorded file and that the runner logged no fallback `PATH`, and the test checks that the build's write script replaces a file, a folder, or a link at the recorded `PATH` file with a `root:root 644` file (#238).
 The planted file starts as `husk:husk 600`, so the check shows that the script sets the owner and the mode.
 It also plants a link at `agent-path.new` to a file in husk's home, and checks that the target does not change and that `agent-path` ends as a regular file.
+It checks that the husk has Ubuntu's own Postgres 18 from setup, and no PGDG apt source (#407).
 It keeps at most three VMs.
 
 ## Stop and restore
@@ -35,7 +36,7 @@ It keeps at most three VMs.
 
 For #417, it builds a template of a project with `nestedIncus` on, with a stand-in `.agents/setup` that records `incus version`, and checks that the name ends in `-n` and that setup saw Incus.
 It spawns a 2 CPU, 3 GiB husk from the template.
-In a copy of the runner unit's sandbox, as `husk` through `setpriv` with no supplementary groups, as Claude Code runs, it launches a 1 CPU, 1 GiB `images:ubuntu/24.04` VM, waits until `incus exec` works, and deletes it.
+In a copy of the runner unit's sandbox, as `husk` through `setpriv` with no supplementary groups, as Claude Code runs, it launches a 1 CPU, 1 GiB `images:ubuntu/26.04` VM, waits until `incus exec` works, and deletes it.
 It checks that the VM is in `husk`'s restricted project `user-1500`, and that the host project's memory usage does not change, so the test VM uses the husk's own size.
 The host needs nested KVM.
 

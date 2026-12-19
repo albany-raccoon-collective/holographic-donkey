@@ -685,6 +685,15 @@ test.skipIf(!enabled)(
         { user: "husk" },
       );
       expect(change.exitCode).not.toBe(0);
+      // #407: on the Ubuntu 26.04 base, setup installs Ubuntu's own
+      // postgresql-18, with no PGDG apt source.
+      const postgres = await asRoot(
+        "/usr/lib/postgresql/18/bin/postgres --version && ls /etc/apt/sources.list.d",
+      );
+      expect(postgres.stdout).toMatch(
+        /^postgres \(PostgreSQL\) 18\.\d+ \(Ubuntu 18\.[^)]*ubuntu[^)]*\)\n/,
+      );
+      expect(postgres.stdout).not.toContain("pgdg");
       // A stand-in for Claude Code runs a non-interactive shell, as the Bash
       // tool does, and finds bun by name. It also finds gh, and the turn's
       // GH_TOKEN (#264). A bash that the runner starts can read husk-env.sh,
@@ -1448,7 +1457,7 @@ test.skipIf(!enabled)(
       const before = await memoryUsageMiB();
       const started = Date.now();
       const launched = await asAgent(`id -G
-incus launch images:ubuntu/24.04 t1 --vm -c limits.cpu=1 -c limits.memory=1GiB -q
+incus launch images:ubuntu/26.04 t1 --vm -c limits.cpu=1 -c limits.memory=1GiB -q
 for i in $(seq 300); do incus exec t1 -- true 2>/dev/null && break; sleep 1; done
 incus exec t1 -- cat /proc/sys/kernel/hostname
 incus info | sed -n 's/^ *project: //p'

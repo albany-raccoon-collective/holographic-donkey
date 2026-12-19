@@ -882,8 +882,8 @@ ensure_backup_limit() {
 }
 
 # Writes the planned running count as HD_RUNNING_HUSKS in hd-host, and sets
-# restart_agent=1 if the value changed. The host agent allows no more awake
-# husks than this count (#408). Without a count, the file stays as it is.
+# restart_agent=1 if the value changed. #408 makes the host agent allow no
+# more awake husks than this count. Without a count, the file stays as it is.
 ensure_running_husks() {
   [[ -n ${husk_running:-} ]] || return 0
   if host_env_set HD_RUNNING_HUSKS="$husk_running"; then
@@ -1086,13 +1086,18 @@ plan_limits() {
     # take real memory from the running husks, not from the stopped ones.
     husks=$(((real - 4) / 4))
     if ((husks < 1)); then husks=1; fi
-    husk_running=${husk_running:-$(((real - 4 - husk_paused) / 4))}
-    if ((husk_running < 1)); then husk_running=1; fi
-    if [[ -z $husk_memory ]] && ((4 * husk_running + husk_paused + 4 > real)); then
-      die "this machine has $real GiB of real memory for husks. That does not fit $husk_running running husk(s) of 4 GiB, $husk_paused paused husk(s) of 1 GiB, and one template build of 4 GiB. Give fewer husks with --paused-husks or --running-husks. Nothing was changed."
+    # With --husk-memory, the free memory does not give the running count:
+    # it stays unknown unless --running-husks gives it.
+    if [[ -z $husk_memory ]]; then
+      husk_running=${husk_running:-$(((real - 4 - husk_paused) / 4))}
+      if ((husk_running < 1)); then husk_running=1; fi
+      if ((4 * husk_running + husk_paused + 4 > real)); then
+        die "this machine has $real GiB of real memory for husks. That does not fit $husk_running running husk(s) of 4 GiB, $husk_paused paused husk(s) of 1 GiB, and one template build of 4 GiB. Give fewer husks with --paused-husks or --running-husks. Nothing was changed."
+      fi
     fi
-    husk_need "$projects" "$husk_running" "$husks" "$husk_paused"
-    say "Limits for the project husks, for husk-base, $projects project template(s), $husk_running running husk(s) of 2 CPU and 4 GiB, $husk_paused paused husk(s), $husks stopped husk(s), and one template build:"
+    local plan_running=${husk_running:-$husks}
+    husk_need "$projects" "$plan_running" "$husks" "$husk_paused"
+    say "Limits for the project husks, for husk-base, $projects project template(s), $plan_running running husk(s) of 2 CPU and 4 GiB, $husk_paused paused husk(s), $husks stopped husk(s), and one template build:"
     ask husk_cpu "CPUs for all husks" "$need_cpu"
     ask husk_memory "Memory for all husks, also the paused and stopped VMs" "$(mib_text $((1024 * real + 2048 + 256 * projects + 256 * husks + 3072 * husk_paused)))"
     ask husk_instances "Instances in husks" "$need_instances"
@@ -1105,7 +1110,7 @@ plan_limits() {
   memory=$size_mib
   size_ok husk-disk "$husk_disk"
   disk=$((size_mib / 1024))
-  # The host agent reads the running count to limit the awake husks (#408).
+  # #408 makes the host agent read the running count to limit awake husks.
   # From limits that hd-setup did not plan, it cannot know that count.
   if ((husk_paused > 0)) && [[ -z $husk_running ]]; then
     die "--paused-husks $husk_paused needs the number of husks that run at the same time. Give it with --running-husks. Nothing was changed."

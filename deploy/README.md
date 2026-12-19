@@ -195,7 +195,7 @@ The default is 0, and a new run keeps the count of the earlier run.
 The planned running count goes to `/etc/holographic-donkey/host-agent.env` in `hd-host`, as `HD_RUNNING_HUSKS=<n>`: one line, a whole number from 1 to 999999.
 `install` writes it if the count is known, and restarts `hd-host-agent` if the value changed.
 If the count is not known, as for an install from before this setting with `--husk-*` limits, the line stays as it is, and a missing line means no count.
-The host agent allows no more awake husks than this count ([#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408)).
+[#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408) makes the host agent read it and allow no more awake husks than this count.
 
 ## Auto-update
 

@@ -261,6 +261,26 @@ test("with --husk-* limits, --paused-husks needs --running-husks, and the limits
   expect(saved()).toMatchObject({ HUSK_PAUSED: "4", HUSK_RUNNING: "1" });
 });
 
+test("with only --husk-memory and 0 paused husks, the plan passes as before and keeps no running count", () => {
+  // 20 GiB free leaves 12 GiB of real memory, so the other limits plan 2
+  // running and 2 stopped husks, as on main.
+  const r = plan(20, "husk_memory=12GiB");
+  expect(r.code).toBe(0);
+  expect(saved()).toEqual({
+    HUSK_PROJECTS: "2",
+    HUSK_CPU: "12",
+    HUSK_MEMORY: "12GiB",
+    HUSK_INSTANCES: "8",
+    HUSK_DISK: "120GiB",
+    HUSK_PAUSED: "0",
+  });
+  // With paused husks, the count must come from --running-husks.
+  writeFileSync(join(dir, "setup-state"), "");
+  const paused = plan(20, "husk_memory=27GiB husk_paused=4");
+  expect(paused.code).toBe(1);
+  expect(paused.out).toContain("Give it with --running-husks.");
+});
+
 test("limits from before the running count keep no count, so the host agent gets none", () => {
   writeFileSync(
     join(dir, "setup-state"),
@@ -295,9 +315,15 @@ test("the paused chocolate command in README.md fits 1 running, 4 paused, and 2 
       BUILD,
     ]),
   ).toBe(true);
-  // Real memory: 4 GiB for each running husk and the build, 1 GiB for each
-  // paused husk.
-  expect(4 * Number(running) + Number(paused) + 4).toBeLessThanOrEqual(12);
+  // On 12 GiB of real memory, as on chocolate, hd-setup's own real-memory
+  // check passes, and it plans the same memory limit.
+  writeFileSync(join(dir, "setup-state"), "");
+  const real = plan(
+    20,
+    `projects=2 husk_paused=${paused} husk_running=${running} husk_cpu=${cpu} husk_instances=${instances} husk_disk=${disk}`,
+  );
+  expect(real.code).toBe(0);
+  expect(saved().HUSK_MEMORY).toBe(memory);
 });
 
 test("a machine without room for one husk and one build stops", () => {

@@ -31,12 +31,12 @@ In the pull request, name the test and say that it fails only in parallel.
 Before you open an issue, search the open issues for the test name: `gh issue list --search "<test name> in:title,body"`.
 If an issue exists, add the run link and the failure output to it as a comment.
 If none exists, open an issue for the flake.
-If you change SQL, locks, or timing in `apps/server`, also run its tests on Postgres 17 from the repo root, as the `server-postgres` check does:
+If you change SQL, locks, or timing in `apps/server`, also run its tests on Postgres 18 from the repo root, as the `server-postgres` check does:
 
 ```sh
 (
   d=$(mktemp -d)
-  export PATH=/usr/lib/postgresql/17/bin:$PATH
+  export PATH=/usr/lib/postgresql/18/bin:$PATH
   initdb -D "$d" -U postgres --auth=trust -E UTF8 --locale=C.UTF-8 >/dev/null &&
     pg_ctl -D "$d" -l "$d/log" -w -o "-k $d -c listen_addresses=127.0.0.1 -c port=5433 -c fsync=off" start >/dev/null &&
     (cd apps/server && HD_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5433/postgres bun test --parallel)
@@ -47,8 +47,8 @@ If you change SQL, locks, or timing in `apps/server`, also run its tests on Post
 )
 ```
 
-A new orb runs `.agents/setup`, which installs Bun, the dependencies, and Postgres 17, and on `chocolate-incus` orbs adds `INCUS_CONF` to `~/.bashrc`. Elsewhere, run `bun install` first.
-If apt has no `postgresql-17` package, as in husks, setup prints a warning and skips it. The Postgres test command above then does not work.
+A new orb runs `.agents/setup`, which installs Bun, the dependencies, and Postgres 18 (from the PGDG apt source), and on `chocolate-incus` orbs adds `INCUS_CONF` to `~/.bashrc`. Elsewhere, run `bun install` first.
+If apt has no `postgresql-18` package, as in husks, setup prints a warning and skips it. The Postgres test command above then does not work.
 
 ## Incus in orbs
 

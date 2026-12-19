@@ -1403,6 +1403,14 @@ test.skipIf(!enabled)(
         ],
         { user: "root", timeoutMs: 600_000 },
       );
+    // The CI project has a 40 GiB disk limit. Earlier tests keep their
+    // templates until afterAll, so free their disk first, and delete this
+    // test's template and husk at its end.
+    for (const name of made.templates) {
+      await driver.deleteTemplate(name);
+      made.templates.delete(name);
+    }
+    let nestedTemplate = "";
     try {
       const out = output(
         await cp.sendJob(
@@ -1417,15 +1425,15 @@ test.skipIf(!enabled)(
         ),
       );
       if (out.kind !== "build-template") throw new Error("not a build result");
-      made.templates.add(out.template);
-      expect(out.template.endsWith("-s0-n")).toBe(true);
+      nestedTemplate = out.template;
+      expect(nestedTemplate.endsWith("-s0-n")).toBe(true);
 
       output(
         await cp.sendJob("incus-test", {
           kind: "spawn",
           huskId: nestedId,
           project: nestedProject,
-          template: out.template,
+          template: nestedTemplate,
           size,
           gpus: 0,
         }),
@@ -1457,6 +1465,10 @@ incus config get t1 limits.memory`);
       expect(deleted.exitCode).toBe(0);
     } finally {
       agent.stop();
+      await driver.remove(nestedId).catch(() => {});
+      if (nestedTemplate) {
+        await driver.deleteTemplate(nestedTemplate).catch(() => {});
+      }
       if (log.length > 0) console.error(log.join("\n"));
     }
     expect(log.join("\n").includes(githubToken)).toBe(false);

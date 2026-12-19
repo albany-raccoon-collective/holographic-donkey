@@ -29,7 +29,8 @@ import {
   type TokenResponse,
 } from "@holographic-donkey/protocol";
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
-import { HostAgent } from "./agent.ts";
+import { AWAKE_LIMIT_MESSAGE, HostAgent } from "./agent.ts";
+import { installHuskFiles } from "./husk-files.ts";
 import {
   BASE_UUID_KEY,
   IncusDriver,
@@ -62,6 +63,9 @@ const restoreId = `${huskId}-restore`;
 const memoryId = `${huskId}-memory`;
 const terminalId = `${huskId}-term`;
 const restartId = `${huskId}-restart`;
+// The running count test (#408) has two awake husks, one paused husk, and
+// one that it never spawns.
+const limitIds = ["a", "b", "c", "d"].map((n) => `${huskId}-limit-${n}`);
 const testHusks = new Set([
   huskId,
   stopId,
@@ -69,6 +73,7 @@ const testHusks = new Set([
   memoryId,
   terminalId,
   restartId,
+  ...limitIds,
 ]);
 
 const driver = new IncusDriver({ project, base: template });
@@ -2130,4 +2135,88 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-incu
     }
   },
   300_000,
+);
+
+test.skipIf(!enabled)(
+  "with a running count, a real host refuses a wake and a spawn above it, and a pause frees a slot",
+  async () => {
+    const [a, b, c, d] = limitIds as [string, string, string, string];
+    const size = {
+      cpus: 1,
+      memoryMiB: 1024,
+      diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
+    };
+    // Husks made without spawn jobs, so the test needs no clone. The host
+    // agent finds them at init: a and b run, and c is paused.
+    for (const id of [a, b, c]) {
+      await driver.spawn(id, template, size);
+      await installHuskFiles(driver, id);
+    }
+    await driver.pause(c);
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver,
+      runningHusks: 1,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const cp = new FakeControlPlane({
+      tokens,
+      heartbeatIntervalMs: 60_000,
+      env: () => ({ ok: true, entries: [], portalUrl: null, threadId: null }),
+    });
+    const [hostEnd, cpEnd] = createTransportPair();
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+    const status = (id: string) => {
+      const proc = Bun.spawnSync([
+        "incus",
+        "query",
+        `/1.0/instances/${vmName(id)}?project=${project}`,
+      ]);
+      return JSON.parse(proc.stdout.toString()).status as string;
+    };
+    const refused = (result: JobResult) =>
+      result.ok ? "ok" : `${result.error.code}: ${result.error.message}`;
+    const full = `no-capacity: ${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`;
+    try {
+      // a and b are awake: the count, and the room of a template build.
+      expect(
+        refused(await cp.sendJob("incus-test", { kind: "wake", huskId: c })),
+      ).toBe(full);
+      expect(status(c)).toBe("Frozen");
+      const huskSize = { cpus: 1, memoryMiB: 1024, diskGiB: 10 };
+      const spawned = await cp.sendJob("incus-test", {
+        kind: "spawn",
+        huskId: d,
+        project: {
+          id: "project-1",
+          repo: REPO,
+          baseBranch: "main",
+          huskSize,
+          githubIdentity: "creator",
+        },
+        template,
+        size: huskSize,
+        gpus: 0,
+      });
+      expect(refused(spawned)).toBe(full);
+      // The refused spawn made no VM.
+      expect((await driver.list()).map((h) => h.huskId)).not.toContain(d);
+
+      // A pause frees a slot, and c wakes.
+      output(await cp.sendJob("incus-test", { kind: "pause", huskId: a }));
+      expect(status(a)).toBe("Frozen");
+      output(await cp.sendJob("incus-test", { kind: "wake", huskId: c }));
+      expect(status(c)).toBe("Running");
+      expect(status(b)).toBe("Running");
+    } finally {
+      agent.stop();
+      for (const id of limitIds) await driver.remove(id).catch(() => {});
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  600_000,
 );

@@ -42,7 +42,7 @@ import {
 } from "./github.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
-import { currentHuskId, Husks, runJob } from "./husks.ts";
+import { awakeLimit, currentHuskId, Husks, runJob } from "./husks.ts";
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import type { Templates } from "./templates.ts";
@@ -1328,7 +1328,7 @@ export class Turns {
           [huskId],
         );
         this.onThreadChanged?.(threadId);
-        await this.husks.evict([hostId], threadId);
+        await this.husks.evict([hostId], threadId, awakeLimit(result.error));
         return waitForRoom();
       }
       // The host's text can hold a value, so the rows hold it masked (#299).

@@ -6,6 +6,7 @@ import type {
   Job,
   JobError,
 } from "@holographic-donkey/protocol";
+import { AWAKE_LIMIT_MESSAGE } from "../../host-agent/src/agent.ts";
 import type { LifecycleSettings } from "./config.ts";
 import {
   type ActiveUser,
@@ -851,6 +852,80 @@ test("a spawn that fails with no-capacity drops its husk, evicts an idle husk, a
   // The refused husk row is gone; only the husk that runs is left.
   expect(rows.map((row) => row.state)).toEqual(["running"]);
   expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(3);
+});
+
+test("with a running count, a refused spawn or wake pauses the idle running husk with the oldest use, never one with a running turn (#408)", async () => {
+  const { alice, newThread } = await setup();
+  // Three turns at once, so the turn cap does not hold one back.
+  await alice.client.req(
+    "PUT",
+    `/api/admin/users/${alice.id}/max-concurrent-turns`,
+    { maxConcurrentTurns: 3 },
+  );
+  // The host agent's guard for a running count of 1: two husks can be awake.
+  let awake = () => 0;
+  const fake = await host({
+    fail: (job) =>
+      (job.kind === "spawn" || job.kind === "wake") && awake() >= 2
+        ? {
+            code: "no-capacity",
+            message: `${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`,
+          }
+        : undefined,
+  });
+  awake = () =>
+    [...fake.agent.husks.values()].filter((state) => state === "running")
+      .length;
+  const endTurn = async (threadId: string) => {
+    const huskId = (await huskOf(threadId)).id;
+    await until(async () => {
+      fake.runners.get(huskId)?.finishTurns();
+      return (await lastTurn(alice, threadId))?.status === "completed";
+    });
+  };
+  const [busy, idle, next] = [
+    await newThread(),
+    await newThread(),
+    await newThread(),
+  ];
+  // busy has the oldest use, but its turn runs.
+  await send(alice, busy);
+  await until(async () => (await lastTurn(alice, busy))?.status === "running");
+  h.advance(100);
+  await send(alice, idle);
+  await until(async () => (await lastTurn(alice, idle))?.status === "running");
+  await endTurn(idle);
+  // Out of the eviction window, with no sweep.
+  h.advance(10_000);
+  const busyHusk = (await huskOf(busy)).id;
+  const idleHusk = (await huskOf(idle)).id;
+
+  // next's spawn is refused: idle pauses, and next starts.
+  await send(alice, next);
+  await until(async () => (await lastTurn(alice, next))?.status === "running");
+  const nextHusk = (await huskOf(next)).id;
+  expect(fake.agent.husks.get(idleHusk)).toBe("paused");
+  expect(fake.agent.husks.get(busyHusk)).toBe("running");
+  // A stop of a paused husk frees no awake slot, so none ran.
+  expect(fake.jobs.some((job) => job.kind === "stop")).toBe(false);
+
+  // idle's wake is refused while busy and next run turns: nothing can
+  // pause, so the turn waits for room.
+  await send(alice, idle);
+  await until(async () => (await lastTurn(alice, idle))?.waiting === "room");
+  expect(fake.agent.husks.get(idleHusk)).toBe("paused");
+  expect(fake.agent.husks.get(nextHusk)).toBe("running");
+
+  // next's turn ends. After the window, the next try of the waiting turn
+  // pauses next, and idle wakes and runs its turn.
+  await endTurn(next);
+  h.advance(10_000);
+  h.app.services.turns.capacityReported("host-1");
+  await until(async () => (await lastTurn(alice, idle))?.status === "running");
+  expect(fake.agent.husks.get(nextHusk)).toBe("paused");
+  expect(fake.agent.husks.get(idleHusk)).toBe("running");
+  expect(kinds(fake.jobs, busyHusk)).toEqual(["spawn"]);
+  expect(fake.jobs.some((job) => job.kind === "stop")).toBe(false);
 });
 
 test("ensureAwake wakes a paused husk, and a wake with no-capacity evicts and returns nothing", async () => {

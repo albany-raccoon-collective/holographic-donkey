@@ -40,6 +40,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import {
+  AWAKE_LIMIT_MESSAGE,
   HostAgent,
   HUSK_DELETED_CHANNEL_REASON,
   HUSK_WAKE_FAILED_CHANNEL_REASON,
@@ -194,6 +195,7 @@ async function setup(
     cp?: FakeControlPlane;
     log?: (message: string) => void;
     tokenTimeoutMs?: number;
+    runningHusks?: number;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -204,6 +206,7 @@ async function setup(
     store: options.store,
     log: options.log ?? (() => {}),
     tokenTimeoutMs: options.tokenTimeoutMs,
+    runningHusks: options.runningHusks,
   });
   agents.push(agent);
   await agent.init();
@@ -809,6 +812,103 @@ test("a wake that Incus refuses for its size fails with no-capacity and leaves t
   expect(wire.invalid).toEqual([]);
 });
 
+/** A spawn job for another husk of the project. */
+const spawnOf = (huskId: string): Job => ({ ...spawn, huskId });
+/** The error code and the start of the message of a failed job, or "ok". */
+const outcome = (result: JobResult) =>
+  result.ok ? "ok" : `${result.error.code}: ${result.error.message}`;
+/** How many `capacity` messages the host agent sent. */
+const capacityReports = (wire: ReturnType<typeof link>) =>
+  wire.state.framesFromHost.filter(
+    (frame) => typeof frame === "string" && frame.includes('"capacity"'),
+  ).length;
+
+test("with a running count, a host allows the count and one more awake husk while no build runs, and a pause frees a slot", async () => {
+  const { cp, wire, driver } = await setup({ runningHusks: 1 });
+  expect(outcome(await cp.sendJob("chocolate", spawnOf("a")))).toBe("ok");
+  // The second husk takes the room that the plan keeps for a build.
+  expect(outcome(await cp.sendJob("chocolate", spawnOf("b")))).toBe("ok");
+  const third = await cp.sendJob("chocolate", spawnOf("c"));
+  expect(outcome(third)).toBe(
+    `no-capacity: ${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`,
+  );
+  // The refused spawn made no VM and no husk.
+  expect(driver.husks.has("c")).toBe(false);
+  expect(cp.stateReports.some((r) => r.huskId === "c")).toBe(false);
+
+  await settle();
+  const before = capacityReports(wire);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "a" });
+  await settle();
+  // Incus counts a paused husk's memory, so the numbers do not change, but
+  // the report goes all the same: it starts the turns that wait for room.
+  expect(capacityReports(wire)).toBe(before + 1);
+  expect(outcome(await cp.sendJob("chocolate", spawnOf("c")))).toBe("ok");
+  // A paused husk does not count, but its wake needs a slot.
+  const woken = await cp.sendJob("chocolate", { kind: "wake", huskId: "a" });
+  expect(outcome(woken)).toStartWith(`no-capacity: ${AWAKE_LIMIT_MESSAGE}`);
+  expect(driver.husks.get("a")?.state).toBe("paused");
+  expect(cp.stateReports.at(-1)).toMatchObject({ huskId: "c" });
+
+  // A stop and a delete free a slot too.
+  await cp.sendJob("chocolate", { kind: "delete", huskId: "b" });
+  expect(
+    outcome(await cp.sendJob("chocolate", { kind: "wake", huskId: "a" })),
+  ).toBe("ok");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("with a running count, two wakes at once for the last slot let only one husk wake", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  let hold = false;
+  let broken = false;
+  const driver = new FakeDriver({
+    before: async (action) => {
+      if (broken && action === "wake") throw new Error("incus start broke");
+      if (hold && action === "wake") await held;
+    },
+  });
+  const { cp } = await setup({ driver, runningHusks: 1 });
+  for (const id of ["a", "b"]) {
+    await cp.sendJob("chocolate", spawnOf(id));
+    await cp.sendJob("chocolate", { kind: "pause", huskId: id });
+  }
+  await cp.sendJob("chocolate", spawnOf("c"));
+  hold = true;
+  // "a" holds the last slot while its VM starts, so "b" gets no slot.
+  const first = cp.sendJob("chocolate", { kind: "wake", huskId: "a" });
+  await settle();
+  const second = await cp.sendJob("chocolate", { kind: "wake", huskId: "b" });
+  expect(outcome(second)).toStartWith(`no-capacity: ${AWAKE_LIMIT_MESSAGE}`);
+  release();
+  expect(outcome(await first)).toBe("ok");
+  // A failed wake gives its slot back.
+  hold = false;
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "a" });
+  broken = true;
+  const failed = await cp.sendJob("chocolate", { kind: "wake", huskId: "a" });
+  expect(outcome(failed)).toBe("internal: incus start broke");
+  broken = false;
+  expect(
+    outcome(await cp.sendJob("chocolate", { kind: "wake", huskId: "b" })),
+  ).toBe("ok");
+});
+
+test("without a running count, the host agent limits no awake husks", async () => {
+  const { cp } = await setup();
+  for (const id of ["a", "b", "c", "d"]) {
+    expect(outcome(await cp.sendJob("chocolate", spawnOf(id)))).toBe("ok");
+  }
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "a" });
+  expect(outcome(await cp.sendJob("chocolate", spawnOf("e")))).toBe("ok");
+  expect(
+    outcome(await cp.sendJob("chocolate", { kind: "wake", huskId: "a" })),
+  ).toBe("ok");
+});
+
 test(".agents/resume runs as husk from the repo after the spawn steps and after a wake, and is not waited for", async () => {
   const host = await setupLocal();
   const { cp, driver } = host;
@@ -1198,6 +1298,48 @@ test("two build-template jobs on one host run one after the other", async () => 
   expect((await first).ok).toBe(true);
   expect((await second).ok).toBe(true);
   expect(started).toEqual(["build-b1", "build-b2"]);
+});
+
+test("with a running count, a build takes the room of the extra husk: it waits for a pause, and no husk wakes into its room", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const started: string[] = [];
+  const log: string[] = [];
+  const driver = buildDriver({
+    before: async (action, id) => {
+      if (action !== "startBuild") return;
+      started.push(id);
+      await held;
+    },
+  });
+  const { cp } = await setup({
+    driver,
+    runningHusks: 1,
+    log: (message) => log.push(message),
+  });
+  await cp.sendJob("chocolate", spawnOf("a"));
+  await cp.sendJob("chocolate", spawnOf("b"));
+  // Two husks are awake, one more than the count, so the build waits.
+  const built = cp.sendJob("chocolate", build(COMMIT_A), "b1");
+  await settle();
+  expect(started).toEqual([]);
+  expect(log).toContain("build b1 waits until at most 1 husks are awake");
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "b" });
+  await settle();
+  expect(started).toEqual(["build-b1"]);
+  // While the build runs, only the count can be awake.
+  const woken = await cp.sendJob("chocolate", { kind: "wake", huskId: "b" });
+  expect(outcome(woken)).toBe(
+    `no-capacity: ${AWAKE_LIMIT_MESSAGE} (1 while a template build runs). Another husk must pause first.`,
+  );
+  release();
+  expect((await built).ok).toBe(true);
+  // After the build, its room is free again.
+  expect(
+    outcome(await cp.sendJob("chocolate", { kind: "wake", huskId: "b" })),
+  ).toBe("ok");
 });
 
 test("a spawn during a build copies the first template, which is deleted only after the save", async () => {

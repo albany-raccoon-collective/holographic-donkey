@@ -55,3 +55,9 @@ It spawns a husk with a stand-in script for Claude Code, starts a turn, and drop
 While the host connection is down, the turn prints two more events to the runner's disk buffer.
 After the host reconnects, the test opens a new `agent-events` channel with `turn.resume` from sequence number 2 and checks that events 3 and 4 replay in order, that event 5 and `turn.ended` arrive live, and that `turn.ack` removes the stored event files from `/var/lib/hd-runner/events`.
 It then starts a second turn that completes while the host connection is down, and checks that `turn.resume` replays its missed events before `turn.ended` and cleans up after `turn.ack`.
+
+## Running count
+
+For #408, it makes three husks without spawn jobs, pauses one, and starts the host agent with a running count of 1.
+With two husks awake, a wake of the paused husk and a spawn fail with `no-capacity`, the paused VM stays `Frozen`, and the spawn makes no VM.
+After a pause job of a running husk, the wake of the paused husk succeeds.

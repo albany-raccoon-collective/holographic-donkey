@@ -92,6 +92,13 @@ export const SERVICES_REPORT_INTERVAL_MS = 1000;
  * `delete`. The protocol's `HUSK_DELETED_REASON` is the text for a failed turn.
  */
 export const HUSK_DELETED_CHANNEL_REASON = "The husk was deleted.";
+/**
+ * The start of the `no-capacity` message when the planned running count
+ * (#408) has no room for one more awake husk. The control plane then pauses
+ * an idle running husk, so it matches this text.
+ */
+export const AWAKE_LIMIT_MESSAGE =
+  "The host has its planned number of awake husks";
 /** The reason a host agent gives when it closes a husk's channels for a failed wake (#183). */
 export const HUSK_WAKE_FAILED_CHANNEL_REASON = "The husk's wake failed.";
 /**
@@ -152,6 +159,13 @@ export interface HostAgentOptions {
   backupDir?: string;
   /** The size limit of one backup file. Default 100 MiB. */
   backupLimitBytes?: number;
+  /**
+   * The planned number of husks that run at the same time (#408), from
+   * `HD_RUNNING_HUSKS`. The host agent then allows this many awake husks,
+   * and one more while no template build runs, because the plan keeps room
+   * for one build. Default: no limit.
+   */
+  runningHusks?: number;
   relaySocket?: string;
   runnerSocket?: string;
   /** How long a token or env request waits for an answer, across reconnects. Default 30 s. */
@@ -223,6 +237,12 @@ export class HostAgent {
   private lastFrameAt = 0;
   private lastCapacity?: string;
   private stopped = false;
+  /** Husks in a wake that holds an awake slot, before they are running. */
+  private readonly waking = new Set<string>();
+  /** True while a template build runs or waits for its room. */
+  private building = false;
+  /** Called when an awake slot may be free. */
+  private roomWaiters: (() => void)[] = [];
 
   constructor(private readonly options: HostAgentOptions) {
     this.driver = options.driver;
@@ -463,6 +483,8 @@ export class HostAgent {
     if (job.kind === "build-template") {
       // One build at a time on this host; the others wait here.
       return this.withLock(BUILD_LOCK, async () => {
+        this.building = true;
+        await this.buildRoom(jobId);
         const template = await buildProjectTemplate(this.driver, {
           jobId,
           job,
@@ -484,8 +506,10 @@ export class HostAgent {
           // The same rule for the project's secrets (#80 D8).
           secrets: async () => (await this.huskEnv(jobId)).entries,
           log: (message) => this.log(`build ${jobId}: ${message}`),
+        }).finally(() => {
+          this.building = false;
+          this.roomChanged();
         });
-        void this.sendCapacity();
         return { kind: "build-template", template };
       });
     }
@@ -506,17 +530,21 @@ export class HostAgent {
             });
             await this.driver.pause(huskId);
             this.setState(huskId, "paused");
-            void this.sendCapacity();
+            this.roomChanged();
             return { kind: "pause", huskId };
           });
         });
       case "wake":
-        return this.withLock(huskId, async () => {
+        return this.withLock<JobOutput>(huskId, async () => {
           this.expectState(huskId, ["paused", "stopped", "running"]);
           // A husk that runs already had its wake cut short, such as by a
           // host agent restart, so its env file can be old. Do not start
           // the VM again, but write the file again.
           const running = this.husks.get(huskId) === "running";
+          if (!running) {
+            this.checkAwakeRoom();
+            this.waking.add(huskId);
+          }
           // A paused husk's services keep running; a stopped one's start again.
           const wasStopped = this.husks.get(huskId) === "stopped";
           // Get the secrets before the VM runs: if this fails, the husk
@@ -544,6 +572,14 @@ export class HostAgent {
           if (!running) await this.resume(huskId);
           if (wasStopped) await this.ensureServices(huskId);
           return { kind: "wake", huskId };
+        }).finally(() => {
+          // A husk that runs now counts by its state; a failed wake frees its slot.
+          if (
+            this.waking.delete(huskId) &&
+            this.husks.get(huskId) !== "running"
+          ) {
+            this.roomChanged(false);
+          }
         });
       case "stop":
         return this.withLock(huskId, async () => {
@@ -569,7 +605,7 @@ export class HostAgent {
             this.forgetServices(huskId);
             await this.driver.stop(huskId);
             this.setState(huskId, "stopped");
-            void this.sendCapacity();
+            this.roomChanged();
             return { kind: "stop", huskId, backup };
           });
         });
@@ -593,7 +629,7 @@ export class HostAgent {
               if (!job.keepBackup) removeBackup(this.backupFile(huskId));
               this.setState(huskId, "deleted");
               this.husks.delete(huskId);
-              void this.sendCapacity();
+              this.roomChanged();
               return { kind: "delete", huskId };
             },
           );
@@ -625,6 +661,7 @@ export class HostAgent {
         "This host agent cannot pass GPUs through to husks yet.",
       );
     }
+    this.checkAwakeRoom();
     this.setState(huskId, "creating");
     let restored = false;
     try {
@@ -663,7 +700,7 @@ export class HostAgent {
       this.startRelay(huskId);
     } catch (error) {
       this.setState(huskId, "failed", `spawn failed: ${errorMessage(error)}`);
-      void this.sendCapacity();
+      this.roomChanged(false);
       throw error;
     }
     this.setState(huskId, "running");
@@ -778,6 +815,60 @@ export class HostAgent {
       );
     }
     return `could not remove the old ${HUSK_ENV_PATH}, pause the VM, or stop the VM, so the VM can run with the old file`;
+  }
+
+  /** How many husks are awake or on the way: running, creating, or waking. */
+  private awakeCount(): number {
+    const awake = new Set(this.waking);
+    for (const [huskId, state] of this.husks) {
+      if (state === "running" || state === "creating") awake.add(huskId);
+    }
+    return awake.size;
+  }
+
+  /**
+   * Throws `no-capacity` if one more awake husk does not fit the planned
+   * running count (#408): the count, and one more while no template build
+   * runs or waits.
+   */
+  private checkAwakeRoom(): void {
+    const limit = this.options.runningHusks;
+    if (limit === undefined) return;
+    const allowed = limit + (this.building ? 0 : 1);
+    if (this.awakeCount() >= allowed) {
+      throw new JobFailure(
+        "no-capacity",
+        `${AWAKE_LIMIT_MESSAGE} (${allowed}${this.building ? " while a template build runs" : ""}). Another husk must pause first.`,
+      );
+    }
+  }
+
+  /**
+   * Waits until no more husks are awake than the planned running count, so
+   * the build gets the room that the plan keeps for it. `building` is true
+   * already, so no husk takes that room in the meantime.
+   */
+  private async buildRoom(jobId: string): Promise<void> {
+    const limit = this.options.runningHusks;
+    if (limit === undefined || this.awakeCount() <= limit) return;
+    this.log(`build ${jobId} waits until at most ${limit} husks are awake`);
+    while (this.awakeCount() > limit) {
+      await new Promise<void>((resolve) => this.roomWaiters.push(resolve));
+    }
+  }
+
+  /**
+   * An awake slot or the build room may be free: wake the waiting build,
+   * and send the capacity. With a running count and `freed`, the report
+   * goes also if the numbers did not change, because a pause frees room
+   * that they do not show. A failed wake or spawn frees no room that was
+   * free before it, so it passes false.
+   */
+  private roomChanged(freed = true): void {
+    const waiters = this.roomWaiters;
+    this.roomWaiters = [];
+    for (const resolve of waiters) resolve();
+    void this.sendCapacity(freed && this.options.runningHusks !== undefined);
   }
 
   /** Throws unless the husk exists and, when `states` is given, is in one of them. */

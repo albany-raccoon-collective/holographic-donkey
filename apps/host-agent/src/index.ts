@@ -25,7 +25,8 @@ const USAGE = `Usage:
 The host token file holds the token that hd host add printed, with mode 600.
 --base is the stopped base VM that build-template jobs copy (default husk-base).
 Environment: HD_CONTROL_PLANE_URL, HD_HOST_ID, HD_HOST_TOKEN_FILE, HD_INCUS_PROJECT, HD_STATE_DIR, HD_BASE_VM,
-HD_BACKUP_LIMIT_MIB (the size limit of a stop's backup, 1 to 1024, default 100).`;
+HD_BACKUP_LIMIT_MIB (the size limit of a stop's backup, 1 to 1024, default 100),
+HD_RUNNING_HUSKS (the planned number of husks that run at the same time, 1 to 999999, default no limit).`;
 
 /**
  * Reads HD_BACKUP_LIMIT_MIB as bytes. The upper bound is 1024 because
@@ -41,6 +42,20 @@ export function backupLimitBytes(value: string | undefined): number {
     );
   }
   return mib * 1024 * 1024;
+}
+
+/**
+ * Reads HD_RUNNING_HUSKS, the planned running count that hd-setup writes
+ * (#199, #408). No value means no count, and so no limit.
+ */
+export function runningHusks(value: string | undefined): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (!/^[1-9][0-9]{0,5}$/.test(value)) {
+    throw new Error(
+      `HD_RUNNING_HUSKS must be a whole number from 1 to 999999, not '${value}'.`,
+    );
+  }
+  return Number(value);
 }
 
 function fail(message: string): never {
@@ -77,8 +92,10 @@ async function main(argv: string[]): Promise<void> {
         fail("run needs --url, --host-id, and --host-token-file.");
       }
       let backupLimit: number;
+      let running: number | undefined;
       try {
         backupLimit = backupLimitBytes(env.HD_BACKUP_LIMIT_MIB);
+        running = runningHusks(env.HD_RUNNING_HUSKS);
       } catch (error) {
         fail((error as Error).message);
       }
@@ -92,6 +109,7 @@ async function main(argv: string[]): Promise<void> {
         store: new JobStore(join(stateDir, "jobs.json")),
         backupDir: stateBackupDir(stateDir),
         backupLimitBytes: backupLimit,
+        runningHusks: running,
       });
       await agent.init();
       const connection = keepConnected(agent, {

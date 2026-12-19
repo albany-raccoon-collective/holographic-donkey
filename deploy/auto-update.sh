@@ -459,11 +459,12 @@ update_lock() {
   flock -n 9
 }
 
-# Copies the deploy/ files in $1 to the copy that the timer runs.
+# Copies the top-level files of the deploy/ folder $1 to the copy that the
+# timer runs. Subfolders, such as testdata/, are for the tests only.
 copy_deploy() {
   install -d -m 0700 "$state_dir/deploy"
   if [[ $1 != "$state_dir/deploy" ]]; then
-    cp --remove-destination --preserve=mode "$1"/* "$state_dir/deploy/"
+    find "$1" -maxdepth 1 -type f -exec cp --remove-destination --preserve=mode -t "$state_dir/deploy/" {} +
   fi
 }
 

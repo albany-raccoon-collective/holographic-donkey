@@ -212,8 +212,9 @@ fi
 if [[ -d $app/deploy ]]; then
   # The next update runs the deploy/ files of this commit. `cp
   # --remove-destination` gives each file a new inode, so this running
-  # script is not changed under bash.
-  cp --remove-destination --preserve=mode "$app"/deploy/* "$base/deploy/"
+  # script is not changed under bash. Only the top-level files: a subfolder
+  # such as testdata/ is for the tests, and `cp` without -r fails on it.
+  find "$app/deploy" -maxdepth 1 -type f -exec cp --remove-destination --preserve=mode -t "$base/deploy/" {} +
 fi
 echo "$target" >"$base/installed-commit"
 step "Installed $target ($role)"

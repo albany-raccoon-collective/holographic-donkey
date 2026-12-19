@@ -353,6 +353,31 @@ test("the scheduler places a husk on the host with the most free memory and keep
   expect(hub.place({ ...need, gpus: 1 })).toBeUndefined();
 });
 
+test("unplace gives back the room of one named reservation, once", async () => {
+  const agent = new FakeHostAgent({
+    hostId: "host-1",
+    capacity: {
+      cpus: { total: 16, free: 16 },
+      memoryMiB: { total: 65536, free: 65536 },
+      diskGiB: { total: 70, free: 70 },
+      gpus: [],
+    },
+  });
+  await agent.connect(pair("host-1"));
+  await until(() => !!hub.capacity("host-1"));
+  const need = { size: { cpus: 4, memoryMiB: 8192, diskGiB: 30 }, gpus: 0 };
+  expect(hub.place(need, undefined, false, "husk-a")).toBe("host-1");
+  expect(hub.place(need, undefined, false, "husk-b")).toBe("host-1");
+  expect(hub.place(need)).toBeUndefined();
+  // An unknown name changes nothing.
+  hub.unplace("host-1", "husk-unknown");
+  expect(hub.place(need)).toBeUndefined();
+  hub.unplace("host-1", "husk-b");
+  hub.unplace("host-1", "husk-b");
+  expect(hub.place(need)).toBe("host-1");
+  expect(hub.place(need)).toBeUndefined();
+});
+
 test("a portal open waits for a free slot for a limited time, and a limited number of opens wait", async () => {
   hub = new HostHub(
     db,

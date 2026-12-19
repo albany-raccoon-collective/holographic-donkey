@@ -1,6 +1,7 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
 import { Fragment } from "react";
 import type { ModelChoice, ThreadNotice, Usage } from "../api.ts";
+import { Link } from "../router.tsx";
 import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
 import type {
   PartialBlock,
@@ -180,11 +181,31 @@ function TurnView({
       ))}
       {turn.status === "failed" && turn.reason && (
         <p className="turn-reason" role="alert">
-          {turn.reason}
+          <ReasonText text={turn.reason} />
         </p>
       )}
     </article>
   );
+}
+
+/**
+ * A turn's failure reason. A URL of this site, such as the Projects page
+ * after a failed nested Incus build (#437), is a link. Other URLs stay text.
+ */
+function ReasonText({ text }: { text: string }) {
+  return text.split(/(https?:\/\/\S+)/).map((part, i) => {
+    const url = i % 2 === 1 ? URL.parse(part) : null;
+    return (
+      // biome-ignore lint/suspicious/noArrayIndexKey: the parts never move.
+      <Fragment key={i}>
+        {url && url.origin === location.origin ? (
+          <Link to={url.pathname + url.search + url.hash}>{part}</Link>
+        ) : (
+          part
+        )}
+      </Fragment>
+    );
+  });
 }
 
 function ReplyLabel() {

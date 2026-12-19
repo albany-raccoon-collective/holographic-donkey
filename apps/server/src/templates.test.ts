@@ -7,6 +7,7 @@ import {
   type Job,
 } from "@holographic-donkey/protocol";
 import { BUILD_SECRETS_TOO_LARGE } from "./secrets.ts";
+import { nestedBuildFailedReason } from "./templates.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -18,6 +19,7 @@ import {
   readyTemplate,
   startServer,
   until,
+  WEB_ORIGIN,
 } from "./test/harness.ts";
 
 let h: Harness;
@@ -1632,5 +1634,157 @@ describe("nested Incus (#422)", () => {
     expect(await job(builds(host.agent)[0] as string)).toMatchObject({
       project: { nestedIncus: false },
     });
+  });
+});
+
+describe("a failed nested Incus build (#437)", () => {
+  const SETUP_ERROR = ".agents/setup exited with 1";
+  const failedText = (error: string) =>
+    nestedBuildFailedReason(error, WEB_ORIGIN);
+  const husks = (threadId: string) =>
+    h.db.query("SELECT state FROM husks WHERE thread_id = $1", [threadId]);
+  const spawnJob = async (agent: { runs: Map<string, number> }) =>
+    (await job(spawns(agent)[0] as string)) as unknown;
+
+  async function nestedProject(user: ActiveUser): Promise<string> {
+    const reply = await user.client.req("POST", "/api/projects", {
+      repo: REPO,
+      nestedIncus: true,
+    });
+    expect(reply.status).toBe(201);
+    return reply.body.project.id;
+  }
+
+  test("fails each queued turn with the build error and no spawn, and a turn starts after a build works", async () => {
+    const alice = await owner();
+    let broken = true;
+    const host = await connectHost(h, "host-1", {
+      host: {
+        autoComplete: false,
+        buildTemplate: (job) =>
+          broken
+            ? { ok: false, error: { code: "internal", message: SETUP_ERROR } }
+            : {
+                ok: true,
+                output: {
+                  kind: "build-template",
+                  template: `tpl-nested-${job.baseCommit.slice(0, 7)}`,
+                },
+              },
+      },
+    });
+    const projectId = await nestedProject(alice);
+    const threadId = await thread(alice, projectId);
+    // Two turns are queued while the build runs.
+    await send(alice, threadId);
+    await send(alice, threadId);
+    await until(async () => {
+      const queued = await turns(alice, threadId);
+      return (
+        queued.length === 2 &&
+        queued.every((turn: { status: string }) => turn.status === "queued") &&
+        queued[0].waiting === "template"
+      );
+    });
+    await until(() => builds(host.agent).length === 1);
+    host.agent.completeJobs();
+    await until(async () =>
+      (await turns(alice, threadId)).every(
+        (turn: { status: string }) => turn.status === "failed",
+      ),
+    );
+    for (const turn of await turns(alice, threadId)) {
+      expect(turn.reason).toBe(failedText(SETUP_ERROR));
+    }
+    expect(failedText(SETUP_ERROR)).toContain(`${WEB_ORIGIN}/projects`);
+    expect(spawns(host.agent)).toHaveLength(0);
+    expect(await husks(threadId)).toHaveLength(0);
+
+    // A turn sent after the failure fails at once, and builds nothing.
+    await send(alice, threadId);
+    await until(async () =>
+      (await turns(alice, threadId)).every(
+        (turn: { status: string }) => turn.status === "failed",
+      ),
+    );
+    await delivered("host-1", host.agent);
+    expect(builds(host.agent)).toHaveLength(1);
+    expect(spawns(host.agent)).toHaveLength(0);
+
+    // The owner rebuilds, the build works, and the next turn starts.
+    broken = false;
+    const rebuilt = await alice.client.req(
+      "POST",
+      `/api/projects/${projectId}/rebuild`,
+      {},
+    );
+    expect(rebuilt.status).toBe(202);
+    await until(() => builds(host.agent).length === 2);
+    host.agent.completeJobs();
+    await until(
+      async () => (await getTemplate(alice, projectId)).state === "ready",
+    );
+    await send(alice, threadId);
+    await until(async () => {
+      host.agent.completeJobs();
+      return (await turns(alice, threadId)).some(
+        (turn: { status: string }) => turn.status === "completed",
+      );
+    });
+    expect(await spawnJob(host.agent)).toMatchObject({
+      template: `tpl-nested-${DEFAULT_HEAD.slice(0, 7)}`,
+      project: { nestedIncus: true },
+    });
+  });
+
+  test("a build that never answers fails the waiting turn after its timeout, with no spawn", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const projectId = await nestedProject(alice);
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.waiting === "template",
+    );
+    h.advance(61 * 60 * 1000);
+    await h.app.services.templates.expireBuilds();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "failed",
+    );
+    expect((await turns(alice, threadId))[0].reason).toBe(
+      failedText("The build did not finish in 60 minutes."),
+    );
+    expect(spawns(host.agent)).toHaveLength(0);
+    expect(await husks(threadId)).toHaveLength(0);
+  });
+
+  test("a ready template still starts husks after a newer build failed", async () => {
+    const alice = await owner();
+    const host = await connectHost(h, "host-1", {
+      host: {
+        buildTemplate: () => ({
+          ok: false,
+          error: { code: "internal", message: SETUP_ERROR },
+        }),
+      },
+    });
+    const projectId = await nestedProject(alice);
+    await until(
+      async () => (await getTemplate(alice, projectId))?.state === "failed",
+    );
+    // An older ready template, built with nested Incus on.
+    const old = await readyTemplate(h, projectId, "host-1", "tpl-old");
+    await h.db.query(
+      "UPDATE templates SET nested_incus = true, created_at = created_at - interval '1 hour' WHERE id = $1",
+      [old],
+    );
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    expect(await spawnJob(host.agent)).toMatchObject({ template: "tpl-old" });
   });
 });

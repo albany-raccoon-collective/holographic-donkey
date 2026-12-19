@@ -396,4 +396,30 @@ describe("ThreadTimeline", () => {
     // Without the page's sender, the turn still renders.
     expect(render([ended]).markup).toContain("Unknown sender");
   });
+
+  test("links a URL of this site in a failed turn's reason, and only such a URL (#437)", () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "location");
+    Object.defineProperty(globalThis, "location", {
+      value: { origin: "https://hd.example.lan" },
+      configurable: true,
+    });
+    try {
+      const reason =
+        "Rebuild on the Projects page: https://hd.example.lan/projects\n\nBuild error: see https://evil.example.lan/projects";
+      const { markup } = render([
+        {
+          type: "turn.ended",
+          turnId: "turn-1",
+          outcome: { status: "failed", reason },
+        },
+      ]);
+      expect(markup).toContain(
+        'Projects page: <a href="/projects">https://hd.example.lan/projects</a>\n\nBuild error: see https://evil.example.lan/projects</p>',
+      );
+      expect(markup.match(/<a /g)).toHaveLength(1);
+    } finally {
+      if (saved) Object.defineProperty(globalThis, "location", saved);
+      else Reflect.deleteProperty(globalThis, "location");
+    }
+  });
 });

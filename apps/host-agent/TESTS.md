@@ -3,6 +3,10 @@
 The real Incus tests of the host agent are opt-in.
 [README.md](README.md#tests) says how to run them.
 Each section below describes one test, in the order they run.
+The tests are in two groups that share no state (#433).
+Group a is Spawn, Nested Incus, Memory reclaim, Terminal, and Turn survival.
+Group b is Template build, Stop and restore, Setup secrets, Services, and Running count.
+With two projects, the groups run at the same time, one in each project.
 
 ## Spawn, access, and secrets
 

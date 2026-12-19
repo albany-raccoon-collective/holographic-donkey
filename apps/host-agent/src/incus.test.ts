@@ -48,9 +48,21 @@ import { WRITE_AGENT_PATH_SCRIPT } from "./template.ts";
 //   HD_INCUS_PROJECT       the Incus project (default orb-vms; ci-vms on the CI runner)
 //   HD_TEST_GITHUB_TOKEN   a GitHub token that can read REPO, which plays the
 //                          control plane's short-lived token
+//   HD_INCUS_GROUP         optional: a or b runs only that group of tests (#433)
 // The test deletes its husk at the end.
+//
+// The tests are in two groups with about the same time. The groups share no
+// state, so test-incus.sh runs them at the same time, each in its own project.
+// Two groups in one project break the asserts on the project's whole memory.
 
 const enabled = process.env.HD_INCUS_TEST === "1";
+const group = process.env.HD_INCUS_GROUP ?? "";
+if (enabled && !["", "a", "b"].includes(group)) {
+  throw new Error(`HD_INCUS_GROUP must be a, b, or unset, not ${group}`);
+}
+/** If the Incus test is on and runs this group (or every group). */
+const inGroup = (name: "a" | "b") =>
+  enabled && (group === "" || group === name);
 const project = process.env.HD_INCUS_PROJECT ?? "orb-vms";
 const template = process.env.HD_INCUS_TEMPLATE ?? "husk-base";
 const githubToken = process.env.HD_TEST_GITHUB_TOKEN ?? "";
@@ -150,7 +162,7 @@ function output(result: JobResult) {
   return result.output;
 }
 
-test.skipIf(!enabled)(
+test.if(inGroup("a"))(
   "a real husk spawns from a template, runs exec, keeps a process across pause and wake, and is deleted",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -556,7 +568,7 @@ test.skipIf(!enabled)(
   300_000,
 );
 
-test.skipIf(!enabled)(
+test.if(inGroup("b"))(
   "a build-template job builds a project template, replaces it, and a spawn refuses one from an older base VM",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -927,7 +939,7 @@ async function projectMemory(): Promise<{ usage: number; limit: number }> {
   return state.resources.memory;
 }
 
-test.skipIf(!enabled)(
+test.if(inGroup("b"))(
   "a real husk stops with a backup and a shrunk quota, wakes, and its work comes back in the thread's next husk",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -1130,7 +1142,7 @@ test -e .amp/in/orb-backup/shadow && echo shadow || echo no-shadow`,
   600_000,
 );
 
-test.skipIf(!enabled)(
+test.if(inGroup("b"))(
   "a build gives .agents/setup the project's secrets, never in incus arguments, and the template has no env file",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -1321,7 +1333,7 @@ sleep 5
   1_200_000,
 );
 
-test.skipIf(!enabled)(
+test.if(inGroup("a"))(
   "a build with nested Incus on gives the husk Incus, and husk boots a test VM inside it as Claude Code would (#417)",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -1505,7 +1517,7 @@ async function vmMemoryMiB(id: string): Promise<number> {
   return Math.round(state.memory.usage / 1024 / 1024);
 }
 
-test.skipIf(!enabled)(
+test.if(inGroup("a"))(
   "a real 4 GiB husk gives its file cache back to the host before a pause, and the first typecheck after the wake is measured",
   async () => {
     const root = async (script: string) => {
@@ -1638,7 +1650,7 @@ const SERVICE_PORTAL_URL = `https://${SERVICE_THREAD_ID}-p{port}.local/`;
 // A dummy secret with quotes, $, a backslash, and spaces.
 const SERVICE_SECRET = `a'b "c" $HOME \${PATH} \\ d  e `;
 
-test.skipIf(!enabled)(
+test.if(inGroup("b"))(
   "a husk starts its declared services with no command, keeps them across pause and stop, and a failed service fails no job",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -1856,7 +1868,7 @@ test.skipIf(!enabled)(
   900_000,
 );
 
-test.skipIf(!enabled)(
+test.if(inGroup("a"))(
   "a real husk serves terminal channels from the shared tmux session of hd-terminal.service",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -2073,7 +2085,7 @@ test.skipIf(!enabled)(
   300_000,
 );
 
-test.if(enabled)(
+test.if(inGroup("a"))(
   "a running turn in a real husk survives a dropped host connection and replays missed events on reconnect",
   async () => {
     const log: string[] = [];
@@ -2346,7 +2358,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-incu
   300_000,
 );
 
-test.skipIf(!enabled)(
+test.if(inGroup("b"))(
   "with a running count, a real host refuses a wake and a spawn above it, and a pause frees a slot",
   async () => {
     const [a, b, c, d] = limitIds as [string, string, string, string];

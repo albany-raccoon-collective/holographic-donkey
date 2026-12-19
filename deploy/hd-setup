@@ -29,6 +29,8 @@ backups=/var/backups/holographic-donkey
 key_keep=/var/backups/holographic-donkey-key
 # The image of new containers. upgrade-control moves an older hd-control to it.
 image=images:ubuntu/26.04
+# The image.release key that Incus sets for a container of $image.
+image_release=resolute
 # The old hd-control, which upgrade-control keeps stopped until finish or undo.
 old_control=hd-control-old
 # The size of hd-control, in CPU and GiB of memory.
@@ -1483,6 +1485,9 @@ upgrade_control() {
 upgrade_on_exit() {
   local code=$?
   trap - EXIT
+  # A dropped SSH session can send SIGHUP more than one time. The rollback
+  # must not stop at the second one.
+  trap '' HUP INT TERM
   rm -rf "$1"
   set +e
   say ""
@@ -1529,7 +1534,10 @@ upgrade_back() {
 
 # Deletes the old hd-control after an upgrade, if the new one answers.
 upgrade_finish() {
-  exists --project hd info "$old_control" || die "$old_control does not exist, so there is nothing to delete."
+  if ! exists --project hd info "$old_control"; then
+    upgrade_open || forget_old_control
+    die "$old_control does not exist, so there is nothing to delete."
+  fi
   upgrade_settings
   if ! in_ctl test -f /opt/holographic-donkey/installed-commit || ! wait_for 30 server_answers; then
     die "the new hd-control does not answer, so $old_control stays. To go back to it: sudo deploy/hd-setup upgrade-control undo"
@@ -1549,7 +1557,12 @@ forget_old_control() {
 # True while an upgrade keeps the old hd-control, or while a rollback that a
 # kill stopped has not given it its MAC address and address again.
 upgrade_open() {
-  [[ -n $(setting OLD_CONTROL_MAC) ]] || { command -v incus >/dev/null && exists --project hd info "$old_control"; }
+  if command -v incus >/dev/null && exists --project hd info "$old_control"; then return 0; fi
+  # A record without hd-control-old is from a rollback that stopped after the
+  # rename, so hd-control is the old container. After a finish that stopped
+  # after the delete, hd-control is the new container, and the record is old.
+  [[ -n $(setting OLD_CONTROL_MAC) ]] &&
+    [[ $(incus --project hd config get hd-control image.release 2>/dev/null) != "$image_release" ]]
 }
 
 # install and uninstall stop while an upgrade is open: install could give
@@ -1585,7 +1598,7 @@ upgrade_undo() {
       say "Warning: cannot dump the database of the new hd-control."
     fi
   fi
-  upgrade_back || die "the old hd-control is back, but hd-server does not answer."
+  upgrade_back || die "the rollback did not end. Read the messages above, and run undo again."
 }
 
 # --- Commands ------------------------------------------------------------

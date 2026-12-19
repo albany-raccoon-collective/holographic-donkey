@@ -1685,7 +1685,13 @@ incus() {
   "info "*) [[ -d $I/$2 ]] ;;
   "project get") sed -n "s/^$4=//p" "$P" ;;
   "project set") sed -i "/^\${4%%=*}=/d" "$P" && echo "$4" >>"$P" ;;
-  "config get") case $4 in volatile.eth0.hwaddr) v "$3" mac ;; boot.autostart) v "$3" autostart ;; *) v "$3" "$4" ;; esac ;;
+  "config get")
+    case $4 in
+    volatile.eth0.hwaddr) v "$3" mac ;;
+    boot.autostart) v "$3" autostart ;;
+    image.release) if [[ $(v "$3" image) == *26.04 ]]; then echo resolute; else echo noble; fi ;;
+    *) v "$3" "$4" ;;
+    esac ;;
   "config set")
     case $4 in
     volatile.eth0.hwaddr=*)
@@ -1816,6 +1822,16 @@ test.each([
     null,
   ],
   ["undo after an upgrade", "upgrade_control; upgrade_undo", ":", 0],
+  // A dropped SSH session can send SIGHUP again, here at the start of the
+  // rollback.
+  [
+    "a second SIGHUP during the rollback",
+    `eval "$(declare -f upgrade_back | sed '1s/upgrade_back/upgrade_back_real/')"
+     upgrade_back() { kill -HUP $$; sleep 0.2; upgrade_back_real; }
+     upgrade_control`,
+    "kill -HUP $$; sleep 0.2",
+    null,
+  ],
   // A kill of the rollback after the rename, before the MAC address and the
   // address: hd-control-old is gone, and undo finishes the steps.
   [
@@ -1859,3 +1875,16 @@ test.each(["cmd_install", "cmd_uninstall"])(
     expect(inst("hd-control-old", "state")).toBe("STOPPED");
   },
 );
+
+test("after a finish that a kill stopped after the delete, undo changes nothing, and finish removes the old record", () => {
+  expect(upgrade("upgrade_control").code).toBe(0);
+  const r = upgrade(`incus --project hd delete --force hd-control-old
+upgrade_undo`);
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("nothing to go back to");
+  expect(inst("hd-control", "image")).toBe("images:ubuntu/26.04");
+  expect(inst("hd-control", "ip")).toBe("10.77.0.10");
+  expect(upgrade("upgrade_finish").code).toBe(1);
+  expect(upgradeState()).not.toContain("OLD_CONTROL_MAC");
+  expect(upgradeState()).not.toContain("hd-control-old");
+});

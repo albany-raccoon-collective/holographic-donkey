@@ -33,6 +33,13 @@ export const ProjectSchema = z.strictObject({
   baseBranch: z.string().min(1),
   huskSize: HuskSizeSchema,
   githubIdentity: GithubIdentityKindSchema,
+  /**
+   * Nested Incus (#417), off by default. When true, `build-template` installs
+   * Incus from Zabbly in the template, so the project's husks can launch VMs
+   * inside the husk. The test VMs use the husk's own size. `husk-base` does
+   * not change.
+   */
+  nestedIncus: z.boolean(),
 });
 export type Project = z.infer<typeof ProjectSchema>;
 

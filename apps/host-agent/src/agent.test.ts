@@ -82,6 +82,7 @@ const project = {
   baseBranch: "main",
   huskSize: { cpus: 2, memoryMiB: 2048, diskGiB: 10 },
   githubIdentity: "creator" as const,
+  nestedIncus: false,
 };
 const spawn: Job = {
   kind: "spawn",

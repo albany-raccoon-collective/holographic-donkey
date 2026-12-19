@@ -2361,12 +2361,23 @@ describe("husk git tokens (#43)", () => {
       state: "paused",
       at: new Date(h.clock.t).toISOString(),
     });
+    // GitHub must answer after the pause is in the database. Else the
+    // token is saved first, then revoked by the pause (#412).
+    await until(
+      async () =>
+        (
+          await h.db.query<{ state: string }>(
+            "SELECT state FROM husks WHERE id = $1",
+            [huskId],
+          )
+        )[0]?.state === "paused",
+    );
     release();
-    expect(await reply).toMatchObject({
+    const [answer] = await Promise.all([reply, paused]);
+    expect(answer).toMatchObject({
       ok: false,
       error: { code: "no-active-turn" },
     });
-    await paused;
     const minted = gitScoped().at(-1)?.token as string;
     expectRevoked(minted);
     expect(await storedTokens()).toEqual([]);

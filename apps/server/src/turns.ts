@@ -1287,6 +1287,8 @@ export class Turns {
       baseBranch: thread.base_branch as string,
       huskSize: size,
       githubIdentity: thread.github_identity as Project["githubIdentity"],
+      // No database column yet (#422).
+      nestedIncus: false,
     };
     const choice = await this.deps.templates.choose(project.id, hostId);
     if (choice === "wait") return { waiting: "template" };

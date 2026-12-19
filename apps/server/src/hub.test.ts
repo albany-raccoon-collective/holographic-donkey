@@ -126,6 +126,7 @@ const project = {
   baseBranch: "main",
   huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
   githubIdentity: "creator" as const,
+  nestedIncus: false,
 };
 const spawn = (huskId: string) => ({
   kind: "spawn" as const,

@@ -50,8 +50,8 @@ const MINUTE_MS = 60 * 1000;
 /** The delete warning shows in the last 3 days before the husk is deleted. */
 const DELETE_WARNING_MS = 3 * DAY_MS;
 
-/** What the thread header says about the husk. */
-function huskLabel(husk: Husk | null, preparing: boolean): string {
+/** What the thread header and the sidebar say about the husk. */
+export function huskLabel(husk: Husk | null, preparing: boolean): string {
   if (preparing) return "Preparing the project";
   return husk ? (huskLabels[husk.state] ?? husk.state) : "No husk yet";
 }
@@ -82,20 +82,16 @@ function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
   }
 }
 
-export function ThreadListPage({ me }: { me: User }) {
+/** The start page, `/`: a short empty state and the form for a new thread. */
+export function NewThreadPage() {
   const data = useLoad(
-    () =>
-      Promise.all([
-        api.get<{ threads: Thread[] }>("/api/threads"),
-        api.get<{ projects: Project[] }>("/api/projects"),
-      ]),
+    () => api.get<{ projects: Project[] }>("/api/projects"),
     [],
   );
   const [projectId, setProjectId] = useState("");
   const [title, setTitle] = useState("");
   const action = useAction();
-  const threads = data.data?.[0].threads ?? [];
-  const projects = data.data?.[1].projects ?? [];
+  const projects = data.data?.projects ?? [];
 
   const create = (event: FormEvent) => {
     event.preventDefault();
@@ -110,7 +106,10 @@ export function ThreadListPage({ me }: { me: User }) {
 
   return (
     <>
-      <h1>Threads</h1>
+      <h1>New thread</h1>
+      <p className="muted">
+        Open a thread from the list, or start a new one here.
+      </p>
       <section className="panel">
         {data.data && projects.length === 0 ? (
           <p className="muted">
@@ -147,38 +146,6 @@ export function ThreadListPage({ me }: { me: User }) {
         <ErrorText error={action.error} />
       </section>
       <ErrorText error={data.error} />
-      <ul className="thread-list">
-        {threads.map((thread) => {
-          const others = thread.members.filter((m) => m.id !== me.id);
-          return (
-            <li key={thread.id}>
-              <Link
-                to={`/threads/${encodeURIComponent(thread.id)}`}
-                className="thread-row panel"
-              >
-                <div className="row">
-                  <strong className="grow">{thread.title}</strong>
-                  {thread.activeTurnId && (
-                    <span className="badge running">Running</span>
-                  )}
-                  {others.length > 0 && (
-                    <span className="badge shared">Shared</span>
-                  )}
-                </div>
-                <div className="muted">
-                  {thread.repo} ·{" "}
-                  {thread.husk ? huskLabels[thread.husk.state] : "No husk yet"}{" "}
-                  · {thread.members.map((m) => m.displayName).join(", ")} ·
-                  updated {formatTime(thread.updatedAt)}
-                </div>
-              </Link>
-            </li>
-          );
-        })}
-      </ul>
-      {data.data && threads.length === 0 && (
-        <p className="muted">No threads yet.</p>
-      )}
     </>
   );
 }
@@ -187,10 +154,13 @@ export function ThreadPage({
   threadId,
   me,
   onSessionEnded,
+  onChanged,
 }: {
   threadId: string;
   me: User;
   onSessionEnded: () => void;
+  /** Runs when the thread's title, turn, or husk state changes. */
+  onChanged?: () => void;
 }) {
   const loaded = useLoad(
     () =>
@@ -214,6 +184,7 @@ export function ThreadPage({
       initialTurns={loaded.data[1].turns}
       me={me}
       onSessionEnded={onSessionEnded}
+      onChanged={onChanged}
     />
   );
 }
@@ -223,11 +194,13 @@ export function ThreadView({
   initialTurns,
   me,
   onSessionEnded,
+  onChanged,
 }: {
   thread: Thread;
   initialTurns: ApiTurn[];
   me: User;
   onSessionEnded: () => void;
+  onChanged?: () => void;
 }) {
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
@@ -276,6 +249,20 @@ export function ThreadView({
       .then((reply) => setReloadedTurns(reply.turns))
       .catch(() => {});
   }, [unknownTurns, loadedThread.id]);
+
+  // The sidebar shows the title, the active turn, and the husk state, so it
+  // loads the threads again when one of them changes.
+  const sidebarKey = JSON.stringify([
+    thread.title,
+    thread.activeTurnId,
+    thread.husk?.state,
+  ]);
+  const shownKey = useRef(sidebarKey);
+  useEffect(() => {
+    if (sidebarKey === shownKey.current) return;
+    shownKey.current = sidebarKey;
+    onChanged?.();
+  }, [sidebarKey, onChanged]);
 
   const names = new Map(thread.members.map((m) => [m.id, m.displayName]));
   const userName = (id: string) =>

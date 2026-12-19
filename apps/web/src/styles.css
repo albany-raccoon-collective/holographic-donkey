@@ -213,28 +213,195 @@ a {
   margin: 0 0 16px;
 }
 
-/* App shell */
+/* App shell: the sidebar on the left, the page on the right (#451) */
 
-.nav {
+.shell {
+  display: flex;
+  min-height: 100dvh;
+}
+
+/* The basis lets the page grow to its max-width; auto margins center it. */
+.shell > .page {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  flex: 0 0 272px;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+}
+
+.sidebar-head {
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 10px 20px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 12px 10px 16px;
 }
 
-.nav a {
-  color: var(--muted);
+.sidebar a {
+  color: inherit;
   text-decoration: none;
-  padding: 4px 2px;
+  border-radius: 6px;
 }
 
-.nav a.current {
-  color: var(--text);
+.sidebar-new {
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+/* Only the thread groups scroll, so the pages at the bottom stay in view. */
+.sidebar-threads {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 8px 12px;
+}
+
+.sidebar ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sidebar-label {
+  margin: 12px 8px 4px;
+  font-size: 12px;
   font-weight: 600;
-  border-bottom: 2px solid var(--accent);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.sidebar-thread {
+  display: block;
+  padding: 6px 8px;
+}
+
+.sidebar-thread-title {
+  display: flex;
+  align-items: center;
+}
+
+/* A long title or repo gets an ellipsis. The husk state stays whole. */
+.sidebar-title,
+.sidebar-repo {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-title {
+  font-weight: 500;
+}
+
+.current .sidebar-title {
+  font-weight: 600;
+}
+
+.sidebar-meta {
+  display: flex;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sidebar-empty {
+  margin: 12px 8px;
+}
+
+.sidebar-foot {
+  border-top: 1px solid var(--border);
+  padding: 4px 8px 8px;
+}
+
+.sidebar-foot a {
+  display: block;
+  padding: 3px 8px;
+}
+
+.sidebar a:hover {
+  background: var(--bg);
+}
+
+.sidebar a.current {
+  background: #edf2ff;
+}
+
+.sidebar-foot a.current {
+  font-weight: 600;
+}
+
+.sidebar-user {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 0;
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.topbar,
+.sidebar-backdrop {
+  display: none;
+}
+
+/* At phone width, the sidebar opens over the page from the menu button. */
+@media (max-width: 720px) {
+  .shell {
+    flex-direction: column;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sidebar {
+    position: fixed;
+    left: 0;
+    z-index: 30;
+    width: min(320px, 85vw);
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition:
+      transform 0.15s,
+      visibility 0.15s;
+  }
+
+  .menu-open .sidebar {
+    visibility: visible;
+    transform: none;
+    box-shadow: 0 0 24px rgb(0 0 0 / 20%);
+  }
+
+  /* Three classes, so the dim color beats `button:hover`. */
+  .shell.menu-open .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: rgb(0 0 0 / 30%);
+  }
 }
 
 .brand {
@@ -630,38 +797,14 @@ tr.total td {
 
 /* Threads */
 
-.thread-list {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-
-.thread-row {
-  display: block;
-  color: inherit;
-  text-decoration: none;
-  margin-bottom: 10px;
-}
-
-.thread-row:hover {
-  border-color: #bac8ff;
-}
-
-.thread-row .muted {
-  font-size: 13px;
-  margin-top: 4px;
-}
-
 .thread-head h1 {
   margin-bottom: 2px;
 }
 
 /* The thread page fills the window and does not scroll. Only the part between
    the tabs and the composer scrolls (#450). */
-#root:has(.thread-page) {
+.shell:has(.thread-page) {
   height: 100dvh;
-  display: flex;
-  flex-direction: column;
 }
 
 .page:has(> .thread-page) {

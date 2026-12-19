@@ -18,7 +18,7 @@ import {
   step,
   typeInto,
 } from "../test-dom.tsx";
-import { ThreadListPage, ThreadView } from "./threads.tsx";
+import { ThreadView } from "./threads.tsx";
 
 setupDom();
 
@@ -123,6 +123,7 @@ async function openThread(
   turns: ApiTurn[] = [],
   me: User = alice,
   portals: Portal[] = [],
+  onChanged?: () => void,
 ) {
   net.answer(`GET /api/threads/${t.id}/portals`, {
     status: 200,
@@ -134,6 +135,7 @@ async function openThread(
       initialTurns={turns}
       me={me}
       onSessionEnded={() => sessionEnded++}
+      onChanged={onChanged}
     />,
   );
   const socket = FakeSocket.all.at(-1);
@@ -263,36 +265,6 @@ describe("hostile user content", () => {
     );
     expectNoInjectedMarkup(page);
     expect(page.querySelectorAll("[aria-label=Services] a")).toHaveLength(0);
-  });
-
-  test("renders as text on the thread list", async () => {
-    net.answer("GET /api/threads", {
-      status: 200,
-      body: { threads: [thread({ activeTurnId: "t" })] },
-    });
-    net.answer("GET /api/projects", {
-      status: 200,
-      body: {
-        projects: [
-          {
-            id: "proj-1",
-            repo: hostile("repo"),
-            baseBranch: "main",
-            huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
-            githubIdentity: "creator",
-            ownerUserId: alice.id,
-            createdAt: "2026-12-10T00:00:00Z",
-          },
-        ],
-      },
-    });
-    const page = await render(<ThreadListPage me={alice} />);
-    await settle();
-    const text = page.textContent ?? "";
-    expect(text).toContain(hostile("thread title"));
-    expect(text).toContain(hostile("display name"));
-    expect(text).toContain(hostile("repo"));
-    expectNoInjectedMarkup(page);
   });
 });
 
@@ -467,6 +439,33 @@ describe("thread stream", () => {
     );
     await step(() => socket.send(husk("running")));
     expect(note()).toBeUndefined();
+  });
+
+  test("tells the sidebar when the title, the active turn, or the husk state changes", async () => {
+    let changed = 0;
+    const { socket } = await openThread(
+      thread(),
+      [],
+      alice,
+      [],
+      () => changed++,
+    );
+    const send = (change: Partial<Thread>) =>
+      step(() => socket.send({ type: "thread", thread: thread(change) }));
+    // A frame that changes nothing the sidebar shows does not reload it.
+    await send({ updatedAt: "2026-12-11T00:00:00Z" });
+    expect(changed).toBe(0);
+    await send({ activeTurnId: "turn-1" });
+    expect(changed).toBe(1);
+    await send({ activeTurnId: null });
+    expect(changed).toBe(2);
+    await send({ title: "New title" });
+    expect(changed).toBe(3);
+    await send({
+      title: "New title",
+      husk: { ...thread().husk, state: "paused" } as Thread["husk"],
+    });
+    expect(changed).toBe(4);
   });
 
   test("skips a malformed thread frame instead of crashing", async () => {

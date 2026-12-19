@@ -25,11 +25,20 @@
 }
 
 /* The Terminal tab hides the conversation, the composer, and the panels. */
-.thread-page.show-terminal > :not(.thread-head, .thread-tabs, .terminal-tab) {
+.thread-page.show-terminal > .composer,
+.thread-page.show-terminal .thread-scroll > :not(.terminal-tab) {
   display: none;
 }
 
+/* The Terminal tab fills the scroll part. */
+.thread-page.show-terminal .thread-scroll {
+  display: flex;
+  flex-direction: column;
+}
+
 .terminal-tab {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -48,7 +57,7 @@
 }
 
 .terminal-host {
-  height: 65vh;
+  flex: 1;
   min-height: 320px;
   padding: 6px;
   background: #1d2329;

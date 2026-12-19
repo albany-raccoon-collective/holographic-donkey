@@ -232,7 +232,7 @@ export function ThreadView({
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
   const [terminalShown, setTerminalShown] = useState(false);
-  const { following, jumpToLatest } = useFollowLatest(terminalShown);
+  const { following, jumpToLatest, scrollRef } = useFollowLatest(terminalShown);
   const [deleteShown, setDeleteShown] = useState(false);
   // A thread loaded again after Start fresh. `streamThreadBefore` is the
   // stream's thread at the reload, so a later `thread` frame wins.
@@ -358,84 +358,88 @@ export function ThreadView({
           Terminal
         </button>
       </div>
-      {terminalShown && <TerminalTab threadId={thread.id} />}
-      <SharePanel thread={thread} me={me} />
-      <PortalsPanel
-        threadId={thread.id}
-        members={thread.members}
-        me={me}
-        services={stream.services}
-      />
-      <ServicesPanel
-        report={stream.services}
-        huskRunning={husk?.state === "running"}
-      />
-      {stream.closedReason && (
-        <p className="error" role="alert">
-          {stream.closedReason}
-        </p>
-      )}
-      <ThreadTimeline
-        timeline={stream.timeline}
-        userName={userName}
-        billed={(turnId) => turns[turnId]?.usage}
-        sender={(turnId) => turns[turnId]?.senderUserId}
-        notices={thread.notices.map((notice) =>
-          notice.kind === "secrets-too-large" && thread.creatorUserId === me.id
-            ? { ...notice, message: SECRETS_TOO_LARGE_FOR_CREATOR }
-            : notice,
+      {/* Only this part scrolls (#450). */}
+      <div className="thread-scroll" ref={scrollRef}>
+        {terminalShown && <TerminalTab threadId={thread.id} />}
+        <SharePanel thread={thread} me={me} />
+        <PortalsPanel
+          threadId={thread.id}
+          members={thread.members}
+          me={me}
+          services={stream.services}
+        />
+        <ServicesPanel
+          report={stream.services}
+          huskRunning={husk?.state === "running"}
+        />
+        {stream.closedReason && (
+          <p className="error" role="alert">
+            {stream.closedReason}
+          </p>
         )}
-        createdAt={(turnId) => turns[turnId]?.createdAt}
-        model={(turnId) => turns[turnId]?.model}
-        messageText={(turnId) => turns[turnId]?.text}
-      />
-      {waiting.map((turn) => (
-        <article
-          key={turn.id}
-          className={`turn turn-${turn.status}`}
-          data-turn-id={turn.id}
-        >
-          <header className="turn-header">
-            <span className="turn-sender">{userName(turn.senderUserId)}</span>
-            <span className="turn-model muted small">
-              {modelLabel(turn.model)}
-            </span>
-            <span
-              className={`turn-status status-${turn.status}${turn.waiting ? " waiting" : ""}`}
-            >
-              {turn.status === "queued"
-                ? turn.waiting
-                  ? "Waiting"
-                  : "Queued"
-                : "Cancelled"}
-            </span>
-            {turn.status === "queued" && (
-              <button
-                type="button"
-                className="small"
-                disabled={action.busy}
-                onClick={() => action.run(() => cancel(thread.id, turn.id))}
-              >
-                Cancel
-              </button>
-            )}
-          </header>
-          <p className="item-prompt">{turn.text}</p>
-          {turn.status === "queued" && turn.waiting && (
-            <p className="turn-wait small">
-              {waitText(
-                turn,
-                turn.senderUserId === me.id,
-                names.get(turn.senderUserId) ?? "The sender",
-              )}
-            </p>
+        <ThreadTimeline
+          timeline={stream.timeline}
+          userName={userName}
+          billed={(turnId) => turns[turnId]?.usage}
+          sender={(turnId) => turns[turnId]?.senderUserId}
+          notices={thread.notices.map((notice) =>
+            notice.kind === "secrets-too-large" &&
+            thread.creatorUserId === me.id
+              ? { ...notice, message: SECRETS_TOO_LARGE_FOR_CREATOR }
+              : notice,
           )}
-        </article>
-      ))}
-      {stream.timeline.turns.length === 0 && waiting.length === 0 && (
-        <p className="muted">No messages yet. Send the first one below.</p>
-      )}
-      <ErrorText error={action.error} />
+          createdAt={(turnId) => turns[turnId]?.createdAt}
+          model={(turnId) => turns[turnId]?.model}
+          messageText={(turnId) => turns[turnId]?.text}
+        />
+        {waiting.map((turn) => (
+          <article
+            key={turn.id}
+            className={`turn turn-${turn.status}`}
+            data-turn-id={turn.id}
+          >
+            <header className="turn-header">
+              <span className="turn-sender">{userName(turn.senderUserId)}</span>
+              <span className="turn-model muted small">
+                {modelLabel(turn.model)}
+              </span>
+              <span
+                className={`turn-status status-${turn.status}${turn.waiting ? " waiting" : ""}`}
+              >
+                {turn.status === "queued"
+                  ? turn.waiting
+                    ? "Waiting"
+                    : "Queued"
+                  : "Cancelled"}
+              </span>
+              {turn.status === "queued" && (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={action.busy}
+                  onClick={() => action.run(() => cancel(thread.id, turn.id))}
+                >
+                  Cancel
+                </button>
+              )}
+            </header>
+            <p className="item-prompt">{turn.text}</p>
+            {turn.status === "queued" && turn.waiting && (
+              <p className="turn-wait small">
+                {waitText(
+                  turn,
+                  turn.senderUserId === me.id,
+                  names.get(turn.senderUserId) ?? "The sender",
+                )}
+              </p>
+            )}
+          </article>
+        ))}
+        {stream.timeline.turns.length === 0 && waiting.length === 0 && (
+          <p className="muted">No messages yet. Send the first one below.</p>
+        )}
+        <ErrorText error={action.error} />
+      </div>
       <div className="composer">
         {!following && (
           <button

@@ -46,7 +46,7 @@ const QUOTA_ERROR = /Reached maximum aggregate value/;
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
 const BOOT_TIMEOUT_MS = 120_000;
-/** How long spawn and wake wait for DNS in the guest, as `husk/build-base.sh` does (#445). */
+/** How long spawn, wake, and a build start wait for DNS in the guest, as `husk/build-base.sh` does (#445, #453). */
 const DNS_TIMEOUT_MS = 120_000;
 const DNS_INTERVAL_MS = 1_000;
 /** A host that every husk resolves: the clone of a project goes there. */
@@ -108,7 +108,7 @@ export interface IncusDriverOptions {
   base?: string;
   /** Where the driver logs. Default `console.error`. */
   log?: (message: string) => void;
-  /** How long spawn and wake wait for DNS in the guest. Default 120 s. Tests shorten it. */
+  /** How long spawn, wake, and a build start wait for DNS in the guest. Default 120 s. Tests shorten it. */
   dnsTimeoutMs?: number;
   /** The pause between two DNS checks. Default 1 s. Tests shorten it. */
   dnsIntervalMs?: number;
@@ -504,6 +504,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     await this.copy(this.base, name, size, `${BUILD_ID_KEY}=${buildId}`);
     await this.run(["start", "--", name]);
     await this.waitForAgent(name);
+    await this.waitForDns(name);
     return uuid;
   }
 
@@ -679,7 +680,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
 
   /**
    * The agent answers before the guest's network works, and a clone that
-   * starts then fails with "Could not resolve host" (#445). Wait until
+   * starts then fails with "Could not resolve host" (#445). A build VM has
+   * the same gap before its template clone (#453). Wait until
    * `getent hosts` resolves, once a second, as `husk/build-base.sh` does.
    */
   private async waitForDns(name: string): Promise<void> {

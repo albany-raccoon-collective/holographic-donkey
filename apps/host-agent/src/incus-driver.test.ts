@@ -567,6 +567,7 @@ printf '%s\\n' "$*" >> '${log}'
 case "$*" in
   *"/1.0/instances/${vmName("husk-1")}"*) echo '{"name":"${vmName("husk-1")}","status":"Stopped","config":{}}' ;;
   *"/instances/tpl-a"*) echo '{"name":"tpl-a","config":{}}' ;;
+  *"/instances/base"*) echo '{"name":"base","config":{"volatile.uuid":"uuid-new"}}' ;;
   *" getent hosts "*)
     echo x >> '${tries}'
     [ "$(wc -l < '${tries}')" -gt ${blind} ] || { echo 'no DNS' >&2; exit 2; }
@@ -578,17 +579,19 @@ esac
   return path;
 }
 
-for (const action of ["spawn", "wake"] as const) {
-  const run = (driver: IncusDriver) =>
-    action === "spawn"
-      ? driver.spawn("husk-1", "tpl-a", size)
-      : driver.wake("husk-1");
+for (const action of ["spawn", "wake", "build"] as const) {
+  const run = async (driver: IncusDriver) => {
+    if (action === "spawn") await driver.spawn("husk-1", "tpl-a", size);
+    else if (action === "wake") await driver.wake("husk-1");
+    else await driver.startBuild("build-1", size);
+  };
 
   test(`a ${action} whose guest has no DNS for its first tries waits for DNS`, async () => {
     const incus = dnsStub(`${action}-late`, 3);
     const driver = new IncusDriver({
       project: "p",
       incus,
+      base: "base",
       dnsIntervalMs: 10,
     });
     writeFileSync(log, "");
@@ -610,6 +613,7 @@ for (const action of ["spawn", "wake"] as const) {
     const driver = new IncusDriver({
       project: "p",
       incus,
+      base: "base",
       dnsTimeoutMs: 300,
       dnsIntervalMs: 20,
     });
@@ -619,7 +623,9 @@ for (const action of ["spawn", "wake"] as const) {
     expect(error).toBeInstanceOf(JobFailure);
     expect(error.code).toBe("timeout");
     expect(error.message).toContain("no DNS in the husk");
-    expect(error.message).toContain(vmName("husk-1"));
+    expect(error.message).toContain(
+      vmName(action === "build" ? "build-1" : "husk-1"),
+    );
     expect(Date.now() - started).toBeGreaterThanOrEqual(300);
     expect(Date.now() - started).toBeLessThan(5000);
   });

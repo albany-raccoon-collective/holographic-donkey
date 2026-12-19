@@ -36,10 +36,12 @@ Incus counts stopped VMs in the limits of a project, so the limits plan for thes
 | Each project template, stopped and shrunk | 1 | 256 MiB | 1 | 10 GiB |
 | Each running husk | 2 | 4 GiB | 1 | 20 GiB |
 | Each stopped husk, shrunk | 1 | 256 MiB | 1 | 20 GiB |
+| Each paused husk (`--paused-husks`, default 0) | 2 | 4 GiB | 1 | 20 GiB |
 | One template build | 2 | 4 GiB | 1 | 10 GiB |
 
 The default limits fit as many running husks as the free memory of the machine holds, with one template build, and as many stopped husks as running husks.
-`install` stops if the limits do not fit `husk-base`, the project templates, one running husk, and one template build.
+Each paused husk takes 1 GiB of real memory from the running husks; see [Paused husks](#paused-husks).
+`install` stops if the limits do not fit `husk-base`, the project templates, the running husks (one if the count is not known), the paused husks, and one template build.
 On a new run, `install` keeps the limits and the project count of the earlier run.
 A flag changes them, and `install` says what changed.
 It needs 10 to 20 minutes, most of it for the husk template.
@@ -66,6 +68,7 @@ Each step first checks the current state, and makes no change if the state is al
    It makes the credential key and runs `migrate`.
 7. In `hd-host`: the host agent, with a restricted Incus certificate that works only in the project `husks`, and a host token from the control plane.
    It sets `HD_BASE_VM` in `host-agent.env` to the value of `HD_HUSK_TEMPLATE`, so template builds copy the VM that `build-husk-base.sh` builds; `update` and auto-update do this too.
+   It writes the planned running count as `HD_RUNNING_HUSKS` in `host-agent.env`, if the count is known; see [Paused husks](#paused-husks).
 8. On the machine: a nightly database backup, an mDNS name for the web UI if the name ends in `.local`, and in mDNS portal mode `hd-portal-mdns.service`, which announces the portal names.
 9. Builds the husk template `husk-base` in `husks` with [`husk/build-base.sh`](../husk/build-base.sh).
    It builds it again if the portal domain changed since the last build.
@@ -171,6 +174,28 @@ Without the flag, the value stays.
   To fix it, raise the limit.
 
 [apps/host-agent/README.md](../apps/host-agent/README.md#stop-backup-restore-and-resume) says what a backup holds, and what the host agent drops first.
+
+### Paused husks
+
+> [!WARNING]
+> Do not set a paused count above 0 until [#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408) is merged and deployed.
+> Until then, nothing stops many paused husks from waking at the same time, and the host can run out of memory.
+
+A paused husk keeps its processes and resumes in about 0.05 s, but Incus counts its full 4 GiB in the limit ([#199](https://github.com/albany-raccoon-collective/holographic-donkey/issues/199)).
+With dropped caches, it holds at most about 660 MiB of real memory ([#202](https://github.com/albany-raccoon-collective/holographic-donkey/issues/202)), so the plan counts 1 GiB for each.
+Give `install` or `add-host` the flag `--paused-husks <n>` to plan room for `<n>` paused husks.
+The default is 0, and a new run keeps the count of the earlier run.
+
+- Each paused husk adds 2 CPU, 4 GiB, 1 instance, and 20 GiB to the limits of `husks`, so the memory limit goes above the real memory.
+- Each paused husk takes 1 GiB of real memory, so the default plan has fewer running husks, and the same number of stopped husks.
+- `--running-husks <n>` sets the number of husks that run at the same time.
+  Without it, the default plan takes the count from the free memory.
+  With `--paused-husks` above 0 and the `--husk-*` limits, `install` needs it, because it cannot find the count from the limits.
+
+The planned running count goes to `/etc/holographic-donkey/host-agent.env` in `hd-host`, as `HD_RUNNING_HUSKS=<n>`: one line, a whole number from 1 to 999999.
+`install` writes it if the count is known, and restarts `hd-host-agent` if the value changed.
+If the count is not known, as for an install from before this setting with `--husk-*` limits, the line stays as it is, and a missing line means no count.
+The host agent allows no more awake husks than this count ([#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408)).
 
 ## Auto-update
 
@@ -532,6 +557,14 @@ The limits fit these VMs at the same time: the stopped `husk-base`, two project 
 The running husks and the build use at most 12 GiB of real memory.
 The stopped VMs count 3 GiB in the limit, but use no real memory.
 An install from before these limits (8 CPU, 12 GiB, 4 instances, 70 GiB) does not fit two templates, so run this `install` command again to raise them.
+
+After [#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408) is deployed, and not before, chocolate can plan [paused husks](#paused-husks).
+With 4 paused husks, only 1 husk runs at a time, and the running husk, the paused husks, and a build still use at most 12 GiB of real memory:
+
+```sh
+sudo ~/holographic-donkey/deploy/hd-setup install --paused-husks 4 --running-husks 1 \
+  --husk-cpu 18 --husk-memory 27GiB --husk-instances 11 --husk-disk 180GiB
+```
 
 Make one change by hand, because `ci-vms` is not part of Holographic Donkey.
 Lower its memory, so a CI job and the husks fit at the same time, and record it with its undo step in `/home/cece/incus-setup/UNDO.md`:

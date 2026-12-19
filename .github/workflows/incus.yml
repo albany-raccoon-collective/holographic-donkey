@@ -13,6 +13,9 @@ name: Incus
 # `.agents/setup` is the one path that only `test-incus` needs. The
 # build-template test runs it, and husk-base does not. So it is in the trigger
 # paths and not in `auto_rebuild_paths`.
+# `deploy/lib.sh` is a second such path. The host agent runs its `add_zabbly_repo`
+# in nested Incus template builds, and husk-base does not use it. So it is in
+# the trigger paths and not in `auto_rebuild_paths`.
 on:
   pull_request:
     paths:
@@ -22,6 +25,7 @@ on:
       - packages/protocol/**
       - bun.lock
       - .agents/setup
+      - deploy/lib.sh
       - .github/workflows/incus.yml
   push:
     branches: [main]
@@ -32,6 +36,7 @@ on:
       - packages/protocol/**
       - bun.lock
       - .agents/setup
+      - deploy/lib.sh
       - .github/workflows/incus.yml
 
 permissions:

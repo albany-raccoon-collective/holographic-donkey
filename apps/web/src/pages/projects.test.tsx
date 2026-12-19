@@ -125,6 +125,8 @@ describe("githubAppSetupPrompt", () => {
       "Homepage URL: https://hd.example.lan\n",
       "Callback URL: https://hd.example.lan/api/github/callback\n",
       "The server has no webhook URL.",
+      'select "Any account"',
+      "Expire user authorization tokens: on or off.",
       "Contents: Read and write.",
       "Issues: Read and write.",
       "Issues: Read and write lets husks use gh for issues and comments.",

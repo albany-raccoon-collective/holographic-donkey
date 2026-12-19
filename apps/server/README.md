@@ -120,6 +120,41 @@ If the app has no Administration read (403), or one of these reads fails, the an
 The web UI then says that classic protection and bypass lists could not be checked, and never says "not protected".
 If the rulesets read fails, the answer is `unknown`, never "unprotected", and the server logs `branch rules not read`.
 
+## GitHub App
+
+Register the app on GitHub under Settings, Developer settings, GitHub Apps, with these settings.
+The setup prompt in Settings › GitHub (`githubAppSetupPrompt` in `apps/web/src/pages/projects.tsx`) gives the same settings, so change both together.
+
+- Homepage URL: the web origin (`WEB_ORIGIN`).
+- Callback URL: `<WEB_ORIGIN>/api/github/callback`.
+- Webhook: clear "Active", so the app has no webhook URL.
+  The server has no webhook route, and GitHub cannot reach a server on the LAN (PLAN.md), so the server polls GitHub.
+- Where can this GitHub App be installed: select "Any account".
+  GitHub makes a new app "Only on this account", and then a user cannot add repos from a personal account or from another organization.
+  Anyone can see and install an app on "Any account".
+  The server can mint a token for each installation, so an install by a person that you do not know gives the server access to that person's repos.
+- Expire user authorization tokens: on or off.
+  The server accepts both. It refreshes a user token only when GitHub gives it an expiry.
+- Account permissions: none.
+  The calls for the signed-in user (`/user`, `/user/installations`, and `/user/installations/{id}/repositories`) need no permission.
+- Also make a client secret and a private key. Set their variables in `server.env` (see Settings):
+  - `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, and `GITHUB_APP_CLIENT_ID`: from the app's page.
+  - `GITHUB_APP_CLIENT_SECRET`: the client secret.
+  - `GITHUB_APP_PRIVATE_KEY_FILE`: the path of the private key `.pem` file.
+
+Repository permissions, each with the code that needs it (`repoPermissions` and `branchRules` in `src/github.ts`):
+
+| Permission | Access | Why |
+| --- | --- | --- |
+| Contents | Read and write | Write is for `git push` from husks. Read is for `git clone` and `git fetch`, for the `gh` token, and for the base branch poll (`GET /repos/{repo}/commits/{branch}`, in Setup templates). |
+| Issues | Read and write | The `gh` token (#264) reads and writes issues and comments. |
+| Pull requests | Read and write | Husks push pull request branches, and the `gh` token opens and changes pull requests. |
+| Administration | Read | The server reads classic branch protection and ruleset bypass lists (#295). No husk token gets it, and the app cannot change a setting with it. |
+| Metadata | Read | GitHub adds it to every app. |
+
+The app has no permission for CI results, because no code reads them yet (PLAN.md says the server will poll them).
+The issue that adds CI polling must add Checks read or Commit statuses read, and update this section, `deploy/README.md`, and the setup prompt.
+
 ## Setup templates
 
 `templates.ts` keeps one setup template for each project on each host (#81 part E).

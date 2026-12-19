@@ -2221,6 +2221,7 @@ test.skipIf(!enabled)(
           baseBranch: "main",
           huskSize,
           githubIdentity: "creator",
+          nestedIncus: false,
         },
         template,
         size: huskSize,

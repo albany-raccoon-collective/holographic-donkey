@@ -48,7 +48,7 @@ If you change SQL, locks, or timing in `apps/server`, also run its tests on Post
 ```
 
 A new orb runs `.agents/setup`, which installs Bun, the dependencies, and Postgres 18 (from the PGDG apt source), and on `chocolate-incus` orbs adds `INCUS_CONF` to `~/.bashrc`. Elsewhere, run `bun install` first.
-If apt has no `postgresql-18` package, as in husks, setup prints a warning and skips it. The Postgres test command above then does not work.
+If apt has no `postgresql-18` package, as on Ubuntu 24.04, setup prints a warning and skips it. The Postgres test command above then does not work.
 
 ## Incus in orbs
 

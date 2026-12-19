@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the base husk VM: Ubuntu 24.04 with git, the GitHub CLI (gh), Node 22,
+# Builds the base husk VM: Ubuntu 26.04 with git, the GitHub CLI (gh), Node 22,
 # tmux, and Claude Code 2.1.337, then stops it. A stopped VM is a template: the host agent copies it
 # for each new husk, and `build-template` copies it to build a setup snapshot.
 #
@@ -35,7 +35,7 @@
 set -euo pipefail
 
 name=${1:-husk-base}
-image=${IMAGE:-images:ubuntu/24.04}
+image=${IMAGE:-images:ubuntu/26.04}
 root=$(cd "$(dirname "$0")/.." && pwd)
 project=()
 if [ -n "${INCUS_PROJECT:-}" ]; then project=(--project "$INCUS_PROJECT"); fi

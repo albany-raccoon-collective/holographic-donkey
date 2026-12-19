@@ -6,10 +6,10 @@ Owned by the **host** track (`track:host`), except the `apiKeyHelper` script, wh
 
 | File | Does |
 | --- | --- |
-| `build-base.sh` | Builds the stopped base VM: Ubuntu 24.04, git, the GitHub CLI `gh` from its official apt repository (#264), Node 22, tmux, Claude Code 2.1.337, the `husk` and `hd-runner` users, util-linux for setpriv, the agent runner with its socket and service units, and the terminal unit with its tmux configuration |
+| `build-base.sh` | Builds the stopped base VM: Ubuntu 26.04, git, the GitHub CLI `gh` from its official apt repository (#264), Node 22, tmux, Claude Code 2.1.337, the `husk` and `hd-runner` users, util-linux for setpriv, the agent runner with its socket and service units, and the terminal unit with its tmux configuration |
 | `install-incus.sh` | Installs Incus from Zabbly stable in the build VM of a project with nested Incus on (#417). The host agent runs it as root after `deploy/lib.sh`, whose `add_zabbly_repo` checks the Zabbly key. It runs `incus admin init --minimal` and puts a drop-in on `incus-user.socket` with `SocketGroup=husk`, so `husk` uses its restricted project `user-1500` and never the admin socket. `build-base.sh` does not run it. |
 | `hd-terminal.service` | The husk's shared terminal: one tmux server, `tmux -L hd-terminal -D`, as `husk` with `HOME=/home/husk`. After the start it makes the session `main` with its first window in `/workspace/repo`. The server and its shells stay in this unit's cgroup, so a turn's `cgroup.kill` does not end them. It has none of the runner unit's sandbox settings and no sudo. `build-base.sh` installs it in `/etc/systemd/system` and enables it. |
-| `tmux.conf` | The terminal's tmux settings: `mouse on`, `history-limit 50000`, `default-terminal tmux-256color`, and `remain-on-exit on`, so a window keeps its dead pane after its command exits (#214). Hooks on `after-new-session`, `after-new-window`, and `after-split-window` set `remain-on-exit off` for a pane that has no start command, which is a shell that a person started, so `exit` still closes it. tmux 3.4 (the husk) and 3.5a have no `remain-on-exit key`. `build-base.sh` installs it as `/etc/holographic-donkey/tmux.conf`. |
+| `tmux.conf` | The terminal's tmux settings: `mouse on`, `history-limit 50000`, `default-terminal tmux-256color`, and `remain-on-exit on`, so a window keeps its dead pane after its command exits (#214). Hooks on `after-new-session`, `after-new-window`, and `after-split-window` set `remain-on-exit off` for a pane that has no start command, which is a shell that a person started, so `exit` still closes it. tmux 3.4, 3.5a, and 3.6a (the husk) have no `remain-on-exit key`. `build-base.sh` installs it as `/etc/holographic-donkey/tmux.conf`. |
 | `relay-bridge.mjs` | The token relay endpoint on `/run/holographic-donkey/relay.sock`. The host agent runs it and answers its requests. |
 | `git-credential-holographic-donkey.mjs` | The git credential helper for github.com. It asks the relay for a token for the repo in each command. |
 | `connect.mjs` | Joins stdin and stdout to a socket in the husk. With a socket path (default: the agent runner's socket), it serves one `agent-events` channel. With `--tcp <port>`, it connects to `127.0.0.1:<port>`, then to `[::1]:<port>`, and serves one `portal` channel. It exits with code 2 if nothing listens on either address. |
@@ -39,7 +39,13 @@ The services report has no URL; the control plane makes every URL that the web U
 
 `build-base.sh` also writes `XDG_RUNTIME_DIR=/run/user/1500` and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1500/bus` in `agent-runner.env` (#265).
 The runner passes them to Claude Code and its commands, so `systemctl --user` works there, as it does in `husk-env.sh` shells.
-A husk from an older base VM or template has neither change: rebuild the template, or use Start fresh.
+A husk from an older base VM or template has neither change: rebuild the base VM, and the thread's next husk has it.
+
+The base is Ubuntu 26.04 (#407), which has `postgresql-18` in its own apt sources.
+A template build runs the repo's `.agents/setup`, and this repo's setup installs that package with no PGDG apt source.
+A new `husk-base` makes each older project template stale, so the next spawn of that project builds the template again from the new base.
+A husk that exists keeps the Ubuntu of the base VM that it was copied from, also after a stop and a wake.
+The server deletes an idle husk after `HUSK_DELETE_AFTER_SECONDS` (default 7 days) and keeps its backup, and the thread's next spawn makes a 26.04 husk that restores the work.
 
 `agent-runner.service` sets `HD_CLAUDE_PATH=/usr/bin/claude`, so the runner always starts the pinned Claude Code, even if another `claude` is earlier in the recorded PATH (#238).
 `HD_CLAUDE_PATH` in `agent-runner.env` wins over it.

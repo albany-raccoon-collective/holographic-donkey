@@ -2382,6 +2382,64 @@ describe("husk git tokens (#43)", () => {
     expectRevoked(minted);
     expect(await storedTokens()).toEqual([]);
   });
+
+  test("a pause waits for a mint that saved its token, then revokes that token (#418)", async () => {
+    const { huskId, host } = await runningTurn();
+    // Hold the write mint inside the git lock, after its INSERT saved the
+    // token, and see when the pause's UPDATE and DELETE run.
+    const query = h.db.query.bind(h.db);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let inserted = () => {};
+    const saved = new Promise<void>((resolve) => {
+      inserted = resolve;
+    });
+    let updated = () => {};
+    const pauseUpdated = new Promise<void>((resolve) => {
+      updated = resolve;
+    });
+    let deletes = 0;
+    h.db.query = async <T>(text: string, params?: unknown[]) => {
+      if (text.startsWith("DELETE FROM husk_git_tokens")) deletes++;
+      const rows = await query<T>(text, params);
+      if (
+        text.startsWith("INSERT INTO husk_git_tokens") &&
+        params?.[1] === "write"
+      ) {
+        inserted();
+        await held;
+      }
+      if (text.includes("UPDATE husks SET state") && params?.[1] === "paused") {
+        updated();
+      }
+      return rows;
+    };
+    const reply = host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "write",
+    });
+    await saved;
+    const paused = h.app.services.turns.huskState("host-1", {
+      type: "husk.state",
+      huskId,
+      state: "paused",
+      at: new Date(h.clock.t).toISOString(),
+    });
+    await pauseUpdated;
+    // From its UPDATE to its DELETE, the pause runs only microtasks. So
+    // after one macrotask, the pause waits on the lock or has sent its
+    // DELETE.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(deletes).toBe(0);
+    release();
+    const [answer] = await Promise.all([reply, paused]);
+    if (!answer.ok || answer.kind !== "github") throw new Error("no token");
+    expect(deletes).toBe(1);
+    expectRevoked(answer.token);
+    expect(await storedTokens()).toEqual([]);
+  });
 });
 
 describe("turn tokens are wiped on every way a turn ends", () => {

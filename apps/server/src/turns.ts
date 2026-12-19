@@ -1294,6 +1294,11 @@ export class Turns {
     const choice = await this.deps.templates.choose(project.id, hostId);
     if (choice === "wait") return { waiting: "template" };
     if ("failed" in choice) {
+      // A spawn that timed out can still make the husk on the host (#449).
+      // Keep its row and room, so its late result lands on a known husk.
+      if (await this.deps.hub.jobs.hostOf(`spawn:${huskId}`)) {
+        return fail(choice.failed);
+      }
       // No spawn went to the host, so forget the husk and the room that
       // `place` reserved for it. Without this, each refused turn holds room
       // on the host until its next capacity report.

@@ -21,6 +21,7 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
+import { HOST_TIMEOUT_REASON } from "./turns.ts";
 
 let h: Harness;
 beforeEach(async () => {
@@ -1798,5 +1799,76 @@ describe("a failed nested Incus build (#437)", () => {
       async () => (await turns(alice, threadId))[0]?.status === "completed",
     );
     expect(await spawnJob(host.agent)).toMatchObject({ template: "tpl-old" });
+  });
+
+  test("a refusal after a spawn timed out keeps the husk, and the late spawn result lands on it (#449)", async () => {
+    await h.close();
+    h = await startServer({ jobTimeoutMs: 300 });
+    const alice = await owner();
+    const projectId = await nestedProject(alice);
+    // The host connects after the project, so only the rebuild below builds.
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const old = await readyTemplate(h, projectId, "host-1", "tpl-old");
+    await h.db.query("UPDATE templates SET nested_incus = true WHERE id = $1", [
+      old,
+    ]);
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "failed",
+    );
+    expect((await turns(alice, threadId))[0].reason).toBe(HOST_TIMEOUT_REASON);
+    const [husk] = await h.db.query(
+      "SELECT id, state FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    expect(husk?.state).toBe("creating");
+    expect(spawns(host.agent)).toEqual([`spawn:${husk?.id}`]);
+
+    // A secret change makes the template out of date, and its rebuild fails.
+    // Only the build gets a result: the spawn still runs on the host.
+    await alice.client.req("PUT", `/api/projects/${projectId}/secrets/TOKEN`, {
+      value: "probe449-not-real",
+    });
+    await until(() => builds(host.agent).length === 1);
+    await h.app.services.hub.jobs.complete(builds(host.agent)[0] as string, {
+      ok: false,
+      error: { code: "internal", message: SETUP_ERROR },
+    });
+    await until(
+      async () => (await getTemplate(alice, projectId))?.state === "failed",
+    );
+
+    // The next turn is refused, but the husk row stays.
+    await send(alice, threadId);
+    await until(async () => {
+      const all = await turns(alice, threadId);
+      return all.length === 2 && all[1].status === "failed";
+    });
+    expect((await turns(alice, threadId))[1].reason).toBe(
+      failedText(SETUP_ERROR),
+    );
+    expect(
+      await h.db.query("SELECT id, state FROM husks WHERE thread_id = $1", [
+        threadId,
+      ]),
+    ).toEqual([{ id: husk?.id, state: "creating" }]);
+    expect(spawns(host.agent)).toHaveLength(1);
+
+    // The spawn ends on the host. Its state reports land on the known row.
+    // The thread has no active turn, so the clone gets no token.
+    host.agent.completeJobs();
+    await until(async () => {
+      const [row] = await h.db.query("SELECT state FROM husks WHERE id = $1", [
+        husk?.id,
+      ]);
+      return row?.state === "failed";
+    });
+    const [row] = await h.db.query("SELECT reason FROM husks WHERE id = $1", [
+      husk?.id,
+    ]);
+    expect(row?.reason).toContain("no token to clone");
   });
 });

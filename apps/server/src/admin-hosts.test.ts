@@ -38,7 +38,14 @@ test("an admin sees each host, whether it is connected now, and its last capacit
       },
     },
   });
-  await until(() => h.app.services.hub.capacity("host-live") !== undefined);
+  // The API reads the capacity from the database, and the hub writes it there
+  // after it holds the capacity in memory, so wait for the column.
+  await until(async () => {
+    const rows = await h.db.query<{ capacity: unknown }>(
+      "SELECT capacity FROM hosts WHERE id = 'host-live'",
+    );
+    return rows[0]?.capacity != null;
+  });
   // One live husk, one deleted husk, and one failed husk on host-live.
   await h.db.query(
     `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity)

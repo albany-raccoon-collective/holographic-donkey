@@ -64,6 +64,7 @@ import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
 import {
   AGENT_PATH_TIMEOUT_MS,
   CHECKED_FILES,
+  INSTALL_INCUS_SCRIPT,
   SETUP_ENV_PATH,
   type TemplateState,
   templateName,
@@ -1016,6 +1017,8 @@ function buildDriver(
     setup?: { exitCode: number; stdout: string; stderr: string };
     /** Answers the login shell that prints husk's PATH. */
     loginShell?: () => { exitCode: number; stdout: string; stderr: string };
+    /** Answers the Incus install of a nested Incus build. */
+    installIncus?: { exitCode: number; stdout: string; stderr: string };
   } = {},
 ) {
   const setupRan = new Set<string>();
@@ -1024,6 +1027,9 @@ function buildDriver(
     exec: (huskId, command) => {
       if (command[1] === "-ilc" && options.loginShell) {
         return options.loginShell();
+      }
+      if (command[2] === INSTALL_INCUS_SCRIPT && options.installIncus) {
+        return options.installIncus;
       }
       if (command[0] === "bash" && command[2]?.includes(".agents/setup")) {
         setupRan.add(huskId);
@@ -1110,6 +1116,8 @@ test("a build-template job builds a template with a read token for the build job
     e.command[2]?.includes(".agents/setup"),
   );
   expect(setupExec?.options).toMatchObject({ user: "root", cwd: REPO_DIR });
+  // Nested Incus is off, so the build installs no Incus.
+  expect(commands.some((c) => c[2] === INSTALL_INCUS_SCRIPT)).toBe(false);
 
   // The token went to the clone on stdin only: not in any command, the
   // job store file, or the log.
@@ -1122,6 +1130,49 @@ test("a build-template job builds a template with a read token for the build job
   expect(readFileSync(storePath, "utf8").includes(token)).toBe(false);
   expect(log.join("\n").includes(token)).toBe(false);
   expect(wire.invalid).toEqual([]);
+});
+
+test("a build with nested Incus on installs Incus as root before setup, and a failed install fails the build", async () => {
+  const nested = (baseCommit: string) => ({
+    ...build(baseCommit),
+    project: { ...project, nestedIncus: true },
+  });
+  // The setting is in the name, so a template without Incus is never reused.
+  const template = templateName(nested(COMMIT_A));
+  expect(template).toBe(`${templateName(build(COMMIT_A))}-n`);
+  const driver = buildDriver();
+  const { cp } = await setup({ driver });
+  expect(await cp.sendJob("chocolate", nested(COMMIT_A), "b1")).toEqual({
+    ok: true,
+    output: { kind: "build-template", template },
+  });
+  const commands = driver.execs.map((e) => e.command);
+  const install = commands.findIndex((c) => c[2] === INSTALL_INCUS_SCRIPT);
+  const setupAt = commands.findIndex((c) => c[2]?.includes(".agents/setup"));
+  expect(install).toBeGreaterThan(-1);
+  expect(install).toBeLessThan(setupAt);
+  expect(driver.execs[install]?.options).toMatchObject({ user: "root" });
+  // The script checks the Zabbly key with deploy/lib.sh, then gives husk the
+  // incus-user socket.
+  expect(INSTALL_INCUS_SCRIPT).toContain("ZABBLY_FINGERPRINT=");
+  expect(INSTALL_INCUS_SCRIPT).toContain("SocketGroup=husk");
+
+  const failing = buildDriver({
+    installIncus: { exitCode: 100, stdout: "", stderr: "E: no incus\n" },
+  });
+  const second = await setup({ driver: failing });
+  expect(await second.cp.sendJob("chocolate", nested(COMMIT_A), "b2")).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message:
+        "installing Incus for nested Incus failed with exit code 100: E: no incus",
+    },
+  });
+  const after = failing.execs.map((e) => e.command);
+  expect(after.some((c) => c[2]?.includes(".agents/setup"))).toBe(false);
+  expect(failing.templates.size).toBe(0);
+  expect(failing.calls.get("remove:build-b2")).toBe(1);
 });
 
 test("a second build saves the new template, then deletes the older one", async () => {

@@ -124,6 +124,14 @@ There is no separate command.
 - It asks for the clone token with `token.request`, with the build job's ID in `huskId`.
   The token goes to the clone on stdin only, never in the job, a log, or a command's arguments.
   The clone is put at `baseCommit` on the base branch.
+- If the project has `nestedIncus` on (#417), it then installs Incus as root with a 10 min timeout: `add_zabbly_repo` from `deploy/lib.sh`, which checks the Zabbly key, then [`husk/install-incus.sh`](../../husk/install-incus.sh).
+  The script installs `incus` from Zabbly stable, runs `incus admin init --minimal` (dir storage, `incusbr0`), and gives the `incus-user` socket to the `husk` group with a drop-in.
+  So `husk`, also as Claude Code with no supplementary groups, uses its restricted Incus project `user-1500`: no privileged containers, and disk devices only from `/home/husk`.
+  `husk` does not get the admin socket.
+  Setup runs after the install, so it can use Incus.
+  If the install fails, the build fails with its exit code and the end of its stderr.
+  Test VMs run inside the husk, so they use the husk's own CPUs, memory, and disk, and die with the husk.
+  `husk-base` does not change.
 - It asks for the project's secrets with `env.request`, with the build job's ID in `huskId`.
   If that fails, the build fails, and the error names the step.
   It writes the entries with `formatEnvFile()` to `/run/holographic-donkey/setup.env` (root, 0600, text on stdin).
@@ -142,7 +150,7 @@ There is no separate command.
   If the shell fails, times out, or prints no valid `PATH`, the host agent logs it, deletes the file, and the build goes on; the agent runner then uses its fallback `PATH`.
 - Before the save, it deletes `/run/holographic-donkey/setup.env` and `/home/husk/.env`, so the template has no env file.
   A husk gets its own `~/.env` at spawn.
-- It stops the VM and keeps it as the template, named `tpl-<8 hex of a hash of the project ID>-<12 hex of the commit>-s<secretsVersion>`, with `limits.cpu=1` and `limits.memory=256MiB`.
+- It stops the VM and keeps it as the template, named `tpl-<8 hex of a hash of the project ID>-<12 hex of the commit>-s<secretsVersion>`, and `-n` at the end with nested Incus on, with `limits.cpu=1` and `limits.memory=256MiB`.
   The template keeps the project ID in `user.hd.template-project` and the base VM's `volatile.uuid` in `user.hd.base-uuid`.
 - The stop is graceful (`incus stop --timeout 60`), so the template has a clean journal (#317).
   If the graceful stop fails, such as when the guest does not shut down in 60 s, the host agent logs it.

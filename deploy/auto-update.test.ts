@@ -8,12 +8,14 @@ import {
   test,
 } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1392,4 +1394,38 @@ rebuild_template ${OLD} ${NEW}
   expect(rebuilt("bun.lock")).toBe(true);
   rmSync(join(dir, "calls"), { force: true });
   expect(rebuilt("apps/server/src/index.ts")).toBe(false);
+});
+
+test("install.sh and copy_deploy copy the top-level files of deploy/, skip a subfolder, and exit 0", () => {
+  const from = join(dir, "src/deploy");
+  writeFileSync(join(from, "lib.sh"), "lib\n");
+  // Without --preserve=mode, the umask 022 makes the copy 0755.
+  writeFileSync(join(from, "install.sh"), "install\n");
+  chmodSync(join(from, "install.sh"), 0o775);
+  mkdirSync(join(from, "testdata"));
+  writeFileSync(join(from, "testdata/key.asc"), "key\n");
+  // Runs the copy block at the end of install.sh, with the app checkout in
+  // src/ and the installed deploy/ in base/deploy/.
+  const block = readFileSync(join(import.meta.dir, "install.sh"), "utf8").match(
+    /^if \[\[ -d \$app\/deploy \]\]; then\n[\s\S]*?^fi$/m,
+  )?.[0];
+  expect(block).toBeDefined();
+  mkdirSync(join(dir, "base/deploy"), { recursive: true });
+  const steps = {
+    "base/deploy": `app=${dir}/src base=${dir}/base\n${block}`,
+    deploy: `copy_deploy "$src/deploy"`,
+  };
+  for (const [to, body] of Object.entries(steps)) {
+    writeFileSync(join(dir, to, "hd-setup"), "old\n");
+    const r = sh(`umask 022\n${body}\necho copied`);
+    expect(r.out).toBe("copied\n");
+    expect(r.code).toBe(0);
+    expect(readdirSync(join(dir, to)).sort()).toEqual([
+      "hd-setup",
+      "install.sh",
+      "lib.sh",
+    ]);
+    expect(readFileSync(join(dir, to, "hd-setup"), "utf8")).toBe("new\n");
+    expect(statSync(join(dir, to, "install.sh")).mode & 0o777).toBe(0o775);
+  }
 });

@@ -198,7 +198,7 @@ Both commands are idempotent.
 - GitHub cannot find the workflow, or the workflow is not active, or GitHub gives a workflow with another path.
 
 `on` installs `hd-auto-update.timer` and `hd-auto-update.service`, and records them in the install state, so `uninstall` removes them.
-It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and copies `deploy/` to `/var/lib/holographic-donkey/deploy`, which the timer runs.
+It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and copies the top-level files of `deploy/` to `/var/lib/holographic-donkey/deploy`, which the timer runs.
 
 Every 5 minutes, the timer does these steps:
 

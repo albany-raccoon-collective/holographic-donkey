@@ -1300,22 +1300,32 @@ test("two build-template jobs on one host run one after the other", async () => 
   expect(started).toEqual(["build-b1", "build-b2"]);
 });
 
-test("with a running count, a build takes the room of the extra husk: it waits for a pause, and no husk wakes into its room", async () => {
-  let release!: () => void;
-  const held = new Promise<void>((r) => {
-    release = r;
-  });
+test("with a running count, a build takes the room of the extra husk: it waits for a pause or a failed husk, and no husk wakes into its room", async () => {
+  const gates = new Map<string, () => void>();
   const started: string[] = [];
   const log: string[] = [];
   const driver = buildDriver({
     before: async (action, id) => {
       if (action !== "startBuild") return;
       started.push(id);
-      await held;
+      await new Promise<void>((r) => gates.set(id, r));
     },
   });
-  const { cp } = await setup({
+  const release = (id: string) => gates.get(id)?.();
+  let envDown = false;
+  const cp = new FakeControlPlane({
+    tokens: projectTokens,
+    env: (): EnvAnswer =>
+      envDown
+        ? {
+            ok: false,
+            error: { code: "unavailable", message: "the database is down" },
+          }
+        : { ok: true, entries: [], portalUrl: null, threadId: null },
+  });
+  await setup({
     driver,
+    cp,
     runningHusks: 1,
     log: (message) => log.push(message),
   });
@@ -1329,17 +1339,32 @@ test("with a running count, a build takes the room of the extra husk: it waits f
   await cp.sendJob("chocolate", { kind: "pause", huskId: "b" });
   await settle();
   expect(started).toEqual(["build-b1"]);
-  // While the build runs, only the count can be awake.
-  const woken = await cp.sendJob("chocolate", { kind: "wake", huskId: "b" });
-  expect(outcome(woken)).toBe(
-    `no-capacity: ${AWAKE_LIMIT_MESSAGE} (1 while a template build runs). Another husk must pause first.`,
-  );
-  release();
+  release("build-b1");
   expect((await built).ok).toBe(true);
-  // After the build, its room is free again.
+
+  // A wake of a husk that runs already, whose env.request fails, leaves
+  // the husk failed. That frees its slot, and the waiting build starts.
   expect(
     outcome(await cp.sendJob("chocolate", { kind: "wake", huskId: "b" })),
   ).toBe("ok");
+  const builtAgain = cp.sendJob("chocolate", build(COMMIT_B), "b2");
+  await settle();
+  expect(started).toEqual(["build-b1"]);
+  envDown = true;
+  const failed = await cp.sendJob("chocolate", { kind: "wake", huskId: "b" });
+  expect(outcome(failed)).toContain("the database is down");
+  envDown = false;
+  await settle();
+  expect(started).toEqual(["build-b1", "build-b2"]);
+  // While the build runs, only the count can be awake.
+  const refused = await cp.sendJob("chocolate", spawnOf("c"));
+  expect(outcome(refused)).toBe(
+    `no-capacity: ${AWAKE_LIMIT_MESSAGE} (1 while a template build runs). Another husk must pause first.`,
+  );
+  release("build-b2");
+  expect((await builtAgain).ok).toBe(true);
+  // After the build, its room is free again.
+  expect(outcome(await cp.sendJob("chocolate", spawnOf("c")))).toBe("ok");
 });
 
 test("a spawn during a build copies the first template, which is deleted only after the save", async () => {

@@ -573,13 +573,10 @@ export class HostAgent {
           if (wasStopped) await this.ensureServices(huskId);
           return { kind: "wake", huskId };
         }).finally(() => {
-          // A husk that runs now counts by its state; a failed wake frees its slot.
-          if (
-            this.waking.delete(huskId) &&
-            this.husks.get(huskId) !== "running"
-          ) {
-            this.roomChanged(false);
-          }
+          // A husk that runs now counts by its state. A failed wake frees a
+          // slot: the one it held, or the one of a running husk that failed.
+          this.waking.delete(huskId);
+          if (this.husks.get(huskId) !== "running") this.roomChanged(false);
         });
       case "stop":
         return this.withLock(huskId, async () => {

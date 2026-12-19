@@ -928,6 +928,41 @@ test("with a running count, a refused spawn or wake pauses the idle running husk
   expect(fake.jobs.some((job) => job.kind === "stop")).toBe(false);
 });
 
+test("an eviction that picked an idle running husk does not pause it if a turn queued before the eviction got the thread's lock (#408)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: huskId } = await huskOf(threadId);
+  expect(fake.agent.husks.get(huskId)).toBe("running");
+  // Out of the eviction window, with no sweep.
+  h.advance(10_000);
+  const turns = h.app.services.turns as unknown as {
+    withThread(threadId: string, fn: () => Promise<unknown>): Promise<unknown>;
+  };
+  let release!: () => void;
+  const held = turns.withThread(
+    threadId,
+    () => new Promise<void>((resolve) => (release = resolve)),
+  );
+  // The eviction picks the idle husk, then waits for the thread's lock.
+  await h.app.services.turns.husks.evict(["host-1"], "other", true);
+  // A turn queues while the lock is held.
+  await send(alice, threadId);
+  await until(async () => (await turnsOf(alice, threadId)).length === 2);
+  // The message touched the husk. Past the window again, so only the
+  // queued turn keeps the eviction from the pause.
+  h.advance(10_000);
+  release();
+  await held;
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  await h.app.services.turns.idle();
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
+  expect(fake.agent.husks.get(huskId)).toBe("running");
+});
+
 test("ensureAwake wakes a paused husk, and a wake with no-capacity evicts and returns nothing", async () => {
   const { alice, newThread } = await setup();
   let failNext: ((job: Job) => JobError | undefined) | undefined;

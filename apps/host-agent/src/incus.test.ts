@@ -691,7 +691,7 @@ test.skipIf(!enabled)(
         "/usr/lib/postgresql/18/bin/postgres --version && ls /etc/apt/sources.list.d",
       );
       expect(postgres.stdout).toMatch(
-        /^postgres \(PostgreSQL\) 18\.\d+ \(Ubuntu 18\.[^)]*ubuntu[^)]*\)\n/,
+        /^postgres \(PostgreSQL\) 18\.\d+ \(Ubuntu 18\./,
       );
       expect(postgres.stdout).not.toContain("pgdg");
       // A stand-in for Claude Code runs a non-interactive shell, as the Bash

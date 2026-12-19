@@ -39,12 +39,13 @@ The services report has no URL; the control plane makes every URL that the web U
 
 `build-base.sh` also writes `XDG_RUNTIME_DIR=/run/user/1500` and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1500/bus` in `agent-runner.env` (#265).
 The runner passes them to Claude Code and its commands, so `systemctl --user` works there, as it does in `husk-env.sh` shells.
-A husk from an older base VM or template has neither change: rebuild the template, or use Start fresh.
+A husk from an older base VM or template has neither change: rebuild the base VM, and the thread's next husk has it.
 
 The base is Ubuntu 26.04 (#407), which has `postgresql-18` in its own apt sources.
 A template build runs the repo's `.agents/setup`, and this repo's setup installs that package with no PGDG apt source.
 A new `husk-base` makes each older project template stale, so the next spawn of that project builds the template again from the new base.
-A husk that exists keeps the Ubuntu of the base VM that it was copied from, also after a stop and a wake: use Start fresh to move it to 26.04.
+A husk that exists keeps the Ubuntu of the base VM that it was copied from, also after a stop and a wake.
+The server deletes an idle husk after `HUSK_DELETE_AFTER_SECONDS` (default 7 days) and keeps its backup, and the thread's next spawn makes a 26.04 husk that restores the work.
 
 `agent-runner.service` sets `HD_CLAUDE_PATH=/usr/bin/claude`, so the runner always starts the pinned Claude Code, even if another `claude` is earlier in the recorded PATH (#238).
 `HD_CLAUDE_PATH` in `agent-runner.env` wins over it.

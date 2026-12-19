@@ -193,6 +193,7 @@ test.skipIf(!enabled)(
             baseBranch: "main",
             huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
             githubIdentity: "creator",
+            nestedIncus: false,
           },
           template,
           size: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
@@ -584,6 +585,7 @@ test.skipIf(!enabled)(
       baseBranch: "main",
       huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
       githubIdentity: "creator" as const,
+      nestedIncus: false,
     };
     const buildAt = async (baseCommit: string, jobId: string) => {
       const out = output(
@@ -925,6 +927,7 @@ test.skipIf(!enabled)(
         baseBranch: "main",
         huskSize: size,
         githubIdentity: "creator",
+        nestedIncus: false,
       },
       template,
       size,
@@ -1170,6 +1173,7 @@ sleep 5
       baseBranch: "main",
       huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
       githubIdentity: "creator" as const,
+      nestedIncus: false,
     };
     const heads = Bun.spawnSync([
       "git",
@@ -1528,6 +1532,7 @@ test.skipIf(!enabled)(
             baseBranch: "main",
             huskSize: size,
             githubIdentity: "creator",
+            nestedIncus: false,
           },
           template,
           size,
@@ -1742,6 +1747,7 @@ test.skipIf(!enabled)(
           baseBranch: "main",
           huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
           githubIdentity: "creator",
+          nestedIncus: false,
         },
         template,
         size: {
@@ -1946,6 +1952,7 @@ test.if(enabled)(
           baseBranch: "main",
           huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
           githubIdentity: "creator",
+          nestedIncus: false,
         },
         template,
         size: {

@@ -79,6 +79,7 @@ const project = {
   baseBranch: "main",
   huskSize: { cpus: 2, memoryMiB: 2048, diskGiB: 10 },
   githubIdentity: "creator",
+  nestedIncus: false,
 };
 
 // Each message with one valid example and one malformed copy of it. Every
@@ -857,6 +858,12 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
   ],
   // Projects and identities
   ["project", ProjectSchema, project, { ...project, githubIdentity: "app" }],
+  [
+    "project without nestedIncus",
+    ProjectSchema,
+    project,
+    { ...project, nestedIncus: undefined },
+  ],
   ["turn token", TurnTokenSchema, token, "eyJhbGciOiJIUzI1NiJ9.e30.sig"],
   [
     "turn token claims",

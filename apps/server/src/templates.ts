@@ -60,6 +60,8 @@ const toJobProject = (row: Row): Project => ({
   baseBranch: row.base_branch as string,
   huskSize: row.husk_size as HuskSize,
   githubIdentity: row.github_identity as Project["githubIdentity"],
+  // No database column yet (#422).
+  nestedIncus: false,
 });
 
 const errorText = (error: unknown) =>

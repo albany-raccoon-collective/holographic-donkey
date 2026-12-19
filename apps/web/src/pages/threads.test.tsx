@@ -479,7 +479,7 @@ describe("thread stream", () => {
 describe("follow the newest content", () => {
   // happy-dom has no layout, so the height of the scroll part here grows with
   // its text, and its scrollTo clamps and fires "scroll" as a browser does.
-  const VIEW = 600;
+  const VIEW = 1500;
   const part = () => {
     const element = document.querySelector<HTMLElement>(".thread-scroll");
     if (!element) throw new Error("no scroll part");

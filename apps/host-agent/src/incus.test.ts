@@ -894,13 +894,23 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
 
 /** The project's memory usage in MiB, as Incus counts it for its limits. */
 async function memoryUsageMiB(): Promise<number> {
+  return (await projectMemory()).usage / 1024 / 1024;
+}
+
+/** The project's memory limit in MiB, or -1 if it has none. */
+async function memoryLimitMiB(): Promise<number> {
+  const { limit } = await projectMemory();
+  return limit < 0 ? -1 : limit / 1024 / 1024;
+}
+
+async function projectMemory(): Promise<{ usage: number; limit: number }> {
   const proc = Bun.spawnSync([
     "incus",
     "query",
     `/1.0/projects/${project}/state?project=${project}`,
   ]);
   const state = JSON.parse(proc.stdout.toString());
-  return state.resources.memory.usage / 1024 / 1024;
+  return state.resources.memory;
 }
 
 test.skipIf(!enabled)(
@@ -1056,7 +1066,18 @@ test -e .amp/in/orb-backup/shadow && echo shadow || echo no-shadow`,
       ).toContain("resume ran as husk");
 
       // A wake that Incus refuses for lack of quota fails with no-capacity,
-      // and the husk stays stopped and shrunk.
+      // and the husk stays stopped and shrunk. Only a project with a memory
+      // limit refuses it. husk's restricted project in a nested husk (#417)
+      // has none, and husk cannot set one, so the check is skipped there.
+      if ((await memoryLimitMiB()) < 0) {
+        console.error(
+          `project ${project} has no memory limit; the no-capacity wake check is skipped`,
+        );
+        output(
+          await cp.sendJob("incus-test", { kind: "delete", huskId: restoreId }),
+        );
+        return;
+      }
       output(
         await cp.sendJob("incus-test", { kind: "stop", huskId: restoreId }),
       );

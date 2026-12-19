@@ -3,8 +3,10 @@ name: Incus
 # Runs the host agent's real Incus test (`bun run test:incus`) on a
 # self-hosted runner on chocolate. Each job gets a fresh container, and the
 # job's Incus project is wiped after each job.
-# Each runner has its own Incus project. The runner host sets its name in
-# `HD_CI_INCUS_PROJECT`, and the first step of the job reads it.
+# Each runner has its own two Incus projects. The runner host sets their names
+# in `HD_CI_INCUS_PROJECT` and `HD_CI_INCUS_PROJECT_B`, and the first step of
+# the job reads them. The tests run in two groups at the same time, one in
+# each project (#433).
 
 # These trigger paths and the husk-base rebuild paths (`auto_rebuild_paths`)
 # in deploy/auto-update.sh must stay in step. Both lists must name husk,
@@ -78,16 +80,19 @@ jobs:
       # The test does not call the model, so the proxy URL is unreachable.
       HD_MODEL_PROXY_URL: http://127.0.0.1:9
     steps:
-      # The runner puts HD_CI_INCUS_PROJECT in the environment of each step.
-      # A `${{ env.* }}` expression sees only variables that the workflow
-      # sets, so the job-level `env:` cannot read it. This step copies it to
-      # $GITHUB_ENV for the steps after it.
-      - name: Use this runner's Incus project
+      # The runner puts HD_CI_INCUS_PROJECT and HD_CI_INCUS_PROJECT_B in the
+      # environment of each step. A `${{ env.* }}` expression sees only
+      # variables that the workflow sets, so the job-level `env:` cannot read
+      # them. This step copies them to $GITHUB_ENV for the steps after it.
+      - name: Use this runner's Incus projects
         run: |
           test -n "${HD_CI_INCUS_PROJECT:-}" || { echo "::error::This runner does not set HD_CI_INCUS_PROJECT."; exit 1; }
+          test -n "${HD_CI_INCUS_PROJECT_B:-}" || { echo "::error::This runner does not set HD_CI_INCUS_PROJECT_B, the second Incus project of this runner slot (#433)."; exit 1; }
+          test "$HD_CI_INCUS_PROJECT" != "$HD_CI_INCUS_PROJECT_B" || { echo "::error::HD_CI_INCUS_PROJECT and HD_CI_INCUS_PROJECT_B are both $HD_CI_INCUS_PROJECT."; exit 1; }
           echo "INCUS_PROJECT=$HD_CI_INCUS_PROJECT" >> "$GITHUB_ENV"
           echo "HD_INCUS_PROJECT=$HD_CI_INCUS_PROJECT" >> "$GITHUB_ENV"
-          echo "Incus project: $HD_CI_INCUS_PROJECT"
+          echo "HD_INCUS_PROJECT_B=$HD_CI_INCUS_PROJECT_B" >> "$GITHUB_ENV"
+          echo "Incus projects: $HD_CI_INCUS_PROJECT (group a) and $HD_CI_INCUS_PROJECT_B (group b)"
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -97,18 +102,37 @@ jobs:
       - run: bun --version
       - run: bun install --frozen-lockfile
       - run: husk/build-base.sh "$HD_INCUS_TEMPLATE"
+      # Build once, then copy (#433). Chocolate's pool is btrfs, so a copy of
+      # a stopped VM is a snapshot: 0.14 s in one project in an orb. A build
+      # is about 50 s, and a published image of 2 GiB took 26 s.
+      - name: Copy the base VM to the second Incus project
+        run: |
+          incus copy "$HD_INCUS_TEMPLATE" "$HD_INCUS_TEMPLATE" \
+            --project "$HD_INCUS_PROJECT" --target-project "$HD_INCUS_PROJECT_B"
       - run: bun run test:incus
         working-directory: apps/host-agent
         env:
           # Plays the control plane's short-lived GitHub token in the husk.
           HD_TEST_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Delete every VM in this runner's Incus project
+      # This step goes on after an error in one project, so it cleans both.
+      # It fails if a VM is left in either project.
+      - name: Delete every VM in this runner's Incus projects
         if: always()
         run: |
-          set -euo pipefail
-          names=$(incus --project "$INCUS_PROJECT" list --format csv --columns n)
-          for name in $names; do
-            echo "Deleting $name"
-            incus --project "$INCUS_PROJECT" delete --force -- "$name"
+          set -uo pipefail
+          status=0
+          for project in "${INCUS_PROJECT:-}" "${HD_INCUS_PROJECT_B:-}"; do
+            [ -n "$project" ] || continue
+            names=$(incus --project "$project" list --format csv --columns n) || { status=1; continue; }
+            for name in $names; do
+              echo "Deleting $name in $project"
+              incus --project "$project" delete --force -- "$name" || status=1
+            done
+            echo "Deleted $(wc -w <<<"$names") instances in $project"
+            left=$(incus --project "$project" list --format csv --columns n) || { status=1; continue; }
+            if [ -n "$left" ]; then
+              echo "::error::Instances are left in $project: $left"
+              status=1
+            fi
           done
-          echo "Deleted $(wc -w <<<"$names") instances"
+          exit "$status"

@@ -5,7 +5,7 @@
   "module": "src/index.ts",
   "scripts": {
     "build": "bun build --compile src/index.ts --outfile dist/host-agent",
-    "test:incus": "HD_INCUS_TEST=1 bun test src/incus.test.ts"
+    "test:incus": "./test-incus.sh"
   },
   "dependencies": {
     "@holographic-donkey/protocol": "workspace:*"

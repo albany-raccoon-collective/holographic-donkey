@@ -279,12 +279,19 @@ cd apps/host-agent
 HD_INCUS_PROJECT=ci-vms HD_INCUS_TEMPLATE=husk-base HD_TEST_GITHUB_TOKEN=<token> bun run test:incus
 ```
 
+This runs every test in one project, one after another.
+To run the two test groups at the same time, set `HD_INCUS_PROJECT_B` to a second project that has its own copy of the base VM.
+Then group a runs in `HD_INCUS_PROJECT` and group b in `HD_INCUS_PROJECT_B`, and each output line starts with its group and project.
+Set `HD_INCUS_GROUP=a` or `b` to run one group alone.
+
 [`TESTS.md`](TESTS.md) describes each Incus test, in the order they run.
 
 In CI, the workflow [`incus.yml`](../../.github/workflows/incus.yml) runs this test on each self-hosted runner on `chocolate`.
-Each runner has its own Incus project, such as `ci-vms`.
-The runner host sets the project name in `HD_CI_INCUS_PROJECT`.
-The first step of the job fails with a message if the runner does not set it.
-The other steps use that project, and the last step deletes every VM in it.
+Each runner has its own two Incus projects, such as `ci-vms` and `ci-vms-b`.
+The runner host sets the project names in `HD_CI_INCUS_PROJECT` and `HD_CI_INCUS_PROJECT_B`.
+The first step of the job fails with a message if the runner does not set both.
+The job builds the base VM in the first project and copies it to the second.
+Group a runs in the first project and group b in the second, at the same time.
+The last step deletes every VM in both projects, also after a failure.
 
 Set `HD_INCUS_DISK_GIB` (default 10) for a smaller husk disk.

@@ -17,10 +17,10 @@ now() { date +%s.%N; }
 since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
 
 # Fetch the image first, so no boot time holds the download.
-incus image info ubuntu-2404-vm >/dev/null 2>&1 ||
-  incus image copy "$image" "$(incus remote get-default):" --vm --alias ubuntu-2404-vm >/dev/null 2>&1 ||
+incus image info hd266-ubuntu-2404-vm >/dev/null 2>&1 ||
+  incus image copy "$image" "$(incus remote get-default):" --vm --alias hd266-ubuntu-2404-vm >/dev/null 2>&1 ||
   true
-if incus image info ubuntu-2404-vm >/dev/null 2>&1; then image=ubuntu-2404-vm; fi
+if incus image info hd266-ubuntu-2404-vm >/dev/null 2>&1; then image=hd266-ubuntu-2404-vm; fi
 
 printf 'run\tlaunch_s\tagent_s\tsystemd_s\tguest_used_mib\tguest_avail_mib\tqemu_rss_mib\n'
 for i in $(seq "$count"); do

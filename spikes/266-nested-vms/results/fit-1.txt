@@ -1,0 +1,31 @@
+== 1 GiB test VM
+Launching hd266-test
+== husk-base build, with the test VM running
+build exit 0 after 138.3 s (log: /tmp/hd266-build.log)
+v22.24.0
+2.1.337 (Claude Code)
+Created symlink /etc/systemd/system/sockets.target.wants/agent-runner.socket → /etc/systemd/system/agent-runner.socket.
+Created symlink /etc/systemd/system/multi-user.target.wants/agent-runner.service → /etc/systemd/system/agent-runner.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/hd-terminal.service → /etc/systemd/system/hd-terminal.service.
+test VM after build: used 195 MiB, available 632 MiB
+== 1 GiB test husk from husk-base
+copy 5.2 s, start to agent 20.0 s
+2.1.337 (Claude Code)
+               total        used        free      shared  buff/cache   available
+Mem:             828         239         523          24         207         589
+Swap:              0           0           0
+== Peaks
+outer used: max 2925 MiB
+outer available: min 918 MiB
+samples: 97
+outer memory.usage seen by the host: max 3742 MiB
+== Outer disk
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda2        20G  5.0G   15G  26% /
+2.6G	/var/lib/incus/storage-pools/default
+== OOM kills in the outer VM
+none
+
+real	3m15.339s
+user	0m4.904s
+sys	0m3.667s

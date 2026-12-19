@@ -15,7 +15,11 @@ Run them from the repo root, in this order:
 | `setup-outer.sh` | Launches `hd266-outer` (2 CPU, 4 GiB, 20 GiB), prints its nested KVM facts, installs Incus from Zabbly stable with `deploy/lib.sh`, runs `incus admin init --minimal` (dir storage), installs Bun, and copies this checkout to `/root/repo`. |
 | `measure-boot.sh nested\|direct [count]` | Boots a 1 CPU, 1 GiB VM `count` times with `boot-loop.sh`: nested in the outer VM, or direct in `orb-vms` as the control. |
 | `fit.sh` | Starts a 1 GiB test VM in the outer VM, runs `husk/build-base.sh` there against the nested Incus, then boots a 1 GiB husk copied from the new `husk-base`. It samples memory each 2 s. |
-| `cleanup.sh` | Deletes the outer VM, the control VMs, and the image alias. |
+| `cleanup.sh` | Deletes the outer VM, the `hd266-direct-<n>` control VMs, and the `hd266-ubuntu-2404-vm` image alias. |
+
+The raw output of the runs that the tables below use is in [`results/`](results/).
+In `measure-boot-nested-3.txt`, the host memory sampler failed ("User does not have permission"), because that run was before a fix to the query. The boot table of that run is complete.
+The fit run between `fit-1.txt` and `fit-2.txt` stopped at once, because `husk-base` from run 1 still existed. Now `fit.sh` deletes it first.
 
 ## Environment
 
@@ -93,12 +97,14 @@ But two parts need more memory than a 4 GiB husk has:
 
 The build issue must make these sizes smaller in a nested test run, or give such projects a larger husk.
 
-## Security: nested KVM is already on for every VM on chocolate
+## Security: nested KVM is on in the outer VM, and likely on for all VMs on chocolate
 
-Nested KVM is the kernel default, and chocolate has it on now.
+The outer VM has nested KVM, so the host's `kvm_amd` has `nested=1` now.
+I did not read the host's parameter. Because `nested=1` is the kernel default and the parameter applies to the whole host module, the other VMs on chocolate very likely have it too.
 If a host has it off, `options kvm_amd nested=1` (or `kvm_intel` on Intel) in `/etc/modprobe.d/kvm.conf` turns it on, after a reload of the module with all VMs stopped ([Ubuntu docs](https://ubuntu.com/os/docs/latest/how-to/virtualization/virtual-machines/enable-nested-virtualization)).
 
-The risk is the nested SVM code in the host kernel. Earlier bugs there let a guest that runs a nested guest read or write host memory, such as [CVE-2021-3653](https://nvd.nist.gov/vuln/detail/cve-2021-3653), CVE-2021-3656, and [CVE-2021-29657](https://www.cve.org/CVERecord?id=CVE-2021-29657).
+The risk is the nested SVM code in the host kernel. Earlier bugs there let a guest that runs a nested guest read or write host memory ([CVE-2021-3653](https://nvd.nist.gov/vuln/detail/cve-2021-3653), CVE-2021-3656) or get past access control on host MSRs ([CVE-2021-29657](https://www.cve.org/CVERecord?id=CVE-2021-29657)).
+Kernels 5.14 and later have fixes for all three, and [Ubuntu 24.04 is not affected](https://ubuntu.com/security/CVE-2021-3653) by CVE-2021-3653. The risk is new bugs of the same kind.
 `kvm_amd nested=0` on the host removes this risk, and it also stops this feature.
 Orbs reach the host's Incus through its API and do not need nested KVM, so `nested=0` does not stop their test VMs.
 

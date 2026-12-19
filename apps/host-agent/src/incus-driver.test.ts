@@ -552,6 +552,79 @@ esac
   }
 });
 
+/**
+ * A stub incus for a husk whose guest has no DNS for its first `blind` tries.
+ * It logs every call, and a `getent` exec fails until it has run `blind` times.
+ */
+function dnsStub(name: string, blind: number): string {
+  const path = join(dir, `incus-dns-${name}`);
+  const tries = join(dir, `tries-${name}`);
+  writeFileSync(tries, "");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/${vmName("husk-1")}"*) echo '{"name":"${vmName("husk-1")}","status":"Stopped","config":{}}' ;;
+  *"/instances/tpl-a"*) echo '{"name":"tpl-a","config":{}}' ;;
+  *" getent hosts "*)
+    echo x >> '${tries}'
+    [ "$(wc -l < '${tries}')" -gt ${blind} ] || { echo 'no DNS' >&2; exit 2; }
+    ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+for (const action of ["spawn", "wake"] as const) {
+  const run = (driver: IncusDriver) =>
+    action === "spawn"
+      ? driver.spawn("husk-1", "tpl-a", size)
+      : driver.wake("husk-1");
+
+  test(`a ${action} whose guest has no DNS for its first tries waits for DNS`, async () => {
+    const incus = dnsStub(`${action}-late`, 3);
+    const driver = new IncusDriver({
+      project: "p",
+      incus,
+      dnsIntervalMs: 10,
+    });
+    writeFileSync(log, "");
+    await run(driver);
+    const calls = readFileSync(log, "utf8").split("\n");
+    // Three tries fail and the fourth works. The wait starts after the
+    // agent answers, so the clone that follows the job finds DNS.
+    expect(
+      calls.filter((l) => l.includes(" getent hosts github.com")),
+    ).toHaveLength(4);
+    const first = calls.findIndex((l) => l.includes(" getent hosts "));
+    const agent = calls.findIndex((l) => l.endsWith(" -- true"));
+    expect(agent).toBeGreaterThan(-1);
+    expect(first).toBeGreaterThan(agent);
+  });
+
+  test(`a ${action} whose guest has no DNS fails with a no-DNS error`, async () => {
+    const incus = dnsStub(`${action}-never`, 1_000_000);
+    const driver = new IncusDriver({
+      project: "p",
+      incus,
+      dnsTimeoutMs: 300,
+      dnsIntervalMs: 20,
+    });
+    writeFileSync(log, "");
+    const started = Date.now();
+    const error = await run(driver).catch((e) => e);
+    expect(error).toBeInstanceOf(JobFailure);
+    expect(error.code).toBe("timeout");
+    expect(error.message).toContain("no DNS in the husk");
+    expect(error.message).toContain(vmName("husk-1"));
+    expect(Date.now() - started).toBeGreaterThanOrEqual(300);
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+}
+
 test("the reclaim waits 5 s for each GiB of limits.memory, at most 20 s", () => {
   expect(reclaimWaitMs("4096MiB")).toBe(20_000);
   expect(reclaimWaitMs("2GiB")).toBe(10_000);

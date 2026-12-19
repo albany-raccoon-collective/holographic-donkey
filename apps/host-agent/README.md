@@ -59,6 +59,9 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 - `delete` removes the husk's backup unless `keepBackup` is true.
   Without `keepBackup`, it succeeds also for a husk that does not exist, and removes the backup.
   With `keepBackup`, such a husk fails with `husk-not-found`.
+- `spawn` and `wake` wait until `getent hosts github.com` works in the guest before they return, once a second for up to 120 s, as `husk/build-base.sh` does (#445).
+  The clone starts after that, so a guest whose network is not ready yet does not fail it with `Could not resolve host`.
+  After 120 s, the job fails with `timeout` and a `no DNS in the husk` message.
 - `.agents/resume` runs as `husk` from `/workspace/repo` at the end of each spawn (after the clone, the restore, and `~/.env`) and each wake of a husk that did not run.
   It runs in its own session.
   The host agent waits up to 10 s, then lets it run on.

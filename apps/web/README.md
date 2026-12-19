@@ -1,6 +1,6 @@
 # Web
 
-The React web UI: thread list, live agent output, reply box, terminal, services and portals panels, sharing, login, connecting GitHub, and creating projects.
+The React web UI: the sidebar with the threads, live agent output, reply box, terminal, services and portals panels, sharing, login, connecting GitHub, and creating projects.
 
 Owned by the **web UI** track (`track:web`).
 See [PLAN.md](../../PLAN.md#phase-2-core-four-tracks).
@@ -66,6 +66,7 @@ The service portal on port 4321 has no service in the report, so its row keeps D
 
 | Path | Holds |
 | --- | --- |
+| `src/Shell.tsx` | The sidebar: the threads in the groups Active and Inactive, the other pages, and the menu button at phone width (#451) |
 | `src/api.ts` | The API client: the CSRF token in memory, the reauthentication prompt and retry, and error texts |
 | `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
 | `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |

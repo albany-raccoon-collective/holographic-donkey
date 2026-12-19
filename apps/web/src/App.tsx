@@ -10,8 +10,9 @@ import {
 } from "./pages/auth.tsx";
 import { GithubPage, ProjectsPage } from "./pages/projects.tsx";
 import { ReauthDialog, SecurityPage } from "./pages/security.tsx";
-import { ThreadListPage, ThreadPage } from "./pages/threads.tsx";
+import { NewThreadPage, ThreadPage } from "./pages/threads.tsx";
 import { Link, navigate, useLocation } from "./router.tsx";
+import { Shell } from "./Shell.tsx";
 import { ErrorText } from "./ui.tsx";
 
 /** Decodes one path segment, or null when its percent escapes are broken. */
@@ -130,7 +131,14 @@ export function App() {
   } else {
     page = (
       <Shell user={session.user} path={path} onLogout={logout}>
-        <ActivePage path={path} user={session.user} onLoggedOut={loggedOut} />
+        {(reloadThreads) => (
+          <ActivePage
+            path={path}
+            user={session.user}
+            onLoggedOut={loggedOut}
+            onThreadChanged={reloadThreads}
+          />
+        )}
       </Shell>
     );
   }
@@ -154,10 +162,12 @@ function ActivePage({
   path,
   user,
   onLoggedOut,
+  onThreadChanged,
 }: {
   path: string;
   user: User;
   onLoggedOut: () => void;
+  onThreadChanged: () => void;
 }) {
   const id = segment(path.match(/^\/threads\/([^/]+)$/)?.[1]);
   if (id) {
@@ -167,12 +177,13 @@ function ActivePage({
         threadId={id}
         me={user}
         onSessionEnded={onLoggedOut}
+        onChanged={onThreadChanged}
       />
     );
   }
   switch (path) {
     case "/":
-      return <ThreadListPage me={user} />;
+      return <NewThreadPage />;
     case "/projects":
       return <ProjectsPage me={user} />;
     case "/settings/account":
@@ -187,48 +198,7 @@ function ActivePage({
   return (
     <>
       <h1>Not found</h1>
-      <Link to="/">Go to your threads</Link>
-    </>
-  );
-}
-
-function Shell({
-  user,
-  path,
-  onLogout,
-  children,
-}: {
-  user: User;
-  path: string;
-  onLogout: () => void;
-  children: ReactNode;
-}) {
-  const links: [string, string][] = [
-    ["/", "Threads"],
-    ["/projects", "Projects"],
-    ["/settings/account", "Account"],
-    ["/settings/security", "Security"],
-    ["/settings/github", "GitHub"],
-  ];
-  if (user.isAdmin) links.push(["/admin", "Admin"]);
-  const current = (to: string) =>
-    to === "/" ? path === "/" || path.startsWith("/threads/") : path === to;
-  return (
-    <>
-      <nav className="nav">
-        <span className="brand">Holographic Donkey</span>
-        {links.map(([to, label]) => (
-          <Link key={to} to={to} className={current(to) ? "current" : ""}>
-            {label}
-          </Link>
-        ))}
-        <span className="grow" />
-        <span className="muted">{user.displayName}</span>
-        <button type="button" className="link" onClick={onLogout}>
-          Log out
-        </button>
-      </nav>
-      <main className="page">{children}</main>
+      <Link to="/">Start a new thread</Link>
     </>
   );
 }

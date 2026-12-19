@@ -25,20 +25,32 @@ export function navigate(to: string, replace = false) {
 export function Link({
   to,
   className,
+  current,
+  onNavigate,
   children,
 }: {
   to: string;
   className?: string;
+  /** Marks the link as the page that is open now. */
+  current?: boolean;
+  /** Runs when a click opens `to` in this tab. */
+  onNavigate?: () => void;
   children: ReactNode;
 }) {
   function onClick(event: MouseEvent<HTMLAnchorElement>) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey)
       return;
     event.preventDefault();
+    onNavigate?.();
     navigate(to);
   }
   return (
-    <a href={to} className={className} onClick={onClick}>
+    <a
+      href={to}
+      className={className}
+      aria-current={current ? "page" : undefined}
+      onClick={onClick}
+    >
       {children}
     </a>
   );

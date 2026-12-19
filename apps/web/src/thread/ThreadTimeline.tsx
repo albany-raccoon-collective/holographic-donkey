@@ -199,7 +199,7 @@ function ReasonText({ text }: { text: string }) {
       // biome-ignore lint/suspicious/noArrayIndexKey: the parts never move.
       <Fragment key={i}>
         {url && url.origin === location.origin ? (
-          <Link to={url.pathname + url.search + url.hash}>{part}</Link>
+          <Link to={url.href}>{part}</Link>
         ) : (
           part
         )}

@@ -405,7 +405,7 @@ describe("ThreadTimeline", () => {
     });
     try {
       const reason =
-        "Rebuild on the Projects page: https://hd.example.lan/projects\n\nBuild error: see https://evil.example.lan/projects";
+        "Rebuild on the Projects page: https://hd.example.lan/projects\n\nBuild error: see https://evil.example.lan/projects and https://hd.example.lan//evil.example.lan/x and https://hd.example.lan/\\evil.example.lan";
       const { markup } = render([
         {
           type: "turn.ended",
@@ -414,9 +414,15 @@ describe("ThreadTimeline", () => {
         },
       ]);
       expect(markup).toContain(
-        'Projects page: <a href="/projects">https://hd.example.lan/projects</a>\n\nBuild error: see https://evil.example.lan/projects</p>',
+        'Projects page: <a href="https://hd.example.lan/projects">https://hd.example.lan/projects</a>\n\nBuild error: see https://evil.example.lan/projects and ',
       );
-      expect(markup.match(/<a /g)).toHaveLength(1);
+      // A path that starts with // or \ stays on this site's origin.
+      const hrefs = [...markup.matchAll(/<a href="([^"]*)"/g)].map((m) => m[1]);
+      expect(hrefs).toEqual([
+        "https://hd.example.lan/projects",
+        "https://hd.example.lan//evil.example.lan/x",
+        "https://hd.example.lan//evil.example.lan",
+      ]);
     } finally {
       if (saved) Object.defineProperty(globalThis, "location", saved);
       else Reflect.deleteProperty(globalThis, "location");

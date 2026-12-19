@@ -1257,10 +1257,12 @@ export class Turns {
       // no backup to restore, so it would start without the saved work.
       const retryHost =
         thread.restore_retried_at && backupHost ? backupHost : undefined;
+      const newId = crypto.randomUUID();
       hostId = this.deps.hub.place(
         { size, gpus: 0 },
         backupHost ?? undefined,
         retryHost !== undefined,
+        newId,
       );
       if (!hostId) {
         await this.husks.evict(
@@ -1269,7 +1271,7 @@ export class Turns {
         );
         return waitForRoom();
       }
-      huskId = crypto.randomUUID();
+      huskId = newId;
       await this.deps.db.query(
         `INSERT INTO husks (id, thread_id, host_id, state, last_work_at, last_interaction_at)
          VALUES ($1, $2, $3, 'creating', $4, $4)`,
@@ -1291,6 +1293,18 @@ export class Turns {
     };
     const choice = await this.deps.templates.choose(project.id, hostId);
     if (choice === "wait") return { waiting: "template" };
+    if ("failed" in choice) {
+      // No spawn went to the host, so forget the husk and the room that
+      // `place` reserved for it. Without this, each refused turn holds room
+      // on the host until its next capacity report.
+      await this.deps.db.query(
+        "DELETE FROM husks WHERE id = $1 AND state = 'creating'",
+        [huskId],
+      );
+      this.deps.hub.unplace(hostId, huskId);
+      this.onThreadChanged?.(threadId);
+      return fail(choice.failed);
+    }
     // The same job ID on a retry, so the host spawns the husk once.
     const result = await runJob(
       this.deps.hub,

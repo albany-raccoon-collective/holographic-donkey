@@ -176,6 +176,7 @@ export function createApp(deps: AppDeps): App {
     log,
     github: deps.github,
     huskTemplate: config.huskTemplate,
+    webOrigin: config.webOrigin,
     buildTimeoutMs: config.buildTimeoutMs,
     now,
     projectSecrets: (projectId) => secrets.projectValues(projectId),

@@ -435,7 +435,11 @@ function TemplateStatus({
   } else if (template.state === "ready") {
     state = `Ready at commit ${shortCommit(template.commit)}, built ${formatTime(template.builtAt)}.`;
   } else {
-    state = `Failed at commit ${shortCommit(template.commit)}, ${formatTime(template.builtAt)}. New husks start without setup until a build succeeds.`;
+    state = `Failed at commit ${shortCommit(template.commit)}, ${formatTime(template.builtAt)}. ${
+      project.nestedIncus
+        ? "New husks do not start until a build succeeds, because a husk without setup has no Incus."
+        : "New husks start without setup until a build succeeds."
+    }`;
   }
   return (
     <div className={`template template-${template?.state ?? "none"}`}>

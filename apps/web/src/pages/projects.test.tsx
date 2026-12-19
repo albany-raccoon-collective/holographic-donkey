@@ -199,6 +199,7 @@ describe("project template", () => {
   test("shows a failed build with its reason, and the owner rebuilds", async () => {
     const page = await openProjects(me.id);
     expect(page.textContent).toContain("Failed at commit 9f3c2a1");
+    expect(page.textContent).toContain("New husks start without setup");
     expect(page.querySelector(".template-reason")?.textContent).toBe(
       "setup exited with code 1",
     );
@@ -209,6 +210,14 @@ describe("project template", () => {
     await step(() => button(page, "Rebuild").click());
     await settle();
     expect(net.sent("POST /api/projects/proj-1/rebuild")).toHaveLength(1);
+  });
+
+  test("with nested Incus on, a failed build says that new husks do not start (#437)", async () => {
+    const page = await openProjects(me.id, true);
+    expect(page.textContent).toContain(
+      "New husks do not start until a build succeeds",
+    );
+    expect(page.textContent).not.toContain("start without setup");
   });
 
   test("has no rebuild button for a user who is not the owner", async () => {

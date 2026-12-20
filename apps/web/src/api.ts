@@ -193,6 +193,15 @@ export type SessionInfo = {
   userAgent: string;
   ip: string;
 };
+export type McpToken = {
+  id: string;
+  name: string;
+  scope: "read" | "send";
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt: string | null;
+  expired: boolean;
+};
 export type AnthropicCredential = {
   kind: "api-key" | "subscription";
   last4: string;

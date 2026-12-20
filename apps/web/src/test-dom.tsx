@@ -81,13 +81,7 @@ export function setupDom() {
     GlobalRegistrator.register({ url: "http://localhost/" });
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   });
-  afterEach(async () => {
-    const { act } = await import("react");
-    await act(async () => root?.unmount());
-    root = null;
-    container?.remove();
-    container = null;
-  });
+  afterEach(unmount);
   afterAll(async () => {
     await GlobalRegistrator.unregister();
   });
@@ -110,6 +104,15 @@ export async function render(node: ReactNode) {
   root = createRoot(target);
   await act(async () => root?.render(node));
   return target;
+}
+
+/** Unmounts what `render` rendered, as when the user leaves the page. */
+export async function unmount() {
+  const { act } = await import("react");
+  await act(async () => root?.unmount());
+  root = null;
+  container?.remove();
+  container = null;
 }
 
 /** Runs a change inside React's `act`, so the DOM is up to date after it. */

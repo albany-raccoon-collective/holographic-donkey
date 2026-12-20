@@ -447,6 +447,19 @@ export function createFakeApi({
     string,
     { kind: "api-key" | "subscription"; last4: string; updatedAt: string }
   >();
+  /** MCP tokens (#509), by ID. The fake drops a token when it is revoked. */
+  const mcpTokens = new Map<
+    string,
+    {
+      id: string;
+      userId: string;
+      name: string;
+      scope: "read" | "send";
+      createdAt: number;
+      expiresAt: number;
+      lastUsedAt: number | null;
+    }
+  >();
   /** Each user's default model. A user who is not here has null. */
   const defaultModels = new Map<string, ModelChoice | null>([
     ["user-alice", "sonnet"],
@@ -531,6 +544,26 @@ export function createFakeApi({
     last4: "7Kf2",
     updatedAt: created,
   });
+  for (const token of [
+    {
+      id: "mcp-1",
+      name: "Work laptop",
+      scope: "send" as const,
+      createdAt: Date.now() - 12 * DAY,
+      expiresAt: Date.now() + 18 * DAY,
+      lastUsedAt: Date.now() - 2 * 60 * 60 * 1000,
+    },
+    {
+      id: "mcp-2",
+      name: "Old notes reader",
+      scope: "read" as const,
+      createdAt: Date.now() - 10 * DAY,
+      expiresAt: Date.now() - 3 * DAY,
+      lastUsedAt: null,
+    },
+  ]) {
+    mcpTokens.set(token.id, { ...token, userId: "user-alice" });
+  }
   projects.set("proj-1", {
     id: "proj-1",
     repo: "ceceradio/holographic-donkey",
@@ -1770,6 +1803,86 @@ export function createFakeApi({
     endSession(target);
     return json(204, null);
   });
+  route("GET", "/api/me/mcp-tokens", active, (c) => {
+    const now = Date.now();
+    return json(200, {
+      tokens: [...mcpTokens.values()]
+        .filter(
+          (t) => t.userId === c.me().user.id && t.expiresAt > now - 7 * DAY,
+        )
+        .sort(
+          (a, b) =>
+            b.createdAt - a.createdAt ||
+            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+        )
+        .map(({ userId: _, ...t }) => ({
+          ...t,
+          createdAt: iso(t.createdAt),
+          expiresAt: iso(t.expiresAt),
+          lastUsedAt: t.lastUsedAt === null ? null : iso(t.lastUsedAt),
+          expired: t.expiresAt <= now,
+        })),
+    });
+  });
+  route(
+    "POST",
+    "/api/me/mcp-tokens",
+    active,
+    (c) => {
+      const name = str(c.body, "name")?.trim() ?? "";
+      const scope = str(c.body, "scope");
+      // Like the server's zod default: only a missing value means 30.
+      const days =
+        c.body.expiresInDays === undefined ? 30 : c.body.expiresInDays;
+      if (
+        name.length < 1 ||
+        name.length > 64 ||
+        (scope !== "read" && scope !== "send") ||
+        (days !== 7 && days !== 30 && days !== 90)
+      ) {
+        return fail(400, "invalid-request", "Invalid token request.");
+      }
+      const token = {
+        id: newId("mcp"),
+        userId: c.me().user.id,
+        name,
+        scope: scope as "read" | "send",
+        createdAt: Date.now(),
+        expiresAt: Date.now() + days * DAY,
+        lastUsedAt: null,
+      };
+      mcpTokens.set(token.id, token);
+      const { userId: _, ...shown } = token;
+      return json(201, {
+        value: `hd_mcp_${randomToken()}`,
+        token: {
+          ...shown,
+          createdAt: iso(token.createdAt),
+          expiresAt: iso(token.expiresAt),
+          expired: false,
+        },
+      });
+    },
+    { reauth: true },
+  );
+  route(
+    "DELETE",
+    "/api/me/mcp-tokens/:id",
+    active,
+    (c) => {
+      const token = mcpTokens.get(c.params[0] ?? "");
+      if (
+        !token ||
+        token.userId !== c.me().user.id ||
+        token.expiresAt <= Date.now()
+      ) {
+        return notFound();
+      }
+      mcpTokens.delete(token.id);
+      return json(204, null);
+    },
+    { reauth: true },
+  );
   route("GET", "/api/me/anthropic-credential", active, (c) =>
     json(200, { credential: credentials.get(c.me().user.id) ?? null }),
   );

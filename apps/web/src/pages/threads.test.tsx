@@ -1058,6 +1058,9 @@ describe("cancel", () => {
     const { page } = await openThread(thread({ activeTurnId: running.id }), [
       running,
     ]);
+    expect(page.querySelector(".running-bar span")?.textContent).toBe(
+      "Claude is working · billed to you",
+    );
     net.answer(cancelPath(running.id), {
       status: 202,
       body: { turn: running },
@@ -1065,6 +1068,20 @@ describe("cancel", () => {
     await step(() => button(page, "Cancel turn").click());
     await settle();
     expect(net.sent(cancelPath(running.id))).toHaveLength(1);
+  });
+
+  test("the running banner names the member who pays for the turn (#477)", async () => {
+    const running = turn("turn-run", {
+      status: "running",
+      senderUserId: mallory.id,
+    });
+    const { page } = await openThread(thread({ activeTurnId: running.id }), [
+      running,
+    ]);
+    expect(page.querySelector(".running-bar span")?.textContent).toBe(
+      `Claude is working · billed to ${mallory.displayName}`,
+    );
+    expect(button(page, "Cancel turn")).toBeDefined();
   });
 
   test("cancels a queued turn, which then shows as cancelled", async () => {

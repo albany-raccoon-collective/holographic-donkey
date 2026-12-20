@@ -72,11 +72,14 @@ The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
    Copy the value: the page shows it one time.
 2. Make the session's config directory, and trust Caddy's root certificate for Claude Code.
    `NODE_EXTRA_CA_CERTS` adds the certificate for Claude Code only.
-   On chocolate, the root certificate is `/var/lib/holographic-donkey/caddy-root.crt`; on another machine, copy it from there.
+   On chocolate, the root certificate is `/var/lib/holographic-donkey/caddy-root.crt`.
+   Only root can read that directory, so copy the certificate to your own config directory first.
+   On another machine, copy it from chocolate to `~/.config/hd/caddy-root.crt`.
 
    ```sh
+   mkdir -p ~/.config/hd && sudo install -m 0644 /var/lib/holographic-donkey/caddy-root.crt ~/.config/hd/caddy-root.crt
    export CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator
-   export NODE_EXTRA_CA_CERTS=/var/lib/holographic-donkey/caddy-root.crt
+   export NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt
    mkdir -m 700 -p "$CLAUDE_CONFIG_DIR"
    ```
 
@@ -122,7 +125,7 @@ The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
 
    ```sh
    CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator \
-     NODE_EXTRA_CA_CERTS=/var/lib/holographic-donkey/caddy-root.crt \
+     NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt \
      GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
      claude
    ```

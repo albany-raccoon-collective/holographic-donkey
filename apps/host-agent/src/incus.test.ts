@@ -2418,8 +2418,10 @@ test.if(inGroup("b"))(
       return JSON.parse(proc.stdout.toString()).status as string;
     };
     const refused = (result: JobResult) =>
-      result.ok ? "ok" : `${result.error.code}: ${result.error.message}`;
-    const full = `no-capacity: ${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`;
+      result.ok
+        ? "ok"
+        : `${result.error.code} [${result.error.reason}]: ${result.error.message}`;
+    const full = `no-capacity [awake-limit]: ${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`;
     try {
       // a and b count as awake: the count, and the room of a template build.
       expect(

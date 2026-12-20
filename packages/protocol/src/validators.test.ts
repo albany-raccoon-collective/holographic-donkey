@@ -330,6 +330,58 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     },
   ],
   [
+    "job.result (no-capacity at the awake limit)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: {
+          code: "no-capacity",
+          message: "The host has its planned number of awake husks (2).",
+          reason: "awake-limit",
+        },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: {
+          code: "no-capacity",
+          message: "The host has its planned number of awake husks (2).",
+          reason: "awake",
+        },
+      },
+    },
+  ],
+  [
+    "job.result (plain no-capacity)",
+    JobResultMessageSchema,
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: { code: "no-capacity", message: "the project has no room" },
+      },
+    },
+    {
+      type: "job.result",
+      jobId: "job-7",
+      result: {
+        ok: false,
+        error: {
+          code: "no-capacity",
+          message: "the project has no room",
+          reason: null,
+        },
+      },
+    },
+  ],
+  [
     "job.result (restore-failed)",
     JobResultMessageSchema,
     {

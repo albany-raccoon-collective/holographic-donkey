@@ -70,6 +70,7 @@ export class JobFailure extends Error {
   constructor(
     readonly code: JobError["code"],
     message: string,
+    readonly reason?: JobError["reason"],
   ) {
     super(message);
   }

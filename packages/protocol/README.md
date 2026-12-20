@@ -56,6 +56,9 @@ The two fakes talk only through encoded frames, so connect them with `createTran
 - `stop` runs in this order: back up the husk to the host's state directory, stop the VM, then shrink its quota to 256 MiB and 1 CPU.
   The output gives the backup's size and the parts dropped to stay under the size limit, or `null` for no backup.
   `wake` sets the size back before the VM starts, and fails with `no-capacity` if the project has no room.
+- A `spawn` or `wake` that fails with `no-capacity` because the host has its planned number of awake husks (#408) has `reason: "awake-limit"` on its `JobError` (#419).
+  Then only a pause of a running husk makes room.
+  A `no-capacity` without a reason is a plain no-capacity.
 - `delete` removes the husk's backup unless `keepBackup` is true.
   Without `keepBackup`, it also removes the backup of a husk that no longer exists, and succeeds, so a thread delete after a lifecycle delete leaves no backup.
   A `spawn` with `restoreFrom` restores that husk's backup after the clone, deletes it, and reports `restored`.

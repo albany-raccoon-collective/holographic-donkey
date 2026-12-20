@@ -89,7 +89,8 @@ With no value, the host agent limits no awake husks, as before #408.
   This keeps to the real memory plan: the count of husks and one build, or one more husk in the room of the build.
   Before #408, Incus could fit more awake husks, such as on a new host whose planned stopped husks do not exist yet, but more husks than this do not fit the real memory.
 - A `spawn` or a `wake` of a paused or stopped husk over the limit fails with `no-capacity`, before it changes anything.
-  The message starts with `The host has its planned number of awake husks` (`AWAKE_LIMIT_MESSAGE`), and the control plane then pauses an idle running husk.
+  The error has `reason: "awake-limit"`, and the control plane then pauses an idle running husk (#419).
+  No other refusal has a reason.
 - Two wakes at the same time cannot take the same slot: a wake holds its slot from its start, and a failed wake gives it back.
 - A `build-template` job waits until no more husks are awake than the count, and while it waits or runs, no husk takes its room.
 - A `stop` of a paused husk resumes it for the backup without a slot, because the stop frees the room again soon after.

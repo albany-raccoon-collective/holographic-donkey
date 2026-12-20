@@ -1,7 +1,6 @@
 import type {
   HuskStateReport,
   Job,
-  JobError,
   JobResult,
 } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
@@ -22,18 +21,6 @@ import type { Logger } from "./log.ts";
 export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 /** An eviction that got no `capacity` report in this time stops blocking the next one. */
 const EVICTION_SETTLE_MS = 60 * 1000;
-
-/**
- * The start of the host agent's `no-capacity` message when the host has its
- * planned number of awake husks (#408), as `AWAKE_LIMIT_MESSAGE` in
- * apps/host-agent/src/agent.ts. Then only a pause makes room.
- */
-export const AWAKE_LIMIT_MESSAGE =
-  "The host has its planned number of awake husks";
-
-/** True if a job failed because the host has no room for one more awake husk. */
-export const awakeLimit = (error: JobError) =>
-  error.code === "no-capacity" && error.message.startsWith(AWAKE_LIMIT_MESSAGE);
 
 export type LifecycleAction = "pause" | "stop" | "delete";
 
@@ -249,7 +236,11 @@ export class Husks {
     if (!result.ok && !running) {
       if (result.error.code === "no-capacity") {
         if (key) this.refusedWakes.set(name, refused + 1);
-        await this.evict([hostId], threadId, awakeLimit(result.error));
+        await this.evict(
+          [hostId],
+          threadId,
+          result.error.reason === "awake-limit",
+        );
         return "no-room";
       }
       return { error: result.error.message };

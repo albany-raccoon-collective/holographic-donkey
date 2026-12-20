@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import {
   existsSync,
   mkdtempSync,
@@ -49,7 +49,7 @@ import { WRITE_AGENT_PATH_SCRIPT } from "./template.ts";
 //   HD_TEST_GITHUB_TOKEN   a GitHub token that can read REPO, which plays the
 //                          control plane's short-lived token
 //   HD_INCUS_GROUP         optional: a or b runs only that group of tests (#433)
-// The test deletes its husk at the end.
+// Each test deletes its husks and templates at its end, also when it fails.
 //
 // The tests are in two groups with about the same time. The groups share no
 // state, so test-incus.sh runs them at the same time, each in its own project.
@@ -93,18 +93,30 @@ const testHusks = new Set([
 
 const driver = new IncusDriver({ project, base: template });
 const backupDir = mkdtempSync(join(tmpdir(), "hd-backups-"));
-/** Templates and husks the template test made, deleted at the end. */
+/** Templates and husks the tests made, deleted after each test. */
 const made = { templates: new Set<string>(), husks: new Set<string>() };
-afterAll(async () => {
-  rmSync(backupDir, { recursive: true, force: true });
-  if (!enabled) return;
+const cleanUp = async () => {
   for (const id of testHusks) await driver.remove(id).catch(() => {});
   for (const id of made.husks) await driver.remove(id).catch(() => {});
   for (const name of made.templates) {
     await driver.deleteTemplate(name).catch(() => {});
   }
+  made.husks.clear();
+  made.templates.clear();
   await driver.removeBuilds().catch(() => {});
-});
+};
+// A test that fails or times out leaves its VMs. The project's disk limit
+// would then fail the next tests of the group on limits.disk (#462), so each
+// test starts with only the base VM. No test uses a husk or a template of an
+// earlier test. A running VM can take a while to delete.
+afterEach(async () => {
+  if (enabled) await cleanUp();
+}, 300_000);
+// The last net, and the only place for the backup folder.
+afterAll(async () => {
+  rmSync(backupDir, { recursive: true, force: true });
+  if (enabled) await cleanUp();
+}, 300_000);
 
 const asked: TokenRequest[] = [];
 
@@ -1429,13 +1441,8 @@ test.if(inGroup("a"))(
         ],
         { user: "root", timeoutMs: 600_000 },
       );
-    // The CI project has a 40 GiB disk limit. Earlier tests keep their
-    // templates until afterAll, so free their disk first, and delete this
-    // test's template and husk at its end.
-    for (const name of made.templates) {
-      await driver.deleteTemplate(name);
-      made.templates.delete(name);
-    }
+    // The CI project has a 40 GiB disk limit. afterEach deletes the
+    // templates and husks of earlier tests.
     let nestedTemplate = "";
     try {
       const out = output(
@@ -2367,14 +2374,8 @@ test.if(inGroup("b"))(
       memoryMiB: 1024,
       diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
     };
-    // The project's disk limit holds the base VM and two copies, so free
-    // the templates and husks that earlier tests left for afterAll.
-    for (const id of made.husks) await driver.remove(id).catch(() => {});
-    for (const name of made.templates) {
-      await driver.deleteTemplate(name).catch(() => {});
-    }
-    made.husks.clear();
-    made.templates.clear();
+    // The project's disk limit holds the base VM and two copies. afterEach
+    // deleted the templates and husks of earlier tests.
     // Husks made without spawn jobs, so the test needs no clone. The host
     // agent finds them at init: a runs, and c is paused. b has no VM, but
     // the driver lists it as running, so the guard counts it as awake.

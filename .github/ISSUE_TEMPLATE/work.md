@@ -1,5 +1,5 @@
 ---
-name: Feature or spike
+name: Work item
 about: A piece of work for one track, specced well enough for an agent thread to pick up
 labels: needs-spec
 ---
@@ -12,7 +12,7 @@ labels: needs-spec
 
 ## Context
 
-<!-- Links to PLAN.md sections, contracts in packages/protocol, and related issues. -->
+<!-- Links to the plan doc, related issues, and the code this work touches. -->
 
 ## Scope
 
@@ -20,13 +20,17 @@ labels: needs-spec
 
 ## Out of scope
 
-<!-- What not to touch, especially other tracks' directories and packages/protocol. -->
+<!-- What not to touch, especially other tracks' directories and restricted directories. -->
 
 ## Acceptance criteria
 
 <!-- Checks a reviewer can run. -->
 
 - [ ]
+
+## Decided
+
+<!-- Decisions already made for this spec, each with who decided it and the date. -->
 
 ## Open questions
 

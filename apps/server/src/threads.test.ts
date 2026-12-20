@@ -3744,10 +3744,13 @@ describe("sidebar groups (#460)", () => {
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
     });
-    expect((await send(alice, threadId)).status).toBe(202);
+    const first = await send(alice, threadId);
+    expect(first.status).toBe(202);
     await until(
       async () => (await turns(alice, threadId))[0]?.status === "running",
     );
+    const [huskId] = [...host.agent.husks.keys()];
+    const runner = host.runnerFor(huskId as string);
     const refused = await bob.client.req(
       "POST",
       `/api/threads/${threadId}/archive`,
@@ -3759,7 +3762,10 @@ describe("sidebar groups (#460)", () => {
     expect((await listed(alice, threadId))?.archivedAt).toBeNull();
     expect(await husk(threadId)).toBe("running");
 
-    for (const runner of host.runners.values()) runner.finishTurns();
+    // A turn is running in the database before turn.start reaches the
+    // runner, so wait for the runner before it finishes the turn.
+    await until(() => runner.running.has(first.body.turn.id));
+    runner.finishTurns();
     await until(
       async () => (await turns(alice, threadId))[0]?.status === "completed",
     );
@@ -3773,7 +3779,8 @@ describe("sidebar groups (#460)", () => {
     expect((await listed(alice, threadId))?.archivedAt).toBeString();
     await until(async () => (await husk(threadId)) === "paused");
 
-    expect((await send(alice, threadId)).status).toBe(202);
+    const second = await send(alice, threadId);
+    expect(second.status).toBe(202);
     expect((await listed(bob, threadId))?.archivedAt).toBeNull();
     await until(
       async () => (await turns(alice, threadId))[1]?.status === "running",
@@ -3781,7 +3788,8 @@ describe("sidebar groups (#460)", () => {
     expect(await husk(threadId)).toBe("running");
     // An earlier turn ended after bob's last visit, but a turn runs now.
     expect((await listed(bob, threadId))?.yourTurn).toBe(false);
-    for (const runner of host.runners.values()) runner.finishTurns();
+    await until(() => runner.running.has(second.body.turn.id));
+    runner.finishTurns();
   });
 
   test("unarchive clears the flag for all members", async () => {

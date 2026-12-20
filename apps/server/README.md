@@ -49,6 +49,7 @@ Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-
 To add a tool, add it to `mcpTools` with a name, a description, a Zod input object, a scope, and a handler.
 `callTool` caps each result at 20,000 characters (`MAX_RESULT_CHARS`), for every caller.
 A tool that returns a list uses `fitPage`, so that a page holds as many items as fit.
+The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the same functions as their routes in `routes/threads.ts`, so a turn from a tool is billed to the token's user and gets that user's cap.
 [API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
 
 To add the endpoint to Claude Code, make a token with `POST /api/me/mcp-tokens` (the Account page, #510), then run:

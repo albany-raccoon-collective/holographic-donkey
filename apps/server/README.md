@@ -64,7 +64,7 @@ The HD orchestrator runs as a separate Claude Code session (#514):
 
 - It has its own config directory (`CLAUDE_CONFIG_DIR`), with its own user settings, user MCP servers, login, and history.
   Project files in the working directory, such as `.claude/settings.json`, `.mcp.json`, and `CLAUDE.md`, still load.
-- This session has no sudo and no hd-agent (chocolate's root helper).
+- Do not give this session sudo or hd-agent (chocolate's root helper).
   Run the setup steps below in your own shell; only step 2 uses sudo.
 - It uses its own small fine-grained GitHub token in `GH_TOKEN`, not the admin login of `gh auth login`.
 - Its MCP token belongs to cece's own account, as a `send` token named for chocolate (#514, Q1 A), so each turn runs on cece's subscription.
@@ -150,7 +150,7 @@ The HD orchestrator runs as a separate Claude Code session (#514):
 
 To revoke a token, select Revoke next to it on the Account page.
 The next request with it gets `HTTP 401`.
-Then remove it from Claude Code with `claude mcp remove --scope user hd`, and add a new token with step 4.
+Then remove it from Claude Code with `CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator claude mcp remove --scope user hd`, and add a new token with step 4.
 
 ## Settings
 

@@ -3404,3 +3404,168 @@ describe("routing", () => {
     await rm(dir, { recursive: true });
   });
 });
+
+describe("sidebar groups (#460)", () => {
+  const listed = async (user: ActiveUser, threadId: string) =>
+    (
+      (await user.client.req("GET", "/api/threads")).body.threads as {
+        id: string;
+        yourTurn: boolean;
+        turnQueued: boolean;
+        activeTurnId: string | null;
+        archivedAt: string | null;
+      }[]
+    ).find((t) => t.id === threadId);
+  const send = (user: ActiveUser, threadId: string) =>
+    user.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Go",
+    });
+  const husk = async (threadId: string) =>
+    (
+      await h.db.query<{ state: string }>(
+        "SELECT state FROM husks WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
+        [threadId],
+      )
+    )[0]?.state;
+
+  test("a queued turn with no running turn sets turnQueued, and Your turn waits for it", async () => {
+    const { alice, threadId } = await sharedThread();
+    expect(await listed(alice, threadId)).toMatchObject({
+      yourTurn: false,
+      turnQueued: false,
+    });
+    // No host is connected, so the turn stays queued.
+    expect((await send(alice, threadId)).status).toBe(202);
+    expect(await listed(alice, threadId)).toMatchObject({
+      activeTurnId: null,
+      turnQueued: true,
+      yourTurn: false,
+    });
+    const view = await alice.client.req("GET", `/api/threads/${threadId}`);
+    expect(view.body.thread.turnQueued).toBe(true);
+    const refused = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/archive`,
+      {},
+    );
+    expect(refused.status).toBe(409);
+    expect(refused.body.error.code).toBe("turn-active");
+  });
+
+  test("Your turn follows each member's last seen time alone", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    await connectHost(h, "host-1");
+    expect((await send(alice, threadId)).status).toBe(202);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    expect((await listed(alice, threadId))?.yourTurn).toBe(true);
+    expect((await listed(bob, threadId))?.yourTurn).toBe(true);
+
+    h.advance(1_000);
+    const seen = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/seen`,
+      {},
+    );
+    expect(seen.status).toBe(204);
+    expect((await listed(alice, threadId))?.yourTurn).toBe(false);
+    expect((await listed(bob, threadId))?.yourTurn).toBe(true);
+
+    // A turn that ends after alice's visit puts the thread back for her.
+    h.advance(1_000);
+    expect((await send(bob, threadId)).status).toBe(202);
+    await until(
+      async () => (await turns(alice, threadId))[1]?.status === "completed",
+    );
+    expect((await listed(alice, threadId))?.yourTurn).toBe(true);
+
+    // A non-member cannot mark it seen.
+    const carol = await activeUser(h, "carol");
+    expect(
+      (await carol.client.req("POST", `/api/threads/${threadId}/seen`, {}))
+        .status,
+    ).toBe(404);
+  });
+
+  test("archive is refused while a turn runs, then pauses the husk for all members; a message unarchives and wakes it", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    expect((await send(alice, threadId)).status).toBe(202);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const refused = await bob.client.req(
+      "POST",
+      `/api/threads/${threadId}/archive`,
+      {},
+    );
+    expect(refused.status).toBe(409);
+    expect(refused.body.error.code).toBe("turn-active");
+    expect(refused.body.error.message).toContain("queued or running");
+    expect((await listed(alice, threadId))?.archivedAt).toBeNull();
+    expect(await husk(threadId)).toBe("running");
+
+    for (const runner of host.runners.values()) runner.finishTurns();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    const archived = await bob.client.req(
+      "POST",
+      `/api/threads/${threadId}/archive`,
+      {},
+    );
+    expect(archived.status).toBe(200);
+    expect(archived.body.thread.archivedAt).toBeString();
+    expect((await listed(alice, threadId))?.archivedAt).toBeString();
+    await until(async () => (await husk(threadId)) === "paused");
+
+    expect((await send(alice, threadId)).status).toBe(202);
+    expect((await listed(bob, threadId))?.archivedAt).toBeNull();
+    await until(
+      async () => (await turns(alice, threadId))[1]?.status === "running",
+    );
+    expect(await husk(threadId)).toBe("running");
+    // An earlier turn ended after bob's last visit, but a turn runs now.
+    expect((await listed(bob, threadId))?.yourTurn).toBe(false);
+    for (const runner of host.runners.values()) runner.finishTurns();
+  });
+
+  test("unarchive clears the flag for all members", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    expect(
+      (await alice.client.req("POST", `/api/threads/${threadId}/archive`, {}))
+        .status,
+    ).toBe(200);
+    expect((await listed(bob, threadId))?.archivedAt).toBeString();
+    const reply = await bob.client.req(
+      "POST",
+      `/api/threads/${threadId}/unarchive`,
+      {},
+    );
+    expect(reply.status).toBe(200);
+    expect(reply.body.thread.archivedAt).toBeNull();
+    expect((await listed(alice, threadId))?.archivedAt).toBeNull();
+  });
+
+  test("a non-member cannot archive or unarchive, and the flag does not change", async () => {
+    const { alice, threadId } = await sharedThread();
+    const carol = await activeUser(h, "carol");
+    const archive = (user: ActiveUser) =>
+      user.client.req("POST", `/api/threads/${threadId}/archive`, {});
+    const unarchive = (user: ActiveUser) =>
+      user.client.req("POST", `/api/threads/${threadId}/unarchive`, {});
+
+    expect((await archive(carol)).status).toBe(404);
+    expect((await listed(alice, threadId))?.archivedAt).toBeNull();
+
+    expect((await archive(alice)).status).toBe(200);
+    const archivedAt = (await listed(alice, threadId))?.archivedAt;
+    expect(archivedAt).toBeString();
+    expect((await unarchive(carol)).status).toBe(404);
+    expect((await listed(alice, threadId))?.archivedAt).toBe(archivedAt);
+  });
+});

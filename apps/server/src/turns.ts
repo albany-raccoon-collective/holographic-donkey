@@ -289,7 +289,11 @@ export class Turns {
     model: ModelChoice | null,
     effort: Effort | null,
   ) {
-    await this.deps.db.transaction(async (tx) => {
+    const inserted = await this.deps.db.transaction(async (tx) => {
+      // An archive takes the same row lock, so it sees this turn (#460).
+      await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
+        threadId,
+      ]);
       const inserted = await tx.query(
         `INSERT INTO messages (turn_id, thread_id, sender_user_id, text)
          VALUES ($1, $2, $3, $4) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
@@ -301,7 +305,13 @@ export class Turns {
            VALUES ($1, $2, $3, 'queued', $4, $5)`,
           [turnId, threadId, senderUserId, model, effort],
         );
+        // A new message unarchives the thread.
+        await tx.query(
+          "UPDATE threads SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL",
+          [threadId],
+        );
       }
+      return inserted.length === 1;
     });
     const [turn] = await turnViews(this.deps.db, "t.id = $1", [turnId]);
     if (
@@ -315,6 +325,8 @@ export class Turns {
       );
     }
     await this.publishTurn(turnId);
+    // The thread view shows the queued turn and the cleared archive.
+    if (inserted) this.onThreadChanged?.(threadId);
     await this.husks.touch(threadId);
     this.kick(threadId);
     return turn;

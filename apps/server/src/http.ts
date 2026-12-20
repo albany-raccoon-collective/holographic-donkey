@@ -45,6 +45,7 @@ export type ErrorCode =
   | "too-many-secrets"
   | "portal-limit"
   | "not-blocked"
+  | "turn-active"
   | "unsupported-media-type"
   | "rate-limited"
   | "internal"
@@ -79,6 +80,7 @@ const STATUS: Record<ErrorCode, number> = {
   "too-many-secrets": 409,
   "portal-limit": 409,
   "not-blocked": 409,
+  "turn-active": 409,
   "unsupported-media-type": 415,
   "rate-limited": 429,
   internal: 500,

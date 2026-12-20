@@ -406,6 +406,26 @@ export class Husks {
     }, this.deps.settings.sweepIntervalMs);
   }
 
+  /**
+   * Pauses the thread's running husk now, as an archive does (#460), with
+   * the sweeper's checks: never while a turn is queued or running. Returns
+   * true if the host paused it.
+   */
+  async pause(threadId: string): Promise<boolean> {
+    const husk = await one(
+      this.deps.db,
+      `SELECT id, host_id FROM husks WHERE id = (${currentHuskId("$1")})
+       AND state = 'running' AND host_id IS NOT NULL`,
+      [threadId],
+    );
+    if (!husk || !this.deps.hub.isConnected(husk.host_id as string)) {
+      return false;
+    }
+    return this.act(husk.id as string, threadId, (current) =>
+      current.state === "running" ? "pause" : undefined,
+    );
+  }
+
   close(): void {
     clearInterval(this.timer);
   }

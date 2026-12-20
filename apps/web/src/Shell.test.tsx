@@ -35,6 +35,8 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     members: [alice],
     husk: null,
     activeTurnId: null,
+    turnQueued: false,
+    archivedAt: null,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",
@@ -95,6 +97,30 @@ describe("sidebar", () => {
       ["Active", ["Title b", "Title d"]],
       ["Inactive", ["Title a", "Title c"]],
     ]);
+  });
+
+  test("puts each thread in one of four groups, in the order Your turn, Active, Inactive, Archived (#460)", async () => {
+    const page = await open([
+      thread("archived", { archivedAt: "2026-12-11T00:00:00Z" }),
+      thread("queued", { turnQueued: true, yourTurn: false }),
+      thread("idle", { yourTurn: false }),
+      thread("mine", { yourTurn: true }),
+      thread("running", { activeTurnId: "turn-r" }),
+      thread("seen"),
+    ]);
+    expect(groups(page)).toEqual([
+      ["Your turn", ["Title mine"]],
+      ["Active", ["Title queued", "Title running"]],
+      ["Inactive", ["Title idle", "Title seen"]],
+      ["Archived", ["Title archived"]],
+    ]);
+  });
+
+  test("an archived thread stays under Archived, also with Your turn set", async () => {
+    const page = await open([
+      thread("a", { archivedAt: "2026-12-11T00:00:00Z", yourTurn: true }),
+    ]);
+    expect(groups(page)).toEqual([["Archived", ["Title a"]]]);
   });
 
   test("shows the project, the husk state, and Shared, and marks the open thread", async () => {

@@ -246,6 +246,8 @@ a {
   position: sticky;
   top: 0;
   flex: 0 0 272px;
+  /* Without this, a long title makes the sidebar wider than its basis. */
+  min-width: 0;
   height: 100dvh;
   display: flex;
   flex-direction: column;

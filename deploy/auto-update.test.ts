@@ -1561,6 +1561,34 @@ rebuild_template ${OLD} ${NEW}
   expect(rebuilt("apps/server/src/index.ts")).toBe(false);
 });
 
+test("install.sh makes a 0700 deploy/ 0755 with a root owner, and the files keep their modes (#531)", () => {
+  // A push of a 0700 copy left /opt/holographic-donkey/deploy 0700.
+  const to = join(dir, "base/deploy");
+  mkdirSync(to, { recursive: true });
+  writeFileSync(join(to, "build-husk-base.sh"), "build\n");
+  chmodSync(join(to, "build-husk-base.sh"), 0o775);
+  writeFileSync(join(to, "server.env.example"), "env\n");
+  chmodSync(join(to, "server.env.example"), 0o644);
+  chmodSync(to, 0o700);
+  // Runs the mode lines at the start of install.sh. The test is not root,
+  // so chown only records its arguments.
+  const block = readFileSync(join(import.meta.dir, "install.sh"), "utf8").match(
+    /^chown root:root "\$base\/deploy"\nchmod 0755 "\$base\/deploy"$/m,
+  )?.[0];
+  expect(block).toBeDefined();
+  const r = sh(
+    `chown() { call chown "$@"; }\nbase=${dir}/base\n${block}\necho set`,
+  );
+  expect(r.out).toBe("set\n");
+  expect(r.code).toBe(0);
+  expect(readFileSync(join(dir, "calls"), "utf8")).toBe(
+    `chown root:root ${to}\n`,
+  );
+  expect(statSync(to).mode & 0o777).toBe(0o755);
+  expect(statSync(join(to, "build-husk-base.sh")).mode & 0o777).toBe(0o775);
+  expect(statSync(join(to, "server.env.example")).mode & 0o777).toBe(0o644);
+});
+
 test("install.sh and copy_deploy copy the top-level files of deploy/, skip a subfolder, and exit 0", () => {
   const from = join(dir, "src/deploy");
   writeFileSync(join(from, "lib.sh"), "lib\n");

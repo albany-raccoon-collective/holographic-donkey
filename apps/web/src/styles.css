@@ -155,20 +155,58 @@ a {
 
 .item-tool summary {
   cursor: pointer;
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  /* A flex summary has no marker, so draw one. */
+  list-style: none;
+}
+
+.item-tool summary::-webkit-details-marker {
+  display: none;
+}
+
+.item-tool summary::before {
+  content: "▸";
+  flex: none;
+  color: var(--muted);
+}
+
+.item-tool[open] > summary::before {
+  content: "▾";
 }
 
 .tool-name {
   font-weight: 600;
 }
 
+/* A collapsed call shows at most 2 lines of its command, and keeps the
+   command's own line breaks. An open call shows all of it. The server's
+   Content-Security-Policy forbids inline styles, so this is a class. */
 .tool-summary {
+  flex: 1;
+  min-width: 0;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 13px;
   color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+details[open] > summary > .tool-summary {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  overflow: visible;
 }
 
 .tool-state {
-  margin-left: 8px;
+  flex: none;
   font-size: 12px;
   color: var(--accent);
 }

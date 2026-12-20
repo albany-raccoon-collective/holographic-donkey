@@ -316,6 +316,76 @@ function str(body: Body, key: string): string | null {
 }
 
 /**
+ * The recorded events plus two Bash calls in turn 1 (#476): one with a
+ * 3-line command and one that fails, so the collapsed summary and the error
+ * state have something to show. The calls come before the turn's closing text.
+ */
+function withBashCalls(events: readonly AgentEvent[]): AgentEvent[] {
+  const bash = (
+    id: string,
+    command: string,
+    output: string,
+    isError = false,
+  ) => [
+    {
+      type: "assistant",
+      message: {
+        id: `msg_${id}`,
+        model: "claude-sonnet-5-5",
+        content: [{ type: "tool_use", id, name: "Bash", input: { command } }],
+      },
+      parent_tool_use_id: null,
+    },
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: id,
+            content: output,
+            is_error: isError,
+          },
+        ],
+      },
+      parent_tool_use_id: null,
+    },
+  ];
+  const extra = [
+    ...bash(
+      "toolu_fake_bash_1",
+      'cd "$(mktemp -d)"\nprintf "apple\\n" > notes.txt\ncat notes.txt && wc -c notes.txt && echo "the file has one word and a newline, as the user asked in the message"',
+      "apple\n6 notes.txt\nthe file has one word and a newline, as the user asked in the message",
+    ),
+    ...bash(
+      "toolu_fake_bash_2",
+      "cat missing.txt",
+      "cat: missing.txt: No such file or directory",
+      true,
+    ),
+  ];
+  // Put the calls before the reply's last assistant event, and number turn 1's
+  // events again.
+  const own = (e: AgentEvent) =>
+    e.type === "turn.event" && e.turnId === "turn-1";
+  const last = events.findLastIndex(
+    (e) =>
+      own(e) && (e as { event: { type?: string } }).event.type === "assistant",
+  );
+  const merged = [
+    ...events.slice(0, last),
+    ...extra.map(
+      (event) =>
+        ({ type: "turn.event", turnId: "turn-1", seq: 0, event }) as AgentEvent,
+    ),
+    ...events.slice(last),
+  ];
+  let seq = 0;
+  return merged.map((e) => (own(e) ? ({ ...e, seq: ++seq } as AgentEvent) : e));
+}
+
+/**
  * `webOrigin` is the spec's `WEB_ORIGIN`: the only `Origin` that requests
  * which change data, and the stream WebSocket, may have. With
  * `githubApp: false`, the fake acts as a server with no GitHub App.
@@ -544,7 +614,10 @@ export function createFakeApi({
     ],
     createdAt: iso(Date.now() - 2 * DAY),
     updatedAt: iso(Date.now() - DAY),
-    events: recordedAgentEvents.map((event, i) => ({ seq: i + 1, event })),
+    events: withBashCalls(recordedAgentEvents).map((event, i) => ({
+      seq: i + 1,
+      event,
+    })),
     services: servicesView({
       ...servicesReportExamples.everyState,
       services: [

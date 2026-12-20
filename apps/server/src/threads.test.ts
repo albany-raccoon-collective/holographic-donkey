@@ -683,6 +683,256 @@ describe("turns", () => {
     expect(ended.reason).toBe(HUSK_DELETED_REASON);
   });
 
+  test("send now cancels the running turn and starts the chosen turn before older queued turns", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    const third = crypto.randomUUID();
+    // Bob's cap is 1, and his running turn holds it. The press cancels that
+    // turn, so his slot comes free for his chosen turn.
+    await h.db.query(
+      "UPDATE users SET max_concurrent_turns = 1 WHERE id = $1",
+      [bob.id],
+    );
+    await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: first,
+      text: "Long",
+    });
+    await until(async () => host.runners.size === 1);
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    await until(async () => runner.running.has(first));
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: second,
+      text: "Queued first",
+    });
+    await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: third,
+      text: "Queued second",
+      model: "haiku",
+      effort: "low",
+    });
+
+    // Any member can press it, also on another member's turn.
+    const pressed = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${third}/send-now`,
+      { runningTurnId: first },
+    );
+    expect(pressed.status).toBe(202);
+    expect(pressed.body.turn.id).toBe(third);
+    await until(async () => runner.running.has(third));
+    const byId = async () =>
+      new Map<string, { status: string }>(
+        (await turns(alice, threadId)).map((t: { id: string }) => [t.id, t]),
+      );
+    let now = await byId();
+    expect(now.get(first)?.status).toBe("cancelled");
+    expect(now.get(second)?.status).toBe("queued");
+    expect(now.get(third)?.status).toBe("running");
+    // The turn keeps its model and effort.
+    expect(runner.models.get(third)).toBe("haiku");
+    expect(runner.efforts.get(third)).toBe("low");
+
+    // A press after the turn started changes nothing and gives no error.
+    const late = await bob.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${third}/send-now`,
+      { runningTurnId: first },
+    );
+    expect(late.status).toBe(202);
+    expect(late.body.turn.status).toBe("running");
+    expect(runner.running.has(third)).toBe(true);
+
+    // The other queued turn runs after it.
+    runner.finishTurns();
+    await until(async () => runner.running.has(second));
+    now = await byId();
+    expect(now.get(third)?.status).toBe("completed");
+    runner.finishTurns();
+    await until(async () => (await byId()).get(second)?.status === "completed");
+    const ended = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${second}/send-now`,
+      { runningTurnId: null },
+    );
+    expect(ended.body.error.code).toBe("turn-ended");
+  });
+
+  test("send now with no running turn starts the turn, and a turn ID of another thread gives 404", async () => {
+    const { alice, bob, projectId, threadId } = await sharedThread();
+    await connectHost(h, "host-1", { runner: { autoComplete: false } });
+    await h.db.query(
+      "UPDATE users SET max_concurrent_turns = 1 WHERE id = $1",
+      [bob.id],
+    );
+    // Bob's one slot goes to a turn on another thread that he shares.
+    const other = await alice.client.req("POST", "/api/threads", {
+      projectId,
+      title: "Other",
+    });
+    const otherId = other.body.thread.id as string;
+    await alice.client.req("POST", `/api/threads/${otherId}/members`, {
+      username: "bob",
+    });
+    const bobsRunning = crypto.randomUUID();
+    await bob.client.req("POST", `/api/threads/${otherId}/messages`, {
+      turnId: bobsRunning,
+      text: "Long",
+    });
+    await until(
+      async () => (await turns(bob, otherId))[0]?.status === "running",
+    );
+    // On this thread, Bob's turn is first and waits on cap, so no turn runs.
+    const waits = crypto.randomUUID();
+    const chosen = crypto.randomUUID();
+    await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: waits,
+      text: "Waits on cap",
+    });
+    await until(async () => (await turns(bob, threadId))[0]?.waiting === "cap");
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: chosen,
+      text: "Now",
+    });
+    await h.app.services.turns.idle();
+
+    // The other thread's path with this thread's turn ID changes neither thread.
+    const wrong = await bob.client.req(
+      "POST",
+      `/api/threads/${otherId}/turns/${chosen}/send-now`,
+      { runningTurnId: bobsRunning },
+    );
+    expect(wrong.status).toBe(404);
+    await h.app.services.turns.idle();
+    expect(
+      await h.db.query(
+        "SELECT 1 FROM turns WHERE sent_now_at IS NOT NULL AND status = 'queued'",
+      ),
+    ).toEqual([]);
+    expect((await turns(bob, otherId))[0]?.status).toBe("running");
+    expect((await turns(alice, threadId))[1]?.status).toBe("queued");
+
+    const pressed = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${chosen}/send-now`,
+      { runningTurnId: null },
+    );
+    expect(pressed.status).toBe(202);
+    await until(
+      async () => (await turns(alice, threadId))[1]?.status === "running",
+    );
+    expect((await turns(alice, threadId))[0]?.waiting).toBe("cap");
+    expect((await turns(bob, otherId))[0]?.status).toBe("running");
+  });
+
+  test("send now cancels only the running turn that the member saw", async () => {
+    const { alice, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const seen = crypto.randomUUID();
+    const running = crypto.randomUUID();
+    const queued = crypto.randomUUID();
+    const chosen = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: seen,
+      text: "Seen",
+    });
+    await until(async () => host.runners.size === 1);
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    await until(async () => runner.running.has(seen));
+    for (const [turnId, text] of [
+      [running, "Starts after the seen turn"],
+      [queued, "Queued first"],
+      [chosen, "Now"],
+    ]) {
+      await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+        turnId,
+        text,
+      });
+    }
+    // The turn that the page showed ends, and the next turn starts.
+    runner.finishTurns();
+    await until(async () => runner.running.has(running));
+    const pressed = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${chosen}/send-now`,
+      { runningTurnId: seen },
+    );
+    expect(pressed.status).toBe(202);
+    await h.app.services.turns.idle();
+    const status = async () =>
+      new Map<string, string>(
+        (await turns(alice, threadId)).map(
+          (t: { id: string; status: string }) => [t.id, t.status],
+        ),
+      );
+    expect((await status()).get(running)).toBe("running");
+    expect(runner.running.has(running)).toBe(true);
+    // The chosen turn still goes first.
+    runner.finishTurns();
+    await until(async () => runner.running.has(chosen));
+    expect((await status()).get(running)).toBe("completed");
+    expect((await status()).get(queued)).toBe("queued");
+  });
+
+  test("send now for a sender at the cap gives 409 and cancels nothing", async () => {
+    const { alice, bob, projectId, threadId } = await sharedThread();
+    await connectHost(h, "host-1", { runner: { autoComplete: false } });
+    await h.db.query(
+      "UPDATE users SET max_concurrent_turns = 1 WHERE id = $1",
+      [bob.id],
+    );
+    // Bob's one slot goes to a turn on another thread.
+    const other = await alice.client.req("POST", "/api/threads", {
+      projectId,
+      title: "Other",
+    });
+    const otherId = other.body.thread.id as string;
+    await alice.client.req("POST", `/api/threads/${otherId}/members`, {
+      username: "bob",
+    });
+    await bob.client.req("POST", `/api/threads/${otherId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Long",
+    });
+    await until(
+      async () => (await turns(bob, otherId))[0]?.status === "running",
+    );
+    const running = crypto.randomUUID();
+    const chosen = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: running,
+      text: "Alice's turn",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: chosen,
+      text: "Bob's turn",
+    });
+    const pressed = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${chosen}/send-now`,
+      { runningTurnId: running },
+    );
+    expect(pressed.status).toBe(409);
+    expect(pressed.body.error.code).toBe("sender-at-cap");
+    await h.app.services.turns.idle();
+    const now = await turns(alice, threadId);
+    expect(now.map((t: { status: string }) => t.status)).toEqual([
+      "running",
+      "queued",
+    ]);
+    expect(
+      await h.db.query("SELECT 1 FROM turns WHERE sent_now_at IS NOT NULL"),
+    ).toEqual([]);
+  });
+
   test("a turn fails when its sender's credential is rejected", async () => {
     const { alice, threadId } = await sharedThread();
     await connectHost(h, "host-1", { runner: { autoComplete: false } });

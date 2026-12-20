@@ -638,6 +638,11 @@ const MIGRATIONS: string[] = [
   UPDATE thread_members SET last_seen_at = now();
   ALTER TABLE threads ADD COLUMN archived_at timestamptz;
   `,
+  // Send now (#474). The thread's pump starts the queued turn with the
+  // newest sent_now_at first, then the others in queue order.
+  `
+  ALTER TABLE turns ADD COLUMN sent_now_at timestamptz;
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

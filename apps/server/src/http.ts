@@ -46,6 +46,7 @@ export type ErrorCode =
   | "portal-limit"
   | "not-blocked"
   | "turn-active"
+  | "sender-at-cap"
   | "unsupported-media-type"
   | "rate-limited"
   | "internal"
@@ -81,6 +82,7 @@ const STATUS: Record<ErrorCode, number> = {
   "portal-limit": 409,
   "not-blocked": 409,
   "turn-active": 409,
+  "sender-at-cap": 409,
   "unsupported-media-type": 415,
   "rate-limited": 429,
   internal: 500,

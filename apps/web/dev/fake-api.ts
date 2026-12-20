@@ -1103,11 +1103,17 @@ export function createFakeApi({
     );
   }
 
+  /** When a member pressed Send now on a queued turn (#474). */
+  const sentNowAt = new Map<string, number>();
+
   function pump(thread: FakeThread) {
     if (thread.activeTurnId !== null) return;
-    const next = [...turns.values()].find(
-      (t) => t.threadId === thread.id && t.status === "queued",
-    );
+    // Like the server: the newest Send now first, then queue order.
+    const next = [...turns.values()]
+      .filter((t) => t.threadId === thread.id && t.status === "queued")
+      .sort(
+        (a, b) => (sentNowAt.get(b.id) ?? 0) - (sentNowAt.get(a.id) ?? 0),
+      )[0];
     if (!next) return;
     // The fake has no host with room, so a turn that waits for room keeps waiting.
     if (next.waiting === "room") return;
@@ -2425,6 +2431,30 @@ export function createFakeApi({
       // A running turn ends when the runner confirms.
       setTimeout(() => finish(thread, turn, { status: "cancelled" }), 300);
     } else {
+      return fail(409, "turn-ended", "Turn ended.");
+    }
+    return json(202, { turn });
+  });
+  route("POST", "/api/threads/:id/turns/:turnId/send-now", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    const turn = c.params[1] ? turns.get(c.params[1]) : undefined;
+    if (!thread || turn?.threadId !== thread.id) return notFound();
+    if (turn.status === "queued") {
+      sentNowAt.set(turn.id, Date.now());
+      const running = thread.activeTurnId
+        ? turns.get(thread.activeTurnId)
+        : undefined;
+      // Only the running turn the browser saw. As cancel does, it ends when
+      // the runner confirms.
+      if (
+        running?.status === "running" &&
+        running.id === str(c.body, "runningTurnId")
+      ) {
+        setTimeout(() => finish(thread, running, { status: "cancelled" }), 300);
+      } else {
+        pump(thread);
+      }
+    } else if (turn.status !== "running") {
       return fail(409, "turn-ended", "Turn ended.");
     }
     return json(202, { turn });

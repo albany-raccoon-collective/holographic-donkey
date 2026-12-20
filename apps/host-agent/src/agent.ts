@@ -94,8 +94,8 @@ export const SERVICES_REPORT_INTERVAL_MS = 1000;
 export const HUSK_DELETED_CHANNEL_REASON = "The husk was deleted.";
 /**
  * The start of the `no-capacity` message when the planned running count
- * (#408) has no room for one more awake husk. The control plane then pauses
- * an idle running husk, so it matches this text.
+ * (#408) has no room for one more awake husk. The error also has
+ * `reason: "awake-limit"`, and the control plane reads only that (#419).
  */
 export const AWAKE_LIMIT_MESSAGE =
   "The host has its planned number of awake husks";
@@ -474,8 +474,21 @@ export class HostAgent {
     try {
       return { ok: true, output: await this.runJob(jobId, job) };
     } catch (error) {
-      const code = error instanceof JobFailure ? error.code : "internal";
-      return { ok: false, error: { code, message: errorMessage(error) } };
+      if (!(error instanceof JobFailure)) {
+        return {
+          ok: false,
+          error: { code: "internal", message: errorMessage(error) },
+        };
+      }
+      const { code, reason } = error;
+      return {
+        ok: false,
+        error: {
+          code,
+          message: errorMessage(error),
+          ...(reason && { reason }),
+        },
+      };
     }
   }
 
@@ -836,6 +849,7 @@ export class HostAgent {
       throw new JobFailure(
         "no-capacity",
         `${AWAKE_LIMIT_MESSAGE} (${allowed}${this.building ? " while a template build runs" : ""}). Another husk must pause first.`,
+        "awake-limit",
       );
     }
   }

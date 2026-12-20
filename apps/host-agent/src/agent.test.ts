@@ -803,7 +803,11 @@ test("a wake that Incus refuses for its size fails with no-capacity and leaves t
     kind: "wake",
     huskId: "husk-1",
   });
-  expect(woken.ok ? undefined : woken.error.code).toBe("no-capacity");
+  // Only the awake limit has a reason: this is a plain no-capacity.
+  expect(woken.ok ? undefined : woken.error).toStrictEqual({
+    code: "no-capacity",
+    message: "the project has no room",
+  });
   expect(cp.stateReports.at(-1)?.state).toBe("stopped");
   expect(driver.husks.get("husk-1")).toMatchObject({
     state: "stopped",
@@ -817,8 +821,11 @@ test("a wake that Incus refuses for its size fails with no-capacity and leaves t
 /** A spawn job for another husk of the project. */
 const spawnOf = (huskId: string): Job => ({ ...spawn, huskId });
 /** The error code and the start of the message of a failed job, or "ok". */
+/** "ok", or the error as `code: message`, with ` [reason]` after the code if it has one. */
 const outcome = (result: JobResult) =>
-  result.ok ? "ok" : `${result.error.code}: ${result.error.message}`;
+  result.ok
+    ? "ok"
+    : `${result.error.code}${result.error.reason ? ` [${result.error.reason}]` : ""}: ${result.error.message}`;
 /** How many `capacity` messages the host agent sent. */
 const capacityReports = (wire: ReturnType<typeof link>) =>
   wire.state.framesFromHost.filter(
@@ -832,7 +839,7 @@ test("with a running count, a host allows the count and one more awake husk whil
   expect(outcome(await cp.sendJob("chocolate", spawnOf("b")))).toBe("ok");
   const third = await cp.sendJob("chocolate", spawnOf("c"));
   expect(outcome(third)).toBe(
-    `no-capacity: ${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`,
+    `no-capacity [awake-limit]: ${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`,
   );
   // The refused spawn made no VM and no husk.
   expect(driver.husks.has("c")).toBe(false);
@@ -848,7 +855,9 @@ test("with a running count, a host allows the count and one more awake husk whil
   expect(outcome(await cp.sendJob("chocolate", spawnOf("c")))).toBe("ok");
   // A paused husk does not count, but its wake needs a slot.
   const woken = await cp.sendJob("chocolate", { kind: "wake", huskId: "a" });
-  expect(outcome(woken)).toStartWith(`no-capacity: ${AWAKE_LIMIT_MESSAGE}`);
+  expect(outcome(woken)).toStartWith(
+    `no-capacity [awake-limit]: ${AWAKE_LIMIT_MESSAGE}`,
+  );
   expect(driver.husks.get("a")?.state).toBe("paused");
   expect(cp.stateReports.at(-1)).toMatchObject({ huskId: "c" });
 
@@ -884,7 +893,9 @@ test("with a running count, two wakes at once for the last slot let only one hus
   const first = cp.sendJob("chocolate", { kind: "wake", huskId: "a" });
   await settle();
   const second = await cp.sendJob("chocolate", { kind: "wake", huskId: "b" });
-  expect(outcome(second)).toStartWith(`no-capacity: ${AWAKE_LIMIT_MESSAGE}`);
+  expect(outcome(second)).toStartWith(
+    `no-capacity [awake-limit]: ${AWAKE_LIMIT_MESSAGE}`,
+  );
   release();
   expect(outcome(await first)).toBe("ok");
   // A failed wake gives its slot back.
@@ -1411,7 +1422,7 @@ test("with a running count, a build takes the room of the extra husk: it waits f
   // While the build runs, only the count can be awake.
   const refused = await cp.sendJob("chocolate", spawnOf("c"));
   expect(outcome(refused)).toBe(
-    `no-capacity: ${AWAKE_LIMIT_MESSAGE} (1 while a template build runs). Another husk must pause first.`,
+    `no-capacity [awake-limit]: ${AWAKE_LIMIT_MESSAGE} (1 while a template build runs). Another husk must pause first.`,
   );
   release("build-b2");
   expect((await builtAgain).ok).toBe(true);

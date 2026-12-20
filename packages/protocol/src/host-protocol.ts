@@ -331,6 +331,13 @@ export const JobErrorSchema = z.strictObject({
     "internal",
   ]),
   message: z.string().min(1),
+  /**
+   * Why the job failed, for the control plane to act on, never to show.
+   * `awake-limit`: a `no-capacity` because the host has its planned number of
+   * awake husks (#408). Then only a pause of a running husk makes room (#419).
+   * A `no-capacity` without a reason is a plain no-capacity.
+   */
+  reason: z.enum(["awake-limit"]).optional(),
 });
 export type JobError = z.infer<typeof JobErrorSchema>;
 

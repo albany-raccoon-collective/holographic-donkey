@@ -6,7 +6,6 @@ import type {
   Job,
   JobError,
 } from "@holographic-donkey/protocol";
-import { AWAKE_LIMIT_MESSAGE } from "../../host-agent/src/agent.ts";
 import type { LifecycleSettings } from "./config.ts";
 import {
   type ActiveUser,
@@ -895,7 +894,8 @@ test("with a running count, a refused spawn or wake pauses the idle running husk
       (job.kind === "spawn" || job.kind === "wake") && awake() >= 2
         ? {
             code: "no-capacity",
-            message: `${AWAKE_LIMIT_MESSAGE} (2). Another husk must pause first.`,
+            message: "test awake limit",
+            reason: "awake-limit",
           }
         : undefined,
   });

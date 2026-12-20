@@ -4,8 +4,13 @@ import {
   createContext,
   memo,
   useContext,
+  useEffect,
+  useState,
 } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, {
+  type Components,
+  type ExtraProps,
+} from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 
@@ -21,6 +26,9 @@ import remarkGfm from "remark-gfm";
 // - Syntax colors come from highlight.js classes and `markdown.css`, and
 //   table alignment from classes, so no element gets a `style` attribute and
 //   the strict CSP (`style-src 'self'`) holds.
+// - A fenced code block has a Copy button (#488). It copies the text of the
+//   block's syntax tree, so the clipboard gets the raw code and none of the
+//   highlight markup.
 
 const remarkPlugins = [remarkGfm];
 const rehypePlugins = [rehypeHighlight];
@@ -42,7 +50,61 @@ function alignClass(style: CSSProperties | undefined): string | undefined {
   return typeof align === "string" ? `align-${align}` : undefined;
 }
 
+/** How long the Copy button says "Copied". */
+export const COPIED_MS = 2000;
+
+/** The text under a syntax tree node, without its markup. */
+function textOf(node: { value?: unknown; children?: unknown[] }): string {
+  if (typeof node.value === "string") return node.value;
+  return (node.children ?? [])
+    .map((child) => textOf(child as Parameters<typeof textOf>[0]))
+    .join("");
+}
+
+/**
+ * A fenced code block with a Copy button in a bar above the code, so the
+ * button never covers a code line.
+ */
+function CodeBlock({ node, children }: ComponentProps<"pre"> & ExtraProps) {
+  const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const code = node ? textOf(node) : "";
+  return (
+    <div className="md-code">
+      <div className="md-code-bar">
+        <button
+          type="button"
+          className="small"
+          onClick={() =>
+            navigator.clipboard.writeText(code).then(
+              () => {
+                setCopied(true);
+                setCopyFailed(false);
+              },
+              () => setCopyFailed(true),
+            )
+          }
+        >
+          {copied ? "Copied" : "Copy code"}
+        </button>
+      </div>
+      <pre>{children}</pre>
+      {copyFailed && (
+        <p className="notice" role="status">
+          The copy did not work. Select the code and copy it by hand.
+        </p>
+      )}
+    </div>
+  );
+}
+
 const components: Components = {
+  pre: CodeBlock,
   a({ href, children }) {
     const safe = safeHref(href);
     if (safe === null) return <span className="md-link-text">{children}</span>;

@@ -20,7 +20,7 @@
 .markdown ul,
 .markdown ol,
 .markdown blockquote,
-.markdown pre,
+.markdown .md-code,
 .markdown .md-table {
   margin: 8px 0;
 }
@@ -75,11 +75,28 @@
   overflow-wrap: anywhere;
 }
 
-/* A long code line scrolls inside the block, also on a phone. */
-.markdown pre {
+/* A code block: a bar with the Copy button above the code. The bar takes its
+   own line, so the button never covers code, also on a phone. */
+.markdown .md-code {
   background: var(--code-bg);
   border-radius: 4px;
-  padding: 8px 10px;
+}
+
+.markdown .md-code-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 6px 0;
+}
+
+.markdown .md-code .notice {
+  margin: 0;
+  padding: 0 10px 8px;
+}
+
+/* A long code line scrolls inside the block, also on a phone. */
+.markdown pre {
+  margin: 0;
+  padding: 4px 10px 8px;
   overflow-x: auto;
   white-space: pre;
   overflow-wrap: normal;

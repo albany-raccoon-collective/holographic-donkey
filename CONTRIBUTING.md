@@ -22,6 +22,17 @@ In Markdown docs, write one sentence on each line, and add to a list in place of
 
 Open a pull request to `main` with the [pull request template](.github/pull_request_template.md). It links the issue with `Closes #<n>`, says what changed, and says how it was verified.
 
+### Screenshots
+
+Put screenshots of a UI change in the shared orphan branch `pr-screenshots`.
+Use one folder for each issue, named for the issue number: `pr-screenshots:<issue>/<name>.png`.
+Do not make a new `<issue>-screenshots` branch.
+Fetch the branch, add only your folder, commit, and push.
+If the push is refused because another author pushed first, fetch, rebase your one commit, and push again.
+Never force-push `pr-screenshots`, and never change the folder of another pull request.
+If the branch does not exist yet, make it with `git switch --orphan pr-screenshots`.
+In the pull request body, link each image by its commit URL, so that a later push cannot change it: `https://github.com/<repo>/blob/<sha>/<issue>/<name>.png?raw=true`.
+
 ## Review
 
 A code review agent skill reviews every pull request. The author addresses its findings, and the skill reviews again until it approves.

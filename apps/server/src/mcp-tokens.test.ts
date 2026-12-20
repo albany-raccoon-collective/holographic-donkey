@@ -55,7 +55,15 @@ describe("making a token", () => {
     expect(value).toMatch(/^hd_mcp_[A-Za-z0-9_-]{43}$/);
     expect(Buffer.from(value.slice(7), "base64url")).toHaveLength(32);
     expect(Object.keys(token).sort()).toEqual(
-      ["createdAt", "expiresAt", "id", "lastUsedAt", "name", "scope"].sort(),
+      [
+        "createdAt",
+        "expired",
+        "expiresAt",
+        "id",
+        "lastUsedAt",
+        "name",
+        "scope",
+      ].sort(),
     );
 
     const list = await user.client.req("GET", "/api/me/mcp-tokens");
@@ -68,6 +76,7 @@ describe("making a token", () => {
         createdAt: token.createdAt,
         expiresAt: token.expiresAt,
         lastUsedAt: null,
+        expired: false,
       },
     ]);
     const text = JSON.stringify(list.body);
@@ -242,16 +251,78 @@ describe("the lookup for /mcp", () => {
     expect(
       (await user.client.req("GET", "/api/me/mcp-tokens")).body.tokens,
     ).toHaveLength(1);
+    expect(
+      (await user.client.req("GET", "/api/me/mcp-tokens")).body.tokens[0]
+        .expired,
+    ).toBe(false);
     h.clock.t = expires;
     expect(await resolve(value)).toBeUndefined();
+    const list = (await user.client.req("GET", "/api/me/mcp-tokens")).body
+      .tokens;
     expect(
-      (await user.client.req("GET", "/api/me/mcp-tokens")).body.tokens,
-    ).toEqual([]);
+      list.map((t: { id: string; expired: boolean }) => [t.id, t.expired]),
+    ).toEqual([[token.id, true]]);
     // An expired token is not live, so it cannot be revoked either.
+    await reauth(h, user);
     expect(
       (await user.client.req("DELETE", `/api/me/mcp-tokens/${token.id}`))
         .status,
     ).toBe(404);
+  });
+
+  test("the list shows a token that expired 6 days ago, not one that expired 8 days ago", async () => {
+    const user = await activeUser(h, "alice");
+    const week = { scope: "read", expiresInDays: 7 };
+    const older = await make(user, { name: "older", ...week });
+    h.advance(2 * DAY_MS);
+    const newer = await make(user, { name: "newer", ...week });
+    const live = await make(user, { name: "live", scope: "read" });
+    // Requests at most 6 days apart keep the session from its idle end.
+    h.clock.t = Date.parse(newer.token.expiresAt) - DAY_MS;
+    expect((await user.client.req("GET", "/api/session")).status).toBe(200);
+    h.clock.t = Date.parse(newer.token.expiresAt) + 5 * DAY_MS;
+    expect((await user.client.req("GET", "/api/session")).status).toBe(200);
+    h.clock.t = Date.parse(older.token.expiresAt) + 8 * DAY_MS;
+    // make() reauths 30 seconds before it makes the token.
+    const sinceNewer = h.clock.t - Date.parse(newer.token.expiresAt);
+    expect(sinceNewer).toBe(6 * DAY_MS - 30_000);
+    const list = await user.client.req("GET", "/api/me/mcp-tokens");
+    expect(
+      list.body.tokens.map((t: { name: string; expired: boolean }) => [
+        t.name,
+        t.expired,
+      ]),
+    ).toEqual([
+      ["live", false],
+      ["newer", true],
+    ]);
+    // An expired token in the list still does not work.
+    expect(await resolve(newer.value)).toBeUndefined();
+    expect(await resolve(older.value)).toBeUndefined();
+    expect((await resolve(live.value))?.token.id).toBe(live.token.id);
+  });
+
+  test("the list drops an expired token exactly 7 days after its expiry", async () => {
+    const user = await activeUser(h, "alice");
+    const { token } = await make(user, {
+      name: "week",
+      scope: "read",
+      expiresInDays: 7,
+    });
+    const expires = Date.parse(token.expiresAt);
+    const listed = async () =>
+      (await user.client.req("GET", "/api/me/mcp-tokens")).body.tokens.map(
+        (t: { id: string; expired: boolean }) => [t.id, t.expired],
+      );
+    // Requests at most 6 days apart keep the session from its idle end.
+    h.clock.t = expires - DAY_MS;
+    expect((await user.client.req("GET", "/api/session")).status).toBe(200);
+    h.clock.t = expires + 5 * DAY_MS;
+    expect((await user.client.req("GET", "/api/session")).status).toBe(200);
+    h.clock.t = expires + 7 * DAY_MS - 1;
+    expect(await listed()).toEqual([[token.id, true]]);
+    h.clock.t = expires + 7 * DAY_MS;
+    expect(await listed()).toEqual([]);
   });
 
   test("writes last_used_at at most each 60 seconds", async () => {
@@ -277,6 +348,39 @@ describe("the lookup for /mcp", () => {
 });
 
 describe("revoking a token", () => {
+  test("needs a recent authentication, with the same error as a passkey delete", async () => {
+    const user = await activeUser(h, "alice");
+    const { value, token } = await make(user);
+    h.advance(11 * 60_000);
+    const refused = await user.client.req(
+      "DELETE",
+      `/api/me/mcp-tokens/${token.id}`,
+    );
+    const passkey = await user.client.req(
+      "DELETE",
+      `/api/me/passkeys/${crypto.randomUUID()}`,
+    );
+    expect(passkey.status).toBe(403);
+    expect([refused.status, refused.body]).toEqual([
+      passkey.status,
+      passkey.body,
+    ]);
+    expect(refused.body.error.code).toBe("reauth-required");
+    expect((await resolve(value))?.token.id).toBe(token.id);
+    const audit = await h.db.query(
+      "SELECT 1 FROM audit_log WHERE action = 'mcp-token.revoked'",
+    );
+    expect(audit).toHaveLength(0);
+
+    await reauth(h, user);
+    const reply = await user.client.req(
+      "DELETE",
+      `/api/me/mcp-tokens/${token.id}`,
+    );
+    expect(reply.status).toBe(204);
+    expect(await resolve(value)).toBeUndefined();
+  });
+
   test("stops the token that worked before, and only that one", async () => {
     const user = await activeUser(h, "alice");
     const one = await make(user, { name: "one", scope: "read" });

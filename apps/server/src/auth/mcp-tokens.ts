@@ -47,14 +47,18 @@ const toToken = (row: McpTokenRow): McpToken => ({
   lastUsedAt: row.last_used_at ? new Date(row.last_used_at) : null,
 });
 
-/** The token as the API shows it: never the value or the hash. */
-export const mcpTokenView = (token: McpToken) => ({
+/** The list keeps an expired token this long, so the user sees why a client stopped. */
+const EXPIRED_LISTED_MS = 7 * DAY_MS;
+
+/** The token as the API shows it at `now`: never the value or the hash. */
+export const mcpTokenView = (token: McpToken, now: Date) => ({
   id: token.id,
   name: token.name,
   scope: token.scope,
   createdAt: token.createdAt.toISOString(),
   expiresAt: token.expiresAt.toISOString(),
   lastUsedAt: token.lastUsedAt?.toISOString() ?? null,
+  expired: token.expiresAt <= now,
 });
 
 const COLUMNS =
@@ -92,13 +96,16 @@ export class McpTokens {
     return { value, token: toToken(row as McpTokenRow) };
   }
 
-  /** A user's live tokens (not revoked, not expired), newest first. */
+  /**
+   * A user's tokens that are not revoked, newest first: the live tokens and
+   * the tokens that expired in the last 7 days.
+   */
   async list(userId: string): Promise<McpToken[]> {
     const rows = await this.db.query<McpTokenRow>(
       `SELECT ${COLUMNS} FROM mcp_tokens
        WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
        ORDER BY created_at DESC, id`,
-      [userId, this.now()],
+      [userId, new Date(this.now().getTime() - EXPIRED_LISTED_MS)],
     );
     return rows.map(toToken);
   }

@@ -319,12 +319,11 @@ export function meRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/me/mcp-tokens",
       access: ["active"],
-      handler: async (ctx) =>
-        json({
-          tokens: (await s.mcpTokens.list(authed(ctx).user.id)).map(
-            mcpTokenView,
-          ),
-        }),
+      handler: async (ctx) => {
+        const tokens = await s.mcpTokens.list(authed(ctx).user.id);
+        const now = s.now();
+        return json({ tokens: tokens.map((t) => mcpTokenView(t, now)) });
+      },
     },
     {
       method: "POST",
@@ -354,13 +353,14 @@ export function meRoutes(s: Services): Route[] {
           ip: ctx.ip,
           details: { tokenId: token.id, name: token.name, scope: token.scope },
         });
-        return json({ value, token: mcpTokenView(token) }, 201);
+        return json({ value, token: mcpTokenView(token, s.now()) }, 201);
       },
     },
     {
       method: "DELETE",
       pattern: "/api/me/mcp-tokens/:id",
       access: ["active"],
+      reauth: true,
       handler: async (ctx) => {
         const { user } = authed(ctx);
         const token = await s.mcpTokens.revoke(

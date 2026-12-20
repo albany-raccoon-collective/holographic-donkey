@@ -9,6 +9,7 @@ import {
   setupDom,
   step,
   typeInto,
+  unmount,
 } from "../test-dom.tsx";
 import { AccountPage } from "./account.tsx";
 
@@ -264,6 +265,57 @@ describe("MCP tokens (#510)", () => {
     await step(() => button(panel(page), "Done").click());
     expect(shown(page)).not.toContain(value);
     expect(row(page, "Laptop")).toBeDefined();
+  });
+
+  test("no value shows after the page opens again, and a new value starts at Copy", async () => {
+    // A recent authentication, so each create sends at once.
+    net.answer("POST /api/auth/reauth", {
+      status: 200,
+      body: { reauthUntil: new Date(Date.now() + 600_000).toISOString() },
+    });
+    await api.post("/api/auth/reauth", { password: "not-a-real-password" });
+    net.answer(`GET ${tokensPath}`, listOf());
+    let page = await render(<AccountPage onLoggedOut={() => {}} />);
+    await settle();
+    const second = "hd_mcp_second-test-token-not-real";
+    const create = async (name: string, newValue: string) => {
+      net.answer(`POST ${tokensPath}`, {
+        status: 201,
+        body: { value: newValue, token: { ...live, name } },
+      });
+      net.answer(`GET ${tokensPath}`, listOf({ ...live, name }));
+      await step(() => typeInto(field(page, "Name"), name));
+      await step(() => button(panel(page), "Create token").click());
+      await settle();
+    };
+
+    await create("First", value);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async () => {} },
+    });
+    try {
+      await step(() => button(panel(page), "Copy").click());
+      expect(button(panel(page), "Copied")).toBeDefined();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+    await create("Second", second);
+    expect(
+      panel(page).querySelector<HTMLInputElement>(
+        'input[aria-label="New token"]',
+      )?.value,
+    ).toBe(second);
+    expect(button(panel(page), "Copy")).toBeDefined();
+
+    // The user leaves the page while the value shows, then opens it again.
+    await unmount();
+    net.answer(`GET ${tokensPath}`, listOf({ ...live, name: "Second" }));
+    page = await render(<AccountPage onLoggedOut={() => {}} />);
+    await settle();
+    expect(row(page, "Second")).toBeDefined();
+    expect(shown(page)).not.toContain("hd_mcp_");
+    expect(panel(page).querySelector("pre")).toBeNull();
   });
 
   test("a create that gets 403 reauth-required asks once and retries", async () => {

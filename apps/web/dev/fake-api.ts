@@ -1810,7 +1810,11 @@ export function createFakeApi({
         .filter(
           (t) => t.userId === c.me().user.id && t.expiresAt > now - 7 * DAY,
         )
-        .sort((a, b) => b.createdAt - a.createdAt)
+        .sort(
+          (a, b) =>
+            b.createdAt - a.createdAt ||
+            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+        )
         .map(({ userId: _, ...t }) => ({
           ...t,
           createdAt: iso(t.createdAt),
@@ -1827,7 +1831,9 @@ export function createFakeApi({
     (c) => {
       const name = str(c.body, "name")?.trim() ?? "";
       const scope = str(c.body, "scope");
-      const days = c.body.expiresInDays ?? 30;
+      // Like the server's zod default: only a missing value means 30.
+      const days =
+        c.body.expiresInDays === undefined ? 30 : c.body.expiresInDays;
       if (
         name.length < 1 ||
         name.length > 64 ||

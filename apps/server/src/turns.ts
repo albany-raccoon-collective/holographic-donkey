@@ -1119,17 +1119,23 @@ export class Turns {
     const sender = next.sender_user_id as string;
     // The cap comes before a spawn or a wake, so a turn over it holds no room.
     if (!(await this.caps.take(next))) return;
+    // startTurn gives the slot back when it commits the turn as running.
+    const slot = { held: true };
     try {
-      await this.startTurn(thread, next);
+      await this.startTurn(thread, next, slot);
     } finally {
-      this.caps.release(sender);
+      if (slot.held) this.caps.release(sender);
     }
     // The slot is free again if the turn failed or waits for room.
     await this.caps.kickSender(sender);
   }
 
   /** Puts the thread's husk on a host and starts the turn in it. */
-  private async startTurn(thread: Row, next: Row): Promise<void> {
+  private async startTurn(
+    thread: Row,
+    next: Row,
+    slot: { held: boolean },
+  ): Promise<void> {
     const threadId = thread.id as string;
     const turnId = next.id as string;
     const roomKicks = this.roomKicks;
@@ -1154,31 +1160,35 @@ export class Turns {
     // 'running' before this one gets the commit's answer.
     this.unsent.add(turnId);
     try {
-      const started = await this.deps.db.transaction(async (tx) => {
-        const updated = await tx.query(
-          `UPDATE turns SET status = 'running', husk_id = $2, waiting = NULL
+      const sender = next.sender_user_id as string;
+      const started = await this.caps.commitRunning(sender, () =>
+        this.deps.db.transaction(async (tx) => {
+          const updated = await tx.query(
+            `UPDATE turns SET status = 'running', husk_id = $2, waiting = NULL
            WHERE id = $1 AND status = 'queued' RETURNING id`,
-          [turnId, husk.id],
-        );
-        if (updated.length !== 1) return false;
-        await tx.query(
-          `INSERT INTO turn_tokens (token_hash, turn_id, thread_id, sender_user_id, expires_at, token_sealed)
+            [turnId, husk.id],
+          );
+          if (updated.length !== 1) return false;
+          await tx.query(
+            `INSERT INTO turn_tokens (token_hash, turn_id, thread_id, sender_user_id, expires_at, token_sealed)
            VALUES ($1, $2, $3, $4, $5, $6)`,
-          [
-            sha256(token),
-            turnId,
-            threadId,
-            next.sender_user_id,
-            expiresAt,
-            await this.deps.box.seal(token, `turn:${turnId}`),
-          ],
-        );
-        return true;
-      });
+            [
+              sha256(token),
+              turnId,
+              threadId,
+              next.sender_user_id,
+              expiresAt,
+              await this.deps.box.seal(token, `turn:${turnId}`),
+            ],
+          );
+          return true;
+        }),
+      );
       if (!started) {
         this.kick(threadId);
         return;
       }
+      slot.held = false;
       await this.mintGhToken(thread, turnId);
       await this.sendStart(husk.hostId, husk.id, thread, next, true);
     } finally {

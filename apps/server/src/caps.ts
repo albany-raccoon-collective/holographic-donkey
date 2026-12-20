@@ -58,9 +58,28 @@ export class SenderCaps {
   }
 
   /** True if the sender has no free slot, after `freed` of their slots come free. */
-  async full(sender: string, freed: number): Promise<boolean> {
-    const { cap, used } = await this.use(sender);
-    return used - freed >= cap;
+  full(sender: string, freed: number): Promise<boolean> {
+    return withKeyLock(this.locks, sender, async () => {
+      const { cap, used } = await this.use(sender);
+      return used - freed >= cap;
+    });
+  }
+
+  /**
+   * Runs `commit`, which marks the sender's turn as running. If it returns
+   * true, the turn's slot from take() is given back in the same step, under
+   * the lock that each count runs in. So no count sees the turn as both
+   * running and starting (#525).
+   */
+  commitRunning(
+    sender: string,
+    commit: () => Promise<boolean>,
+  ): Promise<boolean> {
+    return withKeyLock(this.locks, sender, async () => {
+      const committed = await commit();
+      if (committed) this.release(sender);
+      return committed;
+    });
   }
 
   /** Gives back a slot from take() or takeForStart(). */

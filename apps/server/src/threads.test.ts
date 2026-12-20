@@ -879,6 +879,39 @@ describe("turns", () => {
     expect((await status()).get(queued)).toBe("queued");
   });
 
+  test("send now counts a turn that starts only once against its sender's cap", async () => {
+    const { alice, threadId } = await sharedThread();
+    // GitHub holds the gh token of the first turn, so that turn is committed
+    // as running and still starts. With a cap of 2, Alice has one free slot.
+    let release = () => {};
+    h.github.hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    await connectHost(h, "host-1", { runner: { autoComplete: false } });
+    const starting = crypto.randomUUID();
+    const chosen = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: starting,
+      text: "Starts",
+    });
+    await until(async () => h.github.holding === 1);
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: chosen,
+      text: "Now",
+    });
+    const pressed = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${chosen}/send-now`,
+      { runningTurnId: null },
+    );
+    release();
+    expect(pressed.status).toBe(202);
+    await h.app.services.turns.idle();
+    expect(
+      (await turns(alice, threadId)).map((t: { status: string }) => t.status),
+    ).toEqual(["running", "queued"]);
+  });
+
   test("send now for a sender at the cap gives 409 and cancels nothing", async () => {
     const { alice, bob, projectId, threadId } = await sharedThread();
     await connectHost(h, "host-1", { runner: { autoComplete: false } });

@@ -253,7 +253,11 @@ Hostile input shows as text: <script>alert("script")</script> <img src=x onerror
 
 These links are not clickable: [javascript link](javascript:alert('js')) and [data link](data:text/html,<script>alert('data')</script>).
 
-![tracking pixel](https://example.com/pixel.png)`;
+![tracking pixel](https://example.com/pixel.png) [![linked badge](https://example.com/badge.png)](https://example.com/badge)
+
+A claim with a footnote.[^1]
+
+[^1]: The footnote text.`;
 const COMMON_PASSWORDS = new Set([
   "password1234",
   "123456789012",

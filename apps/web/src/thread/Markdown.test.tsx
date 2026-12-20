@@ -114,7 +114,8 @@ describe("agent text as Markdown", () => {
             'Inline <img src=x onerror="alert(2)"> and <a href="https://evil.example">a</a>',
             "[js](javascript:alert(3)) [JS](JAVASCRIPT:alert(4)) [tab](java\tscript:alert(5))",
             "[data](data:text/html;base64,PHNjcmlwdD5hbGVydCg2KTwvc2NyaXB0Pg==)",
-            "[vb](vbscript:msgbox) [file](file:///etc/passwd) [rel](notes.md)",
+            "[vb](vbscript:msgbox) [file](file:///etc/passwd) [rel](notes.md) [irc](irc://irc.example/x)",
+            "[![linked](https://evil.example/badge.png)](https://example.com/b)",
             "[web](http://example.com/a) [mail](mailto:a@example.com) <https://auto.example>",
             "![pixel](https://evil.example/pixel.png) ![inline](data:image/png;base64,AAAA)",
           ].join("\n\n"),
@@ -125,13 +126,18 @@ describe("agent text as Markdown", () => {
     expect(markup).not.toContain("<img");
     expect(markup).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(markup).toContain("&lt;img src=x onerror=&quot;alert(2)&quot;&gt;");
-    for (const label of ["js", "JS", "data", "vb", "file", "rel"])
+    for (const label of ["js", "JS", "data", "vb", "file", "rel", "irc"])
       expect(markup).toContain(`<span class="md-link-text">${label}</span>`);
     expect(markup).toContain('<span class="md-link-text">Image: inline</span>');
+    // An image inside a link is text, so a link never holds a link.
+    expect(markup).toContain(
+      '<a href="https://example.com/b" target="_blank" rel="noopener noreferrer"><span class="md-link-text">Image: linked</span></a>',
+    );
     // The only links: the safe ones, each in a new tab without an opener.
     const links = [...markup.matchAll(/<a [^>]*>/g)].map((m) => m[0]);
     expect(links).toEqual(
       [
+        "https://example.com/b",
         "http://example.com/a",
         "mailto:a@example.com",
         "https://auto.example/",

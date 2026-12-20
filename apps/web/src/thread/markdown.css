@@ -127,6 +127,16 @@
   margin: 12px 0;
 }
 
+/* The "Footnotes" heading of GFM footnotes is for screen readers only. */
+.markdown .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* While the text streams, the cursor follows the last block. */
 .markdown.streaming::after {
   content: none;

@@ -1143,6 +1143,118 @@ describe("delete", () => {
   });
 });
 
+describe("rename (#473)", () => {
+  const titleInput = (page: Element) =>
+    page.querySelector<HTMLInputElement>('input[aria-label="Thread title"]');
+  const key = (element: Element, k: string) =>
+    step(() =>
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", { key: k, bubbles: true }),
+      ),
+    );
+  const submit = (page: Element) =>
+    step(() =>
+      page
+        .querySelector("form.thread-title-edit")
+        ?.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        ),
+    );
+
+  test("the creator renames the thread, and the header shows the new title", async () => {
+    let changed = 0;
+    const { page } = await openThread(thread(), [], alice, [], () => changed++);
+    const before = changed;
+    await step(() => button(page, "Rename").click());
+    const input = titleInput(page);
+    expect(input?.value).toBe(hostile("thread title"));
+    expect(document.activeElement).toBe(input);
+    expect(input?.maxLength).toBe(200);
+    net.answer("PATCH /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread({ title: "Plain title" }) },
+    });
+    await step(() => input && typeInto(input, "  Plain title  "));
+    await submit(page);
+    await settle();
+    expect(net.sent("PATCH /api/threads/thread-1").map((r) => r.body)).toEqual([
+      { title: "Plain title" },
+    ]);
+    expect(titleInput(page)).toBeNull();
+    expect(page.querySelector("h1")?.textContent).toBe("Plain title");
+    // The sidebar loads again with the new title.
+    expect(changed).toBe(before + 1);
+  });
+
+  test("Save sends the title as Enter does", async () => {
+    const { page } = await openThread();
+    await step(() => button(page, "Rename").click());
+    net.answer("PATCH /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread({ title: "Saved" }) },
+    });
+    const input = titleInput(page);
+    await step(() => input && typeInto(input, "Saved"));
+    await step(() => button(page, "Save").click());
+    await settle();
+    expect(net.sent("PATCH /api/threads/thread-1")).toHaveLength(1);
+    expect(page.querySelector("h1")?.textContent).toBe("Saved");
+  });
+
+  test("Escape and Cancel end the edit without a request", async () => {
+    const { page } = await openThread();
+    await step(() => button(page, "Rename").click());
+    const input = titleInput(page);
+    await step(() => input && typeInto(input, "Not sent"));
+    if (input) await key(input, "Escape");
+    expect(titleInput(page)).toBeNull();
+    expect(page.querySelector("h1")?.textContent).toBe(hostile("thread title"));
+
+    await step(() => button(page, "Rename").click());
+    // The edit starts again from the current title, not the dropped text.
+    expect(titleInput(page)?.value).toBe(hostile("thread title"));
+    await step(() => button(page, "Cancel").click());
+    expect(titleInput(page)).toBeNull();
+    expect(net.sent("PATCH /api/threads/thread-1")).toHaveLength(0);
+  });
+
+  test("an empty title cannot be saved, and the same title sends nothing", async () => {
+    const { page } = await openThread();
+    await step(() => button(page, "Rename").click());
+    const input = titleInput(page);
+    await step(() => input && typeInto(input, "   "));
+    expect(button(page, "Save").disabled).toBe(true);
+    await submit(page);
+    expect(titleInput(page)).not.toBeNull();
+
+    await step(() => input && typeInto(input, ` ${hostile("thread title")} `));
+    await submit(page);
+    expect(titleInput(page)).toBeNull();
+    expect(net.sent("PATCH /api/threads/thread-1")).toHaveLength(0);
+  });
+
+  test("a failed rename shows why and keeps the typed title", async () => {
+    const { page } = await openThread();
+    await step(() => button(page, "Rename").click());
+    net.answer("PATCH /api/threads/thread-1", {
+      status: 403,
+      body: { error: { code: "forbidden", message: "x" } },
+    });
+    const input = titleInput(page);
+    await step(() => input && typeInto(input, "Kept"));
+    await submit(page);
+    await settle();
+    expect(page.textContent).toContain("You do not have access to this.");
+    expect(titleInput(page)?.value).toBe("Kept");
+  });
+
+  test("a member who is not the creator has no Rename", async () => {
+    const { page } = await openThread(thread(), [], mallory);
+    expect(() => button(page, "Rename")).toThrow();
+    expect(page.querySelector("h1")?.textContent).toBe(hostile("thread title"));
+  });
+});
+
 describe("archive (#460)", () => {
   test("Archive posts archive, and the button says Unarchive once the thread is archived", async () => {
     const { page, socket } = await openThread(thread());

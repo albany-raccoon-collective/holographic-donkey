@@ -323,7 +323,16 @@ export function ThreadView({
     <div className={`thread-page${terminalShown ? " show-terminal" : ""}`}>
       <header className="thread-head">
         <div className="grow">
-          <h1>{thread.title}</h1>
+          <ThreadTitle
+            thread={thread}
+            canRename={thread.creatorUserId === me.id}
+            onRenamed={(renamed) =>
+              setReloaded({
+                thread: renamed,
+                streamThreadBefore: stream.thread,
+              })
+            }
+          />
           <div className="muted">
             {thread.repo} ·{" "}
             <span
@@ -527,6 +536,93 @@ export function ThreadView({
         />
       </div>
     </div>
+  );
+}
+
+/** The longest title the server takes. */
+const TITLE_MAX = 200;
+
+/**
+ * The thread's title. The creator can rename it (#473): Rename swaps the
+ * heading for an input, Enter or Save sends it, and Escape or Cancel ends the
+ * edit without a request.
+ */
+function ThreadTitle({
+  thread,
+  canRename,
+  onRenamed,
+}: {
+  thread: Thread;
+  canRename: boolean;
+  onRenamed: (thread: Thread) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const action = useAction();
+  const input = useRef<HTMLInputElement>(null);
+  const editing = draft !== null;
+  useEffect(() => {
+    if (!editing) return;
+    input.current?.focus();
+    input.current?.select();
+  }, [editing]);
+  const stop = () => {
+    action.setError(null);
+    setDraft(null);
+  };
+  if (!editing) {
+    return (
+      <div className="thread-title row">
+        <h1>{thread.title}</h1>
+        {canRename && (
+          <button
+            type="button"
+            className="small"
+            onClick={() => setDraft(thread.title)}
+          >
+            Rename
+          </button>
+        )}
+      </div>
+    );
+  }
+  const title = draft.trim();
+  const save = (event: FormEvent) => {
+    event.preventDefault();
+    if (!title || action.busy) return;
+    if (title === thread.title) return stop();
+    void action.run(async () => {
+      const reply = await api.patch<{ thread: Thread }>(
+        `/api/threads/${encodeURIComponent(thread.id)}`,
+        { title },
+      );
+      onRenamed(reply.thread);
+      setDraft(null);
+    });
+  };
+  return (
+    <form className="thread-title-edit" onSubmit={save}>
+      <div className="row">
+        <input
+          ref={input}
+          className="grow"
+          aria-label="Thread title"
+          maxLength={TITLE_MAX}
+          value={draft}
+          disabled={action.busy}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
+            if (event.key === "Escape" && !action.busy) stop();
+          }}
+        />
+        <button type="submit" disabled={action.busy || !title}>
+          Save
+        </button>
+        <button type="button" disabled={action.busy} onClick={stop}>
+          Cancel
+        </button>
+      </div>
+      <ErrorText error={action.error} />
+    </form>
   );
 }
 

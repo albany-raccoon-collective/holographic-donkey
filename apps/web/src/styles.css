@@ -801,6 +801,24 @@ tr.total td {
   margin-bottom: 2px;
 }
 
+/* A long title wraps; the Rename button stays at its first line (#473). */
+.thread-title {
+  align-items: baseline;
+}
+
+.thread-title h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.thread-title-edit {
+  margin-bottom: 6px;
+}
+
+.thread-title-edit input {
+  font-size: 1.1rem;
+}
+
 /* The thread page fills the window and does not scroll. Only the part between
    the tabs and the composer scrolls (#450). */
 .shell:has(.thread-page) {

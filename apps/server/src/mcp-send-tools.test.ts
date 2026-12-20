@@ -624,6 +624,9 @@ test("a read token does not see or call the send tools, and the calls change not
     );
   }
 
+  // The send above kicks the turn pump, which starts the queued turn. Wait for
+  // it, so the snapshots differ only if a forbidden call changed something.
+  await h.app.services.turns.idle();
   const threads = await h.db.query("SELECT id FROM threads ORDER BY id");
   const turns = await h.db.query("SELECT id, status FROM turns ORDER BY id");
   for (const [name, args] of [

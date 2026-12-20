@@ -148,7 +148,7 @@ flowchart LR
     sv --> g3
     se --> g3
     lc --> g3
-    g3 --> mcp["MCP control"]
+    g2 --> mcp["MCP control"]
 ```
 
 ### Phase 0: Spike and tooling, three tracks
@@ -222,9 +222,9 @@ An MCP client, such as Claude Code, Claude Desktop, or another agent, can contro
 | Transport | `/mcp` accepts only an MCP token in the `Authorization: Bearer` header. It never accepts the session cookie, so CSRF does not apply. It refuses a request with an `Origin` or `Host` header that is not the web host, as the MCP spec requires against DNS rebinding. |
 | Limits | A turn that an MCP call starts is billed to the token's user and counts against that user's cap on concurrent agents. Each token has a rate limit. No tool reads secret values, opens a terminal, changes a project's settings, or changes the deploy. |
 
-The MCP tools call the same server code as the web API, so the two always give the same result. This track starts after the phase 3 gate, when the thread API changes less often.
+The MCP tools call the same server code as the web API, so the two always give the same result. cece decided on 2026-12-20 (#505) to build this track now, before the phase 3 week of work, so that Claude Code on chocolate can start and steer HD threads. #509 to #514 hold the work.
 
-Gate: a Claude Code session on another LAN machine starts a thread, reads the events of its turn to the end, and replies, with each turn billed to the token's owner.
+Gate: a Claude Code session on chocolate, or another LAN machine, starts a thread, reads the events of its turn to the end, and replies, with each turn billed to the token's owner.
 
 ### Phase 5 (proposed): Husks that coordinate
 

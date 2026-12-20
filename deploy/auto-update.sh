@@ -268,7 +268,8 @@ find_approved() {
   fi
   cached=$(aget APPROVED)
   # The kept approval is of the newest commit after the deployed commit, so
-  # no run can approve a newer one. Any newer commit reads the runs again.
+  # no run can approve a newer one. For a newer commit, the timer reads the
+  # runs again.
   c=${candidates%%$'\n'*}
   if is_sha "$c" && [[ $c == "$cached" ]]; then
     auto_approved=$c
@@ -689,6 +690,8 @@ auto_update_on() {
   aunset REVIEWED
   aunset PENDING
   aunset PENDING_RUN
+  # A failed deploy turns auto-update off. After on, read the checks again.
+  aunset CHECKED
   if [[ ! -d $src/.git ]]; then
     git clone --quiet "$repo_url" "$src"
     change "checkout of $repo_url in $src"

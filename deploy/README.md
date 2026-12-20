@@ -340,9 +340,15 @@ The approval endpoints answer without a token for a public repo, so the timer us
 Without a token, GitHub allows 60 calls each hour for each IP, and CI on the same machine uses the same IP.
 So the timer makes at most 30 calls each hour.
 It reads a review record only for a run that is not waiting and that it did not read before, and it keeps the approvals that it found.
-If the newest commit after the deployed commit has a kept approval, it does not read the runs of the approval workflow; a newer commit reads them again.
-It keeps the commit that passed its checks, and does not read its checks again; it does not keep a pending or failed result.
-So a check with nothing new makes no call, a check while an approved commit waits on CI makes 2, and a check while it waits only for turns makes none.
+If the newest commit after the deployed commit has a kept approval, it does not read the runs of the approval workflow.
+For a newer commit, it reads the runs again.
+It keeps the commit that passed its checks, and does not read its checks again.
+It does not keep a pending or failed result, and it does not see a failed rerun of the checks after they passed.
+`auto-update on` clears the kept checks, so the next check reads them again.
+A check with nothing new makes no call.
+After the check that finds the approval, a check while the approved commit waits on CI makes 2 calls.
+If a newer commit without an approval is on top of it, a check makes 3 calls, because it reads the runs again.
+A check while the approved commit waits only for turns makes no call.
 If it used its 30 calls, a check does nothing, and a later check goes on.
 
 Auto-update runs only on the control plane's machine, because it reads the running turns from the database.

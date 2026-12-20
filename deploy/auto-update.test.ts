@@ -934,6 +934,21 @@ test("a kept approval skips the runs only while it is the newest commit, and a n
   );
   expect(value("PENDING")).toBe(NEWER);
   expect(read("calls")).toContain(`update ${NEW}`);
+  // If CI of NEW is pending, each check makes 3 calls: the runs again, and
+  // the checks of NEW.
+  sh(`aunset CHECKED`);
+  rmSync(join(dir, "api"), { force: true });
+  sh("auto_run", {
+    HEAD: NEWER,
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: waits,
+    CHECKS: pendingCheck,
+  });
+  expect(read("api").trim().split("\n")).toEqual([
+    `actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100`,
+    `commits/${NEW}/check-runs?per_page=100`,
+    `actions/workflows/incus.yml/runs?head_sha=${NEW}&per_page=100`,
+  ]);
 
   // NEWER has an approval: the timer reads the runs, the record of its run,
   // and its checks.
@@ -1095,7 +1110,7 @@ test("auto-update on with other approvers clears the approvals found before, so 
   // Approver 509475 approved NEW, and the timer stored it.
   writeFileSync(
     join(dir, "auto-update"),
-    `APPROVED=${NEW}\nREVIEWED=900.1 \nPENDING=${NEWER}\nPENDING_RUN=902\n`,
+    `APPROVED=${NEW}\nREVIEWED=900.1 \nPENDING=${NEWER}\nPENDING_RUN=902\nCHECKED=${NEW}\n`,
   );
   const on = sh(
     `systemctl() { :; }; install() { :; }; main auto-update on --approvers 42,43`,
@@ -1107,7 +1122,13 @@ test("auto-update on with other approvers clears the approvals found before, so 
   expect(setting("APPROVAL_ENV")).toBe("chocolate");
   expect(setting("APPROVAL_WORKFLOW")).toBe(WF_PATH);
   expect(setting("APPROVAL_WORKFLOW_ID")).toBe(String(WF_ID));
-  for (const key of ["APPROVED", "REVIEWED", "PENDING", "PENDING_RUN"]) {
+  for (const key of [
+    "APPROVED",
+    "REVIEWED",
+    "PENDING",
+    "PENDING_RUN",
+    "CHECKED",
+  ]) {
     expect([key, value(key)]).toEqual([key, undefined]);
   }
   // The timer reads the approval of 509475 again, and it no longer counts.
@@ -1117,6 +1138,19 @@ test("auto-update on with other approvers clears the approvals found before, so 
   expect(read("api")).toContain("actions/runs/900/approvals");
   expect(run.out).toContain("has an approval in the environment chocolate");
   expect(value("APPROVED")).toBeUndefined();
+  // A new approval of the same commit reads its checks again.
+  rmSync(join(dir, "api"), { force: true });
+  sh(
+    "main auto-update run",
+    {
+      GATE_RUNS: gateRuns([gateRun({ id: 901 })]),
+      APPROVALS: JSON.stringify([review({ userId: 42 })]),
+      CHECKS: pendingCheck,
+    },
+    true,
+  );
+  expect(read("api")).toContain(`commits/${NEW}/check-runs`);
+  expect(read("calls")).toBe("");
 });
 
 test("auto-update on reads the gate flags, and stops for bad values before it changes anything", () => {

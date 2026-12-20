@@ -281,12 +281,18 @@ function ItemView({ item }: { item: TimelineItem }) {
           )}
         </details>
       );
-    case "tool":
+    case "tool": {
+      // A tool call starts collapsed (#476). React sets `open` only when the
+      // element mounts, so a call the user opens stays open when its result
+      // or a later event arrives.
+      const summary = toolSummary(item.input);
       return (
-        <details className="item-tool" open>
+        <details className="item-tool">
           <summary>
-            <span className="tool-name">{item.name}</span>{" "}
-            <span className="tool-summary">{toolSummary(item.input)}</span>
+            <span className="tool-name">{item.name}</span>
+            <span className="tool-summary" title={summary || undefined}>
+              {summary}
+            </span>
             {item.result === null ? (
               <span className="tool-state">
                 {item.elapsedSeconds === undefined
@@ -301,6 +307,7 @@ function ItemView({ item }: { item: TimelineItem }) {
           {item.result && <ToolResultView result={item.result} />}
         </details>
       );
+    }
     case "error":
       return <p className="item-error">Claude Code stopped: {item.detail}</p>;
     case "unknown":

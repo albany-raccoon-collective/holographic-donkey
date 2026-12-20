@@ -498,4 +498,67 @@ describe("ThreadTimeline", () => {
       else Reflect.deleteProperty(globalThis, "location");
     }
   });
+
+  describe("a tool call (#476)", () => {
+    const command = "cd /tmp\nls -la\ncat <notes>.txt";
+    const bash = (id: string, input: object) =>
+      turnEvent("turn-1", {
+        type: "assistant",
+        message: {
+          id: `msg_${id}`,
+          model: "claude-sonnet-5-5",
+          content: [{ type: "tool_use", id, name: "Bash", input }],
+        },
+        parent_tool_use_id: null,
+      });
+    const result = (id: string, isError: boolean) =>
+      turnEvent("turn-1", {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: id,
+              content: "out",
+              is_error: isError,
+            },
+          ],
+        },
+        parent_tool_use_id: null,
+      });
+
+    test("starts collapsed, also while it runs or after it fails", () => {
+      const { markup } = render([
+        started("turn-1"),
+        bash("t1", { command: "sleep 30" }),
+        bash("t2", { command: "false" }),
+        result("t2", true),
+        bash("t3", { command: "true" }),
+        result("t3", false),
+      ]);
+      const calls = [
+        ...markup.matchAll(/<details class="item-tool"[^>]*>/g),
+      ].map((m) => m[0]);
+      expect(calls).toEqual(Array(3).fill('<details class="item-tool">'));
+      expect(markup).toContain('<span class="tool-state">running</span>');
+      expect(markup).toContain(
+        '<span class="tool-state tool-error">error</span>',
+      );
+    });
+
+    test("puts the whole summary in title, with its line breaks", () => {
+      const { markup } = render([started("turn-1"), bash("t1", { command })]);
+      // The text is the same in the title and in the header, and the line
+      // breaks stay (the CSS shows them with `white-space: pre-wrap`).
+      expect(markup).toContain(
+        `<span class="tool-summary" title="cd /tmp\nls -la\ncat &lt;notes&gt;.txt">cd /tmp\nls -la\ncat &lt;notes&gt;.txt</span>`,
+      );
+    });
+
+    test("has no title when the call has no summary", () => {
+      const { markup } = render([started("turn-1"), bash("t1", { x: 1 })]);
+      expect(markup).toContain('<span class="tool-summary"></span>');
+    });
+  });
 });

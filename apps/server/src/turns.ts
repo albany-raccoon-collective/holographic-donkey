@@ -364,6 +364,46 @@ export class Turns {
   }
 
   /**
+   * Send now (#474): the queued turn goes first in its thread's queue, and
+   * the thread's running turn is cancelled. The end of that turn kicks the
+   * pump. A turn that already runs is returned with no change.
+   */
+  async sendNow(threadId: string, turnId: string) {
+    // Before the stop, so the pump that the end of the running turn starts
+    // sees the new order.
+    const moved = await this.deps.db.query(
+      `UPDATE turns SET sent_now_at = clock_timestamp()
+       WHERE id = $1 AND thread_id = $2 AND status = 'queued' RETURNING id`,
+      [turnId, threadId],
+    );
+    if (moved.length === 1) {
+      const running = await one(
+        this.deps.db,
+        "SELECT id, husk_id FROM turns WHERE thread_id = $1 AND status = 'running'",
+        [threadId],
+      );
+      if (running) {
+        await this.stop(
+          threadId,
+          running.husk_id as string,
+          running.id as string,
+          { status: "cancelled" },
+        );
+      }
+    }
+    const [turn] = await turnViews(
+      this.deps.db,
+      "t.id = $1 AND t.thread_id = $2",
+      [turnId, threadId],
+    );
+    if (!turn) throw notFound();
+    if (moved.length === 0 && turn.status !== "running") {
+      throw new HttpError("turn-ended", "This turn has already ended.");
+    }
+    return turn;
+  }
+
+  /**
    * Fails a running turn whose sender's Anthropic credential was rejected.
    * The model proxy calls this.
    */
@@ -1035,7 +1075,7 @@ export class Turns {
       this.deps.db,
       `SELECT t.*, m.text FROM turns t JOIN messages m ON m.turn_id = t.id
        WHERE t.thread_id = $1 AND t.status = 'queued'
-       ORDER BY t.queued_at, t.id LIMIT 1`,
+       ORDER BY t.sent_now_at DESC NULLS LAST, t.queued_at, t.id LIMIT 1`,
       [threadId],
     );
     if (!next) return;

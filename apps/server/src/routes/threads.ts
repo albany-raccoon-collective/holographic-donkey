@@ -487,6 +487,25 @@ export function threadRoutes(s: Services): Route[] {
       },
     },
     {
+      // Send now (#474): cancels the running turn and starts this one next.
+      method: "POST",
+      pattern: "/api/threads/:id/turns/:turnId/send-now",
+      access: ["active"],
+      handler: async (ctx) => {
+        await body(ctx, z.object({}));
+        const thread = await memberThread(
+          s.db,
+          user(ctx).id,
+          ctx.params.id as string,
+        );
+        const turn = await s.turns.sendNow(
+          thread.id as string,
+          ctx.params.turnId as string,
+        );
+        return json({ turn }, 202);
+      },
+    },
+    {
       method: "POST",
       pattern: "/api/threads/:id/start-fresh",
       access: ["active"],

@@ -884,7 +884,8 @@ tr.total td {
   margin-top: 16px;
 }
 
-.turn-queued .turn-header button {
+/* The first button goes to the right edge; the next one sits next to it. */
+.turn-queued .turn-header button:first-of-type {
   margin-left: auto;
 }
 

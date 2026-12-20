@@ -446,6 +446,22 @@ export function ThreadView({
                     : "Queued"
                   : "Cancelled"}
               </span>
+              {/* Only behind a running turn: Send now does not make a wait on cap, room, or template shorter (#474). */}
+              {turn.status === "queued" &&
+                !turn.waiting &&
+                active?.status === "running" && (
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={action.busy}
+                    title="Cancel the running turn and send this message next"
+                    onClick={() =>
+                      action.run(() => sendNow(thread.id, turn.id))
+                    }
+                  >
+                    Send now
+                  </button>
+                )}
               {turn.status === "queued" && (
                 <button
                   type="button"
@@ -695,6 +711,13 @@ function RestoreFailedBanner({
 async function cancel(threadId: string, turnId: string) {
   await api.post(
     `/api/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/cancel`,
+  );
+}
+
+/** Cancels the running turn and starts this queued turn next (#474). */
+async function sendNow(threadId: string, turnId: string) {
+  await api.post(
+    `/api/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/send-now`,
   );
 }
 

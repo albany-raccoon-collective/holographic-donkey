@@ -1086,6 +1086,51 @@ describe("cancel", () => {
   });
 });
 
+describe("send now", () => {
+  const sendNowPath = (id: string) =>
+    `POST /api/threads/thread-1/turns/${id}/send-now`;
+  const buttons = (page: Element, id: string) =>
+    [
+      ...(page
+        .querySelector(`[data-turn-id="${id}"]`)
+        ?.querySelectorAll("button") ?? []),
+    ].map((b) => b.textContent);
+
+  test("sends a queued turn now, behind a running turn of another member", async () => {
+    const running = turn("turn-run", {
+      status: "running",
+      senderUserId: mallory.id,
+    });
+    const queued = turn("turn-q", { status: "queued", text: "Do this now" });
+    const { page } = await openThread(thread({ activeTurnId: running.id }), [
+      running,
+      queued,
+    ]);
+    expect(buttons(page, queued.id)).toEqual(["Send now", "Cancel"]);
+    net.answer(sendNowPath(queued.id), { status: 202, body: { turn: queued } });
+    await step(() => button(page, "Send now").click());
+    await settle();
+    expect(net.sent(sendNowPath(queued.id))).toHaveLength(1);
+  });
+
+  test("shows no Send now without a running turn, or on a wait for cap, room, or template", async () => {
+    const running = turn("turn-run", { status: "running" });
+    const waits = (["cap", "room", "template"] as const).map((waiting) =>
+      turn(`turn-${waiting}`, { status: "queued", waiting }),
+    );
+    const behind = await openThread(thread({ activeTurnId: running.id }), [
+      running,
+      ...waits,
+    ]);
+    for (const wait of waits) {
+      expect(buttons(behind.page, wait.id)).toEqual(["Cancel"]);
+    }
+    const queued = turn("turn-q", { status: "queued" });
+    const idle = await openThread(thread(), [queued]);
+    expect(buttons(idle.page, queued.id)).toEqual(["Cancel"]);
+  });
+});
+
 describe("delete", () => {
   const deletePath = "DELETE /api/threads/thread-1";
   const dialog = (page: Element) => page.querySelector('[role="dialog"]');

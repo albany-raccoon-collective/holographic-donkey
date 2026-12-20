@@ -683,6 +683,78 @@ describe("turns", () => {
     expect(ended.reason).toBe(HUSK_DELETED_REASON);
   });
 
+  test("send now cancels the running turn and starts the chosen turn before older queued turns", async () => {
+    const { alice, bob, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    const third = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: first,
+      text: "Long",
+    });
+    await until(async () => host.runners.size === 1);
+    const runner = [...host.runners.values()][0] as FakeAgentRunner;
+    await until(async () => runner.running.has(first));
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: second,
+      text: "Queued first",
+    });
+    await bob.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: third,
+      text: "Queued second",
+      model: "haiku",
+      effort: "low",
+    });
+
+    // Any member can press it, also on another member's turn.
+    const pressed = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${third}/send-now`,
+      {},
+    );
+    expect(pressed.status).toBe(202);
+    expect(pressed.body.turn.id).toBe(third);
+    await until(async () => runner.running.has(third));
+    const byId = async () =>
+      new Map<string, { status: string }>(
+        (await turns(alice, threadId)).map((t: { id: string }) => [t.id, t]),
+      );
+    let now = await byId();
+    expect(now.get(first)?.status).toBe("cancelled");
+    expect(now.get(second)?.status).toBe("queued");
+    expect(now.get(third)?.status).toBe("running");
+    // The turn keeps its model and effort.
+    expect(runner.models.get(third)).toBe("haiku");
+    expect(runner.efforts.get(third)).toBe("low");
+
+    // A press after the turn started changes nothing and gives no error.
+    const late = await bob.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${third}/send-now`,
+      {},
+    );
+    expect(late.status).toBe(202);
+    expect(late.body.turn.status).toBe("running");
+    expect(runner.running.has(third)).toBe(true);
+
+    // The other queued turn runs after it.
+    runner.finishTurns();
+    await until(async () => runner.running.has(second));
+    now = await byId();
+    expect(now.get(third)?.status).toBe("completed");
+    runner.finishTurns();
+    await until(async () => (await byId()).get(second)?.status === "completed");
+    const ended = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${second}/send-now`,
+      {},
+    );
+    expect(ended.body.error.code).toBe("turn-ended");
+  });
+
   test("a turn fails when its sender's credential is rejected", async () => {
     const { alice, threadId } = await sharedThread();
     await connectHost(h, "host-1", { runner: { autoComplete: false } });

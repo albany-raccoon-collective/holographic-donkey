@@ -3550,4 +3550,22 @@ describe("sidebar groups (#460)", () => {
     expect(reply.body.thread.archivedAt).toBeNull();
     expect((await listed(alice, threadId))?.archivedAt).toBeNull();
   });
+
+  test("a non-member cannot archive or unarchive, and the flag does not change", async () => {
+    const { alice, threadId } = await sharedThread();
+    const carol = await activeUser(h, "carol");
+    const archive = (user: ActiveUser) =>
+      user.client.req("POST", `/api/threads/${threadId}/archive`, {});
+    const unarchive = (user: ActiveUser) =>
+      user.client.req("POST", `/api/threads/${threadId}/unarchive`, {});
+
+    expect((await archive(carol)).status).toBe(404);
+    expect((await listed(alice, threadId))?.archivedAt).toBeNull();
+
+    expect((await archive(alice)).status).toBe(200);
+    const archivedAt = (await listed(alice, threadId))?.archivedAt;
+    expect(archivedAt).toBeString();
+    expect((await unarchive(carol)).status).toBe(404);
+    expect((await listed(alice, threadId))?.archivedAt).toBe(archivedAt);
+  });
 });

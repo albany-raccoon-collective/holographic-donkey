@@ -27,6 +27,8 @@ import { HostHub } from "./hub.ts";
 import { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
+import { createMcpEndpoint } from "./mcp.ts";
+import { type McpTool, mcpTools } from "./mcp-tools.ts";
 import { PgModelProxyStore } from "./model-proxy-store.ts";
 import { Portals } from "./portals.ts";
 import { adminRoutes } from "./routes/admin.ts";
@@ -68,6 +70,8 @@ export interface AppDeps {
   turnStartTimeoutMs?: number;
   /** How long a channel waits for the runner's `runner.accepts`. */
   runnerAcceptsTimeoutMs?: number;
+  /** The MCP tools. Default: `mcpTools`. Tests add tools here. */
+  mcpTools?: (s: Services) => McpTool[];
 }
 
 type ThreadStreamData = {
@@ -272,6 +276,13 @@ export function createApp(deps: AppDeps): App {
     upstream: deps.anthropic?.upstream,
     fetch: deps.anthropic?.fetch,
     now,
+  });
+
+  const mcp = createMcpEndpoint({
+    webOrigin: config.webOrigin,
+    mcpTokens: services.mcpTokens,
+    tools: (deps.mcpTools ?? mcpTools)(services),
+    log,
   });
 
   const router = new Router();
@@ -496,14 +507,31 @@ export function createApp(deps: AppDeps): App {
       const started = performance.now();
       const url = new URL(req.url);
       let route = "static";
+      let tool: string | undefined;
       let response: Response | undefined;
-      if (
+      if (url.pathname === "/mcp") {
+        route = "/mcp";
+        try {
+          let served: Response;
+          ({ response: served, tool } = await mcp.serve(req));
+          response = withHeaders(served, true);
+        } catch (error) {
+          log.error("request failed", { route, error });
+          response = withHeaders(
+            new HttpError("internal", "Something went wrong.").toResponse(),
+            true,
+          );
+        }
+      } else if (
         url.pathname.startsWith("/hosts/") ||
         url.pathname.startsWith("/model-proxy") ||
         url.pathname === "/tls-ask" ||
-        url.pathname === "/portal-names"
+        url.pathname === "/portal-names" ||
+        // So that no MCP client reads index.html as OAuth metadata (#511).
+        url.pathname.startsWith("/.well-known/oauth-")
       ) {
-        // These live only on the husk and internal listeners.
+        // These live only on the husk and internal listeners, and the web
+        // listener has no OAuth metadata.
         route = "unmatched";
         response = withHeaders(
           new HttpError("not-found", "Not found.").toResponse(),
@@ -537,6 +565,7 @@ export function createApp(deps: AppDeps): App {
       log.info("request", {
         method: req.method,
         route,
+        ...(tool !== undefined && { tool }),
         status: response?.status ?? 101,
         ms: Math.round(performance.now() - started),
       });
@@ -694,6 +723,7 @@ export function createApp(deps: AppDeps): App {
     portal: portals.server,
     internal: portals.internal,
     close() {
+      void mcp.close();
       portals.close();
       turns.close();
       templates.close();

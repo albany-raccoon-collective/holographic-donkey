@@ -7,7 +7,7 @@ import {
   type Transport,
 } from "@holographic-donkey/protocol";
 import { generate } from "otplib";
-import { type App, createApp } from "../app.ts";
+import { type App, type AppDeps, createApp } from "../app.ts";
 import { hashPassword } from "../auth/passwords.ts";
 import {
   type Config,
@@ -296,6 +296,7 @@ export async function startServer(
     autoUpdateStatusFile?: string;
     lifecycle?: Partial<LifecycleSettings>;
     portalDomain?: string;
+    mcpTools?: AppDeps["mcpTools"];
   } = {},
   kept?: Kept,
 ): Promise<Harness> {
@@ -348,6 +349,7 @@ export async function startServer(
     jobTimeoutMs: options.jobTimeoutMs,
     turnStartTimeoutMs: options.turnStartTimeoutMs,
     runnerAcceptsTimeoutMs: options.runnerAcceptsTimeoutMs,
+    mcpTools: options.mcpTools,
     anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
   });
   const web = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.web });

@@ -49,6 +49,17 @@ const projectView = async (s: Services, row: Row) => ({
   template: await templateView(s.db, row.id as string),
 });
 
+/** The user's projects, oldest first: `GET /api/projects` and the MCP tool `list_projects`. */
+export async function listProjects(s: Services, userId: string) {
+  const rows = await s.db.query(
+    "SELECT * FROM projects WHERE owner_user_id = $1 AND deleted_at IS NULL ORDER BY created_at",
+    [userId],
+  );
+  const projects = [];
+  for (const row of rows) projects.push(await projectView(s, row));
+  return projects;
+}
+
 /** The project if the user owns it; otherwise 404, as for a missing one. */
 export async function ownedProject(s: Services, userId: string, id: string) {
   const row = await one(
@@ -151,15 +162,8 @@ export function projectRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/projects",
       access: ["active"],
-      handler: async (ctx) => {
-        const rows = await s.db.query(
-          "SELECT * FROM projects WHERE owner_user_id = $1 AND deleted_at IS NULL ORDER BY created_at",
-          [user(ctx).id],
-        );
-        const projects = [];
-        for (const row of rows) projects.push(await projectView(s, row));
-        return json({ projects });
-      },
+      handler: async (ctx) =>
+        json({ projects: await listProjects(s, user(ctx).id) }),
     },
     {
       method: "POST",

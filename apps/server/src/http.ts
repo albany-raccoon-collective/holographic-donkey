@@ -26,6 +26,7 @@ export type ErrorCode =
   | "unauthenticated"
   | "invalid-credentials"
   | "origin-mismatch"
+  | "host-mismatch"
   | "csrf-invalid"
   | "second-factor-required"
   | "reauth-required"
@@ -62,6 +63,7 @@ const STATUS: Record<ErrorCode, number> = {
   unauthenticated: 401,
   "invalid-credentials": 401,
   "origin-mismatch": 403,
+  "host-mismatch": 403,
   "csrf-invalid": 403,
   "second-factor-required": 403,
   "reauth-required": 403,

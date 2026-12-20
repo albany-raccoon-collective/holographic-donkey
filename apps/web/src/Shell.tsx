@@ -169,7 +169,9 @@ function ThreadLink({
       onNavigate={onNavigate}
     >
       <span className="sidebar-thread-title">
-        <strong className="sidebar-title">{thread.title}</strong>
+        <strong className="sidebar-title" title={thread.title}>
+          {thread.title}
+        </strong>
         {shared && <span className="badge shared">Shared</span>}
       </span>
       <span className="sidebar-meta muted">

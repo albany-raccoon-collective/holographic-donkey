@@ -144,6 +144,14 @@ describe("sidebar", () => {
     expect(b?.getAttribute("aria-current")).toBe("page");
   });
 
+  test("gives the full thread title as a tooltip, because a long title is cut with an ellipsis (#481)", async () => {
+    const long = `${"Long title ".repeat(18)}end`;
+    const page = await open([thread("a", { title: long })]);
+    expect(page.querySelector(".sidebar-title")?.getAttribute("title")).toBe(
+      long,
+    );
+  });
+
   test("hides an empty group", async () => {
     const page = await open([thread("a")]);
     expect(groups(page)).toEqual([["Inactive", ["Title a"]]]);

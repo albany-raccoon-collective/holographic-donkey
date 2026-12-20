@@ -60,10 +60,12 @@ These steps add `/mcp` to Claude Code on a LAN machine, such as the HD orchestra
 The examples use chocolate's web host, `hd-chocolate.local`; use the host of your `WEB_ORIGIN` in its place.
 Claude Code 2.1.353 or newer is necessary.
 
-The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
+The HD orchestrator runs as a separate Claude Code session (#514):
 
-- It has its own config directory (`CLAUDE_CONFIG_DIR`), so it loads no settings, MCP servers, or login of another session.
-- It does not get hd-agent.
+- It has its own config directory (`CLAUDE_CONFIG_DIR`), with its own user settings, user MCP servers, login, and history.
+  Project files in the working directory, such as `.claude/settings.json`, `.mcp.json`, and `CLAUDE.md`, still load.
+- This session has no sudo and no hd-agent (chocolate's root helper).
+  Run the setup steps below in your own shell; only step 2 uses sudo.
 - It uses its own small fine-grained GitHub token in `GH_TOKEN`, not the admin login of `gh auth login`.
 - Its MCP token belongs to cece's own account, as a `send` token named for chocolate (#514, Q1 A), so each turn runs on cece's subscription.
 
@@ -81,20 +83,36 @@ The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
    export CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator
    export NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt
    mkdir -m 700 -p "$CLAUDE_CONFIG_DIR"
+   chmod 700 "$CLAUDE_CONFIG_DIR"
    ```
 
-3. Add the server.
+   `mkdir -m` sets the mode only of a new directory, so `chmod` also fixes an existing one.
+
+3. Log the session in to Claude Code, with its own config directory.
+   Without `CLAUDE_CONFIG_DIR`, the login goes to your own `~/.claude`.
+
+   ```sh
+   export CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator
+   claude auth login
+   claude auth status
+   ```
+
+   `claude auth status` must show `"loggedIn": true` and `"configDirectory"` with `.claude-hd-orchestrator`.
+4. Add the server.
+   Set `CLAUDE_CONFIG_DIR` again first, also in a new shell, so that the token goes to the session's own `.claude.json` and never to your own `~/.claude.json`.
    `read -rs` reads the token at a hidden prompt, so it stays out of the shell history.
    Paste the token, then press Enter.
 
    ```sh
+   export CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator
+   export NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt
    read -rs HD_MCP_TOKEN
    claude mcp add --scope user --transport http hd https://hd-chocolate.local/mcp \
      --header "Authorization: Bearer $HD_MCP_TOKEN"
    unset HD_MCP_TOKEN
    ```
 
-4. Check it. `claude mcp list` needs no model and no login.
+5. Check it. `claude mcp list` needs no model and no login.
 
    ```sh
    claude mcp list
@@ -103,7 +121,7 @@ The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
    `hd: https://hd-chocolate.local/mcp (HTTP) - ✔ Connected` means that it works.
    `HTTP 401` with `"code":"unauthenticated"` means that the token is wrong, expired, or revoked.
    `UNABLE_TO_VERIFY_LEAF_SIGNATURE` or a similar certificate error means that `NODE_EXTRA_CA_CERTS` is not set or names the wrong file.
-5. Keep the config file private.
+6. Keep the config file private.
    `$CLAUDE_CONFIG_DIR/.claude.json` holds the token value.
    Claude Code makes it with mode 600; keep it that way, and keep it out of backups that other people read.
 
@@ -111,7 +129,7 @@ The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
    chmod 600 "$CLAUDE_CONFIG_DIR/.claude.json"
    ```
 
-6. Give the session its own GitHub token.
+7. Give the session its own GitHub token.
    Make a fine-grained personal access token for this repo only, with only the permissions that the orchestrator uses.
    Write it to a private file without the shell history:
 
@@ -121,7 +139,7 @@ The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
    unset GH_TOKEN
    ```
 
-7. Start the session with the same settings each time:
+8. Start the session with the same settings each time:
 
    ```sh
    CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator \
@@ -132,7 +150,7 @@ The HD orchestrator runs as a separate Claude Code session (#505, Q2 A):
 
 To revoke a token, select Revoke next to it on the Account page.
 The next request with it gets `HTTP 401`.
-Then remove it from Claude Code with `claude mcp remove --scope user hd`, and add a new token with step 3.
+Then remove it from Claude Code with `claude mcp remove --scope user hd`, and add a new token with step 4.
 
 ## Settings
 

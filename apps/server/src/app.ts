@@ -4,6 +4,7 @@ import { createModelProxy } from "@holographic-donkey/model-proxy";
 import type { Frame, Transport } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import { AuditLog } from "./audit.ts";
+import { McpTokens } from "./auth/mcp-tokens.ts";
 import { RateLimitedError, RateLimiter } from "./auth/rate-limit.ts";
 import { Challenges, SecondFactors } from "./auth/second-factor.ts";
 import { Sessions } from "./auth/sessions.ts";
@@ -150,6 +151,7 @@ export function createApp(deps: AppDeps): App {
     box: deps.box,
     audit: new AuditLog(db),
     sessions,
+    mcpTokens: new McpTokens(db, now),
     challenges,
     secondFactors: new SecondFactors(
       db,

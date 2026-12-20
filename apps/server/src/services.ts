@@ -1,4 +1,5 @@
 import type { AuditLog } from "./audit.ts";
+import type { McpTokens } from "./auth/mcp-tokens.ts";
 import type { RateLimiter } from "./auth/rate-limit.ts";
 import type { Challenges, SecondFactors } from "./auth/second-factor.ts";
 import type { Sessions } from "./auth/sessions.ts";
@@ -24,6 +25,7 @@ export interface Services {
   box: SecretBox;
   audit: AuditLog;
   sessions: Sessions;
+  mcpTokens: McpTokens;
   challenges: Challenges;
   secondFactors: SecondFactors;
   limiter: RateLimiter;

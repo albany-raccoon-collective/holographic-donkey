@@ -71,8 +71,10 @@ const TEMPLATE: Shape = { cpu: 1, memoryMiB: 256, diskGiB: 10 };
 const RUNNING: Shape = { cpu: 2, memoryMiB: 4096, diskGiB: 20 };
 const STOPPED: Shape = { cpu: 1, memoryMiB: 256, diskGiB: 20 };
 const BUILD: Shape = { cpu: 2, memoryMiB: 4096, diskGiB: 10 };
-// A running husk of a project with nested Incus (#422).
+// A running or paused husk of a project with nested Incus (#422).
 const NESTED: Shape = { cpu: 4, memoryMiB: 8192, diskGiB: 30 };
+// A stopped nested husk: the shrink sets only CPU and memory (#500).
+const STOPPED_NESTED: Shape = { cpu: 1, memoryMiB: 256, diskGiB: 30 };
 
 const fits = (limits: Record<string, string>, shapes: Shape[]) => {
   const sum = (f: (s: Shape) => number) => shapes.reduce((n, s) => n + f(s), 0);
@@ -327,7 +329,7 @@ test("--nested-husks plans that many of the running husks at 4 CPU and 8 GiB, an
   const r = plan(24, "husk_nested=1");
   expect(r.code).toBe(0);
   expect(r.out).toContain(
-    "2 running husk(s) (1 nested of 4 CPU and 8 GiB, the others of 2 CPU and 4 GiB), 0 paused husk(s), 3 stopped husk(s)",
+    "2 running husk(s) (1 nested of 4 CPU and 8 GiB, the others of 2 CPU and 4 GiB), 0 paused husk(s), 3 stopped husk(s) (2 nested of 30 GiB),",
   );
   expect(r.out).toContain("Husks planned: 2 running (1 nested), 0 paused.");
   // On a first install, the count is a new value, not a change.
@@ -338,7 +340,9 @@ test("--nested-husks plans that many of the running husks at 4 CPU and 8 GiB, an
     HUSK_CPU: "15",
     HUSK_MEMORY: "19712MiB",
     HUSK_INSTANCES: "9",
-    HUSK_DISK: "150GiB",
+    // 1 of 2 running husks is nested, so ceil(3 / 2) = 2 of the 3 stopped
+    // husks are nested, at 30 GiB each.
+    HUSK_DISK: "170GiB",
     HUSK_PAUSED: "0",
     // HD_RUNNING_HUSKS counts the nested husk as one.
     HUSK_RUNNING: "2",
@@ -349,7 +353,8 @@ test("--nested-husks plans that many of the running husks at 4 CPU and 8 GiB, an
     ...times(2, TEMPLATE),
     NESTED,
     RUNNING,
-    ...times(3, STOPPED),
+    ...times(2, STOPPED_NESTED),
+    STOPPED,
     BUILD,
   ];
   expect(fits(limits, shapes)).toBe(true);
@@ -444,6 +449,90 @@ test("with --husk-* limits, --nested-husks needs --running-husks, and the limits
     "with --projects, --running-husks, --paused-husks, or --nested-husks. Nothing was changed.",
   );
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
+});
+
+test("--nested-husks gives the paused and stopped husks the nested share of the running husks, rounded up", () => {
+  // 30 GiB free leaves 22 GiB of real memory, so (22 - 4) / 4 = 4 husks
+  // stopped. With R=3, N=1, P=2, and S=4: ceil(2 × 1 / 3) = 1 nested paused
+  // husk and ceil(4 × 1 / 3) = 2 nested stopped husks.
+  const r = plan(30, "husk_running=3 husk_nested=1 husk_paused=2");
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "3 running husk(s) (1 nested of 4 CPU and 8 GiB, the others of 2 CPU and 4 GiB), 2 paused husk(s) (1 nested of 4 CPU and 8 GiB), 4 stopped husk(s) (2 nested of 30 GiB), and one template build:",
+  );
+  expect(r.out).toContain(
+    "Husks planned: 3 running (1 nested), 2 paused (1 nested).",
+  );
+  const limits = saved();
+  // From the shapes: CPU 2 + 2 + (4 + 2 × 2) + (4 + 2) + 4 × 1 + 2. Memory
+  // 22 GiB real, plus 2 GiB, 2 × 256 MiB, and 4 × 256 MiB, plus 3 GiB for
+  // the plain paused husk and 7 GiB for the nested one. Disk 10 + 2 × 10 +
+  // (30 + 2 × 20) + (30 + 20) + (2 × 30 + 2 × 20) + 10.
+  expect(limits).toMatchObject({
+    HUSK_CPU: "24",
+    HUSK_MEMORY: "36352MiB",
+    HUSK_INSTANCES: "13",
+    HUSK_DISK: "260GiB",
+    HUSK_PAUSED: "2",
+    HUSK_RUNNING: "3",
+    HUSK_NESTED: "1",
+  });
+  const shapes = [
+    BASE,
+    ...times(2, TEMPLATE),
+    NESTED,
+    ...times(2, RUNNING),
+    NESTED,
+    RUNNING,
+    ...times(2, STOPPED_NESTED),
+    ...times(2, STOPPED),
+    BUILD,
+  ];
+  expect(fits(limits, shapes)).toBe(true);
+  // One more nested paused or stopped husk does not fit.
+  const swap = (from: Shape, to: Shape) => {
+    const i = shapes.lastIndexOf(from);
+    return shapes.map((s, j) => (j === i ? to : s));
+  };
+  expect(fits(limits, swap(RUNNING, NESTED))).toBe(false);
+  expect(fits(limits, swap(STOPPED, STOPPED_NESTED))).toBe(false);
+});
+
+test("with --husk-* limits, the limits must fit the nested share of the paused husks", () => {
+  // R=2, N=1, P=1: ceil(1 × 1 / 2) = 1 nested paused husk. These limits fit
+  // the paused husk at the plain size, as on main.
+  const counts = "husk_running=2 husk_nested=1 husk_paused=1";
+  const small = plan(
+    40,
+    `${counts} husk_cpu=14 husk_memory=23040MiB husk_instances=7 husk_disk=110GiB`,
+  );
+  expect(small.code).toBe(1);
+  expect(small.out).toContain(
+    "2 running husk(s) (1 nested), 1 paused husk(s) (1 nested), and one template build.",
+  );
+  expect(small.out).toContain(
+    "Give at least 16 CPU, 27136MiB, 7 instances, and 120GiB",
+  );
+  expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
+
+  const r = plan(
+    40,
+    `${counts} husk_cpu=16 husk_memory=27136MiB husk_instances=7 husk_disk=120GiB`,
+  );
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "Husks planned: 2 running (1 nested), 1 paused (1 nested).",
+  );
+  expect(
+    fits(saved(), [
+      BASE,
+      ...times(2, TEMPLATE),
+      NESTED,
+      RUNNING,
+      NESTED,
+      BUILD,
+    ]),
+  ).toBe(true);
 });
 
 test("the paused chocolate command in README.md fits 1 running, 4 paused, and 2 stopped husks in 12 GiB of real memory", () => {

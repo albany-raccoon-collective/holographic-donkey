@@ -123,7 +123,11 @@ Options:
   --nested-husks <n>     install, add-host: the running husks of projects with
                          nested Incus. They are a part of --running-husks, and
                          each one is planned at 4 CPU, 8 GiB, and 30 GiB, not
-                         2 CPU, 4 GiB, and 20 GiB. Default: 0.
+                         2 CPU, 4 GiB, and 20 GiB. The paused and stopped
+                         husks get the same nested share, rounded up: of P
+                         paused husks, P * n / running are nested, at 4 CPU,
+                         8 GiB, and 30 GiB. Of S stopped husks, S * n /
+                         running are nested, at 30 GiB of disk. Default: 0.
   --backup-limit-mib <n> install, add-host: the size limit of a husk's backup
                          at a stop, in MiB, from 1 to 1024. It writes
                          HD_BACKUP_LIMIT_MIB in hd-host. Default: keep the
@@ -1069,16 +1073,26 @@ ensure_template() {
 #   running husk, but it uses only about 1 GiB of real memory (#199).
 # - One running nested husk: 4 CPU, 8 GiB, 30 GiB (the default size of a
 #   project with nested Incus, #422). It is one of the running husks.
+# - One paused nested husk: 4 CPU, 8 GiB, 30 GiB in the limits.
+# - One stopped nested husk, shrunk: 1 CPU, 256 MiB, 30 GiB. The shrink sets
+#   only CPU and memory (STOPPED_LIMITS in apps/host-agent/src/incus.ts).
 # - One template build: 2 CPU, 4 GiB, 10 GiB (SETUP_SIZE in
 #   apps/host-agent/src/template.ts).
-# Sets need_cpu, need_memory (MiB), need_instances, and need_disk (GiB) for
-# <projects> <running husks> <stopped husks> [<paused husks>] [<nested husks>].
+# The paused and stopped husks have the same nested share as the running
+# husks, rounded up: nested_paused = ceil(P * N / R) and nested_stopped =
+# ceil(S * N / R), for R running husks with N nested (#500).
+# Sets need_cpu, need_memory (MiB), need_instances, need_disk (GiB),
+# nested_paused, and nested_stopped for <projects> <running husks>
+# <stopped husks> [<paused husks>] [<nested husks>].
 husk_need() {
   local p=$1 r=$(($2 + ${4:-0})) s=$3 n=${5:-0}
-  need_cpu=$((2 + p + 2 * r + 2 * n + s + 2))
-  need_memory=$((2048 + 256 * p + 4096 * r + 4096 * n + 256 * s + 4096))
+  nested_paused=$(((${4:-0} * n + $2 - 1) / $2))
+  nested_stopped=$(((s * n + $2 - 1) / $2))
+  local np=$nested_paused ns=$nested_stopped
+  need_cpu=$((2 + p + 2 * r + 2 * n + 2 * np + s + 2))
+  need_memory=$((2048 + 256 * p + 4096 * r + 4096 * n + 4096 * np + 256 * s + 4096))
   need_instances=$((1 + p + r + s + 1))
-  need_disk=$((10 + 10 * p + 20 * r + 10 * n + 20 * s + 10))
+  need_disk=$((10 + 10 * p + 20 * r + 10 * n + 10 * np + 10 * ns + 20 * s + 10))
 }
 
 # Writes a size in MiB as Incus reads it: NGiB if it is whole GiB, else NMiB.
@@ -1170,9 +1184,15 @@ plan_limits() {
     fi
     local plan_running=${husk_running:-$husks}
     husk_need "$projects" "$plan_running" "$husks" "$husk_paused" "$husk_nested"
-    say "Limits for the project husks, for husk-base, $projects project template(s), $plan_running running husk(s) $running_cpu, $husk_paused paused husk(s), $husks stopped husk(s), and one template build:"
+    # The paused and stopped husks in the message, with their nested share.
+    local paused_text='' stopped_text=''
+    if ((nested_paused > 0)); then paused_text=" ($nested_paused nested of 4 CPU and 8 GiB)"; fi
+    if ((nested_stopped > 0)); then stopped_text=" ($nested_stopped nested of 30 GiB)"; fi
+    say "Limits for the project husks, for husk-base, $projects project template(s), $plan_running running husk(s) $running_cpu, $husk_paused paused husk(s)$paused_text, $husks stopped husk(s)$stopped_text, and one template build:"
     ask husk_cpu "CPUs for all husks" "$need_cpu"
-    ask husk_memory "Memory for all husks, also the paused and stopped VMs" "$(mib_text $((1024 * real + 2048 + 256 * projects + 256 * husks + 3072 * husk_paused)))"
+    # A paused nested husk counts 8 GiB in the limit, 4 GiB more than a plain
+    # one, and it uses about 1 GiB of real memory as a plain one does.
+    ask husk_memory "Memory for all husks, also the paused and stopped VMs" "$(mib_text $((1024 * real + 2048 + 256 * projects + 256 * husks + 3072 * husk_paused + 4096 * nested_paused)))"
     ask husk_instances "Instances in husks" "$need_instances"
     ask husk_disk "Disk for all husks" "${need_disk}GiB"
   fi
@@ -1191,12 +1211,13 @@ plan_limits() {
   # The smallest limits: husk-base, the project templates, the running husks
   # (one if the count is not known), the paused husks, and one template build.
   husk_need "$projects" "${husk_running:-1}" 0 "$husk_paused" "$husk_nested"
-  local nested_text='' fewer="--projects, --running-husks, or --paused-husks"
+  local nested_text='' paused_text='' fewer="--projects, --running-husks, or --paused-husks"
   if ((husk_nested > 0)); then
     nested_text=" ($husk_nested nested)" fewer="--projects, --running-husks, --paused-husks, or --nested-husks"
   fi
+  if ((nested_paused > 0)); then paused_text=" ($nested_paused nested)"; fi
   if ((husk_cpu < need_cpu || memory < need_memory || husk_instances < need_instances || disk < need_disk)); then
-    die "the husk limits ($husk_cpu CPU, $husk_memory, $husk_instances instances, $husk_disk) do not fit husk-base, $projects project template(s), ${husk_running:-1} running husk(s)$nested_text, $husk_paused paused husk(s), and one template build. Give at least $need_cpu CPU, $(mib_text "$need_memory"), $need_instances instances, and ${need_disk}GiB with --husk-cpu, --husk-memory, --husk-instances, and --husk-disk, or plan for fewer projects or husks with $fewer. Nothing was changed."
+    die "the husk limits ($husk_cpu CPU, $husk_memory, $husk_instances instances, $husk_disk) do not fit husk-base, $projects project template(s), ${husk_running:-1} running husk(s)$nested_text, $husk_paused paused husk(s)$paused_text, and one template build. Give at least $need_cpu CPU, $(mib_text "$need_memory"), $need_instances instances, and ${need_disk}GiB with --husk-cpu, --husk-memory, --husk-instances, and --husk-disk, or plan for fewer projects or husks with $fewer. Nothing was changed."
   fi
   local kv key old
   for kv in HUSK_PROJECTS="$projects" HUSK_CPU="$husk_cpu" HUSK_MEMORY="$husk_memory" \
@@ -1210,7 +1231,7 @@ plan_limits() {
     if [[ -n $old && $old != "${kv#*=}" ]]; then say "$key changes from $old to ${kv#*=}."; fi
   done
   say "Limits of the project husks, for $projects project(s): $husk_cpu CPU, $husk_memory memory, $husk_instances instances, $husk_disk disk."
-  say "Husks planned: ${husk_running:-not given} running$nested_text, $husk_paused paused."
+  say "Husks planned: ${husk_running:-not given} running$nested_text, $husk_paused paused$paused_text."
 }
 
 save_limits() {

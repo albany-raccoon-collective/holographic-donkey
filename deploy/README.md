@@ -39,6 +39,8 @@ Incus counts stopped VMs in the limits of a project, so the limits plan for thes
 | Each stopped husk, shrunk | 1 | 256 MiB | 1 | 20 GiB |
 | Each paused husk (`--paused-husks`, default 0) | 2 | 4 GiB | 1 | 20 GiB |
 | Each running nested husk (`--nested-husks`, default 0), in place of a running husk | 4 | 8 GiB | 1 | 30 GiB |
+| Each paused nested husk, in place of a paused husk | 4 | 8 GiB | 1 | 30 GiB |
+| Each stopped nested husk, shrunk, in place of a stopped husk | 1 | 256 MiB | 1 | 30 GiB |
 | One template build | 2 | 4 GiB | 1 | 10 GiB |
 
 The default limits fit as many running husks as the free memory of the machine holds, with one template build, and as many stopped husks as running husks.
@@ -215,7 +217,12 @@ With 0, the plan is the same as without the flag.
 - Each nested husk takes 8 GiB of real memory, so the default plan has fewer running husks, and at least `<n>`.
 - If `<n>` is more than the running count, `install` stops and changes nothing.
 - With the `--husk-*` limits, `install` needs `--running-husks`, because it cannot find the count from the limits.
-- The stopped husks stay planned at the plain size.
+- The paused and stopped husks get the same nested share as the running husks, rounded up, so the plan never reserves less than the real need ([#500](https://github.com/albany-raccoon-collective/holographic-donkey/issues/500)).
+- With R running husks, P paused husks, and S stopped husks, `ceil(P × <n> / R)` paused husks are nested, at 4 CPU, 8 GiB, and 30 GiB.
+- `ceil(S × <n> / R)` stopped husks are nested, at 30 GiB of disk. Their CPU and memory stay at the stopped size, because the shrink sets only CPU and memory.
+- For example, 3 running husks with 1 nested, 2 paused husks, and 4 stopped husks give 1 nested paused husk and 2 nested stopped husks.
+- The plan messages give the nested paused and stopped counts.
+- The plan counts 1 GiB of real memory for a paused nested husk, the same as for a plain paused husk.
 
 ## Auto-update
 

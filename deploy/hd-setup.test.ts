@@ -330,6 +330,8 @@ test("--nested-husks plans that many of the running husks at 4 CPU and 8 GiB, an
     "2 running husk(s) (1 nested of 4 CPU and 8 GiB, the others of 2 CPU and 4 GiB), 0 paused husk(s), 3 stopped husk(s)",
   );
   expect(r.out).toContain("Husks planned: 2 running (1 nested), 0 paused.");
+  // On a first install, the count is a new value, not a change.
+  expect(r.out).not.toContain("changes from");
   const limits = saved();
   expect(limits).toEqual({
     HUSK_PROJECTS: "2",
@@ -364,6 +366,10 @@ test("--nested-husks plans that many of the running husks at 4 CPU and 8 GiB, an
   expect(back.out).toContain("HUSK_NESTED changes from 1 to 0.");
   expect(back.out).toContain("Husks planned: 2 running, 0 paused.");
   expect(saved().HUSK_NESTED).toBe("");
+  // After an earlier plan, the empty count is 0.
+  const again = plan(24, "husk_nested=1");
+  expect(again.code).toBe(0);
+  expect(again.out).toContain("HUSK_NESTED changes from 0 to 1.");
 });
 
 test("--nested-husks above the running count stops the run and changes nothing", () => {
@@ -393,11 +399,16 @@ test("nested husks take 8 GiB of real memory each, and a plan that does not fit 
   expect(r.out).toContain(
     "That does not fit 2 running husk(s) (1 nested of 8 GiB, the others of 4 GiB), 0 paused husk(s) of 1 GiB",
   );
+  expect(r.out).toContain(
+    "Give fewer husks with --paused-husks, --running-husks, or --nested-husks. Nothing was changed.",
+  );
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
   // The default count has room for the nested husks, and so does not fit 2.
   const two = plan(20, "husk_nested=2");
   expect(two.code).toBe(1);
-  expect(two.out).toContain("That does not fit 2 running husk(s) (2 nested");
+  expect(two.out).toContain(
+    "That does not fit 2 running husk(s) (all nested, of 8 GiB), 0 paused husk(s)",
+  );
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
   // 1 nested husk alone fits.
   expect(plan(20, "husk_nested=1").code).toBe(0);
@@ -429,7 +440,9 @@ test("with --husk-* limits, --nested-husks needs --running-husks, and the limits
   expect(nested.out).toContain(
     "Give at least 12 CPU, 18944MiB, 6 instances, and 90GiB",
   );
-  expect(nested.out).toContain("--paused-husks, or --nested-husks.");
+  expect(nested.out).toContain(
+    "with --projects, --running-husks, --paused-husks, or --nested-husks. Nothing was changed.",
+  );
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
 });
 

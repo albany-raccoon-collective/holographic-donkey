@@ -163,6 +163,18 @@ describe("making a token", () => {
     }
   });
 
+  test("the list shows the newest token first", async () => {
+    const user = await activeUser(h, "alice");
+    const older = await make(user, { name: "older", scope: "read" });
+    h.advance(1000);
+    const newer = await make(user, { name: "newer", scope: "read" });
+    const list = await user.client.req("GET", "/api/me/mcp-tokens");
+    expect(list.body.tokens.map((t: { id: string }) => t.id)).toEqual([
+      newer.token.id,
+      older.token.id,
+    ]);
+  });
+
   test("has no limit on the count of live tokens", async () => {
     const user = await activeUser(h, "alice");
     await reauth(h, user);
@@ -186,16 +198,12 @@ describe("the lookup for /mcp", () => {
     const send = await make(bob, { name: "s", scope: "send" });
     const a = await resolve(read.value);
     const b = await resolve(send.value);
-    expect([a?.user.username, a?.token.id, a?.token.scope]).toEqual([
-      "alice",
-      read.token.id,
-      "read",
-    ]);
-    expect([b?.user.username, b?.token.id, b?.token.scope]).toEqual([
-      "bob",
-      send.token.id,
-      "send",
-    ]);
+    expect([a?.user.id, a?.user.username, a?.token.id, a?.token.scope]).toEqual(
+      [alice.id, "alice", read.token.id, "read"],
+    );
+    expect([b?.user.id, b?.user.username, b?.token.id, b?.token.scope]).toEqual(
+      [bob.id, "bob", send.token.id, "send"],
+    );
   });
 
   test("finds nothing for a changed, unknown, or empty value", async () => {
@@ -407,9 +415,9 @@ describe("audit and logs", () => {
   });
 
   test("the logger masks a value that looks like an MCP token", () => {
-    const value = `hd_mcp_${"t".repeat(43)}`;
-    h.app.services.log.error("failed", { note: `bad ${value}` });
-    expect(h.lines.at(-1)).not.toContain(value);
-    expect(h.lines.at(-1)).toContain("[redacted]");
+    const value = `hd_mcp_${"a-b_".repeat(10)}abc`;
+    h.app.services.log.error("failed", { note: `bad ${value} end` });
+    const note = JSON.parse(h.lines.at(-1) as string).note;
+    expect(note).toBe("bad [redacted] end");
   });
 });

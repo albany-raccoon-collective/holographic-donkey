@@ -3,6 +3,7 @@ import { Fragment } from "react";
 import type { ModelChoice, ThreadNotice, Usage } from "../api.ts";
 import { Link } from "../router.tsx";
 import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
+import { Markdown } from "./Markdown.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -12,7 +13,8 @@ import type {
 } from "./timeline.ts";
 
 // Every string from the agent or a user goes into the page as a React text
-// node, never as HTML.
+// node, never as HTML. The agent's text is Markdown, which `Markdown.tsx`
+// turns into React elements.
 
 type Props = {
   timeline: Timeline;
@@ -269,7 +271,7 @@ function ItemView({ item }: { item: TimelineItem }) {
     case "prompt":
       return <p className="item-prompt">{item.text}</p>;
     case "text":
-      return <p className="item-text">{item.text}</p>;
+      return <Markdown className="item-text" text={item.text} />;
     case "thinking":
       return (
         <details className="item-thinking">
@@ -333,17 +335,9 @@ function ToolResultView({ result }: { result: ToolResult }) {
 }
 
 function PartialView({ block }: { block: PartialBlock }) {
-  return (
-    <p
-      className={
-        block.kind === "text"
-          ? "item-text streaming"
-          : "item-thinking streaming"
-      }
-    >
-      {block.text}
-    </p>
-  );
+  if (block.kind === "text")
+    return <Markdown className="item-text streaming" text={block.text} />;
+  return <p className="item-thinking streaming">{block.text}</p>;
 }
 
 function blockText(block: ContentBlock): string {

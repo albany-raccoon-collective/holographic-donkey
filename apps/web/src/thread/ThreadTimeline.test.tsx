@@ -47,7 +47,9 @@ describe("ThreadTimeline", () => {
     const tool = first.slice(first.indexOf("item-tool"));
     expect(tool).toContain("Write");
     expect(tool).toContain("File created successfully at: …/notes.txt");
-    expect(first).toContain("I created `notes.txt` containing the word");
+    expect(first).toContain(
+      "I created <code>notes.txt</code> containing the word",
+    );
 
     expect(second).toContain("Bob");
     expect(second).toContain("Your codeword is periwinkle.");

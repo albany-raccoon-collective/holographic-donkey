@@ -220,6 +220,44 @@ const DEFAULT_MAX_CONCURRENT_TURNS = 2;
 const PORTAL_DOMAIN = "local";
 /** How long a fake template build takes. */
 const BUILD_MS = 20_000;
+/**
+ * The fake's reply to a message with the word "markdown" (#486): each
+ * Markdown element, a long code line, and hostile input that must show as
+ * text.
+ */
+const markdownAnswer = `## Markdown check
+
+This reply has **bold**, *italic*, \`inline code\`, and a [link to example.com](https://example.com).
+
+- A list item
+- Another item with \`code\`
+  1. A numbered item
+
+> A block quote from the agent.
+
+| Check | Result | Tokens |
+|:------|:------:|-------:|
+| lint | pass | 1,204 |
+| typecheck | pass | 18,039 |
+
+\`\`\`ts
+// A long line that must scroll inside the block on a phone, not widen the page.
+export function greet(name: string): string { return \`Hello, \${name}! This line is long on purpose.\`; }
+\`\`\`
+
+\`\`\`
+A code block without a language stays plain.
+\`\`\`
+
+Hostile input shows as text: <script>alert("script")</script> <img src=x onerror="alert('img')">
+
+These links are not clickable: [javascript link](javascript:alert('js')) and [data link](data:text/html,<script>alert('data')</script>).
+
+![tracking pixel](https://example.com/pixel.png) [![linked badge](https://example.com/badge.png)](https://example.com/badge)
+
+A claim with a footnote.[^1]
+
+[^1]: The footnote text.`;
 const COMMON_PASSWORDS = new Set([
   "password1234",
   "123456789012",
@@ -1082,7 +1120,9 @@ export function createFakeApi({
 
   function script(turn: FakeTurn): AgentEvent[] {
     const messageId = `msg_fake_${turn.id}`;
-    const answer = `This is the fake API, so no model ran. You wrote: “${turn.text}”`;
+    const answer = /markdown/i.test(turn.text)
+      ? markdownAnswer
+      : `This is the fake API, so no model ran. You wrote: “${turn.text}”`;
     const words = answer.split(/(?<= )/);
     const ev = (event: object) =>
       ({ type: "turn.event", turnId: turn.id, event }) as AgentEvent;

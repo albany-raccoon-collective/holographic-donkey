@@ -1,0 +1,220 @@
+/* Agent text as Markdown (#486). All styles are classes in this file, because
+   the CSP allows no inline styles. */
+
+.markdown.item-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  /* A flex or grid parent can not stretch the box past the turn. */
+  min-width: 0;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown pre,
+.markdown .md-table {
+  margin: 8px 0;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  margin: 14px 0 6px;
+  line-height: 1.3;
+}
+
+.markdown h1 {
+  font-size: 1.4em;
+}
+
+.markdown h2 {
+  font-size: 1.25em;
+}
+
+.markdown h3 {
+  font-size: 1.1em;
+}
+
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  font-size: 1em;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 1.5em;
+}
+
+.markdown li > p {
+  margin: 2px 0;
+}
+
+.markdown blockquote {
+  border-left: 3px solid var(--border);
+  padding: 0 12px;
+  color: var(--muted);
+}
+
+.markdown :not(pre) > code {
+  background: var(--code-bg);
+  border-radius: 4px;
+  padding: 1px 4px;
+  overflow-wrap: anywhere;
+}
+
+/* A long code line scrolls inside the block, also on a phone. */
+.markdown pre {
+  background: var(--code-bg);
+  border-radius: 4px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.markdown pre code {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+}
+
+/* A wide table scrolls inside its own box. */
+.markdown .md-table {
+  overflow-x: auto;
+}
+
+.markdown table {
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+  overflow-wrap: normal;
+}
+
+.markdown th {
+  background: var(--code-bg);
+}
+
+.markdown .align-center {
+  text-align: center;
+}
+
+.markdown .align-right {
+  text-align: right;
+}
+
+.markdown hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 12px 0;
+}
+
+/* The "Footnotes" heading of GFM footnotes is for screen readers only. */
+.markdown .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* While the text streams, the cursor follows the last block. */
+.markdown.streaming::after {
+  content: none;
+}
+
+.markdown.streaming > :last-child::after {
+  content: "▍";
+  color: var(--accent);
+  animation: blink 1s steps(2) infinite;
+}
+
+/* Syntax colors: highlight.js classes from rehype-highlight. */
+
+.hljs-comment,
+.hljs-quote {
+  color: #6a737d;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-type,
+.hljs-doctag,
+.hljs-meta .hljs-keyword {
+  color: #d73a49;
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string {
+  color: #032f62;
+}
+
+.hljs-number,
+.hljs-literal,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-attr,
+.hljs-attribute,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: #005cc5;
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: #6f42c1;
+}
+
+.hljs-built_in,
+.hljs-symbol,
+.hljs-name,
+.hljs-tag {
+  color: #22863a;
+}
+
+.hljs-meta,
+.hljs-bullet,
+.hljs-link {
+  color: #735c0f;
+}
+
+.hljs-addition {
+  color: #22863a;
+  background: #f0fff4;
+}
+
+.hljs-deletion {
+  color: #b31d28;
+  background: #ffeef0;
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}

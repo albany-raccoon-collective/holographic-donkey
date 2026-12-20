@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,10 @@ import {
   Client as McpClient,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
+import {
+  PerRequestHTTPServerTransport,
+  WebStandardStreamableHTTPServerTransport,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { sha256 } from "./crypto.ts";
 import { HttpError } from "./http.ts";
@@ -400,6 +404,21 @@ describe("the Host and Origin checks", () => {
     expect(upper.status).toBe(200);
   });
 
+  test("the Host check runs before the Origin check", async () => {
+    await start();
+    const alice = await activeUser(h, "alice");
+    const { value } = await token(alice);
+    const reply = await post(INIT_2025, {
+      ...bearer(value),
+      host: "evil.example",
+      origin: "https://evil.example",
+    });
+    expect([reply.status, reply.body.error.code]).toEqual([
+      403,
+      "host-mismatch",
+    ]);
+  });
+
   test("a wrong Origin gets 403, before the token check; no Origin passes", async () => {
     await start();
     const alice = await activeUser(h, "alice");
@@ -526,6 +545,46 @@ describe("tools and scopes", () => {
       true,
     );
   });
+});
+
+test("the SDK gets the token's ID and scope, never its value", async () => {
+  await start();
+  const alice = await activeUser(h, "alice");
+  const made = await token(alice, "read");
+  // The modern leg gets authInfo in handleMessage, the legacy leg in handleRequest.
+  const modern = spyOn(
+    PerRequestHTTPServerTransport.prototype,
+    "handleMessage",
+  );
+  const legacy = spyOn(
+    WebStandardStreamableHTTPServerTransport.prototype,
+    "handleRequest",
+  );
+  try {
+    const { client } = await sdkClient(made.value);
+    await client.listTools();
+    await client.close();
+    await post(INIT_2025, bearer(made.value));
+    const seen = [
+      ...modern.mock.calls.map((call) => call[1]?.authInfo),
+      ...legacy.mock.calls.map((call) => call[1]?.authInfo),
+    ];
+    expect(modern.mock.calls.length).toBeGreaterThan(0);
+    expect(legacy.mock.calls.length).toBeGreaterThan(0);
+    for (const authInfo of seen) {
+      expect(authInfo).toMatchObject({
+        token: made.token.id,
+        clientId: made.token.id,
+        scopes: ["read"],
+      });
+      const text = JSON.stringify(authInfo);
+      expect(text).not.toContain("hd_mcp_");
+      expect(text).not.toContain(made.value.slice(7));
+    }
+  } finally {
+    modern.mockRestore();
+    legacy.mockRestore();
+  }
 });
 
 describe("the web listener", () => {

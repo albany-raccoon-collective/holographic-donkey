@@ -231,7 +231,7 @@ It also makes a checkout of the repo in `/var/lib/holographic-donkey/src` and co
 
 Every 5 minutes, the timer does these steps:
 
-1. It reads the newest commit on the branch from the GitHub API, without a token.
+1. It reads the newest commit on the branch with `git ls-remote`, which is not a GitHub API call.
    The repo must be on GitHub.
    If that commit is deployed, the check stops here.
 2. It finds the newest commit after the deployed commit that a person approved.
@@ -340,6 +340,9 @@ The approval endpoints answer without a token for a public repo, so the timer us
 Without a token, GitHub allows 60 calls each hour for each IP, and CI on the same machine uses the same IP.
 So the timer makes at most 30 calls each hour.
 It reads a review record only for a run that is not waiting and that it did not read before, and it keeps the approvals that it found.
+If the newest commit after the deployed commit has a kept approval, it does not read the runs of the approval workflow; a newer commit reads them again.
+It keeps the commit that passed its checks, and does not read its checks again; it does not keep a pending or failed result.
+So a check with nothing new makes no call, a check while an approved commit waits on CI makes 2, and a check while it waits only for turns makes none.
 If it used its 30 calls, a check does nothing, and a later check goes on.
 
 Auto-update runs only on the control plane's machine, because it reads the running turns from the database.

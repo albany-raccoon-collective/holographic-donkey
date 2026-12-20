@@ -164,7 +164,6 @@ github_api() {
   printf '%s\\n' "$1" >>"$state_dir/api"
   local v
   case $1 in
-  branches/main) printf '{"commit":{"sha":"%s"}}' "$HEAD" ;;
   commits/*/check-runs*) printf '%s' "$CHECKS" ;;
   actions/workflows/incus.yml/runs?head_sha=*) printf '%s' "$RUNS" ;;
   "actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100") printf '%s' "$GATE_RUNS" ;;
@@ -493,6 +492,12 @@ test("a run refuses data from GitHub or hd-control that is not in the expected f
     [{ DEPLOYED: "-x" }, "cannot read the deployed commit"],
     [{ HEAD: "--output=/tmp/x" }, "cannot read the head of main"],
     [{ HEAD: NEW.toUpperCase() }, "cannot read the head of main"],
+    // git ls-remote must give one line for exactly the branch.
+    [{ HEAD: `${NEW}\trefs/heads/evil` }, "cannot read the head of main"],
+    [
+      { HEAD: `${NEW}\trefs/heads/main\n${NEWER}` },
+      "cannot read the head of main",
+    ],
     // Bash arithmetic would run the command in the subscript.
     [{ RUNNING: `a[$(touch ${pwned})]` }, "cannot count the running turns"],
   ];
@@ -895,7 +900,8 @@ test("an approved commit that passed its checks and waits for turns makes no API
   expect(ci.map((c) => c.calls)).toEqual([4, 2, 2]);
   const turns = timer(12, { RUNNING: "2" }, T0 + 3 * 300);
   expect(turns.map((c) => c.calls)).toEqual([2, ...Array(11).fill(0)]);
-  for (const c of turns) expect(c.result).toStartWith("waiting: 2 turn(s) run.");
+  for (const c of turns)
+    expect(c.result).toStartWith("waiting: 2 turn(s) run.");
   expect(value("CHECKED")).toBe(NEW);
   expect(read("calls")).toBe("");
   // When no turn runs, it updates, still without a call.
@@ -918,7 +924,11 @@ test("a kept approval skips the runs only while it is the newest commit, and a n
     gateRun({ id: 901, head_sha: NEW }),
   ]);
   rmSync(join(dir, "api"), { force: true });
-  sh("auto_run", { HEAD: NEWER, CANDIDATES: `${NEWER} ${NEW}`, GATE_RUNS: waits });
+  sh("auto_run", {
+    HEAD: NEWER,
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: waits,
+  });
   expect(read("api")).toBe(
     `actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100\n`,
   );

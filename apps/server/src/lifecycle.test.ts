@@ -323,6 +323,43 @@ test("a paused husk stops, a stopped one is deleted with its backup kept, and th
   expect(fake.resumed).toEqual([null, "session-abc"]);
 });
 
+test("a message to a stopped husk wakes it and the turn resumes the session (#81)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
+  const { id: huskId } = await huskOf(threadId);
+
+  // The husk pauses, then stops, on its timers.
+  h.advance(2_500);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("paused");
+  h.advance(30_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  expect(fake.agent.husks.get(huskId)).toBe("stopped");
+
+  // A message wakes the same husk; no spawn.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "pause", "stop", "wake"]);
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(1);
+  expect((await huskOf(threadId)).id).toBe(huskId);
+  expect(fake.agent.husks.get(huskId)).toBe("running");
+  // The turn.start comes on the host socket after the turn shows running.
+  await until(() => fake.resumed.length === 2);
+  expect(fake.resumed).toEqual([null, "session-abc"]);
+});
+
 test("a husk reuses its git token across turns, a sweeper pause revokes it, and the woken husk gets a new one (#43)", async () => {
   const { alice, newThread } = await setup();
   const fake = await host();

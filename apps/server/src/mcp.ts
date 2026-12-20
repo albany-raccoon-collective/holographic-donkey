@@ -102,7 +102,11 @@ export function createMcpEndpoint(deps: {
         };
       }
       const state: RequestState = {
-        caller: { userId: found.user.id, scope: found.token.scope },
+        caller: {
+          userId: found.user.id,
+          scope: found.token.scope,
+          tokenId: found.token.id,
+        },
       };
       const response = await handler.fetch(req, {
         authInfo: {

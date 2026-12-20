@@ -1,6 +1,8 @@
 import {
   type AgentEvent,
+  type Effort,
   EffortSchema,
+  type ModelChoice,
   ModelChoiceSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
@@ -201,9 +203,137 @@ export async function readEvents(
   return { events, nextAfterSeq: events.at(-1)?.seq ?? afterSeq };
 }
 
+/** A thread title, for `POST /api/threads` and `start_thread`. */
+export const TITLE = z.string().trim().min(1).max(200);
+
+/** The fields of a message, for `POST /api/threads/:id/messages` and the MCP send tools. */
+export const MESSAGE_FIELDS = {
+  turnId: z.uuid(),
+  text: z.string().min(1).max(100_000),
+  model: ModelChoiceSchema.nullable().optional(),
+  effort: EffortSchema.nullable().optional(),
+};
+
+interface MessageInput {
+  turnId: string;
+  text: string;
+  model?: ModelChoice | null;
+  effort?: Effort | null;
+}
+
+/**
+ * The model and the effort of a message from the user. Without them, the
+ * turn uses the sender's defaults. Fails if the user has no Anthropic
+ * credential.
+ */
+async function messageChoices(
+  s: Services,
+  userId: string,
+  input: MessageInput,
+) {
+  const model =
+    input.model === undefined ? await defaultModel(s.db, userId) : input.model;
+  const effort =
+    input.effort === undefined
+      ? await defaultEffort(s.db, userId)
+      : input.effort;
+  const credential = await s.db.query(
+    "SELECT 1 FROM anthropic_credentials WHERE user_id = $1",
+    [userId],
+  );
+  if (credential.length === 0) {
+    throw new HttpError(
+      "anthropic-credential-missing",
+      "Save your Anthropic credential before you send a message.",
+    );
+  }
+  return { model, effort };
+}
+
+/** A new thread in the user's own project: `POST /api/threads`. */
+export async function createThread(
+  s: Services,
+  userId: string,
+  input: { projectId: string; title?: string },
+) {
+  const project = await ownedProject(s, userId, input.projectId);
+  const id = crypto.randomUUID();
+  await s.db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $5)`,
+      [id, project.id, userId, input.title ?? "New thread", s.now()],
+    );
+    await tx.query(
+      "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
+      [id, userId],
+    );
+  });
+  return foundView(s, id);
+}
+
+/**
+ * A new thread in the user's own project with its first message: the MCP
+ * tool `start_thread` (#513). The same turn ID again gives the same thread
+ * and turn, and `created` is false.
+ */
+export async function startThread(
+  s: Services,
+  userId: string,
+  input: { projectId: string; title?: string } & MessageInput,
+) {
+  const project = await ownedProject(s, userId, input.projectId);
+  const { model, effort } = await messageChoices(s, userId, input);
+  const { threadId, turn, created } = await s.turns.start(
+    project.id as string,
+    userId,
+    input.title ?? "New thread",
+    input.turnId,
+    input.text,
+    model,
+    effort,
+  );
+  return { thread: await foundView(s, threadId), turn, created };
+}
+
+/**
+ * A member's message: `POST /api/threads/:id/messages` and the MCP tool
+ * `send_message`. `created` is false for the same turn ID again.
+ */
+export async function sendMessage(
+  s: Services,
+  userId: string,
+  threadId: string,
+  input: MessageInput,
+) {
+  const thread = await memberThread(s.db, userId, threadId);
+  const { model, effort } = await messageChoices(s, userId, input);
+  return s.turns.send(
+    thread.id as string,
+    userId,
+    input.turnId,
+    input.text,
+    model,
+    effort,
+  );
+}
+
+/**
+ * A member cancels a turn: `POST /api/threads/:id/turns/:turnId/cancel` and
+ * the MCP tool `cancel_turn`.
+ */
+export async function cancelTurn(
+  s: Services,
+  userId: string,
+  threadId: string,
+  turnId: string,
+) {
+  const thread = await memberThread(s.db, userId, threadId);
+  return s.turns.cancel(thread.id as string, turnId);
+}
+
 export function threadRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
-  const view = (threadId: string) => foundView(s, threadId);
   const changed = async (threadId: string) => {
     const thread = await threadView(s.db, threadId, s.config.lifecycle);
     if (thread) s.events.publish(threadId, { type: "thread", thread });
@@ -235,24 +365,13 @@ export function threadRoutes(s: Services): Route[] {
           ctx,
           z.object({
             projectId: z.string().min(1).max(128),
-            title: z.string().trim().min(1).max(200).optional(),
+            title: TITLE.optional(),
           }),
         );
-        const me = user(ctx);
-        const project = await ownedProject(s, me.id, input.projectId);
-        const id = crypto.randomUUID();
-        await s.db.transaction(async (tx) => {
-          await tx.query(
-            `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $5)`,
-            [id, project.id, me.id, input.title ?? "New thread", s.now()],
-          );
-          await tx.query(
-            "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
-            [id, me.id],
-          );
-        });
-        return json({ thread: await view(id) }, 201);
+        return json(
+          { thread: await createThread(s, user(ctx).id, input) },
+          201,
+        );
       },
     },
     {
@@ -459,43 +578,12 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/messages",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            turnId: z.uuid(),
-            text: z.string().min(1).max(100_000),
-            model: ModelChoiceSchema.nullable().optional(),
-            effort: EffortSchema.nullable().optional(),
-          }),
-        );
-        const me = user(ctx);
-        const thread = await memberThread(s.db, me.id, ctx.params.id as string);
-        // Without a model or an effort, the turn uses the sender's default.
-        const model =
-          input.model === undefined
-            ? await defaultModel(s.db, me.id)
-            : input.model;
-        const effort =
-          input.effort === undefined
-            ? await defaultEffort(s.db, me.id)
-            : input.effort;
-        const credential = await s.db.query(
-          "SELECT 1 FROM anthropic_credentials WHERE user_id = $1",
-          [me.id],
-        );
-        if (credential.length === 0) {
-          throw new HttpError(
-            "anthropic-credential-missing",
-            "Save your Anthropic credential before you send a message.",
-          );
-        }
-        const turn = await s.turns.send(
-          thread.id as string,
-          me.id,
-          input.turnId,
-          input.text,
-          model,
-          effort,
+        const input = await body(ctx, z.object(MESSAGE_FIELDS));
+        const { turn } = await sendMessage(
+          s,
+          user(ctx).id,
+          ctx.params.id as string,
+          input,
         );
         return json({ turn }, 202);
       },
@@ -506,13 +594,10 @@ export function threadRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         await body(ctx, z.object({}));
-        const thread = await memberThread(
-          s.db,
+        const { turn } = await cancelTurn(
+          s,
           user(ctx).id,
           ctx.params.id as string,
-        );
-        const turn = await s.turns.cancel(
-          thread.id as string,
           ctx.params.turnId as string,
         );
         return json({ turn }, 202);

@@ -224,6 +224,35 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
   }));
 }
 
+/**
+ * Inserts the message and its queued turn, if no message has the turn ID.
+ * Returns whether it inserted them.
+ */
+async function insertTurn(
+  tx: Db,
+  t: {
+    threadId: string;
+    senderUserId: string;
+    turnId: string;
+    text: string;
+    model: ModelChoice | null;
+    effort: Effort | null;
+  },
+): Promise<boolean> {
+  const inserted = await tx.query(
+    `INSERT INTO messages (turn_id, thread_id, sender_user_id, text)
+     VALUES ($1, $2, $3, $4) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
+    [t.turnId, t.threadId, t.senderUserId, t.text],
+  );
+  if (inserted.length === 0) return false;
+  await tx.query(
+    `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort)
+     VALUES ($1, $2, $3, 'queued', $4, $5)`,
+    [t.turnId, t.threadId, t.senderUserId, t.model, t.effort],
+  );
+  return true;
+}
+
 export class Turns {
   readonly husks: Husks;
   private readonly channels = new Map<string, AgentChannel>();
@@ -279,7 +308,8 @@ export class Turns {
   /**
    * Queues the turn for a message. The turn ID is the idempotency key: the
    * same turn ID again returns the same turn and starts nothing, and keeps
-   * the turn's first model and effort.
+   * the turn's first model and effort. `created` is false for the same
+   * turn ID again.
    */
   async send(
     threadId: string,
@@ -289,30 +319,106 @@ export class Turns {
     model: ModelChoice | null,
     effort: Effort | null,
   ) {
-    const inserted = await this.deps.db.transaction(async (tx) => {
+    const created = await this.deps.db.transaction(async (tx) => {
       // An archive takes the same row lock, so it sees this turn (#460).
       await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
         threadId,
       ]);
-      const inserted = await tx.query(
-        `INSERT INTO messages (turn_id, thread_id, sender_user_id, text)
-         VALUES ($1, $2, $3, $4) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
-        [turnId, threadId, senderUserId, text],
-      );
-      if (inserted.length === 1) {
-        await tx.query(
-          `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort)
-           VALUES ($1, $2, $3, 'queued', $4, $5)`,
-          [turnId, threadId, senderUserId, model, effort],
-        );
+      const inserted = await insertTurn(tx, {
+        threadId,
+        senderUserId,
+        turnId,
+        text,
+        model,
+        effort,
+      });
+      if (inserted) {
         // A new message unarchives the thread.
         await tx.query(
           "UPDATE threads SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL",
           [threadId],
         );
       }
-      return inserted.length === 1;
+      return inserted;
     });
+    return {
+      turn: await this.queued(threadId, senderUserId, turnId, created),
+      created,
+    };
+  }
+
+  /**
+   * Makes a thread in the project, with the creator as its member and the
+   * message as its first turn, in one transaction (#513). The turn ID is the
+   * key: the same turn ID again returns the same thread and turn and makes
+   * nothing, also for two calls at the same time. `created` is false then.
+   */
+  async start(
+    projectId: string,
+    creatorUserId: string,
+    title: string,
+    turnId: string,
+    text: string,
+    model: ModelChoice | null,
+    effort: Effort | null,
+  ) {
+    const db = this.deps.db;
+    const used = new Error("turn ID in use");
+    let threadId: string = crypto.randomUUID();
+    let created = true;
+    try {
+      await db.transaction(async (tx) => {
+        await tx.query(
+          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $5)`,
+          [threadId, projectId, creatorUserId, title, this.deps.now()],
+        );
+        await tx.query(
+          "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
+          [threadId, creatorUserId],
+        );
+        // A second call with this turn ID waits here for the first to end.
+        // Then it rolls back its thread.
+        const inserted = await insertTurn(tx, {
+          threadId,
+          senderUserId: creatorUserId,
+          turnId,
+          text,
+          model,
+          effort,
+        });
+        if (!inserted) throw used;
+      });
+    } catch (error) {
+      if (error !== used) throw error;
+      created = false;
+      // The same result only for a retry: the first turn of a thread that
+      // this user started in this project.
+      const first = await one<{ thread_id: string }>(
+        db,
+        `SELECT t.thread_id FROM turns t JOIN threads th ON th.id = t.thread_id
+         WHERE t.id = $1 AND th.project_id = $2 AND th.creator_user_id = $3
+           AND th.deleted_at IS NULL
+           AND t.id = (SELECT f.id FROM turns f WHERE f.thread_id = t.thread_id
+                       ORDER BY f.queued_at, f.id LIMIT 1)`,
+        [turnId, projectId, creatorUserId],
+      );
+      threadId = first?.thread_id ?? "";
+    }
+    const turn = await this.queued(threadId, creatorUserId, turnId, created);
+    return { threadId, turn, created };
+  }
+
+  /**
+   * After `send` or `start`: the turn, or `conflict` if the turn ID is in
+   * use elsewhere. Starts the turn if it can.
+   */
+  private async queued(
+    threadId: string,
+    senderUserId: string,
+    turnId: string,
+    created: boolean,
+  ) {
     const [turn] = await turnViews(this.deps.db, "t.id = $1", [turnId]);
     if (
       !turn ||
@@ -326,14 +432,18 @@ export class Turns {
     }
     await this.publishTurn(turnId);
     // The thread view shows the queued turn and the cleared archive.
-    if (inserted) this.onThreadChanged?.(threadId);
+    if (created) this.onThreadChanged?.(threadId);
     await this.husks.touch(threadId);
     this.kick(threadId);
     return turn;
   }
 
-  /** Cancels a queued turn at once, or asks the runner to stop a running one. */
+  /**
+   * Cancels a queued turn at once, or asks the runner to stop a running one.
+   * `changed` is false if the queued turn started or ended first.
+   */
   async cancel(threadId: string, turnId: string) {
+    let changed = true;
     const row = await one(
       this.deps.db,
       "SELECT * FROM turns WHERE id = $1 AND thread_id = $2",
@@ -351,6 +461,8 @@ export class Turns {
         this.kick(threadId);
         // A cancelled turn can hold a cap slot while it starts.
         await this.caps.kickSender(row.sender_user_id as string);
+      } else {
+        changed = false;
       }
     } else if (row.status === "running") {
       await this.stop(threadId, row.husk_id as string, turnId, {
@@ -360,7 +472,7 @@ export class Turns {
       throw new HttpError("turn-ended", "This turn has already ended.");
     }
     const [turn] = await turnViews(this.deps.db, "t.id = $1", [turnId]);
-    return turn;
+    return { turn, changed };
   }
 
   /**

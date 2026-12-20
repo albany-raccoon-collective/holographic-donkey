@@ -4,9 +4,14 @@ import type { McpScope } from "./auth/mcp-tokens.ts";
 import { HttpError } from "./http.ts";
 import { listProjects } from "./routes/projects.ts";
 import {
+  cancelTurn,
   getThread,
   listThreads,
+  MESSAGE_FIELDS,
   readEvents,
+  sendMessage,
+  startThread,
+  TITLE,
   threadTurns,
 } from "./routes/threads.ts";
 import type { Services } from "./services.ts";
@@ -20,6 +25,8 @@ import type { Services } from "./services.ts";
 export interface McpCaller {
   userId: string;
   scope: McpScope;
+  /** The MCP token's ID, for the audit rows of the send tools. */
+  tokenId: string;
 }
 
 export interface McpTool {
@@ -46,7 +53,33 @@ const UNTRUSTED =
 
 const THREAD_ID = z.string().min(1).max(200);
 
-/** The tools of the control plane. #513 adds to this list. */
+/** In each send tool description (#513). */
+const SEND_RULES =
+  "turnId: make a new UUID for each message, and use the same UUID again only to retry the same message. The turn runs on your account: it counts against your cap on running turns and its usage is billed to you. This tool does not wait for the turn to end: read it with get_thread or read_events.";
+
+/** One audit row for a send tool call that changed something (#513, Q2). Never the text. */
+const audited = (
+  s: Services,
+  action: "mcp.thread-started" | "mcp.message-sent" | "mcp.turn-cancelled",
+  caller: McpCaller,
+  threadId: string,
+  turnId: string,
+) =>
+  s.audit.record({
+    action,
+    actorUserId: caller.userId,
+    details: { tokenId: caller.tokenId, threadId, turnId },
+  });
+
+const START_INPUT = z.object({
+  projectId: z.string().min(1).max(128),
+  title: TITLE.optional(),
+  ...MESSAGE_FIELDS,
+});
+
+const SEND_INPUT = z.object({ threadId: THREAD_ID, ...MESSAGE_FIELDS });
+
+/** The tools of the control plane. */
 export function mcpTools(s: Services): McpTool[] {
   return [
     {
@@ -176,6 +209,74 @@ export function mcpTools(s: Services): McpTool[] {
       handler: async (caller, args) => ({
         portals: await s.portals.list(caller.userId, args.threadId as string),
       }),
+    },
+    {
+      name: "start_thread",
+      description: `Start a thread in one of your projects with its first message. Returns the thread and its queued turn. ${SEND_RULES} ${UNTRUSTED}`,
+      input: START_INPUT,
+      scope: "send",
+      handler: async (caller, args) => {
+        const input = args as z.infer<typeof START_INPUT>;
+        const { thread, turn, created } = await startThread(
+          s,
+          caller.userId,
+          input,
+        );
+        if (created) {
+          await audited(s, "mcp.thread-started", caller, thread.id, turn.id);
+        }
+        return { thread, turn };
+      },
+    },
+    {
+      name: "send_message",
+      description: `Send a message to a thread that you are a member of. Returns its turn, which waits in the queue until the thread's earlier turns end. ${SEND_RULES} ${UNTRUSTED}`,
+      input: SEND_INPUT,
+      scope: "send",
+      handler: async (caller, args) => {
+        const { threadId, ...input } = args as z.infer<typeof SEND_INPUT>;
+        const { turn, created } = await sendMessage(
+          s,
+          caller.userId,
+          threadId,
+          input,
+        );
+        if (created) {
+          await audited(s, "mcp.message-sent", caller, turn.threadId, turn.id);
+        }
+        return { turn };
+      },
+    },
+    {
+      name: "cancel_turn",
+      description: `Cancel a turn in a thread that you are a member of. A queued turn ends at once; a running turn stops soon after. Read its end with get_thread or read_events. A turn that already ended gets turn-ended. ${UNTRUSTED}`,
+      input: z.object({
+        threadId: THREAD_ID,
+        turnId: z.string().min(1).max(200),
+      }),
+      scope: "send",
+      handler: async (caller, args) => {
+        const { threadId, turnId } = args as {
+          threadId: string;
+          turnId: string;
+        };
+        const { turn, changed } = await cancelTurn(
+          s,
+          caller.userId,
+          threadId,
+          turnId,
+        );
+        if (changed && turn) {
+          await audited(
+            s,
+            "mcp.turn-cancelled",
+            caller,
+            turn.threadId,
+            turn.id,
+          );
+        }
+        return { turn };
+      },
     },
   ];
 }

@@ -2214,9 +2214,13 @@ test.each(["cmd_install", "cmd_add_host", "cmd_uninstall"])(
 // The new host agent must hold a connection to the control plane, which is
 // CONTROL_ADDRESS. A connection to the Incus API (10.77.0.1:8443) does not
 // count. The install in the new hd-host writes its connections and its log.
+// The stub of sleep does not wait, so wait_for would run its 120 tries of the
+// failing check one after the other (about 1.2 s alone, over 5 s in a loaded
+// parallel run). The stub of wait_for makes one try. The fakes answer at once.
 const SECOND = `sed -i 's/^set ROLE=control$/set ROLE=host/' "$state"
 echo "set CONTROL_ADDRESS=192.168.1.30" >>"$state"
 sleep() { :; }
+wait_for() { shift; "$@" >/dev/null 2>&1; }
 upgrade_host`;
 const connects = (conns: string, log = "") =>
   `[[ $* == *HD_MOVE_DIR=* ]] || return 1; printf '%s\\n' ${conns} >"$I/hd-host/conns"; printf '%s\\n' '${log}' >"$I/hd-host/agent.log"`;

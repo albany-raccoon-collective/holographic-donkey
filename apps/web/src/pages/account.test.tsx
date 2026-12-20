@@ -238,9 +238,15 @@ describe("MCP tokens (#510)", () => {
       )?.value,
     ).toBe(value);
     expect(panel(page).textContent).toContain("The page cannot show it again.");
-    const command = `claude mcp add --transport http hd ${window.location.origin}/mcp --header "Authorization: Bearer ${value}"`;
+    const command = `claude mcp add --transport http hd ${window.location.origin}/mcp --header "Authorization: Bearer $HD_MCP_TOKEN"`;
     expect(window.location.origin).toBe("http://localhost");
-    expect(panel(page).querySelector("pre")?.textContent).toBe(command);
+    // Two steps, and no command holds the token value.
+    const steps = [...panel(page).querySelectorAll("pre")].map(
+      (pre) => pre.textContent,
+    );
+    expect(steps).toEqual(["read -rs HD_MCP_TOKEN", command]);
+    for (const step of steps) expect(step).not.toContain(value);
+    expect(panel(page).textContent).not.toContain(`Bearer ${value}`);
     expect(row(page, "Laptop")).toBeDefined();
     expect(field<HTMLInputElement>(page, "Name").value).toBe("");
 
@@ -256,6 +262,8 @@ describe("MCP tokens (#510)", () => {
     try {
       await step(() => button(panel(page), "Copy").click());
       expect(copied).toBe(value);
+      await step(() => button(panel(page), "Copy read command").click());
+      expect(copied).toBe("read -rs HD_MCP_TOKEN");
       await step(() => button(panel(page), "Copy command").click());
       expect(copied).toBe(command);
     } finally {
@@ -316,6 +324,7 @@ describe("MCP tokens (#510)", () => {
     expect(row(page, "Second")).toBeDefined();
     expect(shown(page)).not.toContain("hd_mcp_");
     expect(panel(page).querySelector("pre")).toBeNull();
+    expect(panel(page).textContent).not.toContain("HD_MCP_TOKEN");
   });
 
   test("a create that gets 403 reauth-required asks once and retries", async () => {

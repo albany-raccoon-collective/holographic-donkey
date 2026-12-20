@@ -337,7 +337,9 @@ function McpTokensPanel() {
     expiresInDays: 30,
   });
   const [created, setCreated] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"value" | "command" | null>(null);
+  const [copied, setCopied] = useState<"value" | "read" | "command" | null>(
+    null,
+  );
   const action = useAction();
 
   const create = (event: FormEvent) => {
@@ -355,11 +357,11 @@ function McpTokensPanel() {
       list.reload();
     });
   };
-  const copy = (text: string, which: "value" | "command") =>
+  const copy = (text: string, which: "value" | "read" | "command") =>
     navigator.clipboard.writeText(text).then(() => setCopied(which));
-  const command =
-    created &&
-    `claude mcp add --transport http hd ${window.location.origin}/mcp --header "Authorization: Bearer ${created}"`;
+  // The token never goes into a command, so it stays out of the shell history.
+  const readCommand = "read -rs HD_MCP_TOKEN";
+  const command = `claude mcp add --transport http hd ${window.location.origin}/mcp --header "Authorization: Bearer $HD_MCP_TOKEN"`;
 
   return (
     <section className="panel">
@@ -369,7 +371,7 @@ function McpTokensPanel() {
         Revoke any token you do not use.
       </p>
       <ErrorText error={list.error ?? action.error} />
-      {created && command && (
+      {created && (
         <div className="invite-new">
           <p>
             <strong>Copy this token now.</strong> The page cannot show it again.
@@ -386,7 +388,18 @@ function McpTokensPanel() {
               {copied === "value" ? "Copied" : "Copy"}
             </button>
           </div>
-          <p>To add it to Claude Code, run:</p>
+          <p>To add it to Claude Code, run these two steps in your shell.</p>
+          <p>
+            1. Run this command, then paste the token at the hidden prompt and
+            press Enter:
+          </p>
+          <pre>{readCommand}</pre>
+          <div className="row">
+            <button type="button" onClick={() => copy(readCommand, "read")}>
+              {copied === "read" ? "Copied" : "Copy read command"}
+            </button>
+          </div>
+          <p>2. Run this command:</p>
           <pre>{command}</pre>
           <div className="row">
             <button type="button" onClick={() => copy(command, "command")}>

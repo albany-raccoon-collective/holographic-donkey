@@ -235,6 +235,7 @@ export function createApp(deps: AppDeps): App {
     secrets,
     templates,
     huskServices,
+    portals,
   };
   sessions.onRevoke = (ids) => events.closeSessions(ids, 4401);
   hub.handlers = {

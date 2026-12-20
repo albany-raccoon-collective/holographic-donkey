@@ -372,6 +372,19 @@ export class Portals {
     return { host, threadId: match[1] as string, port };
   }
 
+  /**
+   * A member's portals, in port order: `GET /api/threads/:id/portals` and
+   * the MCP tool `list_portals`.
+   */
+  async list(userId: string, threadId: string) {
+    const thread = await memberThread(this.deps.db, userId, threadId);
+    const rows = await this.deps.db.query(
+      "SELECT * FROM portals WHERE thread_id = $1 ORDER BY port",
+      [thread.id],
+    );
+    return rows.map((row) => this.view(row));
+  }
+
   /** The browser API routes. */
   routes(): Route[] {
     const { db } = this.deps;
@@ -382,18 +395,10 @@ export class Portals {
         method: "GET",
         pattern: "/api/threads/:id/portals",
         access: ["active"],
-        handler: async (ctx) => {
-          const thread = await memberThread(
-            db,
-            userOf(ctx),
-            ctx.params.id as string,
-          );
-          const rows = await db.query(
-            "SELECT * FROM portals WHERE thread_id = $1 ORDER BY port",
-            [thread.id],
-          );
-          return json({ portals: rows.map((row) => this.view(row)) });
-        },
+        handler: async (ctx) =>
+          json({
+            portals: await this.list(userOf(ctx), ctx.params.id as string),
+          }),
       },
       {
         method: "POST",

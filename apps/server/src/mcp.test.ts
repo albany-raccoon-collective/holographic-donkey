@@ -188,7 +188,15 @@ describe("the MCP protocol", () => {
     const { client, seen } = await sdkClient(value);
     const listed = await client.listTools();
     expect(listed.tools.map((t) => t.name).sort()).toEqual(
-      ["list_projects", "test_crash", "test_missing"].sort(),
+      [
+        "get_thread",
+        "list_portals",
+        "list_projects",
+        "list_threads",
+        "read_events",
+        "test_crash",
+        "test_missing",
+      ].sort(),
     );
     const listProjects = listed.tools.find((t) => t.name === "list_projects");
     expect(listProjects?.inputSchema.type).toBe("object");
@@ -474,7 +482,15 @@ describe("tools and scopes", () => {
     const read = await token(alice, "read");
     const send = await token(alice, "send");
     expect(await list(read.value)).not.toContain("test_send");
-    expect(await list(read.value)).toContain("list_projects");
+    for (const name of [
+      "list_projects",
+      "list_threads",
+      "get_thread",
+      "read_events",
+      "list_portals",
+    ]) {
+      expect(await list(read.value)).toContain(name);
+    }
     expect(await list(send.value)).toContain("test_send");
     expect(await list(send.value)).toContain("list_projects");
 

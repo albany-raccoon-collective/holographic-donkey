@@ -136,13 +136,74 @@ export async function storedEvents(
   return rows.map((row) => ({ seq: Number(row.seq), event: row.event }));
 }
 
+/** The `Thread` view, or 404. */
+async function foundView(s: Services, threadId: string) {
+  const thread = await threadView(s.db, threadId, s.config.lifecycle);
+  if (!thread) throw notFound();
+  return thread;
+}
+
+/**
+ * The user's threads, newest first, with "your turn" for this user (#460):
+ * `GET /api/threads` and the MCP tool `list_threads`. "Your turn" is true if
+ * no turn is queued or running and the newest turn ended after the user last
+ * opened the thread page.
+ */
+export async function listThreads(s: Services, userId: string) {
+  const rows = await s.db.query<{ id: string; your_turn: boolean }>(
+    `SELECT t.id, coalesce(
+       NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
+                   AND q.status IN ('queued', 'running'))
+       AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
+           > coalesce(m.last_seen_at, '-infinity'),
+       false) AS your_turn
+     FROM threads t JOIN thread_members m ON m.thread_id = t.id
+     WHERE m.user_id = $1 AND t.deleted_at IS NULL
+     ORDER BY t.created_at DESC, t.id`,
+    [userId],
+  );
+  const threads = [];
+  for (const row of rows) {
+    threads.push({ ...(await foundView(s, row.id)), yourTurn: row.your_turn });
+  }
+  return threads;
+}
+
+/** A member's thread: `GET /api/threads/:id` and the MCP tool `get_thread`. */
+export async function getThread(s: Services, userId: string, threadId: string) {
+  const thread = await memberThread(s.db, userId, threadId);
+  return foundView(s, thread.id as string);
+}
+
+/** A member's turns, oldest first: `GET /api/threads/:id/turns` and `get_thread`. */
+export async function threadTurns(
+  s: Services,
+  userId: string,
+  threadId: string,
+) {
+  const thread = await memberThread(s.db, userId, threadId);
+  return turnViews(s.db, "t.thread_id = $1", [thread.id]);
+}
+
+/**
+ * A member's stored events after `afterSeq`, oldest first:
+ * `GET /api/threads/:id/events` and the MCP tool `read_events`.
+ */
+export async function readEvents(
+  s: Services,
+  userId: string,
+  threadId: string,
+  afterSeq: number,
+  limit: number,
+) {
+  const thread = await memberThread(s.db, userId, threadId);
+  const events = await storedEvents(s.db, thread.id as string, afterSeq, limit);
+  return { events, nextAfterSeq: events.at(-1)?.seq ?? afterSeq };
+}
+
 export function threadRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
-  const view = async (threadId: string) => {
-    const thread = await threadView(s.db, threadId, s.config.lifecycle);
-    if (!thread) throw notFound();
-    return thread;
-  };
+  const view = (threadId: string) => foundView(s, threadId);
   const changed = async (threadId: string) => {
     const thread = await threadView(s.db, threadId, s.config.lifecycle);
     if (thread) s.events.publish(threadId, { type: "thread", thread });
@@ -162,27 +223,8 @@ export function threadRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/threads",
       access: ["active"],
-      handler: async (ctx) => {
-        // "Your turn" for this user (#460): no turn is queued or running, and
-        // the newest turn ended after the user last opened the thread page.
-        const rows = await s.db.query<{ id: string; your_turn: boolean }>(
-          `SELECT t.id, coalesce(
-             NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
-                         AND q.status IN ('queued', 'running'))
-             AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
-                 > coalesce(m.last_seen_at, '-infinity'),
-             false) AS your_turn
-           FROM threads t JOIN thread_members m ON m.thread_id = t.id
-           WHERE m.user_id = $1 AND t.deleted_at IS NULL
-           ORDER BY t.created_at DESC, t.id`,
-          [user(ctx).id],
-        );
-        const threads = [];
-        for (const row of rows) {
-          threads.push({ ...(await view(row.id)), yourTurn: row.your_turn });
-        }
-        return json({ threads });
-      },
+      handler: async (ctx) =>
+        json({ threads: await listThreads(s, user(ctx).id) }),
     },
     {
       method: "POST",
@@ -217,14 +259,10 @@ export function threadRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/threads/:id",
       access: ["active"],
-      handler: async (ctx) => {
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
-        return json({ thread: await view(thread.id as string) });
-      },
+      handler: async (ctx) =>
+        json({
+          thread: await getThread(s, user(ctx).id, ctx.params.id as string),
+        }),
     },
     {
       method: "PATCH",
@@ -411,16 +449,10 @@ export function threadRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/threads/:id/turns",
       access: ["active"],
-      handler: async (ctx) => {
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
-        return json({
-          turns: await turnViews(s.db, "t.thread_id = $1", [thread.id]),
-        });
-      },
+      handler: async (ctx) =>
+        json({
+          turns: await threadTurns(s, user(ctx).id, ctx.params.id as string),
+        }),
     },
     {
       method: "POST",
@@ -541,11 +573,6 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/events",
       access: ["active"],
       handler: async (ctx) => {
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
         const query = z
           .object({
             afterSeq: z.coerce.number().int().min(0).default(0),
@@ -553,21 +580,22 @@ export function threadRoutes(s: Services): Route[] {
           })
           .safeParse(Object.fromEntries(ctx.url.searchParams));
         if (!query.success) {
+          // A non-member gets 404 first, as for a missing thread.
+          await memberThread(s.db, user(ctx).id, ctx.params.id as string);
           throw new HttpError(
             "invalid-request",
             "afterSeq or limit is not valid.",
           );
         }
-        const events = await storedEvents(
-          s.db,
-          thread.id as string,
-          query.data.afterSeq,
-          query.data.limit,
+        return json(
+          await readEvents(
+            s,
+            user(ctx).id,
+            ctx.params.id as string,
+            query.data.afterSeq,
+            query.data.limit,
+          ),
         );
-        return json({
-          events,
-          nextAfterSeq: events.at(-1)?.seq ?? query.data.afterSeq,
-        });
       },
     },
     {

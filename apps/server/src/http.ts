@@ -49,6 +49,7 @@ export type ErrorCode =
   | "turn-active"
   | "sender-at-cap"
   | "unsupported-media-type"
+  | "result-too-large"
   | "rate-limited"
   | "internal"
   | "backup-delete-failed";
@@ -86,6 +87,7 @@ const STATUS: Record<ErrorCode, number> = {
   "turn-active": 409,
   "sender-at-cap": 409,
   "unsupported-media-type": 415,
+  "result-too-large": 413,
   "rate-limited": 429,
   internal: 500,
   "backup-delete-failed": 502,

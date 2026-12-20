@@ -59,6 +59,12 @@ export DEBIAN_FRONTEND=noninteractive
 
 step() { printf '\n== %s\n' "$*"; }
 
+# `incus file push -r` does not change the mode of a directory that exists, so
+# a push of a 0700 copy can leave this directory 0700. Then hdhost cannot run
+# build-husk-base.sh from it (#531). Give it the mode of a normal install.
+chown root:root "$base/deploy"
+chmod 0755 "$base/deploy"
+
 # shellcheck source=lib.sh
 . "$deploy/lib.sh"
 

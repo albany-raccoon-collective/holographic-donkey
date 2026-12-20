@@ -12,6 +12,7 @@ import type { HostHub } from "./hub.ts";
 import type { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
+import type { Portals } from "./portals.ts";
 import type { Secrets } from "./secrets.ts";
 import type { Templates } from "./templates.ts";
 import type { Turns } from "./turns.ts";
@@ -37,5 +38,6 @@ export interface Services {
   templates: Templates;
   events: ThreadEvents;
   huskServices: HuskServices;
+  portals: Portals;
   now: () => Date;
 }

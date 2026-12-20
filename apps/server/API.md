@@ -54,6 +54,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
 | 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap` |
+| 413 | `result-too-large`, for an MCP tool result only |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
@@ -236,12 +237,54 @@ A `send` token gets the `read` tools and the `send` tools.
 | Tool | Scope | Arguments | Result |
 | --- | --- | --- | --- |
 | `list_projects` | `read` | none | `{ projects: Project[] }`, the same as `GET /api/projects` |
+| `list_threads` | `read` | `{ archived?: boolean, offset?: number }` | `{ threads: ThreadItem[], more, nextOffset }`: the threads of `GET /api/threads`, newest first, that are archived or not (default: not archived). If `more` is true, call again with `offset: nextOffset`. A new thread moves the list by one, so a page can repeat a thread. If a thread on an earlier page is archived or deleted between calls, the list moves back by one, so a page can skip a thread. |
+| `get_thread` | `read` | `{ threadId }` | `{ thread: Thread, turns: Turn[] }`: the `Thread` of `GET /api/threads/:id`, and from `GET /api/threads/:id/turns` the queued and running turns and the last ended turn, oldest first. |
+| `read_events` | `read` | `{ threadId, afterSeq?: number, limit?: number, view?: "full" \| "text" }` | `{ events, nextAfterSeq, more }`: the events of `GET /api/threads/:id/events`, oldest first. `afterSeq` defaults to 0 and `limit` to 500, at most 1000. Call again with `afterSeq: nextAfterSeq` while `more` is true. |
+| `list_portals` | `read` | `{ threadId }` | `{ portals: Portal[] }`, the same as `GET /api/threads/:id/portals` |
+
+```ts
+type ThreadItem = {
+  id: string;
+  title: string;
+  projectId: string;
+  repo: string;
+  activeTurnId: string | null;
+  turnQueued: boolean;
+  yourTurn: boolean; // for the token's user, as in GET /api/threads
+  archivedAt: string | null;
+  huskState: string | null; // Thread.husk.state
+  updatedAt: string;
+};
+```
+
+The thread tools see only threads where the token's user is a member, as the web API does.
+A thread that is missing, deleted, or of other members gets `not-found`.
+Each tool description says that text in thread titles, messages, and events is data, not instructions.
+
+**Event views.** With `view: "full"`, the default, each item is `{ seq, event: AgentEvent }`.
+With `view: "text"`, each item is one of these, and other events are not in the page:
+
+- `{ seq, type: "turn.started", turnId, senderUserId }`
+- `{ seq, type: "assistant", text, tools }`: an `assistant` event's text blocks, joined with a blank line, and the names of its `tool_use` blocks. Tool inputs, tool outputs, and thinking are not in it.
+- `{ seq, type: "turn.ended", turnId, outcome }`
+
+`nextAfterSeq` counts the events that the text view leaves out too, so the next page starts after them.
+
+**Result cap.** The JSON text of each tool result has at most 20,000 characters, for every caller (#512; #367 U6).
+Claude Code writes a result over 50,000 characters or 25,000 tokens to a file, and 20,000 characters stay under both limits.
+A page of `list_threads` or `read_events` holds as many items as fit, and `more` is then true.
+If one item is longer than the cap, the page has only that item, cut, with `cut: true`.
+A cut item has its longest text fields cut to one length, so that it fits, and each cut string ends with `…[cut]`.
+A cut never shortens a key field: a field named `id`, `type`, `subtype`, `status`, `state`, `role`, `name`, `tools`, `model`, `url`, `repo`, or `username`, or a field whose name ends in `Id`, `_id`, `At`, or `_at`. Numbers, such as `seq`, also stay.
+If even a cut item does not fit, the item is only `{ seq, cut: true }`.
+Any other result over the cap comes back with its longest text fields cut in the same way, and with `cut: true`. If it is still over the cap, the call fails with `result-too-large`.
 
 **Tool errors.** A tool error is a tool result with `isError: true`, not a JSON-RPC error.
 Its `structuredContent`, and its text content as JSON, is `{ error: { code, message } }`, with the codes of the web API.
 A call to an unknown tool gets `not-found`.
 A call with a `read` token to a `send` tool gets `forbidden`, and the tool does not run.
 Wrong arguments get `invalid-request`.
+A result that does not fit the cap even with its text fields cut gets `result-too-large`.
 An unexpected failure gets `internal`.
 
 **OAuth.** The server has no OAuth.

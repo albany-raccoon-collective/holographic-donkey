@@ -47,6 +47,8 @@ Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-
 `mcp.ts` checks the `Host`, the `Origin`, and the Bearer token, then gives the request to the SDK's `createMcpHandler`.
 `mcp-tools.ts` holds the tool registry, with no HTTP code, so #370 can run the same tools for husk calls.
 To add a tool, add it to `mcpTools` with a name, a description, a Zod input object, a scope, and a handler.
+`callTool` caps each result at 20,000 characters (`MAX_RESULT_CHARS`), for every caller.
+A tool that returns a list uses `fitPage`, so that a page holds as many items as fit.
 [API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
 
 To add the endpoint to Claude Code, make a token with `POST /api/me/mcp-tokens` (the Account page, #510), then run:

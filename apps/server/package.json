@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "module": "src/index.ts",
+  "scripts": {
+    "test:mcp-claude": "bun src/test/real-claude-mcp.ts"
+  },
   "dependencies": {
     "@holographic-donkey/model-proxy": "workspace:*",
     "@holographic-donkey/protocol": "workspace:*",

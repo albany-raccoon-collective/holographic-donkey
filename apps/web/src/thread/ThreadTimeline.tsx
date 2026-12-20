@@ -19,6 +19,11 @@ type Props = {
   /** The display name for a user ID. */
   userName: (userId: string) => string;
   /**
+   * The name in "billed to <name>" for a turn's sender, such as "you" for
+   * the viewer. Without it, the page uses `userName`.
+   */
+  payerName?: (userId: string) => string;
+  /**
    * The usage the API billed to a turn's sender, from its `Turn`. Without it,
    * a turn shows the token counts from Claude Code's `result` event.
    */
@@ -49,6 +54,7 @@ type Props = {
 export function ThreadTimeline({
   timeline,
   userName,
+  payerName = userName,
   billed,
   sender,
   notices = [],
@@ -100,6 +106,7 @@ export function ThreadTimeline({
             key={turn.turnId}
             turn={turn}
             userName={userName}
+            payerName={payerName}
             billed={billed}
             senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
             model={model?.(turn.turnId)}
@@ -126,9 +133,14 @@ const statusLabel: Record<Turn["status"], string> = {
   cancelled: "Cancelled",
 };
 
+/**
+ * One turn as two messages (#477): the sender's message, then Claude's reply
+ * with the model, who pays for it, its status, and its usage.
+ */
 function TurnView({
   turn,
   userName,
+  payerName,
   billed,
   senderUserId,
   model,
@@ -136,6 +148,7 @@ function TurnView({
 }: {
   turn: Turn;
   userName: (userId: string) => string;
+  payerName: (userId: string) => string;
   billed: Props["billed"];
   senderUserId: string | undefined;
   model: ModelChoice | null | undefined;
@@ -147,44 +160,59 @@ function TurnView({
   // That event comes first, and its text can differ from the turn's, so do not
   // compare them. A later prompt item is a text block next to a tool result.
   const showMessage = message !== undefined && turn.items[0]?.kind !== "prompt";
-  // The reply starts at the first item that is not a message. A "Claude" label
-  // goes before it, so the reply does not look like the sender's words.
+  // The reply starts at the first item that is not a message. The items
+  // before it are the sender's words.
   const found = turn.items.findIndex((item) => item.kind !== "prompt");
-  const replyAt =
-    found !== -1 ? found : turn.partial.length > 0 ? turn.items.length : -1;
+  const replyAt = found === -1 ? turn.items.length : found;
   return (
-    <article
-      className={`turn turn-${turn.status}`}
-      data-turn-id={turn.turnId}
-      aria-label={`Turn from ${sender}`}
-    >
-      <header className="turn-header">
-        <span className="turn-sender">{sender}</span>
-        {model !== undefined && (
-          <span className="turn-model muted small">{modelLabel(model)}</span>
+    <div className="turn-group" data-turn-id={turn.turnId}>
+      <article className="turn turn-user" aria-label={`Message from ${sender}`}>
+        <header className="turn-header">
+          <span className="turn-sender">{sender}</span>
+        </header>
+        {showMessage && <p className="item-prompt">{message}</p>}
+        {turn.items.slice(0, replyAt).map((item) => (
+          <ItemView key={item.key} item={item} />
+        ))}
+      </article>
+      <article
+        className={`turn turn-agent turn-${turn.status}`}
+        aria-label="Reply from Claude"
+      >
+        <header className="turn-header">
+          <span className="turn-sender">Claude</span>
+          {model !== undefined && (
+            <span className="turn-model muted small">{modelLabel(model)}</span>
+          )}
+          {senderUserId !== undefined && (
+            <span className="turn-payer muted small">
+              billed to {payerName(senderUserId)}
+            </span>
+          )}
+          <span className={`turn-status status-${turn.status}`}>
+            {statusLabel[turn.status]}
+          </span>
+          <TurnUsage turn={turn} billed={billed?.(turn.turnId)} />
+        </header>
+        {turn.items.slice(replyAt).map((item) => (
+          <ItemView key={item.key} item={item} />
+        ))}
+        {turn.partial.map((block) => (
+          <PartialView
+            key={`${block.messageId}.${block.index}`}
+            block={block}
+          />
+        ))}
+        {turn.status === "failed" && turn.reason && (
+          <p className="turn-reason" role="alert">
+            <ReasonText text={turn.reason} />
+          </p>
         )}
-        <span className={`turn-status status-${turn.status}`}>
-          {statusLabel[turn.status]}
-        </span>
-        <TurnUsage turn={turn} billed={billed?.(turn.turnId)} />
-      </header>
-      {showMessage && <p className="item-prompt">{message}</p>}
-      {turn.items.map((item, i) => (
-        <Fragment key={item.key}>
-          {i === replyAt && <ReplyLabel />}
-          <ItemView item={item} />
-        </Fragment>
-      ))}
-      {replyAt === turn.items.length && <ReplyLabel />}
-      {turn.partial.map((block) => (
-        <PartialView key={`${block.messageId}.${block.index}`} block={block} />
-      ))}
-      {turn.status === "failed" && turn.reason && (
-        <p className="turn-reason" role="alert">
-          <ReasonText text={turn.reason} />
-        </p>
-      )}
-    </article>
+        {turn.status === "cancelled" && (
+          <p className="turn-reason cancelled">The turn was cancelled.</p>
+        )}
+      </article>
+    </div>
   );
 }
 
@@ -206,10 +234,6 @@ function ReasonText({ text }: { text: string }) {
       </Fragment>
     );
   });
-}
-
-function ReplyLabel() {
-  return <p className="turn-reply-label">Claude</p>;
 }
 
 function TurnUsage({ turn, billed }: { turn: Turn; billed?: Usage }) {

@@ -293,6 +293,9 @@ export function ThreadView({
     id === me.id
       ? `${names.get(id) ?? me.displayName} (you)`
       : (names.get(id) ?? "Former member");
+  // Each turn is billed to its sender's own Anthropic credential.
+  const payerName = (id: string) =>
+    id === me.id ? "you" : (names.get(id) ?? "Former member");
   const shown = new Set(stream.timeline.turns.map((t) => t.turnId));
   // Turns the runner never started: queued, or cancelled while queued.
   const waiting = Object.values(turns).filter(
@@ -423,6 +426,7 @@ export function ThreadView({
         <ThreadTimeline
           timeline={stream.timeline}
           userName={userName}
+          payerName={payerName}
           billed={(turnId) => turns[turnId]?.usage}
           sender={(turnId) => turns[turnId]?.senderUserId}
           notices={thread.notices.map((notice) =>
@@ -438,9 +442,10 @@ export function ThreadView({
         {waiting.map((turn) => (
           <article
             key={turn.id}
-            className={`turn turn-${turn.status}`}
+            className={`turn turn-user turn-${turn.status}`}
             data-turn-id={turn.id}
           >
+            {/* The agent message shows once the turn starts (#477). */}
             <header className="turn-header">
               <span className="turn-sender">{userName(turn.senderUserId)}</span>
               <span className="turn-model muted small">
@@ -512,7 +517,7 @@ export function ThreadView({
         {active && active.status === "running" && (
           <div className="row running-bar">
             <span className="grow">
-              {userName(active.senderUserId)}'s turn is running.
+              Claude is working · billed to {payerName(active.senderUserId)}
             </span>
             <button
               type="button"

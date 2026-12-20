@@ -18,7 +18,7 @@ function render(messages: readonly unknown[]) {
     <ThreadTimeline timeline={buildTimeline(messages)} userName={userName} />,
   );
   // One string per turn, so a test can look inside one turn.
-  const turns = markup.split("<article").slice(1);
+  const turns = markup.split('<div class="turn-group"').slice(1);
   return { markup, turns };
 }
 
@@ -273,7 +273,7 @@ describe("ThreadTimeline", () => {
           messageText={(turnId) => messages[turnId]}
         />,
       );
-      return markup.split("<article").slice(1);
+      return markup.split('<div class="turn-group"').slice(1);
     };
 
     test("shows above the reply for a started, completed, and failed turn", () => {
@@ -311,18 +311,84 @@ describe("ThreadTimeline", () => {
       );
     });
 
-    test("labels the reply, so it differs from the message", () => {
-      const [turn = ""] = renderWithMessages([
+    // The sender's message and Claude's reply, as two strings.
+    const parts = (turn: string) => {
+      const [user = "", agent = ""] = turn.split("<article").slice(1);
+      return { user, agent };
+    };
+
+    test("shows the reply as its own message, with the model, the payer, and the usage (#477)", () => {
+      const markup = renderToStaticMarkup(
+        <ThreadTimeline
+          timeline={buildTimeline([
+            started("turn-1"),
+            reply("turn-1", "Reply one."),
+          ])}
+          userName={userName}
+          payerName={(id) => (id === "user-bob" ? "you" : id)}
+          model={() => "opus"}
+          billed={() => ({
+            inputTokens: 1200,
+            outputTokens: 34,
+            cacheCreationInputTokens: 0,
+            cacheReadInputTokens: 0,
+          })}
+          messageText={(turnId) => messages[turnId]}
+        />,
+      );
+      const [turn = ""] = markup.split('<div class="turn-group"').slice(1);
+      const { user, agent } = parts(turn);
+      expect(user).toContain('aria-label="Message from Bob"');
+      expect(user).toContain("Please fix the flaky test.");
+      for (const text of [
+        "Reply one.",
+        "Opus",
+        "billed to",
+        "Running",
+        " in · ",
+      ])
+        expect(user).not.toContain(text);
+      expect(agent).toContain('aria-label="Reply from Claude"');
+      expect(agent).toContain('class="turn-sender">Claude<');
+      expect(agent).toContain(">Opus<");
+      // The payer name, not the display name.
+      expect(agent).toContain(">billed to you<");
+      expect(agent).toContain("Running");
+      expect(agent).toContain("1,200 in · 34 out");
+      expect(agent).toContain("Reply one.");
+      expect(agent).not.toContain("Please fix");
+    });
+
+    test("shows the reply message once the turn starts, before any output", () => {
+      const [turn = ""] = renderWithMessages([started("turn-1")]);
+      const { user, agent } = parts(turn);
+      expect(user).toContain("Please fix the flaky test.");
+      expect(agent).toContain(">billed to Bob<");
+      expect(agent).toContain("Running");
+    });
+
+    test("shows why a turn failed or that it was cancelled in the reply message", () => {
+      const ended = (turnId: string, outcome: object) => ({
+        type: "turn.ended",
+        turnId,
+        outcome,
+      });
+      const [failed = "", cancelled = "", completed = ""] = renderWithMessages([
         started("turn-1"),
-        reply("turn-1", "Reply one."),
+        ended("turn-1", {
+          status: "failed",
+          reason: "The husk did not start.",
+        }),
+        started("turn-2"),
+        ended("turn-2", { status: "cancelled" }),
+        started("turn-3"),
+        ended("turn-3", { status: "completed" }),
       ]);
-      const label = turn.indexOf('class="turn-reply-label">Claude<');
-      expect(label).toBeGreaterThan(turn.indexOf("Please fix"));
-      expect(label).toBeLessThan(turn.indexOf("Reply one."));
-      // A turn with no reply yet has no label.
-      const [waiting = ""] = renderWithMessages([started("turn-1")]);
-      expect(waiting).toContain("Please fix the flaky test.");
-      expect(waiting).not.toContain("turn-reply-label");
+      expect(parts(failed).agent).toContain("The husk did not start.");
+      expect(parts(failed).user).not.toContain("The husk did not start.");
+      expect(parts(cancelled).agent).toContain("The turn was cancelled.");
+      expect(parts(cancelled).user).not.toContain("cancelled");
+      expect(completed).not.toContain("turn-reason");
     });
 
     test("shows the message when a user event has only a text block next to a tool result", () => {
@@ -355,9 +421,12 @@ describe("ThreadTimeline", () => {
         }),
         reply("turn-1", "Reply one."),
       ]);
-      expect(turn).toContain("Please fix the flaky test.");
-      expect(turn.indexOf("Please fix")).toBeLessThan(turn.indexOf("Bash"));
-      expect(turn.split("turn-reply-label")).toHaveLength(2);
+      const { user, agent } = parts(turn);
+      expect(user).toContain("Please fix the flaky test.");
+      // The later text block stays in the reply, next to its tool result.
+      expect(agent).toContain("Bash");
+      expect(agent).toContain("Be brief.");
+      expect(user).not.toContain("Bash");
     });
 
     test("shows the message once when a user event carries it", () => {
@@ -372,7 +441,8 @@ describe("ThreadTimeline", () => {
         reply("turn-1", "Reply one."),
       ]);
       expect(turn.split("Please fix the flaky")).toHaveLength(2);
-      expect(turn.split("turn-reply-label")).toHaveLength(2);
+      expect(parts(turn).user).toContain("Please fix the flaky…");
+      expect(parts(turn).agent).toContain("Reply one.");
     });
   });
 

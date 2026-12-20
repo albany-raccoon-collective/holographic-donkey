@@ -3,7 +3,9 @@ import type {
   ClaudeCodeEvent,
   FakeAgentRunnerOptions,
 } from "@holographic-donkey/protocol";
-import { CUT_MARK, MAX_RESULT_CHARS } from "./mcp-tools.ts";
+import { z } from "zod";
+import type { AppDeps } from "./app.ts";
+import { CUT_MARK, MAX_RESULT_CHARS, mcpTools } from "./mcp-tools.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -77,8 +79,11 @@ async function call(
  * alice owns a project with a thread shared with bob and a thread of her
  * own. `events` is what the runner prints in each turn.
  */
-async function fixture(runner: FakeAgentRunnerOptions = {}) {
-  h = await startServer();
+async function fixture(
+  runner: FakeAgentRunnerOptions = {},
+  mcpTools?: AppDeps["mcpTools"],
+) {
+  h = await startServer({ mcpTools });
   const alice = await activeUser(h, "alice");
   const bob = await activeUser(h, "bob");
   h.github.reach.set("alice-gh", [
@@ -465,6 +470,83 @@ describe("pages and the result cap", () => {
     expect(big.text.endsWith(CUT_MARK)).toBe(true);
   });
 
+  test('read_events view "text" drops thinking and tool output, and pages past dropped events to turn.ended', async () => {
+    const dropped: ClaudeCodeEvent[] = [
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              content: "tool-output-not-shown",
+            },
+          ],
+        },
+        parent_tool_use_id: null,
+      } as unknown as ClaudeCodeEvent,
+      assistant([{ type: "thinking", thinking: "thinking-not-shown" }]),
+      {
+        type: "system",
+        subtype: "status",
+        session_id: "session-1",
+      } as unknown as ClaudeCodeEvent,
+    ];
+    const { alice, shared } = await fixture({
+      events: () => [
+        assistant([
+          { type: "thinking", thinking: "thinking-not-shown" },
+          { type: "text", text: "first answer" },
+        ]),
+        assistant([
+          {
+            type: "tool_use",
+            id: "toolu_1",
+            name: "Bash",
+            input: { command: "echo tool-input-not-shown" },
+          },
+        ]),
+        // Pages of limit 2 here hold only dropped events.
+        ...dropped,
+        ...dropped,
+        assistant([{ type: "text", text: "last answer" }]),
+        ...dropped,
+      ],
+    });
+    const turnId = await runTurn(alice, shared);
+    const value = await token(alice);
+    const all = await pages(value, shared, { view: "text", limit: 2 });
+    // Some pages hold no item, but each one moves nextAfterSeq forward.
+    expect(all.some((p) => p.structuredContent.events.length === 0)).toBe(true);
+    const next = all.map((p) => p.structuredContent.nextAfterSeq as number);
+    expect(next).toEqual([...next].sort((a, b) => a - b));
+    expect(new Set(next).size).toBe(next.length);
+    const read = all.flatMap((p) => p.structuredContent.events);
+    expect(
+      read.map((e: { type: string; text?: string; tools?: string[] }) =>
+        e.type === "assistant" ? [e.text, e.tools] : e.type,
+      ),
+    ).toEqual([
+      "turn.started",
+      ["first answer", []],
+      ["", ["Bash"]],
+      ["last answer", []],
+      "turn.ended",
+    ]);
+    expect(read.at(-1)).toMatchObject({ type: "turn.ended", turnId });
+    const text = JSON.stringify(read);
+    for (const hidden of [
+      "thinking-not-shown",
+      "tool-output-not-shown",
+      "tool-input-not-shown",
+      "tool_result",
+      "toolu_1",
+    ]) {
+      expect(text).not.toContain(hidden);
+    }
+  });
+
   test("list_threads pages with offset, each page under the cap", async () => {
     const { alice, newThread } = await fixture();
     for (let i = 0; i < 70; i++) {
@@ -504,4 +586,85 @@ describe("pages and the result cap", () => {
     expect(turn.text.startsWith("long zzz")).toBe(true);
     expect(turn.text.endsWith(CUT_MARK)).toBe(true);
   });
+});
+
+describe("the cut never shortens a key field", () => {
+  const LONG_ID = `id-${"i".repeat(4_000)}`;
+  const tool = (name: string, result: Record<string, unknown>) => ({
+    name,
+    description: "A test tool.",
+    input: z.object({}),
+    scope: "read" as const,
+    handler: async () => result,
+  });
+  const TOO_LARGE = {
+    error: {
+      code: "result-too-large",
+      message: `The result is longer than ${MAX_RESULT_CHARS} characters.`,
+    },
+  };
+
+  test("long IDs, types, and times stay whole; only the text is cut", async () => {
+    const result = {
+      id: LONG_ID,
+      items: [
+        {
+          threadId: LONG_ID,
+          type: `t-${"t".repeat(3_000)}`,
+          createdAt: `a-${"a".repeat(3_000)}`,
+          tools: [`n-${"n".repeat(3_000)}`],
+          seq: 12_345,
+          text: `x-${"x".repeat(40_000)}`,
+        },
+      ],
+    };
+    const { alice } = await fixture({}, (s) => [
+      ...mcpTools(s),
+      tool("test_long_ids", result),
+    ]);
+    const got = await call(await token(alice), "test_long_ids");
+    expect(got.isError).toBeFalsy();
+    expect(got.chars).toBeLessThanOrEqual(MAX_RESULT_CHARS);
+    const [item] = got.structuredContent.items;
+    expect(got.structuredContent.id).toBe(LONG_ID);
+    const { text, ...rest } = item;
+    expect(rest).toEqual({ ...result.items[0], text: undefined });
+    expect(text.startsWith("x-xxx")).toBe(true);
+    expect(text.endsWith(CUT_MARK)).toBe(true);
+    expect(got.structuredContent.cut).toBe(true);
+  });
+
+  test("a result over the cap with no text to cut gets result-too-large", async () => {
+    const { alice } = await fixture({}, (s) => [
+      ...mcpTools(s),
+      // Key fields only: 6 IDs of 4,000 characters.
+      tool("test_ids", {
+        ids: Array.from({ length: 6 }, (_, i) => ({ id: `${i}${LONG_ID}` })),
+        text: "short",
+      }),
+      // Numbers only.
+      tool("test_numbers", {
+        numbers: Array.from({ length: 25_000 }, (_, i) => i % 10),
+      }),
+    ]);
+    const value = await token(alice);
+    for (const name of ["test_ids", "test_numbers"]) {
+      const got = await call(value, name);
+      expect([got.isError, got.structuredContent]).toEqual([true, TOO_LARGE]);
+    }
+  });
+});
+
+test("GET /api/threads/:id/events gives a non-member 404 before it checks afterSeq", async () => {
+  const { bob, own } = await fixture();
+  const reply = await bob.client.req(
+    "GET",
+    `/api/threads/${own}/events?afterSeq=-1`,
+  );
+  expect([reply.status, reply.body.error.code]).toEqual([404, "not-found"]);
+  const missing = await bob.client.req(
+    "GET",
+    "/api/threads/no-such-thread/events?afterSeq=-1",
+  );
+  expect(missing.body).toEqual(reply.body);
 });

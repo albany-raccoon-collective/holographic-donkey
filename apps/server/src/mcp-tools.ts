@@ -61,7 +61,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "list_threads",
-      description: `List the threads you are a member of, newest first, with each thread's ID, title, project, repo, running turn, husk state, and "your turn". Default: threads that are not archived. If more is true, call again with offset: nextOffset. ${UNTRUSTED}`,
+      description: `List the threads you are a member of, newest first, with each thread's ID, title, project, repo, running turn, husk state, and "your turn". Default: threads that are not archived. If more is true, call again with offset: nextOffset. A thread that is archived between pages can move, so list again to see it. ${UNTRUSTED}`,
       input: z.object({
         archived: z.boolean().default(false),
         offset: z.int().min(0).default(0),
@@ -238,41 +238,58 @@ export const CUT_MARK = "…[cut]";
 
 const size = (value: unknown) => JSON.stringify(value).length;
 
-function cutStrings(value: unknown, max: number): unknown {
+/**
+ * Fields that a cut never shortens (orchestrator, #512): IDs, names, types,
+ * states, times, and URLs. A string in an array has the array's field name.
+ */
+const KEY_FIELD =
+  /^(id|type|subtype|status|state|role|name|tools|model|url|repo|username)$|(Id|_id|At|_at)$/;
+
+/** Each text field longer than `max`, cut to `max` with `CUT_MARK`. */
+function cutStrings(value: unknown, max: number, field = ""): unknown {
   if (typeof value === "string") {
-    if (value.length <= max) return value;
+    if (value.length <= max || KEY_FIELD.test(field)) return value;
     // Do not keep half of a surrogate pair.
     const code = value.charCodeAt(max - 1);
     const end = code >= 0xd800 && code <= 0xdbff ? max - 1 : max;
     return value.slice(0, end) + CUT_MARK;
   }
-  if (Array.isArray(value)) return value.map((v) => cutStrings(v, max));
+  if (Array.isArray(value)) return value.map((v) => cutStrings(v, max, field));
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, cutStrings(v, max)]),
+      Object.entries(value).map(([k, v]) => [k, cutStrings(v, max, k)]),
     );
   }
   return value;
 }
 
-function longestString(value: unknown): number {
-  if (typeof value === "string") return value.length;
+/** The length of the longest text field. */
+function longestText(value: unknown, field = ""): number {
+  if (typeof value === "string") {
+    return KEY_FIELD.test(field) ? 0 : value.length;
+  }
+  if (Array.isArray(value)) {
+    return Math.max(0, ...value.map((v) => longestText(v, field)));
+  }
   if (value !== null && typeof value === "object") {
-    return Math.max(0, ...Object.values(value).map(longestString));
+    return Math.max(
+      0,
+      ...Object.entries(value).map(([k, v]) => longestText(v, k)),
+    );
   }
   return 0;
 }
 
 /**
- * The value, with each string longer than one length cut to that length and
- * marked with `CUT_MARK`. The length is the largest that makes the JSON fit
+ * The value, with each text field longer than one length cut to that length
+ * and marked with `CUT_MARK`. Key fields (`KEY_FIELD`) and numbers stay. The length is the largest that makes the JSON fit
  * in `budget` characters. Undefined if the value does not fit even then.
  */
 export function cutToFit<T>(value: T, budget: number): T | undefined {
   if (size(value) <= budget) return value;
   if (size(cutStrings(value, 0)) > budget) return undefined;
   let fits = 0;
-  let over = longestString(value);
+  let over = longestText(value);
   while (over - fits > 1) {
     const mid = Math.floor((fits + over) / 2);
     if (size(cutStrings(value, mid)) <= budget) fits = mid;
@@ -320,7 +337,7 @@ export function fitPage<T>(
 
 /**
  * The cap on every tool result. A result over the cap comes back with its
- * longest strings cut and `cut: true`. If it does not fit even then, the
+ * longest text fields cut and `cut: true`. If it does not fit even then, the
  * call fails with `result-too-large`.
  */
 function capped(value: Record<string, unknown>): Record<string, unknown> {

@@ -7,6 +7,8 @@ The tests are in two groups that share no state (#433).
 Group a is Spawn, Nested Incus, Memory reclaim, Terminal, and Turn survival.
 Group b is Template build, Stop and restore, Setup secrets, Services, and Running count.
 With two projects, the groups run at the same time, one in each project.
+After each test, an `afterEach` hook deletes the husks and templates that the test made, also when it failed (#462).
+So each test starts with only the base VM, and no test uses a husk or template of an earlier test.
 
 ## Spawn, access, and secrets
 
@@ -71,7 +73,7 @@ It then starts a second turn that completes while the host connection is down, a
 
 ## Running count
 
-For #408, it first deletes the templates and husks that earlier tests left, so the base VM and two copies fit the project's disk limit.
+For #408, it starts with only the base VM, so the base VM and two copies fit the project's disk limit.
 It makes two husks without spawn jobs, pauses one, and starts the host agent with a running count of 1.
 Its driver also lists a third husk with no VM as running, so two husks count as awake.
 Then a wake of the paused husk and a spawn fail with `no-capacity`, the paused VM stays `Frozen`, and the spawn makes no VM.

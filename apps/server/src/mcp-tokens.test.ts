@@ -302,6 +302,29 @@ describe("the lookup for /mcp", () => {
     expect((await resolve(live.value))?.token.id).toBe(live.token.id);
   });
 
+  test("the list drops an expired token exactly 7 days after its expiry", async () => {
+    const user = await activeUser(h, "alice");
+    const { token } = await make(user, {
+      name: "week",
+      scope: "read",
+      expiresInDays: 7,
+    });
+    const expires = Date.parse(token.expiresAt);
+    const listed = async () =>
+      (await user.client.req("GET", "/api/me/mcp-tokens")).body.tokens.map(
+        (t: { id: string; expired: boolean }) => [t.id, t.expired],
+      );
+    // Requests at most 6 days apart keep the session from its idle end.
+    h.clock.t = expires - DAY_MS;
+    expect((await user.client.req("GET", "/api/session")).status).toBe(200);
+    h.clock.t = expires + 5 * DAY_MS;
+    expect((await user.client.req("GET", "/api/session")).status).toBe(200);
+    h.clock.t = expires + 7 * DAY_MS - 1;
+    expect(await listed()).toEqual([[token.id, true]]);
+    h.clock.t = expires + 7 * DAY_MS;
+    expect(await listed()).toEqual([]);
+  });
+
   test("writes last_used_at at most each 60 seconds", async () => {
     const user = await activeUser(h, "alice");
     const { value, token } = await make(user);

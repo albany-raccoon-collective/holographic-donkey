@@ -198,7 +198,7 @@ type McpToken = {
 | --- | --- | --- | --- |
 | `GET /api/me/mcp-tokens` | | `{ tokens: McpToken[] }` | The user's live tokens and the tokens that expired in the last 7 days, newest first. An expired token has `expired: true`. A revoked token, or a token that expired more than 7 days ago, is not in the list. |
 | `POST /api/me/mcp-tokens` | `{ name, scope, expiresInDays? }` | 201 `{ value, token: McpToken }` | **(reauth)** `name` has 1 to 64 characters after trim. `expiresInDays` is 7, 30, or 90; the default is 30. Other values get 400 `invalid-request`. `value` is in this response only. |
-| `DELETE /api/me/mcp-tokens/:id` | | 204 | **(reauth)** Revokes the token. 404 `not-found` for a revoked, expired, missing, or other user's token. |
+| `DELETE /api/me/mcp-tokens/:id` | | 204 | **(reauth)** Revokes the token. 404 `not-found` for a revoked, expired, missing, or other user's token. An expired token in the list also gets 404. |
 
 **Rules for tokens:**
 - The value is `hd_mcp_` and 43 base64url characters (32 random bytes). Postgres keeps only its SHA-256 hash, so a lost value cannot be shown again.

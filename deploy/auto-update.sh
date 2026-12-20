@@ -6,8 +6,8 @@
 # hd-auto-update.timer runs `hd-setup auto-update run` every 5 minutes, from
 # the copy of deploy/ in $state_dir/deploy. One run:
 #
-#  1. Reads the newest commit on the branch from the GitHub API, without a
-#     token.
+#  1. Reads the newest commit on the branch with git ls-remote, not with the
+#     GitHub API.
 #  2. If that commit is not deployed, finds the newest commit on the branch
 #     after the deployed commit that a person approved (the approval gate,
 #     #72). Only the review record of a run of the approval workflow counts:
@@ -27,7 +27,9 @@
 #
 # The GitHub API allows 60 calls each hour for each IP without a token, and
 # other users of this IP need some. api_get makes at most $auto_api_budget
-# calls in each hour.
+# calls in each hour. The run keeps the newest approved commit (APPROVED)
+# and the one commit that passed its checks (CHECKED), so a check that only
+# waits for turns makes no call.
 #
 # $state_dir/src is a checkout of the repo on this machine. It finds which
 # commit is newer, and gives the new deploy/ files to the update.
@@ -171,9 +173,11 @@ required_checks() {
 # Decides which commit to update to. Sets auto_target to the head commit, or
 # to nothing, and auto_reason to why not.
 # $1: the deployed commit. $2: the head of the branch. $3: the check runs of
-# the head. $4: the runs of the workflow incus.yml for the head.
+# the head. $4: the runs of the workflow incus.yml for the head. $5: not
+# empty if an earlier check found that the head passed its checks; then $3
+# and $4 are not used.
 decide_commit() {
-  local deployed=$1 head=$2 checks=$3 runs=$4 names name state
+  local deployed=$1 head=$2 checks=$3 runs=$4 passed=${5:-} names name state
   auto_target='' auto_reason=''
   if [[ $head == "$deployed" ]]; then
     auto_reason="up to date at ${head:0:12}"
@@ -185,6 +189,10 @@ decide_commit() {
   fi
   if ! commit_is_newer "$deployed" "$head"; then
     auto_reason="${head:0:12} is not newer than the deployed commit ${deployed:0:12}"
+    return 0
+  fi
+  if [[ -n $passed ]]; then
+    auto_target=$head
     return 0
   fi
   if ! names=$(required_checks "$runs"); then
@@ -258,6 +266,15 @@ find_approved() {
     auto_reason="cannot list the commits after ${deployed:0:12} in $src"
     return 1
   fi
+  cached=$(aget APPROVED)
+  # The kept approval is of the newest commit after the deployed commit, so
+  # no run can approve a newer one. For a newer commit, the timer reads the
+  # runs again.
+  c=${candidates%%$'\n'*}
+  if is_sha "$c" && [[ $c == "$cached" ]]; then
+    auto_approved=$c
+    return 0
+  fi
   if ! runs=$(api_get "actions/workflows/$approval_workflow_id/runs?event=push&branch=$branch&per_page=100"); then
     auto_api_failed="the runs of $approval_workflow"
     return 1
@@ -266,7 +283,6 @@ find_approved() {
     auto_reason="the runs of $approval_workflow from the GitHub API are not a list"
     return 1
   fi
-  cached=$(aget APPROVED)
   reviewed=" $(aget REVIEWED) "
   for c in $candidates; do
     if ! is_sha "$c"; then
@@ -476,7 +492,7 @@ auto_run() {
     say "Another update runs. This check stops."
     return 0
   fi
-  local now deployed head checks runs running since updating
+  local now deployed remote head checks='' runs='' passed='' running since updating
   now=$(date +%s)
   aset LAST_CHECK "$now"
 
@@ -497,12 +513,12 @@ auto_run() {
     auto_result "error: the approval gate is not set. Run: sudo deploy/hd-setup auto-update on --approvers <IDs>"
     return 1
   fi
-  if ! head=$(api_get "branches/$branch"); then
-    api_failed "the head of $branch in $gh_repo"
-    return
-  fi
-  if ! head=$(jq -er .commit.sha <<<"$head" 2>/dev/null) || ! is_sha "$head"; then
-    auto_result "error: cannot read the head of $branch in $gh_repo from the GitHub API"
+  # git, not the GitHub API, so a check with nothing new makes no API call.
+  # The answer must be one line for exactly this branch.
+  if ! remote=$(git -C "$src" ls-remote --exit-code origin "refs/heads/$branch"); then remote=''; fi
+  head=${remote%%$'\t'*}
+  if [[ $remote != "$head"$'\t'"refs/heads/$branch" ]] || ! is_sha "$head"; then
+    auto_result "error: cannot read the head of $branch in $gh_repo with git ls-remote"
     return 1
   fi
   say "Deployed: ${deployed:0:12}. Head of $gh_repo $branch: ${head:0:12}."
@@ -538,18 +554,25 @@ auto_run() {
     return 0
   fi
   say "${auto_approved:0:12} is the newest commit that a person approved."
-  if ! checks=$(api_get "commits/$auto_approved/check-runs?per_page=100") ||
+  # CHECKED is the one commit that passed its checks in an earlier check.
+  if [[ $(aget CHECKED) == "$auto_approved" ]]; then
+    passed=1
+    say "${auto_approved:0:12} passed its checks in an earlier check. They are not read again."
+  elif ! checks=$(api_get "commits/$auto_approved/check-runs?per_page=100") ||
     ! runs=$(api_get "actions/workflows/incus.yml/runs?head_sha=$auto_approved&per_page=100"); then
     api_failed "the checks of ${auto_approved:0:12}"
     return
   fi
-  decide_commit "$deployed" "$auto_approved" "$checks" "$runs"
+  decide_commit "$deployed" "$auto_approved" "$checks" "$runs" "$passed"
   if [[ -z $auto_target ]]; then
     # A wait start belongs to one target. A later target starts a new wait.
     aunset WAIT_SINCE
     auto_result "no update: $auto_reason"
     return 0
   fi
+  # Only a passed result is kept. A pending or failed result can change, so
+  # the next check reads it again.
+  aset CHECKED "$auto_target"
   say "${auto_target:0:12} passed its checks."
 
   if ! running=$(running_turns) || ! is_number "$running"; then
@@ -667,6 +690,8 @@ auto_update_on() {
   aunset REVIEWED
   aunset PENDING
   aunset PENDING_RUN
+  # A failed deploy turns auto-update off. After on, read the checks again.
+  aunset CHECKED
   if [[ ! -d $src/.git ]]; then
     git clone --quiet "$repo_url" "$src"
     change "checkout of $repo_url in $src"

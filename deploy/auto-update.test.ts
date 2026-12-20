@@ -144,8 +144,13 @@ die() { say "die: $*"; exit 1; }
 set -euo pipefail
 ${source}
 call() { printf '%s\\n' "$*" >>"$state_dir/calls"; }
-# hd-setup checks the branch name with git check-ref-format --branch.
-git() { if [[ $1 == check-ref-format ]]; then printf '%s\\n' "$3"; fi; }
+# hd-setup checks the branch name with git check-ref-format --branch. The
+# timer reads the head of the branch with git ls-remote.
+git() {
+  if [[ $1 == check-ref-format ]]; then printf '%s\\n' "$3"
+  elif [[ $* == "-C \${src:-} ls-remote --exit-code origin refs/heads/main" ]]; then printf '%s\\trefs/heads/main\\n' "$HEAD"
+  fi
+}
 in_ctl() {
   printf '%s\\n' "$*" >>"$state_dir/ctl"
   [[ $1 != test || ( $2 == -f && -n \${DUMP_MADE:-} ) ]]
@@ -159,7 +164,6 @@ github_api() {
   printf '%s\\n' "$1" >>"$state_dir/api"
   local v
   case $1 in
-  branches/main) printf '{"commit":{"sha":"%s"}}' "$HEAD" ;;
   commits/*/check-runs*) printf '%s' "$CHECKS" ;;
   actions/workflows/incus.yml/runs?head_sha=*) printf '%s' "$RUNS" ;;
   "actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100") printf '%s' "$GATE_RUNS" ;;
@@ -488,6 +492,12 @@ test("a run refuses data from GitHub or hd-control that is not in the expected f
     [{ DEPLOYED: "-x" }, "cannot read the deployed commit"],
     [{ HEAD: "--output=/tmp/x" }, "cannot read the head of main"],
     [{ HEAD: NEW.toUpperCase() }, "cannot read the head of main"],
+    // git ls-remote must give one line for exactly the branch.
+    [{ HEAD: `${NEW}\trefs/heads/evil` }, "cannot read the head of main"],
+    [
+      { HEAD: `${NEW}\trefs/heads/main\n${NEWER}` },
+      "cannot read the head of main",
+    ],
     // Bash arithmetic would run the command in the subscript.
     [{ RUNNING: `a[$(touch ${pwned})]` }, "cannot count the running turns"],
   ];
@@ -784,10 +794,6 @@ test("an approval of a newer commit deploys it, and the timer never goes back", 
 });
 
 test("the timer reads a review record only for a new candidate, and makes at most 30 API calls each hour", () => {
-  // Up to date: one call, and no approval call.
-  const upToDate = runOnce({ HEAD: OLD });
-  expect(upToDate.api).toBe("branches/main\n");
-
   // A completed run without an approval is read once. A later check with
   // the same runs does not read it again.
   rmSync(join(dir, "auto-update"), { force: true });
@@ -802,10 +808,10 @@ test("the timer reads a review record only for a new candidate, and makes at mos
   expect(read("api").match(/approvals/g)).toHaveLength(1);
 
   // A run that waits for approval has no review yet, so it is not read.
-  // Twenty checks in one hour, each with two calls, stop at 30 calls.
+  // Forty checks in one hour, each with one call, stop at 30 calls.
   rmSync(join(dir, "auto-update"), { force: true });
   rmSync(join(dir, "api"), { force: true });
-  sh("for i in $(seq 20); do auto_run; done", {
+  sh("for i in $(seq 40); do auto_run; done", {
     GATE_RUNS: gateRuns([gateRun({ status: "waiting" })]),
   });
   const api = read("api").trim().split("\n");
@@ -824,6 +830,146 @@ test("the timer reads a review record only for a new candidate, and makes at mos
       `aset API_CALLS "$(( $(date +%s) - 3600 ))"; api_spent && echo spent || echo free`,
     ).out,
   ).toBe("free\n");
+});
+
+const T0 = 1_800_000_000;
+// Runs `count` checks of the timer, 5 minutes apart on a fake clock that
+// starts at `start`. Returns the number of GitHub API calls and the result
+// of each check.
+function timer(count: number, env: Record<string, string>, start = T0) {
+  const r = sh(
+    `date() { if [[ $# == 1 && $1 == +%s ]]; then printf '%s\\n' "$fake_now"; else command date "$@"; fi; }
+fake_now=${start}
+touch "$state_dir/api"
+for i in $(seq ${count}); do
+  before=$(wc -l <"$state_dir/api")
+  auto_run >/dev/null
+  printf '%s\\t%s\\n' "$(($(wc -l <"$state_dir/api") - before))" "$(aget LAST_RESULT)"
+  fake_now=$((fake_now + 300))
+done`,
+    env,
+  );
+  expect(r.code).toBe(0);
+  return r.out
+    .trim()
+    .split("\n")
+    .map((l) => {
+      const [calls, result] = l.split("\t");
+      return { calls: Number(calls), result };
+    });
+}
+const pendingCheck = checkRuns([
+  { name: "check", status: "in_progress", conclusion: null },
+]);
+
+test("a check where the head is the deployed commit makes no API call", () => {
+  const r = runOnce({ HEAD: OLD });
+  expect(r.result).toBe(`no update: up to date at ${OLD.slice(0, 12)}`);
+  expect(r.api).toBe("");
+});
+
+test("an approved commit whose checks stay pending for 2 hours never reaches the budget", () => {
+  const checks = timer(24, { CHECKS: pendingCheck });
+  // The first check finds the approval: the runs, the review record, and
+  // the checks. Each later check reads only the checks.
+  expect(checks.map((c) => c.calls)).toEqual([4, ...Array(23).fill(2)]);
+  for (const c of checks) {
+    expect(c.result).toBe(
+      `no update: ${NEW.slice(0, 12)}: the check check is pending`,
+    );
+  }
+  // A pending or failed result is not kept, and neither is a passed result
+  // of another commit: each check reads the checks again.
+  expect(value("CHECKED")).toBeUndefined();
+  const failed = checkRuns([
+    { name: "check", status: "completed", conclusion: "failure" },
+  ]);
+  expect(
+    timer(2, { CHECKS: failed }, T0 + 24 * 300).map((c) => c.calls),
+  ).toEqual([2, 2]);
+  expect(value("CHECKED")).toBeUndefined();
+  sh(`aset CHECKED ${NEWER}`);
+  expect(
+    timer(1, { CHECKS: pendingCheck }, T0 + 26 * 300).map((c) => c.calls),
+  ).toEqual([2]);
+});
+
+test("an approved commit that passed its checks and waits for turns makes no API call", () => {
+  // CI is pending for 3 checks, then passes while turns run for 55 minutes.
+  const ci = timer(3, { CHECKS: pendingCheck, RUNNING: "2" });
+  expect(ci.map((c) => c.calls)).toEqual([4, 2, 2]);
+  const turns = timer(12, { RUNNING: "2" }, T0 + 3 * 300);
+  expect(turns.map((c) => c.calls)).toEqual([2, ...Array(11).fill(0)]);
+  for (const c of turns)
+    expect(c.result).toStartWith("waiting: 2 turn(s) run.");
+  expect(value("CHECKED")).toBe(NEW);
+  expect(read("calls")).toBe("");
+  // When no turn runs, it updates, still without a call.
+  const go = timer(1, {}, T0 + 15 * 300);
+  expect(go.map((c) => c.calls)).toEqual([0]);
+  expect(read("calls")).toContain(`update ${NEW}`);
+});
+
+test("a kept approval skips the runs only while it is the newest commit, and a newer commit reads them again", () => {
+  runOnce({ RUNNING: "2" });
+  expect(value("APPROVED")).toBe(NEW);
+  rmSync(join(dir, "api"), { force: true });
+  sh("auto_run", { RUNNING: "2" });
+  expect(read("api")).toBe("");
+
+  // NEWER waits for approval: the timer reads the runs, does not read the
+  // record of the waiting run, and still takes NEW with its kept checks.
+  const waits = gateRuns([
+    gateRun({ id: 902, head_sha: NEWER, status: "waiting" }),
+    gateRun({ id: 901, head_sha: NEW }),
+  ]);
+  rmSync(join(dir, "api"), { force: true });
+  sh("auto_run", {
+    HEAD: NEWER,
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: waits,
+  });
+  expect(read("api")).toBe(
+    `actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100\n`,
+  );
+  expect(value("PENDING")).toBe(NEWER);
+  expect(read("calls")).toContain(`update ${NEW}`);
+  // If CI of NEW is pending, each check makes 3 calls: the runs again, and
+  // the checks of NEW.
+  sh(`aunset CHECKED`);
+  rmSync(join(dir, "api"), { force: true });
+  sh("auto_run", {
+    HEAD: NEWER,
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: waits,
+    CHECKS: pendingCheck,
+  });
+  expect(read("api").trim().split("\n")).toEqual([
+    `actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100`,
+    `commits/${NEW}/check-runs?per_page=100`,
+    `actions/workflows/incus.yml/runs?head_sha=${NEW}&per_page=100`,
+  ]);
+
+  // NEWER has an approval: the timer reads the runs, the record of its run,
+  // and its checks.
+  rmSync(join(dir, "calls"), { force: true });
+  rmSync(join(dir, "api"), { force: true });
+  sh("auto_run", {
+    HEAD: NEWER,
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: gateRuns([
+      gateRun({ id: 903, head_sha: NEWER }),
+      gateRun({ id: 901, head_sha: NEW }),
+    ]),
+  });
+  expect(read("api").trim().split("\n")).toEqual([
+    `actions/workflows/${WF_ID}/runs?event=push&branch=main&per_page=100`,
+    "actions/runs/903/approvals",
+    `commits/${NEWER}/check-runs?per_page=100`,
+    `actions/workflows/incus.yml/runs?head_sha=${NEWER}&per_page=100`,
+  ]);
+  expect(value("APPROVED")).toBe(NEWER);
+  expect(read("calls")).toContain(`update ${NEWER}`);
 });
 
 test("auto-update on stops if the environment, its reviewers, its branch rule, or the approver IDs are missing", () => {
@@ -964,7 +1110,7 @@ test("auto-update on with other approvers clears the approvals found before, so 
   // Approver 509475 approved NEW, and the timer stored it.
   writeFileSync(
     join(dir, "auto-update"),
-    `APPROVED=${NEW}\nREVIEWED=900.1 \nPENDING=${NEWER}\nPENDING_RUN=902\n`,
+    `APPROVED=${NEW}\nREVIEWED=900.1 \nPENDING=${NEWER}\nPENDING_RUN=902\nCHECKED=${NEW}\n`,
   );
   const on = sh(
     `systemctl() { :; }; install() { :; }; main auto-update on --approvers 42,43`,
@@ -976,7 +1122,13 @@ test("auto-update on with other approvers clears the approvals found before, so 
   expect(setting("APPROVAL_ENV")).toBe("chocolate");
   expect(setting("APPROVAL_WORKFLOW")).toBe(WF_PATH);
   expect(setting("APPROVAL_WORKFLOW_ID")).toBe(String(WF_ID));
-  for (const key of ["APPROVED", "REVIEWED", "PENDING", "PENDING_RUN"]) {
+  for (const key of [
+    "APPROVED",
+    "REVIEWED",
+    "PENDING",
+    "PENDING_RUN",
+    "CHECKED",
+  ]) {
     expect([key, value(key)]).toEqual([key, undefined]);
   }
   // The timer reads the approval of 509475 again, and it no longer counts.
@@ -986,6 +1138,19 @@ test("auto-update on with other approvers clears the approvals found before, so 
   expect(read("api")).toContain("actions/runs/900/approvals");
   expect(run.out).toContain("has an approval in the environment chocolate");
   expect(value("APPROVED")).toBeUndefined();
+  // A new approval of the same commit reads its checks again.
+  rmSync(join(dir, "api"), { force: true });
+  sh(
+    "main auto-update run",
+    {
+      GATE_RUNS: gateRuns([gateRun({ id: 901 })]),
+      APPROVALS: JSON.stringify([review({ userId: 42 })]),
+      CHECKS: pendingCheck,
+    },
+    true,
+  );
+  expect(read("api")).toContain(`commits/${NEW}/check-runs`);
+  expect(read("calls")).toBe("");
 });
 
 test("auto-update on reads the gate flags, and stops for bad values before it changes anything", () => {

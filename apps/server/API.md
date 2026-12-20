@@ -33,9 +33,9 @@ The browser never reads these cookies. Do not keep any token in `localStorage`.
 
 A request with no valid session gets 401 `unauthenticated`. A request in the wrong stage gets 403 `second-factor-required`. A session expires after 7 days with no request, or 30 days after login.
 
-**Recent authentication.** Sensitive actions need a session that authenticated again in the last 10 minutes, with `POST /api/auth/reauth`. Without it, the server returns 403 `reauth-required`. A stolen session then cannot add its own passkey or make new recovery codes. The sensitive actions are marked **(reauth)** in the tables below: add or delete a passkey, TOTP setup and delete, new recovery codes, set or delete the Anthropic credential, set or delete a secret, disconnect GitHub, and every admin route. Two exceptions: the first second factor in stage `enroll` needs no reauth, and `PUT /api/me/password` checks `currentPassword` instead. Login, a second-factor check, and invite accept also count as recent authentication.
+**Recent authentication.** Sensitive actions need a session that authenticated again in the last 10 minutes, with `POST /api/auth/reauth`. Without it, the server returns 403 `reauth-required`. A stolen session then cannot add its own passkey or make new recovery codes. The sensitive actions are marked **(reauth)** in the tables below: add or delete a passkey, TOTP setup and delete, new recovery codes, set or delete the Anthropic credential, make an MCP token, set or delete a secret, disconnect GitHub, and every admin route. Two exceptions: the first second factor in stage `enroll` needs no reauth, and `PUT /api/me/password` checks `currentPassword` instead. Login, a second-factor check, and invite accept also count as recent authentication.
 
-**Logs** never contain passwords, session IDs, CSRF tokens, invite tokens, the GitHub `state` or `code`, turn tokens, GitHub tokens, Anthropic credentials, or secret values. The server logs a route's pattern, such as `/api/invites/:token`, not its path or query string.
+**Logs** never contain passwords, session IDs, CSRF tokens, invite tokens, the GitHub `state` or `code`, turn tokens, GitHub tokens, Anthropic credentials, MCP token values, or secret values. The server logs a route's pattern, such as `/api/invites/:token`, not its path or query string.
 
 **Access.** Every thread, project, and husk route checks that the user is a member or the owner. If the user has no access, or the item does not exist, the server returns 404 `not-found`, so a response never shows that another user's item exists. Admin routes return 403 `forbidden` for a user who is not an admin.
 
@@ -178,6 +178,37 @@ The invite link in the web UI is `<WEB_ORIGIN>/invite/<token>`.
 | `GET /api/me/default-effort` | | `{ defaultEffort: Effort \| null }` | The effort of this user's messages that have no `effort`. null, the value for a new user, means Claude Code's own default. |
 | `PUT /api/me/default-effort` | `{ defaultEffort: Effort \| null }` | `{ defaultEffort }` | null clears the default. 400 `invalid-request` for a value that is not in `Effort` and not null. Turns already queued keep their effort. |
 | `GET /api/me/usage` | | `{ total: Usage, byThread: { threadId, usage: Usage }[] }` | Usage of turns this user sent. |
+
+## MCP tokens
+
+A personal MCP token lets an MCP client act as its user on `/mcp` (#509, #511).
+Stage `active` only, so the user has a second factor.
+
+```ts
+type McpToken = {
+  id: string; name: string;
+  scope: "read" | "send"; // read: only the read tools; send: the read tools and the send tools
+  createdAt: string; expiresAt: string;
+  lastUsedAt: string | null; // null until the first use; updated at most each 60 seconds
+};
+```
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/me/mcp-tokens` | | `{ tokens: McpToken[] }` | The user's live tokens, newest first. A revoked or expired token is not in the list. |
+| `POST /api/me/mcp-tokens` | `{ name, scope, expiresInDays? }` | 201 `{ value, token: McpToken }` | **(reauth)** `name` has 1 to 64 characters after trim. `expiresInDays` is 7, 30, or 90; the default is 30. Other values get 400 `invalid-request`. `value` is in this response only. |
+| `DELETE /api/me/mcp-tokens/:id` | | 204 | Revokes the token. 404 `not-found` for a revoked, expired, missing, or other user's token. |
+
+**Rules for tokens:**
+- The value is `hd_mcp_` and 43 base64url characters (32 random bytes). Postgres keeps only its SHA-256 hash, so a lost value cannot be shown again.
+- Every token expires. No token lives longer than 90 days.
+- A user can have any count of live tokens.
+- `/mcp` takes the value as `Authorization: Bearer <value>`. The `/api` routes take only the session cookie, so a token cannot use them.
+- No MCP tool and no MCP token can change users, passwords, or second factors.
+- A password change and a second-factor reset do not revoke MCP tokens. The user revokes each token on the Account page (#510).
+- The audit log records `mcp-token.created` and `mcp-token.revoked`, with the token's ID, name, and scope. It never holds the value.
+- A token may go into a husk. Repo code in that husk can read the token and use it as its user.
+- The husk ACL still blocks husks from `/mcp` on the web listener (`deploy/husks-acl.yaml`). Phase 4 does not open that route (#517).
 
 ## Admin
 

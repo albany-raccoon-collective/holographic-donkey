@@ -16,6 +16,7 @@ const SECRET_KEY =
 const SECRET_VALUE = [
   /hdt_[A-Za-z0-9_-]{20,}/g, // turn tokens
   /hdh_[A-Za-z0-9_-]{20,}/g, // host tokens
+  /hd_mcp_[A-Za-z0-9_-]{20,}/g, // MCP tokens
   /gh[opsur]_[A-Za-z0-9_]{20,}/g, // GitHub tokens
   /github_pat_[A-Za-z0-9_]{20,}/g,
   /sk-ant-[A-Za-z0-9_-]{10,}/g, // Anthropic keys and OAuth tokens

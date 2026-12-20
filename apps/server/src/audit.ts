@@ -9,6 +9,8 @@ export type AuditAction =
   | "second-factor.reset"
   | "recovery-codes.created"
   | "session.revoked"
+  | "mcp-token.created"
+  | "mcp-token.revoked"
   | "password.changed"
   | "credential.changed"
   | "credential.removed"

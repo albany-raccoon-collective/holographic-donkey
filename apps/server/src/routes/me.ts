@@ -7,6 +7,11 @@ import {
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
 import { z } from "zod";
 import {
+  MCP_EXPIRY_DAYS,
+  MCP_SCOPES,
+  mcpTokenView,
+} from "../auth/mcp-tokens.ts";
+import {
   hashPassword,
   passwordProblem,
   verifyPassword,
@@ -305,6 +310,70 @@ export function meRoutes(s: Services): Route[] {
           actorUserId: user.id,
           subjectUserId: user.id,
           ip: ctx.ip,
+        });
+        return noContent();
+      },
+    },
+    // Personal MCP tokens (#509)
+    {
+      method: "GET",
+      pattern: "/api/me/mcp-tokens",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({
+          tokens: (await s.mcpTokens.list(authed(ctx).user.id)).map(
+            mcpTokenView,
+          ),
+        }),
+    },
+    {
+      method: "POST",
+      pattern: "/api/me/mcp-tokens",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        const input = await body(
+          ctx,
+          z.object({
+            name: z.string().trim().min(1).max(64),
+            scope: z.enum(MCP_SCOPES),
+            expiresInDays: z.literal(MCP_EXPIRY_DAYS).default(30),
+          }),
+        );
+        const { user } = authed(ctx);
+        const { value, token } = await s.mcpTokens.create(
+          user.id,
+          input.name,
+          input.scope,
+          input.expiresInDays,
+        );
+        await s.audit.record({
+          action: "mcp-token.created",
+          actorUserId: user.id,
+          subjectUserId: user.id,
+          ip: ctx.ip,
+          details: { tokenId: token.id, name: token.name, scope: token.scope },
+        });
+        return json({ value, token: mcpTokenView(token) }, 201);
+      },
+    },
+    {
+      method: "DELETE",
+      pattern: "/api/me/mcp-tokens/:id",
+      access: ["active"],
+      handler: async (ctx) => {
+        const { user } = authed(ctx);
+        const token = await s.mcpTokens.revoke(
+          user.id,
+          ctx.params.id as string,
+        );
+        if (!token) throw notFound();
+        await s.audit.record({
+          action: "mcp-token.revoked",
+          actorUserId: user.id,
+          subjectUserId: user.id,
+          ip: ctx.ip,
+          details: { tokenId: token.id, name: token.name, scope: token.scope },
         });
         return noContent();
       },

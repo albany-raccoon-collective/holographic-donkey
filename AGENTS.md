@@ -80,3 +80,7 @@ The project caps are 12 CPU, 24 GiB memory, and 40 GiB disk in total. Delete you
 | `deploy` | Tooling track |
 
 Each directory's README says what it holds.
+
+## Agent workflow
+
+This repo uses the SDLC factory. Read @.agents/factory/WORKFLOW.md for the roles and rules, and @.agents/factory.json for the project facts.

@@ -4,7 +4,7 @@ Holographic Donkey is built mostly by agent threads that an orchestrator agent r
 
 ## Start from an issue
 
-Every piece of work starts from a GitHub issue, written with the [Feature or spike template](.github/ISSUE_TEMPLATE/work.md). The issue is the spec. Its sections are Goal, Context, Scope, Out of scope, Acceptance criteria, and Open questions.
+Every piece of work starts from a GitHub issue, written with the [Work item template](.github/ISSUE_TEMPLATE/work.md). The issue is the spec. Its sections are Goal, Context, Scope, Out of scope, Acceptance criteria, Decided, and Open questions.
 
 Before writing code, whoever picks up an issue checks that its spec is complete and fills in anything missing. If a question needs a person to decide, ask it on the issue and stop until it is answered. An issue labeled `needs-spec` is not ready to build.
 
@@ -39,7 +39,7 @@ A code review agent skill reviews every pull request. The author addresses its f
 
 The skill records approval as a `review/agent` commit status on the pull request's head commit, not as a GitHub review. Agents push as the person who created their thread, and GitHub does not let an account approve its own pull request. A new push moves the head to a commit without the status, so every push needs a new review.
 
-The skill is `pr-review`, in [.agents/skills/pr-review](.agents/skills/pr-review/SKILL.md), so every agent thread on this repo has it. The orchestrator invokes it in a thread on this repo by asking, for example, "Use the pr-review skill on pull request #42", and again after each push. The skill reviews the pull request against the issue it closes, posts one review comment with its findings, and sets `review/agent` to `success` or to `failure` with a one-line reason. It sets the status with the `HD_REVIEW_STATUS_TOKEN` Amp secret; [set-status.sh](.agents/skills/pr-review/set-status.sh) says why. If the secret is missing, the review comment says so.
+The skill is `reviewing-pull-requests`, in [.agents/skills/reviewing-pull-requests](.agents/skills/reviewing-pull-requests/SKILL.md), so every agent thread on this repo has it. The orchestrator invokes it in a thread on this repo by asking, for example, "Use the reviewing-pull-requests skill on pull request #42", and again after each push. The skill reviews the pull request against the issue it closes, posts one review comment with its findings, and sets `review/agent` to `success` or to `failure` with a one-line reason. It sets the status with the `HD_REVIEW_STATUS_TOKEN` Amp secret; [set-status.sh](.agents/skills/reviewing-pull-requests/scripts/set-status.sh) says why. If the secret is missing, the review comment says so.
 
 ## Merge
 
@@ -68,3 +68,46 @@ Spikes are issues too. Their results go on the issue or into PLAN.md. Spike code
 | `phase:0` to `phase:3` | The build phase in PLAN.md |
 | `spike` | Work that answers a question instead of shipping product code |
 | `needs-spec` | The spec is incomplete, so the issue is not ready to build |
+
+## Agent workflow
+
+This project is built mostly by Amp agent threads that an orchestrator thread runs, with a person deciding what gets built.
+The same workflow applies to people and agents.
+[.agents/factory/WORKFLOW.md](.agents/factory/WORKFLOW.md) gives the roles and the rules for all threads.
+[.agents/factory.json](.agents/factory.json) gives the project facts: the decider, the check command, the labels, the tracks and their directories, the limits, and the deploy gate.
+
+### Start from an issue
+
+Every piece of work starts from a GitHub issue, written with the [work item template](.github/ISSUE_TEMPLATE/work.md).
+The issue is the spec.
+An issue labeled `needs-spec` is not ready to build.
+
+### Work on a branch
+
+Name the branch `<issue number>-<short-slug>`, such as `12-login-page`.
+Change only the directories the issue's Scope names.
+A directory in `restrictedDirectories` changes only in an issue with its label.
+
+### Open a pull request
+
+Open a pull request to the default branch with the [pull request template](.github/pull_request_template.md).
+It links the issue with `Closes #<n>`, says what changed, and says how it was verified.
+Run the `checkCommand` first.
+
+### Review
+
+A reviewer agent thread reviews every pull request with the `reviewing-pull-requests` skill.
+It records approval as a `review/agent` commit status on the head commit, not as a GitHub review, because agents push as the person who started their thread.
+It sets the status with the token in the Amp secret that `statusTokenSecret` names.
+A new push moves the head to a commit without the status, so every push needs a new review.
+
+### Merge
+
+The orchestrator squash-merges once every required check and `review/agent` are green on the exact head.
+The default branch ruleset requires both.
+If the merge queue is on, `gh pr merge <n> --squash --match-head-commit <sha>` adds the pull request to the queue, and the [review gate](.github/workflows/review-gate.yml) gives the queue its `review/agent` check.
+
+### Follow-up work
+
+Work outside your issue's scope goes in a new issue labeled `needs-spec` that links the issue it came from.
+List follow-ups in the pull request description.

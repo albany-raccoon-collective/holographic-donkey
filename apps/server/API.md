@@ -274,7 +274,8 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - Errors: `not-found` for a project that the user does not own (as for `POST /api/threads`), for a thread where the user is not a member, and for a missing turn. `anthropic-credential-missing` if the user has no Anthropic credential. `turn-ended` for `cancel_turn` on a turn that ended. `conflict` as above.
 - Billing: the turn's sender is the token's user. The turn runs with that user's Anthropic credential, its usage is billed to that user, and it counts against that user's cap on running turns. A turn over the cap waits with `waiting: "cap"`, as from the web UI.
 - Any member can cancel a turn, as in the web UI.
-- The audit log records one row for each call that changes something: `mcp.thread-started`, `mcp.message-sent`, and `mcp.turn-cancelled`, with `{ tokenId, threadId, turnId }`. It never holds the message text. A retry with the same `turnId` writes no row, and the read tools write no rows.
+- The audit log records one row for each call that changes something: `mcp.thread-started`, `mcp.message-sent`, and `mcp.turn-cancelled`, with `{ tokenId, threadId, turnId }`. It never holds the message text. A retry with the same `turnId` writes no row. A repeat `cancel_turn` on a turn that still runs sends the stop again but writes no row. The read tools write no rows.
+- The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 
 **Event views.** With `view: "full"`, the default, each item is `{ seq, event: AgentEvent }`.
 With `view: "text"`, each item is one of these, and other events are not in the page:

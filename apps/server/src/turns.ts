@@ -440,7 +440,8 @@ export class Turns {
 
   /**
    * Cancels a queued turn at once, or asks the runner to stop a running one.
-   * `changed` is false if the queued turn started or ended first.
+   * `changed` is false if the queued turn started or ended first, and for a
+   * repeat cancel of a running turn.
    */
   async cancel(threadId: string, turnId: string) {
     let changed = true;
@@ -465,6 +466,13 @@ export class Turns {
         changed = false;
       }
     } else if (row.status === "running") {
+      // Only the first cancel of a running turn counts as a change.
+      const first = await this.deps.db.query(
+        `UPDATE turns SET cancel_requested_at = $2
+         WHERE id = $1 AND cancel_requested_at IS NULL RETURNING id`,
+        [turnId, this.deps.now()],
+      );
+      changed = first.length === 1;
       await this.stop(threadId, row.husk_id as string, turnId, {
         status: "cancelled",
       });

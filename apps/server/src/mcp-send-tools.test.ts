@@ -26,6 +26,7 @@ let h: Harness;
 afterEach(() => h?.close());
 
 const REPO = "scratch-org/scratch-repo";
+const OTHER_REPO = "scratch-org/other-repo";
 const SEND_TOOLS = ["start_thread", "send_message", "cancel_turn"];
 
 /** A token of the user, and an SDK client on /mcp with it. */
@@ -90,6 +91,13 @@ async function fixture(runner: FakeAgentRunnerOptions = {}) {
     {
       id: 9001,
       repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
+    {
+      id: 9002,
+      repo: OTHER_REPO,
       private: true,
       defaultBranch: "main",
       installationId: 77,
@@ -279,6 +287,19 @@ describe("start_thread", () => {
     expect((await auditRows()).map((r) => r.action)).toEqual([
       "mcp.thread-started",
     ]);
+    // A send_message retry returns the same turn and writes no row.
+    const replyId = crypto.randomUUID();
+    const reply = { threadId, text: "Reply", turnId: replyId };
+    const sent = [
+      await call("send_message", reply),
+      await call("send_message", reply),
+    ];
+    expect(sent.map((r) => r.turn?.id)).toEqual([replyId, replyId]);
+    expect(await turnsOf(alice, threadId)).toHaveLength(2);
+    expect((await auditRows()).map((r) => r.action)).toEqual([
+      "mcp.thread-started",
+      "mcp.message-sent",
+    ]);
   });
 
   test("a turnId of another message gets conflict and makes nothing", async () => {
@@ -323,6 +344,31 @@ describe("start_thread", () => {
       turnId: laterId,
     });
     expect(later.error.code).toBe("conflict");
+
+    // A turnId that started a thread in one project is not a start in another.
+    const other = await alice.client.req("POST", "/api/projects", {
+      repo: OTHER_REPO,
+    });
+    expect(other.status).toBe(201);
+    const elsewhere = await call("start_thread", {
+      projectId: other.body.project.id,
+      text: "C",
+      turnId: startId,
+    });
+    expect(elsewhere.error.code).toBe("conflict");
+
+    // After a delete of the thread, a retry does not return it.
+    const deleted = await alice.client.req(
+      "DELETE",
+      `/api/threads/${started.thread.id}`,
+    );
+    expect(deleted.status).toBe(204);
+    const retry = await call("start_thread", {
+      projectId,
+      text: "C",
+      turnId: startId,
+    });
+    expect(retry.error.code).toBe("conflict");
   });
 
   test("on another user's project, the same error as POST /api/threads", async () => {
@@ -480,7 +526,9 @@ describe("send_message", () => {
 
 describe("cancel_turn", () => {
   test("cancels a queued turn at once and stops a running one; an ended turn gets turn-ended", async () => {
-    const { alice, bob, shared } = await fixture({ autoComplete: false });
+    const { alice, bob, shared, host } = await fixture({
+      autoComplete: false,
+    });
     const asAlice = await mcp(alice);
     const running = crypto.randomUUID();
     const queued = crypto.randomUUID();
@@ -505,11 +553,25 @@ describe("cancel_turn", () => {
       turnId: queued,
     });
     expect([now.turn.id, now.turn.status]).toEqual([queued, "cancelled"]);
-    const stop = await asBob.call("cancel_turn", {
-      threadId: shared,
-      turnId: running,
-    });
-    expect(stop.error).toBeUndefined();
+    // The runner holds each turn.stop, so the turn still runs at the
+    // repeat cancel. Only the first cancel writes a row.
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const runner = host.runnerFor(huskId as string) as unknown as {
+      receive: (message: { type: string }) => void;
+    };
+    const receive = runner.receive.bind(runner);
+    const held: { type: string }[] = [];
+    runner.receive = (message) =>
+      message.type === "turn.stop" ? held.push(message) : receive(message);
+    for (let i = 0; i < 2; i++) {
+      const stop = await asBob.call("cancel_turn", {
+        threadId: shared,
+        turnId: running,
+      });
+      expect([stop.turn?.id, stop.turn?.status]).toEqual([running, "running"]);
+    }
+    await until(() => held.length === 2);
+    receive(held[0] as { type: string });
     await until(async () =>
       (await turnsOf(alice, shared)).every((t) => t.status === "cancelled"),
     );

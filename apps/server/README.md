@@ -52,14 +52,105 @@ A tool that returns a list uses `fitPage`, so that a page holds as many items as
 The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the same functions as their routes in `routes/threads.ts`, so a turn from a tool is billed to the token's user and gets that user's cap.
 [API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
 
-To add the endpoint to Claude Code, make a token with `POST /api/me/mcp-tokens` (the Account page, #510), then run:
+To add the endpoint to Claude Code, follow [Use from Claude Code](#use-from-claude-code).
 
-```sh
-claude mcp add --transport http holographic-donkey https://hd.example.lan/mcp \
-  --header "Authorization: Bearer <token>"
-```
+## Use from Claude Code
 
-Use your `WEB_ORIGIN` in place of `https://hd.example.lan`.
+These steps add `/mcp` to Claude Code on a LAN machine, such as the HD orchestrator on chocolate (#514).
+The examples use chocolate's web host, `hd-chocolate.local`; use the host of your `WEB_ORIGIN` in its place.
+Claude Code 2.1.353 or newer is necessary.
+
+The HD orchestrator runs as a separate Claude Code session (#514):
+
+- It has its own config directory (`CLAUDE_CONFIG_DIR`), with its own user settings, user MCP servers, login, and history.
+  Project files in the working directory, such as `.claude/settings.json`, `.mcp.json`, and `CLAUDE.md`, still load.
+- Do not give this session sudo or hd-agent (chocolate's root helper).
+  Run the setup steps below in your own shell; only step 2 uses sudo.
+- It uses its own small fine-grained GitHub token in `GH_TOKEN`, not the admin login of `gh auth login`.
+- Its MCP token belongs to cece's own account, as a `send` token named for chocolate (#514, Q1 A), so each turn runs on cece's subscription.
+
+1. Make a token on the Account page, under MCP tokens.
+   Give it a name such as `chocolate`, the `send` scope, and an expiry.
+   Copy the value: the page shows it one time.
+2. Make the session's config directory, and trust Caddy's root certificate for Claude Code.
+   `NODE_EXTRA_CA_CERTS` adds the certificate for Claude Code only.
+   On chocolate, the root certificate is `/var/lib/holographic-donkey/caddy-root.crt`.
+   Only root can read that directory, so copy the certificate to your own config directory first.
+   On another machine, copy it from chocolate to `~/.config/hd/caddy-root.crt`.
+
+   ```sh
+   mkdir -p ~/.config/hd && sudo install -m 0644 /var/lib/holographic-donkey/caddy-root.crt ~/.config/hd/caddy-root.crt
+   export CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator
+   export NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt
+   mkdir -m 700 -p "$CLAUDE_CONFIG_DIR"
+   chmod 700 "$CLAUDE_CONFIG_DIR"
+   ```
+
+   `mkdir -m` sets the mode only of a new directory, so `chmod` also fixes an existing one.
+
+3. Log the session in to Claude Code, with its own config directory.
+   Without `CLAUDE_CONFIG_DIR`, the login goes to your own `~/.claude`.
+
+   ```sh
+   export CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator
+   claude auth login
+   claude auth status
+   ```
+
+   `claude auth status` must show `"loggedIn": true` and `"configDirectory"` with `.claude-hd-orchestrator`.
+4. Add the server.
+   Set `CLAUDE_CONFIG_DIR` again first, also in a new shell, so that the token goes to the session's own `.claude.json` and never to your own `~/.claude.json`.
+   `read -rs` reads the token at a hidden prompt, so it stays out of the shell history.
+   Paste the token, then press Enter.
+
+   ```sh
+   export CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator
+   export NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt
+   read -rs HD_MCP_TOKEN
+   claude mcp add --scope user --transport http hd https://hd-chocolate.local/mcp \
+     --header "Authorization: Bearer $HD_MCP_TOKEN"
+   unset HD_MCP_TOKEN
+   ```
+
+5. Check it. `claude mcp list` needs no model and no login.
+
+   ```sh
+   claude mcp list
+   ```
+
+   `hd: https://hd-chocolate.local/mcp (HTTP) - ✔ Connected` means that it works.
+   `HTTP 401` with `"code":"unauthenticated"` means that the token is wrong, expired, or revoked.
+   `UNABLE_TO_VERIFY_LEAF_SIGNATURE` or a similar certificate error means that `NODE_EXTRA_CA_CERTS` is not set or names the wrong file.
+6. Keep the config file private.
+   `$CLAUDE_CONFIG_DIR/.claude.json` holds the token value.
+   Claude Code makes it with mode 600; keep it that way, and keep it out of backups that other people read.
+
+   ```sh
+   chmod 600 "$CLAUDE_CONFIG_DIR/.claude.json"
+   ```
+
+7. Give the session its own GitHub token.
+   Make a fine-grained personal access token for this repo only, with only the permissions that the orchestrator uses.
+   Write it to a private file without the shell history:
+
+   ```sh
+   install -d -m 700 ~/.config/hd-orchestrator
+   read -rs GH_TOKEN && (umask 077; printf '%s' "$GH_TOKEN" > ~/.config/hd-orchestrator/gh-token)
+   unset GH_TOKEN
+   ```
+
+8. Start the session with the same settings each time:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator \
+     NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt \
+     GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
+     claude
+   ```
+
+To revoke a token, select Revoke next to it on the Account page.
+The next request with it gets `HTTP 401`.
+Then remove it from Claude Code with `CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator claude mcp remove --scope user hd`, and add a new token with step 4.
 
 ## Settings
 
@@ -240,3 +331,19 @@ Test users share one password hash, made once for each run with the production A
 Only the login tests that must fail many logins have a longer timeout.
 `test-imports.test.ts` fails if a file outside `src/test/` imports from it.
 The opt-in test in `github.live.test.ts` runs against a real test GitHub App on a scratch repo when its `HD_TEST_GITHUB_*` variables are set.
+
+### Real Claude Code test
+
+```sh
+HD_CLAUDE_PATH=/path/to/claude bun run test:mcp-claude   # in this directory
+```
+
+`src/test/real-claude-mcp.ts` starts the server with the harness and a fake host, makes a `send` token, and adds `/mcp` to Claude Code with the steps in [Use from Claude Code](#use-from-claude-code), in a temporary `HOME` and `CLAUDE_CONFIG_DIR` (#514).
+A TLS front with a test CA plays Caddy, and Claude Code trusts the CA through `NODE_EXTRA_CA_CERTS`.
+Step 1 runs `claude mcp list` and checks `Connected`, the 401 text for a wrong token, the error without `NODE_EXTRA_CA_CERTS`, and a `${HD_MCP_TOKEN}` header.
+Step 2 runs `claude -p`, which starts a thread with `start_thread`, reads its events with `read_events` until `turn.ended`, and replies with `send_message`.
+Then the test checks in Postgres that both turns ended and have the token's user as sender.
+Step 2 needs `HD_TEST_CLAUDE_OAUTH_TOKEN`, a Claude subscription OAuth token for the client's own model calls, and prints `skipped` without it.
+Without `HD_CLAUDE_PATH`, the test prints `skipped` and exits 0.
+`HD_TEST_CLAUDE_MODEL` sets the client's model (default: `haiku`).
+CI does not run it.

@@ -3,7 +3,8 @@
   "defaultBranch": "main",
   "decider": {
     "name": "cece",
-    "github": "ceceradio"
+    "github": "ceceradio",
+    "bots": ["holographic-donkey-chocolate[bot]"]
   },
   "writingStyle": "ASD-STE100 Simplified Technical English",
   "checkCommand": "bun run check",

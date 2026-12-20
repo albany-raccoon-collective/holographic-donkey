@@ -60,7 +60,7 @@ Also decide a spec yourself if it passes every test of the auto-decide bar. If o
    - **The table is clear.** Each option not chosen has a concrete cost or risk, and no option is a matter of taste.
 4. **Small and inside scope.** One issue, no new dependency, and no new service or long-running process.
 5. **Fits earlier decisions.** It follows the plan, an earlier user decision, or an investigator's measured result.
-6. **From the user or Amp.** Outside issues always go to the user.
+6. **From the user or Amp.** Outside issues always go to the user. A bot account counts as the user only if the user said so; CONTRIBUTING.md lists those accounts.
 
 Specs for CI workflow files or deploy code can pass the bar, because the user still reviews those pull requests before the merge. For an auto-decision, still write the brief artifact with the options, and set `Status` to `Decided: <option> (orchestrator)`. Post `## Decided (orchestrator, <YYYY-MM-DD>)` on the issue with the choice and one line for each bar test, and remove `needs-spec`. In your next reply, list each auto-decision in one line with its brief link. If the user reverses one, change the spec before the merge.
 

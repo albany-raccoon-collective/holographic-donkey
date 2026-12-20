@@ -430,6 +430,8 @@ const errorTexts: Record<string, string> = {
   "invalid-value": `A value must have 1 to ${ENV_VALUE_MAX_BYTES.toLocaleString("en-US")} bytes and no NUL character.`,
   "too-many-secrets": "This scope has 100 secrets. Delete one first.",
   "turn-ended": "This turn already ended.",
+  "sender-at-cap":
+    "The sender of this message has the maximum number of running turns, so it cannot start now.",
   "turn-active":
     "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
   "not-blocked":

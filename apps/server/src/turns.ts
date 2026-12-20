@@ -364,31 +364,59 @@ export class Turns {
   }
 
   /**
-   * Send now (#474): the queued turn goes first in its thread's queue, and
-   * the thread's running turn is cancelled. The end of that turn kicks the
-   * pump. A turn that already runs is returned with no change.
+   * Send now (#474): the queued turn goes first in its thread's queue. The
+   * thread's running turn is cancelled only if it is `runningTurnId`, the
+   * turn the member saw run. A turn that already runs is returned with no
+   * change. If the turn's sender is at the cap, nothing changes.
    */
-  async sendNow(threadId: string, turnId: string) {
-    // Before the stop, so the pump that the end of the running turn starts
-    // sees the new order.
-    const moved = await this.deps.db.query(
-      `UPDATE turns SET sent_now_at = clock_timestamp()
-       WHERE id = $1 AND thread_id = $2 AND status = 'queued' RETURNING id`,
+  async sendNow(
+    threadId: string,
+    turnId: string,
+    runningTurnId: string | null,
+  ) {
+    const row = await one(
+      this.deps.db,
+      "SELECT status, sender_user_id FROM turns WHERE id = $1 AND thread_id = $2",
       [turnId, threadId],
     );
-    if (moved.length === 1) {
-      const running = await one(
-        this.deps.db,
-        "SELECT id, husk_id FROM turns WHERE thread_id = $1 AND status = 'running'",
-        [threadId],
+    if (!row) throw notFound();
+    if (row.status === "queued") {
+      const running = runningTurnId
+        ? await one(
+            this.deps.db,
+            `SELECT id, husk_id, sender_user_id FROM turns
+             WHERE id = $1 AND thread_id = $2 AND status = 'running'`,
+            [runningTurnId, threadId],
+          )
+        : undefined;
+      // The cancel of the sender's own running turn gives a slot back.
+      const sender = row.sender_user_id as string;
+      const freed = running?.sender_user_id === sender ? 1 : 0;
+      if (await this.caps.full(sender, freed)) {
+        throw new HttpError(
+          "sender-at-cap",
+          "The sender of this message has the maximum number of running turns, so it cannot start now.",
+        );
+      }
+      // Before the stop, so the pump that the end of the running turn starts
+      // sees the new order. The database clock, not deps.now(): a frozen test
+      // clock would give two presses the same time, and the newest press wins.
+      const moved = await this.deps.db.query(
+        `UPDATE turns SET sent_now_at = clock_timestamp()
+         WHERE id = $1 AND status = 'queued' RETURNING id`,
+        [turnId],
       );
-      if (running) {
+      if (moved.length === 1 && running) {
         await this.stop(
           threadId,
           running.husk_id as string,
           running.id as string,
           { status: "cancelled" },
         );
+      } else if (moved.length === 1) {
+        // No stop, so no end of a turn kicks the pump. If no turn runs, the
+        // first turn in the old order can wait on cap, room, or template.
+        this.kick(threadId);
       }
     }
     const [turn] = await turnViews(
@@ -397,7 +425,7 @@ export class Turns {
       [turnId, threadId],
     );
     if (!turn) throw notFound();
-    if (moved.length === 0 && turn.status !== "running") {
+    if (turn.status !== "queued" && turn.status !== "running") {
       throw new HttpError("turn-ended", "This turn has already ended.");
     }
     return turn;

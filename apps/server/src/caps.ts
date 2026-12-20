@@ -57,6 +57,12 @@ export class SenderCaps {
     });
   }
 
+  /** True if the sender has no free slot, after `freed` of their slots come free. */
+  async full(sender: string, freed: number): Promise<boolean> {
+    const { cap, used } = await this.use(sender);
+    return used - freed >= cap;
+  }
+
   /** Gives back a slot from take() or takeForStart(). */
   release(sender: string): void {
     const left = (this.starting.get(sender) ?? 1) - 1;

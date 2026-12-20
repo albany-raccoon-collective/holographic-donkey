@@ -456,7 +456,7 @@ export function ThreadView({
                     disabled={action.busy}
                     title="Cancel the running turn and send this message next"
                     onClick={() =>
-                      action.run(() => sendNow(thread.id, turn.id))
+                      action.run(() => sendNow(thread.id, turn.id, active.id))
                     }
                   >
                     Send now
@@ -714,10 +714,15 @@ async function cancel(threadId: string, turnId: string) {
   );
 }
 
-/** Cancels the running turn and starts this queued turn next (#474). */
-async function sendNow(threadId: string, turnId: string) {
+/** Cancels the running turn the page shows and starts this queued turn next (#474). */
+async function sendNow(
+  threadId: string,
+  turnId: string,
+  runningTurnId: string,
+) {
   await api.post(
     `/api/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/send-now`,
+    { runningTurnId },
   );
 }
 

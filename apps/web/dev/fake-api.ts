@@ -2439,9 +2439,15 @@ export function createFakeApi({
       const running = thread.activeTurnId
         ? turns.get(thread.activeTurnId)
         : undefined;
-      // As cancel does: the running turn ends when the runner confirms.
-      if (running?.status === "running") {
+      // Only the running turn the browser saw. As cancel does, it ends when
+      // the runner confirms.
+      if (
+        running?.status === "running" &&
+        running.id === str(c.body, "runningTurnId")
+      ) {
         setTimeout(() => finish(thread, running, { status: "cancelled" }), 300);
+      } else {
+        pump(thread);
       }
     } else if (turn.status !== "running") {
       return fail(409, "turn-ended", "Turn ended.");

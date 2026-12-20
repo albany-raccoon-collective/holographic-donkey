@@ -492,7 +492,10 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/turns/:turnId/send-now",
       access: ["active"],
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        const input = await body(
+          ctx,
+          z.object({ runningTurnId: z.string().nullable() }),
+        );
         const thread = await memberThread(
           s.db,
           user(ctx).id,
@@ -501,6 +504,7 @@ export function threadRoutes(s: Services): Route[] {
         const turn = await s.turns.sendNow(
           thread.id as string,
           ctx.params.turnId as string,
+          input.runningTurnId,
         );
         return json({ turn }, 202);
       },

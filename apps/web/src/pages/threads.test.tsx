@@ -1110,7 +1110,9 @@ describe("send now", () => {
     net.answer(sendNowPath(queued.id), { status: 202, body: { turn: queued } });
     await step(() => button(page, "Send now").click());
     await settle();
-    expect(net.sent(sendNowPath(queued.id))).toHaveLength(1);
+    expect(net.sent(sendNowPath(queued.id))).toEqual([
+      expect.objectContaining({ body: { runningTurnId: running.id } }),
+    ]);
   });
 
   test("shows no Send now without a running turn, or on a wait for cap, room, or template", async () => {

@@ -113,7 +113,17 @@ export type Thread = {
   creatorUserId: string;
   members: User[];
   husk: Husk | null;
+  /** The running turn. */
   activeTurnId: string | null;
+  /** True if a turn is queued (#460). */
+  turnQueued: boolean;
+  /** When a member archived the thread, or null (#460). */
+  archivedAt: string | null;
+  /**
+   * Only in `GET /api/threads`, for the user who asks: no turn is queued or
+   * running, and the newest turn ended after the user last opened the thread.
+   */
+  yourTurn?: boolean;
   /**
    * Set while a failed restore blocks the thread (#132). `message` is the
    * host's error, at most 500 characters. Start fresh clears it.
@@ -420,6 +430,8 @@ const errorTexts: Record<string, string> = {
   "invalid-value": `A value must have 1 to ${ENV_VALUE_MAX_BYTES.toLocaleString("en-US")} bytes and no NUL character.`,
   "too-many-secrets": "This scope has 100 secrets. Delete one first.",
   "turn-ended": "This turn already ended.",
+  "turn-active":
+    "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
   "not-blocked":
     "This thread has no failed restore now, so there is nothing to start fresh from.",
   "backup-delete-failed":

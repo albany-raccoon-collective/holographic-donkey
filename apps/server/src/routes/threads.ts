@@ -72,6 +72,11 @@ export async function threadView(
     "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running' LIMIT 1",
     [threadId],
   );
+  const queued = await one(
+    db,
+    "SELECT 1 FROM turns WHERE thread_id = $1 AND status = 'queued' LIMIT 1",
+    [threadId],
+  );
   // The last 50 notices, oldest first.
   const notices = (
     await db.query(
@@ -96,6 +101,10 @@ export async function threadView(
         }
       : null,
     activeTurnId: active?.id ?? null,
+    turnQueued: queued !== undefined,
+    archivedAt: row.archived_at
+      ? new Date(row.archived_at as string).toISOString()
+      : null,
     restoreFailed: row.restore_failed_at
       ? {
           message: row.restore_failed_message as string,
@@ -154,14 +163,24 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads",
       access: ["active"],
       handler: async (ctx) => {
-        const rows = await s.db.query<{ id: string }>(
-          `SELECT t.id FROM threads t JOIN thread_members m ON m.thread_id = t.id
+        // "Your turn" for this user (#460): no turn is queued or running, and
+        // the newest turn ended after the user last opened the thread page.
+        const rows = await s.db.query<{ id: string; your_turn: boolean }>(
+          `SELECT t.id, coalesce(
+             NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
+                         AND q.status IN ('queued', 'running'))
+             AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
+                 > coalesce(m.last_seen_at, '-infinity'),
+             false) AS your_turn
+           FROM threads t JOIN thread_members m ON m.thread_id = t.id
            WHERE m.user_id = $1 AND t.deleted_at IS NULL
            ORDER BY t.created_at DESC, t.id`,
           [user(ctx).id],
         );
         const threads = [];
-        for (const row of rows) threads.push(await view(row.id));
+        for (const row of rows) {
+          threads.push({ ...(await view(row.id)), yourTurn: row.your_turn });
+        }
         return json({ threads });
       },
     },
@@ -246,6 +265,86 @@ export function threadRoutes(s: Services): Route[] {
         ]);
         await s.turns.deleteThread(thread.id as string);
         s.events.closeThread(thread.id as string, 4404);
+        return noContent();
+      },
+    },
+    {
+      // Any member archives the thread for all members (#460). The thread's
+      // row lock orders this with a new message, which unarchives it, so an
+      // archive never lands on a thread with a queued turn.
+      method: "POST",
+      pattern: "/api/threads/:id/archive",
+      access: ["active"],
+      handler: async (ctx) => {
+        await body(ctx, z.object({}));
+        const thread = await memberThread(
+          s.db,
+          user(ctx).id,
+          ctx.params.id as string,
+        );
+        const id = thread.id as string;
+        const archived = await s.db.transaction(async (tx) => {
+          await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
+            id,
+          ]);
+          const busy = await tx.query(
+            "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
+            [id],
+          );
+          if (busy.length > 0) return false;
+          await tx.query(
+            "UPDATE threads SET archived_at = coalesce(archived_at, $2) WHERE id = $1",
+            [id, s.now()],
+          );
+          return true;
+        });
+        if (!archived) {
+          throw new HttpError(
+            "turn-active",
+            "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
+          );
+        }
+        // The pause runs in the background: a slow host does not hold the reply.
+        void s.turns.husks
+          .pause(id)
+          .catch((error) =>
+            s.log.error("archive pause failed", { threadId: id, error }),
+          );
+        return json({ thread: await changed(id) });
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/api/threads/:id/unarchive",
+      access: ["active"],
+      handler: async (ctx) => {
+        await body(ctx, z.object({}));
+        const thread = await memberThread(
+          s.db,
+          user(ctx).id,
+          ctx.params.id as string,
+        );
+        await s.db.query(
+          "UPDATE threads SET archived_at = NULL WHERE id = $1",
+          [thread.id],
+        );
+        return json({ thread: await changed(thread.id as string) });
+      },
+    },
+    {
+      // The thread page calls this when it opens. It changes "Your turn"
+      // for this user only (#460).
+      method: "POST",
+      pattern: "/api/threads/:id/seen",
+      access: ["active"],
+      handler: async (ctx) => {
+        await body(ctx, z.object({}));
+        const me = user(ctx);
+        const thread = await memberThread(s.db, me.id, ctx.params.id as string);
+        await s.db.query(
+          "UPDATE thread_members SET last_seen_at = $3 WHERE thread_id = $1 AND user_id = $2",
+          [thread.id, me.id, s.now()],
+        );
         return noContent();
       },
     },

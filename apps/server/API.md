@@ -53,7 +53,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active` |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 500 | `internal` |
@@ -101,7 +101,9 @@ type Thread = {
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
     restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns; null: no earlier husk of the thread ran a turn
   } | null;
-  activeTurnId: string | null;
+  activeTurnId: string | null; // the running turn
+  turnQueued: boolean; // true if a turn is queued; the sidebar shows the thread under "Active" while activeTurnId is set or this is true (#460)
+  archivedAt: string | null; // when a member archived the thread; null if it is not archived (#460)
   restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
   notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111), "turn-events-dropped" (#305), "old-runner-effort" (#331), or null
   createdAt: string; updatedAt: string;
@@ -284,11 +286,14 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/threads` | | `{ threads: Thread[] }` | Threads the user is a member of, newest first. |
+| `GET /api/threads` | | `{ threads: (Thread & { yourTurn: boolean })[] }` | Threads the user is a member of, newest first. `yourTurn` is for this user only: it is true if no turn is queued or running and the newest turn ended after the user last called `seen` (#460). |
 | `POST /api/threads` | `{ projectId, title? }` | 201 `{ thread }` | The user must own the project. The husk starts with the first message. |
 | `GET /api/threads/:id` | | `{ thread }` | |
 | `PATCH /api/threads/:id` | `{ title }` | `{ thread }` | Creator only. |
 | `DELETE /api/threads/:id` | | 204 | Creator only. Deletes the husk and fails any running turn. |
+| `POST /api/threads/:id/seen` | `{}` | 204 | Any member. The thread page calls it when it opens. It records the time for this user only, so it clears `yourTurn` for this user and for no other member. |
+| `POST /api/threads/:id/archive` | `{}` | `{ thread }` | Any member. Sets `archivedAt` for all members and pauses the running husk at once. 409 `turn-active` if a turn is queued or running, so an archive never stops a turn. A new message clears `archivedAt`, and the husk wakes as for any message. |
+| `POST /api/threads/:id/unarchive` | `{}` | `{ thread }` | Any member. Clears `archivedAt` for all members. The husk stays paused until the next message. |
 | `POST /api/threads/:id/members` | `{ username }` | 201 `{ thread }` | Creator only. 404 `user-not-found`. |
 | `DELETE /api/threads/:id/members/:userId` | | 204 | Creator, or the member themselves. The creator cannot be removed. |
 | `GET /api/threads/:id/turns` | | `{ turns: Turn[] }` | Oldest first. |
@@ -331,7 +336,7 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | --- | --- | --- |
 | `agent-event` | `seq`, `event` | `event` is an `AgentEvent` (`turn.started`, `turn.event`, or `turn.ended`) from `packages/protocol`, unchanged. Each turn has at most one `turn.ended`. |
 | `turn` | `turn` | A turn is queued, starts, ends, or gets usage. |
-| `thread` | `thread` | The husk state, members, title, active turn, `restoreFailed`, or notices changed. |
+| `thread` | `thread` | The husk state, members, title, active or queued turn, archive state, `restoreFailed`, or notices changed. |
 | `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk stops, is deleted, or fails (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.

@@ -123,6 +123,10 @@ type FakeThread = {
   memberIds: string[];
   husk: FakeHusk | null;
   activeTurnId: string | null;
+  /** When a member archived the thread (#460). Absent means not archived. */
+  archivedAt?: string | null;
+  /** When each member last opened the thread page (#460). */
+  seenAt?: Record<string, string>;
   createdAt: string;
   updatedAt: string;
   events: { seq: number; event: AgentEvent }[];
@@ -636,11 +640,18 @@ export function createFakeApi({
     { state: "paused", lastUsedAt: Date.now() - 40 * MIN, restored: null },
     { services: servicesView(servicesReportExamples.everyState) },
   );
-  seedThread("thread-4", "Try a Bun upgrade", 5 * DAY, {
-    state: "stopped",
-    lastUsedAt: Date.now() - 5 * DAY - 2 * 60 * MIN,
-    restored: null,
-  });
+  // An archived thread (#460).
+  seedThread(
+    "thread-4",
+    "Try a Bun upgrade",
+    5 * DAY,
+    {
+      state: "stopped",
+      lastUsedAt: Date.now() - 5 * DAY - 2 * 60 * MIN,
+      restored: null,
+    },
+    { archivedAt: iso(Date.now() - 4 * DAY) },
+  );
   // A new husk that could not restore the old one, after two turns ran.
   seedThread(
     "thread-5",
@@ -807,6 +818,20 @@ export function createFakeApi({
     if (!user) throw new Error(`no user ${id}`);
     return user;
   };
+  const threadTurns = (t: FakeThread) =>
+    [...turns.values()].filter((turn) => turn.threadId === t.id);
+  /** As the server's rule (#460): idle, and the newest end is after the visit. */
+  const yourTurn = (t: FakeThread, userId: string) => {
+    const all = threadTurns(t);
+    if (all.some((x) => x.status === "queued" || x.status === "running"))
+      return false;
+    const ended =
+      all
+        .map((x) => x.endedAt ?? "")
+        .sort()
+        .at(-1) ?? "";
+    return ended !== "" && ended > (t.seenAt?.[userId] ?? "");
+  };
   const threadView = (t: FakeThread) => ({
     id: t.id,
     projectId: t.projectId,
@@ -828,6 +853,8 @@ export function createFakeApi({
       restored: t.husk.restored,
     },
     activeTurnId: t.activeTurnId,
+    turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),
+    archivedAt: t.archivedAt ?? null,
     restoreFailed: t.restoreFailed ?? null,
     notices: (t.notices ?? [])
       .slice(-50)
@@ -2138,7 +2165,10 @@ export function createFakeApi({
       threads: [...threads.values()]
         .filter((t) => t.memberIds.includes(c.me().user.id))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        .map(threadView),
+        .map((t) => ({
+          ...threadView(t),
+          yourTurn: yourTurn(t, c.me().user.id),
+        })),
     }),
   );
   route("POST", "/api/threads", active, (c) => {
@@ -2350,6 +2380,9 @@ export function createFakeApi({
       usage: noUsage(),
     };
     turns.set(turnId, turn);
+    // A new message unarchives the thread (#460).
+    thread.archivedAt = null;
+    broadcast(thread, { type: "thread", thread: threadView(thread) });
     // A blocked thread fails each new turn at once and starts no husk.
     if (thread.restoreFailed) {
       broadcast(thread, { type: "turn", turn });
@@ -2390,6 +2423,38 @@ export function createFakeApi({
       return fail(409, "turn-ended", "Turn ended.");
     }
     return json(202, { turn });
+  });
+  route("POST", "/api/threads/:id/seen", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    thread.seenAt = { ...thread.seenAt, [c.me().user.id]: iso() };
+    return json(204, null);
+  });
+  route("POST", "/api/threads/:id/archive", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (
+      threadTurns(thread).some(
+        (t) => t.status === "queued" || t.status === "running",
+      )
+    ) {
+      return fail(
+        409,
+        "turn-active",
+        "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
+      );
+    }
+    thread.archivedAt ??= iso();
+    if (thread.husk?.state === "running") thread.husk.state = "paused";
+    broadcast(thread, { type: "thread", thread: threadView(thread) });
+    return json(200, { thread: threadView(thread) });
+  });
+  route("POST", "/api/threads/:id/unarchive", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    thread.archivedAt = null;
+    broadcast(thread, { type: "thread", thread: threadView(thread) });
+    return json(200, { thread: threadView(thread) });
   });
   route("POST", "/api/threads/:id/start-fresh", active, (c) => {
     const thread = memberThread(c, c.params[0]);

@@ -174,6 +174,14 @@ export function ThreadPage({
       ]),
     [threadId],
   );
+  // Opening the page clears "Your turn" for this user only (#460). The
+  // sidebar loads again once the server has the time.
+  useEffect(() => {
+    api
+      .post(`/api/threads/${encodeURIComponent(threadId)}/seen`, {})
+      .then(() => onChanged?.())
+      .catch(() => {});
+  }, [threadId, onChanged]);
   if (loaded.error) return <ErrorText error={loaded.error} />;
   if (!loaded.data) return <p className="muted">Loading…</p>;
   // The stream opens only once the thread loaded, so a thread the user cannot
@@ -204,6 +212,7 @@ export function ThreadView({
 }) {
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
+  const archive = useAction();
   const [terminalShown, setTerminalShown] = useState(false);
   const { following, jumpToLatest, scrollRef } = useFollowLatest(terminalShown);
   const [deleteShown, setDeleteShown] = useState(false);
@@ -255,6 +264,8 @@ export function ThreadView({
   const sidebarKey = JSON.stringify([
     thread.title,
     thread.activeTurnId,
+    thread.turnQueued,
+    thread.archivedAt,
     thread.husk?.state,
   ]);
   const shownKey = useRef(sidebarKey);
@@ -310,7 +321,30 @@ export function ThreadView({
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
           <HuskNote husk={husk} preparing={preparing} />
+          {thread.archivedAt && (
+            <p className="husk-note muted small">
+              This thread is archived for all members. A new message unarchives
+              it.
+            </p>
+          )}
+          <ErrorText error={archive.error} />
         </div>
+        <button
+          type="button"
+          className="small"
+          disabled={archive.busy}
+          onClick={() =>
+            archive.run(async () => {
+              await api.post(
+                `/api/threads/${encodeURIComponent(thread.id)}/${thread.archivedAt ? "unarchive" : "archive"}`,
+                {},
+              );
+              await reload();
+            })
+          }
+        >
+          {thread.archivedAt ? "Unarchive" : "Archive"}
+        </button>
         {thread.creatorUserId === me.id && (
           <button
             type="button"

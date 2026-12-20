@@ -39,10 +39,21 @@ export function Shell({
 
   const all = threads.data?.threads ?? [];
   // The server sends the newest thread first, and each group keeps that order.
+  // Each thread is in one group: Archived first, then Active, then Your turn.
+  const group = (t: Thread) =>
+    t.archivedAt
+      ? "Archived"
+      : t.activeTurnId || t.turnQueued
+        ? "Active"
+        : t.yourTurn
+          ? "Your turn"
+          : "Inactive";
   const groups: [string, Thread[]][] = [
-    ["Active", all.filter((t) => t.activeTurnId)],
-    ["Inactive", all.filter((t) => !t.activeTurnId)],
-  ];
+    "Your turn",
+    "Active",
+    "Inactive",
+    "Archived",
+  ].map((name) => [name, all.filter((t) => group(t) === name)]);
   const links: [string, string][] = [
     ["/settings/account", "Account"],
     ["/settings/security", "Security"],

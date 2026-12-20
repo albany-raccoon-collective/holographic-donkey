@@ -125,6 +125,8 @@ describe("sidebar", () => {
       members: [alice],
       husk: null,
       activeTurnId: "turn-1",
+      turnQueued: false,
+      archivedAt: null,
       restoreFailed: null,
       notices: [],
       createdAt: "2026-12-10T00:00:00Z",
@@ -159,5 +161,54 @@ describe("sidebar", () => {
     await settle();
     expect(net.sent("GET /api/threads")).toHaveLength(2);
     expect(group()).toBe("Inactive");
+  });
+
+  test("opening a thread marks it seen, then loads the threads again (#460)", async () => {
+    const t: Thread = {
+      id: "thread-1",
+      projectId: "proj-1",
+      repo: "owner/repo",
+      title: "Fix the cache",
+      creatorUserId: alice.id,
+      members: [alice],
+      husk: null,
+      activeTurnId: null,
+      turnQueued: false,
+      archivedAt: null,
+      restoreFailed: null,
+      notices: [],
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    };
+    history.replaceState(null, "", "/threads/thread-1");
+    net.answer("GET /api/session", {
+      status: 200,
+      body: { user: alice, stage: "active", csrfToken: "t" },
+    });
+    net.answer("GET /api/threads", {
+      status: 200,
+      body: { threads: [{ ...t, yourTurn: true }] },
+    });
+    net.answer("POST /api/threads/thread-1/seen", { status: 204 });
+    net.answer("GET /api/threads", {
+      status: 200,
+      body: { threads: [{ ...t, yourTurn: false }] },
+    });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: t },
+    });
+    net.answer("GET /api/threads/thread-1/turns", {
+      status: 200,
+      body: { turns: [] },
+    });
+    const page = await render(<App />);
+    await settle();
+    await settle();
+    expect(net.sent("POST /api/threads/thread-1/seen")).toHaveLength(1);
+    expect(net.sent("GET /api/threads")).toHaveLength(2);
+    expect(
+      page.querySelector("[aria-label=Threads] section h2")?.textContent,
+    ).toBe("Inactive");
   });
 });

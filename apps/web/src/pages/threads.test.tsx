@@ -62,6 +62,8 @@ function thread(change: Partial<Thread> = {}): Thread {
       restored: null,
     },
     activeTurnId: null,
+    turnQueued: false,
+    archivedAt: null,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",
@@ -1138,6 +1140,62 @@ describe("delete", () => {
       "The host is offline.",
     );
     expect(location.pathname).toBe("/threads/thread-1");
+  });
+});
+
+describe("archive (#460)", () => {
+  test("Archive posts archive, and the button says Unarchive once the thread is archived", async () => {
+    const { page, socket } = await openThread(thread());
+    const archived = thread({ archivedAt: "2026-12-11T00:00:00Z" });
+    net.answer("POST /api/threads/thread-1/archive", {
+      status: 200,
+      body: { thread: archived },
+    });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: archived },
+    });
+    await step(() => button(page, "Archive").click());
+    await settle();
+    expect(net.sent("POST /api/threads/thread-1/archive")).toHaveLength(1);
+    expect(page.textContent).toContain("This thread is archived");
+    expect(button(page, "Unarchive")).toBeTruthy();
+
+    // A new message unarchives it, and the stream says so.
+    await step(() => socket.send({ type: "thread", thread: thread() }));
+    expect(page.textContent).not.toContain("This thread is archived");
+    expect(button(page, "Archive")).toBeTruthy();
+  });
+
+  test("Unarchive posts unarchive", async () => {
+    const { page } = await openThread(
+      thread({ archivedAt: "2026-12-11T00:00:00Z" }),
+    );
+    net.answer("POST /api/threads/thread-1/unarchive", {
+      status: 200,
+      body: { thread: thread() },
+    });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread() },
+    });
+    await step(() => button(page, "Unarchive").click());
+    await settle();
+    expect(net.sent("POST /api/threads/thread-1/unarchive")).toHaveLength(1);
+    expect(button(page, "Archive")).toBeTruthy();
+  });
+
+  test("a refused archive shows why", async () => {
+    const { page } = await openThread(thread({ turnQueued: true }));
+    net.answer("POST /api/threads/thread-1/archive", {
+      status: 409,
+      body: { error: { code: "turn-active", message: "x" } },
+    });
+    await step(() => button(page, "Archive").click());
+    await settle();
+    expect(page.textContent).toContain(
+      "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
+    );
   });
 });
 

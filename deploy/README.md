@@ -38,10 +38,12 @@ Incus counts stopped VMs in the limits of a project, so the limits plan for thes
 | Each running husk | 2 | 4 GiB | 1 | 20 GiB |
 | Each stopped husk, shrunk | 1 | 256 MiB | 1 | 20 GiB |
 | Each paused husk (`--paused-husks`, default 0) | 2 | 4 GiB | 1 | 20 GiB |
+| Each running nested husk (`--nested-husks`, default 0), in place of a running husk | 4 | 8 GiB | 1 | 30 GiB |
 | One template build | 2 | 4 GiB | 1 | 10 GiB |
 
 The default limits fit as many running husks as the free memory of the machine holds, with one template build, and as many stopped husks as running husks.
 Each paused husk takes 1 GiB of real memory from the running husks; see [Paused husks](#paused-husks).
+Each nested husk takes 8 GiB of real memory; see [Nested husks](#nested-husks).
 `install` stops if the limits do not fit `husk-base`, the project templates, the running husks (one if the count is not known), the paused husks, and one template build.
 On a new run, `install` keeps the limits and the project count of the earlier run.
 A flag changes them, and `install` says what changed.
@@ -200,6 +202,20 @@ The planned running count goes to `/etc/holographic-donkey/host-agent.env` in `h
 If the count is not known, as for an install from before this setting with `--husk-*` limits, the line stays as it is, and a missing line means no count.
 The host agent reads it ([#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408)) and allows this many awake husks, and one more while no template build runs; see [apps/host-agent/README.md](../apps/host-agent/README.md#running-count).
 A host that adds paused husks later must run `hd-setup` again with `--running-husks` and all four `--husk-*` limits.
+
+### Nested husks
+
+A project with nested Incus on gets a husk of 4 CPU, 8 GiB, and 30 GiB disk, not 2 CPU, 4 GiB, and 20 GiB ([#422](https://github.com/albany-raccoon-collective/holographic-donkey/issues/422)).
+Give `install` or `add-host` the flag `--nested-husks <n>` to plan `<n>` of the running husks at this size.
+The default is 0, and a new run keeps the count of the earlier run.
+With 0, the plan is the same as without the flag.
+
+- The nested husks are a part of the running husks, so `HD_RUNNING_HUSKS` stays the total running count, and the host agent counts each nested husk as one ([#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408)).
+- Each nested husk adds 2 CPU, 4 GiB, and 10 GiB to the limits of `husks`, more than a plain running husk.
+- Each nested husk takes 8 GiB of real memory, so the default plan has fewer running husks, and at least `<n>`.
+- If `<n>` is more than the running count, `install` stops and changes nothing.
+- With the `--husk-*` limits, `install` needs `--running-husks`, because it cannot find the count from the limits.
+- The stopped husks stay planned at the plain size.
 
 ## Auto-update
 

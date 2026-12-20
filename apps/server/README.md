@@ -10,7 +10,7 @@ The browser API is in [API.md](API.md).
 
 | Listener | Setting | Serves | Who reaches it |
 | --- | --- | --- | --- |
-| Web | `WEB_LISTEN` (default `127.0.0.1:3000`) | The web UI and `/api/*` | Browsers, through Caddy |
+| Web | `WEB_LISTEN` (default `127.0.0.1:3000`) | The web UI, `/api/*`, and `/mcp` | Browsers and MCP clients, through Caddy |
 | Husk | `HUSK_LISTEN` (default `0.0.0.0:3001`) | `/hosts/connect` and `/model-proxy/*` | Host agents and husks |
 | Portal | `PORTAL_LISTEN` (default `127.0.0.1:3002`) | Portal pages, by `Host` | Browsers, through Caddy |
 | Internal | `INTERNAL_LISTEN` (default `127.0.0.1:3003`) | `GET /tls-ask?domain=` and `GET /portal-names` | Caddy, and the machine's mDNS service through a proxy device |
@@ -40,6 +40,23 @@ The pattern is null when the last label of `PORTAL_DOMAIN` is `invalid` (portals
 
 The model proxy from `packages/model-proxy` is mounted at `/model-proxy` on the husk listener.
 Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-proxy`.
+
+## MCP endpoint
+
+`/mcp` lets an MCP client, such as Claude Code, use the control plane as a user (#511).
+`mcp.ts` checks the `Host`, the `Origin`, and the Bearer token, then gives the request to the SDK's `createMcpHandler`.
+`mcp-tools.ts` holds the tool registry, with no HTTP code, so #370 can run the same tools for husk calls.
+To add a tool, add it to `mcpTools` with a name, a description, a Zod input object, a scope, and a handler.
+[API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
+
+To add the endpoint to Claude Code, make a token with `POST /api/me/mcp-tokens` (the Account page, #510), then run:
+
+```sh
+claude mcp add --transport http holographic-donkey https://hd.example.lan/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Use your `WEB_ORIGIN` in place of `https://hd.example.lan`.
 
 ## Settings
 

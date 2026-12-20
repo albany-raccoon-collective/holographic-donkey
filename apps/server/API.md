@@ -4,7 +4,7 @@ The HTTP and WebSocket API between the web UI (#27) and the thread server (#24).
 
 ## Rules for every request
 
-**Origin.** The web UI and the API share one origin, the `WEB_ORIGIN` setting, such as `https://hd.example.lan`. Every path in this document starts with `/api`. The server sends no CORS headers.
+**Origin.** The web UI and the API share one origin, the `WEB_ORIGIN` setting, such as `https://hd.example.lan`. Every path in this document starts with `/api`, except [`/mcp`](#mcp-endpoint). The server sends no CORS headers.
 
 **Cookies.** The server sets two cookies, both with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and no `Domain`:
 
@@ -51,7 +51,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | --- | --- |
 | 400 | `invalid-request`, `weak-password`, `invalid-name`, `reserved-name`, `invalid-value`, `invalid-port` |
 | 401 | `unauthenticated`, `invalid-credentials` |
-| 403 | `origin-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
+| 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
 | 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap` |
 | 415 | `unsupported-media-type` |
@@ -209,6 +209,44 @@ type McpToken = {
 - The audit log records `mcp-token.created` and `mcp-token.revoked`, with the token's ID, name, and scope. It never holds the value.
 - A token may go into a husk. Repo code in that husk can read the token and use it as its user.
 - The husk ACL still blocks husks from `/mcp` on the web listener (`deploy/husks-acl.yaml`). Phase 4 does not open that route (#517).
+- A later route that removes or disables a user must revoke all of that user's MCP tokens.
+
+## MCP endpoint
+
+`/mcp` on the web listener serves MCP over Streamable HTTP (#511).
+It uses the official SDK, `@modelcontextprotocol/server`, which serves the 2026-07-28 protocol and 2025-era clients, with no protocol sessions.
+It never reads the session cookie, so it needs no CSRF token.
+Each request is one `POST` with a JSON-RPC message.
+A `GET` or `DELETE` gets 405.
+
+The server checks each request in this order, before the MCP handler:
+
+1. `Host` must be the host of `WEB_ORIGIN`, without case. If not, 403 `host-mismatch`.
+2. `Origin`, if the request has one, must equal `WEB_ORIGIN`. If not, 403 `origin-mismatch`. MCP clients such as Claude Code send no `Origin`.
+3. `Authorization: Bearer <value>` must hold a live MCP token. If not, 401 `unauthenticated` with `WWW-Authenticate: Bearer`. The server never takes a token from the query string or a cookie.
+
+These three errors use the error shape of the web API.
+The request then runs as the token's user, with the token's scope.
+`/mcp` has no rate limit (cece, #511).
+
+**Tools.** `tools/list` lists only the tools of the token's scope.
+A `send` token gets the `read` tools and the `send` tools.
+
+| Tool | Scope | Arguments | Result |
+| --- | --- | --- | --- |
+| `list_projects` | `read` | none | `{ projects: Project[] }`, the same as `GET /api/projects` |
+
+**Tool errors.** A tool error is a tool result with `isError: true`, not a JSON-RPC error.
+Its `structuredContent`, and its text content as JSON, is `{ error: { code, message } }`, with the codes of the web API.
+A call to an unknown tool gets `not-found`.
+A call with a `read` token to a `send` tool gets `forbidden`, and the tool does not run.
+Wrong arguments get `invalid-request`.
+An unexpected failure gets `internal`.
+
+**OAuth.** The server has no OAuth.
+`/.well-known/oauth-*` on the web listener gets 404, so a client does not read the web UI as OAuth metadata.
+
+**Logs.** The request log names the route `/mcp` and, for `tools/call`, the tool name. It never holds the token.
 
 ## Admin
 

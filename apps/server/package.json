@@ -6,6 +6,7 @@
   "dependencies": {
     "@holographic-donkey/model-proxy": "workspace:*",
     "@holographic-donkey/protocol": "workspace:*",
+    "@modelcontextprotocol/server": "2.6.0",
     "@simplewebauthn/server": "^14.2.0",
     "otplib": "^13.6.0",
     "tldts": "^7.6.6",
@@ -13,6 +14,8 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.3"
-  }
+    "@electric-sql/pglite": "^0.6.3",
+    "@modelcontextprotocol/client": "2.6.0"
+  },
+  "version": "0.1.0"
 }

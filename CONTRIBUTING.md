@@ -8,6 +8,10 @@ Every piece of work starts from a GitHub issue, written with the [Work item temp
 
 Before writing code, whoever picks up an issue checks that its spec is complete and fills in anything missing. If a question needs a person to decide, ask it on the issue and stop until it is answered. An issue labeled `needs-spec` is not ready to build.
 
+These bot accounts count as the decider (cece) when they open an issue.
+Their list is `decider.bots` in [.agents/factory.json](.agents/factory.json).
+- `holographic-donkey-chocolate[bot]`
+
 ## Work on a branch
 
 Name the branch `<issue number>-<short-slug>`, such as `1-repo-structure`. Change only the directories the issue's scope names. Each directory's README says which track owns it.

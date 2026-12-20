@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { App } from "./App.tsx";
 import type { Thread, User } from "./api.ts";
 import {
@@ -210,5 +210,90 @@ describe("sidebar", () => {
     expect(
       page.querySelector("[aria-label=Threads] section h2")?.textContent,
     ).toBe("Inactive");
+  });
+
+  describe("a turn ends while the thread page is open (#465)", () => {
+    afterEach(() => {
+      Reflect.deleteProperty(document, "visibilityState");
+    });
+
+    /** Opens a thread with a running turn, ends the turn, and returns the calls. */
+    async function endTurn(visibility: "visible" | "hidden") {
+      const running: Thread = {
+        id: "thread-1",
+        projectId: "proj-1",
+        repo: "owner/repo",
+        title: "Fix the cache",
+        creatorUserId: alice.id,
+        members: [alice],
+        husk: null,
+        activeTurnId: "turn-1",
+        turnQueued: false,
+        archivedAt: null,
+        restoreFailed: null,
+        notices: [],
+        createdAt: "2026-12-10T00:00:00Z",
+        updatedAt: "2026-12-10T00:00:00Z",
+      };
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: visibility,
+      });
+      history.replaceState(null, "", "/threads/thread-1");
+      net.answer("GET /api/session", {
+        status: 200,
+        body: { user: alice, stage: "active", csrfToken: "t" },
+      });
+      net.answer("GET /api/threads", {
+        status: 200,
+        body: { threads: [{ ...running, yourTurn: false }] },
+      });
+      net.answer("GET /api/threads/thread-1", {
+        status: 200,
+        body: { thread: running },
+      });
+      net.answer("GET /api/threads/thread-1/turns", {
+        status: 200,
+        body: { turns: [] },
+      });
+      net.answer("POST /api/threads/thread-1/seen", { status: 204 });
+      net.answer("GET /api/threads", {
+        status: 200,
+        body: { threads: [{ ...running, yourTurn: false }] },
+      });
+      await render(<App />);
+      await settle();
+      await settle();
+      // The page's own seen call when it opens.
+      expect(net.sent("POST /api/threads/thread-1/seen")).toHaveLength(1);
+      const socket = FakeSocket.all.at(-1);
+      if (!socket) throw new Error("no socket");
+      await step(() => socket.open());
+      const ended = { ...running, activeTurnId: null };
+      net.answer("POST /api/threads/thread-1/seen", { status: 204 });
+      net.answer("GET /api/threads", {
+        status: 200,
+        body: { threads: [{ ...ended, yourTurn: visibility === "hidden" }] },
+      });
+      const before = net.calls.length;
+      await step(() => socket.send({ type: "thread", thread: ended }));
+      await settle();
+      await settle();
+      return net.calls
+        .slice(before)
+        .map((c) => `${c.method} ${c.path}`)
+        .filter((c) => c.includes("/seen") || c === "GET /api/threads");
+    }
+
+    test("a visible page marks the thread seen, then loads the threads again", async () => {
+      expect(await endTurn("visible")).toEqual([
+        "POST /api/threads/thread-1/seen",
+        "GET /api/threads",
+      ]);
+    });
+
+    test("a hidden tab does not mark the thread seen", async () => {
+      expect(await endTurn("hidden")).toEqual(["GET /api/threads"]);
+    });
   });
 });

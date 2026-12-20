@@ -269,11 +269,24 @@ export function ThreadView({
     thread.husk?.state,
   ]);
   const shownKey = useRef(sidebarKey);
+  const shownTurnId = useRef(thread.activeTurnId);
   useEffect(() => {
     if (sidebarKey === shownKey.current) return;
     shownKey.current = sidebarKey;
+    const ended = shownTurnId.current && !thread.activeTurnId;
+    shownTurnId.current = thread.activeTurnId;
+    // A turn that ends while the page is open and visible is looked at, so
+    // it is not "Your turn" for this user (#465). A hidden tab does not count.
+    // The sidebar loads again once the server has the time.
+    if (ended && document.visibilityState === "visible") {
+      api
+        .post(`/api/threads/${encodeURIComponent(loadedThread.id)}/seen`, {})
+        .catch(() => {})
+        .then(() => onChanged?.());
+      return;
+    }
     onChanged?.();
-  }, [sidebarKey, onChanged]);
+  }, [sidebarKey, thread.activeTurnId, loadedThread.id, onChanged]);
 
   const names = new Map(thread.members.map((m) => [m.id, m.displayName]));
   const userName = (id: string) =>

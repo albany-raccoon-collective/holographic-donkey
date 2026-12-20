@@ -29,6 +29,8 @@ To finish the connection, open `/dev/github-approve` in the same browser; it pla
 
 Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try a Bun upgrade" is stopped and is deleted in less than 3 days, "Speed up the tests" has a new husk that could not restore the earlier one, and the turn on "Find the flaky test" waits for room.
 The fake also archives "Try a Bun upgrade", so the sidebar shows it under Archived (#460).
+The creator of a thread can rename it from the thread header (#473).
+Like the server, the fake trims the new title and refuses one that is empty or over 200 characters.
 The fake's one connected host, `chocolate`, has no free CPU, so that turn waits until someone cancels it.
 The Admin page lists it next to `vanilla`, a host that is not connected (#60).
 The Admin page also shows a failed auto-update (#67).

@@ -2200,7 +2200,12 @@ export function createFakeApi({
     if (thread.creatorUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Creator only.");
     }
-    thread.title = str(c.body, "title") ?? thread.title;
+    // Like the server: a trimmed title of 1 to 200 characters (#473).
+    const title = str(c.body, "title")?.trim() ?? "";
+    if (!title || title.length > 200) {
+      return fail(400, "invalid-request", "title: 1 to 200 characters");
+    }
+    thread.title = title;
     touch(thread);
     return json(200, { thread: threadView(thread) });
   });

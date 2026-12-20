@@ -3,6 +3,7 @@ import {
   type AnthropicCredential,
   api,
   type Effort,
+  type McpToken,
   type ModelChoice,
   type SessionInfo,
   type Thread,
@@ -47,6 +48,7 @@ export function AccountPage({ onLoggedOut }: { onLoggedOut: () => void }) {
       </section>
       <UsagePanel />
       <SessionsPanel onLoggedOut={onLoggedOut} />
+      <McpTokensPanel />
       <PasswordPanel />
     </>
   );
@@ -311,6 +313,181 @@ function SessionsPanel({ onLoggedOut }: { onLoggedOut: () => void }) {
           </li>
         ))}
       </ul>
+    </section>
+  );
+}
+
+const MCP_SCOPES: Record<McpToken["scope"], string> = {
+  read: "Read threads",
+  send: "Read threads, start threads, send messages, and cancel turns",
+};
+
+/**
+ * Personal MCP tokens (#510). The server returns a token's value only in the
+ * create response, so the value lives only in this panel's state.
+ */
+function McpTokensPanel() {
+  const list = useLoad(
+    () => api.get<{ tokens: McpToken[] }>("/api/me/mcp-tokens"),
+    [],
+  );
+  const [form, setForm] = useState({
+    name: "",
+    scope: "read" as McpToken["scope"],
+    expiresInDays: 30,
+  });
+  const [created, setCreated] = useState<string | null>(null);
+  const [copied, setCopied] = useState<"value" | "command" | null>(null);
+  const action = useAction();
+
+  const create = (event: FormEvent) => {
+    event.preventDefault();
+    action.run(async () => {
+      const { value } = await api.sensitive(() =>
+        api.post<{ value: string; token: McpToken }>("/api/me/mcp-tokens", {
+          ...form,
+          name: form.name.trim(),
+        }),
+      );
+      setCreated(value);
+      setCopied(null);
+      setForm({ ...form, name: "" });
+      list.reload();
+    });
+  };
+  const copy = (text: string, which: "value" | "command") =>
+    navigator.clipboard.writeText(text).then(() => setCopied(which));
+  const command =
+    created &&
+    `claude mcp add --transport http hd ${window.location.origin}/mcp --header "Authorization: Bearer ${created}"`;
+
+  return (
+    <section className="panel">
+      <h2>MCP tokens</h2>
+      <p className="muted">
+        A token lets an MCP client, such as Claude Code, use this server as you.
+        Revoke any token you do not use.
+      </p>
+      <ErrorText error={list.error ?? action.error} />
+      {created && command && (
+        <div className="invite-new">
+          <p>
+            <strong>Copy this token now.</strong> The page cannot show it again.
+          </p>
+          <div className="row">
+            <input
+              className="grow mono"
+              readOnly
+              aria-label="New token"
+              value={created}
+              onFocus={(event) => event.target.select()}
+            />
+            <button type="button" onClick={() => copy(created, "value")}>
+              {copied === "value" ? "Copied" : "Copy"}
+            </button>
+          </div>
+          <p>To add it to Claude Code, run:</p>
+          <pre>{command}</pre>
+          <div className="row">
+            <button type="button" onClick={() => copy(command, "command")}>
+              {copied === "command" ? "Copied" : "Copy command"}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => setCreated(null)}
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+      {list.data?.tokens.length === 0 && (
+        <p className="notice">No MCP tokens yet.</p>
+      )}
+      <ul className="list">
+        {list.data?.tokens.map((token) => (
+          <li key={token.id}>
+            <div>
+              <strong>{token.name}</strong>
+              {token.expired && <span className="badge">Expired</span>}
+              <div className="muted">
+                {MCP_SCOPES[token.scope]} · created{" "}
+                {formatTime(token.createdAt)} ·{" "}
+                {token.expired ? "expired" : "expires"}{" "}
+                {formatTime(token.expiresAt)} · last used{" "}
+                {formatTime(token.lastUsedAt)}
+              </div>
+            </div>
+            {!token.expired && (
+              <button
+                type="button"
+                className="danger"
+                disabled={action.busy}
+                onClick={() => {
+                  if (
+                    !confirm(
+                      `Revoke the token "${token.name}"? Clients that use it stop working.`,
+                    )
+                  ) {
+                    return;
+                  }
+                  action.run(async () => {
+                    await api.sensitive(() =>
+                      api.delete(
+                        `/api/me/mcp-tokens/${encodeURIComponent(token.id)}`,
+                      ),
+                    );
+                    list.reload();
+                  });
+                }}
+              >
+                Revoke
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <form className="stack narrow" onSubmit={create}>
+        <h3>New token</h3>
+        <Field label="Name" hint="Such as Work laptop.">
+          <input
+            required
+            maxLength={64}
+            value={form.name}
+            onChange={(event) => setForm({ ...form, name: event.target.value })}
+          />
+        </Field>
+        <Field label="Scope">
+          <select
+            value={form.scope}
+            onChange={(event) =>
+              setForm({
+                ...form,
+                scope: event.target.value as McpToken["scope"],
+              })
+            }
+          >
+            <option value="read">{MCP_SCOPES.read}</option>
+            <option value="send">{MCP_SCOPES.send}</option>
+          </select>
+        </Field>
+        <Field label="Expires after">
+          <select
+            value={form.expiresInDays}
+            onChange={(event) =>
+              setForm({ ...form, expiresInDays: Number(event.target.value) })
+            }
+          >
+            <option value={7}>7 days</option>
+            <option value={30}>30 days</option>
+            <option value={90}>90 days</option>
+          </select>
+        </Field>
+        <button type="submit" className="primary" disabled={action.busy}>
+          Create token
+        </button>
+      </form>
     </section>
   );
 }

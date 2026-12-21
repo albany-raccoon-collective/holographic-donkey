@@ -142,8 +142,10 @@ read_open_prs() {
   ' <<<"$json"
 }
 
-# Sets repo_name and base, if repo_name is not set yet. It runs in the main
-# shell, not in a $(...) subshell, so the name stays for the next reads.
+# Sets base at each call. If repo_name is not set yet, it first gets it with
+# gh repo view. So the script gets the name one time: at the first gh repo
+# view call that succeeds. It runs in the main shell, not in a $(...)
+# subshell, so the name stays for the next reads.
 get_repo() {
   local name
   if [[ -z $repo_name ]]; then

@@ -39,6 +39,7 @@ case "$1 $2" in
 *) exit 64 ;;
 esac
 [[ -e $FAKE/fail-$f ]] && { echo "gh: HTTP 502" >&2; exit 1; }
+[[ -e $FAKE/empty-fail-$f ]] && { echo "[]"; exit 1; }
 cat "$FAKE/$f.json"
 `;
 
@@ -607,4 +608,16 @@ test("a failed gh repo view is tried again at the next read", async () => {
   expect(r.code).toBe(0);
   expect(r.out).toBe(`pr 12 head: ${OLD} -> ${NEW}\n`);
   expect(r.err).toContain("a gh call failed");
+});
+
+test("a failed gh pr list that prints [] is not a change", async () => {
+  setOpenPrs([12, 13]);
+  await baseline();
+  const snap = readFileSync(snapshot, "utf8");
+  writeFileSync(join(fake, "empty-fail-prs"), "");
+  const r = await finish(start(1));
+  expect(r.code).toBe(1);
+  expect(r.out).toBe("");
+  expect(r.err).toContain("a gh call failed");
+  expect(readFileSync(snapshot, "utf8")).toBe(snap);
 });

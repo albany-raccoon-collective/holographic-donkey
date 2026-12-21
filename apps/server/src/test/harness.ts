@@ -204,6 +204,8 @@ export class FakeAnthropic {
   }[] = [];
   /** The next answers: `ok` streams one message with usage; `reject` is a 401. */
   answer: "ok" | "reject" = "ok";
+  /** How long an `ok` stream is quiet after its first event, as while the model thinks. */
+  quietMs = 0;
 
   readonly fetch = (async (
     _url: string | URL | Request,
@@ -244,9 +246,19 @@ export class FakeAnthropic {
       },
       { type: "message_stop" },
     ];
-    const body = events
-      .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
-      .join("");
+    const sse = events.map(
+      (e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`,
+    );
+    const quietMs = this.quietMs;
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode(sse[0]));
+        if (quietMs > 0) await Bun.sleep(quietMs);
+        controller.enqueue(encoder.encode(sse.slice(1).join("")));
+        controller.close();
+      },
+    });
     return new Response(body, {
       headers: { "content-type": "text/event-stream" },
     });

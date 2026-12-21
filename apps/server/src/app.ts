@@ -129,6 +129,11 @@ export interface App {
       server: Server<HostData>,
     ): Promise<Response | undefined>;
     websocket: WebSocketHandler<HostData>;
+    /**
+     * 0: no idle limit. A model stream can be quiet for longer than Bun's
+     * 10 s default, such as while the model thinks (#553).
+     */
+    idleTimeout: number;
   };
   /** Portal pages, through Caddy. Not listening yet: call `listen`. */
   portal: http.Server;
@@ -690,6 +695,7 @@ export function createApp(deps: AppDeps): App {
         ws.data.transport?.ended();
       },
     },
+    idleTimeout: 0,
   };
 
   const upgradeHost = async (

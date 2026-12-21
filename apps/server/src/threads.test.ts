@@ -3650,6 +3650,28 @@ describe("model proxy", () => {
       "Anthropic rejected the sender's credential",
     );
   });
+
+  // Bun.serve closes a connection that is quiet for 10 s by default (#553).
+  test("a stream that is quiet for longer than 10 s completes", async () => {
+    const { alice, threadId } = await sharedThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Hi",
+    });
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const reply = await host.agent.requestTurnToken(huskId as string);
+    if (!reply.ok || reply.kind !== "turn") throw new Error("no token");
+    h.anthropic.quietMs = 15_000;
+    const response = await call(reply.token);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("event: message_stop");
+  }, 30_000);
 });
 
 describe("routing", () => {

@@ -374,7 +374,7 @@ Until subscriptions come (#542), no repo is watched, and the poller sends no req
 - Each poll reads 4 lists of each watched repo, each with the ETag of its last answer: issues and pull requests (all states, by update time), issue comments, pull request review comments, and Actions runs.
 - An unchanged list answers 304, which costs no rate limit.
 - When a list changed, the poller reads more pages until it reaches its cursor, the newest update time that it read before, at most 10 pages.
-- It also reads items up to 60 s before its cursor, because a list can show an item late. The event keys stop repeats, so two events with the same time are both stored, and one event is stored one time.
+- It also reads items up to 5 minutes before its cursor, because a list can show an item late, with its earlier time. In a check on GitHub, a review changed the pull request's `updated_at` in the issues list between 5 and 65 s after the review. The event keys stop repeats, so two events with the same time are both stored, and one event is stored one time.
 - The first poll of a repo starts from now: it stores no old events. After a stop of the server, the next poll reads from the saved cursors, so it stores the events of the stop.
 - For each open pull request (at most 50 for each repo, newest first), the poller reads its reviews and the commit statuses of its head, each with an ETag. A commit status does not change a pull request in the issues list, so the poller reads them on each poll.
 - For each pull request that changed, it reads `GET /pulls/{n}` for the head. For each close, it reads `GET /issues/{n}` for the person who closed it.

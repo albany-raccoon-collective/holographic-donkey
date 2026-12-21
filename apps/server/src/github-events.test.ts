@@ -569,6 +569,22 @@ describe("GithubPoller", () => {
     ]);
   });
 
+  test("an item that a list shows 2 minutes late is stored", async () => {
+    const p = poller();
+    await p.poll();
+    advance(200);
+    addComment(1, "on time");
+    await p.poll();
+    // GitHub showed a review's updated_at about 65 s late (#578).
+    addComment(1, "late", at(80));
+    advance(30);
+    await p.poll();
+    expect((await store.since()).map((e) => e.excerpt)).toEqual([
+      "on time",
+      "late",
+    ]);
+  });
+
   test("a 403 or 404 list is logged, and the other lists are still read", async () => {
     const p = poller();
     await p.poll();

@@ -172,10 +172,11 @@ const PER_PAGE = 50;
 const MAX_PAGES = 10;
 /**
  * The poller also reads items up to this long before its cursor, because a
- * list can show an item some seconds after its time. The event keys stop
- * repeats.
+ * list can show an item late, with its earlier time. In a check on GitHub
+ * (#578), a review changed the PR's `updated_at` in the issues list between
+ * 5 and 65 s after the review. The event keys stop repeats.
  */
-const OVERLAP_MS = 60_000;
+const OVERLAP_MS = 5 * 60_000;
 /** A run that is not completed after this long is no longer waited for. */
 const PENDING_RUN_MAX_MS = 3 * 24 * 60 * 60_000;
 /** The most open pull requests of a repo whose reviews and statuses are read. */

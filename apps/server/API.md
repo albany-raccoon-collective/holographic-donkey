@@ -472,6 +472,7 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk stops, is deleted, or fails (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member, 4404 the thread was deleted.
+A reader that sees an event of a thread also sees every earlier event of the thread, in `GET /events`, `read_events`, the replay, and the live `agent-event` frames, which come in `seq` order (#568).
 
 ## Thread terminal (WebSocket)
 

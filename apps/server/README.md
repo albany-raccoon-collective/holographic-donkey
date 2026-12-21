@@ -17,6 +17,7 @@ The browser API is in [API.md](API.md).
 
 Husks run code that agents write.
 Let husks reach only the husk port with a firewall, never the web, portal, or internal port.
+The husk listener has no idle limit (`idleTimeout: 0`), so a model stream that is quiet while the model thinks stays open (#553).
 
 ## Terminal
 

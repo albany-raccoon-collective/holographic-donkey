@@ -3686,6 +3686,12 @@ describe("model proxy", () => {
       "Anthropic rejected the sender's credential",
     );
   });
+
+  // Bun.serve closes a connection that is quiet for 10 s by default, and a
+  // model stream can be quiet for longer while the model thinks (#553).
+  test("the husk listener has no idle limit", () => {
+    expect(h.app.husk.idleTimeout).toBe(0);
+  });
 });
 
 describe("routing", () => {

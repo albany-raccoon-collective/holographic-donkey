@@ -278,7 +278,9 @@ function addPull(number: number, sha: string, time = now()) {
     number,
     state: "open",
     html_url: `https://github.test/o/r/pull/${number}`,
-    head: { sha, ref: `branch-${number}` },
+    head: { sha, ref: `branch-${number}`, repo: { full_name: "o/r" } },
+    user: { login: "bob" },
+    author_association: "COLLABORATOR",
     merged_at: null,
     merged_by: null,
     updated_at: time,
@@ -294,6 +296,7 @@ function addRun(status: string, time = now()): Obj {
     html_url: "https://github.test/o/r/actions/runs/1",
     head_sha: "c".repeat(40),
     head_branch: "branch-7",
+    head_repository: { full_name: "o/r" },
     run_attempt: 1,
     actor: { login: "bob" },
     pull_requests: [{ number: 7 }],
@@ -943,6 +946,225 @@ describe("GithubPoller", () => {
       intervalMs: 30_000,
     }).poll();
     expect(fake.requests).toEqual([]);
+  });
+});
+
+describe("GithubPoller text authors (#579)", () => {
+  test("events store the issue or PR author and the head repo of CI", async () => {
+    const sha = "4".repeat(40);
+    addPull(7, sha, at(-100));
+    const p = poller();
+    await p.poll();
+    advance(30);
+    fake.reviews.set(7, [
+      {
+        id: nextId++,
+        state: "APPROVED",
+        html_url: "https://github.test/o/r/pull/7#r",
+        user: { login: "carol" },
+        author_association: "MEMBER",
+        submitted_at: now(),
+      },
+    ]);
+    fake.statuses.set(sha, [
+      { id: nextId++, state: "success", context: "ci", updated_at: now() },
+    ]);
+    const run = addRun("completed");
+    run.head_repository = { full_name: "mallory/r" };
+    Object.assign(fake.issues[0] as Obj, {
+      state: "closed",
+      closed_at: now(),
+      updated_at: now(),
+    });
+    Object.assign(fake.pulls.get(7) as Obj, { state: "closed" });
+    fake.closedBy.set(7, "hd-test[bot]");
+    await p.poll();
+    const events = await store.since();
+    const byKind = (kind: string) => events.find((e) => e.kind === kind);
+    expect(byKind("pr.closed")).toMatchObject({
+      actor: "hd-test[bot]",
+      subjectAuthor: "bob",
+      subjectAssociation: "COLLABORATOR",
+    });
+    expect(byKind("pr.review")).toMatchObject({
+      actor: "carol",
+      subjectAuthor: "bob",
+      subjectAssociation: "COLLABORATOR",
+    });
+    const ci = events.filter((e) => e.kind === "ci.completed");
+    expect(ci.find((e) => e.key.startsWith("status:"))?.headRepo).toBe("o/r");
+    expect(ci.find((e) => e.key.startsWith("run:"))?.headRepo).toBe(
+      "mallory/r",
+    );
+  });
+});
+
+describe("GithubPoller head repos and old PR rows (#579)", () => {
+  test("a commit status of a tracked fork PR stores the fork's head repo", async () => {
+    const sha = "5".repeat(40);
+    addPull(8, sha, at(-100));
+    (fake.pulls.get(8) as { head: Obj }).head.repo = {
+      full_name: "mallory/r",
+    };
+    const p = poller();
+    await p.poll();
+    advance(30);
+    fake.statuses.set(sha, [
+      { id: nextId++, state: "failure", context: "ci", updated_at: now() },
+    ]);
+    await p.poll();
+    const status = (await store.since()).find((e) =>
+      e.key.startsWith("status:"),
+    );
+    expect(status?.headRepo).toBe("mallory/r");
+  });
+
+  test("a PR row tracked before #579, with no author or head repo, gets them on its next update", async () => {
+    addPull(9, "6".repeat(40), at(-100));
+    const p = poller();
+    await p.poll();
+    // As a row that an older server tracked.
+    await db.query(
+      "UPDATE github_poll_prs SET author = NULL, author_association = NULL, head_repo = NULL",
+    );
+    advance(30);
+    Object.assign(fake.issues[0] as Obj, { updated_at: now() });
+    Object.assign(fake.pulls.get(9) as Obj, { updated_at: now() });
+    await p.poll();
+    const [row] = await db.query(
+      "SELECT author, author_association, head_repo FROM github_poll_prs WHERE number = 9",
+    );
+    expect(row).toEqual({
+      author: "bob",
+      author_association: "COLLABORATOR",
+      head_repo: "o/r",
+    });
+  });
+});
+
+// The five cases of the #582 review, tested with #579, which turns the
+// poller on.
+describe("GithubPoller limits and skips", () => {
+  const trackedPrs = async () =>
+    (
+      await db.query<{ number: number }>(
+        "SELECT number FROM github_poll_prs ORDER BY number",
+      )
+    ).map((row) => Number(row.number));
+  const pendingRuns = async () =>
+    (
+      await db.query<{ run_id: string | number }>(
+        "SELECT run_id FROM github_poll_runs ORDER BY run_id",
+      )
+    ).map((row) => Number(row.run_id));
+
+  test("a 404 on a pull request is skipped, and the PRs after it are tracked", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    addPull(10, "1".repeat(40), at(25));
+    // PR 9 is newer, so the list has it first. GitHub answers 404 for it.
+    addPull(9, "2".repeat(40), now());
+    fake.pulls.delete(9);
+    await p.poll();
+    expect(await trackedPrs()).toEqual([10]);
+    expect(
+      logs.some(
+        (l) =>
+          l.message === "github pull request read failed" &&
+          l.number === 9 &&
+          l.status === 404,
+      ),
+    ).toBe(true);
+    // The issues list is saved, so the next poll does not read PR 9 again.
+    fake.requests = [];
+    advance(30);
+    await p.poll();
+    expect(fake.requests.filter((r) => r.path === "/pulls/9")).toEqual([]);
+    expect((await kinds()).sort()).toEqual(["pr.opened", "pr.opened"]);
+  });
+
+  test("a 404 on a run drops the run", async () => {
+    const run = addRun("in_progress", at(-10));
+    const p = poller();
+    await p.poll();
+    expect(await pendingRuns()).toEqual([run.id as number]);
+    advance(30);
+    fake.runs = fake.runs.filter((r) => r !== run);
+    await p.poll();
+    expect(await pendingRuns()).toEqual([]);
+    fake.requests = [];
+    advance(30);
+    await p.poll();
+    expect(
+      fake.requests.filter((r) => r.path.startsWith(`/actions/runs/${run.id}`)),
+    ).toEqual([]);
+  });
+
+  test("a pending run is dropped 3 days after the poller saw it", async () => {
+    const run = addRun("in_progress", at(-10));
+    const p = poller();
+    await p.poll();
+    advance(3 * 24 * 3600 - 60);
+    await p.poll();
+    expect(await pendingRuns()).toEqual([run.id as number]);
+    fake.requests = [];
+    advance(61);
+    await p.poll();
+    expect(await pendingRuns()).toEqual([]);
+    expect(
+      fake.requests.filter((r) => r.path.startsWith(`/actions/runs/${run.id}`)),
+    ).toEqual([]);
+  });
+
+  test("the row of a closed pull request is deleted 1 day after it closed", async () => {
+    addPull(7, "a".repeat(40), at(-100));
+    const p = poller();
+    await p.poll();
+    advance(30);
+    Object.assign(fake.issues[0] as Obj, {
+      state: "closed",
+      closed_at: now(),
+      updated_at: now(),
+    });
+    Object.assign(fake.pulls.get(7) as Obj, { state: "closed" });
+    await p.poll();
+    expect(await trackedPrs()).toEqual([7]);
+    advance(24 * 3600 - 60);
+    await p.poll();
+    expect(await trackedPrs()).toEqual([7]);
+    advance(61);
+    await p.poll();
+    expect(await trackedPrs()).toEqual([]);
+  });
+
+  test("at most 50 open pull requests are tracked: the ones that changed last", async () => {
+    for (let n = 1; n <= 50; n++) {
+      addPull(n, n.toString(16).padStart(40, "0"), at(-1000 + n));
+    }
+    const p = poller();
+    await p.poll();
+    expect(await trackedPrs()).toHaveLength(50);
+    advance(30);
+    for (let n = 51; n <= 55; n++) {
+      addPull(n, n.toString(16).padStart(40, "0"), now());
+    }
+    fake.requests = [];
+    await p.poll();
+    const tracked = await trackedPrs();
+    expect(tracked).toHaveLength(50);
+    for (let n = 51; n <= 55; n++) expect(tracked).toContain(n);
+    // The 5 that changed first are no longer read.
+    const reviews = new Set(
+      fake.requests
+        .filter((r) => /^\/pulls\/\d+\/reviews/.test(r.path))
+        .map((r) => Number(r.path.split("/")[2])),
+    );
+    expect(reviews.size).toBe(50);
+    for (let n = 1; n <= 5; n++) {
+      expect(tracked).not.toContain(n);
+      expect(reviews.has(n)).toBe(false);
+    }
   });
 });
 

@@ -368,7 +368,8 @@ To read CI on private repos, add Actions read and Commit statuses read to the ap
 
 `github-events.ts` reads the new GitHub events of each watched repo, and stores each event one time in `github_events` (#578).
 GitHub cannot reach the control plane on the LAN, so the server polls GitHub.
-Until subscriptions come (#542), no repo is watched, and the poller sends no request.
+The poller watches the project repo of each active GitHub subscription (#579).
+With no subscription, it sends no request.
 
 - `GITHUB_EVENT_POLL_SECONDS` sets the time between two polls.
   Default 30.
@@ -406,6 +407,20 @@ Until subscriptions come (#542), no repo is watched, and the poller sends no req
 - If the poll of one repo fails, for example because the app can no longer make a token for it, the poller logs `github event poll of a repo failed` and polls the next repo.
 - Readers read only `GithubEventStore`.
   A webhook relay can replace the poller later and write to the same store.
+
+## GitHub subscriptions
+
+`github-subscriptions.ts` holds the GitHub subscriptions of threads and sends their events to the threads as messages (#579).
+[API.md](API.md#github-subscriptions) has the rules.
+
+- The matcher reads `github_events` after its cursor in `github_match_state`, and adds one `github_deliveries` row for each thread and matching event, in the transaction that moves the cursor.
+- The delivery inserts the message and sets `turn_id` on its delivery rows in one transaction, with the thread's row lock, so a restart neither loses nor repeats an event.
+- An archive and a delivery take the same row lock.
+  The archive ends the subscriptions and drops the waiting rows in its commit.
+  A delivery sends nothing to an archived thread, so an event never unarchives a thread.
+- Each event also stores the author of its issue or pull request (`subject_author`, `subject_association`) and, for CI, the head repo (`head_repo`).
+  The poller reads them from the issues list, `GET /pulls/{n}`, and the runs list, and keeps them for each tracked pull request.
+- `tick` runs every 5 s, and soon after the store records new events.
 
 ## Setup templates
 

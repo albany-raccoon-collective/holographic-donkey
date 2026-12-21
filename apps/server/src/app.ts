@@ -14,6 +14,7 @@ import { type Db, one } from "./db.ts";
 import { type StreamMessage, ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import { GithubEventStore, GithubPoller } from "./github-events.ts";
+import { GithubSubscriptions } from "./github-subscriptions.ts";
 import {
   type Auth,
   CSRF_COOKIE,
@@ -35,6 +36,7 @@ import { Portals } from "./portals.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
+import { githubSubscriptionRoutes } from "./routes/github-subscriptions.ts";
 import { meRoutes } from "./routes/me.ts";
 import { projectRoutes } from "./routes/projects.ts";
 import { secretRoutes } from "./routes/secrets.ts";
@@ -236,13 +238,22 @@ export function createApp(deps: AppDeps): App {
     now,
   });
   const githubEvents = new GithubEventStore(db, now);
+  const githubSubscriptions = new GithubSubscriptions({
+    db,
+    turns,
+    log,
+    botLogin: () => deps.github?.botLogin,
+    hasGithub: () => deps.github !== undefined,
+    now,
+  });
+  // New events are matched and delivered soon, not at the next interval.
+  githubEvents.onRecorded = () => githubSubscriptions.kick();
   const githubPoller = new GithubPoller({
     db,
     store: githubEvents,
     log,
     github: deps.github,
-    // No repo is watched until subscriptions come (#542).
-    watched: async () => [],
+    watched: () => githubSubscriptions.watched(),
     intervalMs: config.githubEventPollMs,
     now,
   });
@@ -250,6 +261,7 @@ export function createApp(deps: AppDeps): App {
     ...partial,
     githubEvents,
     githubPoller,
+    githubSubscriptions,
     turns,
     secrets,
     templates,
@@ -314,6 +326,7 @@ export function createApp(deps: AppDeps): App {
     ...projectRoutes(services),
     ...secretRoutes(services),
     ...threadRoutes(services),
+    ...githubSubscriptionRoutes(services),
     ...portals.routes(),
   );
 
@@ -753,6 +766,7 @@ export function createApp(deps: AppDeps): App {
       turns.close();
       templates.close();
       githubPoller.close();
+      githubSubscriptions.close();
       hub.closeAll();
     },
   };

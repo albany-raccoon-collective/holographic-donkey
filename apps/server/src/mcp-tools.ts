@@ -1,6 +1,7 @@
 import type { AgentEvent } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import type { McpScope } from "./auth/mcp-tokens.ts";
+import { SUBSCRIBE_FIELDS } from "./github-subscriptions.ts";
 import { HttpError } from "./http.ts";
 import { listProjects } from "./routes/projects.ts";
 import {
@@ -65,15 +66,23 @@ const audited = (
     | "mcp.thread-started"
     | "mcp.message-sent"
     | "mcp.turn-cancelled"
-    | "mcp.thread-archived",
+    | "mcp.thread-archived"
+    | "mcp.github-subscribed"
+    | "mcp.github-unsubscribed",
   caller: McpCaller,
   threadId: string,
   turnId?: string,
+  subscriptionId?: string,
 ) =>
   s.audit.record({
     action,
     actorUserId: caller.userId,
-    details: { tokenId: caller.tokenId, threadId, ...(turnId && { turnId }) },
+    details: {
+      tokenId: caller.tokenId,
+      threadId,
+      ...(turnId && { turnId }),
+      ...(subscriptionId && { subscriptionId }),
+    },
   });
 
 const START_INPUT = z.object({
@@ -83,6 +92,12 @@ const START_INPUT = z.object({
 });
 
 const SEND_INPUT = z.object({ threadId: THREAD_ID, ...MESSAGE_FIELDS });
+
+const SUBSCRIBE_INPUT = z.object({ threadId: THREAD_ID, ...SUBSCRIBE_FIELDS });
+
+/** In each GitHub subscription tool description (#579). */
+const GITHUB_RULES =
+  "Kinds: issue.opened, issue.closed, issue.comment, pr.opened, pr.closed, pr.merged, pr.review, pr.review_comment, ci.completed. Filter: {type: repo}, {type: number, number}, or {type: branch, branch}. The server sends the matching events of the thread's project repo to the thread as one message, 30 s after the first one and after the thread's turns end, at most 12 messages in an hour. Each message is sent as you, counts against your cap, and is billed to you. Events of authors that GitHub does not list as owner, member, or collaborator do not wake the thread unless includeOutsideAuthors is true, and then their text is not in the message. A subscription ends after expiresInDays (default 7, at most 30), when its issue or pull request closes, when the thread is archived or deleted, or when you leave the thread.";
 
 /** The tools of the control plane. */
 export function mcpTools(s: Services): McpTool[] {
@@ -214,6 +229,72 @@ export function mcpTools(s: Services): McpTool[] {
       handler: async (caller, args) => ({
         portals: await s.portals.list(caller.userId, args.threadId as string),
       }),
+    },
+    {
+      name: "list_github_subscriptions",
+      description:
+        "List the active GitHub subscriptions of a thread that you are a member of, oldest first.",
+      input: z.object({ threadId: THREAD_ID }),
+      scope: "read",
+      handler: async (caller, args) => ({
+        subscriptions: await s.githubSubscriptions.list(
+          caller.userId,
+          args.threadId as string,
+        ),
+      }),
+    },
+    {
+      name: "subscribe_github",
+      description: `Subscribe a thread that you are a member of to GitHub events of its project's repo. Returns the subscription. At most 20 active subscriptions on a thread and 50 for you. ${GITHUB_RULES}`,
+      input: SUBSCRIBE_INPUT,
+      scope: "send",
+      handler: async (caller, args) => {
+        const { threadId, ...input } = args as z.infer<typeof SUBSCRIBE_INPUT>;
+        const subscription = await s.githubSubscriptions.subscribe(
+          caller.userId,
+          threadId,
+          input,
+        );
+        await audited(
+          s,
+          "mcp.github-subscribed",
+          caller,
+          threadId,
+          undefined,
+          subscription.id,
+        );
+        return { subscription };
+      },
+    },
+    {
+      name: "unsubscribe_github",
+      description:
+        "End a GitHub subscription of a thread that you are a member of. Its waiting events are not sent. Returns the ended subscription.",
+      input: z.object({
+        threadId: THREAD_ID,
+        subscriptionId: z.string().min(1).max(200),
+      }),
+      scope: "send",
+      handler: async (caller, args) => {
+        const { threadId, subscriptionId } = args as {
+          threadId: string;
+          subscriptionId: string;
+        };
+        const subscription = await s.githubSubscriptions.unsubscribe(
+          caller.userId,
+          threadId,
+          subscriptionId,
+        );
+        await audited(
+          s,
+          "mcp.github-unsubscribed",
+          caller,
+          threadId,
+          undefined,
+          subscription.id,
+        );
+        return { subscription };
+      },
     },
     {
       name: "start_thread",

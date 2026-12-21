@@ -533,6 +533,24 @@ describe("turns", () => {
     );
     expect(wakeRow?.reason).toBe("The husk did not wake: wake leaked [secret]");
     expect(wakeRow?.reason).not.toContain(lineTwo);
+    // The stored turn.ended has the same masked reason.
+    expect(
+      (
+        await h.db.query<{ event: unknown }>(
+          "SELECT event FROM turn_events WHERE turn_id = $1 AND event->>'type' = 'turn.ended'",
+          [wakeTurnId],
+        )
+      ).map((r) => r.event),
+    ).toEqual([
+      {
+        type: "turn.ended",
+        turnId: wakeTurnId,
+        outcome: {
+          status: "failed",
+          reason: "The husk did not wake: wake leaked [secret]",
+        },
+      },
+    ]);
 
     // A husk.state failure report masks husks.reason in Postgres.
     await h.app.services.turns.huskState("host-1", {
@@ -2886,6 +2904,12 @@ describe("turn tokens are wiped on every way a turn ends", () => {
 
   test("deleting a thread while its host is away ends the turn", async () => {
     const { alice, threadId, turnId, token, host } = await runningTurn();
+    // A second turn waits in the queue behind the running one.
+    const queued = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: queued,
+      text: "Next",
+    });
     host.agent.disconnect();
     await until(() => !h.app.services.hub.isConnected("host-1"));
     expect(
@@ -2896,6 +2920,18 @@ describe("turn tokens are wiped on every way a turn ends", () => {
       [turnId],
     );
     expect(row?.status).toBe("failed");
+    // Each turn has one stored turn.ended when the delete answers.
+    const ended = await h.db.query<{ event: { turnId: string } }>(
+      "SELECT event FROM turn_events WHERE thread_id = $1 AND event->>'type' = 'turn.ended'",
+      [threadId],
+    );
+    expect(ended.find((r) => r.event.turnId === queued)?.event).toMatchObject({
+      outcome: { status: "cancelled" },
+    });
+    expect(ended.find((r) => r.event.turnId === turnId)?.event).toMatchObject({
+      outcome: { status: "failed", reason: row?.reason },
+    });
+    expect(ended).toHaveLength(2);
     await expectWiped(turnId, token);
   });
 

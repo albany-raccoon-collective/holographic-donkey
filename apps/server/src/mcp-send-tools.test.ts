@@ -558,6 +558,18 @@ describe("cancel_turn", () => {
       turnId: queued,
     });
     expect([now.turn.id, now.turn.status]).toEqual([queued, "cancelled"]);
+    // Its turn.ended is stored when the cancel answers.
+    const events = (
+      await alice.client.req(
+        "GET",
+        `/api/threads/${shared}/events?afterSeq=0&limit=1000`,
+      )
+    ).body.events as { event: { type: string; turnId: string } }[];
+    expect(
+      events.filter(
+        (e) => e.event.type === "turn.ended" && e.event.turnId === queued,
+      ),
+    ).toMatchObject([{ event: { outcome: { status: "cancelled" } } }]);
     // The runner holds each turn.stop, so the turn still runs at the
     // repeat cancel. Only the first cancel writes a row.
     const [huskId] = [...host.agent.husks.keys()] as string[];

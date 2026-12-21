@@ -76,8 +76,8 @@ export interface GithubApp {
   ): Promise<{ commit: string; etag: string | null } | "not-modified">;
   /**
    * One GET of a repo API path, such as `/issues?state=all`, for the event
-   * poller (#578). It uses a read installation token for contents, issues,
-   * and pull requests. With `etag`, an unchanged answer is 304. It never
+   * poller (#578). It uses a read installation token for issues and pull
+   * requests. With `etag`, an unchanged answer is 304. It never
    * throws for an HTTP status: the caller reads the status and headers.
    */
   repoRead(
@@ -106,7 +106,6 @@ export interface GithubRead {
 
 /** The token permissions of `repoRead`. */
 const EVENT_READ_PERMISSIONS = {
-  contents: "read",
   issues: "read",
   pull_requests: "read",
 };

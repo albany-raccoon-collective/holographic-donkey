@@ -43,9 +43,12 @@ interface Fake {
   reviews: Map<number, Obj[]>;
   statuses: Map<string, Obj[]>;
   closedBy: Map<number, string>;
-  /** Answers by path prefix, such as 403 for `/actions/runs`. */
+  /**
+   * Answers by path prefix, with the query, such as 403 for `/actions/runs`.
+   * `o/s /issues` is for one repo only.
+   */
   fail: Map<string, { status: number; headers?: Record<string, string> }>;
-  requests: { path: string; etag: string | null }[];
+  requests: { repo: string; path: string; etag: string | null }[];
 }
 let fake: Fake;
 
@@ -96,19 +99,31 @@ const server = Bun.serve({
   async fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (path === "/app/installations/1/access_tokens") {
+    if (path === "/app/installations/2/access_tokens") {
+      // The app is no longer installed there.
+      return Response.json({ message: "Not Found" }, { status: 404 });
+    }
+    if (/^\/app\/installations\/\d+\/access_tokens$/.test(path)) {
       return Response.json({
         token: "test-token-not-real",
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
     }
-    const repoPath = path.replace(/^\/repos\/o\/r/, "");
+    const repo = path.match(/^\/repos\/(o\/[a-z]+)/)?.[1] ?? "";
+    const repoPath = path.slice(`/repos/${repo}`.length);
     fake.requests.push({
+      repo,
       path: `${repoPath}${url.search}`,
       etag: request.headers.get("if-none-match"),
     });
     for (const [prefix, failure] of fake.fail) {
-      if (repoPath.startsWith(prefix)) {
+      const [failRepo, failPath] = prefix.includes(" ")
+        ? prefix.split(" ")
+        : [repo, prefix];
+      if (
+        failRepo === repo &&
+        `${repoPath}${url.search}`.startsWith(failPath as string)
+      ) {
         return Response.json(
           { message: "Resource not accessible by integration" },
           { status: failure.status, headers: failure.headers },
@@ -128,11 +143,14 @@ const server = Bun.serve({
       );
     }
     if (repoPath === "/actions/runs") {
-      const runs = [...fake.runs].sort(
-        (a, b) =>
-          String(b.created_at).localeCompare(String(a.created_at)) ||
-          Number(b.id) - Number(a.id),
-      );
+      const status = url.searchParams.get("status");
+      const runs = fake.runs
+        .filter((run) => !status || run.status === status)
+        .sort(
+          (a, b) =>
+            String(b.created_at).localeCompare(String(a.created_at)) ||
+            Number(b.id) - Number(a.id),
+        );
       return answer(request, {
         total_count: runs.length,
         workflow_runs: paged(runs, url),
@@ -142,7 +160,14 @@ const server = Bun.serve({
       const open = [...fake.pulls.values()].filter((p) => p.state === "open");
       return answer(request, paged(open.sort(byUpdated), url));
     }
-    let match = repoPath.match(/^\/pulls\/(\d+)$/);
+    let match = repoPath.match(/^\/actions\/runs\/(\d+)$/);
+    if (match) {
+      const run = fake.runs.find((r) => r.id === Number(match?.[1]));
+      return run
+        ? answer(request, run)
+        : Response.json({ message: "Not Found" }, { status: 404 });
+    }
+    match = repoPath.match(/^\/pulls\/(\d+)$/);
     if (match) {
       const pull = fake.pulls.get(Number(match[1]));
       return pull
@@ -284,7 +309,9 @@ const LISTS = [
   "/issues?",
   "/issues/comments?",
   "/pulls/comments?",
-  "/actions/runs?",
+  "/actions/runs?per_page",
+  "/actions/runs?status=queued",
+  "/actions/runs?status=in_progress",
 ];
 
 describe("GithubPoller", () => {
@@ -323,6 +350,9 @@ describe("GithubPoller", () => {
       },
     ]);
     addRun("completed", at(-40));
+    fake.statuses.set("a".repeat(40), [
+      { id: nextId++, state: "success", context: "old", updated_at: at(-20) },
+    ]);
     const p = poller();
     await p.poll();
     advance(30);
@@ -545,10 +575,12 @@ describe("GithubPoller", () => {
     advance(30);
     fake.statuses.set(sha, [
       { id: nextId++, state: "failure", context: "ci", updated_at: now() },
+      { id: nextId++, state: "error", context: "lint", updated_at: now() },
     ]);
     await p.poll();
     expect(await store.since()).toMatchObject([
       { kind: "ci.completed", sha, number: 7, excerpt: "ci: failure" },
+      { kind: "ci.completed", sha, number: 7, excerpt: "lint: error" },
     ]);
   });
 
@@ -600,6 +632,8 @@ describe("GithubPoller", () => {
     expect(failed.map((l) => [l.list, l.status])).toEqual([
       ["review-comments", 404],
       ["runs", 403],
+      ["runs-queued", 403],
+      ["runs-in-progress", 403],
     ]);
   });
 
@@ -635,6 +669,270 @@ describe("GithubPoller", () => {
       expect(fake.requests.length).toBeGreaterThan(1);
     });
   }
+
+  test("a re-run of a run past page 1 stores its end", async () => {
+    // GitHub keeps the first created_at on a re-run, so it stays down the list.
+    const run = addRun("completed", at(-7200));
+    const p = poller();
+    await p.poll();
+    for (let i = 0; i < 60; i++) addRun("completed", at(i - 120));
+    advance(30);
+    Object.assign(run, {
+      run_attempt: 2,
+      status: "queued",
+      conclusion: null,
+      updated_at: now(),
+    });
+    await p.poll();
+    advance(30);
+    Object.assign(run, { status: "in_progress", updated_at: now() });
+    await p.poll();
+    advance(30);
+    Object.assign(run, {
+      status: "completed",
+      conclusion: "success",
+      updated_at: now(),
+    });
+    await p.poll();
+    advance(30);
+    await p.poll();
+    const ends = (await store.since(0, 500)).filter((e) =>
+      e.key.startsWith(`run:${run.id}:`),
+    );
+    expect(ends.map((e) => e.key)).toEqual([`run:${run.id}:2`]);
+  });
+
+  test("a run stays pending over many polls until it completes", async () => {
+    const run = addRun("in_progress", at(-10));
+    const p = poller();
+    await p.poll();
+    for (let i = 0; i < 4; i++) {
+      advance(30);
+      run.updated_at = now();
+      addComment(1, `c${i}`);
+      await p.poll();
+    }
+    advance(30);
+    Object.assign(run, { status: "completed", updated_at: now() });
+    await p.poll();
+    expect(
+      (await store.since()).filter((e) => e.key === `run:${run.id}:1`),
+    ).toHaveLength(1);
+  });
+
+  test("a new PR is tracked even if a later list in the same poll fails", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    const sha = "e".repeat(40);
+    addPull(9, sha);
+    fake.fail.set("/actions/runs", {
+      status: 429,
+      headers: { "retry-after": "60" },
+    });
+    await p.poll();
+    fake.fail.clear();
+    advance(61);
+    fake.statuses.set(sha, [
+      { id: nextId++, state: "success", context: "ci", updated_at: now() },
+    ]);
+    await p.poll();
+    expect((await kinds()).sort()).toEqual(["ci.completed", "pr.opened"]);
+  });
+
+  test("if a changed PR cannot be read, the next poll tracks it", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    const sha = "9".repeat(40);
+    addPull(9, sha);
+    fake.fail.set("/pulls/9", { status: 502 });
+    await p.poll();
+    fake.fail.clear();
+    advance(30);
+    await p.poll();
+    advance(30);
+    fake.statuses.set(sha, [
+      { id: nextId++, state: "success", context: "ci", updated_at: now() },
+    ]);
+    await p.poll();
+    expect((await kinds()).sort()).toEqual(["ci.completed", "pr.opened"]);
+  });
+
+  test("a review read again without an ETag is stored one time", async () => {
+    addPull(7, "a".repeat(40), at(-100));
+    const p = poller();
+    await p.poll();
+    advance(30);
+    fake.reviews.set(7, [
+      {
+        id: nextId++,
+        state: "COMMENTED",
+        html_url: "https://github.test/o/r/pull/7#r",
+        user: { login: "carol" },
+        submitted_at: now(),
+      },
+    ]);
+    await p.poll();
+    advance(30);
+    await db.query("UPDATE github_poll_prs SET reviews_etag = NULL");
+    await p.poll();
+    expect(await kinds()).toEqual(["pr.review"]);
+  });
+
+  test("if the first read of open PRs fails, the next poll tracks them", async () => {
+    const sha = "f".repeat(40);
+    addPull(7, sha, at(-100));
+    fake.fail.set("/pulls?state=open", { status: 502 });
+    const p = poller();
+    await p.poll();
+    fake.fail.clear();
+    advance(30);
+    await p.poll();
+    advance(30);
+    fake.statuses.set(sha, [
+      { id: nextId++, state: "success", context: "ci", updated_at: now() },
+    ]);
+    await p.poll();
+    expect(await kinds()).toEqual(["ci.completed"]);
+  });
+
+  test("a closed PR is read one more time, not again in the overlap", async () => {
+    addPull(7, "a".repeat(40), at(-100));
+    fake.issues.push({
+      id: 77,
+      number: 3,
+      title: "Other",
+      state: "open",
+      html_url: "https://github.test/o/r/issues/3",
+      created_at: at(-100),
+      updated_at: at(-100),
+    });
+    const p = poller();
+    await p.poll();
+    advance(30);
+    Object.assign(fake.issues[0] as Obj, {
+      state: "closed",
+      closed_at: now(),
+      updated_at: now(),
+    });
+    Object.assign(fake.pulls.get(7) as Obj, { state: "closed" });
+    fake.closedBy.set(7, "dave");
+    await p.poll();
+    expect(await kinds()).toEqual(["pr.closed"]);
+    fake.requests = [];
+    for (let i = 0; i < 12; i++) {
+      advance(20);
+      Object.assign(fake.issues[1] as Obj, { updated_at: now() });
+      await p.poll();
+    }
+    const reads = fake.requests.filter(
+      (r) => r.path.startsWith("/pulls/7") || r.path.startsWith("/issues/7"),
+    );
+    expect(reads).toEqual([]);
+    expect(await kinds()).toEqual(["pr.closed"]);
+  });
+
+  test("an issue that closes, reopens, and closes again stores two closes", async () => {
+    fake.issues.push({
+      id: 66,
+      number: 4,
+      title: "Flaky",
+      state: "open",
+      html_url: "https://github.test/o/r/issues/4",
+      created_at: at(-100),
+      updated_at: at(-100),
+    });
+    const p = poller();
+    await p.poll();
+    const issue = fake.issues[0] as Obj;
+    for (const state of ["closed", "open", "closed"]) {
+      advance(30);
+      Object.assign(issue, {
+        state,
+        updated_at: now(),
+        ...(state === "closed" ? { closed_at: now() } : {}),
+      });
+      await p.poll();
+    }
+    expect(await kinds()).toEqual(["issue.closed", "issue.closed"]);
+  });
+
+  test("it reads at most 10 pages of a list, and logs a warning", async () => {
+    const p = poller();
+    await p.poll();
+    advance(1000);
+    for (let i = 0; i < 600; i++) addComment(1, `c${i}`, at(i % 900));
+    fake.requests = [];
+    await p.poll();
+    const pages = fake.requests.filter((r) =>
+      r.path.startsWith("/issues/comments?"),
+    );
+    expect(pages).toHaveLength(10);
+    expect(await store.since(0, 1000)).toHaveLength(500);
+    expect(logs.map((l) => l.message)).toContain(
+      "github event list has more pages than the poller reads",
+    );
+  });
+
+  test("a rate limit with no time waits 60 s, only for its installation", async () => {
+    const other: WatchedRepo = { repo: "o/s", installationId: 3 };
+    watched = [REPO, other];
+    const p = poller();
+    await p.poll();
+    fake.fail.set("o/r /issues", { status: 429 });
+    fake.requests = [];
+    await p.poll();
+    const repos = () => new Set(fake.requests.map((r) => r.repo));
+    expect(repos()).toEqual(new Set(["o/r", "o/s"]));
+    fake.fail.clear();
+    fake.requests = [];
+    advance(59);
+    await p.poll();
+    expect(repos()).toEqual(new Set(["o/s"]));
+    fake.requests = [];
+    advance(2);
+    await p.poll();
+    expect(repos()).toEqual(new Set(["o/r", "o/s"]));
+  });
+
+  test("a repo that throws does not stop the repos after it", async () => {
+    // Installation 2 cannot mint a token: the app was removed there.
+    watched = [{ repo: "o/gone", installationId: 2 }, REPO];
+    const p = poller();
+    await p.poll();
+    advance(30);
+    addComment(1, "still read");
+    await p.poll();
+    expect(await kinds()).toEqual(["issue.comment"]);
+    expect(
+      logs.filter((l) => l.message === "github event poll of a repo failed"),
+    ).toHaveLength(2);
+  });
+
+  test("each poll deletes events older than 7 days", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    addComment(1, "old soon");
+    await p.poll();
+    expect(await store.since()).toHaveLength(1);
+    advance(7 * 24 * 3600 + 1);
+    await p.poll();
+    expect(await store.since()).toEqual([]);
+  });
+
+  test("a NUL in GitHub text is removed, and the list goes on", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    addComment(1, "a\u0000b");
+    await p.poll();
+    advance(30);
+    addComment(1, "next");
+    await p.poll();
+    expect((await store.since()).map((e) => e.excerpt)).toEqual(["ab", "next"]);
+  });
 
   test("without a GitHub App, it sends no request", async () => {
     await new GithubPoller({

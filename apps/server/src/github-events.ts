@@ -59,6 +59,29 @@ export function excerpt(text: string | null | undefined): string {
     : chars.slice(0, EXCERPT_MAX).join("");
 }
 
+/**
+ * Removes NUL characters, which Postgres text cannot hold. Without this, one
+ * comment with a NUL would stop its list on every poll.
+ */
+function clean<T extends string | null>(text: T): T {
+  return (text === null ? null : text.replaceAll("\u0000", "")) as T;
+}
+
+/** The event with no NUL in its text, and its excerpt cut. */
+function cleaned(event: GithubEvent): GithubEvent {
+  return {
+    ...event,
+    key: clean(event.key),
+    repo: clean(event.repo),
+    sha: clean(event.sha),
+    branch: clean(event.branch),
+    actor: clean(event.actor),
+    authorAssociation: clean(event.authorAssociation),
+    url: clean(event.url),
+    excerpt: excerpt(clean(event.excerpt)),
+  };
+}
+
 /** The events that the sources wrote. Readers read only this. */
 export class GithubEventStore {
   /** Called with the events that `record` stored, after it stored them. */
@@ -73,7 +96,7 @@ export class GithubEventStore {
   async record(events: GithubEvent[]): Promise<StoredGithubEvent[]> {
     const stored: StoredGithubEvent[] = [];
     const recordedAt = this.now();
-    for (const event of events) {
+    for (const event of events.map(cleaned)) {
       const rows = await this.db.query<{ seq: string | number }>(
         `INSERT INTO github_events (key, kind, repo, number, sha, branch, pr_numbers,
            actor, author_association, url, at, excerpt, recorded_at)
@@ -91,14 +114,13 @@ export class GithubEventStore {
           event.authorAssociation,
           event.url,
           event.at,
-          excerpt(event.excerpt),
+          event.excerpt,
           recordedAt,
         ],
       );
       if (rows[0]) {
         stored.push({
           ...event,
-          excerpt: excerpt(event.excerpt),
           seq: Number(rows[0].seq),
           recordedAt,
         });
@@ -106,6 +128,16 @@ export class GithubEventStore {
     }
     if (stored.length > 0) this.onRecorded?.(stored);
     return stored;
+  }
+
+  /** The keys in `keys` that the store has. */
+  async known(keys: string[]): Promise<Set<string>> {
+    if (keys.length === 0) return new Set();
+    const rows = await this.db.query<{ key: string }>(
+      "SELECT key FROM github_events WHERE key IN (SELECT jsonb_array_elements_text($1::text::jsonb))",
+      [JSON.stringify(keys.map(clean))],
+    );
+    return new Set(rows.map((row) => row.key));
   }
 
   /** The events after `seq`, oldest first. */
@@ -177,7 +209,7 @@ const MAX_PAGES = 10;
  * 5 and 65 s after the review. The event keys stop repeats.
  */
 const OVERLAP_MS = 5 * 60_000;
-/** A run that is not completed after this long is no longer waited for. */
+/** A run that is not completed this long after the poller saw it start is no longer read. */
 const PENDING_RUN_MAX_MS = 3 * 24 * 60 * 60_000;
 /** The most open pull requests of a repo whose reviews and statuses are read. */
 const MAX_TRACKED_PRS = 50;
@@ -185,6 +217,8 @@ const MAX_TRACKED_PRS = 50;
 const RATE_LIMIT_DEFAULT_MS = 60_000;
 /** The poller logs a warning when fewer requests than this are left. */
 const RATE_LIMIT_LOW = 500;
+/** A closed pull request's row stays this long, so the overlap does not read it again. */
+const CLOSED_KEEP_MS = 24 * 60 * 60_000;
 
 type ListName = "issues" | "issue-comments" | "review-comments" | "runs";
 
@@ -195,6 +229,15 @@ const LIST_PATHS: Record<ListName, string> = {
   // Runs come newest first by creation time. They have no sort by update.
   runs: `/actions/runs?per_page=${PER_PAGE}`,
 };
+
+/**
+ * The runs that are not completed. A re-run keeps its first `created_at`, so
+ * it can be far down the runs list. These lists show it (#578).
+ */
+const ACTIVE_RUN_LISTS = {
+  "runs-queued": `/actions/runs?status=queued&per_page=${PER_PAGE}`,
+  "runs-in-progress": `/actions/runs?status=in_progress&per_page=${PER_PAGE}`,
+} as const;
 
 interface User {
   login?: string;
@@ -281,8 +324,6 @@ interface ListState {
   cursor: Date;
   /** The time of the first read. No event before it is stored. */
   startedAt: Date;
-  /** For `runs`: the ID and creation time of each run not yet completed. */
-  pending: Record<string, string>;
 }
 
 interface TrackedPr {
@@ -303,6 +344,8 @@ interface RepoPoll {
   watched: WatchedRepo;
   /** Each pull request read in this poll, so that it is read one time. */
   pulls: Map<number, PullItem | null>;
+  /** The runs added to `github_poll_runs` in this poll. */
+  newRuns: Set<number>;
 }
 
 /** GitHub answered with a rate limit. The poller waits until `until`. */
@@ -378,7 +421,15 @@ export class GithubPoller implements GithubEventSource {
       try {
         await this.pollRepo(this.deps.github, watched);
       } catch (error) {
-        if (!(error instanceof RateLimited)) throw error;
+        if (!(error instanceof RateLimited)) {
+          // One repo must not stop the repos after it.
+          this.deps.log.error("github event poll of a repo failed", {
+            repo: watched.repo,
+            installationId: watched.installationId,
+            error,
+          });
+          continue;
+        }
         this.pausedUntil.set(watched.installationId, error.until);
         this.deps.log.warn("github rate limit: event poll waits", {
           repo: watched.repo,
@@ -396,14 +447,29 @@ export class GithubPoller implements GithubEventSource {
   }
 
   private async pollRepo(github: GithubApp, watched: WatchedRepo) {
-    const poll: RepoPoll = { github, watched, pulls: new Map() };
-    const changed = new Set<number>();
-    let prSince: Date | undefined;
-    for (const list of Object.keys(LIST_PATHS) as ListName[]) {
+    const poll: RepoPoll = {
+      github,
+      watched,
+      pulls: new Map(),
+      newRuns: new Set(),
+    };
+    const lists = [
+      ...(Object.keys(LIST_PATHS) as ListName[]).map(
+        (list) => [list, () => this.pollList(poll, list)] as const,
+      ),
+      ...(
+        Object.entries(ACTIVE_RUN_LISTS) as [
+          keyof typeof ACTIVE_RUN_LISTS,
+          string,
+        ][]
+      ).map(
+        ([list, path]) =>
+          [list, () => this.pollActiveRuns(poll, list, path)] as const,
+      ),
+    ];
+    for (const [list, read] of lists) {
       try {
-        const result = await this.pollList(poll, list);
-        for (const number of result.changed) changed.add(number);
-        if (list === "issues") prSince = result.since;
+        await read();
       } catch (error) {
         if (!(error instanceof ReadFailed)) throw error;
         this.deps.log.warn("github event list read failed", {
@@ -413,7 +479,8 @@ export class GithubPoller implements GithubEventSource {
         });
       }
     }
-    await this.pollPulls(poll, changed, prSince ?? this.now());
+    await this.pollPendingRuns(poll);
+    await this.pollPulls(poll);
   }
 
   /**
@@ -490,7 +557,7 @@ export class GithubPoller implements GithubEventSource {
     list: string,
   ): Promise<ListState | undefined> {
     const [row] = await this.deps.db.query<Record<string, unknown>>(
-      "SELECT etag, cursor, started_at, pending FROM github_poll_lists WHERE repo = $1 AND list = $2",
+      "SELECT etag, cursor, started_at FROM github_poll_lists WHERE repo = $1 AND list = $2",
       [repo.toLowerCase(), list],
     );
     if (!row) return undefined;
@@ -498,37 +565,24 @@ export class GithubPoller implements GithubEventSource {
       etag: row.etag as string | null,
       cursor: new Date(row.cursor as string),
       startedAt: new Date(row.started_at as string),
-      pending: (typeof row.pending === "string"
-        ? JSON.parse(row.pending)
-        : row.pending) as Record<string, string>,
     };
   }
 
   private async saveListState(repo: string, list: string, state: ListState) {
     await this.deps.db.query(
-      `INSERT INTO github_poll_lists (repo, list, etag, cursor, started_at, pending)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (repo, list) DO UPDATE SET etag = $3, cursor = $4, pending = $6`,
-      [
-        repo.toLowerCase(),
-        list,
-        state.etag,
-        state.cursor,
-        state.startedAt,
-        JSON.stringify(state.pending),
-      ],
+      `INSERT INTO github_poll_lists (repo, list, etag, cursor, started_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (repo, list) DO UPDATE SET etag = $3, cursor = $4`,
+      [repo.toLowerCase(), list, state.etag, state.cursor, state.startedAt],
     );
   }
 
   /**
-   * Reads one list, and stores its new events. Returns the numbers of the
-   * pull requests that changed, from the issues list, and the time from
-   * which this poll stored events.
+   * Reads one list, and stores its new events. For the issues list, it also
+   * tracks each pull request that changed. It saves the ETag and the cursor
+   * only after this, so a failure reads the list again at the next poll.
    */
-  private async pollList(
-    poll: RepoPoll,
-    list: ListName,
-  ): Promise<{ changed: number[]; since?: Date }> {
+  private async pollList(poll: RepoPoll, list: ListName): Promise<void> {
     const { github, watched } = poll;
     const state = await this.listState(watched.repo, list);
     const first = await this.get(
@@ -537,36 +591,24 @@ export class GithubPoller implements GithubEventSource {
       LIST_PATHS[list],
       state?.etag,
     );
-    if (!first) return { changed: [] };
+    if (!first) return;
     const page1 = itemsOf(first.body);
     if (!state) {
-      // The first poll of the repo starts from now: no old events.
-      const pending: Record<string, string> = {};
-      if (list === "runs") {
-        for (const run of page1 as RunItem[]) {
-          if (run.status !== "completed") pending[run.id] = run.created_at;
-        }
-      }
+      // The first poll of the repo starts from now: no old events. The
+      // active run lists add the runs that are not completed.
+      if (list === "issues") await this.trackOpenPulls(poll, first.date);
       await this.saveListState(watched.repo, list, {
         etag: first.etag,
         cursor: first.date,
         startedAt: first.date,
-        pending,
       });
-      if (list === "issues") await this.trackOpenPulls(poll, first.date);
-      return { changed: [] };
+      return;
     }
     const since = Math.max(
       state.cursor.getTime() - OVERLAP_MS,
       state.startedAt.getTime(),
     );
-    // Read more pages until the last item of a page is older than this.
-    let stopAt = since;
-    if (list === "runs") {
-      for (const created of Object.values(state.pending)) {
-        stopAt = Math.min(stopAt, time(created));
-      }
-    }
+    // Read more pages until the last item of a page is older than `since`.
     const orderTime = (item: { created_at: string; updated_at: string }) =>
       time(list === "runs" ? item.created_at : item.updated_at);
     type Item = IssueItem & CommentItem & RunItem;
@@ -574,7 +616,7 @@ export class GithubPoller implements GithubEventSource {
     let page = page1 as Item[];
     for (let n = 2; n <= MAX_PAGES; n++) {
       const last = page.at(-1);
-      if (page.length < PER_PAGE || !last || orderTime(last) < stopAt) break;
+      if (page.length < PER_PAGE || !last || orderTime(last) < since) break;
       const next = await this.get(
         github,
         watched,
@@ -591,47 +633,164 @@ export class GithubPoller implements GithubEventSource {
     }
     let cursor = state.cursor.getTime();
     for (const item of items) cursor = Math.max(cursor, time(item.updated_at));
-    const events: GithubEvent[] = [];
-    const changed = new Set<number>();
-    const pending = { ...state.pending };
+    let events: GithubEvent[] = [];
     for (const item of items) {
       if (list === "issues") {
         if (time(item.updated_at) < since) continue;
         events.push(...issueEvents(watched.repo, item, since));
-        if (item.pull_request) changed.add(item.number);
       } else if (list === "issue-comments") {
         if (time(item.created_at) < since) continue;
         events.push(commentEvent(watched.repo, item, "issue.comment"));
       } else if (list === "review-comments") {
         if (time(item.created_at) < since) continue;
         events.push(commentEvent(watched.repo, item, "pr.review_comment"));
-      } else {
-        const wasPending = String(item.id) in pending;
-        if (item.status !== "completed") {
-          if (time(item.created_at) >= since || wasPending) {
-            pending[item.id] = item.created_at;
-          }
-          continue;
-        }
-        delete pending[item.id];
-        if (time(item.updated_at) >= since || wasPending) {
-          events.push(runEvent(watched.repo, item));
-        }
+      } else if (item.status !== "completed") {
+        if (time(item.created_at) >= since) await this.addRun(poll, item.id);
+      } else if (time(item.updated_at) >= since) {
+        events.push(runEvent(watched.repo, item));
+        await this.dropRun(watched.repo, item.id);
       }
     }
-    const now = this.now().getTime();
-    for (const [id, created] of Object.entries(pending)) {
-      if (now - time(created) > PENDING_RUN_MAX_MS) delete pending[id];
+    if (list === "issues") {
+      // An item in the overlap was handled before: no detail reads again.
+      const known = await this.deps.store.known(events.map((e) => e.key));
+      events = events.filter((event) => !known.has(event.key));
+      await this.completeIssueEvents(poll, events);
+      await this.trackChanged(
+        poll,
+        items.filter(
+          (item) => item.pull_request && time(item.updated_at) >= since,
+        ),
+        new Date(since),
+      );
     }
-    await this.completeIssueEvents(poll, events);
     await this.deps.store.record(events);
     await this.saveListState(watched.repo, list, {
       etag: first.etag,
       cursor: new Date(cursor),
       startedAt: state.startedAt,
-      pending,
     });
-    return { changed: [...changed], since: new Date(since) };
+  }
+
+  /** Adds each run of a list of runs that are not completed to `github_poll_runs`. */
+  private async pollActiveRuns(poll: RepoPoll, list: string, path: string) {
+    const state = await this.listState(poll.watched.repo, list);
+    const read = await this.get(poll.github, poll.watched, path, state?.etag);
+    if (!read) return;
+    for (const run of itemsOf(read.body) as RunItem[]) {
+      if (run.status !== "completed") await this.addRun(poll, run.id);
+    }
+    await this.saveListState(poll.watched.repo, list, {
+      etag: read.etag,
+      cursor: read.date,
+      startedAt: state?.startedAt ?? read.date,
+    });
+  }
+
+  private async addRun(poll: RepoPoll, id: number) {
+    const rows = await this.deps.db.query(
+      `INSERT INTO github_poll_runs (repo, run_id, added_at) VALUES ($1, $2, $3)
+       ON CONFLICT (repo, run_id) DO NOTHING RETURNING run_id`,
+      [poll.watched.repo.toLowerCase(), id, this.now()],
+    );
+    if (rows.length > 0) poll.newRuns.add(id);
+  }
+
+  private async dropRun(repo: string, id: number) {
+    await this.deps.db.query(
+      "DELETE FROM github_poll_runs WHERE repo = $1 AND run_id = $2",
+      [repo.toLowerCase(), id],
+    );
+  }
+
+  /**
+   * Reads each run that is not completed, with its ETag, and stores its end.
+   * A run added in this poll is read at the next poll.
+   */
+  private async pollPendingRuns(poll: RepoPoll) {
+    const { github, watched } = poll;
+    const rows = await this.deps.db.query<{
+      run_id: string | number;
+      etag: string | null;
+      added_at: string | Date;
+    }>(
+      "SELECT run_id, etag, added_at FROM github_poll_runs WHERE repo = $1 ORDER BY run_id",
+      [watched.repo.toLowerCase()],
+    );
+    const now = this.now().getTime();
+    for (const row of rows) {
+      const id = Number(row.run_id);
+      if (poll.newRuns.has(id)) continue;
+      if (now - new Date(row.added_at).getTime() > PENDING_RUN_MAX_MS) {
+        await this.dropRun(watched.repo, id);
+        continue;
+      }
+      try {
+        const read = await this.get(
+          github,
+          watched,
+          `/actions/runs/${id}`,
+          row.etag,
+        );
+        if (!read) continue;
+        const run = read.body as RunItem;
+        if (run?.status === "completed") {
+          await this.deps.store.record([runEvent(watched.repo, run)]);
+          await this.dropRun(watched.repo, id);
+        } else {
+          await this.deps.db.query(
+            "UPDATE github_poll_runs SET etag = $3 WHERE repo = $1 AND run_id = $2",
+            [watched.repo.toLowerCase(), id, read.etag],
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof ReadFailed)) throw error;
+        if (error.status === 404) await this.dropRun(watched.repo, id);
+        this.deps.log.warn("github run read failed", {
+          repo: watched.repo,
+          runId: id,
+          status: error.status,
+        });
+      }
+    }
+  }
+
+  /**
+   * Tracks each pull request of the issues list that changed since the
+   * poller last handled it. A 404 skips the pull request. Any other error
+   * stops the list, so that it is read again at the next poll.
+   */
+  private async trackChanged(poll: RepoPoll, items: IssueItem[], since: Date) {
+    const repo = poll.watched.repo.toLowerCase();
+    for (const item of items) {
+      const [row] = await this.deps.db.query<{
+        seen_updated_at: string | Date | null;
+      }>(
+        "SELECT seen_updated_at FROM github_poll_prs WHERE repo = $1 AND number = $2",
+        [repo, item.number],
+      );
+      if (
+        row?.seen_updated_at &&
+        new Date(row.seen_updated_at).getTime() >= time(item.updated_at)
+      ) {
+        continue;
+      }
+      let pull: PullItem | null;
+      try {
+        pull = await this.pull(poll, item.number);
+      } catch (error) {
+        if (!(error instanceof ReadFailed) || error.status !== 404) throw error;
+        this.deps.log.warn("github pull request read failed", {
+          repo: poll.watched.repo,
+          number: item.number,
+          status: error.status,
+        });
+        continue;
+      }
+      if (pull) {
+        await this.track(poll.watched.repo, pull, since, item.updated_at);
+      }
+    }
   }
 
   /** One pull request, read at most one time in a poll. */
@@ -688,18 +847,22 @@ export class GithubPoller implements GithubEventSource {
       `/pulls?state=open&sort=updated&direction=desc&per_page=${MAX_TRACKED_PRS}`,
     );
     for (const pull of itemsOf(read?.body) as PullItem[]) {
-      await this.track(poll.watched.repo, pull, since);
+      await this.track(poll.watched.repo, pull, since, pull.updated_at);
     }
   }
 
-  private async track(repo: string, pull: PullItem, since: Date) {
-    // A new head gets its statuses from `since`. The same head keeps its ETag.
+  /**
+   * Adds or updates the row of a pull request. `seen` is the issues list
+   * `updated_at` that this handles. A new head gets its statuses from
+   * `since`. The same head keeps its ETag.
+   */
+  private async track(repo: string, pull: PullItem, since: Date, seen: string) {
     await this.deps.db.query(
       `INSERT INTO github_poll_prs (repo, number, url, head_sha, branch,
-         reviews_since, status_since, started_at, changed_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7)
+         reviews_since, status_since, started_at, seen_updated_at, closed, changed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $8, $9, $7)
        ON CONFLICT (repo, number) DO UPDATE SET url = $3, head_sha = $4, branch = $5,
-         changed_at = $7,
+         changed_at = $7, seen_updated_at = $8, closed = $9, done = false,
          status_etag = CASE WHEN github_poll_prs.head_sha = $4
            THEN github_poll_prs.status_etag END,
          status_since = CASE WHEN github_poll_prs.head_sha = $4
@@ -712,38 +875,29 @@ export class GithubPoller implements GithubEventSource {
         pull.head.ref,
         since,
         this.now(),
+        new Date(seen),
+        pull.state !== "open",
       ],
     );
   }
 
   /**
-   * Updates the tracked pull requests from the ones that changed, then reads
-   * the reviews and the head statuses of each tracked one. A closed pull
-   * request is read one more time, then no longer tracked.
+   * Reads the reviews and the head statuses of each tracked pull request:
+   * the open ones (at most `MAX_TRACKED_PRS`, the ones that changed last),
+   * and each closed one one more time.
    */
-  private async pollPulls(poll: RepoPoll, changed: Set<number>, since: Date) {
+  private async pollPulls(poll: RepoPoll) {
     const repo = poll.watched.repo.toLowerCase();
-    const done = new Set<number>();
-    for (const number of changed) {
-      try {
-        const pull = await this.pull(poll, number);
-        if (!pull) continue;
-        await this.track(poll.watched.repo, pull, since);
-        if (pull.state !== "open") done.add(number);
-      } catch (error) {
-        if (!(error instanceof ReadFailed)) throw error;
-        this.deps.log.warn("github pull request read failed", {
-          repo: poll.watched.repo,
-          number,
-          status: error.status,
-        });
-      }
-    }
+    await this.deps.db.query(
+      "DELETE FROM github_poll_prs WHERE repo = $1 AND done AND changed_at < $2",
+      [repo, new Date(this.now().getTime() - CLOSED_KEEP_MS)],
+    );
     const rows = await this.deps.db.query<Record<string, unknown>>(
-      "SELECT * FROM github_poll_prs WHERE repo = $1 ORDER BY changed_at DESC, number DESC",
+      "SELECT * FROM github_poll_prs WHERE repo = $1 AND NOT done ORDER BY changed_at DESC, number DESC",
       [repo],
     );
-    for (const [index, row] of rows.entries()) {
+    let open = 0;
+    for (const row of rows) {
       const tracked: TrackedPr = {
         number: Number(row.number),
         url: row.url as string,
@@ -755,18 +909,21 @@ export class GithubPoller implements GithubEventSource {
         statusSince: new Date(row.status_since as string),
         startedAt: new Date(row.started_at as string),
       };
-      if (index >= MAX_TRACKED_PRS) {
-        done.add(tracked.number);
+      if (!row.closed && ++open > MAX_TRACKED_PRS) {
+        await this.deps.db.query(
+          "DELETE FROM github_poll_prs WHERE repo = $1 AND number = $2",
+          [repo, tracked.number],
+        );
         continue;
       }
       await this.pollReviews(poll, tracked);
       await this.pollStatuses(poll, tracked);
-    }
-    for (const number of done) {
-      await this.deps.db.query(
-        "DELETE FROM github_poll_prs WHERE repo = $1 AND number = $2",
-        [repo, number],
-      );
+      if (row.closed) {
+        await this.deps.db.query(
+          "UPDATE github_poll_prs SET done = true WHERE repo = $1 AND number = $2",
+          [repo, tracked.number],
+        );
+      }
     }
   }
 

@@ -359,7 +359,7 @@ Repository permissions, each with the code that needs it (`repoPermissions` and 
 | Metadata | Read | GitHub adds it to every app. |
 
 The app has no permission for CI results.
-The GitHub event poller (see GitHub events) reads Actions runs and commit statuses with a token for Contents, Issues, and Pull requests read.
+The GitHub event poller (see GitHub events) reads Actions runs and commit statuses with a token for Issues and Pull requests read.
 GitHub lets any token read the CI results of a public repo, so this works for public repos.
 On a private repo, these two reads can answer 403 or 404: the poller logs `github event list read failed` or `github status read failed`, and still reads the other lists.
 To read CI on private repos, add Actions read and Commit statuses read to the app, and update this section, `deploy/README.md`, and the setup prompt.
@@ -370,20 +370,42 @@ To read CI on private repos, add Actions read and Commit statuses read to the ap
 GitHub cannot reach the control plane on the LAN, so the server polls GitHub.
 Until subscriptions come (#542), no repo is watched, and the poller sends no request.
 
-- `GITHUB_EVENT_POLL_SECONDS` sets the time between two polls. Default 30.
+- `GITHUB_EVENT_POLL_SECONDS` sets the time between two polls.
+  Default 30.
 - Each poll reads 4 lists of each watched repo, each with the ETag of its last answer: issues and pull requests (all states, by update time), issue comments, pull request review comments, and Actions runs.
 - An unchanged list answers 304, which costs no rate limit.
-- When a list changed, the poller reads more pages until it reaches its cursor, the newest update time that it read before, at most 10 pages.
-- It also reads items up to 5 minutes before its cursor, because a list can show an item late, with its earlier time. In a check on GitHub, a review changed the pull request's `updated_at` in the issues list between 5 and 65 s after the review. The event keys stop repeats, so two events with the same time are both stored, and one event is stored one time.
-- The first poll of a repo starts from now: it stores no old events. After a stop of the server, the next poll reads from the saved cursors, so it stores the events of the stop.
-- For each open pull request (at most 50 for each repo, newest first), the poller reads its reviews and the commit statuses of its head, each with an ETag. A commit status does not change a pull request in the issues list, so the poller reads them on each poll.
-- For each pull request that changed, it reads `GET /pulls/{n}` for the head. For each close, it reads `GET /issues/{n}` for the person who closed it.
+- When a list changed, the poller reads more pages until it reaches its cursor, the newest update time that it read before.
+  It reads at most 10 pages, and logs `github event list has more pages than the poller reads` when there are more.
+- It also reads items up to 5 minutes before its cursor, because a list can show an item late, with its earlier time.
+  In a check on GitHub, a review changed the pull request's `updated_at` in the issues list between 5 and 65 s after the review.
+  The event keys stop repeats, so two events with the same time are both stored, and one event is stored one time.
+- The first poll of a repo starts from now: it stores no old events.
+  After a stop of the server, the next poll reads from the saved cursors, so it stores the events of the stop.
+- The poller saves the ETag and the cursor of a list only after it stored the list's events and tracked its pull requests.
+  If a read fails, the next poll reads the list again.
+- Actions runs: the poller also reads the queued and the in-progress runs (`?status=queued` and `?status=in_progress`), each with an ETag.
+  It keeps each run that is not completed in `github_poll_runs`, and reads it (`GET /actions/runs/{id}`) with its ETag on each poll until it completes, for at most 3 days.
+  A re-run keeps its first `created_at`, so it can be far down the runs list, but these lists show it.
+  A re-run that starts and completes between two polls is stored only if it is in the pages of the runs list that the poll reads.
+- Tracked pull requests: at the first poll, the 50 open pull requests that GitHub updated last.
+  After that, each pull request that changes in the issues list.
+  At most 50 open ones for each repo: the 50 that the poller saw change last.
+- For each tracked open pull request, the poller reads its reviews and the commit statuses of its head on each poll, each with an ETag.
+  A commit status does not change a pull request in the issues list, and a review changes it late, so the poller does not wait for a change.
+- When a tracked pull request closes, the poller reads its reviews and statuses one more time, and then no more.
+- For each pull request that changed since the poller last handled it, it reads `GET /pulls/{n}` for the head.
+  For each new close, it reads `GET /issues/{n}` for the person who closed it.
+  An item in the overlap that the poller handled before gets no more reads.
 - Event kinds: `issue.opened`, `issue.closed`, `issue.comment`, `pr.opened`, `pr.closed`, `pr.merged`, `pr.review`, `pr.review_comment`, and `ci.completed` (a completed Actions run, or a commit status of `success`, `failure`, or `error`).
 - Each event has a unique key, the kind, the repo, the number, the SHA and branch if it has them, the pull request numbers of a CI result, the actor, `author_association`, the link, the time, and an excerpt of at most 500 characters.
+- The store removes NUL characters from the text, because Postgres text cannot hold them.
 - The server deletes an event 7 days after it stored it.
-- If GitHub answers with a rate limit, the poller sends no request for that installation until the time that GitHub gives (`retry-after`, or `x-ratelimit-reset`), or for 60 s if it gives none. It logs `github rate limit is low` when fewer than 500 requests are left.
+- If GitHub answers with a rate limit, the poller sends no request for that installation until the time that GitHub gives (`retry-after`, or `x-ratelimit-reset`), or for 60 s if it gives none.
+  It logs `github rate limit is low` when fewer than 500 requests are left.
 - If one list or call answers 403 or 404, the poller logs it and still reads the others.
-- Readers read only `GithubEventStore`. A webhook relay can replace the poller later and write to the same store.
+- If the poll of one repo fails, for example because the app can no longer make a token for it, the poller logs `github event poll of a repo failed` and polls the next repo.
+- Readers read only `GithubEventStore`.
+  A webhook relay can replace the poller later and write to the same store.
 
 ## Setup templates
 

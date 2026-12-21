@@ -75,6 +75,18 @@ export interface GithubApp {
     etag?: string,
   ): Promise<{ commit: string; etag: string | null } | "not-modified">;
   /**
+   * One GET of a repo API path, such as `/issues?state=all`, for the event
+   * poller (#578). It uses a read installation token for issues and pull
+   * requests. With `etag`, an unchanged answer is 304. It never
+   * throws for an HTTP status: the caller reads the status and headers.
+   */
+  repoRead(
+    installationId: number,
+    repo: string,
+    path: string,
+    etag?: string,
+  ): Promise<GithubRead>;
+  /**
    * What GitHub says about a branch's protection (#43, #295). It throws only
    * if the active ruleset rules cannot be read.
    */
@@ -84,6 +96,19 @@ export interface GithubApp {
     branch: string,
   ): Promise<BranchProtection>;
 }
+
+/** An answer of `repoRead`. `body` is null for a 304 or a body that is not JSON. */
+export interface GithubRead {
+  status: number;
+  headers: Headers;
+  body: unknown;
+}
+
+/** The token permissions of `repoRead`. */
+const EVENT_READ_PERMISSIONS = {
+  issues: "read",
+  pull_requests: "read",
+};
 
 /** The rule types that block force-push and deletion of a branch. */
 export const GUARD_RULES = ["non_fast_forward", "deletion"] as const;
@@ -265,15 +290,17 @@ export class RealGithubApp implements GithubApp {
   }
 
   /**
-   * A read token for `branchHead`, kept in memory until 5 minutes before it
-   * expires. `fresh` skips the kept token, as after a 401.
+   * A read token for `branchHead` (`read`) or `repoRead` (`events`), kept in
+   * memory until 5 minutes before it expires. `fresh` skips the kept token,
+   * as after a 401.
    */
   private async readToken(
     installationId: number,
     repo: string,
     fresh: boolean,
+    kind: "read" | "events" = "read",
   ): Promise<string> {
-    const key = `${installationId}:${repo}`;
+    const key = `${kind}:${installationId}:${repo}`;
     const kept = this.readTokens.get(key);
     if (
       !fresh &&
@@ -282,9 +309,39 @@ export class RealGithubApp implements GithubApp {
     ) {
       return kept.token;
     }
-    const minted = await this.installationToken(installationId, repo, "read");
+    const minted =
+      kind === "read"
+        ? await this.installationToken(installationId, repo, "read")
+        : await this.mint(installationId, repo, EVENT_READ_PERMISSIONS);
     this.readTokens.set(key, minted);
     return minted.token;
+  }
+
+  async repoRead(
+    installationId: number,
+    repo: string,
+    path: string,
+    etag?: string,
+  ): Promise<GithubRead> {
+    const read = (token: string) =>
+      fetch(`${this.api}/repos/${repo}${path}`, {
+        headers: {
+          ...this.headers(`Bearer ${token}`),
+          ...(etag ? { "If-None-Match": etag } : {}),
+        },
+      });
+    let response = await read(
+      await this.readToken(installationId, repo, false, "events"),
+    );
+    // GitHub revoked the kept token early: get a new one, once.
+    if (response.status === 401) {
+      response = await read(
+        await this.readToken(installationId, repo, true, "events"),
+      );
+    }
+    const body =
+      response.status === 304 ? null : await response.json().catch(() => null);
+    return { status: response.status, headers: response.headers, body };
   }
 
   async branchHead(

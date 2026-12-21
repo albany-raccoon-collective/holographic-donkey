@@ -20,6 +20,7 @@ import {
   type BranchProtection,
   type GithubApp,
   GithubError,
+  type GithubRead,
   type ReachableRepo,
   type RepoAccess,
   type UserTokens,
@@ -70,6 +71,15 @@ export class FakeGithub implements GithubApp {
     if (!this.holdKinds.has(permission) || !this.hold) return;
     this.holding++;
     await this.hold;
+  }
+
+  /** The event poller's reads (#578). Its tests use a fake GitHub server. */
+  async repoRead(): Promise<GithubRead> {
+    return {
+      status: 404,
+      headers: new Headers(),
+      body: { message: "Not Found" },
+    };
   }
 
   authorizeUrl(state: string): string {
@@ -328,6 +338,7 @@ export async function startServer(
     huskTemplate: "husk-template",
     lifecycle: { ...DEFAULT_LIFECYCLE, ...options.lifecycle },
     basePollIntervalMs: 300_000,
+    githubEventPollMs: 30_000,
     buildTimeoutMs: 3_600_000,
     webDistDir: options.webDistDir,
     autoUpdateStatusFile: options.autoUpdateStatusFile,

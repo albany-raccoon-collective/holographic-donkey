@@ -109,6 +109,7 @@ async function serve(): Promise<void> {
   app.services.turns.startSweeper();
   app.services.turns.husks.startSweeper();
   app.services.templates.startPolling(config.basePollIntervalMs);
+  app.services.githubPoller.start();
   const web = Bun.serve({ ...config.webListen, ...app.web });
   const husk = Bun.serve({ ...config.huskListen, ...app.husk });
   const internal = Bun.serve({ ...config.internalListen, ...app.internal });

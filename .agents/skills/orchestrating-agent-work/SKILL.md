@@ -252,6 +252,7 @@ You may change only: <directories from the issue's Scope>
 Already decided: <decisions not yet in the issue, or "see the issue's Decided section">
 You cannot reach the orchestrator with a tool. Do not use send_thread_message.
 End each turn with the report as your final answer: the PR link, the full head SHA, the CI result on that SHA or "CI not readable", and what you could not verify.
+If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
 If `gh pr checks` fails, do not wait for CI. The orchestrator reads it.
 If you need a decision, ask it on the issue, give it in your final answer, and stop.
 ```
@@ -289,6 +290,7 @@ Look hardest at: <the riskiest parts>
 Do not set review/agent. In the review comment, write "`review/agent`: not set, the orchestrator sets it".
 You cannot reach the orchestrator or the author with a tool. Do not use send_thread_message.
 End each turn with the report as your final answer: the verdict, the full reviewed SHA, the one-line reason, the comment URL, each blocking finding with its smallest fix, and any finding that needs a decision.
+If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
 ```
 
 When the reviewer reports, set the status:

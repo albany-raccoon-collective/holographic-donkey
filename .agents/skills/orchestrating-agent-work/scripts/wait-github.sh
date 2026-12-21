@@ -16,8 +16,9 @@
 # A failed gh call is not a change: the script reads again at the next
 # interval. If no read succeeds before the time limit, it exits 1.
 #
-# The output has only numbers, SHAs, states, and links. It never has titles,
-# comment text, or other author text.
+# The output has only numbers, SHAs, final states, and links into the repo
+# (https://github.com/<owner>/<repo>/...). It never has titles, comment text,
+# or other author text. Without --repo, it gets the repo with gh repo view.
 set -uo pipefail
 
 usage() {
@@ -28,6 +29,7 @@ usage() {
 timeout=600
 interval=30
 repo=()
+repo_name=""
 snapshot=""
 prs=()
 issues=()
@@ -50,6 +52,7 @@ while (($# > 0)); do
   --repo)
     [[ ${2:-} =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || usage
     repo=(--repo "$2")
+    repo_name=$2
     shift 2
     ;;
   --pr)
@@ -74,19 +77,23 @@ done
 
 # Each snapshot line is "<key><TAB><value>". The key starts with the subject
 # ("pr <n>", "issue <n>", or "open-issue"). Each value is a number, a SHA, a
-# state, or a link. jq replaces any other value with "invalid", so author text
-# cannot get into the output.
+# state, or a link. jq replaces any other value with "invalid", and any link
+# outside https://github.com/<owner>/<repo>/ with "other", so author text cannot
+# get into the output. Checks and statuses without a final result are left
+# out, so only a final result is a change.
 jq_lib='
   def safe(re): if type == "string" and test(re) then . else "invalid" end;
   def state: safe("^[A-Z_]+$");
-  def link: if . == null then "none" else safe("^https://[A-Za-z0-9._~/?#=&%:+-]+$") end;
+  def link: if . == null then "none"
+    elif type == "string" and startswith($base) and test("^https://github[.]com/[A-Za-z0-9._~/?#=&%:+-]+$") then .
+    else "other" end;
   def hash: tostring | explode | reduce .[] as $c (7; (. * 31 + $c) % 1000000007);
 '
 
 read_pr() {
   local json
   json=$(gh pr view "$1" "${repo[@]}" --json headRefOid,state,reviews,comments,statusCheckRollup 2>/dev/null) || return 1
-  jq -er --arg n "$1" "$jq_lib"'
+  jq -er --arg n "$1" --arg base "$base" "$jq_lib"'
     "pr \($n) watched\tyes",
     "pr \($n) head\t\(.headRefOid | safe("^[0-9a-f]{40}$"))",
     "pr \($n) state\t\(.state | state)",
@@ -94,10 +101,11 @@ read_pr() {
     "pr \($n) comments\t\(.comments | length) \(.comments[-1].url | link)",
     (.statusCheckRollup // []
       | map(if .__typename == "StatusContext"
-        then {key: ("s" + (.context | hash | tostring)), state: .state, url: .targetUrl}
-        else {key: ("c" + ("\(.workflowName // "")/\(.name)" | hash | tostring)),
-          state: (if (.conclusion // "") != "" then .conclusion else .status end),
-          url: .detailsUrl}
+        then select(.state != "PENDING" and .state != "EXPECTED")
+          | {key: ("s" + (.context | hash | tostring)), state: .state, url: .targetUrl}
+        else select(.status == "COMPLETED")
+          | {key: ("c" + ("\(.workflowName // "")/\(.name)" | hash | tostring)),
+          state: .conclusion, url: .detailsUrl}
         end)
       | group_by(.key) | map(last) | .[]
       | "pr \($n) check \(.key)\t\(.state | state) \(.url | link)")
@@ -107,7 +115,7 @@ read_pr() {
 read_issue() {
   local json
   json=$(gh issue view "$1" "${repo[@]}" --json state,comments 2>/dev/null) || return 1
-  jq -er --arg n "$1" "$jq_lib"'
+  jq -er --arg n "$1" --arg base "$base" "$jq_lib"'
     "issue \($n) watched\tyes",
     "issue \($n) state\t\(.state | state)",
     "issue \($n) comments\t\(.comments | length) \(.comments[-1].url | link)"
@@ -117,7 +125,7 @@ read_issue() {
 read_open_issues() {
   local json
   json=$(gh issue list "${repo[@]}" --state open --limit 1000 --json number,url 2>/dev/null) || return 1
-  jq -er "$jq_lib"'
+  jq -er --arg base "$base" "$jq_lib"'
     "open-issue watched\tyes",
     (.[] | "open-issue \(.number | tostring | safe("^[0-9]+$"))\t\(.url | link)")
   ' <<<"$json"
@@ -126,6 +134,17 @@ read_open_issues() {
 # Prints the full snapshot, sorted. Fails if any gh or jq call fails.
 read_github() {
   local n
+  if [[ -z $repo_name ]]; then
+    repo_name=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || {
+      repo_name=""
+      return 1
+    }
+    [[ $repo_name =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
+      repo_name=""
+      return 1
+    }
+  fi
+  base="https://github.com/$repo_name/"
   {
     for n in "${prs[@]}"; do read_pr "$n" || return 1; done
     for n in "${issues[@]}"; do read_issue "$n" || return 1; done
@@ -171,13 +190,16 @@ while :; do
       echo "wait-github: wrote a new snapshot; waiting for a change" >&2
     else
       found=$(changes "$snapshot" <(printf '%s\n' "$current"))
+      # Print before the write: if the script stops between the two, the next
+      # run shows the change again, and does not lose it.
+      [[ -z $found ]] || printf '%s\n' "$found"
       if [[ $current != "$(cat "$snapshot")" ]]; then
-        write_snapshot "$current" || exit 1
+        write_snapshot "$current" || {
+          echo "wait-github: could not write $snapshot" >&2
+          exit 1
+        }
       fi
-      if [[ -n $found ]]; then
-        printf '%s\n' "$found"
-        exit 0
-      fi
+      [[ -z $found ]] || exit 0
     fi
   else
     echo "wait-github: a gh call failed; trying again in $interval s" >&2

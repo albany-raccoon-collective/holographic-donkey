@@ -55,6 +55,11 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+// The only names that the runners in these tests get from the real
+// environment. A husk's environment has real tokens, such as GH_TOKEN, so
+// the tests never give the runner all of process.env (#555).
+const baseEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
+
 function makeRunner(options: Partial<AgentRunnerOptions> = {}): AgentRunner {
   const stateDir = join(dir, "state");
   const runner = new AgentRunner({
@@ -65,7 +70,7 @@ function makeRunner(options: Partial<AgentRunnerOptions> = {}): AgentRunner {
     apiKeyHelper: "/bin/false",
     killGraceMs: 500,
     env: {
-      ...process.env,
+      ...baseEnv,
       FAKE_CLAUDE_LOG: join(dir, "claude.jsonl"),
       FAKE_CLAUDE_STATE_DIR: stateDir,
       ANTHROPIC_API_KEY: "must-not-reach-claude",
@@ -247,7 +252,7 @@ test("each turn runs claude with its own effort after extraArgs, also when resum
   const runner = makeRunner({
     extraArgs: ["--effort", "medium"],
     env: {
-      ...process.env,
+      ...baseEnv,
       FAKE_CLAUDE_LOG: join(dir, "claude.jsonl"),
       FAKE_CLAUDE_STATE_DIR: join(dir, "state"),
       CLAUDE_CODE_EFFORT_LEVEL: "low",
@@ -343,7 +348,7 @@ test("each turn loads envFile into Claude Code's environment, and the file canno
   expect(vars1.NODE_OPTIONS).toBe("--max-old-space-size=99");
   expect(vars1.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:1");
   expect(vars1.ANTHROPIC_API_KEY).toBeUndefined();
-  expect(vars1.HOME).toBe(process.env.HOME);
+  expect(vars1.HOME).toBe(baseEnv.HOME);
   expect(vars1.HD_X).toBeUndefined();
   expect(diagnostics).toEqual([
     `turn turn-env-1: skipped reserved names in ${envFile}: ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY, HOME, HD_X`,
@@ -356,7 +361,7 @@ test("each turn loads envFile into Claude Code's environment, and the file canno
   );
   const vars2 = await turn("turn-env-2");
   expect(vars2.PROBE_SECRET).toBe("test-second-not-real");
-  expect(vars2.NODE_OPTIONS).toBe(process.env.NODE_OPTIONS);
+  expect(vars2.NODE_OPTIONS).toBeUndefined();
 
   // A file that does not parse gives no entries, not the lines before the error.
   writeFileSync(
@@ -453,7 +458,7 @@ test("a pathFile that is missing or not valid gives Claude Code the runner's PAT
       },
     }),
   );
-  const fallback = `${process.env.PATH}:${process.env.HOME}/.local/bin:${process.env.HOME}/.bun/bin:${process.env.HOME}/.cargo/bin:${process.env.HOME}/go/bin`;
+  const fallback = `${baseEnv.PATH}:${baseEnv.HOME}/.local/bin:${baseEnv.HOME}/.bun/bin:${baseEnv.HOME}/.cargo/bin:${baseEnv.HOME}/go/bin`;
   const turn = async (turnId: string) => {
     conn.send(start(turnId));
     await until(() => conn.ended(turnId).length === 1);
@@ -464,7 +469,7 @@ test("a pathFile that is missing or not valid gives Claude Code the runner's PAT
   // Text that an rc file printed, and a relative folder.
   writeFileSync(pathFile, "welcome\n/usr/bin");
   expect(await turn("turn-text")).toBe(fallback);
-  writeFileSync(pathFile, `bin:${process.env.PATH}`);
+  writeFileSync(pathFile, `bin:${baseEnv.PATH}`);
   expect(await turn("turn-relative")).toBe(fallback);
   // A list of absolute folders, but one byte over the limit.
   writeFileSync(pathFile, `/${"a".repeat(AGENT_PATH_MAX_LENGTH)}`);

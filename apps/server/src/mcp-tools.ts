@@ -4,6 +4,7 @@ import type { McpScope } from "./auth/mcp-tokens.ts";
 import { HttpError } from "./http.ts";
 import { listProjects } from "./routes/projects.ts";
 import {
+  archiveThread,
   cancelTurn,
   getThread,
   listThreads,
@@ -60,15 +61,19 @@ const SEND_RULES =
 /** One audit row for a send tool call that changed something (#513, Q2). Never the text. */
 const audited = (
   s: Services,
-  action: "mcp.thread-started" | "mcp.message-sent" | "mcp.turn-cancelled",
+  action:
+    | "mcp.thread-started"
+    | "mcp.message-sent"
+    | "mcp.turn-cancelled"
+    | "mcp.thread-archived",
   caller: McpCaller,
   threadId: string,
-  turnId: string,
+  turnId?: string,
 ) =>
   s.audit.record({
     action,
     actorUserId: caller.userId,
-    details: { tokenId: caller.tokenId, threadId, turnId },
+    details: { tokenId: caller.tokenId, threadId, ...(turnId && { turnId }) },
   });
 
 const START_INPUT = z.object({
@@ -276,6 +281,23 @@ export function mcpTools(s: Services): McpTool[] {
           );
         }
         return { turn };
+      },
+    },
+    {
+      name: "archive_thread",
+      description: `Archive a thread that you are a member of, for all its members, and pause its husk. A thread with a queued or running turn gets turn-active: wait for the turn to end, or cancel it, then archive. A new message unarchives the thread. ${UNTRUSTED}`,
+      input: z.object({ threadId: THREAD_ID }),
+      scope: "send",
+      handler: async (caller, args) => {
+        const { thread, changed } = await archiveThread(
+          s,
+          caller.userId,
+          args.threadId as string,
+        );
+        if (changed && thread) {
+          await audited(s, "mcp.thread-archived", caller, thread.id);
+        }
+        return { thread };
       },
     },
   ];

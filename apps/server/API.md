@@ -244,6 +244,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `start_thread` | `send` | `{ projectId, title?, text, turnId, model?, effort? }` | `{ thread: Thread, turn: Turn }`: a new thread in a project that the token's user owns, with the user as creator and member, and its first message as a queued turn. The thread, the membership, and the turn are made in one transaction. |
 | `send_message` | `send` | `{ threadId, text, turnId, model?, effort? }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/messages` |
 | `cancel_turn` | `send` | `{ threadId, turnId }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/turns/:turnId/cancel` |
+| `archive_thread` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/archive`, also 409 `turn-active` (#545) |
 
 ```ts
 type ThreadItem = {
@@ -271,10 +272,11 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - The same `turnId` again returns the same turn and makes nothing. For `start_thread`, it also returns the same thread, also for two calls at the same time.
 - A `turnId` that another message uses gets `conflict`. For `start_thread`, a `turnId` that is not the first turn of a thread that the user made in that project also gets `conflict`.
 - Without `model` or `effort`, the turn uses the user's default. `null` is Claude Code's own default.
-- Errors: `not-found` for a project that the user does not own (as for `POST /api/threads`), for a thread where the user is not a member, and for a missing turn. `anthropic-credential-missing` if the user has no Anthropic credential. `turn-ended` for `cancel_turn` on a turn that ended. `conflict` as above.
+- Errors: `not-found` for a project that the user does not own (as for `POST /api/threads`), for a thread where the user is not a member, and for a missing turn. `anthropic-credential-missing` if the user has no Anthropic credential. `turn-ended` for `cancel_turn` on a turn that ended. `turn-active` for `archive_thread` on a thread with a queued or running turn. `conflict` as above.
 - Billing: the turn's sender is the token's user. The turn runs with that user's Anthropic credential, its usage is billed to that user, and it counts against that user's cap on running turns. A turn over the cap waits with `waiting: "cap"`, as from the web UI.
 - Any member can cancel a turn, as in the web UI.
 - The audit log records one row for each call that changes something: `mcp.thread-started`, `mcp.message-sent`, and `mcp.turn-cancelled`, with `{ tokenId, threadId, turnId }`. It never holds the message text. A retry with the same `turnId` writes no row. A repeat `cancel_turn` on a turn that still runs sends the stop again but writes no row. The read tools write no rows.
+- `archive_thread` writes `mcp.thread-archived` with `{ tokenId, threadId }`. A thread that was archived already gets no row.
 - The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 
 **Event views.** With `view: "full"`, the default, each item is `{ seq, event: AgentEvent }`.

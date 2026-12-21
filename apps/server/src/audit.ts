@@ -14,6 +14,7 @@ export type AuditAction =
   | "mcp.thread-started"
   | "mcp.message-sent"
   | "mcp.turn-cancelled"
+  | "mcp.thread-archived"
   | "password.changed"
   | "credential.changed"
   | "credential.removed"

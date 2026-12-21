@@ -332,13 +332,57 @@ export async function cancelTurn(
   return s.turns.cancel(thread.id as string, turnId);
 }
 
+/** Sends the thread's new view to its open pages, and returns the view. */
+async function publishThread(s: Services, threadId: string) {
+  const thread = await threadView(s.db, threadId, s.config.lifecycle);
+  if (thread) s.events.publish(threadId, { type: "thread", thread });
+  return thread;
+}
+
+/**
+ * A member archives a thread for all members (#460): `POST
+ * /api/threads/:id/archive` and the MCP tool `archive_thread`. The thread's
+ * row lock orders this with a new message, which unarchives it, so an
+ * archive never lands on a thread with a queued turn. `changed` is false if
+ * the thread was archived already.
+ */
+export async function archiveThread(
+  s: Services,
+  userId: string,
+  threadId: string,
+) {
+  const id = (await memberThread(s.db, userId, threadId)).id as string;
+  const changed = await s.db.transaction(async (tx) => {
+    await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [id]);
+    const busy = await tx.query(
+      "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
+      [id],
+    );
+    if (busy.length > 0) return undefined;
+    const set = await tx.query(
+      "UPDATE threads SET archived_at = $2 WHERE id = $1 AND archived_at IS NULL RETURNING id",
+      [id, s.now()],
+    );
+    return set.length > 0;
+  });
+  if (changed === undefined) {
+    throw new HttpError(
+      "turn-active",
+      "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
+    );
+  }
+  // The pause runs in the background: a slow host does not hold the reply.
+  void s.turns.husks
+    .pause(id)
+    .catch((error) =>
+      s.log.error("archive pause failed", { threadId: id, error }),
+    );
+  return { thread: await publishThread(s, id), changed };
+}
+
 export function threadRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
-  const changed = async (threadId: string) => {
-    const thread = await threadView(s.db, threadId, s.config.lifecycle);
-    if (thread) s.events.publish(threadId, { type: "thread", thread });
-    return thread;
-  };
+  const changed = (threadId: string) => publishThread(s, threadId);
   const creatorOnly = (thread: Row, userId: string) => {
     if (thread.creator_user_id !== userId) {
       throw new HttpError(
@@ -426,48 +470,17 @@ export function threadRoutes(s: Services): Route[] {
       },
     },
     {
-      // Any member archives the thread for all members (#460). The thread's
-      // row lock orders this with a new message, which unarchives it, so an
-      // archive never lands on a thread with a queued turn.
       method: "POST",
       pattern: "/api/threads/:id/archive",
       access: ["active"],
       handler: async (ctx) => {
         await body(ctx, z.object({}));
-        const thread = await memberThread(
-          s.db,
+        const { thread } = await archiveThread(
+          s,
           user(ctx).id,
           ctx.params.id as string,
         );
-        const id = thread.id as string;
-        const archived = await s.db.transaction(async (tx) => {
-          await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
-            id,
-          ]);
-          const busy = await tx.query(
-            "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
-            [id],
-          );
-          if (busy.length > 0) return false;
-          await tx.query(
-            "UPDATE threads SET archived_at = coalesce(archived_at, $2) WHERE id = $1",
-            [id, s.now()],
-          );
-          return true;
-        });
-        if (!archived) {
-          throw new HttpError(
-            "turn-active",
-            "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
-          );
-        }
-        // The pause runs in the background: a slow host does not hold the reply.
-        void s.turns.husks
-          .pause(id)
-          .catch((error) =>
-            s.log.error("archive pause failed", { threadId: id, error }),
-          );
-        return json({ thread: await changed(id) });
+        return json({ thread });
       },
     },
     {

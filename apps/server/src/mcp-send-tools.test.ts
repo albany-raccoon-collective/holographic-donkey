@@ -18,8 +18,8 @@ import {
   WEB_ORIGIN,
 } from "./test/harness.ts";
 
-// The MCP send tools (#513): start_thread, send_message, and cancel_turn
-// allow only what the token's user can do in the web UI, and only with a
+// The MCP send tools (#513, #545): start_thread, send_message, cancel_turn,
+// and archive_thread allow only what the token's user can do in the web UI, and only with a
 // send token. Each call that changes something writes one audit row.
 
 let h: Harness;
@@ -27,7 +27,12 @@ afterEach(() => h?.close());
 
 const REPO = "scratch-org/scratch-repo";
 const OTHER_REPO = "scratch-org/other-repo";
-const SEND_TOOLS = ["start_thread", "send_message", "cancel_turn"];
+const SEND_TOOLS = [
+  "start_thread",
+  "send_message",
+  "cancel_turn",
+  "archive_thread",
+];
 
 /** A token of the user, and an SDK client on /mcp with it. */
 async function mcp(user: ActiveUser, scope: "read" | "send" = "send") {
@@ -603,6 +608,56 @@ describe("cancel_turn", () => {
   });
 });
 
+describe("archive_thread", () => {
+  test("a thread with a running turn gets turn-active; then any member archives it for all members and its husk pauses", async () => {
+    const { alice, bob, shared, host } = await fixture({
+      autoComplete: false,
+    });
+    const asAlice = await mcp(alice);
+    const turnId = crypto.randomUUID();
+    await asAlice.call("send_message", { threadId: shared, text: "1", turnId });
+    await until(
+      async () => (await turnsOf(alice, shared))[0]?.status === "running",
+    );
+    const asBob = await mcp(bob);
+    const busy = await asBob.call("archive_thread", { threadId: shared });
+    expect(busy.error.code).toBe("turn-active");
+    const view = async () =>
+      (await asAlice.call("get_thread", { threadId: shared })).thread;
+    expect((await view()).archivedAt).toBeNull();
+
+    // A non-member gets not-found.
+    const carol = await mcp(await activeUser(h, "carol"));
+    const hidden = await carol.call("archive_thread", { threadId: shared });
+    expect(hidden.error.code).toBe("not-found");
+
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const runner = host.runnerFor(huskId as string);
+    await until(() => runner.running.has(turnId));
+    runner.finishTurns();
+    await until(
+      async () => (await turnsOf(alice, shared))[0]?.status === "completed",
+    );
+    const archived = await asBob.call("archive_thread", { threadId: shared });
+    expect(archived.thread.archivedAt).toBeString();
+    expect((await view()).archivedAt).toBe(archived.thread.archivedAt);
+    await until(async () => (await view()).husk?.state === "paused");
+    // A repeat keeps the first archive time and writes no second row.
+    const again = await asBob.call("archive_thread", { threadId: shared });
+    expect(again.thread.archivedAt).toBe(archived.thread.archivedAt);
+
+    expect(
+      (await auditRows()).filter((r) => r.action === "mcp.thread-archived"),
+    ).toEqual([
+      {
+        action: "mcp.thread-archived",
+        actor: bob.id,
+        details: { tokenId: asBob.tokenId, threadId: shared },
+      },
+    ]);
+  });
+});
+
 test("a read token does not see or call the send tools, and the calls change nothing", async () => {
   const { alice, projectId, shared } = await fixture({ autoComplete: false });
   const send = await mcp(alice);
@@ -620,7 +675,9 @@ test("a read token does not see or call the send tools, and the calls change not
     expect(sendListed.find((t) => t.name === name)?.description).toContain(
       name === "cancel_turn"
         ? "get_thread or read_events"
-        : "make a new UUID for each message",
+        : name === "archive_thread"
+          ? "turn-active"
+          : "make a new UUID for each message",
     );
   }
 
@@ -636,6 +693,7 @@ test("a read token does not see or call the send tools, and the calls change not
       { threadId: shared, text: "x", turnId: crypto.randomUUID() },
     ],
     ["cancel_turn", { threadId: shared, turnId: queued }],
+    ["archive_thread", { threadId: shared }],
   ] as const) {
     const got = await call(name, args);
     expect(got.error.code).toBe("forbidden");
@@ -646,6 +704,9 @@ test("a read token does not see or call the send tools, and the calls change not
   expect(await h.db.query("SELECT id, status FROM turns ORDER BY id")).toEqual(
     turns,
   );
+  expect(
+    await h.db.query("SELECT id FROM threads WHERE archived_at IS NOT NULL"),
+  ).toEqual([]);
   expect((await auditRows()).map((r) => r.action)).toEqual([
     "mcp.message-sent",
   ]);

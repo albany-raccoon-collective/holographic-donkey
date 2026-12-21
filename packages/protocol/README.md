@@ -120,7 +120,9 @@ The two fakes talk only through encoded frames, so connect them with `createTran
   The host agent sends the message on unchanged, and the relay gives back the `response` of `husk.mcp.result` unchanged.
   A request gets `answer`, the JSON-RPC answer with the request's `id`, and a notification gets `accepted: true`.
   Both have status 200, also when the answer holds a tool error or a JSON-RPC error.
-  `no-active-turn` gets 403, and `unavailable` gets 503; the host agent answers `unavailable` when it has no control plane connection.
+  `no-active-turn` gets 403, and `unavailable` gets 503.
+  The host agent answers `unavailable` when it cannot reach the control plane before its timeout.
+  Until then, it keeps the call and sends it again after a reconnect.
   The control plane runs the call as the sender of the husk's running turn, and answers only for a husk on the calling host.
   The host agent sends an unanswered `husk.mcp` again after each `register.accepted`, as it does for `token.request`.
   A call that starts a thread or sends a message carries an ID that the caller makes, so a repeat does the work only once.

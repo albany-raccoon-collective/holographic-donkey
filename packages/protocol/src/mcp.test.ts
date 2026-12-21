@@ -18,7 +18,11 @@ import {
 } from "./husk.ts";
 import { type JsonRpcCall, JsonRpcResponseSchema } from "./json-rpc.ts";
 import { PROTOCOL_VERSION } from "./versioning.ts";
-import { createTransportPair, decodeHostMessage } from "./wire.ts";
+import {
+  createTransportPair,
+  decodeHostMessage,
+  encodeControl,
+} from "./wire.ts";
 
 const settle = async () => {
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
@@ -190,6 +194,17 @@ test("the relay status is 200 for an answer or an accepted notification, 403 for
       },
     }),
   ).toBe(200);
+  // A JSON-RPC error is inside the answer too, so it is also 200.
+  expect(
+    relayMcpStatus({
+      ok: true,
+      answer: {
+        jsonrpc: "2.0",
+        id: 1,
+        error: { code: -32601, message: "no method" },
+      },
+    }),
+  ).toBe(200);
   expect(relayMcpStatus({ ok: true, accepted: true })).toBe(200);
   expect(
     relayMcpStatus({
@@ -333,6 +348,57 @@ test("an unanswered husk.mcp is sent again after a reconnect, and gets its answe
   await connect(host, cp);
   await settle();
   expect(cp.mcpRequests).toHaveLength(2);
+});
+
+test("a late second answer to one requestId changes nothing: the call resolves once, with the first answer", async () => {
+  const [hostEnd, cpEnd] = createTransportPair();
+  const answer = (requestId: string, text: string) =>
+    encodeControl({
+      type: "husk.mcp.result",
+      requestId,
+      response: {
+        ok: true,
+        answer: {
+          jsonrpc: "2.0",
+          id: 2,
+          result: { content: [{ type: "text", text }] },
+        },
+      },
+    });
+  cpEnd.onFrame = (frame) => {
+    const message = decodeHostMessage(frame as string);
+    if (message.type === "register") {
+      cpEnd.send(
+        encodeControl({
+          type: "register.accepted",
+          heartbeatIntervalMs: 10_000,
+        }),
+      );
+    } else if (message.type === "husk.mcp") {
+      // The first answer, then a late one, as after a resend.
+      cpEnd.send(answer(message.requestId, "first"));
+      cpEnd.send(answer(message.requestId, "late"));
+    }
+  };
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  await host.connect(hostEnd);
+
+  const answers: unknown[] = [];
+  const call = host.callMcp("husk-1", toolsCall);
+  void call.then((a) => answers.push(a));
+  await settle();
+
+  expect(answers).toEqual([
+    {
+      ok: true,
+      answer: {
+        jsonrpc: "2.0",
+        id: 2,
+        result: { content: [{ type: "text", text: "first" }] },
+      },
+    },
+  ]);
+  expect(host.connected).toBe(true);
 });
 
 test("a host agent with protocol version 14 is refused with the text to upgrade it", async () => {

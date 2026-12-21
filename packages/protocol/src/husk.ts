@@ -138,8 +138,9 @@ export const RELAY_PAYLOAD_TOO_LARGE_STATUS = 413;
  * The status of a `POST /mcp` response for a valid request: 200 for an
  * answer or an accepted notification, also when the answer holds a tool
  * error or a JSON-RPC error; 403 for `no-active-turn`; and 503 for
- * `unavailable`. The host agent answers `unavailable` when it has no control
- * plane connection.
+ * `unavailable`. The host agent answers `unavailable` when it cannot reach the
+ * control plane before its timeout. Until then, it keeps the call and sends it
+ * again after a reconnect.
  */
 export function relayMcpStatus(response: RelayMcpResponse): 200 | 403 | 503 {
   if (response.ok) return 200;

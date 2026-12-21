@@ -733,7 +733,9 @@ export const HuskMcpErrorSchema = z.strictObject({
   /**
    * `no-active-turn`: the husk has no running turn, or is not on the calling
    * host. `unavailable`: the control plane could not run the call. The host
-   * agent also answers `unavailable` when it has no control plane connection.
+   * agent also answers `unavailable` when it cannot reach the control plane
+   * before its timeout. Until then, it keeps the call and sends it again after
+   * a reconnect.
    */
   code: z.enum(["no-active-turn", "unavailable"]),
   message: z.string().min(1),

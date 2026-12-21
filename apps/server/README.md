@@ -179,17 +179,17 @@ Step 2 may change the mode of the home directory itself.
     ```
 
 11. Check that `hd-orch` has only the small token, no sudo, and no way to read your files.
-    Replace `cece` with your own user name in the first check.
+    In the first check, replace `<your user name>` with your own user name.
 
     ```sh
-    test ! -r ~cece/.config/gh/hosts.yml && test ! -r ~cece/.ssh && echo ok
+    u=<your user name>; test -d /home/$u && ! test -x /home/$u && echo ok
     sudo -n true
     (export GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)"; gh auth status; gh auth token | cut -c1-11; gh api orgs/albany-raccoon-collective/hooks)
     ```
 
     - The first command must print `ok`.
-      Your `gh` login and your SSH keys cannot be read.
-      If it prints nothing, close your home as in step 2.
+      `hd-orch` cannot enter your home, so it cannot read your `gh` login or your SSH keys.
+      If it prints nothing, the name is wrong or your home is open: close your home as in step 2.
     - `sudo -n true` must fail, with a message such as `sudo: a password is required` or `hd-orch is not in the sudoers file`.
       If it succeeds, stop the session, and remove the sudo rights of `hd-orch`.
     - `gh auth status` must show one account, with `GH_TOKEN` as its source, and no login from `~/.config/gh`.

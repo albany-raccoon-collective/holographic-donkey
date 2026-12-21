@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createFakeApi,
   FAKE_PASSWORD,
@@ -422,13 +425,20 @@ describe("web UI source", () => {
 
   test("builds pages with no inline scripts or styles", async () => {
     const { build } = await import("../build.ts");
-    const result = await build();
-    const html = result.outputs.find((o) => o.path.endsWith(".html"));
-    const text = (await html?.text()) ?? "";
-    expect(text).toContain('<script type="module"');
-    // Every script loads from a file, and no element has a style attribute.
-    expect(text).not.toMatch(/<script(?![^>]*\ssrc=)[^>]*>/);
-    expect(text).not.toMatch(/<style|\sstyle=/);
+    // A folder of its own, so a dev server or another test process that
+    // builds into `dist/` at the same time does not delete this output.
+    const outdir = await mkdtemp(join(tmpdir(), "hd-web-build-"));
+    try {
+      await build(["index.html"], outdir);
+      // Read the page that the build wrote to disk.
+      const text = await Bun.file(join(outdir, "index.html")).text();
+      expect(text).toContain('<script type="module"');
+      // Every script loads from a file, and no element has a style attribute.
+      expect(text).not.toMatch(/<script(?![^>]*\ssrc=)[^>]*>/);
+      expect(text).not.toMatch(/<style|\sstyle=/);
+    } finally {
+      await rm(outdir, { recursive: true, force: true });
+    }
   }, 30_000);
 });
 

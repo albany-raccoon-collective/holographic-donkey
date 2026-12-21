@@ -11,7 +11,9 @@
 // haiku). Each turn.start carries the model, as the control plane sends it.
 // Turns 1 and 2 carry an effort and turn 3 none; the test checks the effort
 // in each model request, with CLAUDE_CODE_EFFORT_LEVEL=max in the runner's
-// environment, which the runner must remove.
+// environment, which the runner must remove. A turn that makes the model think
+// checks that a thinking block has text, from the hidden flag
+// --thinking-display (#562). Run this test before a bump of the pinned version.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -422,6 +424,29 @@ try {
         (turns[0]?.result?.usage.output_tokens ?? 0) +
           (turns[2]?.result?.usage.output_tokens ?? 0),
     Object.fromEntries(byUser),
+  );
+
+  // --thinking-display summarized gives thinking blocks a text (#562).
+  const thinkTurn = await runTurn(
+    "turn-think",
+    "user-a",
+    "Without tools, think step by step: how many integers from 1 to 200 are divisible by 3 or 7 but not by 21? Reply with only the number.",
+    undefined,
+    "high",
+  );
+  const thinking = eventsOf(thinkTurn.turnId).flatMap((e) =>
+    e.type === "assistant"
+      ? (
+          e as { message: { content: { type: string; thinking?: string }[] } }
+        ).message.content.flatMap((b) =>
+          b.type === "thinking" ? [b.thinking ?? ""] : [],
+        )
+      : [],
+  );
+  check(
+    "turn-think: a thinking block has a non-empty text",
+    thinking.some((text) => text.trim().length > 0),
+    thinking.map((text) => text.slice(0, 300)),
   );
 
   // Values from the env file reach the Bash tool and MCP servers.

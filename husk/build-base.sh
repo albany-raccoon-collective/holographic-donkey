@@ -100,6 +100,7 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
     > /etc/apt/sources.list.d/github-cli.list
   apt-get update -q
   apt-get install -yq gh
+  # The agent runner uses the hidden flag --thinking-display; before a bump, run `bun run test:claude` in packages/agent-runner (#562).
   npm install -g @anthropic-ai/claude-code@2.1.337
   apt-get clean
   # The husk user runs Claude Code and the code it writes, so it gets no

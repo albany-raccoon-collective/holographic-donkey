@@ -78,11 +78,17 @@ export type Usage = {
   cacheCreationInputTokens: number;
   cacheReadInputTokens: number;
 };
+/**
+ * Who wrote a turn's text (#579). `person` is the sender. `github` is the
+ * server, from GitHub events of the sender's subscription.
+ */
+export type TurnSource = "person" | "github";
 export type ApiTurn = {
   id: string;
   threadId: string;
   senderUserId: string;
   text: string;
+  source: TurnSource;
   /** The model the turn runs with. Null is Claude Code's own default. */
   model: ModelChoice | null;
   /** The effort the turn runs with. Null is Claude Code's own default. */
@@ -157,6 +163,42 @@ export const MAX_PORTALS = 16;
 export const MIN_PORT = 1;
 export const MAX_PORT = 65535;
 /** A port of the thread's husk that members open at `url` (#78 D7). */
+export type GithubEventKind =
+  | "issue.opened"
+  | "issue.closed"
+  | "issue.comment"
+  | "pr.opened"
+  | "pr.closed"
+  | "pr.merged"
+  | "pr.review"
+  | "pr.review_comment"
+  | "ci.completed";
+export type GithubSubscriptionFilter =
+  | { type: "repo" }
+  | { type: "number"; number: number }
+  | { type: "branch"; branch: string };
+/** A thread's subscription to GitHub events of its project repo (#579). */
+export type GithubSubscription = {
+  id: string;
+  threadId: string;
+  /** The sender of each event message. */
+  subscriberUserId: string;
+  repo: string;
+  kinds: GithubEventKind[];
+  filter: GithubSubscriptionFilter;
+  includeOutsideAuthors: boolean;
+  createdAt: string;
+  expiresAt: string;
+  endedAt: string | null;
+  endReason:
+    | "unsubscribed"
+    | "expired"
+    | "closed"
+    | "archived"
+    | "deleted"
+    | "left"
+    | null;
+};
 export type Portal = {
   port: number;
   url: string;

@@ -78,6 +78,7 @@ function turn(id: string, change: Partial<ApiTurn> = {}): ApiTurn {
     threadId: "thread-1",
     senderUserId: alice.id,
     text: "hello",
+    source: "person",
     model: null,
     effort: null,
     status: "completed",
@@ -130,6 +131,10 @@ async function openThread(
   net.answer(`GET /api/threads/${t.id}/portals`, {
     status: 200,
     body: { portals },
+  });
+  net.answer(`GET /api/threads/${t.id}/github-subscriptions`, {
+    status: 200,
+    body: { subscriptions: [] },
   });
   const page = await render(
     <ThreadView
@@ -267,6 +272,54 @@ describe("hostile user content", () => {
     );
     expectNoInjectedMarkup(page);
     expect(page.querySelectorAll("[aria-label=Services] a")).toHaveLength(0);
+  });
+});
+
+describe("GitHub messages (#580)", () => {
+  const eventText = `GitHub events from this thread's subscriptions.\n${hostile("event quote")}`;
+
+  test("marks a GitHub message with its subscriber and not a person's message", async () => {
+    const { page, socket } = await openThread(thread(), [
+      turn("turn-1", { text: "my words" }),
+      turn("turn-2", {
+        senderUserId: mallory.id,
+        source: "github",
+        text: eventText,
+      }),
+    ]);
+    await step(() => {
+      socket.send(started("turn-1"));
+      socket.send(started("turn-2", mallory.id));
+    });
+    const messages = [...page.querySelectorAll("article.turn-user")];
+    expect(messages).toHaveLength(2);
+    const [person, github] = messages;
+    expect(person?.querySelector(".source-mark")).toBeNull();
+    expect(person?.textContent).not.toContain("From GitHub");
+    expect(person?.getAttribute("aria-label")).toBe("Message from Alice (you)");
+    expect(github?.querySelector(".source-mark")?.textContent).toBe(
+      `From GitHub subscribed by ${mallory.displayName}`,
+    );
+    expect(github?.getAttribute("aria-label")).toBe(
+      `Message from GitHub, sent as ${mallory.displayName}`,
+    );
+    // The event text and the subscriber's name stay text.
+    expect(github?.querySelector(".item-prompt")?.textContent).toBe(eventText);
+    expectNoInjectedMarkup(page);
+  });
+
+  test("names you as the subscriber, and marks a queued GitHub message", async () => {
+    const { page } = await openThread(thread(), [
+      turn("turn-1", { source: "github", status: "queued", text: eventText }),
+      turn("turn-2", { status: "queued", text: "mine" }),
+    ]);
+    const [github, person] = [...page.querySelectorAll("article.turn-user")];
+    expect(github?.querySelector(".source-mark")?.textContent).toBe(
+      "From GitHub subscribed by you",
+    );
+    expect(github?.querySelector(".item-prompt")?.textContent).toBe(eventText);
+    expect(person?.querySelector(".source-mark")).toBeNull();
+    expectNoInjectedMarkup(page);
   });
 });
 

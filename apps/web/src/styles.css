@@ -926,6 +926,7 @@ tr.total td {
 
 .share summary,
 .portals summary,
+.github-subscriptions summary,
 .secrets summary {
   cursor: pointer;
   font-weight: 600;
@@ -1251,4 +1252,18 @@ button.link:hover:not(:disabled) {
 
 .services > p:last-child {
   margin: 8px 0 0;
+}
+
+/* The mark on a message from GitHub (#580). */
+.source-badge {
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: #edf2ff;
+}
+
+/* A branch name can have 255 characters and no spaces. */
+.subscription-filter {
+  overflow-wrap: anywhere;
 }

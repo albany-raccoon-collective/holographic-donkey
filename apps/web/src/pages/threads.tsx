@@ -19,7 +19,9 @@ import {
   type User,
 } from "../api.ts";
 import { Link, navigate } from "../router.tsx";
+import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
+import { SourceMark } from "../thread/SourceMark.tsx";
 import { TerminalTab } from "../thread/TerminalTab.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useFollowLatest } from "../thread/useFollowLatest.ts";
@@ -414,6 +416,11 @@ export function ThreadView({
           me={me}
           services={stream.services}
         />
+        <GithubSubscriptionsPanel
+          threadId={thread.id}
+          members={thread.members}
+          me={me}
+        />
         <ServicesPanel
           report={stream.services}
           huskRunning={husk?.state === "running"}
@@ -438,6 +445,7 @@ export function ThreadView({
           createdAt={(turnId) => turns[turnId]?.createdAt}
           model={(turnId) => turns[turnId]?.model}
           messageText={(turnId) => turns[turnId]?.text}
+          source={(turnId) => turns[turnId]?.source}
         />
         {waiting.map((turn) => (
           <article
@@ -448,6 +456,10 @@ export function ThreadView({
             {/* The agent message shows once the turn starts (#477). */}
             <header className="turn-header">
               <span className="turn-sender">{userName(turn.senderUserId)}</span>
+              <SourceMark
+                source={turn.source}
+                subscriber={payerName(turn.senderUserId)}
+              />
               <span className="turn-model muted small">
                 {modelLabel(turn.model)}
               </span>

@@ -27,7 +27,7 @@ This applies to replies, to messages and briefs to other threads, and to issues,
 2. If the spec needs a person, the orchestrator writes a decision brief: an Amp artifact, or a comment on the issue for an orchestrator in HD. The decider decides in the brief. The orchestrator records the decision on the issue. The orchestrator decides complete or trivial specs itself, and specs that pass the auto-decide bar in the orchestration skill, and records them on the issue.
 3. An author thread does the work. A reviewer thread reviews the pull request.
 4. The orchestrator merges only when all required checks and `review/agent` are green on the exact head SHA. A CI failure on the default branch becomes a new issue.
-5. The orchestrator archives the finished threads and tells the decider which ones. In HD, no tool archives a thread, so the decider archives the threads that the orchestrator lists.
+5. The orchestrator archives the finished threads and tells the decider which ones. In HD, the orchestrator archives them with `archive_thread`, and tells the decider which ones.
 6. If `deploy.enabled` is true, a deploy starts only after the decider approves it in the GitHub environment `deploy.environment`. This approval covers all work merged since the last deploy.
 
 ## Gates that need the decider
@@ -50,4 +50,4 @@ This applies to replies, to messages and briefs to other threads, and to issues,
 - Use the default model. Use `models.mechanical` only for clearly mechanical work. If the decider changes the model for a period, use that model until the decider says to change back.
 - If a message from the decider is some hours old and has no reply, do not act on it, unless a newer message still asks for it.
 - Write replies to the decider short, with the result first.
-- Archive each thread you started once its work is over and nothing waits on it. Never archive a thread that still works or has open work. If no tool can archive it, ask the decider to archive it.
+- Archive each thread you started once its work is over and nothing waits on it. Never archive a thread that still works or has open work. On Amp, archive it with `amp.update_thread`. In HD, archive it with `archive_thread`. If neither tool is available to you, ask the decider to archive it.

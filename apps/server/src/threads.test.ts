@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type AgentEvent,
   AgentEventSchema,
   type ClaudeCodeEvent,
   encodeLine,
@@ -3230,6 +3231,38 @@ describe("access", () => {
     );
     expect(logged).toHaveLength(1);
     expect(logged[0]).toContain("events broke");
+  });
+
+  test("a live agent event that the replay already sent is not sent again (#559)", async () => {
+    const { alice, threadId } = await sharedThread();
+    await connectHost(h, "host-1");
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Go",
+    });
+    let stored: { seq: number; event: AgentEvent }[] = [];
+    await until(async () => {
+      stored = (
+        await alice.client.req("GET", `/api/threads/${threadId}/events`)
+      ).body.events;
+      return stored.at(-1)?.event.type === "turn.ended";
+    });
+    const { frames } = await openStream(alice, threadId);
+    // The services frame comes after the replay.
+    await until(() => frames.some((f) => JSON.parse(f).type === "services"));
+    // An end path publishes its turn.ended after the commit, so the publish
+    // can come after a replay that read the event (#559).
+    const ended = stored.at(-1) as { seq: number; event: AgentEvent };
+    h.app.services.events.publish(threadId, { type: "agent-event", ...ended });
+    // A new event still comes live.
+    const next = { seq: ended.seq + 1, event: ended.event };
+    h.app.services.events.publish(threadId, { type: "agent-event", ...next });
+    await until(() => frames.some((f) => JSON.parse(f).seq === next.seq));
+    const seqs = frames
+      .map((f) => JSON.parse(f))
+      .filter((m) => m.type === "agent-event")
+      .map((m) => m.seq);
+    expect(seqs).toEqual([...stored.map((e) => e.seq), next.seq]);
   });
 });
 

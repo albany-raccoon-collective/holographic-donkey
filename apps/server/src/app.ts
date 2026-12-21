@@ -587,12 +587,21 @@ export function createApp(deps: AppDeps): App {
         const { threadId, afterSeq } = data;
         const buffered: StreamMessage[] = [];
         let replaying = true;
+        // The last seq the replay sent.
+        let seq = afterSeq;
+        // A live agent event that the replay already sent is skipped. The
+        // server publishes each event after its commit, so a replay can read
+        // the event before its publish comes, also after the replay (#559).
+        const forward = (message: StreamMessage) => {
+          if (message.type === "agent-event" && message.seq <= seq) return;
+          ws.send(JSON.stringify(message));
+        };
         data.unsubscribe = events.subscribe(threadId, {
           userId: data.userId,
           sessionId: data.sessionId,
           send: (message) => {
             if (replaying) buffered.push(message);
-            else ws.send(JSON.stringify(message));
+            else forward(message);
           },
           close: (code, reason) => ws.close(code, reason),
         });
@@ -601,7 +610,6 @@ export function createApp(deps: AppDeps): App {
           // subscribe comes before the first await, so a sweep during this
           // touch sees the stream, and a close during it unsubscribes.
           await turns.husks.touch(threadId);
-          let seq = afterSeq;
           for (;;) {
             const page = await storedEvents(db, threadId, seq, 1000);
             for (const item of page) {
@@ -619,11 +627,7 @@ export function createApp(deps: AppDeps): App {
             }),
           );
           replaying = false;
-          for (const message of buffered) {
-            // Live agent events already sent in the replay are skipped.
-            if (message.type === "agent-event" && message.seq <= seq) continue;
-            ws.send(JSON.stringify(message));
-          }
+          for (const message of buffered) forward(message);
         } catch (error) {
           // The browser reconnects and replays. Log the error here and send
           // none of it to the browser.

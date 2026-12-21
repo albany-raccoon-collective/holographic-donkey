@@ -20,4 +20,5 @@ The repo needs these files:
 These steps need the user, because an agent cannot do them or should not:
 
 - Create a fine-grained GitHub token for this repo with only "Commit statuses: write", and store it as an Amp secret with the name `statusTokenSecret`. Amp's own GitHub token gets a 403 from the statuses API.
+- For an orchestrator on the HD path, give its own `GH_TOKEN` the "Commit statuses: write" permission, because it sets `review/agent` itself. Do not put the status token in the HD project's secrets.
 - Run `install.sh --apply` for the GitHub settings, or approve the plan that it prints. It changes the default branch ruleset, the merge settings, and the deploy environment.

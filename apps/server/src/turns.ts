@@ -452,13 +452,17 @@ export class Turns {
     );
     if (!row) throw notFound();
     if (row.status === "queued") {
-      const done = await this.deps.db.query(
-        `UPDATE turns SET status = 'cancelled', ended_at = $2
-         WHERE id = $1 AND status = 'queued' RETURNING id`,
-        [turnId, this.deps.now()],
-      );
-      if (done.length === 1) {
-        await this.publishEnded(threadId, turnId, { status: "cancelled" });
+      const ended = await this.deps.db.transaction(async (tx) => {
+        const done = await tx.query(
+          `UPDATE turns SET status = 'cancelled', ended_at = $2
+           WHERE id = $1 AND status = 'queued' RETURNING id`,
+          [turnId, this.deps.now()],
+        );
+        if (done.length !== 1) return undefined;
+        return this.storeEnded(tx, threadId, turnId, { status: "cancelled" });
+      });
+      if (ended) {
+        await this.publishEnded(threadId, ended);
         this.kick(threadId);
         // A cancelled turn can hold a cap slot while it starts.
         await this.caps.kickSender(row.sender_user_id as string);
@@ -589,14 +593,21 @@ export class Turns {
 
   /** Deletes a thread's husk and ends its turns. */
   async deleteThread(threadId: string): Promise<void> {
-    const queued = await this.deps.db.query<{ id: string }>(
-      `UPDATE turns SET status = 'cancelled', ended_at = $2
-       WHERE thread_id = $1 AND status = 'queued' RETURNING id`,
-      [threadId, this.deps.now()],
-    );
-    for (const { id } of queued) {
-      await this.publishEnded(threadId, id, { status: "cancelled" });
-    }
+    const queued = await this.deps.db.transaction(async (tx) => {
+      const rows = await tx.query<{ id: string }>(
+        `UPDATE turns SET status = 'cancelled', ended_at = $2
+         WHERE thread_id = $1 AND status = 'queued' RETURNING id`,
+        [threadId, this.deps.now()],
+      );
+      const stored = [];
+      for (const { id } of rows) {
+        stored.push(
+          await this.storeEnded(tx, threadId, id, { status: "cancelled" }),
+        );
+      }
+      return stored;
+    });
+    for (const ended of queued) await this.publishEnded(threadId, ended);
     // The running turn ends now, even if its host is away.
     const running = await this.deps.db.query<{ id: string }>(
       "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running'",
@@ -1327,14 +1338,19 @@ export class Turns {
   ): Promise<undefined> {
     // The reason can hold a host's error text, as `end` masks it (#299).
     reason = (await this.secretMask(threadId)).text(reason);
-    const done = await this.deps.db.query(
-      `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
-       WHERE id = $1 AND status = 'queued' RETURNING id`,
-      [turnId, reason, this.deps.now()],
-    );
-    if (done.length === 1) {
-      await this.publishEnded(threadId, turnId, { status: "failed", reason });
-    }
+    const ended = await this.deps.db.transaction(async (tx) => {
+      const done = await tx.query(
+        `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
+         WHERE id = $1 AND status = 'queued' RETURNING id`,
+        [turnId, reason, this.deps.now()],
+      );
+      if (done.length !== 1) return undefined;
+      return this.storeEnded(tx, threadId, turnId, {
+        status: "failed",
+        reason,
+      });
+    });
+    if (ended) await this.publishEnded(threadId, ended);
     this.kick(threadId);
     return undefined;
   }
@@ -2146,12 +2162,14 @@ export class Turns {
         "SELECT gh_token_sealed, gh_identity FROM turn_tokens WHERE turn_id = $1",
         [turnId],
       );
-      if (!gh?.gh_token_sealed) return { gh: undefined };
-      await tx.query(
-        "UPDATE turn_tokens SET gh_token_sealed = NULL WHERE turn_id = $1",
-        [turnId],
-      );
-      return { gh };
+      if (gh?.gh_token_sealed) {
+        await tx.query(
+          "UPDATE turn_tokens SET gh_token_sealed = NULL WHERE turn_id = $1",
+          [turnId],
+        );
+      }
+      const stored = await this.storeEnded(tx, threadId, turnId, outcome);
+      return { gh: gh?.gh_token_sealed ? gh : undefined, stored };
     });
     if (!ended) return false;
     if (ended.gh) {
@@ -2167,9 +2185,7 @@ export class Turns {
     }
     clearTimeout(this.startTimers.get(turnId));
     this.startTimers.delete(turnId);
-    await this.store(threadId, { type: "turn.ended", turnId, outcome });
-    await this.publishTurn(turnId);
-    this.onThreadChanged?.(threadId);
+    await this.publishEnded(threadId, ended.stored);
     const turn = await one(
       this.deps.db,
       "SELECT sender_user_id FROM turns WHERE id = $1",
@@ -2179,59 +2195,47 @@ export class Turns {
     return true;
   }
 
-  private async publishEnded(
+  /**
+   * Stores a turn's `turn.ended` in the transaction that sets its
+   * `ended_at`, so a reader that sees the turn ended also reads the event
+   * (#550). The caller masks a failed outcome's reason first (#91), and
+   * calls `publishEnded` after the commit.
+   */
+  private async storeEnded(
+    tx: Db,
     threadId: string,
     turnId: string,
     outcome: TurnOutcome,
+  ): Promise<{ seq: number; event: AgentEvent }> {
+    const event: AgentEvent = { type: "turn.ended", turnId, outcome };
+    const row = await one<{ seq: string | number }>(
+      tx,
+      `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
+       RETURNING seq`,
+      [threadId, turnId, JSON.stringify(event)],
+    );
+    return { seq: Number(row?.seq), event };
+  }
+
+  /** Sends a committed `turn.ended` and its turn to browsers. */
+  private async publishEnded(
+    threadId: string,
+    stored: { seq: number; event: AgentEvent },
   ): Promise<void> {
-    await this.store(threadId, { type: "turn.ended", turnId, outcome });
-    await this.publishTurn(turnId);
+    this.deps.events.publish(threadId, { type: "agent-event", ...stored });
+    await this.publishTurn(stored.event.turnId);
     this.onThreadChanged?.(threadId);
   }
 
-  /**
-   * Stores an agent event and sends it to browsers, with each secret value
-   * of the thread masked (#91). The event's type and IDs stay as they are.
-   */
-  private async store(threadId: string, raw: AgentEvent): Promise<void> {
-    const event = await this.masked(threadId, raw);
-    const row = await one<{ seq: string | number }>(
-      this.deps.db,
-      `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
-       RETURNING seq`,
-      [threadId, event.turnId, JSON.stringify(event)],
-    );
-    this.deps.events.publish(threadId, {
-      type: "agent-event",
-      seq: Number(row?.seq),
-      event,
-    });
-  }
-
+  /** A turn event with each secret value of the thread masked (#91). */
   private async masked(
     threadId: string,
-    event: AgentEvent,
+    event: RunnerTurnEvent,
   ): Promise<AgentEvent> {
-    switch (event.type) {
-      case "turn.started":
-        return event;
-      case "turn.event":
-        return {
-          ...event,
-          event: (await this.secretMask(threadId)).json(event.event),
-        };
-      case "turn.ended":
-        if (event.outcome.status !== "failed") return event;
-        return {
-          ...event,
-          outcome: {
-            ...event.outcome,
-            reason: (await this.secretMask(threadId)).text(
-              event.outcome.reason,
-            ),
-          },
-        };
-    }
+    return {
+      ...event,
+      event: (await this.secretMask(threadId)).json(event.event),
+    };
   }
 
   /** A mask with the thread's current secret values. */

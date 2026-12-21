@@ -7,12 +7,22 @@ description: "Investigates one GitHub issue as an investigator thread: states th
 
 This thread is the investigator for one issue. An orchestrator thread started it, and the brief names the issue, the question, and the thread to report to. The investigator finds facts and recommends what to do. It does not implement the fix, decide for the user, close the issue, or merge.
 
+## When no tool reaches the orchestrator
+
+Follow the brief. Do not try to find out by yourself where you run.
+If the brief says that you cannot reach the orchestrator with a tool, as an HD brief does, these rules replace each step below that sends the orchestrator a message or says to ask it:
+
+- Do not use `send_thread_message`.
+- End each turn with the report as your final answer: the facts that step 10 lists.
+- If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
+- If you need a decision, ask it on the issue, give it in your final answer, and stop.
+
 ## 1. Read the repo and the issue
 
 - Read `.agents/factory.json`, `CONTRIBUTING.md`, the root `AGENTS.md`, the issue template, and the pull request template. Take the check command, labels, directory rules, and the place for research results and documents from them.
 - Read the issue with `gh issue view <n> --comments`. Read the code, the plan doc, and the earlier issues and pull requests that the issue names.
 - Write the question in one sentence. Write what an answer must contain to be complete, such as a cause, a choice, or a number. Take this from the issue's Goal and Acceptance criteria.
-- If the question is not clear, or a person must decide what "complete" means, ask on the issue, send the question to the orchestrator thread with `send_thread_message`, and stop until an answer comes.
+- If the question is not clear, or a person must decide what "complete" means, ask on the issue, send the question to the orchestrator thread with `send_thread_message`, and stop until an answer comes. If no tool reaches the orchestrator, give the question in your final answer instead.
 
 ## 2. Separate observations from guesses
 
@@ -118,7 +128,7 @@ If the brief names a thread to report to, send it a message with `send_thread_me
 - The follow-up issues you opened.
 - What you could not verify, and the resources you could not clean up.
 
-Give the same facts in your final answer in this thread. If the brief set a time limit, report what you have when it ends, and mark the open items as not verified.
+Give the same facts in your final answer in this thread. If no tool reaches the orchestrator, the final answer is the report. If the brief set a time limit, report what you have when it ends, and mark the open items as not verified.
 
 ## Gotchas
 

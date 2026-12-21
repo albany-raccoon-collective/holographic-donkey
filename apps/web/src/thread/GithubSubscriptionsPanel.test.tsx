@@ -164,6 +164,29 @@ describe("GitHub subscriptions panel", () => {
     expect(button(row(page, "sub-1"), "Remove").disabled).toBe(false);
   });
 
+  test("keeps a row that is still active after a failed removal", async () => {
+    const page = await openPanel([
+      subscription("sub-1"),
+      subscription("sub-2"),
+    ]);
+    net.answer(`DELETE ${base}/sub-2`, {
+      status: 500,
+      body: { error: { code: "internal", message: "Server error." } },
+    });
+    // The removal failed, so the reload still has sub-2.
+    net.answer(`GET ${base}`, {
+      status: 200,
+      body: { subscriptions: [subscription("sub-1"), subscription("sub-2")] },
+    });
+    await step(() => button(row(page, "sub-2"), "Remove").click());
+    await settle();
+    expect(net.sent(`DELETE ${base}/sub-2`)).toHaveLength(1);
+    expect(net.sent(`GET ${base}`)).toHaveLength(2);
+    expect(page.querySelector("[role=alert]")?.textContent).toBeTruthy();
+    expect(page.textContent).toContain("GitHub subscriptions (2)");
+    expect(button(row(page, "sub-2"), "Remove").disabled).toBe(false);
+  });
+
   test("loads the list again when a person opens the panel", async () => {
     const page = await openPanel([]);
     net.answer(`GET ${base}`, {

@@ -162,7 +162,6 @@ export const MAX_PORTALS = 16;
 /** The lowest and highest port that a portal can use. */
 export const MIN_PORT = 1;
 export const MAX_PORT = 65535;
-/** A port of the thread's husk that members open at `url` (#78 D7). */
 export type GithubEventKind =
   | "issue.opened"
   | "issue.closed"
@@ -199,6 +198,7 @@ export type GithubSubscription = {
     | "left"
     | null;
 };
+/** A port of the thread's husk that members open at `url` (#78 D7). */
 export type Portal = {
   port: number;
   url: string;

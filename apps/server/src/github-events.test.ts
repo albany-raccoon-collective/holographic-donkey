@@ -999,6 +999,49 @@ describe("GithubPoller text authors (#579)", () => {
   });
 });
 
+describe("GithubPoller head repos and old PR rows (#579)", () => {
+  test("a commit status of a tracked fork PR stores the fork's head repo", async () => {
+    const sha = "5".repeat(40);
+    addPull(8, sha, at(-100));
+    (fake.pulls.get(8) as { head: Obj }).head.repo = {
+      full_name: "mallory/r",
+    };
+    const p = poller();
+    await p.poll();
+    advance(30);
+    fake.statuses.set(sha, [
+      { id: nextId++, state: "failure", context: "ci", updated_at: now() },
+    ]);
+    await p.poll();
+    const status = (await store.since()).find((e) =>
+      e.key.startsWith("status:"),
+    );
+    expect(status?.headRepo).toBe("mallory/r");
+  });
+
+  test("a PR row tracked before #579, with no author or head repo, gets them on its next update", async () => {
+    addPull(9, "6".repeat(40), at(-100));
+    const p = poller();
+    await p.poll();
+    // As a row that an older server tracked.
+    await db.query(
+      "UPDATE github_poll_prs SET author = NULL, author_association = NULL, head_repo = NULL",
+    );
+    advance(30);
+    Object.assign(fake.issues[0] as Obj, { updated_at: now() });
+    Object.assign(fake.pulls.get(9) as Obj, { updated_at: now() });
+    await p.poll();
+    const [row] = await db.query(
+      "SELECT author, author_association, head_repo FROM github_poll_prs WHERE number = 9",
+    );
+    expect(row).toEqual({
+      author: "bob",
+      author_association: "COLLABORATOR",
+      head_repo: "o/r",
+    });
+  });
+});
+
 // The five cases of the #582 review, tested with #579, which turns the
 // poller on.
 describe("GithubPoller limits and skips", () => {

@@ -1201,6 +1201,89 @@ describe("message text", () => {
     for (const part of parts) expect(part).toContain(`mark: ${OUTSIDE_MARK}`);
   });
 
+  test("a CI result with no head repo does not wake the thread by default and has no quote", async () => {
+    const { alice, projectId, shared } = await fixture();
+    const run = () =>
+      event({
+        key: `run:${nextId}:1`,
+        kind: "ci.completed",
+        number: 12,
+        sha: "f".repeat(40),
+        branch: "no-head-repo-branch",
+        actor: "dana",
+        authorAssociation: null,
+        headRepo: null,
+        excerpt: "RUN NAME WITH NO HEAD REPO: success",
+      });
+    await subscribe(alice, shared, { kinds: ["ci.completed"] });
+    await record(run());
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    const other = await newThread(alice, projectId);
+    await subscribe(alice, other, {
+      kinds: ["ci.completed"],
+      includeOutsideAuthors: true,
+    });
+    await record(run());
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(alice, other);
+    const text = ((await githubTurns(alice, other))[0] as TurnView).text;
+    expect(text).not.toContain("RUN NAME");
+    expect(text).not.toContain("no-head-repo-branch");
+    // The intro line names the boundary; no event block has a quote.
+    expect(blocks(text).join("\n")).not.toContain("<<<quote");
+    expect(text).toContain(`mark: ${OUTSIDE_MARK}`);
+  });
+
+  test("a merge and a review with no stored PR author have no title and no branch", async () => {
+    const { alice, shared } = await fixture();
+    await subscribe(alice, shared, {
+      kinds: ["pr.merged", "pr.review"],
+      includeOutsideAuthors: true,
+    });
+    await record(
+      event({
+        key: "merged:41",
+        kind: "pr.merged",
+        number: 41,
+        actor: "dana",
+        authorAssociation: null,
+        subjectAuthor: null,
+        subjectAssociation: null,
+        branch: "unknown-author-branch",
+        excerpt: "UNKNOWN AUTHOR TITLE",
+      }),
+      event({
+        key: "review:42",
+        kind: "pr.review",
+        number: 42,
+        actor: "dana",
+        authorAssociation: "MEMBER",
+        subjectAuthor: null,
+        subjectAssociation: null,
+        branch: "unknown-author-review-branch",
+        excerpt: "APPROVED: fine",
+      }),
+    );
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const text = ((await githubTurns(alice, shared))[0] as TurnView).text;
+    expect(text).not.toContain("UNKNOWN AUTHOR TITLE");
+    expect(text).not.toContain("unknown-author");
+    expect(text).not.toContain("branch:");
+    const parts = blocks(text);
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toContain(`mark: ${OUTSIDE_MARK}`);
+    // The reviewer is inside, so the review body is still quoted.
+    expect(parts[1]).toContain("\nAPPROVED: fine\n");
+  });
+
   test("an inside commit status quotes its description and gives its result word", async () => {
     const { alice, shared } = await fixture();
     await subscribe(alice, shared, { kinds: ["ci.completed"] });

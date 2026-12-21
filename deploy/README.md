@@ -31,15 +31,23 @@ For a clone in another directory, change the path.
 Give `--yes` to take the defaults.
 Incus counts stopped VMs in the limits of a project, so the limits plan for these VMs in the project `husks`:
 
-| VM | CPU | Memory | Instances | Disk |
-| --- | --- | --- | --- | --- |
-| `husk-base`, stopped | 2 | 2 GiB | 1 | 10 GiB |
-| Each project template, stopped and shrunk | 1 | 256 MiB | 1 | 10 GiB |
-| Each running husk | 2 | 4 GiB | 1 | 20 GiB |
-| Each stopped husk, shrunk | 1 | 256 MiB | 1 | 20 GiB |
-| Each paused husk (`--paused-husks`, default 0) | 2 | 4 GiB | 1 | 20 GiB |
-| Each running nested husk (`--nested-husks`, default 0), in place of a running husk | 4 | 8 GiB | 1 | 30 GiB |
-| One template build | 2 | 4 GiB | 1 | 10 GiB |
+| VM | Memory | Instances | Disk |
+| --- | --- | --- | --- |
+| `husk-base`, stopped | 2 GiB | 1 | 10 GiB |
+| Each project template, stopped and shrunk | 256 MiB | 1 | 10 GiB |
+| Each running husk | 4 GiB | 1 | 20 GiB |
+| Each stopped husk, shrunk | 256 MiB | 1 | 20 GiB |
+| Each paused husk (`--paused-husks`, default 0) | 4 GiB | 1 | 20 GiB |
+| Each running nested husk (`--nested-husks`, default 0), in place of a running husk | 8 GiB | 1 | 30 GiB |
+| One template build | 4 GiB | 1 | 10 GiB |
+
+The project `husks` has no CPU limit ([#565](https://github.com/albany-raccoon-collective/holographic-donkey/issues/565)).
+Incus counts the CPU of each VM in the project limit, also of a stopped VM, and a stopped husk keeps 1 CPU.
+So with a CPU limit, stopped husks can stop a template build or a new husk.
+CPU in a VM is a share of time, not a reservation, so memory and disk are the real limits.
+Each husk keeps its own CPU limit.
+`install`, `add-host`, and `update` remove a CPU limit from an earlier run.
+`--husk-cpu` and a saved `HUSK_CPU` have no effect: `hd-setup` gives one warning and removes `HUSK_CPU` from the install state.
 
 The default limits fit as many running husks as the free memory of the machine holds, with one template build, and as many stopped husks as running husks.
 Each paused husk takes 1 GiB of real memory from the running husks; see [Paused husks](#paused-husks).
@@ -191,7 +199,7 @@ With dropped caches, it holds at most about 660 MiB of real memory ([#202](https
 Give `install` or `add-host` the flag `--paused-husks <n>` to plan room for `<n>` paused husks.
 The default is 0, and a new run keeps the count of the earlier run.
 
-- Each paused husk adds 2 CPU, 4 GiB, 1 instance, and 20 GiB to the limits of `husks`, so the memory limit goes above the real memory.
+- Each paused husk adds 4 GiB, 1 instance, and 20 GiB to the limits of `husks`, so the memory limit goes above the real memory.
 - Each paused husk takes 1 GiB of real memory, so the default plan has fewer running husks, and the same number of stopped husks.
 - `--running-husks <n>` sets the number of husks that run at the same time.
   Without it, the default plan takes the count from the free memory.
@@ -201,7 +209,7 @@ The planned running count goes to `/etc/holographic-donkey/host-agent.env` in `h
 `install` writes it if the count is known, and restarts `hd-host-agent` if the value changed.
 If the count is not known, as for an install from before this setting with `--husk-*` limits, the line stays as it is, and a missing line means no count.
 The host agent reads it ([#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408)) and allows this many awake husks, and one more while no template build runs; see [apps/host-agent/README.md](../apps/host-agent/README.md#running-count).
-A host that adds paused husks later must run `hd-setup` again with `--running-husks` and all four `--husk-*` limits.
+A host that adds paused husks later must run `hd-setup` again with `--running-husks` and all three `--husk-*` limits.
 
 ### Nested husks
 
@@ -211,7 +219,7 @@ The default is 0, and a new run keeps the count of the earlier run.
 With 0, the plan is the same as without the flag.
 
 - The nested husks are a part of the running husks, so `HD_RUNNING_HUSKS` stays the total running count, and the host agent counts each nested husk as one ([#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408)).
-- Each nested husk adds 2 CPU, 4 GiB, and 10 GiB to the limits of `husks`, more than a plain running husk.
+- Each nested husk adds 4 GiB and 10 GiB to the limits of `husks`, more than a plain running husk.
 - Each nested husk takes 8 GiB of real memory, so the default plan has fewer running husks, and at least `<n>`.
 - If `<n>` is more than the running count, `install` stops and changes nothing.
 - With the `--husk-*` limits, `install` needs `--running-husks`, because it cannot find the count from the limits.
@@ -659,7 +667,7 @@ Make the [approval gate](#the-approval-gate) on GitHub, and then turn on auto-up
 
 ```sh
 sudo ~/holographic-donkey/deploy/hd-setup install --web-host hd-chocolate.local \
-  --projects 2 --husk-cpu 12 --husk-memory 15GiB --husk-instances 8 --husk-disk 120GiB
+  --projects 2 --husk-memory 15GiB --husk-instances 8 --husk-disk 120GiB
 sudo ~/holographic-donkey/deploy/hd-setup auto-update on --approvers 509475
 ```
 
@@ -677,14 +685,14 @@ sudo ~/holographic-donkey/deploy/hd-setup install --yes
 The limits fit these VMs at the same time: the stopped `husk-base`, two project templates, two running 4 GiB husks, two stopped husks, and one template build.
 The running husks and the build use at most 12 GiB of real memory.
 The stopped VMs count 3 GiB in the limit, but use no real memory.
-An install from before these limits (8 CPU, 12 GiB, 4 instances, 70 GiB) does not fit two templates, so run this `install` command again to raise them.
+An install from before these limits (12 GiB, 4 instances, 70 GiB) does not fit two templates, so run this `install` command again to raise them.
 
 After [#408](https://github.com/albany-raccoon-collective/holographic-donkey/issues/408) is deployed, and not before, chocolate can plan [paused husks](#paused-husks).
 With 4 paused husks, 1 husk runs at a time, or 2 while no template build runs, and the running husks, the paused husks, and a build still use at most 12 GiB of real memory:
 
 ```sh
 sudo ~/holographic-donkey/deploy/hd-setup install --paused-husks 4 --running-husks 1 \
-  --husk-cpu 18 --husk-memory 27GiB --husk-instances 11 --husk-disk 180GiB
+  --husk-memory 27GiB --husk-instances 11 --husk-disk 180GiB
 ```
 
 Chocolate's `hd-control` is from before [#407](https://github.com/albany-raccoon-collective/holographic-donkey/issues/407), with Ubuntu 24.04 and Postgres 16.

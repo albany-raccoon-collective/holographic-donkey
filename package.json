@@ -10,7 +10,7 @@
   "scripts": {
     "lint": "biome check .",
     "typecheck": "tsc --noEmit && tsc --noEmit -p apps/web",
-    "test": "bun test --parallel",
+    "test": "bun test --parallel && bun test --parallel ./.agents",
     "check": "bun run lint && bun run typecheck && bun run test"
   },
   "devDependencies": {

@@ -133,7 +133,7 @@ export interface App {
      * 0: no idle limit. A model stream can be quiet for longer than Bun's
      * 10 s default, such as while the model thinks (#553).
      */
-    idleTimeout: number;
+    idleTimeout: 0;
   };
   /** Portal pages, through Caddy. Not listening yet: call `listen`. */
   portal: http.Server;

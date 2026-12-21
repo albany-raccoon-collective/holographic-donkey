@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import {
   AGENT_EVENTS_CLOSED_REASON,
   type AgentRunnerOutput,
@@ -1054,6 +1054,8 @@ test("close discards data waiting for credit; onDrain says when it is safe to cl
 });
 
 describe("turns over an agent-events channel", () => {
+  afterEach(() => jest.useRealTimers());
+
   async function setup(
     options: {
       detachTimeoutMs?: number;
@@ -1104,6 +1106,13 @@ describe("turns over an agent-events channel", () => {
   };
 
   test("a dropped channel keeps the turn running, replays missed events, and fails after detachTimeoutMs", async () => {
+    // The detach window runs on a fake clock, so a slow event loop under CPU
+    // load cannot end it before a check. Fake timers also stop the setTimeout
+    // in settle(), so this test drains the transport with setImmediate.
+    jest.useFakeTimers();
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    };
     const { runner, host, cp } = await setup({ detachTimeoutMs: 60 });
     const first = openEvents(cp);
     first.channel.write(encodeLine(start));
@@ -1119,6 +1128,7 @@ describe("turns over an agent-events channel", () => {
     host.disconnect();
     await settle();
     // The runner keeps the turn alive during the detach window and buffers events.
+    jest.advanceTimersByTime(59);
     expect(runner.running.has("turn-1")).toBe(true);
     runner.pushEvent("turn-1", {
       type: "system",
@@ -1146,7 +1156,10 @@ describe("turns over an agent-events channel", () => {
 
     // Disconnect again and let detachTimeoutMs expire.
     host.disconnect();
-    await Bun.sleep(100);
+    await settle();
+    jest.advanceTimersByTime(59);
+    expect(runner.running.has("turn-1")).toBe(true);
+    jest.advanceTimersByTime(1);
     expect(runner.running.size).toBe(0);
 
     await connect(host, cp);

@@ -20,7 +20,7 @@ Run `bun run check` before you open a pull request. CI runs the same command on 
 | --- | --- |
 | `bun run lint` | Biome lint and formatting for code and config files. `bunx biome check --write .` fixes most findings. |
 | `bun run typecheck` | `tsc` in strict mode, first with the root `tsconfig.json`, then with `apps/web/tsconfig.json` |
-| `bun run test` | `bun test --parallel`, which runs every `*.test.ts` file, with one worker process for each CPU core |
+| `bun run test` | `bun test --parallel`, which runs every `*.test.ts` file outside hidden folders, with one worker process for each CPU core, then `bun test --parallel ./.agents` for the tests in `.agents`. It fails if either part fails |
 
 Parallel output is hard to read, because workers print at the same time.
 To read a failure, run its file alone: `bun test path/to/file.test.ts`.

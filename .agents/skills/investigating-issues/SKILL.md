@@ -10,7 +10,7 @@ This thread is the investigator for one issue. An orchestrator thread started it
 ## When no tool reaches the orchestrator
 
 Follow the brief. Do not try to find out by yourself where you run.
-If the brief says that you cannot reach the orchestrator with a tool, as an HD brief does, these rules replace each `send_thread_message` step below:
+If the brief says that you cannot reach the orchestrator with a tool, as an HD brief does, these rules replace each step below that sends the orchestrator a message or says to ask it:
 
 - Do not use `send_thread_message`.
 - End each turn with the report as your final answer: the facts that step 10 lists.

@@ -1,6 +1,6 @@
 ---
 name: reviewing-pull-requests
-description: "Reviews one GitHub pull request against the issue it closes, on two axes (standards and spec) in parallel subagents, verifies claims by running things, posts one review comment, and sets the review/agent commit status that merging requires. Use when asked to review pull request #n, to review it again after a push, or when an orchestrator starts this thread for a review. Not for reviewing local changes since a commit without a pull request (use code-review)."
+description: "Reviews one GitHub pull request against the issue it closes, on two axes (standards and spec) in parallel subagents, verifies claims by running things, posts one review comment, and sets or reports the review/agent commit status that merging requires. Use when asked to review pull request #n, to review it again after a push, or when an orchestrator starts this thread for a review. Not for reviewing local changes since a commit without a pull request (use code-review)."
 ---
 
 # Reviewing pull requests
@@ -19,7 +19,7 @@ The input is a pull request number or URL. If you got neither, ask for it.
 Follow the brief. Do not try to find out by yourself where you run.
 
 - **Amp path** (the default): you set `review/agent` in step 7 with the token in `statusTokenSecret`.
-- **HD path**: the brief says "Do not set review/agent". Skip `set-status.sh` in step 7. In the review comment, write "`review/agent`: not set, the orchestrator sets it". The orchestrator checks your comment and sets the status with its own `GH_TOKEN`.
+- **HD path**: the brief says "Do not set review/agent". Skip `set-status.sh` in step 7. In the review comment, write "`review/agent`: not set, the orchestrator sets it". The orchestrator takes the verdict from your final answer, checks it against your comment and the head SHA, and sets the status with its own `GH_TOKEN`.
 
 ## When no tool reaches the orchestrator
 

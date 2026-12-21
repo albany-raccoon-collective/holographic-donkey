@@ -199,7 +199,7 @@ const iso = (value: unknown) =>
 /** The API's `Turn` shape for each of `turnIds`, in their order. */
 export async function turnViews(db: Db, where: string, params: unknown[]) {
   const rows = await db.query(
-    `SELECT t.*, m.text, m.source,
+    `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
        coalesce(sum(u.output_tokens), 0)::bigint AS output_tokens,
        coalesce(sum(u.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
@@ -207,7 +207,8 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
      FROM turns t JOIN messages m ON m.turn_id = t.id
      LEFT JOIN usage u ON u.turn_id = t.id
      WHERE ${where}
-     GROUP BY t.id, m.text, m.source ORDER BY t.queued_at, t.id`,
+     GROUP BY t.id, m.text, m.source, m.source_thread_id, m.source_turn_id
+     ORDER BY t.queued_at, t.id`,
     params,
   );
   return rows.map((row) => ({
@@ -215,8 +216,8 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
     threadId: row.thread_id as string,
     senderUserId: row.sender_user_id as string,
     text: row.text as string,
-    /** Who wrote the message: a person, or the server for GitHub events (#579). */
-    source: ((row.source as string | null) ?? "person") as MessageSource,
+    /** Who wrote the message (#579, #370). */
+    source: turnSource(row),
     model: turnModel(row),
     effort: turnEffort(row),
     status: row.status as TurnStatus,
@@ -233,10 +234,57 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
 }
 
 /**
- * Who wrote a message. `person`: the sender. `github`: the server, from
- * GitHub events of the sender's subscription (#579). #370 adds `agent`.
+ * Who wrote a message, as `messages.source` stores it. `person`: the
+ * sender. `github`: the server, from GitHub events of the sender's
+ * subscription (#579). `agent`: the agent of another turn, in a husk call
+ * as that turn's sender (#370). Its row also has the source thread and turn.
  */
-export type MessageSource = "person" | "github";
+export type MessageSource = "person" | "github" | "agent";
+
+/** The thread and turn of a husk call that sends a message (#370, D5 A). */
+export interface MessageFrom {
+  threadId: string;
+  turnId: string;
+}
+
+/**
+ * The `source` of the API's `Turn`: the `person` and `github` strings of
+ * #579, or an object for an agent message, with its source thread and turn.
+ */
+export type TurnSource =
+  | "person"
+  | "github"
+  | { kind: "agent"; threadId: string; turnId: string };
+
+const turnSource = (row: Row): TurnSource =>
+  row.source === "agent"
+    ? {
+        kind: "agent",
+        threadId: row.source_thread_id as string,
+        turnId: row.source_turn_id as string,
+      }
+    : row.source === "github"
+      ? "github"
+      : "person";
+
+/**
+ * The text that the harness gets for a message (#370, D5 A). An agent
+ * message starts with one header line that names the source thread and how
+ * to reply. The stored message has no header. The title is the source
+ * thread's title now, on one line.
+ */
+export function harnessText(
+  text: string,
+  source: { threadId: string; title: string | null } | undefined,
+): string {
+  if (!source) return text;
+  // Control characters and line or paragraph separators become spaces, so
+  // that a title cannot end the header line. JSON quotes the rest.
+  const title = JSON.stringify(
+    (source.title ?? "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " "),
+  );
+  return `[Message from the agent of thread ${source.threadId} (title ${title}). To reply, call the send_message tool with threadId ${source.threadId}.]\n${text}`;
+}
 
 /**
  * Inserts the message and its queued turn, if no message has the turn ID.
@@ -251,13 +299,23 @@ async function insertTurn(
     text: string;
     model: ModelChoice | null;
     effort: Effort | null;
-    source?: MessageSource;
+    source?: "person" | "github";
+    /** For an agent message (#370): its source thread and turn. */
+    from?: MessageFrom;
   },
 ): Promise<boolean> {
   const inserted = await tx.query(
-    `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source)
-     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
-    [t.turnId, t.threadId, t.senderUserId, t.text, t.source ?? "person"],
+    `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source, source_thread_id, source_turn_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
+    [
+      t.turnId,
+      t.threadId,
+      t.senderUserId,
+      t.text,
+      t.from ? "agent" : (t.source ?? "person"),
+      t.from?.threadId ?? null,
+      t.from?.turnId ?? null,
+    ],
   );
   if (inserted.length === 0) return false;
   await tx.query(
@@ -330,7 +388,7 @@ export class Turns {
    * Queues the turn for a message. The turn ID is the idempotency key: the
    * same turn ID again returns the same turn and starts nothing, and keeps
    * the turn's first model and effort. `created` is false for the same
-   * turn ID again.
+   * turn ID again. `from` marks an agent message (#370).
    */
   async send(
     threadId: string,
@@ -339,6 +397,7 @@ export class Turns {
     text: string,
     model: ModelChoice | null,
     effort: Effort | null,
+    from?: MessageFrom,
   ) {
     const created = await this.deps.db.transaction(async (tx) => {
       // An archive takes the same row lock, so it sees this turn (#460).
@@ -352,6 +411,7 @@ export class Turns {
         text,
         model,
         effort,
+        from,
       });
       if (inserted) {
         // A new message unarchives the thread.
@@ -420,6 +480,8 @@ export class Turns {
    * message as its first turn, in one transaction (#513). The turn ID is the
    * key: the same turn ID again returns the same thread and turn and makes
    * nothing, also for two calls at the same time. `created` is false then.
+   * `from` marks an agent message, and makes its thread the new thread's
+   * parent (#370).
    */
   async start(
     projectId: string,
@@ -429,6 +491,7 @@ export class Turns {
     text: string,
     model: ModelChoice | null,
     effort: Effort | null,
+    from?: MessageFrom,
   ) {
     const db = this.deps.db;
     const used = new Error("turn ID in use");
@@ -437,9 +500,16 @@ export class Turns {
     try {
       await db.transaction(async (tx) => {
         await tx.query(
-          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $5)`,
-          [threadId, projectId, creatorUserId, title, this.deps.now()],
+          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id)
+           VALUES ($1, $2, $3, $4, $5, $5, $6)`,
+          [
+            threadId,
+            projectId,
+            creatorUserId,
+            title,
+            this.deps.now(),
+            from?.threadId ?? null,
+          ],
         );
         await tx.query(
           "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
@@ -454,6 +524,7 @@ export class Turns {
           text,
           model,
           effort,
+          from,
         });
         if (!inserted) throw used;
       });
@@ -1885,12 +1956,23 @@ export class Turns {
       );
     }
     const effort = turnEffort(turn);
+    // The source thread of an agent message, for its header line (#370).
+    const source = await one<{ thread_id: string; title: string | null }>(
+      this.deps.db,
+      `SELECT m.source_thread_id AS thread_id, s.title FROM messages m
+       LEFT JOIN threads s ON s.id = m.source_thread_id
+       WHERE m.turn_id = $1 AND m.source = 'agent'`,
+      [turnId],
+    );
     const start: TurnStart = {
       type: "turn.start",
       threadId,
       turnId,
       senderUserId: turn.sender_user_id as string,
-      text: turn.text as string,
+      text: harnessText(
+        turn.text as string,
+        source && { threadId: source.thread_id, title: source.title },
+      ),
       resumeSessionId: (thread.claude_session_id as string | null) ?? null,
       model: turnModel(turn),
       // No effort is no key: an older runner refuses any unknown key.

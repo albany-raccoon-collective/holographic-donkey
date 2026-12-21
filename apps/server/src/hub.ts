@@ -9,6 +9,8 @@ import {
   encodeControl,
   type Frame,
   type HostMessage,
+  type HuskMcp,
+  type HuskMcpResult,
   type HuskServicesReport,
   type HuskSize,
   type HuskStateReport,
@@ -68,6 +70,11 @@ export interface HubHandlers {
    * husk is on this host. The answer holds secret values: never log it.
    */
   env(hostId: string, huskId: string): Promise<EnvAnswer>;
+  /**
+   * Answers `husk.mcp` for a husk on this host (#370). The hub has checked
+   * that the husk is on this host.
+   */
+  mcp(hostId: string, request: HuskMcp): Promise<HuskMcpResult["response"]>;
   huskState(hostId: string, report: HuskStateReport): Promise<void>;
   /** A husk's services report. The handler checks that the husk is on this host. */
   huskServices(hostId: string, report: HuskServicesReport): Promise<void>;
@@ -657,6 +664,11 @@ export class HostHub {
         });
         return;
       }
+      case "husk.mcp":
+        // Not in the frame queue: a tool call can take long, and a tool can
+        // wait for a job result that comes in a later frame of this host.
+        void this.answerMcp(connection, message);
+        return;
       case "env.request": {
         const unavailable: EnvAnswer = {
           ok: false,
@@ -692,6 +704,66 @@ export class HostHub {
         });
         return;
       }
+    }
+  }
+
+  /** Answers one `husk.mcp` with one `husk.mcp.result` for its `requestId`. */
+  private async answerMcp(
+    connection: Connection,
+    message: HuskMcp,
+  ): Promise<void> {
+    const { hostId } = connection;
+    const unavailable = (text: string): HuskMcpResult["response"] => ({
+      ok: false,
+      error: { code: "unavailable", message: text },
+    });
+    let response: HuskMcpResult["response"];
+    try {
+      // The host agent fills in huskId; it must be one of this host's husks.
+      const owned = await one(
+        this.db,
+        "SELECT 1 FROM husks WHERE id = $1 AND host_id = $2",
+        [message.huskId, hostId],
+      );
+      response = !owned
+        ? {
+            ok: false,
+            error: {
+              code: "no-active-turn",
+              message: "This host has no such husk.",
+            },
+          }
+        : this.handlers
+          ? await this.handlers.mcp(hostId, message)
+          : unavailable("The control plane is starting.");
+    } catch (error) {
+      this.log.error("husk mcp call failed", {
+        hostId,
+        huskId: message.huskId,
+        error,
+      });
+      response = unavailable("The control plane could not run the call.");
+    }
+    try {
+      this.send(connection, {
+        type: "husk.mcp.result",
+        requestId: message.requestId,
+        response,
+      });
+    } catch (error) {
+      // An answer that does not parse as husk.mcp.result.
+      this.log.error("husk mcp answer refused", {
+        hostId,
+        huskId: message.huskId,
+        error,
+      });
+      this.send(connection, {
+        type: "husk.mcp.result",
+        requestId: message.requestId,
+        response: unavailable(
+          "The control plane made an answer that is not valid.",
+        ),
+      });
     }
   }
 

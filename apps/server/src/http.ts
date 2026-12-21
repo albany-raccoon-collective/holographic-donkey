@@ -50,6 +50,7 @@ export type ErrorCode =
   | "sender-at-cap"
   | "subscription-limit"
   | "github-unavailable"
+  | "thread-archived"
   | "unsupported-media-type"
   | "result-too-large"
   | "rate-limited"
@@ -90,6 +91,7 @@ const STATUS: Record<ErrorCode, number> = {
   "sender-at-cap": 409,
   "subscription-limit": 409,
   "github-unavailable": 409,
+  "thread-archived": 409,
   "unsupported-media-type": 415,
   "result-too-large": 413,
   "rate-limited": 429,

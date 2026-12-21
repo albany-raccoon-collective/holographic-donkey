@@ -735,6 +735,9 @@ const MIGRATIONS: string[] = [
   // server sends it in a message; turn_id is set in the transaction that
   // inserts that message. messages.source is 'person' or 'github'; #370
   // adds 'agent'.
+  // subject_author and subject_association are the author of the issue or
+  // pull request of an event, whose text a title or branch is. head_repo
+  // is the head repo of a CI result, such as a fork.
   `
   CREATE TABLE github_subscriptions (
     id text PRIMARY KEY,
@@ -771,6 +774,12 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX github_deliveries_waiting ON github_deliveries(thread_id) WHERE turn_id IS NULL;
   ALTER TABLE messages ADD COLUMN source text NOT NULL DEFAULT 'person';
+  ALTER TABLE github_events ADD COLUMN subject_author text;
+  ALTER TABLE github_events ADD COLUMN subject_association text;
+  ALTER TABLE github_events ADD COLUMN head_repo text;
+  ALTER TABLE github_poll_prs ADD COLUMN author text;
+  ALTER TABLE github_poll_prs ADD COLUMN author_association text;
+  ALTER TABLE github_poll_prs ADD COLUMN head_repo text;
   `,
 ];
 

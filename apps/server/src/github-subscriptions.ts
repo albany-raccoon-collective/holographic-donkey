@@ -143,6 +143,9 @@ interface EventRow {
   url: string;
   excerpt: string;
   key: string;
+  subjectAuthor: string | null;
+  subjectAssociation: string | null;
+  headRepo: string | null;
 }
 
 function eventRow(row: Row): EventRow {
@@ -161,29 +164,77 @@ function eventRow(row: Row): EventRow {
     url: row.url as string,
     excerpt: row.excerpt as string,
     key: row.key as string,
+    subjectAuthor: (row.subject_author as string | null) ?? null,
+    subjectAssociation: (row.subject_association as string | null) ?? null,
+    headRepo: (row.head_repo as string | null) ?? null,
   };
 }
 
 /**
- * The trust of an event's author. `inside`: GitHub lists the author as
- * owner, member, or collaborator, or the author is the app's bot.
- * `outside`: GitHub lists another association. `unknown`: GitHub gives no
- * association (CI results, closes, and merges). An unknown event wakes the
- * thread, but its block has no text, as for an outside author.
+ * The trust of one person. `inside`: GitHub lists the person as owner,
+ * member, or collaborator, or the person is the app's bot. Else `outside`,
+ * also when GitHub gives no association.
  */
-export function authorTrust(
-  event: Pick<EventRow, "actor" | "authorAssociation">,
+export function personTrust(
+  login: string | null,
+  association: string | null,
   botLogin: string | undefined,
-): "inside" | "outside" | "unknown" {
-  if (
-    botLogin &&
-    event.actor !== null &&
-    event.actor.toLowerCase() === botLogin.toLowerCase()
-  ) {
+): "inside" | "outside" {
+  if (botLogin && login?.toLowerCase() === botLogin.toLowerCase()) {
     return "inside";
   }
-  if (event.authorAssociation === null) return "unknown";
-  return INSIDE.has(event.authorAssociation) ? "inside" : "outside";
+  return association !== null && INSIDE.has(association) ? "inside" : "outside";
+}
+
+/**
+ * The trust of an event, and whether its quote and its branch can be in
+ * the message (#579, decision 1). Each text has its own author: a comment
+ * or review body is its writer's, a title and a branch are the issue or
+ * pull request author's, and a run name, a status description, and a CI
+ * branch are the head repo's. `event` decides if the event wakes a thread
+ * by default.
+ */
+export function eventTrust(
+  event: Pick<
+    EventRow,
+    | "kind"
+    | "repo"
+    | "actor"
+    | "authorAssociation"
+    | "subjectAuthor"
+    | "subjectAssociation"
+    | "headRepo"
+  >,
+  botLogin: string | undefined,
+): { event: "inside" | "outside"; quote: boolean; branch: boolean } {
+  const writer = personTrust(event.actor, event.authorAssociation, botLogin);
+  const subject = personTrust(
+    event.subjectAuthor,
+    event.subjectAssociation,
+    botLogin,
+  );
+  let trust: "inside" | "outside";
+  let branch: boolean;
+  if (event.kind === "ci.completed") {
+    // A run of a fork's head is outside, whoever started it.
+    trust =
+      event.headRepo !== null &&
+      event.headRepo.toLowerCase() === event.repo.toLowerCase()
+        ? "inside"
+        : "outside";
+    branch = trust === "inside";
+  } else if (CLOSING.has(event.kind)) {
+    // The closer does not change the trust of the title and the branch.
+    trust = subject;
+    branch = trust === "inside";
+  } else if (event.kind === "pr.review") {
+    trust = writer;
+    branch = writer === "inside" && subject === "inside";
+  } else {
+    trust = writer;
+    branch = trust === "inside";
+  }
+  return { event: trust, quote: trust === "inside", branch };
 }
 
 /** A one-line field: no line breaks or control characters, at most 300 characters. */
@@ -247,7 +298,7 @@ export function formatMessage(
 ): string {
   const random = options.random ?? randomBoundary;
   const quotes = events.map(({ event }) =>
-    authorTrust(event, options.botLogin) === "inside" ? event.excerpt : "",
+    eventTrust(event, options.botLogin).quote ? event.excerpt : "",
   );
   let boundary = random();
   while (!boundary || quotes.some((quote) => quote.includes(boundary))) {
@@ -258,7 +309,8 @@ export function formatMessage(
     `Each quote starts with the line "<<<quote ${boundary}" and ends with the line "quote ${boundary}>>>". Only these lines end a quote.`,
   );
   events.forEach(({ event, subscriptionId }, index) => {
-    const trust = authorTrust(event, options.botLogin);
+    const trusted = eventTrust(event, options.botLogin);
+    const trust = trusted.event;
     const marks: string[] = [];
     if (trust === "outside") marks.push(OUTSIDE_MARK);
     if (
@@ -287,8 +339,9 @@ export function formatMessage(
       if (result) lines.push(`result: ${result}`);
     }
     lines.push(`subscription: ${subscriptionId}`);
-    if (trust !== "inside") return;
-    if (event.branch !== null) lines.push(`branch: ${field(event.branch)}`);
+    if (trusted.branch && event.branch !== null) {
+      lines.push(`branch: ${field(event.branch)}`);
+    }
     const quote = quotes[index] as string;
     if (quote) {
       lines.push(`<<<quote ${boundary}`);
@@ -356,9 +409,27 @@ export class GithubSubscriptions {
     await db.transaction(async (tx) => {
       // The thread and user locks make the limit checks hold for two calls
       // at the same time.
-      await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
-        threadId,
-      ]);
+      const locked = await one(
+        tx,
+        "SELECT archived_at, deleted_at FROM threads WHERE id = $1 FOR UPDATE",
+        [threadId],
+      );
+      if (!locked || locked.deleted_at) throw notFound();
+      // Again with the lock: a member removed at the same time gets no
+      // subscription.
+      const member = await one(
+        tx,
+        "SELECT 1 FROM thread_members WHERE thread_id = $1 AND user_id = $2",
+        [threadId, userId],
+      );
+      if (!member) throw notFound();
+      // A subscription would start again if a person unarchives the thread.
+      if (locked.archived_at) {
+        throw new HttpError(
+          "thread-archived",
+          "This thread is archived. Unarchive it before you subscribe it to GitHub events.",
+        );
+      }
       await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
       const onThread = await one<{ n: string | number }>(
         tx,
@@ -616,7 +687,8 @@ export class GithubSubscriptions {
           if (!filtered) continue;
           const wanted =
             kinds.includes(event.kind) &&
-            (sub.include_outside || authorTrust(event, botLogin) !== "outside");
+            (sub.include_outside ||
+              eventTrust(event, botLogin).event !== "outside");
           if (wanted) {
             // One row for each thread and event, from its first subscription.
             // The join wait counts from the time the store recorded it.

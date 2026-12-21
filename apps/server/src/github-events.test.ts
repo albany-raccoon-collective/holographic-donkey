@@ -278,7 +278,9 @@ function addPull(number: number, sha: string, time = now()) {
     number,
     state: "open",
     html_url: `https://github.test/o/r/pull/${number}`,
-    head: { sha, ref: `branch-${number}` },
+    head: { sha, ref: `branch-${number}`, repo: { full_name: "o/r" } },
+    user: { login: "bob" },
+    author_association: "COLLABORATOR",
     merged_at: null,
     merged_by: null,
     updated_at: time,
@@ -294,6 +296,7 @@ function addRun(status: string, time = now()): Obj {
     html_url: "https://github.test/o/r/actions/runs/1",
     head_sha: "c".repeat(40),
     head_branch: "branch-7",
+    head_repository: { full_name: "o/r" },
     run_attempt: 1,
     actor: { login: "bob" },
     pull_requests: [{ number: 7 }],
@@ -943,6 +946,56 @@ describe("GithubPoller", () => {
       intervalMs: 30_000,
     }).poll();
     expect(fake.requests).toEqual([]);
+  });
+});
+
+describe("GithubPoller text authors (#579)", () => {
+  test("events store the issue or PR author and the head repo of CI", async () => {
+    const sha = "4".repeat(40);
+    addPull(7, sha, at(-100));
+    const p = poller();
+    await p.poll();
+    advance(30);
+    fake.reviews.set(7, [
+      {
+        id: nextId++,
+        state: "APPROVED",
+        html_url: "https://github.test/o/r/pull/7#r",
+        user: { login: "carol" },
+        author_association: "MEMBER",
+        submitted_at: now(),
+      },
+    ]);
+    fake.statuses.set(sha, [
+      { id: nextId++, state: "success", context: "ci", updated_at: now() },
+    ]);
+    const run = addRun("completed");
+    run.head_repository = { full_name: "mallory/r" };
+    Object.assign(fake.issues[0] as Obj, {
+      state: "closed",
+      closed_at: now(),
+      updated_at: now(),
+    });
+    Object.assign(fake.pulls.get(7) as Obj, { state: "closed" });
+    fake.closedBy.set(7, "hd-test[bot]");
+    await p.poll();
+    const events = await store.since();
+    const byKind = (kind: string) => events.find((e) => e.kind === kind);
+    expect(byKind("pr.closed")).toMatchObject({
+      actor: "hd-test[bot]",
+      subjectAuthor: "bob",
+      subjectAssociation: "COLLABORATOR",
+    });
+    expect(byKind("pr.review")).toMatchObject({
+      actor: "carol",
+      subjectAuthor: "bob",
+      subjectAssociation: "COLLABORATOR",
+    });
+    const ci = events.filter((e) => e.kind === "ci.completed");
+    expect(ci.find((e) => e.key.startsWith("status:"))?.headRepo).toBe("o/r");
+    expect(ci.find((e) => e.key.startsWith("run:"))?.headRepo).toBe(
+      "mallory/r",
+    );
   });
 });
 

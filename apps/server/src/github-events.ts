@@ -40,6 +40,15 @@ export interface GithubEvent {
   at: Date;
   /** At most `EXCERPT_MAX` characters of the text. */
   excerpt: string;
+  /**
+   * The author of the issue or pull request of the event, and GitHub's
+   * `author_association` of that author (#579). A title and a branch are
+   * that author's text. Null when the poller does not know it.
+   */
+  subjectAuthor?: string | null;
+  subjectAssociation?: string | null;
+  /** For `ci.completed`: the repo of the run's or status's head, such as a fork. */
+  headRepo?: string | null;
 }
 
 export interface StoredGithubEvent extends GithubEvent {
@@ -79,6 +88,9 @@ function cleaned(event: GithubEvent): GithubEvent {
     authorAssociation: clean(event.authorAssociation),
     url: clean(event.url),
     excerpt: excerpt(clean(event.excerpt)),
+    subjectAuthor: clean(event.subjectAuthor ?? null),
+    subjectAssociation: clean(event.subjectAssociation ?? null),
+    headRepo: clean(event.headRepo ?? null),
   };
 }
 
@@ -99,8 +111,9 @@ export class GithubEventStore {
     for (const event of events.map(cleaned)) {
       const rows = await this.db.query<{ seq: string | number }>(
         `INSERT INTO github_events (key, kind, repo, number, sha, branch, pr_numbers,
-           actor, author_association, url, at, excerpt, recorded_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           actor, author_association, url, at, excerpt, recorded_at,
+           subject_author, subject_association, head_repo)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          ON CONFLICT (key) DO NOTHING RETURNING seq`,
         [
           event.key,
@@ -116,6 +129,9 @@ export class GithubEventStore {
           event.at,
           event.excerpt,
           recordedAt,
+          event.subjectAuthor,
+          event.subjectAssociation,
+          event.headRepo,
         ],
       );
       if (rows[0]) {
@@ -162,6 +178,9 @@ export class GithubEventStore {
       url: row.url as string,
       at: new Date(row.at as string),
       excerpt: row.excerpt as string,
+      subjectAuthor: (row.subject_author as string | null) ?? null,
+      subjectAssociation: (row.subject_association as string | null) ?? null,
+      headRepo: (row.head_repo as string | null) ?? null,
       recordedAt: new Date(row.recorded_at as string),
     }));
   }
@@ -279,6 +298,7 @@ interface RunItem {
   html_url: string;
   head_sha: string;
   head_branch: string | null;
+  head_repository?: { full_name?: string } | null;
   run_attempt?: number;
   actor?: User | null;
   triggering_actor?: User | null;
@@ -291,7 +311,9 @@ interface PullItem {
   number: number;
   state: string;
   html_url: string;
-  head: { sha: string; ref: string };
+  head: { sha: string; ref: string; repo?: { full_name?: string } | null };
+  user?: User | null;
+  author_association?: string;
   merged_at?: string | null;
   merged_by?: User | null;
   updated_at: string;
@@ -336,6 +358,11 @@ interface TrackedPr {
   statusEtag: string | null;
   statusSince: Date;
   startedAt: Date;
+  /** The pull request's author and GitHub's association of that author. */
+  author: string | null;
+  authorAssociation: string | null;
+  /** The repo of the head branch, such as a fork. */
+  headRepo: string | null;
 }
 
 /** The state of one poll of one repo. */
@@ -859,10 +886,12 @@ export class GithubPoller implements GithubEventSource {
   private async track(repo: string, pull: PullItem, since: Date, seen: string) {
     await this.deps.db.query(
       `INSERT INTO github_poll_prs (repo, number, url, head_sha, branch,
-         reviews_since, status_since, started_at, seen_updated_at, closed, changed_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $8, $9, $7)
+         reviews_since, status_since, started_at, seen_updated_at, closed, changed_at,
+         author, author_association, head_repo)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $8, $9, $7, $10, $11, $12)
        ON CONFLICT (repo, number) DO UPDATE SET url = $3, head_sha = $4, branch = $5,
          changed_at = $7, seen_updated_at = $8, closed = $9, done = false,
+         author = $10, author_association = $11, head_repo = $12,
          status_etag = CASE WHEN github_poll_prs.head_sha = $4
            THEN github_poll_prs.status_etag END,
          status_since = CASE WHEN github_poll_prs.head_sha = $4
@@ -877,6 +906,9 @@ export class GithubPoller implements GithubEventSource {
         this.now(),
         new Date(seen),
         pull.state !== "open",
+        pull.user?.login ?? null,
+        pull.author_association ?? null,
+        pull.head.repo?.full_name ?? null,
       ],
     );
   }
@@ -908,6 +940,9 @@ export class GithubPoller implements GithubEventSource {
         statusEtag: row.status_etag as string | null,
         statusSince: new Date(row.status_since as string),
         startedAt: new Date(row.started_at as string),
+        author: (row.author as string | null) ?? null,
+        authorAssociation: (row.author_association as string | null) ?? null,
+        headRepo: (row.head_repo as string | null) ?? null,
       };
       if (!row.closed && ++open > MAX_TRACKED_PRS) {
         await this.deps.db.query(
@@ -964,6 +999,8 @@ export class GithubPoller implements GithubEventSource {
             url: review.html_url,
             at: new Date(review.submitted_at as string),
             excerpt: [review.state, review.body].filter(Boolean).join(": "),
+            subjectAuthor: pr.author,
+            subjectAssociation: pr.authorAssociation,
           }),
         );
       await this.deps.store.record(events);
@@ -1012,6 +1049,9 @@ export class GithubPoller implements GithubEventSource {
             authorAssociation: null,
             url: status.target_url || pr.url,
             at: new Date(status.updated_at),
+            subjectAuthor: pr.author,
+            subjectAssociation: pr.authorAssociation,
+            headRepo: pr.headRepo,
             excerpt: [
               `${status.context ?? "status"}: ${status.state}`,
               status.description,
@@ -1063,6 +1103,8 @@ function issueEvents(
     branch: null,
     prNumbers: pr ? [item.number] : [],
     url: item.html_url,
+    subjectAuthor: item.user?.login ?? null,
+    subjectAssociation: item.author_association ?? null,
   };
   const events: GithubEvent[] = [];
   if (time(item.created_at) >= since) {
@@ -1131,5 +1173,6 @@ function runEvent(repo: string, run: RunItem): GithubEvent {
     url: run.html_url,
     at: new Date(run.updated_at),
     excerpt: `${run.name ?? "workflow"}: ${run.conclusion ?? "completed"}`,
+    headRepo: run.head_repository?.full_name ?? null,
   };
 }

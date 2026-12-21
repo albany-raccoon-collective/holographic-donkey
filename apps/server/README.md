@@ -368,7 +368,8 @@ To read CI on private repos, add Actions read and Commit statuses read to the ap
 
 `github-events.ts` reads the new GitHub events of each watched repo, and stores each event one time in `github_events` (#578).
 GitHub cannot reach the control plane on the LAN, so the server polls GitHub.
-The poller watches the project repo of each active GitHub subscription (#579). With no subscription, it sends no request.
+The poller watches the project repo of each active GitHub subscription (#579).
+With no subscription, it sends no request.
 
 - `GITHUB_EVENT_POLL_SECONDS` sets the time between two polls.
   Default 30.
@@ -414,7 +415,11 @@ The poller watches the project repo of each active GitHub subscription (#579). W
 
 - The matcher reads `github_events` after its cursor in `github_match_state`, and adds one `github_deliveries` row for each thread and matching event, in the transaction that moves the cursor.
 - The delivery inserts the message and sets `turn_id` on its delivery rows in one transaction, with the thread's row lock, so a restart neither loses nor repeats an event.
-- An archive and a delivery take the same row lock. The archive ends the subscriptions and drops the waiting rows in its commit, and a delivery sends nothing to an archived thread, so an event never unarchives a thread.
+- An archive and a delivery take the same row lock.
+  The archive ends the subscriptions and drops the waiting rows in its commit.
+  A delivery sends nothing to an archived thread, so an event never unarchives a thread.
+- Each event also stores the author of its issue or pull request (`subject_author`, `subject_association`) and, for CI, the head repo (`head_repo`).
+  The poller reads them from the issues list, `GET /pulls/{n}`, and the runs list, and keeps them for each tracked pull request.
 - `tick` runs every 5 s, and soon after the store records new events.
 
 ## Setup templates

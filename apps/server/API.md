@@ -448,11 +448,19 @@ The MCP tools `list_github_subscriptions`, `subscribe_github`, and `unsubscribe_
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/threads/:id/github-subscriptions` | | `{ subscriptions: GithubSubscription[] }` | Any member. The active subscriptions, oldest first. |
-| `POST /api/threads/:id/github-subscriptions` | `{ kinds, filter?, includeOutsideAuthors?, expiresInDays? }` | 201 `{ subscription }` | Any member. The user is the subscriber. 409 `subscription-limit` at 20 active subscriptions on the thread or 50 of the user. 409 `anthropic-credential-missing`. 409 `github-unavailable` if the project has no GitHub App installation. |
-| `DELETE /api/threads/:id/github-subscriptions/:subscriptionId` | | `{ subscription }` | Any member. Ends it, with `endReason: "unsubscribed"`. Its waiting events are not sent. |
+| `GET /api/threads/:id/github-subscriptions` | | `{ subscriptions: GithubSubscription[] }` | The active subscriptions, oldest first, for any member. |
+| `POST /api/threads/:id/github-subscriptions` | `{ kinds, filter?, includeOutsideAuthors?, expiresInDays? }` | 201 `{ subscription }` | Any member subscribes, as the subscriber. |
+| `DELETE /api/threads/:id/github-subscriptions/:subscriptionId` | | `{ subscription }` | Any member ends it, with `endReason: "unsubscribed"`. |
 
 A user who is not a member gets 404 `not-found` on each route, as for a missing thread.
+A deleted thread also gets 404 `not-found`.
+The subscribe gets 409 `subscription-limit` at 20 active subscriptions on the thread or 50 of the user.
+The subscribe gets 409 `thread-archived` for an archived thread.
+The subscribe gets 409 `anthropic-credential-missing` if the user has no Anthropic credential.
+The subscribe gets 409 `github-unavailable` if the server has no GitHub App, or if the project has no GitHub App installation.
+An unsubscribe does not send the waiting events of the subscription.
+An unsubscribe of an ended subscription returns it again with 200.
+The HTTP routes write no audit row, as for the other thread routes.
 
 ```ts
 type GithubEventKind =
@@ -478,22 +486,30 @@ A `number` filter matches the issue or PR of that number, and a CI result of tha
 A `branch` filter matches events with that branch, and comments and reviews on a tracked PR with that head branch.
 Only events that the server records after the subscription starts match.
 An event that two subscriptions of one thread match goes to the thread one time.
+Known limit: that event is queued only for the older subscription.
+If the older subscription ends before the event is sent, the event is dropped, and the other subscription does not get it.
 
 **Delivery.** A matched event waits 30 seconds after the first waiting event of the thread was recorded, so that more events can join.
 The server sends the waiting events as one message when 30 seconds have passed and the thread has no queued or running turn.
 Events during a turn wait, and go as one message after the turn ends.
-The message has `source: "github"`. Its sender is the subscriber, so the turn runs with the subscriber's Anthropic credential, counts against the subscriber's cap, and is billed to the subscriber, as for any message.
+The message has `source: "github"`.
+Its sender is the subscriber.
+So the turn runs with the subscriber's Anthropic credential, counts against the subscriber's cap, and is billed to the subscriber, as for any message.
 The turn uses the subscriber's default model and effort.
-If the waiting events have more than one subscriber, a message has only the events of one subscriber, and the others wait for the next message.
-A message has at most 50 events; more events wait for the next message.
-A thread gets at most 12 event messages in an hour. More events wait and join the next message. No event is lost.
+A message has only the events of one subscriber, so that each sender pays for their own message.
+The events of other subscribers wait for the next message.
+A message has at most 50 events, and more events wait for the next message.
+A thread gets at most 12 event messages in an hour.
+More events wait and join the next message.
+No event is lost.
 A message wakes a paused or stopped husk, as any message does.
-An event message never unarchives a thread: an archive ends the subscriptions first.
-The server stores the match and the delivery in the same transactions as the cursor and the message, so a restart does not lose a waiting event or send one twice.
+An event message never unarchives a thread, because an archive ends the subscriptions first.
+The server stores the match and the delivery in the same transactions as the cursor and the message.
+So a restart does not lose a waiting event or send one twice.
 
 **End.** A subscription ends:
 - at `expiresAt` (`expired`),
-- with a `number` filter, at the close or merge of that issue or PR (`closed`). That event, if it is in `kinds`, and the events that wait with it are still sent,
+- with a `number` filter, at the close or merge of that issue or PR (`closed`), after that event and the events that wait with it are sent,
 - when a member ends it (`unsubscribed`),
 - when the thread is archived (`archived`) or deleted (`deleted`),
 - when the subscriber is no longer a member of the thread (`left`).
@@ -508,11 +524,21 @@ The quote is at most 500 characters of the event text, between the lines `<<<quo
 The value is 128 random bits for each message, and never a value that a quoted text holds, so text cannot end its quote.
 Each other field is one line, at most 300 characters.
 
-**Authors.** An inside author is one that GitHub lists as `OWNER`, `MEMBER`, or `COLLABORATOR`, or the app's bot.
-By default, an event of another author does not match, so it does not wake the thread.
-With `includeOutsideAuthors`, its block has only the kind, the number, the link, and `mark: outside author`: no text, title, branch name, or login of that author.
-CI results, closes, and merges have no `author_association` from GitHub. They match by default, and their blocks have no quote and no branch.
-An event by the GitHub account that the thread's husk uses (the app's bot or the thread creator's login, by the project's `githubIdentity`) has `mark: same GitHub account`. The server does not drop it.
+**Authors.** Each piece of text has its own author, and the trust of that author decides if the text is in the message (#579, decision 1).
+An inside author is one that GitHub lists as `OWNER`, `MEMBER`, or `COLLABORATOR`, or the app's bot.
+- A comment, a review body, and the title and body of a new issue or PR belong to their writer.
+- The title and the branch of `issue.closed`, `pr.closed`, and `pr.merged` belong to the issue or PR author, so these events take that author's trust, not the trust of the person who closed or merged.
+- A `pr.review` has the reviewer's trust, and its block has the branch only when the PR author is inside too.
+- A `ci.completed` is inside only when the head repo of the run or status is the project's repo, so a run of a fork's PR is outside, also when the bot started it.
+- The run name and the status description are the quote of a `ci.completed`.
+
+By default, an event of an outside author does not match, so it does not wake the thread.
+So a fork's CI result and an outside author's close or merge make no turn by default.
+With `includeOutsideAuthors`, the block of an outside event has only the kind, the number, the link, and `mark: outside author`.
+That block has no text, title, branch name, or login.
+An event by the GitHub account that the thread's husk uses has `mark: same GitHub account`.
+That account is the app's bot or the thread creator's login, by the project's `githubIdentity`.
+The server does not drop that event.
 
 ### Husk services
 

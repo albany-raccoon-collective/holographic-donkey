@@ -70,8 +70,8 @@ The HD orchestrator runs as a separate Claude Code session, as its own Unix user
 - It uses its own small fine-grained GitHub token in `GH_TOKEN`, not the admin login of `gh auth login`.
 - Its MCP token belongs to cece's own account, as a `send` token named for chocolate (#514, Q1 A), so each turn runs on cece's subscription.
 
-Steps 2 and 3 run in your own shell, because they use sudo.
-Steps 4 to 12 run as `hd-orch`, in the tmux session of step 4.
+Steps 2 to 4 run in your own shell, because they use sudo.
+Steps 5 to 12 run as `hd-orch`, in the tmux session of step 4.
 In those steps, `~` is the home of `hd-orch`, `/home/hd-orch`.
 No step reads or writes your own home.
 
@@ -96,6 +96,7 @@ No step reads or writes your own home.
    On another machine, copy the file from chocolate to `/home/hd-orch/.config/hd/caddy-root.crt` in the same way.
 
    ```sh
+   sudo install -d -o hd-orch -g hd-orch -m 700 /home/hd-orch/.config
    sudo install -d -o hd-orch -g hd-orch -m 700 /home/hd-orch/.config/hd
    sudo install -o hd-orch -g hd-orch -m 0644 /var/lib/holographic-donkey/caddy-root.crt /home/hd-orch/.config/hd/caddy-root.crt
    ```

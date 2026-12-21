@@ -14,6 +14,22 @@ Both axes run as parallel subagents with fresh context, so neither masks the oth
 
 The input is a pull request number or URL. If you got neither, ask for it.
 
+## Who sets `review/agent`
+
+Follow the brief. Do not try to find out by yourself where you run.
+
+- **Amp path** (the default): you set `review/agent` in step 7 with the token in `statusTokenSecret`.
+- **HD path**: the brief says "Do not set review/agent". Skip `set-status.sh` in step 7. In the review comment, write "`review/agent`: not set, the orchestrator sets it". The orchestrator checks your comment and sets the status with its own `GH_TOKEN`.
+
+## When no tool reaches the orchestrator
+
+If the brief says that you cannot reach the orchestrator or the author with a tool, as an HD brief does, these rules replace the `send_thread_message` steps in step 7:
+
+- Do not use `send_thread_message`.
+- End each turn with the report as your final answer: the verdict, the full reviewed SHA, the one-line reason, the comment URL, each blocking finding with its smallest fix, and any finding that needs a decision.
+- If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
+- The orchestrator relays the findings to the author, and relays the new head to you for a re-review.
+
 ## Review depth
 
 The brief names a depth. If it names none, use standard.
@@ -70,6 +86,7 @@ Approve only when neither axis has a blocking finding. Non-blocking findings and
 
 Run `gh pr view <n> --json headRefOid` again. If the head moved past the reviewed SHA, set no status, say so in the comment, and ask for a new review.
 
+If the brief says not to set `review/agent`, skip the script and go to the comment (see "Who sets `review/agent`").
 Otherwise set the status with the script in this skill's directory. Pass the name of the token variable from step 1, not its value:
 
 ```bash
@@ -85,7 +102,7 @@ Then post exactly one comment with `gh pr review <n> --comment --body-file <file
 
 <One or two sentences: the verdict and the worst blocking finding, if any.>
 
-`review/agent`: <success | failure: reason | not set, and why>
+`review/agent`: <success | failure: reason | not set, and why | not set, the orchestrator sets it>
 
 ### Spec (#<issue>)
 
@@ -107,6 +124,7 @@ Then post exactly one comment with `gh pr review <n> --comment --body-file <file
 Keep the two axes in separate sections, as the subagents reported them. Do not merge or rerank findings across axes. Finish by giving the verdict, the status you set, and the comment URL in your final answer.
 
 If the brief names an author thread and the verdict is "Changes needed", send the author thread the blocking findings, each with its smallest fix, with `send_thread_message`. Do not send it findings that need a person to decide. Send the orchestrator thread a short message: the verdict, the reviewed SHA, the status, the comment URL, and any finding that needs a decision. When the author reports a new head, review it again (see below) and report to both threads the same way. If the brief names no author thread, send all findings to the orchestrator.
+If no tool reaches the orchestrator, give the report in your final answer, as "When no tool reaches the orchestrator" says.
 
 ## Re-review after a push
 

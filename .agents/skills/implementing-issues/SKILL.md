@@ -7,11 +7,23 @@ description: "Implements one GitHub issue as an author thread: checks the spec, 
 
 This thread is the author for one issue. An orchestrator thread started it, and the brief names the issue, the branch, the directories this thread may change, and the thread to report to. The author never merges.
 
+## When no tool reaches the orchestrator
+
+Follow the brief. Do not try to find out by yourself where you run.
+If the brief says that you cannot reach the orchestrator with a tool, as an HD brief does, these rules replace each `send_thread_message` step below:
+
+- Do not use `send_thread_message`.
+- End each turn with the report as your final answer: the facts that step 5 lists.
+- If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
+- If you need a decision, ask it on the issue, give it in your final answer, and stop.
+- If `gh pr checks` fails, do not wait for CI. Write "CI not readable" in the report. The orchestrator reads CI.
+- The orchestrator relays the review findings to you, and you give the new head SHA and one line for each finding in your final answer.
+
 ## 1. Read the repo and the issue
 
 - Read `.agents/factory.json`, `CONTRIBUTING.md`, the root `AGENTS.md`, the pull request template, and the README or AGENTS.md of each directory in scope. Take the check command, labels, and directory rules from them.
 - Read the issue with `gh issue view <n> --comments`. Check that Goal, Scope, Acceptance criteria, and Open questions are complete and do not contradict each other or the code.
-- If a question needs a person to decide, ask it as an issue comment, send it to the orchestrator thread with `send_thread_message`, and stop work until an answer comes. Fill in gaps you can answer from the code yourself, and say so in the pull request.
+- If a question needs a person to decide, ask it as an issue comment, send it to the orchestrator thread with `send_thread_message`, and stop work until an answer comes. If no tool reaches the orchestrator, give the question in your final answer instead (see "When no tool reaches the orchestrator"). Fill in gaps you can answer from the code yourself, and say so in the pull request.
 
 ## 2. Work inside the scope
 
@@ -50,10 +62,12 @@ Wait until CI has finished on the head commit (`gh pr checks <n> --watch`). Then
 Keep the message short, about 150 words. The pull request body holds the details, and the orchestrator reads it when it needs them.
 
 Give the same facts in your final answer in this thread.
+If no tool reaches the orchestrator, the final answer is the report, and `send_thread_message` is not used.
 
 ## 6. After review findings
 
 Findings come from the orchestrator or straight from the reviewer thread. Fix the blocking items first, then the small items that the message asks for. If a finding needs a person to decide, or needs work outside the scope, send it to the orchestrator and wait. Push new commits; do not amend or force-push, so the reviewer can see what changed since the last review. Wait for CI on the new head. Then send the reviewer thread the new head SHA, the CI result, and one line for each finding that says how you addressed it. Send the orchestrator one line with the new head SHA. If you have no reviewer thread ID, report to the orchestrator as in step 5.
+If no tool reaches the orchestrator, give all of this in your final answer, and the orchestrator relays it to the reviewer.
 
 ## Gotchas
 

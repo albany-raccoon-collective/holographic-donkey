@@ -45,6 +45,12 @@ The skill records approval as a `review/agent` commit status on the pull request
 
 The skill is `reviewing-pull-requests`, in [.agents/skills/reviewing-pull-requests](.agents/skills/reviewing-pull-requests/SKILL.md), so every agent thread on this repo has it. The orchestrator invokes it in a thread on this repo by asking, for example, "Use the reviewing-pull-requests skill on pull request #42", and again after each push. The skill reviews the pull request against the issue it closes, posts one review comment with its findings, and sets `review/agent` to `success` or to `failure` with a one-line reason. It sets the status with the `HD_REVIEW_STATUS_TOKEN` Amp secret; [set-status.sh](.agents/skills/reviewing-pull-requests/scripts/set-status.sh) says why. If the secret is missing, the review comment says so.
 
+Who sets `review/agent` depends on the path that runs the review:
+- In an Amp reviewer thread, the reviewer skill sets it with the `HD_REVIEW_STATUS_TOKEN` Amp secret.
+- In an HD reviewer thread, the reviewer does not set it, and its review comment says "`review/agent`: not set, the orchestrator sets it".
+- The HD orchestrator then sets it with its own `GH_TOKEN`, after it checks the review comment and the head SHA, as the [orchestration skill](.agents/skills/orchestrating-agent-work/SKILL.md) says in "Reviewers on the HD path".
+- Never put `HD_REVIEW_STATUS_TOKEN` in an HD project's secrets, because every author in the project could read it and approve its own pull request.
+
 ## Merge
 
 The orchestrator merges with a squash merge once CI passes and `review/agent` is green. Branch protection on `main` requires both, so nothing merges without them.
@@ -103,6 +109,8 @@ Run the `checkCommand` first.
 A reviewer agent thread reviews every pull request with the `reviewing-pull-requests` skill.
 It records approval as a `review/agent` commit status on the head commit, not as a GitHub review, because agents push as the person who started their thread.
 It sets the status with the token in the Amp secret that `statusTokenSecret` names.
+On the HD path, the reviewer thread does not set the status, and the orchestrator sets it with its own `GH_TOKEN` (see "Review" above).
+An HD thread cannot reach the orchestrator with a tool, so it gives its report as the final answer of its turn.
 A new push moves the head to a commit without the status, so every push needs a new review.
 
 ### Merge

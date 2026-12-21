@@ -34,10 +34,12 @@ case "$1 $2" in
 "pr view") f=pr-$3 ;;
 "issue view") f=issue-$3 ;;
 "issue list") f=issues ;;
-"repo view") echo o/r; exit 0 ;;
+"pr list") f=prs ;;
+"repo view") [[ -e $FAKE/fail-repo ]] && exit 1; echo o/r; exit 0 ;;
 *) exit 64 ;;
 esac
 [[ -e $FAKE/fail-$f ]] && { echo "gh: HTTP 502" >&2; exit 1; }
+[[ -e $FAKE/empty-fail-$f ]] && { echo "[]"; exit 1; }
 cat "$FAKE/$f.json"
 `;
 
@@ -55,6 +57,7 @@ beforeEach(() => {
   setPr({});
   setIssue({});
   setOpenIssues([40]);
+  setOpenPrs([12]);
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -123,6 +126,19 @@ function setOpenIssues(ns: number[]) {
     join(fake, "issues.json"),
     JSON.stringify(
       ns.map((n) => ({ number: n, url: `${URL}/issues/${n}`, title: SECRET })),
+    ),
+  );
+}
+function setOpenPrs(ns: number[]) {
+  writeFileSync(
+    join(fake, "prs.json"),
+    JSON.stringify(
+      ns.map((n) => ({
+        number: n,
+        url: `${URL}/pull/${n}`,
+        title: SECRET,
+        headRefName: SECRET,
+      })),
     ),
   );
 }
@@ -334,7 +350,7 @@ test("--repo sets the repo of the links, and gh repo view is not called", async 
   expect(await runWithRepo()).toBe("pr 12 comments: 1 other -> 2 other\n");
   const lines = readFileSync(join(fake, "calls"), "utf8").trim().split("\n");
   expect(lines.filter((l) => l.startsWith("repo view"))).toHaveLength(0);
-  expect(lines.filter((l) => l.includes("--repo x/y"))).toHaveLength(6);
+  expect(lines.filter((l) => l.includes("--repo x/y"))).toHaveLength(8);
 });
 
 test("the change is printed before the snapshot write", async () => {
@@ -386,8 +402,8 @@ test("a change between two runs ends the second run at its first read", async ()
   const before = calls();
   const r = await finish(start(20));
   expect(r.out).toBe(`pr 12 head: ${OLD} -> ${NEW}\n`);
-  // One read: gh repo view, then pr, issue, and issue list.
-  expect(calls() - before).toBe(4);
+  // One read: gh repo view, then pr, issue, pr list, and issue list.
+  expect(calls() - before).toBe(5);
   // The run wrote the new snapshot, so the next run sees no change.
   const again = await finish(start(0));
   expect(again.out).toStartWith("No change in 0 s.");
@@ -396,7 +412,13 @@ test("a change between two runs ends the second run at its first read", async ()
 test("a failed gh call is not a change and keeps the snapshot", async () => {
   await baseline();
   const snap = readFileSync(snapshot, "utf8");
-  for (const name of ["fail", "fail-pr-12", "fail-issue-40", "fail-issues"]) {
+  for (const name of [
+    "fail",
+    "fail-pr-12",
+    "fail-issue-40",
+    "fail-prs",
+    "fail-issues",
+  ]) {
     fail(name);
     const p = start(20);
     await waitCalls(6);
@@ -480,4 +502,122 @@ test("author text in a value is replaced", async () => {
   setPr({ head: SECRET });
   const r = await finish(start(20));
   expect(r.out).toBe(`pr 12 head: ${OLD} -> invalid\n`);
+});
+
+test("a new open pull request ends the run with one line", async () => {
+  const r = await changeDuringRun(() => setOpenPrs([12, 13]));
+  expect(r.code).toBe(0);
+  expect(r.out).toBe(`new open-pr 13: ${URL}/pull/13\n`);
+});
+
+test("a closed or merged pull request that nobody named is not a change", async () => {
+  setOpenPrs([12, 13, 14]);
+  await baseline();
+  const p = start(20);
+  await waitCalls(6);
+  setOpenPrs([12]);
+  await waitCalls(6);
+  expect(p.exitCode).toBeNull();
+  expect(readFileSync(snapshot, "utf8")).not.toContain("open-pr 13");
+  setOpenPrs([12, 15]);
+  const r = await finish(p);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe(`new open-pr 15: ${URL}/pull/15\n`);
+});
+
+test("a snapshot from the old version does not report the open pull requests", async () => {
+  setOpenPrs([12, 13, 14]);
+  await baseline();
+  const old = readFileSync(snapshot, "utf8")
+    .split("\n")
+    .filter((l) => !l.startsWith("open-pr "))
+    .join("\n");
+  writeFileSync(snapshot, old);
+  const r = await finish(start(0));
+  expect(r.code).toBe(0);
+  expect(r.out).toStartWith("No change");
+  const snap = readFileSync(snapshot, "utf8");
+  expect(snap).toContain(`open-pr 13\t${URL}/pull/13`);
+  expect(snap).toContain("open-pr watched\tyes");
+});
+
+test("a failed read of the open pull requests keeps the snapshot", async () => {
+  setOpenPrs([12, 13]);
+  await baseline();
+  const snap = readFileSync(snapshot, "utf8");
+  fail("fail-prs");
+  const p = start(20);
+  await waitCalls(6);
+  expect(p.exitCode).toBeNull();
+  expect(readFileSync(snapshot, "utf8")).toBe(snap);
+  unfail("fail-prs");
+  setOpenPrs([12, 13, 14]);
+  const r = await finish(p);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe(`new open-pr 14: ${URL}/pull/14\n`);
+  expect(r.err).toContain("a gh call failed");
+});
+
+test("bad JSON for the open pull requests is a failed call", async () => {
+  await baseline();
+  const snap = readFileSync(snapshot, "utf8");
+  writeFileSync(join(fake, "prs.json"), JSON.stringify({ x: SECRET }));
+  const r = await finish(start(1));
+  expect(r.code).toBe(1);
+  expect(readFileSync(snapshot, "utf8")).toBe(snap);
+});
+
+test("author text in the open pull request list is not printed", async () => {
+  await baseline();
+  writeFileSync(
+    join(fake, "prs.json"),
+    JSON.stringify([
+      { number: 12, url: `${URL}/pull/12` },
+      { number: 13, url: `https://evil.example/${SECRET}`, title: SECRET },
+    ]),
+  );
+  const r = await finish(start(20));
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("new open-pr 13: other\n");
+});
+
+test("without --repo, several reads make one gh repo view call", async () => {
+  const p = start(20);
+  while (!existsSync(snapshot)) await Bun.sleep(10);
+  await waitCalls(15);
+  expect(p.exitCode).toBeNull();
+  setOpenPrs([12, 13]);
+  const r = await finish(p);
+  expect(r.code).toBe(0);
+  const lines = readFileSync(join(fake, "calls"), "utf8").trim().split("\n");
+  expect(lines.filter((l) => l.startsWith("pr list")).length).toBeGreaterThan(
+    3,
+  );
+  expect(lines.filter((l) => l.startsWith("repo view"))).toHaveLength(1);
+});
+
+test("a failed gh repo view is tried again at the next read", async () => {
+  await baseline();
+  fail("fail-repo");
+  const p = start(20);
+  await waitCalls(3);
+  expect(p.exitCode).toBeNull();
+  unfail("fail-repo");
+  setPr({ head: NEW });
+  const r = await finish(p);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe(`pr 12 head: ${OLD} -> ${NEW}\n`);
+  expect(r.err).toContain("a gh call failed");
+});
+
+test("a failed gh pr list that prints [] is not a change", async () => {
+  setOpenPrs([12, 13]);
+  await baseline();
+  const snap = readFileSync(snapshot, "utf8");
+  writeFileSync(join(fake, "empty-fail-prs"), "");
+  const r = await finish(start(1));
+  expect(r.code).toBe(1);
+  expect(r.out).toBe("");
+  expect(r.err).toContain("a gh call failed");
+  expect(readFileSync(snapshot, "utf8")).toBe(snap);
 });

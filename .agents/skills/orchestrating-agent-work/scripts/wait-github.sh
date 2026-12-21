@@ -7,7 +7,8 @@
 #                  SNAPSHOT [--pr N]... [--issue N]...
 #
 # Every interval (default 30 s), the script reads the watched pull requests,
-# the watched issues, and the open issues of the repo with gh. It compares the
+# the watched issues, and the open pull requests and open issues of the repo
+# with gh. It compares the
 # result with the SNAPSHOT file. At the first change, it prints one line for
 # each change, writes the new snapshot, and exits 0. If SNAPSHOT does not
 # exist, the first read writes it, and the script waits for a change.
@@ -18,7 +19,8 @@
 #
 # The output has only numbers, SHAs, final states, and links into the repo
 # (https://github.com/<owner>/<repo>/...). It never has titles, comment text,
-# or other author text. Without --repo, it gets the repo with gh repo view.
+# or other author text. Without --repo, it gets the repo with gh repo view
+# one time, at the first read that succeeds.
 set -uo pipefail
 
 usage() {
@@ -76,7 +78,7 @@ done
 [[ -n $snapshot ]] || usage
 
 # Each snapshot line is "<key><TAB><value>". The key starts with the subject
-# ("pr <n>", "issue <n>", or "open-issue"). Each value is a number, a SHA, a
+# ("pr <n>", "issue <n>", "open-pr", or "open-issue"). Each value is a number, a SHA, a
 # state, or a link. jq replaces any other value with "invalid", and any link
 # outside https://github.com/<owner>/<repo>/ with "other", so author text cannot
 # get into the output. Checks and statuses without a final result are left
@@ -131,23 +133,36 @@ read_open_issues() {
   ' <<<"$json"
 }
 
+read_open_prs() {
+  local json
+  json=$(gh pr list "${repo[@]}" --state open --limit 1000 --json number,url 2>/dev/null) || return 1
+  jq -er --arg base "$base" "$jq_lib"'
+    "open-pr watched\tyes",
+    (.[] | "open-pr \(.number | tostring | safe("^[0-9]+$"))\t\(.url | link)")
+  ' <<<"$json"
+}
+
+# Sets base at each call. If repo_name is not set yet, it first gets it with
+# gh repo view. So the script gets the name one time: at the first gh repo
+# view call that succeeds. It runs in the main shell, not in a $(...)
+# subshell, so the name stays for the next reads.
+get_repo() {
+  local name
+  if [[ -z $repo_name ]]; then
+    name=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || return 1
+    [[ $name =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 1
+    repo_name=$name
+  fi
+  base="https://github.com/$repo_name/"
+}
+
 # Prints the full snapshot, sorted. Fails if any gh or jq call fails.
 read_github() {
   local n
-  if [[ -z $repo_name ]]; then
-    repo_name=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || {
-      repo_name=""
-      return 1
-    }
-    [[ $repo_name =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
-      repo_name=""
-      return 1
-    }
-  fi
-  base="https://github.com/$repo_name/"
   {
     for n in "${prs[@]}"; do read_pr "$n" || return 1; done
     for n in "${issues[@]}"; do read_issue "$n" || return 1; done
+    read_open_prs || return 1
     read_open_issues || return 1
   } | LC_ALL=C sort -u
 }
@@ -155,17 +170,19 @@ read_github() {
 # Prints one line for each change from the old snapshot ($1) to the new one
 # ($2). A key that is gone is not a change. A new key is a change only if its
 # subject was in the old snapshot, so a newly watched pull request or issue
-# is not a change.
+# is not a change. A snapshot from a version that did not read the open pull
+# requests has no "open-pr" subject, so the pull requests that are open
+# already are not a change.
 changes() {
   awk -F '\t' '
     function subject(key, f) {
       split(key, f, " ")
-      return f[1] == "open-issue" ? f[1] : f[1] " " f[2]
+      return f[1] ~ /^open-/ ? f[1] : f[1] " " f[2]
     }
     NR == FNR { old[$1] = $2; seen[subject($1)] = 1; next }
     $1 in old { if (old[$1] != $2) print $1 ": " old[$1] " -> " $2; next }
     subject($1) in seen {
-      if ($1 ~ /^open-issue /) print "new " $1 ": " $2
+      if ($1 ~ /^open-/) print "new " $1 ": " $2
       else print $1 ": new " $2
     }
   ' "$1" "$2"
@@ -183,7 +200,7 @@ write_snapshot() {
 deadline=$(($(date +%s) + timeout))
 ok=false
 while :; do
-  if current=$(read_github); then
+  if get_repo && current=$(read_github); then
     ok=true
     if [[ ! -f $snapshot ]]; then
       write_snapshot "$current" || exit 1

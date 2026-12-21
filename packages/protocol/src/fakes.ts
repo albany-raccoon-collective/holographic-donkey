@@ -23,6 +23,8 @@ import type {
   EnvRequest,
   EnvResponse,
   HostMessage,
+  HuskMcp,
+  HuskMcpResult,
   HuskServicesReport,
   HuskState,
   HuskStateReport,
@@ -38,6 +40,7 @@ import type {
   TokenRequest,
   TokenResponse,
 } from "./host-protocol.ts";
+import type { JsonRpcCall } from "./json-rpc.ts";
 import { type GithubTokenRequest, generateTurnToken } from "./projects.ts";
 import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
 import {
@@ -241,6 +244,14 @@ export class FakeHostAgent {
       resolve: (response: TokenResponse["response"]) => void;
     }
   >();
+  /** Unanswered `husk.mcp` messages, sent again after each `register.accepted`. */
+  private readonly mcpRequests = new Map<
+    string,
+    {
+      message: HuskMcp;
+      resolve: (response: HuskMcpResult["response"]) => void;
+    }
+  >();
   private readonly envRequests = new Map<
     string,
     (response: EnvAnswer) => void
@@ -333,6 +344,25 @@ export class FakeHostAgent {
   }
 
   /**
+   * Sends `husk.mcp` with one JSON-RPC message from `huskId`, as the real
+   * host agent does for each `POST /mcp`, and resolves with the answer. The
+   * fake sends an unanswered one again after each `register.accepted`. It
+   * never sends `husk.mcp` on its own.
+   */
+  callMcp(
+    huskId: string,
+    message: JsonRpcCall,
+  ): Promise<HuskMcpResult["response"]> {
+    const requestId = `mcp-${this.nextRequestId++}`;
+    const request: HuskMcp = { type: "husk.mcp", requestId, huskId, message };
+    const response = new Promise<HuskMcpResult["response"]>((resolve) =>
+      this.mcpRequests.set(requestId, { message: request, resolve }),
+    );
+    this.send(request);
+    return response;
+  }
+
+  /**
    * Sends `husk.services` with the report a test gives, as the real host
    * agent does for each line of `hd-services watch`. The fake never sends
    * it on its own.
@@ -374,6 +404,9 @@ export class FakeHostAgent {
         for (const pending of this.tokenRequests.values()) {
           this.send(pending.message);
         }
+        for (const pending of this.mcpRequests.values()) {
+          this.send(pending.message);
+        }
         this.registered?.(message);
         return;
       case "register.rejected":
@@ -392,6 +425,10 @@ export class FakeHostAgent {
       case "token.response":
         this.tokenRequests.get(message.requestId)?.resolve(message.response);
         this.tokenRequests.delete(message.requestId);
+        return;
+      case "husk.mcp.result":
+        this.mcpRequests.get(message.requestId)?.resolve(message.response);
+        this.mcpRequests.delete(message.requestId);
         return;
       case "env.response": {
         const { type: _, requestId, ...answer } = message;
@@ -620,6 +657,13 @@ export interface FakeControlPlaneOptions {
   tokens?: (request: TokenRequest) => TokenResponse["response"];
   /** Answers `env.request`, such as with a test's entries or an error. Default: no entries. */
   env?: (request: EnvRequest) => EnvAnswer;
+  /**
+   * Answers `husk.mcp` with the `response` of `husk.mcp.result`. Undefined
+   * sends no answer, as when the connection drops first. Default: a
+   * notification is accepted, and a request gets the JSON-RPC error -32601
+   * (method not found).
+   */
+  mcp?: (request: HuskMcp) => HuskMcpResult["response"] | undefined;
 }
 
 /** The body of `env.response`, without `type` and `requestId`. */
@@ -648,6 +692,8 @@ export class FakeControlPlane {
   readonly capacity = new Map<string, Capacity>();
   /** Every `register.rejected` sent. */
   readonly rejections: RegisterRejected[] = [];
+  /** Every `husk.mcp` received, including repeats. */
+  readonly mcpRequests: HuskMcp[] = [];
   private readonly connections = new Map<string, Transport>();
   private readonly channels = new Map<string, Channels>();
   private readonly pending = new Map<string, PendingJob>();
@@ -874,6 +920,18 @@ export class FakeControlPlane {
           }),
         });
         return;
+      case "husk.mcp": {
+        this.mcpRequests.push(message);
+        const response = (this.options.mcp ?? defaultMcp)(message);
+        if (response) {
+          this.send(hostId, {
+            type: "husk.mcp.result",
+            requestId: message.requestId,
+            response,
+          });
+        }
+        return;
+      }
       case "register":
       case "heartbeat":
       case "stream.close":
@@ -931,6 +989,19 @@ function defaultTokens(request: TokenRequest): TokenResponse["response"] {
     token: "ghs_fake",
     expiresAt,
     identity: { kind: "creator", login: "fake-creator" },
+  };
+}
+
+function defaultMcp(request: HuskMcp): HuskMcpResult["response"] {
+  const { message } = request;
+  if (!("id" in message)) return { ok: true, accepted: true };
+  return {
+    ok: true,
+    answer: {
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: -32601, message: `no method ${message.method}` },
+    },
   };
 }
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { EnvEntrySchema, PortalUrlPatternSchema } from "./env.ts";
+import { JsonRpcCallSchema, JsonRpcResponseSchema } from "./json-rpc.ts";
 import {
   GithubTokenRequestSchema,
   GithubTokenResponseSchema,
@@ -708,6 +709,54 @@ export const EnvResponseSchema = z.discriminatedUnion("ok", [
 ]);
 export type EnvResponse = z.infer<typeof EnvResponseSchema>;
 
+// MCP calls from a husk (#368). The relay's `POST /mcp` takes one JSON-RPC
+// message, and the host agent sends it on unchanged as `husk.mcp`. The host
+// agent fills in `huskId` itself, so a husk cannot act as another husk. The
+// control plane runs the call as the sender of the husk's running turn.
+
+/**
+ * One JSON-RPC message from a husk. The host agent sends an unanswered
+ * `husk.mcp` again after each `register.accepted`, as it does for
+ * `token.request`. A call that starts a thread or sends a message carries an
+ * ID that the caller makes, so a repeat does the work only once.
+ */
+export const HuskMcpSchema = z.strictObject({
+  type: z.literal("husk.mcp"),
+  /** Unique per connection; matches the result. */
+  requestId: IdSchema,
+  huskId: HuskIdSchema,
+  message: JsonRpcCallSchema,
+});
+export type HuskMcp = z.infer<typeof HuskMcpSchema>;
+
+export const HuskMcpErrorSchema = z.strictObject({
+  /**
+   * `no-active-turn`: the husk has no running turn, or is not on the calling
+   * host. `unavailable`: the control plane could not run the call. The host
+   * agent also answers `unavailable` when it has no control plane connection.
+   */
+  code: z.enum(["no-active-turn", "unavailable"]),
+  message: z.string().min(1),
+});
+export type HuskMcpError = z.infer<typeof HuskMcpErrorSchema>;
+
+/**
+ * The answer to `husk.mcp`. A request gets `answer`, the JSON-RPC answer with
+ * the request's `id`. A notification gets `accepted: true` and no answer. A
+ * tool error or a JSON-RPC error is in `answer`, not in `error`: `error` says
+ * only that the call did not run.
+ */
+export const HuskMcpResultSchema = z.strictObject({
+  type: z.literal("husk.mcp.result"),
+  requestId: IdSchema,
+  response: z.union([
+    z.strictObject({ ok: z.literal(true), answer: JsonRpcResponseSchema }),
+    z.strictObject({ ok: z.literal(true), accepted: z.literal(true) }),
+    z.strictObject({ ok: z.literal(false), error: HuskMcpErrorSchema }),
+  ]),
+});
+export type HuskMcpResult = z.infer<typeof HuskMcpResultSchema>;
+
 /** Every JSON control message a host agent sends. */
 export const HostMessageSchema = z.union([
   RegisterSchema,
@@ -720,6 +769,7 @@ export const HostMessageSchema = z.union([
   StreamCreditSchema,
   TokenRequestSchema,
   EnvRequestSchema,
+  HuskMcpSchema,
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 
@@ -737,5 +787,6 @@ export const ControlPlaneMessageSchema = z.union([
   TerminalResizeSchema,
   TokenResponseSchema,
   EnvResponseSchema,
+  HuskMcpResultSchema,
 ]);
 export type ControlPlaneMessage = z.infer<typeof ControlPlaneMessageSchema>;

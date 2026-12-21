@@ -202,13 +202,15 @@ test("a turn sends turn.started, each event unchanged, and turn.ended", async ()
 
   const [run] = claudeRuns();
   expect(run?.args).not.toContain("--resume");
-  expect(run?.args.slice(0, 6)).toEqual([
+  expect(run?.args.slice(0, 8)).toEqual([
     "-p",
     "--input-format",
     "stream-json",
     "--output-format",
     "stream-json",
     "--verbose",
+    "--thinking-display",
+    "summarized",
   ]);
   // Claude Code never gets a credential from the runner's environment.
   expect(run?.envNames).not.toContain("ANTHROPIC_API_KEY");
@@ -246,6 +248,13 @@ test("each turn of a thread runs claude with its own model, and a null model add
     args.flatMap((arg, i) => (args[i - 1] === "--model" ? [arg] : [])),
   );
   expect(models).toEqual([["sonnet", "opus"], ["sonnet", "haiku"], ["sonnet"]]);
+  // Each turn, also a resumed one, asks for thinking summaries (#562).
+  const displays = claudeRuns().map(({ args }) =>
+    args.flatMap((arg, i) =>
+      args[i - 1] === "--thinking-display" ? [arg] : [],
+    ),
+  );
+  expect(displays).toEqual([["summarized"], ["summarized"], ["summarized"]]);
 });
 
 test("each turn runs claude with its own effort after extraArgs, also when resumed; no effort adds no --effort, and CLAUDE_CODE_EFFORT_LEVEL never reaches claude", async () => {

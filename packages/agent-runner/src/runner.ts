@@ -46,6 +46,11 @@ export const CLAUDE_FLAGS = [
   "--output-format",
   "stream-json",
   "--verbose",
+  // With -p, Claude Code ignores the showThinkingSummaries setting, so new
+  // models send thinking blocks with no text. This hidden flag of Claude Code
+  // 2.1.337 asks for summaries (#562). `bun run test:claude` checks it.
+  "--thinking-display",
+  "summarized",
 ] as const;
 
 // Environment variables that could give Claude Code a credential of its own.

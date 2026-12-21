@@ -259,6 +259,7 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `TRUST_PROXY` | `1` to take the client IP from the last `X-Forwarded-For` entry. Set it only behind Caddy. |
 | `HUSK_TEMPLATE` | The base VM a host copies for a new husk when the project has no setup template, because its newest template build failed. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437). |
 | `BUILD_TIMEOUT_MINUTES` | How long a setup template build may run. A build that has not answered by then fails, gets no more tokens, and new husks of the project start without setup. Default 60, for a slow `.agents/setup`. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437). |
+| `GITHUB_EVENT_POLL_SECONDS` | How often the server reads the GitHub events of each watched repo (see GitHub events). Default 30. |
 | `BASE_BRANCH_POLL_MINUTES` | How often the server reads the base branch of each project with a thread used in the last 7 days, and builds a new setup template when it moved. Default 5. |
 | `WEB_DIST_DIR` | The built web UI to serve, if any. |
 | `AUTO_UPDATE_STATUS_FILE` | The auto-update status that `hd-setup` pushes into `hd-control` after each auto-update command, for the Admin page (#67). Default `/etc/holographic-donkey/auto-update.json`. |
@@ -357,8 +358,32 @@ Repository permissions, each with the code that needs it (`repoPermissions` and 
 | Administration | Read | The server reads classic branch protection and ruleset bypass lists (#295). No husk token gets it, and the app cannot change a setting with it. |
 | Metadata | Read | GitHub adds it to every app. |
 
-The app has no permission for CI results, because no code reads them yet (PLAN.md says the server will poll them).
-The issue that adds CI polling must add Checks read or Commit statuses read, and update this section, `deploy/README.md`, and the setup prompt.
+The app has no permission for CI results.
+The GitHub event poller (see GitHub events) reads Actions runs and commit statuses with a token for Contents, Issues, and Pull requests read.
+GitHub lets any token read the CI results of a public repo, so this works for public repos.
+On a private repo, these two reads can answer 403 or 404: the poller logs `github event list read failed` or `github status read failed`, and still reads the other lists.
+To read CI on private repos, add Actions read and Commit statuses read to the app, and update this section, `deploy/README.md`, and the setup prompt.
+
+## GitHub events
+
+`github-events.ts` reads the new GitHub events of each watched repo, and stores each event one time in `github_events` (#578).
+GitHub cannot reach the control plane on the LAN, so the server polls GitHub.
+Until subscriptions come (#542), no repo is watched, and the poller sends no request.
+
+- `GITHUB_EVENT_POLL_SECONDS` sets the time between two polls. Default 30.
+- Each poll reads 4 lists of each watched repo, each with the ETag of its last answer: issues and pull requests (all states, by update time), issue comments, pull request review comments, and Actions runs.
+- An unchanged list answers 304, which costs no rate limit.
+- When a list changed, the poller reads more pages until it reaches its cursor, the newest update time that it read before, at most 10 pages.
+- It also reads items up to 60 s before its cursor, because a list can show an item late. The event keys stop repeats, so two events with the same time are both stored, and one event is stored one time.
+- The first poll of a repo starts from now: it stores no old events. After a stop of the server, the next poll reads from the saved cursors, so it stores the events of the stop.
+- For each open pull request (at most 50 for each repo, newest first), the poller reads its reviews and the commit statuses of its head, each with an ETag. A commit status does not change a pull request in the issues list, so the poller reads them on each poll.
+- For each pull request that changed, it reads `GET /pulls/{n}` for the head. For each close, it reads `GET /issues/{n}` for the person who closed it.
+- Event kinds: `issue.opened`, `issue.closed`, `issue.comment`, `pr.opened`, `pr.closed`, `pr.merged`, `pr.review`, `pr.review_comment`, and `ci.completed` (a completed Actions run, or a commit status of `success`, `failure`, or `error`).
+- Each event has a unique key, the kind, the repo, the number, the SHA and branch if it has them, the pull request numbers of a CI result, the actor, `author_association`, the link, the time, and an excerpt of at most 500 characters.
+- The server deletes an event 7 days after it stored it.
+- If GitHub answers with a rate limit, the poller sends no request for that installation until the time that GitHub gives (`retry-after`, or `x-ratelimit-reset`), or for 60 s if it gives none. It logs `github rate limit is low` when fewer than 500 requests are left.
+- If one list or call answers 403 or 404, the poller logs it and still reads the others.
+- Readers read only `GithubEventStore`. A webhook relay can replace the poller later and write to the same store.
 
 ## Setup templates
 

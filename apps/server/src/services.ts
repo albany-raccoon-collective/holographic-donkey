@@ -8,6 +8,7 @@ import type { SecretBox } from "./crypto.ts";
 import type { Db } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
+import type { GithubEventStore, GithubPoller } from "./github-events.ts";
 import type { HostHub } from "./hub.ts";
 import type { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
@@ -39,5 +40,9 @@ export interface Services {
   events: ThreadEvents;
   huskServices: HuskServices;
   portals: Portals;
+  /** GitHub events of watched repos, for readers (#578). */
+  githubEvents: GithubEventStore;
+  /** Writes `githubEvents`. Not started until `start()`. */
+  githubPoller: GithubPoller;
   now: () => Date;
 }

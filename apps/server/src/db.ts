@@ -664,6 +664,56 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE turns ADD COLUMN cancel_requested_at timestamptz;
   `,
+  // GitHub events of watched repos (#578). github-events.ts stores each
+  // event one time by its key, and deletes it 7 days after recorded_at.
+  // github_poll_lists keeps the ETag and the cursor (the newest updated_at
+  // read) of each list of a repo. pending holds the Actions runs not yet
+  // completed. github_poll_prs holds the open pull requests whose reviews
+  // and head commit statuses the poller reads, with an ETag for each.
+  // started_at is the time of the first read: no event before it is stored.
+  `
+  CREATE TABLE github_events (
+    seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    key text NOT NULL UNIQUE,
+    kind text NOT NULL,
+    repo text NOT NULL,
+    number int,
+    sha text,
+    branch text,
+    pr_numbers jsonb NOT NULL DEFAULT '[]',
+    actor text,
+    author_association text,
+    url text NOT NULL,
+    at timestamptz NOT NULL,
+    excerpt text NOT NULL DEFAULT '' CHECK (char_length(excerpt) <= 500),
+    recorded_at timestamptz NOT NULL
+  );
+  CREATE INDEX github_events_recorded ON github_events(recorded_at);
+  CREATE INDEX github_events_repo ON github_events(repo, seq);
+  CREATE TABLE github_poll_lists (
+    repo text NOT NULL,
+    list text NOT NULL,
+    etag text,
+    cursor timestamptz NOT NULL,
+    started_at timestamptz NOT NULL,
+    pending jsonb NOT NULL DEFAULT '{}',
+    PRIMARY KEY (repo, list)
+  );
+  CREATE TABLE github_poll_prs (
+    repo text NOT NULL,
+    number int NOT NULL,
+    url text NOT NULL,
+    head_sha text NOT NULL,
+    branch text NOT NULL,
+    reviews_etag text,
+    reviews_since timestamptz NOT NULL,
+    status_etag text,
+    status_since timestamptz NOT NULL,
+    started_at timestamptz NOT NULL,
+    changed_at timestamptz NOT NULL,
+    PRIMARY KEY (repo, number)
+  );
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

@@ -13,6 +13,7 @@ import { type SecretBox, safeEqual, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
 import { type StreamMessage, ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
+import { GithubEventStore, GithubPoller } from "./github-events.ts";
 import {
   type Auth,
   CSRF_COOKIE,
@@ -234,8 +235,21 @@ export function createApp(deps: AppDeps): App {
     jobTimeoutMs: deps.jobTimeoutMs,
     now,
   });
+  const githubEvents = new GithubEventStore(db, now);
+  const githubPoller = new GithubPoller({
+    db,
+    store: githubEvents,
+    log,
+    github: deps.github,
+    // No repo is watched until subscriptions come (#542).
+    watched: async () => [],
+    intervalMs: config.githubEventPollMs,
+    now,
+  });
   const services: Services = {
     ...partial,
+    githubEvents,
+    githubPoller,
     turns,
     secrets,
     templates,
@@ -738,6 +752,7 @@ export function createApp(deps: AppDeps): App {
       portals.close();
       turns.close();
       templates.close();
+      githubPoller.close();
       hub.closeAll();
     },
   };

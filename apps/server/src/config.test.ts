@@ -65,3 +65,20 @@ test("the four listeners need different ports", async () => {
     loadConfig({ ...env, PORTAL_DOMAIN: "portals.example.lan" }),
   ).rejects.toThrow("registrable domain");
 });
+
+test("GITHUB_EVENT_POLL_SECONDS sets the GitHub event poll, default 30 s", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+  };
+  expect((await loadConfig(base)).githubEventPollMs).toBe(30_000);
+  expect(
+    (await loadConfig({ ...base, GITHUB_EVENT_POLL_SECONDS: "60" }))
+      .githubEventPollMs,
+  ).toBe(60_000);
+  for (const bad of ["0", "1.5", "x"]) {
+    expect(
+      loadConfig({ ...base, GITHUB_EVENT_POLL_SECONDS: bad }),
+    ).rejects.toThrow("GITHUB_EVENT_POLL_SECONDS");
+  }
+});

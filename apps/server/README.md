@@ -430,7 +430,7 @@ Use `bun-linux-x64-baseline` in place of `bun-linux-x64` on a CPU without AVX2, 
 
 ```sh
 export PATH=~/.local/bin:$PATH
-test -d ~/holographic-donkey || GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
+GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
   gh repo clone albany-raccoon-collective/holographic-donkey ~/holographic-donkey
 cd ~/holographic-donkey
 v=$(jq -r '.packageManager | sub("^bun@"; "")' package.json)
@@ -449,15 +449,9 @@ bun --version
 The commands after `test -n "$sum"` stop at the first one that fails, so a download with the wrong hash is not installed.
 `sha256sum -c` must print `OK`.
 If it prints `FAILED`, the download is not the release in `deploy/bun.sha256`: the chain stops, and `bun --version` shows the old Bun or fails.
-The clone is skipped if `~/holographic-donkey` exists; in that case, run `git pull` in it.
-
-Step 2 of the test needs `HD_TEST_CLAUDE_OAUTH_TOKEN`.
-Read it at a hidden prompt, so it stays out of the shell history and the tmux scrollback.
+Run the next block only after `bun --version` prints the version in `package.json`.
 
 ```sh
-read -rs HD_TEST_CLAUDE_OAUTH_TOKEN
-export HD_TEST_CLAUDE_OAUTH_TOKEN
 bun install
 (cd apps/server && HD_CLAUDE_PATH=~/.local/bin/claude bun run test:mcp-claude)
-unset HD_TEST_CLAUDE_OAUTH_TOKEN
 ```

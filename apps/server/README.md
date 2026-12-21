@@ -188,8 +188,8 @@ Step 2 may change the mode of the home directory itself.
     | --- | --- | --- |
     | Metadata | read | Every call. GitHub adds it to each token. |
     | Pull requests | read | `gh pr list`, `gh pr view`, and `gh pr checks`. |
-    | Pull requests | write | `gh pr merge --squash --match-head-commit <sha>`. In a repo with a merge queue, `gh` runs the GraphQL mutation `enablePullRequestAutoMerge`, which adds the pull request to the queue. |
-    | Contents | write | `gh pr merge`, not confirmed. The REST endpoint `PUT /pulls/{n}/merge` needs Contents: write, but `gh` uses GraphQL, and GitHub documents no permission names for GraphQL. Remove this row if a test merge with the token works without it. |
+    | Pull requests | write | `gh pr merge --squash --match-head-commit <sha>`. In this repo, which has a merge queue, `gh` runs the GraphQL mutation `enablePullRequestAutoMerge`, which adds the pull request to the queue. The GitHub documentation names no permission for it. |
+    | Contents | write | The same `gh pr merge` command. Unconfirmed: a real merge on chocolate tests it. The REST merge endpoint needs Contents: write, but `gh` does not use it. |
     | Issues | read | `gh issue list` and `gh issue view`. |
     | Issues | write | `gh issue comment`, `gh issue edit` (for example `--add-label` and `--remove-label`), and `gh api -X PATCH repos/<owner>/<repo>/issues/comments/<id>` for a decision brief. |
     | Commit statuses | read | `gh api repos/<owner>/<repo>/commits/<sha>/status`, to read `review/agent`. `gh pr checks` also reads statuses. |

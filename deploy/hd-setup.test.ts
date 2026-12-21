@@ -65,19 +65,19 @@ const mib = (text: string) => {
 };
 
 // The shapes that #81 puts in the project husks, as Incus counts them.
-type Shape = { cpu: number; memoryMiB: number; diskGiB: number };
-const BASE: Shape = { cpu: 2, memoryMiB: 2048, diskGiB: 10 };
-const TEMPLATE: Shape = { cpu: 1, memoryMiB: 256, diskGiB: 10 };
-const RUNNING: Shape = { cpu: 2, memoryMiB: 4096, diskGiB: 20 };
-const STOPPED: Shape = { cpu: 1, memoryMiB: 256, diskGiB: 20 };
-const BUILD: Shape = { cpu: 2, memoryMiB: 4096, diskGiB: 10 };
+// The project has no CPU limit (#565), so the shapes have no CPU.
+type Shape = { memoryMiB: number; diskGiB: number };
+const BASE: Shape = { memoryMiB: 2048, diskGiB: 10 };
+const TEMPLATE: Shape = { memoryMiB: 256, diskGiB: 10 };
+const RUNNING: Shape = { memoryMiB: 4096, diskGiB: 20 };
+const STOPPED: Shape = { memoryMiB: 256, diskGiB: 20 };
+const BUILD: Shape = { memoryMiB: 4096, diskGiB: 10 };
 // A running husk of a project with nested Incus (#422).
-const NESTED: Shape = { cpu: 4, memoryMiB: 8192, diskGiB: 30 };
+const NESTED: Shape = { memoryMiB: 8192, diskGiB: 30 };
 
 const fits = (limits: Record<string, string>, shapes: Shape[]) => {
   const sum = (f: (s: Shape) => number) => shapes.reduce((n, s) => n + f(s), 0);
   return (
-    Number(limits.HUSK_CPU) >= sum((s) => s.cpu) &&
     mib(limits.HUSK_MEMORY ?? "") >= sum((s) => s.memoryMiB) &&
     Number(limits.HUSK_INSTANCES) >= shapes.length &&
     mib(limits.HUSK_DISK ?? "") / 1024 >= sum((s) => s.diskGiB)
@@ -93,7 +93,6 @@ test("install --yes fits husk-base, two templates, the husks running and stopped
   const limits = saved();
   expect(limits).toEqual({
     HUSK_PROJECTS: "2",
-    HUSK_CPU: "15",
     // 16 GiB of real memory, plus the stopped VMs: 2 GiB for husk-base and
     // 256 MiB for each of the 2 templates and the 3 stopped husks.
     HUSK_MEMORY: "19712MiB",
@@ -154,22 +153,20 @@ test("limits that do not fit the projects stop the run and change nothing", () =
   const before = readFileSync(join(dir, "setup-state"), "utf8");
   const r = plan(24);
   expect(r.code).toBe(1);
-  expect(r.out).toContain(
-    "Give at least 8 CPU, 10752MiB, 5 instances, and 60GiB",
-  );
+  expect(r.out).toContain("Give at least 10752MiB, 5 instances, and 60GiB");
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe(before);
 });
 
 test("the chocolate command in README.md fits two projects with two husks running and two stopped", () => {
   const readme = readFileSync(join(import.meta.dir, "README.md"), "utf8");
   const m = readme.match(
-    /--projects (\d+) --husk-cpu (\d+) --husk-memory (\S+) --husk-instances (\d+) --husk-disk (\S+)/,
+    /--projects (\d+) --husk-memory (\S+) --husk-instances (\d+) --husk-disk (\S+)/,
   );
   expect(m).not.toBeNull();
-  const [, projects, cpu, memory, instances, disk] = m as RegExpMatchArray;
+  const [, projects, memory, instances, disk] = m as RegExpMatchArray;
   const r = plan(
     40,
-    `projects=${projects} husk_cpu=${cpu} husk_memory=${memory} husk_instances=${instances} husk_disk=${disk}`,
+    `projects=${projects} husk_memory=${memory} husk_instances=${instances} husk_disk=${disk}`,
   );
   expect(r.code).toBe(0);
   expect(
@@ -192,7 +189,6 @@ test("--paused-husks moves real memory from running husks to paused husks, 1 GiB
   expect(plan(20).code).toBe(0);
   expect(saved()).toEqual({
     HUSK_PROJECTS: "2",
-    HUSK_CPU: "12",
     HUSK_MEMORY: "15GiB",
     HUSK_INSTANCES: "8",
     HUSK_DISK: "120GiB",
@@ -209,7 +205,6 @@ test("--paused-husks moves real memory from running husks to paused husks, 1 GiB
   const limits = saved();
   expect(limits).toEqual({
     HUSK_PROJECTS: "2",
-    HUSK_CPU: "18",
     HUSK_MEMORY: "27GiB",
     HUSK_INSTANCES: "11",
     HUSK_DISK: "180GiB",
@@ -244,7 +239,7 @@ test("more paused husks than the real memory holds next to one running husk stop
 
 test("with --husk-* limits, --paused-husks needs --running-husks, and the limits must fit both counts", () => {
   const limits =
-    "husk_paused=4 husk_cpu=18 husk_memory=27GiB husk_instances=11 husk_disk=180GiB";
+    "husk_paused=4 husk_memory=27GiB husk_instances=11 husk_disk=180GiB";
   const missing = plan(40, limits);
   expect(missing.code).toBe(1);
   expect(missing.out).toContain("Give it with --running-husks.");
@@ -254,7 +249,7 @@ test("with --husk-* limits, --paused-husks needs --running-husks, and the limits
   const big = plan(40, `${limits} husk_running=2`);
   expect(big.code).toBe(1);
   expect(big.out).toContain("2 running husk(s), 4 paused husk(s)");
-  expect(big.out).toContain("Give at least 18 CPU, 31232MiB, 10 instances");
+  expect(big.out).toContain("Give at least 31232MiB, 10 instances");
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
 
   expect(plan(40, `${limits} husk_running=1`).code).toBe(0);
@@ -271,7 +266,6 @@ test("with only --husk-memory and 0 paused husks, the plan passes as before and 
   expect(r.code).toBe(0);
   expect(saved()).toEqual({
     HUSK_PROJECTS: "2",
-    HUSK_CPU: "12",
     HUSK_MEMORY: "12GiB",
     HUSK_INSTANCES: "8",
     HUSK_DISK: "120GiB",
@@ -298,15 +292,38 @@ test.each([
   },
 );
 
-test("at 20 GiB free, only husk_cpu=9 plans the other limits as main does", () => {
-  expect(plan(20, "husk_cpu=9").code).toBe(0);
+test("--husk-cpu gives one warning and has no effect on the plan", () => {
+  expect(plan(20).code).toBe(0);
+  const without = saved();
+  writeFileSync(join(dir, "setup-state"), "");
+  // A bad value too: hd-setup does not read it.
+  const r = plan(20, "husk_cpu=08");
+  expect(r.code).toBe(0);
+  expect(
+    r.out.match(/Warning: hd-setup ignores the husk CPU limit 08/g),
+  ).toHaveLength(1);
+  expect(saved()).toEqual(without);
+});
+
+test("a saved HUSK_CPU gives one warning, and the plan keeps the other limits", () => {
+  // The state on chocolate after the workaround of #565.
+  const limits =
+    "set HUSK_PROJECTS=2\nset HUSK_MEMORY=15GiB\nset HUSK_INSTANCES=8\nset HUSK_DISK=120GiB\nset HUSK_PAUSED=0\nset HUSK_RUNNING=2\n";
+  writeFileSync(join(dir, "setup-state"), `set HUSK_CPU=32\n${limits}`);
+  const r = plan(20);
+  expect(r.code).toBe(0);
+  expect(
+    r.out.match(/Warning: hd-setup ignores the husk CPU limit 32/g),
+  ).toHaveLength(1);
+  expect(r.out).not.toContain("changes from");
+  expect(r.out).not.toContain("CPU,");
   expect(saved()).toEqual({
     HUSK_PROJECTS: "2",
-    HUSK_CPU: "9",
     HUSK_MEMORY: "15GiB",
     HUSK_INSTANCES: "8",
     HUSK_DISK: "120GiB",
     HUSK_PAUSED: "0",
+    HUSK_RUNNING: "2",
   });
 });
 
@@ -321,13 +338,13 @@ test("limits from before the running count keep no count, so the host agent gets
   expect(saved().HUSK_RUNNING).toBeUndefined();
 });
 
-test("--nested-husks plans that many of the running husks at 4 CPU and 8 GiB, and the others at 2 CPU and 4 GiB", () => {
+test("--nested-husks plans that many of the running husks at 8 GiB, and the others at 4 GiB", () => {
   // 24 GiB free leaves 16 GiB of real memory: 4 for the build, 8 for the
   // nested husk, and 4 for one plain husk, so 2 husks run, not 3.
   const r = plan(24, "husk_nested=1");
   expect(r.code).toBe(0);
   expect(r.out).toContain(
-    "2 running husk(s) (1 nested of 4 CPU and 8 GiB, the others of 2 CPU and 4 GiB), 0 paused husk(s), 3 stopped husk(s)",
+    "2 running husk(s) (1 nested of 8 GiB, the others of 4 GiB), 0 paused husk(s), 3 stopped husk(s)",
   );
   expect(r.out).toContain("Husks planned: 2 running (1 nested), 0 paused.");
   // On a first install, the count is a new value, not a change.
@@ -335,7 +352,6 @@ test("--nested-husks plans that many of the running husks at 4 CPU and 8 GiB, an
   const limits = saved();
   expect(limits).toEqual({
     HUSK_PROJECTS: "2",
-    HUSK_CPU: "15",
     HUSK_MEMORY: "19712MiB",
     HUSK_INSTANCES: "9",
     HUSK_DISK: "150GiB",
@@ -418,7 +434,7 @@ test("nested husks take 8 GiB of real memory each, and a plan that does not fit 
 test("with --husk-* limits, --nested-husks needs --running-husks, and the limits must fit the nested husks", () => {
   // These limits fit 2 plain running husks, 2 templates, and a build.
   const limits =
-    "husk_cpu=10 husk_memory=15GiB husk_instances=6 husk_disk=80GiB husk_running=2";
+    "husk_memory=15GiB husk_instances=6 husk_disk=80GiB husk_running=2";
   expect(plan(40, limits).code).toBe(0);
   writeFileSync(join(dir, "setup-state"), "");
 
@@ -438,7 +454,7 @@ test("with --husk-* limits, --nested-husks needs --running-husks, and the limits
     "2 running husk(s) (1 nested), 0 paused husk(s)",
   );
   expect(nested.out).toContain(
-    "Give at least 12 CPU, 18944MiB, 6 instances, and 90GiB",
+    "Give at least 18944MiB, 6 instances, and 90GiB",
   );
   expect(nested.out).toContain(
     "with --projects, --running-husks, --paused-husks, or --nested-husks. Nothing was changed.",
@@ -449,14 +465,13 @@ test("with --husk-* limits, --nested-husks needs --running-husks, and the limits
 test("the paused chocolate command in README.md fits 1 running, 4 paused, and 2 stopped husks in 12 GiB of real memory", () => {
   const readme = readFileSync(join(import.meta.dir, "README.md"), "utf8");
   const m = readme.match(
-    /--paused-husks (\d+) --running-husks (\d+) \\\n\s+--husk-cpu (\d+) --husk-memory (\S+) --husk-instances (\d+) --husk-disk (\S+)/,
+    /--paused-husks (\d+) --running-husks (\d+) \\\n\s+--husk-memory (\S+) --husk-instances (\d+) --husk-disk (\S+)/,
   );
   expect(m).not.toBeNull();
-  const [, paused, running, cpu, memory, instances, disk] =
-    m as RegExpMatchArray;
+  const [, paused, running, memory, instances, disk] = m as RegExpMatchArray;
   const r = plan(
     40,
-    `projects=2 husk_paused=${paused} husk_running=${running} husk_cpu=${cpu} husk_memory=${memory} husk_instances=${instances} husk_disk=${disk}`,
+    `projects=2 husk_paused=${paused} husk_running=${running} husk_memory=${memory} husk_instances=${instances} husk_disk=${disk}`,
   );
   expect(r.code).toBe(0);
   expect(
@@ -474,7 +489,7 @@ test("the paused chocolate command in README.md fits 1 running, 4 paused, and 2 
   writeFileSync(join(dir, "setup-state"), "");
   const real = plan(
     20,
-    `projects=2 husk_paused=${paused} husk_running=${running} husk_cpu=${cpu} husk_instances=${instances} husk_disk=${disk}`,
+    `projects=2 husk_paused=${paused} husk_running=${running} husk_instances=${instances} husk_disk=${disk}`,
   );
   expect(real.code).toBe(0);
   expect(saved().HUSK_MEMORY).toBe(memory);
@@ -487,7 +502,6 @@ test("a machine without room for one husk and one build stops", () => {
 });
 
 test.each([
-  ["a CPU count with a leading 0", "husk_cpu=08", "--husk-cpu"],
   ["a project count with a leading 0", "projects=010", "--projects"],
   [
     "a disk size that wraps around",
@@ -500,7 +514,7 @@ test.each([
   ["a running count of 0", "husk_running=0", "--running-husks"],
   ["a nested count with a leading 0", "husk_nested=01", "--nested-husks"],
 ])("%s stops the run and changes nothing", (_, vars, flag) => {
-  const limits = `husk_cpu=15 husk_memory=20GiB husk_instances=10 husk_disk=160GiB ${vars}`;
+  const limits = `husk_memory=20GiB husk_instances=10 husk_disk=160GiB ${vars}`;
   const before = readFileSync(join(dir, "setup-state"), "utf8");
   const r = plan(24, limits);
   expect(r.code).toBe(1);
@@ -511,14 +525,85 @@ test.each([
 test("a bad value in the install state stops the run and changes nothing", () => {
   writeFileSync(
     join(dir, "setup-state"),
-    "set HUSK_PROJECTS=2\nset HUSK_CPU=08\nset HUSK_MEMORY=20GiB\nset HUSK_INSTANCES=10\nset HUSK_DISK=160GiB\n",
+    "set HUSK_PROJECTS=2\nset HUSK_MEMORY=20GiB\nset HUSK_INSTANCES=010\nset HUSK_DISK=160GiB\n",
   );
   const before = readFileSync(join(dir, "setup-state"), "utf8");
   const r = plan(24);
   expect(r.code).toBe(1);
-  expect(r.out).toContain("--husk-cpu must be a whole number");
+  expect(r.out).toContain("--husk-instances must be a whole number");
   expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe(before);
 });
+
+// Runs `body` with an Incus stub that keeps the config of each project in
+// the file projects/<name>, one key=value line each. On chocolate, the
+// project husks has limits.cpu=32 from an earlier run (#565).
+function projects(body: string) {
+  const p = join(dir, "projects");
+  mkdirSync(p);
+  writeFileSync(
+    join(p, "husks"),
+    "limits.cpu=32\nlimits.memory=15GiB\nlimits.instances=8\nlimits.disk=120GiB\n",
+  );
+  writeFileSync(join(p, "hd"), "limits.cpu=3\n");
+  writeFileSync(
+    join(dir, "setup-state"),
+    "set ROLE=control\nproject hd\nproject husks\nset HUSK_CPU=32\nset HUSK_MEMORY=15GiB\n",
+  );
+  return bash(`
+. ${hdSetup}
+state=${dir}/setup-state P=${p} role=control pool=hd
+husk_cpu='' husk_memory=15GiB husk_instances=8 husk_disk=120GiB backup_limit_mib=''
+incus() {
+  [[ $1 == --project ]] && shift 2
+  case "$1 $2" in
+  "project show") [[ -f $P/$3 ]] ;;
+  "project get") sed -n "s/^$4=//p" "$P/$3" ;;
+  "project set") sed -i "/^\${4%%=*}=/d" "$P/$3" && echo "$4" >>"$P/$3" ;;
+  "project unset") sed -i "/^$4=/d" "$P/$3" ;;
+  "info "*) return 1 ;;
+  *) echo "incus stub: $*" >&2; return 1 ;;
+  esac
+}
+ensure_device() { :; }
+${body}
+`);
+}
+const project = (name: string) =>
+  readFileSync(join(dir, "projects", name), "utf8");
+
+test.each([
+  ["install", "ensure_projects", 0],
+  [
+    "update",
+    // Stops the update at its first container, after the step that removes
+    // the limit and before the template build.
+    `id() { echo 0; }; take_lock() { :; }; repo_settings() { :; }
+     ensure_base_vm() { :; }; step() { exit 0; }
+     commit='' branch=main cmd_update`,
+    1,
+  ],
+])(
+  "%s removes the CPU limit of the project husks and keeps the other limits",
+  (_, body, warnings) => {
+    const r = projects(body);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("project husks: unset limits.cpu");
+    const husks = project("husks");
+    expect(husks).not.toContain("limits.cpu");
+    expect(husks).toContain("limits.memory=15GiB\n");
+    expect(husks).toContain("limits.instances=8\n");
+    expect(husks).toContain("limits.disk=120GiB\n");
+    // The project hd keeps its CPU limit.
+    expect(project("hd")).toContain("limits.cpu=3\n");
+    const state = readFileSync(join(dir, "setup-state"), "utf8");
+    expect(state).not.toContain("HUSK_CPU");
+    expect(state).toContain("set HUSK_MEMORY=15GiB\n");
+    // install warns in its plan; update warns here.
+    expect(r.out.match(/Warning: hd-setup ignores/g)?.length ?? 0).toBe(
+      warnings,
+    );
+  },
+);
 
 test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
   const warn = (version: string) => {
@@ -885,6 +970,7 @@ setting() { echo control; }
 take_lock() { :; }
 repo_settings() { :; }
 rebuild_template() { echo "rebuild_template $*" >>"$calls"; }
+unset_husk_cpu() { :; }
 incus() {
   echo "incus $*" >>"$calls"
   if [[ $* == *installed-commit ]]; then echo ${"a".repeat(40)}; fi

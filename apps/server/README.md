@@ -182,6 +182,24 @@ Step 2 may change the mode of the home directory itself.
 
 11. Give the session its own GitHub token.
     Make a fine-grained personal access token for this repo only, with only the permissions that the orchestrator uses.
+    Set these repository permissions, and no others:
+
+    | Permission | Access | The orchestrator needs it for |
+    | --- | --- | --- |
+    | Metadata | read | Every call. GitHub adds it to each token. |
+    | Pull requests | read | `gh pr list`, `gh pr view`, and `gh pr checks`. |
+    | Pull requests | write | `gh pr merge --squash --match-head-commit <sha>`. In this repo, which has a merge queue, `gh` runs the GraphQL mutation `enablePullRequestAutoMerge`, which adds the pull request to the queue. The GitHub documentation names no permission for it. |
+    | Contents | write | The same `gh pr merge` command. Unconfirmed: a real merge on chocolate tests it. The REST merge endpoint needs Contents: write, but `gh` does not use it. |
+    | Issues | read | `gh issue list` and `gh issue view`. |
+    | Issues | write | `gh issue comment`, `gh issue edit` (for example `--add-label` and `--remove-label`), and `gh api -X PATCH repos/<owner>/<repo>/issues/comments/<id>` for a decision brief. |
+    | Commit statuses | read | `gh api repos/<owner>/<repo>/commits/<sha>/status`, to read `review/agent`. `gh pr checks` also reads statuses. |
+    | Commit statuses | write | `.agents/skills/reviewing-pull-requests/scripts/set-status.sh`, which sets `review/agent`. |
+    | Actions | read | `gh run list`, to read the CI runs of a merge commit and the deploy approval workflow. |
+
+    A fine-grained personal access token has no Checks permission, so the orchestrator reads CI with `gh pr checks` and `gh run list`, not with the check runs API.
+    Do not give the token Administration, Workflows, or any organization permission.
+    The token check after this step tests that the token has no organization permission.
+
     Write it to a private file without the shell history:
 
     ```sh

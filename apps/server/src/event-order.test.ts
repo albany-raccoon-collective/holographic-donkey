@@ -294,24 +294,31 @@ test("a failed event transaction releases the thread's lock, and the next event 
   const live = openStream(alice, threadId);
   await live.ready;
   const transaction = h.db.transaction.bind(h.db);
+  // The first transaction that inserts the `late` event fails after the
+  // insert, before the commit, so nothing it stored may be published.
   let failed = false;
   h.db.transaction = <T>(fn: (tx: Db) => Promise<T>) =>
-    transaction((tx) =>
-      fn({
+    transaction(async (tx) => {
+      let late = false;
+      const result = await fn({
         ...tx,
-        query: async <R>(text: string, params?: unknown[]) => {
+        query: <R>(text: string, params?: unknown[]) => {
           if (
             !failed &&
             text.startsWith("INSERT INTO turn_events") &&
             isLate(JSON.parse(String(params?.[2])))
           ) {
-            failed = true;
-            throw new Error("insert broke");
+            late = true;
           }
           return tx.query<R>(text, params);
         },
-      }),
-    );
+      });
+      if (late) {
+        failed = true;
+        throw new Error("commit broke");
+      }
+      return result;
+    });
   const runner = host.runners.get(running.huskId);
   runner?.pushEvent(running.turnId, {
     type: "system",

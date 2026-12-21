@@ -430,23 +430,34 @@ Use `bun-linux-x64-baseline` in place of `bun-linux-x64` on a CPU without AVX2, 
 
 ```sh
 export PATH=~/.local/bin:$PATH
-GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
+test -d ~/holographic-donkey || GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
   gh repo clone albany-raccoon-collective/holographic-donkey ~/holographic-donkey
 cd ~/holographic-donkey
 v=$(jq -r '.packageManager | sub("^bun@"; "")' package.json)
 a=bun-linux-x64
 sum=$(awk -v v="$v" -v a="$a.zip" '$1 == v && $2 == a { print $3 }' deploy/bun.sha256)
-test -n "$sum"
 d=$(mktemp -d)
-curl -fsSL -o "$d/$a.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$v/$a.zip"
-echo "$sum  $d/$a.zip" | sha256sum -c -
-python3 -m zipfile -e "$d/$a.zip" "$d"
-install -D -m 0755 "$d/$a/bun" ~/.local/bin/bun
+test -n "$sum" &&
+  curl -fsSL -o "$d/$a.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$v/$a.zip" &&
+  echo "$sum  $d/$a.zip" | sha256sum -c - &&
+  python3 -m zipfile -e "$d/$a.zip" "$d" &&
+  install -D -m 0755 "$d/$a/bun" ~/.local/bin/bun
 rm -rf "$d"
 bun --version
-bun install
-cd apps/server && HD_CLAUDE_PATH=~/.local/bin/claude bun run test:mcp-claude
 ```
 
+The commands after `test -n "$sum"` stop at the first one that fails, so a download with the wrong hash is not installed.
 `sha256sum -c` must print `OK`.
-If it prints `FAILED`, the download is not the release in `deploy/bun.sha256`: do not install it.
+If it prints `FAILED`, the download is not the release in `deploy/bun.sha256`: the chain stops, and `bun --version` shows the old Bun or fails.
+The clone is skipped if `~/holographic-donkey` exists; in that case, run `git pull` in it.
+
+Step 2 of the test needs `HD_TEST_CLAUDE_OAUTH_TOKEN`.
+Read it at a hidden prompt, so it stays out of the shell history and the tmux scrollback.
+
+```sh
+read -rs HD_TEST_CLAUDE_OAUTH_TOKEN
+export HD_TEST_CLAUDE_OAUTH_TOKEN
+bun install
+(cd apps/server && HD_CLAUDE_PATH=~/.local/bin/claude bun run test:mcp-claude)
+unset HD_TEST_CLAUDE_OAUTH_TOKEN
+```

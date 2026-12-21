@@ -353,6 +353,7 @@ If the head moved after the review, ask the reviewer for a new review first. Aft
 - If a pull request merged before its review fixes landed, open a new issue for those fixes. Do not reopen the merged pull request.
 - Archive each author and reviewer thread once its pull request has merged and its follow-ups are done. Archive an investigator thread once the user has accepted its result and its pull request, if any, has merged. Do this with `amp.update_thread` through code_exec. Never archive a thread that is still at work or has open work. Tell the user which threads you archived.
 - On the HD path, archive a thread that is finished by the rule above with `archive_thread` (`{ threadId }`).
+- Claude Code fixes its tool list when the session starts. After a deploy that adds or changes an HD MCP tool, such as `archive_thread`, reconnect the `hd` MCP server (`/mcp`, then Reconnect) or start the session again before you use the tool.
 - If `archive_thread` gets the `turn-active` error (a tool result with `isError: true`), the thread has a queued or running turn. Keep it in the state file, set `archivePending` to true, and call `archive_thread` again on the next wake (step 1 of "Wake and poll").
 - When `archive_thread` succeeds, remove the thread from the state file. Tell the user which threads you archived.
 - Do not send a finished thread more messages: a new message wakes its husk.

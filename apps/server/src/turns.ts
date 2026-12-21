@@ -199,7 +199,7 @@ const iso = (value: unknown) =>
 /** The API's `Turn` shape for each of `turnIds`, in their order. */
 export async function turnViews(db: Db, where: string, params: unknown[]) {
   const rows = await db.query(
-    `SELECT t.*, m.text,
+    `SELECT t.*, m.text, m.source,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
        coalesce(sum(u.output_tokens), 0)::bigint AS output_tokens,
        coalesce(sum(u.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
@@ -207,7 +207,7 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
      FROM turns t JOIN messages m ON m.turn_id = t.id
      LEFT JOIN usage u ON u.turn_id = t.id
      WHERE ${where}
-     GROUP BY t.id, m.text ORDER BY t.queued_at, t.id`,
+     GROUP BY t.id, m.text, m.source ORDER BY t.queued_at, t.id`,
     params,
   );
   return rows.map((row) => ({
@@ -215,6 +215,8 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
     threadId: row.thread_id as string,
     senderUserId: row.sender_user_id as string,
     text: row.text as string,
+    /** Who wrote the message: a person, or the server for GitHub events (#579). */
+    source: ((row.source as string | null) ?? "person") as MessageSource,
     model: turnModel(row),
     effort: turnEffort(row),
     status: row.status as TurnStatus,
@@ -231,6 +233,12 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
 }
 
 /**
+ * Who wrote a message. `person`: the sender. `github`: the server, from
+ * GitHub events of the sender's subscription (#579). #370 adds `agent`.
+ */
+export type MessageSource = "person" | "github";
+
+/**
  * Inserts the message and its queued turn, if no message has the turn ID.
  * Returns whether it inserted them.
  */
@@ -243,12 +251,13 @@ async function insertTurn(
     text: string;
     model: ModelChoice | null;
     effort: Effort | null;
+    source?: MessageSource;
   },
 ): Promise<boolean> {
   const inserted = await tx.query(
-    `INSERT INTO messages (turn_id, thread_id, sender_user_id, text)
-     VALUES ($1, $2, $3, $4) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
-    [t.turnId, t.threadId, t.senderUserId, t.text],
+    `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source)
+     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
+    [t.turnId, t.threadId, t.senderUserId, t.text, t.source ?? "person"],
   );
   if (inserted.length === 0) return false;
   await tx.query(
@@ -357,6 +366,53 @@ export class Turns {
       turn: await this.queued(threadId, senderUserId, turnId, created),
       created,
     };
+  }
+
+  /**
+   * Queues a message of GitHub events (#579). `prepare` runs in the
+   * transaction that holds the thread's row lock, after the check that the
+   * thread is not archived or deleted and has no queued or running turn.
+   * It returns the message, or undefined to send nothing. Unlike `send`,
+   * this does not unarchive the thread. An archive takes the same row lock,
+   * so it either sees this turn, or this sees the archive. Returns the turn
+   * ID, or undefined if nothing was sent.
+   */
+  async sendFromGithub(
+    threadId: string,
+    prepare: (
+      tx: Db,
+      turnId: string,
+    ) => Promise<
+      | {
+          senderUserId: string;
+          text: string;
+          model: ModelChoice | null;
+          effort: Effort | null;
+        }
+      | undefined
+    >,
+  ): Promise<string | undefined> {
+    const turnId = crypto.randomUUID();
+    const sent = await this.deps.db.transaction(async (tx) => {
+      const thread = await one(
+        tx,
+        "SELECT archived_at, deleted_at FROM threads WHERE id = $1 FOR UPDATE",
+        [threadId],
+      );
+      if (!thread || thread.archived_at || thread.deleted_at) return undefined;
+      const busy = await tx.query(
+        "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
+        [threadId],
+      );
+      if (busy.length > 0) return undefined;
+      const message = await prepare(tx, turnId);
+      if (!message) return undefined;
+      await insertTurn(tx, { ...message, threadId, turnId, source: "github" });
+      return message;
+    });
+    if (!sent) return undefined;
+    await this.queued(threadId, sent.senderUserId, turnId, true);
+    return turnId;
   }
 
   /**

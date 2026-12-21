@@ -48,6 +48,8 @@ export type ErrorCode =
   | "not-blocked"
   | "turn-active"
   | "sender-at-cap"
+  | "subscription-limit"
+  | "github-unavailable"
   | "unsupported-media-type"
   | "result-too-large"
   | "rate-limited"
@@ -86,6 +88,8 @@ const STATUS: Record<ErrorCode, number> = {
   "not-blocked": 409,
   "turn-active": 409,
   "sender-at-cap": 409,
+  "subscription-limit": 409,
+  "github-unavailable": 409,
   "unsupported-media-type": 415,
   "result-too-large": 413,
   "rate-limited": 429,

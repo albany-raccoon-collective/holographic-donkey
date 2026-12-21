@@ -9,6 +9,7 @@ import { z } from "zod";
 import { toUser } from "../auth/sessions.ts";
 import type { LifecycleSettings } from "../config.ts";
 import { type Db, one, type Row } from "../db.ts";
+import { GithubSubscriptions } from "../github-subscriptions.ts";
 import {
   type AuthedCtx,
   body,
@@ -363,6 +364,9 @@ export async function archiveThread(
       "UPDATE threads SET archived_at = $2 WHERE id = $1 AND archived_at IS NULL RETURNING id",
       [id, s.now()],
     );
+    // An event message would unarchive the thread, so the archive ends its
+    // GitHub subscriptions, in the commit that archives it (#579).
+    await GithubSubscriptions.endForThread(tx, id, "archived", s.now());
     return set.length > 0;
   });
   if (changed === undefined) {
@@ -460,10 +464,18 @@ export function threadRoutes(s: Services): Route[] {
           ctx.params.id as string,
         );
         creatorOnly(thread, user(ctx).id);
-        await s.db.query("UPDATE threads SET deleted_at = $2 WHERE id = $1", [
-          thread.id,
-          s.now(),
-        ]);
+        await s.db.transaction(async (tx) => {
+          await tx.query("UPDATE threads SET deleted_at = $2 WHERE id = $1", [
+            thread.id,
+            s.now(),
+          ]);
+          await GithubSubscriptions.endForThread(
+            tx,
+            thread.id as string,
+            "deleted",
+            s.now(),
+          );
+        });
         await s.turns.deleteThread(thread.id as string);
         s.events.closeThread(thread.id as string, 4404);
         return noContent();
@@ -560,10 +572,22 @@ export function threadRoutes(s: Services): Route[] {
         if (target === thread.creator_user_id) {
           throw new HttpError("forbidden", "The creator cannot be removed.");
         }
-        const removed = await s.db.query(
-          "DELETE FROM thread_members WHERE thread_id = $1 AND user_id = $2 RETURNING user_id",
-          [thread.id, target],
-        );
+        const removed = await s.db.transaction(async (tx) => {
+          const rows = await tx.query(
+            "DELETE FROM thread_members WHERE thread_id = $1 AND user_id = $2 RETURNING user_id",
+            [thread.id, target],
+          );
+          // The user is no longer a member, so no message goes as that user.
+          if (rows.length > 0) {
+            await GithubSubscriptions.endForMember(
+              tx,
+              thread.id as string,
+              target,
+              s.now(),
+            );
+          }
+          return rows;
+        });
         if (removed.length === 0) throw notFound();
         await s.audit.record({
           action: "thread.member-removed",

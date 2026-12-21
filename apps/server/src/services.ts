@@ -9,6 +9,7 @@ import type { Db } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import type { GithubEventStore, GithubPoller } from "./github-events.ts";
+import type { GithubSubscriptions } from "./github-subscriptions.ts";
 import type { HostHub } from "./hub.ts";
 import type { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
@@ -44,5 +45,7 @@ export interface Services {
   githubEvents: GithubEventStore;
   /** Writes `githubEvents`. Not started until `start()`. */
   githubPoller: GithubPoller;
+  /** Thread subscriptions to GitHub events, and their messages (#579). */
+  githubSubscriptions: GithubSubscriptions;
   now: () => Date;
 }

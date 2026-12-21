@@ -71,7 +71,7 @@ The HD orchestrator runs as a separate Claude Code session, as its own Unix user
 - Its MCP token belongs to cece's own account, as a `send` token named for chocolate (#514, Q1 A), so each turn runs on cece's subscription.
 
 Steps 2 to 4 run in your own shell, because they use sudo.
-Steps 5 to 12 run as `hd-orch`, in the tmux session of step 4.
+Steps 5 to 13 run as `hd-orch`, in the tmux session of step 4.
 In those steps, `~` is the home of `hd-orch`, `/home/hd-orch`.
 No step reads or writes a file in your own home.
 Step 2 may change the mode of the home directory itself.
@@ -115,7 +115,19 @@ Step 2 may change the mode of the home directory itself.
 
    To come back to the session later, run `sudo -iu hd-orch tmux attach -t orch`.
    `sudo` logs these commands, and they contain no token.
-5. Make the session's config directory.
+5. Install Claude Code for `hd-orch`.
+   `hd-orch` cannot run your `claude`, because your install is in your own home, which `hd-orch` cannot enter.
+   The installer puts `claude` in `~/.local/bin`, so add that directory to `PATH` for this shell.
+
+   ```sh
+   curl -fsSL https://claude.ai/install.sh | bash
+   export PATH=~/.local/bin:$PATH
+   claude --version
+   ```
+
+   The version must be 2.1.353 or newer.
+   In a new shell, set `PATH` again, as in the `export` line.
+6. Make the session's config directory.
    `NODE_EXTRA_CA_CERTS` adds the certificate for Claude Code only.
 
    ```sh
@@ -127,7 +139,7 @@ Step 2 may change the mode of the home directory itself.
 
    `mkdir -m` sets the mode only of a new directory, so `chmod` also fixes an existing one.
 
-6. Log the session in to Claude Code, with its own config directory.
+7. Log the session in to Claude Code, with its own config directory.
    Without `CLAUDE_CONFIG_DIR`, the login goes to the default `~/.claude` of `hd-orch`.
 
    ```sh
@@ -137,7 +149,7 @@ Step 2 may change the mode of the home directory itself.
    ```
 
    `claude auth status` must show `"loggedIn": true` and `"configDirectory"` with `.claude-hd-orchestrator`.
-7. Add the server.
+8. Add the server.
    Set `CLAUDE_CONFIG_DIR` again first, also in a new shell, so that the token goes to the session's own `.claude.json`.
    `read -rs` reads the token at a hidden prompt, so it stays out of the shell history and the tmux scrollback.
    Paste the token from step 1, then press Enter.
@@ -151,7 +163,7 @@ Step 2 may change the mode of the home directory itself.
    unset HD_MCP_TOKEN
    ```
 
-8. Check it. `claude mcp list` needs no model and no login.
+9. Check it. `claude mcp list` needs no model and no login.
 
    ```sh
    claude mcp list
@@ -160,15 +172,15 @@ Step 2 may change the mode of the home directory itself.
    `hd: https://hd-chocolate.local/mcp (HTTP) - ✔ Connected` means that it works.
    `HTTP 401` with `"code":"unauthenticated"` means that the token is wrong, expired, or revoked.
    `UNABLE_TO_VERIFY_LEAF_SIGNATURE` or a similar certificate error means that `NODE_EXTRA_CA_CERTS` is not set or names the wrong file.
-9. Keep the config file private.
-   `$CLAUDE_CONFIG_DIR/.claude.json` holds the token value.
-   Claude Code makes it with mode 600; keep it that way, and keep it out of backups that other people read.
+10. Keep the config file private.
+    `$CLAUDE_CONFIG_DIR/.claude.json` holds the token value.
+    Claude Code makes it with mode 600; keep it that way, and keep it out of backups that other people read.
 
-   ```sh
-   chmod 600 "$CLAUDE_CONFIG_DIR/.claude.json"
-   ```
+    ```sh
+    chmod 600 "$CLAUDE_CONFIG_DIR/.claude.json"
+    ```
 
-10. Give the session its own GitHub token.
+11. Give the session its own GitHub token.
     Make a fine-grained personal access token for this repo only, with only the permissions that the orchestrator uses.
     Write it to a private file without the shell history:
 
@@ -178,7 +190,7 @@ Step 2 may change the mode of the home directory itself.
     unset GH_TOKEN
     ```
 
-11. Check that `hd-orch` has only the small token, no sudo, and no way to read your files.
+12. Check that `hd-orch` has only the small token, no sudo, and no way to read your files.
     In the first check, replace `<your user name>` with your own user name.
 
     ```sh
@@ -197,18 +209,23 @@ Step 2 may change the mode of the home directory itself.
       Never print the whole token.
     - `gh api orgs/albany-raccoon-collective/hooks` must fail with `HTTP 403` or `HTTP 404`, so the token has no organization admin rights.
       If it prints a list, make a new token with fewer permissions, and replace the old one.
-12. Start the session with the same settings each time:
+13. Start the session with the same settings each time:
 
     ```sh
-    CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator \
+    PATH=~/.local/bin:$PATH \
+      CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator \
       NODE_EXTRA_CA_CERTS=~/.config/hd/caddy-root.crt \
+      ENABLE_CLAUDEAI_MCP_SERVERS=false \
       GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
       claude
     ```
 
+    `ENABLE_CLAUDEAI_MCP_SERVERS=false` stops Claude Code from loading the connectors of the account's claude.ai login, such as Google Drive, into the session.
+    Without it, the session has tools that the orchestrator must not use.
+
 To revoke a token, select Revoke next to it on the Account page.
 The next request with it gets `HTTP 401`.
-Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator claude mcp remove --scope user hd`, and add a new token with step 7.
+Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_CONFIG_DIR=~/.claude-hd-orchestrator claude mcp remove --scope user hd`, and add a new token with step 8.
 
 ## Settings
 
@@ -405,3 +422,31 @@ Step 2 needs `HD_TEST_CLAUDE_OAUTH_TOKEN`, a Claude subscription OAuth token for
 Without `HD_CLAUDE_PATH`, the test prints `skipped` and exits 0.
 `HD_TEST_CLAUDE_MODEL` sets the client's model (default: `haiku`).
 CI does not run it.
+
+To run the test as `hd-orch` on chocolate, in the tmux session of [Use from Claude Code](#use-from-claude-code), first clone the repo and install Bun for `hd-orch`.
+`hd-orch` has no sudo and chocolate has no `unzip`, so the Bun install reads the zip with Python and checks it against [`deploy/bun.sha256`](../../deploy/bun.sha256).
+The clone uses the `GH_TOKEN` of step 11, which must be able to read the repo.
+Use `bun-linux-x64-baseline` in place of `bun-linux-x64` on a CPU without AVX2, and `bun-linux-aarch64` on an arm CPU.
+
+```sh
+export PATH=~/.local/bin:$PATH
+GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" \
+  gh repo clone albany-raccoon-collective/holographic-donkey ~/holographic-donkey
+cd ~/holographic-donkey
+v=$(jq -r '.packageManager | sub("^bun@"; "")' package.json)
+a=bun-linux-x64
+sum=$(awk -v v="$v" -v a="$a.zip" '$1 == v && $2 == a { print $3 }' deploy/bun.sha256)
+test -n "$sum"
+d=$(mktemp -d)
+curl -fsSL -o "$d/$a.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$v/$a.zip"
+echo "$sum  $d/$a.zip" | sha256sum -c -
+python3 -m zipfile -e "$d/$a.zip" "$d"
+install -D -m 0755 "$d/$a/bun" ~/.local/bin/bun
+rm -rf "$d"
+bun --version
+bun install
+cd apps/server && HD_CLAUDE_PATH=~/.local/bin/claude bun run test:mcp-claude
+```
+
+`sha256sum -c` must print `OK`.
+If it prints `FAILED`, the download is not the release in `deploy/bun.sha256`: do not install it.

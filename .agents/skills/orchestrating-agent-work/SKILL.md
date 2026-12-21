@@ -298,7 +298,7 @@ When the reviewer reports, set the status:
 1. Check that the review comment at the comment URL exists and gives the same verdict and SHA as the report.
 2. Check that the head did not move: `gh pr view <n> --json headRefOid --jq .headRefOid` must print the reviewed SHA. If it moved, set no status, and ask the reviewer for a new review.
 3. Run the script of the reviewer skill with the name `GH_TOKEN`, not its value: `.agents/skills/reviewing-pull-requests/scripts/set-status.sh GH_TOKEN <owner/repo> <reviewed SHA> <success|failure> "<one-line reason, or Approved>" <comment URL>`.
-4. If the script exits 4 with HTTP 403, your token has no "Commit statuses: write" permission. Ask the user to add it, and set no status in another way. Exit 3 means that `GH_TOKEN` is not set in the session: start the session again as `apps/server/README.md` step 12 says. Ignore the script's advice about an Amp secret.
+4. If the script exits 4 with HTTP 403, your token has no "Commit statuses: write" permission. Ask the user to add it, and set no status in another way. Exit 3 means that `GH_TOKEN` is not set in the session: start the session again as the step "Start the session with the same settings each time" in `apps/server/README.md` says. Ignore the script's advice about an Amp secret.
 
 ### Outside pull requests
 

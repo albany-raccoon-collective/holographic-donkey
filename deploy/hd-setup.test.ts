@@ -588,8 +588,17 @@ proxy_device hd-api 8443`);
   expect(free.code).toBe(0);
 });
 
+// Sources lib.sh and redefines add_zabbly_repo with its /etc/apt paths in the
+// test directory. Without this, the tests read the apt sources of the machine:
+// in a husk with nested Incus, zabbly-incus-stable.sources exists, and
+// add_zabbly_repo returns at once (#558). grep stops the test if no path
+// changed.
+const zabblyLib = () => `. ${join(import.meta.dir, "lib.sh")}
+eval "$(declare -f add_zabbly_repo | sed 's|/etc/apt|${dir}/etc/apt|g')"
+declare -f add_zabbly_repo | grep -q '${dir}/etc/apt/sources.list.d/zabbly-incus-stable.sources'`;
+
 test("add_zabbly_repo names the fingerprint of a wrong key, not of its subkey, and stops", () => {
-  const r = bash(`. ${join(import.meta.dir, "lib.sh")}
+  const r = bash(`${zabblyLib()}
 ZABBLY_FINGERPRINT=4EFC590696CB15B87C73A3AD82CC8797C838DCFD
 apt-get() { :; }
 curl() { echo key >"\${@: -1}"; }
@@ -619,7 +628,7 @@ function zabblyKey(...files: string[]) {
       .join(""),
   );
   return bash(
-    `. ${join(import.meta.dir, "lib.sh")}
+    `${zabblyLib()}
 apt-get() { :; }
 curl() { cp ${keyFile} "\${@: -1}"; }
 install() {

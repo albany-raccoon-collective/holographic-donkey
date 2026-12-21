@@ -73,7 +73,8 @@ The HD orchestrator runs as a separate Claude Code session, as its own Unix user
 Steps 2 to 4 run in your own shell, because they use sudo.
 Steps 5 to 12 run as `hd-orch`, in the tmux session of step 4.
 In those steps, `~` is the home of `hd-orch`, `/home/hd-orch`.
-No step reads or writes your own home.
+No step reads or writes a file in your own home.
+Step 2 may change the mode of the home directory itself.
 
 1. Make a token on the Account page, under MCP tokens.
    Give it a name such as `chocolate`, the `send` scope, and an expiry.
@@ -90,6 +91,10 @@ No step reads or writes your own home.
 
    `id hd-orch` must show only the group `hd-orch`.
    If it shows `sudo`, `wheel`, or another group, remove the user with `sudo userdel -r hd-orch` and find out why `useradd` added the group.
+   Your own home must not be readable by `hd-orch`.
+   Run `ls -ld ~`.
+   If the last three characters of the mode are not `---`, other users can read it, so run `chmod 750 ~`.
+   `hd-orch` is not in your group, so mode 750 closes your home to it.
 3. Trust Caddy's root certificate for Claude Code, in your own shell.
    On chocolate, the root certificate is `/var/lib/holographic-donkey/caddy-root.crt`.
    Only root can read that directory, and `hd-orch` has no sudo, so copy the certificate to its config directory with sudo.
@@ -173,16 +178,25 @@ No step reads or writes your own home.
     unset GH_TOKEN
     ```
 
-11. Check that `hd-orch` has only the small token and no sudo.
+11. Check that `hd-orch` has only the small token, no sudo, and no way to read your files.
+    Replace `cece` with your own user name in the first check.
 
     ```sh
-    GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)" gh auth status
+    test ! -r ~cece/.config/gh/hosts.yml && test ! -r ~cece/.ssh && echo ok
     sudo -n true
+    (export GH_TOKEN="$(cat ~/.config/hd-orchestrator/gh-token)"; gh auth status; gh auth token | cut -c1-11; gh api orgs/albany-raccoon-collective/hooks)
     ```
 
-    `gh auth status` must show one account, with `GH_TOKEN` as its source, and no login from `~/.config/gh`.
-    `sudo -n true` must fail, with a message such as `sudo: a password is required` or `hd-orch is not in the sudoers file`.
-    If `sudo -n true` succeeds, stop the session, and remove the sudo rights of `hd-orch`.
+    - The first command must print `ok`.
+      Your `gh` login and your SSH keys cannot be read.
+      If it prints nothing, close your home as in step 2.
+    - `sudo -n true` must fail, with a message such as `sudo: a password is required` or `hd-orch is not in the sudoers file`.
+      If it succeeds, stop the session, and remove the sudo rights of `hd-orch`.
+    - `gh auth status` must show one account, with `GH_TOKEN` as its source, and no login from `~/.config/gh`.
+    - `gh auth token | cut -c1-11` must print `github_pat_`, so the token is a fine-grained token.
+      Never print the whole token.
+    - `gh api orgs/albany-raccoon-collective/hooks` must fail with `HTTP 403` or `HTTP 404`, so the token has no organization admin rights.
+      If it prints a list, make a new token with fewer permissions, and replace the old one.
 12. Start the session with the same settings each time:
 
     ```sh

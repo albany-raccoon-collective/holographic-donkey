@@ -726,6 +726,8 @@ test("an open that waits for a portal slot leaves the queue when its request goe
   const hub = h.app.services.hub;
   const open = () => hub.openPortal("host-1", husk?.id as string, 3000);
   const channels = await Promise.all(Array.from({ length: 32 }, open));
+  // `openPortal` returns when it sends the open. The host gets all 32 later.
+  await until(() => portalOpens.length === 32);
   const abort = new AbortController();
   const waiting = hub.openPortal(
     "host-1",

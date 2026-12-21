@@ -1,5 +1,10 @@
 import type { z } from "zod";
-import { TokenRequestSchema, TokenResponseSchema } from "./host-protocol.ts";
+import {
+  HuskMcpResultSchema,
+  HuskMcpSchema,
+  TokenRequestSchema,
+  TokenResponseSchema,
+} from "./host-protocol.ts";
 
 // The interfaces inside a husk between the host track and the agent track,
 // as #25 proposed them
@@ -59,7 +64,7 @@ export {
 export const HUSK_REPO_PATH = "/workspace/repo";
 
 /**
- * The relay's one endpoint, served as HTTP over `RELAY_SOCKET_PATH`. For
+ * The relay's token endpoint, served as HTTP over `RELAY_SOCKET_PATH`. For
  * example: `curl -s --unix-socket /run/holographic-donkey/relay.sock -d
  * '{"kind":"turn"}' http://relay/token`.
  */
@@ -80,7 +85,7 @@ export type RelayTokenRequest = z.infer<typeof RelayTokenRequestSchema>;
 export const RelayTokenResponseSchema = TokenResponseSchema.shape.response;
 export type RelayTokenResponse = z.infer<typeof RelayTokenResponseSchema>;
 
-/** The status of a `POST /token` response whose body is not a valid request. */
+/** The status of a `POST /token` or `POST /mcp` response whose body is not a valid request. */
 export const RELAY_BAD_REQUEST_STATUS = 400;
 
 /**
@@ -92,6 +97,52 @@ export const RELAY_BAD_REQUEST_STATUS = 400;
 export function relayTokenStatus(
   response: RelayTokenResponse,
 ): 200 | 403 | 503 {
+  if (response.ok) return 200;
+  return response.error.code === "unavailable" ? 503 : 403;
+}
+
+/**
+ * The relay's MCP endpoint (#368), served as HTTP over `RELAY_SOCKET_PATH`
+ * next to `POST /token`. The body is one JSON-RPC message, which the host
+ * agent sends on unchanged in `husk.mcp`.
+ */
+export const RELAY_MCP_ENDPOINT = { method: "POST", path: "/mcp" } as const;
+
+/**
+ * The body of `POST /mcp`: one JSON-RPC request or notification, the
+ * `message` of `husk.mcp`. A batch is not accepted. The husk never sends
+ * `huskId`; the host agent adds it to `husk.mcp`, so a husk cannot act as
+ * another husk.
+ */
+export const RelayMcpRequestSchema = HuskMcpSchema.shape.message;
+export type RelayMcpRequest = z.infer<typeof RelayMcpRequestSchema>;
+
+/**
+ * The body of every `POST /mcp` response for a valid request: the `response`
+ * of `husk.mcp.result`, unchanged.
+ */
+export const RelayMcpResponseSchema = HuskMcpResultSchema.shape.response;
+export type RelayMcpResponse = z.infer<typeof RelayMcpResponseSchema>;
+
+/**
+ * The largest `POST /mcp` body, 1 MiB. The relay answers a larger body with
+ * `RELAY_PAYLOAD_TOO_LARGE_STATUS` and does not send it on. A body that is
+ * not one valid JSON-RPC message gets `RELAY_BAD_REQUEST_STATUS`.
+ */
+export const RELAY_MCP_MAX_BODY_BYTES = 1024 * 1024;
+
+/** The status of a `POST /mcp` response whose body is over `RELAY_MCP_MAX_BODY_BYTES`. */
+export const RELAY_PAYLOAD_TOO_LARGE_STATUS = 413;
+
+/**
+ * The status of a `POST /mcp` response for a valid request: 200 for an
+ * answer or an accepted notification, also when the answer holds a tool
+ * error or a JSON-RPC error; 403 for `no-active-turn`; and 503 for
+ * `unavailable`. The host agent answers `unavailable` when it cannot reach the
+ * control plane before its timeout. Until then, it keeps the call and sends it
+ * again after a reconnect.
+ */
+export function relayMcpStatus(response: RelayMcpResponse): 200 | 403 | 503 {
   if (response.ok) return 200;
   return response.error.code === "unavailable" ? 503 : 403;
 }

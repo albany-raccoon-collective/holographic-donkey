@@ -108,6 +108,12 @@ type HuskOutcome =
 /** What `startHusk` did. */
 export type StartOutcome = "running" | TurnWaiting | { error: string };
 
+/** A stored turn event and its `seq`. */
+type StoredEvent = { seq: number; event: AgentEvent };
+
+/** Inserts one event into `turn_events` in a `storeEvents` transaction. */
+type InsertEvent = (event: AgentEvent) => Promise<StoredEvent>;
+
 export type TurnStatus =
   | "queued"
   | "running"
@@ -257,6 +263,12 @@ export class Turns {
   readonly husks: Husks;
   private readonly channels = new Map<string, AgentChannel>();
   private readonly locks = new Map<string, Promise<void>>();
+  /**
+   * The store and publish of each thread's turn events run one at a time
+   * (#568), so readers see and get them in `seq` order. Not `locks`: a pump
+   * holds that one while it fails a queued turn.
+   */
+  private readonly eventLocks = new Map<string, Promise<void>>();
   /** Git token reads, mints, and revokes of each husk run one at a time. */
   private readonly gitLocks = new Map<string, Promise<void>>();
   private readonly caps: SenderCaps;
@@ -452,14 +464,14 @@ export class Turns {
     );
     if (!row) throw notFound();
     if (row.status === "queued") {
-      const ended = await this.deps.db.transaction(async (tx) => {
+      const ended = await this.storeEvents(threadId, async (tx, insert) => {
         const done = await tx.query(
           `UPDATE turns SET status = 'cancelled', ended_at = $2
            WHERE id = $1 AND status = 'queued' RETURNING id`,
           [turnId, this.deps.now()],
         );
         if (done.length !== 1) return undefined;
-        return this.storeEnded(tx, threadId, turnId, { status: "cancelled" });
+        return this.storeEnded(insert, turnId, { status: "cancelled" });
       });
       if (ended) {
         await this.publishEnded(threadId, ended);
@@ -593,7 +605,7 @@ export class Turns {
 
   /** Deletes a thread's husk and ends its turns. */
   async deleteThread(threadId: string): Promise<void> {
-    const queued = await this.deps.db.transaction(async (tx) => {
+    const queued = await this.storeEvents(threadId, async (tx, insert) => {
       const rows = await tx.query<{ id: string }>(
         `UPDATE turns SET status = 'cancelled', ended_at = $2
          WHERE thread_id = $1 AND status = 'queued' RETURNING id`,
@@ -601,9 +613,7 @@ export class Turns {
       );
       const stored = [];
       for (const { id } of rows) {
-        stored.push(
-          await this.storeEnded(tx, threadId, id, { status: "cancelled" }),
-        );
+        stored.push(await this.storeEnded(insert, id, { status: "cancelled" }));
       }
       return stored;
     });
@@ -1338,14 +1348,14 @@ export class Turns {
   ): Promise<undefined> {
     // The reason can hold a host's error text, as `end` masks it (#299).
     reason = (await this.secretMask(threadId)).text(reason);
-    const ended = await this.deps.db.transaction(async (tx) => {
+    const ended = await this.storeEvents(threadId, async (tx, insert) => {
       const done = await tx.query(
         `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
          WHERE id = $1 AND status = 'queued' RETURNING id`,
         [turnId, reason, this.deps.now()],
       );
       if (done.length !== 1) return undefined;
-      return this.storeEnded(tx, threadId, turnId, {
+      return this.storeEnded(insert, turnId, {
         status: "failed",
         reason,
       });
@@ -1955,26 +1965,15 @@ export class Turns {
     switch (event.type) {
       case "turn.started": {
         if (turn.status !== "running") return;
-        const stored = await this.deps.db.transaction(async (tx) => {
+        const stored = await this.storeEvents(threadId, async (tx, insert) => {
           const rows = await tx.query(
             "UPDATE turns SET started_at = $2 WHERE id = $1 AND status = 'running' AND started_at IS NULL RETURNING id",
             [event.turnId, this.deps.now()],
           );
           if (rows.length !== 1) return undefined;
-          const row = await one<{ seq: string | number }>(
-            tx,
-            `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
-             RETURNING seq`,
-            [threadId, event.turnId, JSON.stringify(event)],
-          );
-          return Number(row?.seq);
+          return insert(event);
         });
         if (stored === undefined) return;
-        this.deps.events.publish(threadId, {
-          type: "agent-event",
-          seq: stored,
-          event,
-        });
         await this.publishTurn(event.turnId);
         return;
       }
@@ -2026,14 +2025,7 @@ export class Turns {
             [turn.sender_user_id, raw.model],
           );
         }
-        const stored = await this.storeTurnEvent(threadId, event);
-        if (stored) {
-          this.deps.events.publish(threadId, {
-            type: "agent-event",
-            seq: stored.seq,
-            event: stored.event,
-          });
-        }
+        await this.storeTurnEvent(threadId, event);
         return;
       }
       case "turn.ended":
@@ -2085,16 +2077,16 @@ export class Turns {
   }
 
   /**
-   * Atomically advances `turns.last_event_seq` and stores one masked
-   * `turn.event`. Returns undefined if the turn is no longer running or the
-   * sequence number was already stored.
+   * Atomically advances `turns.last_event_seq`, and stores and publishes one
+   * masked `turn.event`. Returns undefined if the turn is no longer running
+   * or the sequence number was already stored.
    */
   private async storeTurnEvent(
     threadId: string,
     raw: RunnerTurnEvent,
-  ): Promise<{ seq: number; event: AgentEvent } | undefined> {
+  ): Promise<StoredEvent | undefined> {
     const event = await this.masked(threadId, raw);
-    return this.deps.db.transaction(async (tx) => {
+    return this.storeEvents(threadId, async (tx, insert) => {
       const updated = await tx.query(
         `UPDATE turns SET last_event_seq = $2
          WHERE id = $1 AND status = 'running' AND last_event_seq < $2
@@ -2102,13 +2094,7 @@ export class Turns {
         [raw.turnId, raw.seq],
       );
       if (updated.length !== 1) return undefined;
-      const row = await one<{ seq: string | number }>(
-        tx,
-        `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
-         RETURNING seq`,
-        [threadId, event.turnId, JSON.stringify(event)],
-      );
-      return { seq: Number(row?.seq), event };
+      return insert(event);
     });
   }
 
@@ -2135,7 +2121,9 @@ export class Turns {
       const mask = await this.secretMask(threadId);
       outcome = { ...outcome, reason: mask.text(outcome.reason) };
     }
-    const ended = await this.deps.db.transaction(async (tx) => {
+    // The turn.ended is published under the event lock, before the awaits
+    // below, so no later event of the thread goes to browsers first (#568).
+    const ended = await this.storeEvents(threadId, async (tx, insert) => {
       const rows = await tx.query(
         `UPDATE turns SET status = $2, reason = $3, ended_at = $4
          WHERE id = $1 AND status IN ('queued', 'running')
@@ -2168,7 +2156,7 @@ export class Turns {
           [turnId],
         );
       }
-      const stored = await this.storeEnded(tx, threadId, turnId, outcome);
+      const stored = await this.storeEnded(insert, turnId, outcome);
       return { gh: gh?.gh_token_sealed ? gh : undefined, stored };
     });
     if (!ended) return false;
@@ -2199,30 +2187,56 @@ export class Turns {
    * Stores a turn's `turn.ended` in the transaction that sets its
    * `ended_at`, so a reader that sees the turn ended also reads the event
    * (#550). The caller masks a failed outcome's reason first (#91), and
-   * calls `publishEnded` after the commit.
+   * calls `publishEnded` after `storeEvents` returns.
    */
-  private async storeEnded(
-    tx: Db,
-    threadId: string,
+  private storeEnded(
+    insert: InsertEvent,
     turnId: string,
     outcome: TurnOutcome,
-  ): Promise<{ seq: number; event: AgentEvent }> {
-    const event: AgentEvent = { type: "turn.ended", turnId, outcome };
-    const row = await one<{ seq: string | number }>(
-      tx,
-      `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
-       RETURNING seq`,
-      [threadId, turnId, JSON.stringify(event)],
-    );
-    return { seq: Number(row?.seq), event };
+  ): Promise<StoredEvent> {
+    return insert({ type: "turn.ended", turnId, outcome });
   }
 
-  /** Sends a committed `turn.ended` and its turn to browsers. */
+  /**
+   * Runs `write` in a transaction, then publishes each event that it stored
+   * with `insert`, in `seq` order. The thread's event lock covers all of it,
+   * so a reader that sees an event also sees each earlier event of the
+   * thread (#568). `write` must not call a host or GitHub. Nothing is
+   * published if the transaction fails. Each insert into `turn_events` goes
+   * through this method.
+   */
+  private storeEvents<T>(
+    threadId: string,
+    write: (tx: Db, insert: InsertEvent) => Promise<T>,
+  ): Promise<T> {
+    return withKeyLock(this.eventLocks, threadId, async () => {
+      let stored: StoredEvent[] = [];
+      const result = await this.deps.db.transaction((tx) => {
+        stored = [];
+        return write(tx, async (event) => {
+          const row = await one<{ seq: string | number }>(
+            tx,
+            `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
+             RETURNING seq`,
+            [threadId, event.turnId, JSON.stringify(event)],
+          );
+          const item = { seq: Number(row?.seq), event };
+          stored.push(item);
+          return item;
+        });
+      });
+      for (const item of stored) {
+        this.deps.events.publish(threadId, { type: "agent-event", ...item });
+      }
+      return result;
+    });
+  }
+
+  /** Sends the turn of a published `turn.ended` to browsers. */
   private async publishEnded(
     threadId: string,
-    stored: { seq: number; event: AgentEvent },
+    stored: StoredEvent,
   ): Promise<void> {
-    this.deps.events.publish(threadId, { type: "agent-event", ...stored });
     await this.publishTurn(stored.event.turnId);
     this.onThreadChanged?.(threadId);
   }

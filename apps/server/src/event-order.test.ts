@@ -1,0 +1,383 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { AgentEvent } from "@holographic-donkey/protocol";
+import type { SecretBox } from "./crypto.ts";
+import type { Db } from "./db.ts";
+import {
+  type ActiveUser,
+  activeUser,
+  connectHost,
+  type Harness,
+  startServer,
+  until,
+  WEB_ORIGIN,
+} from "./test/harness.ts";
+
+// #568: a reader that sees a thread's event also sees each earlier event of
+// the thread, and the live stream sends the events in seq order.
+
+let h: Harness;
+beforeEach(async () => {
+  h = await startServer();
+});
+afterEach(() => h.close());
+
+const REPO = "scratch-org/scratch-repo";
+type Stored = { seq: number; event: AgentEvent };
+
+/** alice owns a project with GitHub, so each turn gets a gh token. */
+async function githubThread() {
+  const alice = await activeUser(h, "alice");
+  await h.db.query("UPDATE users SET max_concurrent_turns = 5 WHERE id = $1", [
+    alice.id,
+  ]);
+  h.github.reach.set("alice-gh", [
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
+  ]);
+  const start = await alice.client.req("POST", "/api/github/connect", {});
+  const state = new URL(start.body.url).searchParams.get("state") as string;
+  await alice.client.req(
+    "GET",
+    `/api/github/callback?code=alice-gh-oauthcode&state=${state}`,
+  );
+  await alice.client.req("PUT", "/api/me/anthropic-credential", {
+    kind: "api-key",
+    value: "sk-ant-api03-alicesecret0001",
+  });
+  const project = await alice.client.req("POST", "/api/projects", {
+    repo: REPO,
+  });
+  expect(project.status).toBe(201);
+  const newThread = async () => {
+    const thread = await alice.client.req("POST", "/api/threads", {
+      projectId: project.body.project.id,
+      title: "Fix the build",
+    });
+    expect(thread.status).toBe(201);
+    return thread.body.thread.id as string;
+  };
+  return { alice, threadId: await newThread(), newThread };
+}
+
+/** Sends a message, and waits until its turn runs and has a gh token. */
+async function runningTurn(alice: ActiveUser, threadId: string) {
+  const turnId = crypto.randomUUID();
+  await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+    turnId,
+    text: "Run",
+  });
+  let huskId = "";
+  await until(async () => {
+    const rows = await h.db.query<{ husk_id: string; ready: boolean }>(
+      `SELECT t.husk_id, tt.gh_token_sealed IS NOT NULL AND t.started_at IS NOT NULL AS ready
+       FROM turns t JOIN turn_tokens tt ON tt.turn_id = t.id WHERE t.id = $1`,
+      [turnId],
+    );
+    huskId = rows[0]?.husk_id ?? "";
+    return rows[0]?.ready === true;
+  });
+  return { turnId, huskId };
+}
+
+async function queuedTurn(alice: ActiveUser, threadId: string) {
+  const turnId = crypto.randomUUID();
+  const sent = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/messages`,
+    { turnId, text: "Later" },
+  );
+  expect(sent.body.turn.status).toBe("queued");
+  return turnId;
+}
+
+async function storedEvents(alice: ActiveUser, threadId: string, after = 0) {
+  const reply = await alice.client.req(
+    "GET",
+    `/api/threads/${threadId}/events?afterSeq=${after}`,
+  );
+  expect(reply.status).toBe(200);
+  return reply.body as { events: Stored[]; nextAfterSeq: number };
+}
+
+/** A thread stream. `ready` resolves after its replay. */
+function openStream(alice: ActiveUser, threadId: string) {
+  const ws = new WebSocket(
+    `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+    {
+      headers: {
+        origin: WEB_ORIGIN,
+        cookie: `__Host-hd_session=${alice.client.session}`,
+      },
+    } as never,
+  );
+  const frames: { type: string; seq?: number }[] = [];
+  ws.onmessage = (m) => frames.push(JSON.parse(String(m.data)));
+  const seqs = () =>
+    frames.filter((f) => f.type === "agent-event").map((f) => f.seq as number);
+  const ready = until(() => frames.some((f) => f.type === "services"));
+  return { seqs, ready, close: () => ws.close() };
+}
+
+/**
+ * Holds each transaction that inserts a `turn.event` whose event matches
+ * `match`, after its INSERT and before its commit, until `release()`.
+ */
+function holdTurnEventInsert(match: (event: AgentEvent) => boolean) {
+  const transaction = h.db.transaction.bind(h.db);
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let isHeld = () => {};
+  const held = new Promise<void>((resolve) => {
+    isHeld = resolve;
+  });
+  h.db.transaction = <T>(fn: (tx: Db) => Promise<T>) =>
+    transaction((tx) =>
+      fn({
+        ...tx,
+        query: async <R>(text: string, params?: unknown[]) => {
+          const rows = await tx.query<R>(text, params);
+          if (
+            text.startsWith("INSERT INTO turn_events") &&
+            match(JSON.parse(String(params?.[2])))
+          ) {
+            isHeld();
+            await gate;
+          }
+          return rows;
+        },
+      }),
+    );
+  return {
+    held,
+    release: () => {
+      h.db.transaction = transaction;
+      release();
+    },
+  };
+}
+
+const isLate = (event: AgentEvent) =>
+  event.type === "turn.event" &&
+  (event.event as { status?: string }).status === "late";
+
+/** The event lock map of the thread's writers, if the server has one. */
+const eventLocks = () =>
+  (
+    h.app.services.turns as unknown as {
+      eventLocks?: Map<string, Promise<void>>;
+    }
+  ).eventLocks;
+
+// PGlite has one connection, so no reader can run while a writer's
+// transaction is open. The server-postgres check runs this test.
+test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
+  "a turn.event that commits after a queued turn's cancel is not lost, on Postgres (#568)",
+  async () => {
+    const { alice, threadId } = await githubThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const running = await runningTurn(alice, threadId);
+    const queued = await queuedTurn(alice, threadId);
+    const before = openStream(alice, threadId);
+    await before.ready;
+    const hold = holdTurnEventInsert(isLate);
+    host.runners.get(running.huskId)?.pushEvent(running.turnId, {
+      type: "system",
+      subtype: "status",
+      status: "late",
+    });
+    await hold.held;
+    const heldLock = eventLocks()?.get(threadId);
+    let cancelled = false;
+    const cancel = alice.client
+      .req("POST", `/api/threads/${threadId}/turns/${queued}/cancel`, {})
+      .then((reply) => {
+        cancelled = true;
+        return reply;
+      });
+    // The cancel ends, or it waits for the held writer.
+    await until(
+      () =>
+        cancelled ||
+        (heldLock !== undefined && eventLocks()?.get(threadId) !== heldLock),
+    );
+    const during = await storedEvents(alice, threadId);
+    const opened = openStream(alice, threadId);
+    await opened.ready;
+    hold.release();
+    expect((await cancel).status).toBe(202);
+    const all = (await storedEvents(alice, threadId)).events;
+    expect(all.map((e) => e.event.type)).toEqual([
+      "turn.started",
+      "turn.event",
+      "turn.ended",
+    ]);
+    const seqs = all.map((e) => e.seq);
+    const after = await storedEvents(alice, threadId, during.nextAfterSeq);
+    expect([...during.events, ...after.events].map((e) => e.seq)).toEqual(seqs);
+    await until(
+      () =>
+        before.seqs().length >= seqs.length &&
+        opened.seqs().length >= seqs.length,
+    );
+    expect(before.seqs()).toEqual(seqs);
+    expect(opened.seqs()).toEqual(seqs);
+    before.close();
+    opened.close();
+  },
+);
+
+test("end() publishes its turn.ended before a later event of the thread (#568)", async () => {
+  const { alice, threadId } = await githubThread();
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+  });
+  const running = await runningTurn(alice, threadId);
+  const queued = await queuedTurn(alice, threadId);
+  const live = openStream(alice, threadId);
+  await live.ready;
+  // Hold end() on its gh token open, after its commit.
+  const box = (h.app.services.turns as unknown as { deps: { box: SecretBox } })
+    .deps.box;
+  const open = box.open.bind(box);
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let isHeld = () => {};
+  const held = new Promise<void>((resolve) => {
+    isHeld = resolve;
+  });
+  box.open = async (sealed, context) => {
+    const value = await open(sealed, context);
+    if (context === `gh:${running.turnId}`) {
+      isHeld();
+      await gate;
+    }
+    return value;
+  };
+  host.runners.get(running.huskId)?.finishTurns();
+  await held;
+  const cancel = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/turns/${queued}/cancel`,
+    {},
+  );
+  expect(cancel.status).toBe(202);
+  release();
+  const all = (await storedEvents(alice, threadId)).events;
+  expect(all.map((e) => [e.event.type, e.event.turnId])).toEqual([
+    ["turn.started", running.turnId],
+    ["turn.ended", running.turnId],
+    ["turn.ended", queued],
+  ]);
+  const seqs = all.map((e) => e.seq);
+  await until(() => live.seqs().length >= seqs.length);
+  expect(live.seqs()).toEqual(seqs);
+  live.close();
+});
+
+test("a failed event transaction releases the thread's lock, and the next event is stored (#568)", async () => {
+  const { alice, threadId } = await githubThread();
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+  });
+  const running = await runningTurn(alice, threadId);
+  const live = openStream(alice, threadId);
+  await live.ready;
+  const transaction = h.db.transaction.bind(h.db);
+  // The first transaction that inserts the `late` event fails after the
+  // insert, before the commit, so nothing it stored may be published.
+  let failed = false;
+  h.db.transaction = <T>(fn: (tx: Db) => Promise<T>) =>
+    transaction(async (tx) => {
+      let late = false;
+      const result = await fn({
+        ...tx,
+        query: <R>(text: string, params?: unknown[]) => {
+          if (
+            !failed &&
+            text.startsWith("INSERT INTO turn_events") &&
+            isLate(JSON.parse(String(params?.[2])))
+          ) {
+            late = true;
+          }
+          return tx.query<R>(text, params);
+        },
+      });
+      if (late) {
+        failed = true;
+        throw new Error("commit broke");
+      }
+      return result;
+    });
+  const runner = host.runners.get(running.huskId);
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "late",
+  });
+  await until(() => failed);
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "next",
+  });
+  // The failure closes the channel. The runner replays both events on the
+  // next channel, and the server stores them.
+  let all: Stored[] = [];
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length === 3;
+  });
+  expect(
+    all.map((e) =>
+      e.event.type === "turn.event"
+        ? (e.event.event as { status?: string }).status
+        : e.event.type,
+    ),
+  ).toEqual(["turn.started", "late", "next"]);
+  await until(() => live.seqs().length === 3);
+  expect(live.seqs()).toEqual(all.map((e) => e.seq));
+  live.close();
+});
+
+test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
+  "a held event write on one thread does not delay another thread, on Postgres (#568)",
+  async () => {
+    const { alice, threadId, newThread } = await githubThread();
+    const host = await connectHost(h, "host-1", {
+      runner: { autoComplete: false },
+    });
+    const slow = await runningTurn(alice, threadId);
+    const otherId = await newThread();
+    const other = await runningTurn(alice, otherId);
+    const hold = holdTurnEventInsert(isLate);
+    host.runners.get(slow.huskId)?.pushEvent(slow.turnId, {
+      type: "system",
+      subtype: "status",
+      status: "late",
+    });
+    await hold.held;
+    host.runners.get(other.huskId)?.pushEvent(other.turnId, {
+      type: "system",
+      subtype: "status",
+      status: "other",
+    });
+    await until(
+      async () => (await storedEvents(alice, otherId)).events.length === 2,
+    );
+    hold.release();
+    await until(
+      async () => (await storedEvents(alice, threadId)).events.length === 2,
+    );
+  },
+);

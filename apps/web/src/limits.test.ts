@@ -23,8 +23,8 @@ test("the password length counts code points after NFC, as the server does", () 
   expect(passwordLengthProblem("😀".repeat(128))).toBeUndefined();
   expect(passwordLengthProblem("😀".repeat(129))).toBe(long);
   // "e" and a combining accent are one code point after NFC.
-  expect(passwordLengthProblem("é".repeat(11))).toBe(short);
-  expect(passwordLengthProblem("é".repeat(128))).toBeUndefined();
+  expect(passwordLengthProblem("e\u0301".repeat(11))).toBe(short);
+  expect(passwordLengthProblem("e\u0301".repeat(128))).toBeUndefined();
   expect(passwordLengthProblem("a".repeat(11))).toBe(short);
   expect(passwordLengthProblem("a".repeat(12))).toBeUndefined();
   expect(passwordLengthProblem("")).toBe(short);

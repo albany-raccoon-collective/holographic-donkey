@@ -717,7 +717,7 @@ describe("fake API passwords (#625)", () => {
       "weak-password",
       "Use at least 12 characters.",
     ]);
-    expect(await change("é".repeat(11))).toEqual([
+    expect(await change("e\u0301".repeat(11))).toEqual([
       "weak-password",
       "Use at least 12 characters.",
     ]);

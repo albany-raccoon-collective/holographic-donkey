@@ -114,13 +114,8 @@ export type {
   PortalListResponse,
   PortalResponse,
 };
-export {
-  MAX_PORT,
-  /** The most portals in one thread (#78 D7). */
-  MAX_PORTALS,
-  /** The lowest and highest port that a portal can use. */
-  MIN_PORT,
-};
+// The portal limits (#78 D7) come from protocol.
+export { MAX_PORT, MAX_PORTALS, MIN_PORT };
 export type Passkey = {
   id: string;
   name: string;

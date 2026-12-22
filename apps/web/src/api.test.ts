@@ -584,6 +584,95 @@ describe("fake API agent messages and threads (#372)", () => {
   });
 });
 
+describe("fake API subthreads (#615)", () => {
+  type Listed = {
+    id: string;
+    kind: string;
+    huskThreadId: string | null;
+    husk: { state: string } | null;
+  };
+  type T = { id: string; status: string; waiting: string | null };
+  const send = (api: Api, threadId: string) =>
+    api.post<{ turn: T }>(`/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "hello",
+    });
+  const turnOf = async (api: Api, threadId: string, id: string) =>
+    (
+      await api.get<{ turns: T[] }>(`/api/threads/${threadId}/turns`)
+    ).turns.find((t) => t.id === id);
+  /** Waits for a condition of the fake's timers, at most 5 seconds. */
+  const until = async (check: () => Promise<boolean>) => {
+    for (let i = 0; i < 100 && !(await check()); i++) await Bun.sleep(50);
+  };
+
+  test("Codeword notes has a subthread that shows its husk", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const { threads } = await api.get<{ threads: Listed[] }>("/api/threads");
+    const byId = new Map(threads.map((t) => [t.id, t]));
+    expect(byId.get("thread-13")).toMatchObject({
+      kind: "subthread",
+      huskThreadId: "thread-1",
+      husk: byId.get("thread-1")?.husk,
+    });
+    expect(byId.get("thread-10")).toMatchObject({
+      kind: "thread",
+      huskThreadId: null,
+    });
+    // It also uses the owner's services report.
+    const services = (id: string) =>
+      api.get<{ services: unknown }>(`/api/threads/${id}/services`);
+    const ownerServices = await services("thread-1");
+    expect(ownerServices.services).not.toBeNull();
+    expect(await services("thread-13")).toEqual(ownerServices);
+  });
+
+  test("the owner's delete waits for its subthreads", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const refused = await api
+      .delete("/api/threads/thread-1")
+      .catch((cause: unknown) => cause);
+    expect(refused).toMatchObject({
+      status: 409,
+      code: "thread-has-subthreads",
+    });
+    await api.delete("/api/threads/thread-13");
+    await api.delete("/api/threads/thread-1");
+    const { threads } = await api.get<{ threads: Listed[] }>("/api/threads");
+    expect(threads.map((t) => t.id)).not.toContain("thread-1");
+  });
+
+  test("a subthread's turn waits for the husk while the owner's turn runs", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const ownerTurn = (await send(api, "thread-1")).turn;
+    const subTurn = (await send(api, "thread-13")).turn;
+    await until(
+      async () =>
+        (await turnOf(api, "thread-13", subTurn.id))?.waiting === "husk",
+    );
+    expect(await turnOf(api, "thread-1", ownerTurn.id)).toMatchObject({
+      status: "running",
+    });
+    expect(await turnOf(api, "thread-13", subTurn.id)).toMatchObject({
+      status: "queued",
+      waiting: "husk",
+    });
+    await api.post(`/api/threads/thread-1/turns/${ownerTurn.id}/cancel`, {});
+    await until(
+      async () =>
+        (await turnOf(api, "thread-13", subTurn.id))?.status !== "queued",
+    );
+    expect(await turnOf(api, "thread-13", subTurn.id)).toMatchObject({
+      status: "running",
+      waiting: null,
+    });
+    await api.post(`/api/threads/thread-13/turns/${subTurn.id}/cancel`, {});
+  });
+});
+
 describe("fake API model (#220)", () => {
   type Sent = { turn: { model: string | null } };
   const message = (api: Api, body: object) =>

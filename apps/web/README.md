@@ -73,6 +73,9 @@ The agent of "Codeword notes" started "Split the notes parser" and sent its firs
 Its fifth turn comes from "Bob's private plan", which Alice is not in, so Alice sees only "From another thread", and Bob sees the link and the title.
 That thread also started "Bob's plan follow-up", which Bob shared with Alice, so Alice sees "Started by another thread" there.
 The fake counts the depth of each thread from its parents, so both started threads show "Depth 1" (#600).
+The agent of "Codeword notes" also started the subthread "Review the parser split", which shares its husk, so the subthread has the "Subthread" mark, its page says "Shares the husk of Codeword notes", and its portals are those of "Codeword notes" (#615).
+The turns of one husk run one at a time, so a message on the subthread while a turn of "Codeword notes" runs waits for the husk.
+A delete of "Codeword notes" gets 409 `thread-has-subthreads` until the subthread is deleted.
 
 `bun run build` writes the production files to `dist/`.
 

@@ -24,7 +24,7 @@ import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
 import { type MemberThread, SourceMark } from "../thread/SourceMark.tsx";
 import { TerminalTab } from "../thread/TerminalTab.tsx";
-import { ThreadFamily } from "../thread/ThreadFamily.tsx";
+import { isSubthread, ThreadFamily } from "../thread/ThreadFamily.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useFollowLatest } from "../thread/useFollowLatest.ts";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
@@ -85,6 +85,8 @@ function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
       return "No host has room for a husk now, or the host with this thread's saved work is full or offline. This turn starts when room comes back.";
     case "template":
       return TEMPLATE_WAIT_TEXT;
+    case "husk":
+      return "A turn of another thread runs in the same husk. The turns of one husk run one at a time, so this turn starts when that turn ends.";
     case null:
       return null;
     default:
@@ -342,6 +344,14 @@ export function ThreadView({
     return () => clearInterval(timer);
   }, [deletesAt]);
   const deleteSoon = deletesAt !== null && deletesAt - now <= DELETE_WARNING_MS;
+  // A subthread uses the portals of the thread that owns its husk (#615). A
+  // reader who is not in that thread keeps the subthread's own portals.
+  const portalsThreadId =
+    isSubthread(thread) &&
+    thread.huskThreadId !== null &&
+    (threads === undefined || memberThread(thread.huskThreadId))
+      ? thread.huskThreadId
+      : thread.id;
   // The server sends false only when the agent lost earlier turns (#128).
   const forgot = husk?.restored === false;
 
@@ -411,6 +421,7 @@ export function ThreadView({
       {deleteShown && (
         <DeleteThreadDialog
           threadId={thread.id}
+          subthread={isSubthread(thread)}
           onClose={() => setDeleteShown(false)}
         />
       )}
@@ -434,10 +445,11 @@ export function ThreadView({
       </div>
       {/* Only this part scrolls (#450). */}
       <div className="thread-scroll" ref={scrollRef}>
+        {/* For a subthread, the server opens the terminal of its owner's husk (#613), and checks the reader's membership of the subthread. */}
         {terminalShown && <TerminalTab threadId={thread.id} />}
         <SharePanel thread={thread} me={me} />
         <PortalsPanel
-          threadId={thread.id}
+          threadId={portalsThreadId}
           members={thread.members}
           me={me}
           services={stream.services}
@@ -711,9 +723,12 @@ function HuskNote({
 /** Asks the creator to confirm, deletes the thread, then opens the list. */
 function DeleteThreadDialog({
   threadId,
+  subthread,
   onClose,
 }: {
   threadId: string;
+  /** A subthread shares a husk, so its delete keeps the husk (#615). */
+  subthread: boolean;
   onClose: () => void;
 }) {
   const action = useAction();
@@ -732,7 +747,9 @@ function DeleteThreadDialog({
       >
         <h2 id="delete-thread-title">Delete this thread?</h2>
         <p>
-          A running turn stops. The husk, its files, and its backup are deleted.
+          {subthread
+            ? "A running turn stops. The subthread's worktree is removed. The husk that it shares is kept."
+            : "A running turn stops. The husk, its files, and its backup are deleted."}
         </p>
         <ErrorText error={action.error} />
         <div className="row">

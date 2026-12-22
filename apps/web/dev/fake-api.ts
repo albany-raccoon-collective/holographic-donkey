@@ -106,7 +106,7 @@ type FakeTurn = {
   effort: Effort | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
-  waiting: "cap" | "room" | "template" | null;
+  waiting: "cap" | "room" | "template" | "husk" | null;
   createdAt: string;
   startedAt: string | null;
   endedAt: string | null;
@@ -130,6 +130,11 @@ type FakeThread = {
   archivedAt?: string | null;
   /** The thread whose agent started this one (#370). Absent means a person. */
   parentThreadId?: string | null;
+  /**
+   * For a subthread, the thread that owns the husk that it shares (#611).
+   * Absent means a thread with its own husk. A subthread's own `husk` is null.
+   */
+  huskThreadId?: string | null;
   /** When each member last opened the thread page (#460). */
   seenAt?: Record<string, string>;
   createdAt: string;
@@ -1119,6 +1124,27 @@ export function createFakeApi({
     },
   );
   withScript("thread-1", ["turn-1b"]);
+  // The agent of "Codeword notes" also started a subthread (#615), which
+  // shares its husk, so its page shows the husk, the terminal, and the
+  // portals of "Codeword notes".
+  seedThread("thread-13", "Review the parser split", DAY / 6, null, {
+    memberIds: ["user-alice", "user-bob"],
+    parentThreadId: "thread-1",
+    huskThreadId: "thread-1",
+  });
+  seedTurn(
+    "turn-13",
+    "user-alice",
+    "Review the new parser module in your own worktree, then tell me what to fix.",
+    "completed",
+    success,
+    {
+      threadId: "thread-13",
+      at: Date.now() - DAY / 6,
+      source: agentSource("thread-1", "turn-1"),
+    },
+  );
+  withScript("thread-13", ["turn-13"]);
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -1154,40 +1180,53 @@ export function createFakeApi({
     const parent = t.parentThreadId ? threads.get(t.parentThreadId) : undefined;
     return parent ? depthOf(parent) + 1 : 0;
   };
-  const threadView = (t: FakeThread) => ({
-    id: t.id,
-    projectId: t.projectId,
-    repo: projects.get(t.projectId)?.repo ?? "",
-    title: t.title,
-    creatorUserId: t.creatorUserId,
-    members: t.memberIds.map((id) => publicUser(userOf(id))),
-    husk: t.husk && {
-      state: t.husk.state,
-      lastUsedAt: iso(t.husk.lastUsedAt),
-      stopsAt:
-        t.husk.state === "paused"
-          ? iso(t.husk.lastUsedAt + STOP_AFTER_MS)
-          : null,
-      deletesAt:
-        t.husk.state === "paused" || t.husk.state === "stopped"
-          ? iso(t.husk.lastUsedAt + DELETE_AFTER_MS)
-          : null,
-      restored: t.husk.restored,
-    },
-    activeTurnId: t.activeTurnId,
-    turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),
-    archivedAt: t.archivedAt ?? null,
-    parentThreadId: t.parentThreadId ?? null,
-    depth: depthOf(t),
-    kind: "thread",
-    huskThreadId: null,
-    restoreFailed: t.restoreFailed ?? null,
-    notices: (t.notices ?? [])
-      .slice(-50)
-      .map((notice) => ({ kind: null, ...notice })),
-    createdAt: t.createdAt,
-    updatedAt: t.updatedAt,
-  });
+  /** The thread that owns the husk of `t` (#613): itself, or its owner. */
+  const huskOwner = (t: FakeThread): FakeThread =>
+    (t.huskThreadId ? threads.get(t.huskThreadId) : undefined) ?? t;
+  /** The owner of a husk and the subthreads that share it. */
+  const huskThreads = (t: FakeThread): FakeThread[] => {
+    const owner = huskOwner(t);
+    return [
+      owner,
+      ...[...threads.values()].filter((x) => x.huskThreadId === owner.id),
+    ];
+  };
+  const threadView = (t: FakeThread) => {
+    const husk = huskOwner(t).husk;
+    return {
+      id: t.id,
+      projectId: t.projectId,
+      repo: projects.get(t.projectId)?.repo ?? "",
+      title: t.title,
+      creatorUserId: t.creatorUserId,
+      members: t.memberIds.map((id) => publicUser(userOf(id))),
+      // A subthread shows the husk of its owner (#613).
+      husk: husk && {
+        state: husk.state,
+        lastUsedAt: iso(husk.lastUsedAt),
+        stopsAt:
+          husk.state === "paused" ? iso(husk.lastUsedAt + STOP_AFTER_MS) : null,
+        deletesAt:
+          husk.state === "paused" || husk.state === "stopped"
+            ? iso(husk.lastUsedAt + DELETE_AFTER_MS)
+            : null,
+        restored: husk.restored,
+      },
+      activeTurnId: t.activeTurnId,
+      turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),
+      archivedAt: t.archivedAt ?? null,
+      parentThreadId: t.parentThreadId ?? null,
+      depth: depthOf(t),
+      kind: t.huskThreadId ? "subthread" : "thread",
+      huskThreadId: t.huskThreadId ?? null,
+      restoreFailed: t.restoreFailed ?? null,
+      notices: (t.notices ?? [])
+        .slice(-50)
+        .map((notice) => ({ kind: null, ...notice })),
+      createdAt: t.createdAt,
+      updatedAt: t.updatedAt,
+    };
+  };
   const factorCount = (u: FakeUser) => (u.totp ? 1 : 0) + u.passkeys.length;
 
   function startSession(user: FakeUser, stage: Stage, request: Request) {
@@ -1336,7 +1375,10 @@ export function createFakeApi({
   }
   function touch(thread: FakeThread) {
     thread.updatedAt = iso();
-    broadcast(thread, { type: "thread", thread: threadView(thread) });
+    // The threads of one husk show its state (#613), so each gets the change.
+    for (const t of huskThreads(thread)) {
+      broadcast(t, { type: "thread", thread: threadView(t) });
+    }
   }
   function closeSockets(match: (data: StreamData) => boolean, code: number) {
     for (const ws of sockets) if (match(ws.data)) ws.close(code);
@@ -1460,6 +1502,10 @@ export function createFakeApi({
       (t) => t.senderUserId === sender.id && t.status === "running",
     ).length;
     if (running >= cap) return setWaiting(thread, next, "cap");
+    // The turns of one husk run one at a time (#613).
+    if (huskThreads(thread).some((t) => t.activeTurnId !== null)) {
+      return setWaiting(thread, next, "husk");
+    }
     const project = projects.get(thread.projectId);
     if (
       project?.template?.state === "building" &&
@@ -1471,10 +1517,11 @@ export function createFakeApi({
     next.waiting = null;
     next.startedAt = iso();
     thread.activeTurnId = next.id;
-    thread.husk = {
+    const owner = huskOwner(thread);
+    owner.husk = {
       state: "running",
       lastUsedAt: Date.now(),
-      restored: thread.husk?.restored ?? null,
+      restored: owner.husk?.restored ?? null,
     };
     broadcast(thread, { type: "turn", turn: next });
     touch(thread);
@@ -1520,9 +1567,16 @@ export function createFakeApi({
     emit(thread, { type: "turn.ended", turnId: turn.id, outcome });
     broadcast(thread, { type: "turn", turn });
     thread.activeTurnId = null;
-    if (thread.husk) thread.husk.lastUsedAt = Date.now();
+    const owner = huskOwner(thread);
+    if (owner.husk) owner.husk.lastUsedAt = Date.now();
     touch(thread);
     pump(thread);
+    // Then the other threads of the husk, oldest queued turn first (#613).
+    kickWaiting(
+      (t) =>
+        t.waiting === "husk" &&
+        huskThreads(thread).some((x) => x.id === t.threadId),
+    );
     // A turn of the sender ended: start their oldest turn that waits for the cap.
     kickWaiting(
       (t) => t.senderUserId === turn.senderUserId && t.waiting === "cap",
@@ -2638,6 +2692,14 @@ export function createFakeApi({
     if (thread.creatorUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Creator only.");
     }
+    // Like the server (#613): the subthreads that share the husk go first.
+    if ([...threads.values()].some((t) => t.huskThreadId === thread.id)) {
+      return fail(
+        409,
+        "thread-has-subthreads",
+        "Subthreads share the husk of this thread.",
+      );
+    }
     const running = thread.activeTurnId ? turns.get(thread.activeTurnId) : null;
     if (running) {
       finish(thread, running, {
@@ -2785,7 +2847,8 @@ export function createFakeApi({
   route("GET", "/api/threads/:id/services", active, (c) => {
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();
-    return json(200, { services: thread.services ?? null });
+    // A subthread uses the services of its owner's husk (#613).
+    return json(200, { services: huskOwner(thread).services ?? null });
   });
   route("GET", "/api/threads/:id/turns", active, (c) => {
     const thread = memberThread(c, c.params[0]);
@@ -2864,15 +2927,17 @@ export function createFakeApi({
       });
       return json(202, { turn });
     }
-    // A message is an interaction, and wakes a paused or stopped husk.
-    if (thread.husk === null) {
-      thread.husk = {
+    // A message is an interaction, and wakes a paused or stopped husk. A
+    // subthread uses the husk of its owner (#613).
+    const owner = huskOwner(thread);
+    if (owner.husk === null) {
+      owner.husk = {
         state: "creating",
         lastUsedAt: Date.now(),
         restored: null,
       };
     } else {
-      thread.husk.lastUsedAt = Date.now();
+      owner.husk.lastUsedAt = Date.now();
     }
     broadcast(thread, { type: "turn", turn });
     setTimeout(() => pump(thread), 400);
@@ -2942,7 +3007,16 @@ export function createFakeApi({
     }
     thread.archivedAt ??= iso();
     endSubscriptions(thread.id, "archived");
-    if (thread.husk?.state === "running") thread.husk.state = "paused";
+    // An archive of a subthread only hides it (#613), and a husk pauses only
+    // when no thread of the husk has a queued or running turn.
+    const idle = huskThreads(thread).every((t) =>
+      threadTurns(t).every(
+        (x) => x.status !== "queued" && x.status !== "running",
+      ),
+    );
+    if (!thread.huskThreadId && idle && thread.husk?.state === "running") {
+      thread.husk.state = "paused";
+    }
     broadcast(thread, { type: "thread", thread: threadView(thread) });
     return json(200, { thread: threadView(thread) });
   });
@@ -3124,7 +3198,9 @@ export function createFakeApi({
   // delete closes them with 4403 or 4404.
   const terminals = createFakeTerminals({
     wait(threadId, userId) {
-      const thread = threads.get(threadId);
+      const found = threads.get(threadId);
+      // A subthread's terminal opens the husk of its owner (#613).
+      const thread = found && huskOwner(found);
       const state = thread?.husk?.state;
       if (!thread || state === "running") return null;
       if (state === "paused" || state === "stopped") return "wake";
@@ -3148,7 +3224,8 @@ export function createFakeApi({
       return "start";
     },
     started(threadId) {
-      const thread = threads.get(threadId);
+      const found = threads.get(threadId);
+      const thread = found && huskOwner(found);
       if (!thread) return;
       thread.husk = {
         state: "running",
@@ -3158,7 +3235,8 @@ export function createFakeApi({
       touch(thread);
     },
     paused(threadId) {
-      const thread = threads.get(threadId);
+      const found = threads.get(threadId);
+      const thread = found && huskOwner(found);
       if (!thread?.husk) return;
       thread.husk = { ...thread.husk, state: "paused" };
       touch(thread);
@@ -3175,7 +3253,10 @@ export function createFakeApi({
           send(ws, { type: "agent-event", seq, event });
       }
       // As the real server does, after the stored events (#79 D8).
-      send(ws, { type: "services", services: thread?.services ?? null });
+      send(ws, {
+        type: "services",
+        services: (thread && huskOwner(thread).services) ?? null,
+      });
     },
     close(ws) {
       sockets.delete(ws);

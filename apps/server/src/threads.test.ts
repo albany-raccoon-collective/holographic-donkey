@@ -3703,6 +3703,7 @@ describe("turn start timeout", () => {
       github: s.github,
       githubConnections: githubConnections(s),
       settings: s.config.lifecycle,
+      agentLimits: s.config.agentLimits,
       templates: s.templates,
       secretValues: (threadId) => s.secrets.valuesFor(threadId),
       turnStartTimeoutMs: 200,

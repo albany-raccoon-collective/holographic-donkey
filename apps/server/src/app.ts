@@ -3,6 +3,7 @@ import { join, normalize, sep } from "node:path";
 import { createModelProxy } from "@holographic-donkey/model-proxy";
 import type { Frame, Transport } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
+import { HuskCallRates } from "./agent-limits.ts";
 import { AuditLog } from "./audit.ts";
 import { McpTokens } from "./auth/mcp-tokens.ts";
 import { RateLimitedError, RateLimiter } from "./auth/rate-limit.ts";
@@ -205,6 +206,7 @@ export function createApp(deps: AppDeps): App {
     github: deps.github,
     githubConnections: githubConnections(partial),
     settings: config.lifecycle,
+    agentLimits: config.agentLimits,
     templates,
     secretValues: (threadId) => secrets.valuesFor(threadId),
     jobTimeoutMs: deps.jobTimeoutMs,
@@ -323,6 +325,10 @@ export function createApp(deps: AppDeps): App {
     db,
     log,
     call: (caller, message) => mcp.call(caller, message),
+    rates: new HuskCallRates(
+      () => config.agentLimits,
+      () => now().getTime(),
+    ),
   });
 
   const router = new Router();

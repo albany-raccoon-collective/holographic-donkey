@@ -85,6 +85,7 @@ type Effort = "low" | "medium" | "high" | "xhigh" | "max"; // EffortSchema from 
 type Turn = {
   id: string; threadId: string; senderUserId: string; text: string;
   source: "person" | "github" | { kind: "agent"; threadId: string; turnId: string }; // who wrote text (#579, #370): "person" is the sender; "github" is the server, from GitHub events of the sender's subscription; the object is the agent of another turn, in a husk call as that turn's sender, with the calling thread and turn. The source thread can be one that the reader cannot open.
+  hopCount: number; // the message's hop count (#371): 0 from a person or from GitHub events; for an agent message, the sending turn's count plus 1
   model: ModelChoice | null; // the model the turn runs with; null is Claude Code's own default
   effort: Effort | null; // the effort the sender chose; null is Claude Code's own default. A husk with an older runner runs the turn at the default effort and adds an "old-runner-effort" notice, once for each turn.
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -97,6 +98,7 @@ type Thread = {
   id: string; projectId: string; repo: string; title: string;
   creatorUserId: string; members: User[];
   parentThreadId: string | null; // the thread whose agent started this thread in a husk call (#370); null for a thread that a person started. For display and cleanup only: nothing goes from a parent to its children.
+  depth: number; // the distance to the farthest ancestor (#371): 0 for a thread that a person started, else the parent's depth plus 1 when a husk call starts it. Depth has no cap.
   husk: {
     state: "pending" | "creating" | "running" | "paused" | "stopped" | "deleted" | "failed";
     lastUsedAt: string; // the later of the last agent work and the last interaction
@@ -316,7 +318,8 @@ An unexpected failure gets `internal`.
 The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and the server answers with one `husk.mcp.result` for the same `requestId` (packages/protocol, #368).
 
 - The server runs each message with the same JSON-RPC handler and tools as `/mcp`, in both eras, as the sender of the husk's running turn, with scope `send` (#367 D2 D, #367 U2). The tools then allow what that user can do in the web UI, in every project, also projects of other owners. A start still needs the project owner, as `POST /api/threads` does.
-- `no-active-turn`: the husk has no running turn, or is not on the calling host. This is for every message, also `initialize`, `tools/list`, and notifications.
+- `no-active-turn`: the husk has no running turn, the call's `turnId` (#592) is not the husk's running turn, or the husk is not on the calling host. This is for every message, also `initialize`, `tools/list`, and notifications.
+- A call of an ended turn gets `no-active-turn` while a later turn runs in the husk, also when the host agent sends it again after a reconnect (#371).
 - The server checks the turn when the message comes. A call that runs when its turn ends still finishes. The next call gets `no-active-turn`.
 - A tool error, and a JSON-RPC error, is in the answer, not a relay error. `unavailable` says only that the call did not run.
 - A notification gets `accepted: true`.
@@ -325,6 +328,25 @@ The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and
 - The text that the harness gets for an agent message starts with one header line: `[Message from the agent of thread <id> (title "<title>"). To reply, call the send_message tool with threadId <id>.]`. The title is the source thread's title when the server sends `turn.start`, in JSON quotes, with control characters and line breaks as spaces. The server reads the title again each time it sends `turn.start` for the turn, such as after a reconnect. The stored message text, which `Turn.text` shows, has no header. A message from a person has no header.
 - The header line gives the source thread's title to the agent of the target thread, so members of the target thread who cannot open the source thread can learn the title through that agent (#367 D5 A).
 - The husk listener has no `/mcp`. Husks reach the tools only through the relay.
+
+**Husk call limits** (#371, #367 D3 Q2).
+Each limit is a server setting ([README](README.md#settings)).
+A call over a limit gets a tool error inside the JSON-RPC answer, with the code of the limit, and a message that names the limit and its value.
+Nothing is started or sent.
+The limits hold for calls at the same time: the server checks the start and send limits of one sender one at a time.
+No limit restricts which threads can message each other, and nothing goes from a parent thread to its children.
+A retry of a start or send with the same `turnId` gets its first result, and is not checked again.
+
+| Code | Limit | Default |
+| --- | --- | --- |
+| `turn-start-limit` | Threads that the husk calls of one turn start. | 5 |
+| `open-thread-limit` | Open agent-started threads of the sender, for a start. A thread is open when a husk call started it, the sender is its creator, it is not deleted, and its husk is not stopped or deleted. A thread with no husk is open while it has a queued or running turn. | 8 |
+| `turn-message-limit` | Messages that the husk calls of one turn send. A start counts as a message. | 20 |
+| `hop-limit` | The highest hop count of a message (`Turn.hopCount`). | 20 |
+| `husk-call-rate` | `tools/call` messages of one husk in any 60 seconds. | 60 |
+| `sender-call-rate` | `tools/call` messages of the husks of one sender in any 60 seconds. | 120 |
+
+- The call rates count only `tools/call` that the server runs: a refused call, `initialize`, `tools/list`, and notifications do not count. The counts are in the server's memory, and start again at 0 when the server restarts.
 
 **OAuth.** The server has no OAuth.
 `/.well-known/oauth-*` on the web listener gets 404, so a client does not read the web UI as OAuth metadata.

@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { api, type Thread, type User } from "./api.ts";
 import { huskLabel } from "./pages/threads.tsx";
+import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
 import { ErrorText, useLoad } from "./ui.tsx";
 
@@ -28,6 +29,7 @@ export function Shell({
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const close = () => setMenuOpen(false);
+  const [collapsed, setCollapsed] = useState(readCollapsed);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -55,6 +57,29 @@ export function Shell({
     "Inactive",
     "Archived",
   ].map((name) => [name, all.filter((t) => group(t) === name)]);
+  // The group of the open thread opens, so the open thread is always in view.
+  // This does not change the stored choice, so the group closes again after
+  // a reload on another page.
+  const current = all.find(
+    (t) => path === `/threads/${encodeURIComponent(t.id)}`,
+  );
+  const openGroup = current ? group(current) : undefined;
+  useEffect(() => {
+    if (openGroup)
+      setCollapsed((was) =>
+        was[openGroup] ? { ...was, [openGroup]: false } : was,
+      );
+  }, [openGroup]);
+  const toggle = (name: string) => {
+    const value = !collapsed[name];
+    setCollapsed({ ...collapsed, [name]: value });
+    // Store only this choice, so a group that opened for the open thread
+    // does not stay open after a reload.
+    writePref(COLLAPSED_PREF, {
+      ...readPref(COLLAPSED_PREF, {}, isCollapsedMap),
+      [name]: value,
+    });
+  };
   const links: [string, string][] = [
     ["/settings/account", "Account"],
     ["/settings/security", "Security"],
@@ -111,8 +136,19 @@ export function Shell({
             ([name, list]) =>
               list.length > 0 && (
                 <section key={name} aria-label={name}>
-                  <h2 className="sidebar-label">{name}</h2>
-                  <ul>
+                  <h2 className="sidebar-label">
+                    <button
+                      type="button"
+                      className="sidebar-group"
+                      aria-expanded={!collapsed[name]}
+                      aria-controls={groupId(name)}
+                      onClick={() => toggle(name)}
+                    >
+                      <span className="sidebar-group-name">{name}</span>
+                      <span className="sidebar-count">{list.length}</span>
+                    </button>
+                  </h2>
+                  <ul id={groupId(name)} hidden={collapsed[name]}>
                     {list.map((thread) => (
                       <li key={thread.id}>
                         <ThreadLink
@@ -150,6 +186,27 @@ export function Shell({
     </div>
   );
 }
+
+/** The stored map of group name to true when the group is collapsed (#609). */
+export const COLLAPSED_PREF = "sidebar.collapsed";
+const DEFAULT_COLLAPSED: Record<string, boolean> = { Archived: true };
+
+const isCollapsedMap = (value: unknown): value is Record<string, boolean> =>
+  typeof value === "object" &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.values(value).every((v) => typeof v === "boolean");
+
+/** The defaults, with the user's stored choices over them. */
+function readCollapsed(): Record<string, boolean> {
+  return {
+    ...DEFAULT_COLLAPSED,
+    ...readPref(COLLAPSED_PREF, {}, isCollapsedMap),
+  };
+}
+
+const groupId = (name: string) =>
+  `sidebar-group-${name.toLowerCase().replace(/ /g, "-")}`;
 
 function ThreadLink({
   thread,

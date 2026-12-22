@@ -150,7 +150,8 @@ describe("sidebar", () => {
     const page = await render(<App />);
     await settle();
     const group = () =>
-      page.querySelector("[aria-label=Threads] section h2")?.textContent;
+      page.querySelector("[aria-label=Threads] section .sidebar-group-name")
+        ?.textContent;
     expect(group()).toBe("Active");
 
     const socket = FakeSocket.all.at(-1);
@@ -261,7 +262,8 @@ describe("sidebar", () => {
     expect(net.sent("POST /api/threads/thread-1/seen")).toHaveLength(1);
     expect(net.sent("GET /api/threads")).toHaveLength(2);
     expect(
-      page.querySelector("[aria-label=Threads] section h2")?.textContent,
+      page.querySelector("[aria-label=Threads] section .sidebar-group-name")
+        ?.textContent,
     ).toBe("Inactive");
   });
 

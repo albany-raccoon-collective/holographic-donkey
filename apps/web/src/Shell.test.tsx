@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { Thread, User } from "./api.ts";
 import { navigate, useLocation } from "./router.tsx";
-import { Shell } from "./Shell.tsx";
+import { COLLAPSED_PREF, Shell } from "./Shell.tsx";
 import {
   button,
   type FakeFetch,
@@ -10,6 +10,7 @@ import {
   settle,
   setupDom,
   step,
+  unmount,
 } from "./test-dom.tsx";
 
 setupDom();
@@ -51,6 +52,7 @@ let reload: () => void = () => {};
 beforeEach(() => {
   net = resetNetwork();
   history.replaceState(null, "", "/");
+  globalThis.localStorage.clear();
 });
 
 function answerThreads(threads: Thread[]) {
@@ -80,7 +82,7 @@ async function open(threads: Thread[], user = alice) {
 function groups(page: Element) {
   return [...page.querySelectorAll("[aria-label=Threads] section")].map(
     (section) => [
-      section.querySelector("h2")?.textContent,
+      section.querySelector(".sidebar-group-name")?.textContent,
       [...section.querySelectorAll("strong")].map((s) => s.textContent),
     ],
   );
@@ -208,6 +210,178 @@ describe("sidebar", () => {
     expect(page.querySelectorAll("img, script, iframe")).toHaveLength(0);
     for (const link of page.querySelectorAll("[href]"))
       expect(link.getAttribute("href")?.startsWith("/")).toBe(true);
+  });
+});
+
+describe("collapsible groups (#609)", () => {
+  const all = () => [
+    thread("mine", { yourTurn: true }),
+    thread("running", { activeTurnId: "turn-r" }),
+    thread("idle"),
+    thread("old", { archivedAt: "2026-12-11T00:00:00Z" }),
+    thread("older", { archivedAt: "2026-12-10T00:00:00Z" }),
+  ];
+  const heading = (page: Element, name: string) => {
+    const found = page
+      .querySelector(`[aria-label="${name}"]`)
+      ?.querySelector<HTMLButtonElement>("h2 > button");
+    if (!found) throw new Error(`no group "${name}"`);
+    return found;
+  };
+  /** The groups that show their list, by the button and by the list. */
+  const shown = (page: Element) =>
+    [...page.querySelectorAll("[aria-label=Threads] section")]
+      .filter((section) => {
+        const expanded =
+          section
+            .querySelector("h2 > button")
+            ?.getAttribute("aria-expanded") === "true";
+        const list = section.querySelector("ul");
+        expect(list?.hidden).toBe(!expanded);
+        return expanded;
+      })
+      .map((section) => section.getAttribute("aria-label"));
+  const key = `hd.prefs.${COLLAPSED_PREF}`;
+  const stored = () => globalThis.localStorage.getItem(key);
+
+  test("collapses Archived and opens the other groups by default", async () => {
+    const page = await open(all());
+    expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
+    expect(stored()).toBeNull();
+  });
+
+  test("each heading shows the number of threads and points at its list", async () => {
+    const page = await open(all());
+    const counts = [...page.querySelectorAll(".sidebar-group")].map((b) => [
+      b.querySelector(".sidebar-group-name")?.textContent,
+      b.querySelector(".sidebar-count")?.textContent,
+    ]);
+    expect(counts).toEqual([
+      ["Your turn", "1"],
+      ["Active", "1"],
+      ["Inactive", "1"],
+      ["Archived", "2"],
+    ]);
+    const archived = heading(page, "Archived");
+    const id = archived.getAttribute("aria-controls") ?? "";
+    expect(page.querySelector(`#${id}`)?.textContent).toContain("Title old");
+  });
+
+  test("a heading is a focusable button that opens and closes its list", async () => {
+    const page = await open(all());
+    const archived = heading(page, "Archived");
+    // A native button: focusable, and Enter or Space gives a click.
+    expect(archived.tagName).toBe("BUTTON");
+    expect(archived.getAttribute("type")).toBe("button");
+    archived.focus();
+    expect(document.activeElement).toBe(archived);
+    await step(() => archived.click());
+    expect(shown(page)).toEqual([
+      "Your turn",
+      "Active",
+      "Inactive",
+      "Archived",
+    ]);
+    await step(() => heading(page, "Active").click());
+    expect(shown(page)).toEqual(["Your turn", "Inactive", "Archived"]);
+    await step(() => heading(page, "Active").click());
+    expect(shown(page)).toEqual([
+      "Your turn",
+      "Active",
+      "Inactive",
+      "Archived",
+    ]);
+  });
+
+  test("keeps the choice after a reload", async () => {
+    let page = await open(all());
+    await step(() => heading(page, "Archived").click());
+    await step(() => heading(page, "Inactive").click());
+    expect(JSON.parse(stored() ?? "null")).toEqual({
+      Archived: false,
+      Inactive: true,
+    });
+    await unmount();
+    page = await open(all());
+    expect(shown(page)).toEqual(["Your turn", "Active", "Archived"]);
+  });
+
+  test.each([
+    ["not JSON", "{not json"],
+    ["not an object", "[true]"],
+    ["a value that is not true or false", '{"Archived":"no","Active":true}'],
+    ["null", "null"],
+  ])("uses the defaults when the stored value is %s", async (_, raw) => {
+    globalThis.localStorage.setItem(key, raw);
+    const page = await open(all());
+    expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
+    // A choice after that replaces the bad value.
+    await step(() => heading(page, "Active").click());
+    expect(JSON.parse(stored() ?? "null")).toEqual({ Active: true });
+  });
+
+  test("uses the defaults and does not throw when storage is not available", async () => {
+    const was = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    expect(was).toBeDefined();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+    });
+    try {
+      const page = await open(all());
+      expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
+      // The choice still works for this page.
+      await step(() => heading(page, "Archived").click());
+      await step(() => heading(page, "Active").click());
+      expect(shown(page)).toEqual(["Your turn", "Inactive", "Archived"]);
+    } finally {
+      if (was) Object.defineProperty(globalThis, "localStorage", was);
+    }
+    expect(stored()).toBeNull();
+  });
+
+  test("opens the collapsed group of the open thread, and does not store that", async () => {
+    history.replaceState(null, "", "/threads/old");
+    let page = await open(all());
+    expect(shown(page)).toEqual([
+      "Your turn",
+      "Active",
+      "Inactive",
+      "Archived",
+    ]);
+    expect(stored()).toBeNull();
+    // The user can still close it.
+    await step(() => heading(page, "Archived").click());
+    expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
+
+    // A stored choice to collapse a group also gives way to the open thread.
+    await step(() => heading(page, "Active").click());
+    await unmount();
+    history.replaceState(null, "", "/threads/running");
+    page = await open(all());
+    expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
+
+    // On another page, the stored choices apply again.
+    await unmount();
+    history.replaceState(null, "", "/projects");
+    page = await open(all());
+    expect(shown(page)).toEqual(["Your turn", "Inactive"]);
+  });
+
+  test("opens the group when the user goes to a thread in it", async () => {
+    const page = await open(all());
+    expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
+    answerThreads(all());
+    await step(() => navigate("/threads/older"));
+    await settle();
+    expect(shown(page)).toEqual([
+      "Your turn",
+      "Active",
+      "Inactive",
+      "Archived",
+    ]);
   });
 });
 

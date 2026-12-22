@@ -47,6 +47,63 @@ export interface Config {
   autoUpdateStatusFile?: string;
   github?: GithubAppConfig;
   lifecycle: LifecycleSettings;
+  agentLimits: AgentLimits;
+}
+
+/**
+ * The limits on husk calls (#371, #367 D3 Q2). None of them restricts which
+ * threads can message each other.
+ */
+export interface AgentLimits {
+  /** The threads that husk calls of one turn may start. */
+  startsPerTurn: number;
+  /** The open agent-started threads of one sender (see API.md). */
+  openThreadsPerSender: number;
+  /** The messages, starts included, that husk calls of one turn may send. */
+  messagesPerTurn: number;
+  /** The highest hop count of a message: 0 from a person, the sending turn's count plus 1 from an agent. */
+  maxHopCount: number;
+  /** The `tools/call` messages of one husk in one minute. */
+  huskCallsPerMinute: number;
+  /** The `tools/call` messages of one sender's husks in one minute. */
+  senderCallsPerMinute: number;
+}
+
+export const DEFAULT_AGENT_LIMITS: AgentLimits = {
+  startsPerTurn: 5,
+  openThreadsPerSender: 8,
+  messagesPerTurn: 20,
+  maxHopCount: 20,
+  huskCallsPerMinute: 60,
+  senderCallsPerMinute: 120,
+};
+
+function agentLimits(env: Record<string, string | undefined>): AgentLimits {
+  const d = DEFAULT_AGENT_LIMITS;
+  return {
+    startsPerTurn: positiveInt(env, "AGENT_STARTS_PER_TURN", d.startsPerTurn),
+    openThreadsPerSender: positiveInt(
+      env,
+      "AGENT_OPEN_THREADS_PER_SENDER",
+      d.openThreadsPerSender,
+    ),
+    messagesPerTurn: positiveInt(
+      env,
+      "AGENT_MESSAGES_PER_TURN",
+      d.messagesPerTurn,
+    ),
+    maxHopCount: positiveInt(env, "AGENT_MAX_HOP_COUNT", d.maxHopCount),
+    huskCallsPerMinute: positiveInt(
+      env,
+      "HUSK_CALLS_PER_MINUTE",
+      d.huskCallsPerMinute,
+    ),
+    senderCallsPerMinute: positiveInt(
+      env,
+      "SENDER_HUSK_CALLS_PER_MINUTE",
+      d.senderCallsPerMinute,
+    ),
+  };
 }
 
 /** When idle husks pause, stop, and are deleted, and the per-sender cap. */
@@ -231,5 +288,6 @@ export async function loadConfig(
       env.AUTO_UPDATE_STATUS_FILE ?? "/etc/holographic-donkey/auto-update.json",
     github,
     lifecycle: lifecycle(env),
+    agentLimits: agentLimits(env),
   };
 }

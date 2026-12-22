@@ -55,6 +55,8 @@ The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the sa
 `husk-mcp.ts` answers `husk.mcp`, the MCP calls of the agent in a husk (#370).
 It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the husk's running turn, with scope `send`.
 The hub answers `husk.mcp` outside its frame queue, so a slow tool does not hold the host's other frames.
+A call runs only when its `turnId` is the husk's running turn (#592, #371).
+`agent-limits.ts` has the husk call limits (#371): the start and send limits run in the transaction that inserts the message, under the sender's row lock, and the call rates count in memory.
 
 To add the endpoint to Claude Code, follow [Use from Claude Code](#use-from-claude-code).
 
@@ -273,6 +275,12 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `HUSK_EVICTION_WINDOW_SECONDS` | When a husk needs room, the server stops or deletes an idle husk, but not one with an interaction in this window. Default 1200. |
 | `HUSK_SWEEP_INTERVAL_SECONDS` | How often the server looks for idle husks. Default 60. |
 | `MAX_CONCURRENT_TURNS` | How many turns a user can have running at one time, as the sender. An admin can set another cap for each user. Default 2. |
+| `AGENT_STARTS_PER_TURN` | The threads that the husk calls of one turn can start (#371). Default 5. |
+| `AGENT_OPEN_THREADS_PER_SENDER` | The open agent-started threads that a sender can have when a husk call starts one (#371). API.md says which threads are open. Default 8. |
+| `AGENT_MESSAGES_PER_TURN` | The messages, starts included, that the husk calls of one turn can send (#371). Default 20. |
+| `AGENT_MAX_HOP_COUNT` | The highest hop count of a message from a husk call (#371). Default 20. |
+| `HUSK_CALLS_PER_MINUTE` | The `tools/call` messages of one husk in any 60 seconds (#371). Default 60. |
+| `SENDER_HUSK_CALLS_PER_MINUTE` | The `tools/call` messages of the husks of one sender in any 60 seconds (#371). Default 120. |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY_FILE` | The GitHub App. Set its callback URL to `<WEB_ORIGIN>/api/github/callback`. |
 
 ## gh tokens for turns

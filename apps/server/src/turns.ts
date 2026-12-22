@@ -2071,6 +2071,8 @@ export class Turns {
           event.dropped,
           event.throughSeq,
         );
+        // A refused seq at or before the gap's end is not replayed (#597).
+        this.clearRefusal(event.turnId, event.throughSeq);
         return;
       }
       case "turn.event": {

@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { AgentEvent, StreamChannel } from "@holographic-donkey/protocol";
+import {
+  type AgentEvent,
+  encodeLine,
+  type StreamChannel,
+} from "@holographic-donkey/protocol";
 import type { SecretBox } from "./crypto.ts";
 import type { Db } from "./db.ts";
 import {
@@ -443,33 +447,45 @@ test("after a refused line, the lines already queued on its channel are not stor
 });
 
 /**
+ * Makes each transaction that inserts a turn event fail before its commit,
+ * when `fail` gives true for the event's status.
+ */
+function failInserts(fail: (status: string) => boolean) {
+  const transaction = h.db.transaction.bind(h.db);
+  h.db.transaction = <T>(fn: (tx: Db) => Promise<T>) =>
+    transaction(async (tx) => {
+      let status: string | undefined;
+      const result = await fn({
+        ...tx,
+        query: <R>(text: string, params?: unknown[]) => {
+          if (text.startsWith("INSERT INTO turn_events")) {
+            const event = JSON.parse(String(params?.[2])) as AgentEvent;
+            if (event.type === "turn.event") {
+              const value = (event.event as { status?: unknown }).status;
+              if (typeof value === "string") status = value;
+            }
+          }
+          return tx.query<R>(text, params);
+        },
+      });
+      if (status !== undefined && fail(status)) {
+        throw new Error("commit broke");
+      }
+      return result;
+    });
+}
+
+/**
  * Makes each transaction that inserts the `late` event fail before its
  * commit, while `fail()` gives true. Returns how many times it failed.
  */
 function failLateInserts(fail: () => boolean) {
   const failures = { count: 0 };
-  const transaction = h.db.transaction.bind(h.db);
-  h.db.transaction = <T>(fn: (tx: Db) => Promise<T>) =>
-    transaction(async (tx) => {
-      let late = false;
-      const result = await fn({
-        ...tx,
-        query: <R>(text: string, params?: unknown[]) => {
-          if (
-            text.startsWith("INSERT INTO turn_events") &&
-            isLate(JSON.parse(String(params?.[2])))
-          ) {
-            late = true;
-          }
-          return tx.query<R>(text, params);
-        },
-      });
-      if (late && fail()) {
-        failures.count++;
-        throw new Error("commit broke");
-      }
-      return result;
-    });
+  failInserts((status) => {
+    if (status !== "late" || !fail()) return false;
+    failures.count++;
+    return true;
+  });
   return failures;
 }
 
@@ -619,6 +635,84 @@ test("the end of a turn clears the refusal count of its line (#597)", async () =
   await h.app.services.turns.deleteThread(threadId);
   expect(refusals.has(running.turnId)).toBe(false);
 });
+
+test("a turn.dropped past a refused seq resets its count, so the next seq gets its own 3 tries (#597)", async () => {
+  const { alice, threadId } = await githubThread();
+  // Raw lines on the agent-events channel, as in restart.test.ts. The fake
+  // runner does not know them, so it does not replay them.
+  const channels: StreamChannel[] = [];
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+    host: {
+      onStream: (open, channel) => {
+        if (open.kind !== "agent-events") return channel.close("no");
+        channels.push(channel);
+        host.runnerFor(open.huskId).attach(channel);
+      },
+    },
+  });
+  const running = await runningTurn(alice, threadId);
+  const failures = { a: 0, b: 0 };
+  failInserts((status) => {
+    if (status === "a") {
+      failures.a++;
+      return true;
+    }
+    if (status === "b") return ++failures.b === 1;
+    return false;
+  });
+  // Writes a line on the newest channel. `count` is the number of
+  // channels that the server opened so far.
+  const write = (line: unknown) => channels.at(-1)?.write(encodeLine(line));
+  const reopened = async (count: number) => {
+    await until(() => channels.length > count && !channels.at(-1)?.closed);
+  };
+  const seqA = {
+    type: "turn.event",
+    turnId: running.turnId,
+    seq: 1,
+    event: { type: "system", subtype: "status", status: "a" },
+  };
+  const seqB = {
+    type: "turn.event",
+    turnId: running.turnId,
+    seq: 2,
+    event: { type: "system", subtype: "status", status: "b" },
+  };
+  // Seq A is refused 2 times.
+  for (let i = 1; i <= 2; i++) {
+    const count = channels.length;
+    write(seqA);
+    await until(() => failures.a === i);
+    await reopened(count);
+  }
+  // The runner lost seq A, and sends seq B, which is refused 1 time.
+  let count = channels.length;
+  write({
+    type: "turn.dropped",
+    turnId: running.turnId,
+    dropped: 1,
+    afterSeq: 0,
+    throughSeq: 1,
+  });
+  write(seqB);
+  await until(() => failures.b === 1);
+  await reopened(count);
+  count = channels.length;
+  // The replay of seq B is stored.
+  write(seqB);
+  let all: Stored[] = [];
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length === 2;
+  }, 5_000);
+  expect(statuses(all)).toEqual(["turn.started", "b"]);
+  expect(failures).toEqual({ a: 2, b: 2 });
+  // Only the turn.dropped notice, and no notice for a skipped seq.
+  const notices = await droppedNotices(threadId);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.message).toContain("event buffer");
+}, 15_000);
 
 test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
   "a held event write on one thread does not delay another thread, on Postgres (#568)",

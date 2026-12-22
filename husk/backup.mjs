@@ -4,17 +4,22 @@
 // every husk runs the copy that matches its host agent, also a husk that an
 // older host agent spawned.
 //
-// prepare <repo> <home> <limit>
+// prepare <repo> <home> <limit> <worktrees>
 //   Writes the parts of a backup to a new directory in /tmp and prints one
 //   JSON line: {"dir", "branch", "head", "parts": {<name>: <bytes>}}, or
 //   {"repo": false} if <repo> has no git commit. A part larger than <limit>
 //   bytes has the size -1, and is not written. Parts:
-//     git         git bundle of the commits that no remote branch has
-//     changes     the uncommitted changes, as a binary diff against HEAD
-//     untracked   the untracked files that git does not ignore, as a diff
-//     session     <home>/.claude/projects/-workspace-repo/
-//     orb-backup  <repo>/.amp/in/orb-backup/
-// restore <repo> <home>
+//     git                 git bundle of the commits that no remote branch
+//                         has, also the HEAD of each worktree
+//     changes             the uncommitted changes, as a binary diff against HEAD
+//     untracked           the untracked files that git does not ignore, as a diff
+//     session             <home>/.claude/projects/-workspace-repo/
+//     orb-backup          <repo>/.amp/in/orb-backup/
+//     worktrees           JSON [{"id", "branch", "head"}]: each git worktree of
+//                         <repo> at <worktrees>/<id>
+//     worktree-changes    a file archive: for each <id>, its changes diff
+//     worktree-untracked  a file archive: for each <id>, its untracked diff
+// restore <repo> <home> <worktrees>
 //   Reads a line with the clone's Basic auth value (or an empty line), then
 //   a backup file, from stdin, and restores the backup.
 //
@@ -26,6 +31,8 @@
 // directory on the way to them that is a symlink. It restores only regular
 // files and directories there, into a new directory that it then moves into
 // place. git refuses to apply a diff through a symlink or out of the repo.
+// It backs up only a worktree that is a real directory in a real <worktrees>
+// directory, and restores one only into a path that does not exist yet.
 
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -45,11 +52,22 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 const SESSION = [".claude", "projects", "-workspace-repo"];
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
-const PART_NAMES = ["git", "changes", "untracked", "session", "orb-backup"];
+const PART_NAMES = [
+  "git",
+  "changes",
+  "untracked",
+  "session",
+  "orb-backup",
+  "worktrees",
+  "worktree-changes",
+  "worktree-untracked",
+];
+/** A worktree's name under the worktrees directory, such as a thread ID. */
+const WORKTREE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_INPUT_BYTES = 1024 ** 3;
 const FETCH_ALL = "+refs/heads/*:refs/remotes/origin/*";
 
@@ -218,6 +236,28 @@ function checkPath(path) {
   return parts;
 }
 
+/** Reads the records of a file archive: {names, mode, data}. */
+function* readArchive(data) {
+  let offset = 0;
+  while (offset < data.length) {
+    const end = data.indexOf(10, offset);
+    if (end < 0 || end - offset > 8192) throw new Error("bad archive record");
+    const record = JSON.parse(data.subarray(offset, end).toString());
+    const names = checkPath(record.path);
+    if (!Number.isSafeInteger(record.bytes) || record.bytes < 0) {
+      throw new Error("bad archive record");
+    }
+    const start = end + 1;
+    if (start + record.bytes > data.length) throw new Error("short archive");
+    yield {
+      names,
+      mode: record.mode,
+      data: data.subarray(start, start + record.bytes),
+    };
+    offset = start + record.bytes;
+  }
+}
+
 /**
  * Restores a file archive to `parts` under `base`. Each directory on the way
  * must be a real directory or missing. The files go into a new directory,
@@ -239,17 +279,8 @@ function unarchive(data, base, parts) {
   }
   const staging = mkdtempSync(join(parent, ".hd-restore-"));
   try {
-    let offset = 0;
-    while (offset < data.length) {
-      const end = data.indexOf(10, offset);
-      if (end < 0 || end - offset > 8192) throw new Error("bad archive record");
-      const record = JSON.parse(data.subarray(offset, end).toString());
-      const names = checkPath(record.path);
-      if (!Number.isSafeInteger(record.bytes) || record.bytes < 0) {
-        throw new Error("bad archive record");
-      }
-      const start = end + 1;
-      if (start + record.bytes > data.length) throw new Error("short archive");
+    for (const record of readArchive(data)) {
+      const names = record.names;
       let dir = staging;
       for (const name of names.slice(0, -1)) {
         dir = join(dir, name);
@@ -264,11 +295,10 @@ function unarchive(data, base, parts) {
         (record.mode & 0o755) | 0o600,
       );
       try {
-        writeSync(fd, data.subarray(start, start + record.bytes));
+        writeSync(fd, record.data);
       } finally {
         closeSync(fd);
       }
-      offset = start + record.bytes;
     }
     const target = join(parent, parts.at(-1));
     rmSync(target, { recursive: true, force: true });
@@ -279,31 +309,144 @@ function unarchive(data, base, parts) {
   }
 }
 
-async function prepare(repo, home, limit) {
+async function prepare(repo, home, limit, worktreesDir) {
   const head = git(repo, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
     allowFail: true,
   });
   if (!head.ok) return { repo: false };
   const dir = mkdtempSync(join(tmpdir(), "hd-backup-"));
   try {
-    return await prepareIn(dir, repo, home, limit, head.stdout.trim());
+    return await prepareIn(
+      dir,
+      repo,
+      home,
+      limit,
+      worktreesDir,
+      head.stdout.trim(),
+    );
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
 }
 
-async function prepareIn(dir, repo, home, limit, head) {
-  const parts = {};
-  const branch = git(repo, ["symbolic-ref", "-q", "--short", "HEAD"], {
+/** The checked-out branch of the work tree `cwd`, or null if it is detached. */
+function currentBranch(cwd) {
+  const branch = git(cwd, ["symbolic-ref", "-q", "--short", "HEAD"], {
     allowFail: true,
   });
+  return branch.ok ? branch.stdout.trim() : null;
+}
 
+/**
+ * The git worktrees of `repo` that are real directories at
+ * `<worktreesDir>/<id>`, each with a commit: [{id, path, ref, branch, head}].
+ * `ref` names the worktree's HEAD from `repo`. A symlink is never followed:
+ * not as `worktreesDir`, and not as a worktree.
+ */
+function listWorktrees(repo, worktreesDir) {
+  const base = dirname(worktreesDir);
+  if (!isRealDir(base, [basename(worktreesDir)])) return [];
+  const list = git(repo, ["worktree", "list", "--porcelain", "-z"]).stdout;
+  const worktrees = [];
+  for (const line of list.split("\0")) {
+    if (!line.startsWith("worktree ")) continue;
+    const path = line.slice("worktree ".length);
+    const id = basename(path);
+    if (dirname(path) !== worktreesDir || !WORKTREE_ID.test(id)) continue;
+    if (!isRealDir(worktreesDir, [id])) continue;
+    const head = git(path, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
+      allowFail: true,
+    });
+    if (!head.ok) continue;
+    // The worktree's own name in .git/worktrees, which can differ from `id`.
+    const gitDir = git(path, ["rev-parse", "--absolute-git-dir"]).stdout.trim();
+    worktrees.push({
+      id,
+      path,
+      ref: `worktrees/${basename(gitDir)}/HEAD`,
+      branch: currentBranch(path),
+      head: head.stdout.trim(),
+    });
+  }
+  return worktrees.sort((a, b) => (a.id < b.id ? -1 : 1));
+}
+
+/**
+ * Writes the uncommitted changes of the work tree `cwd` to `changesFile`,
+ * and its untracked files that git does not ignore to `untrackedFile`, as
+ * binary diffs. Returns their sizes: -1 over `limit`, and 0 for no file.
+ */
+async function writeWork(cwd, dir, changesFile, untrackedFile, limit, exclude) {
+  const sizes = { changes: 0, untracked: 0 };
+  // A copy of the index, so staged new files count as changes, and the
+  // husk's own index does not change.
+  const index = { GIT_INDEX_FILE: join(dir, "index") };
+  const real = resolvePath(
+    cwd,
+    git(cwd, ["rev-parse", "--git-path", "index"]).stdout.trim(),
+  );
+  try {
+    copyFileSync(real, index.GIT_INDEX_FILE);
+  } catch {
+    git(cwd, ["read-tree", "HEAD"], { env: index });
+  }
+  try {
+    git(cwd, ["add", "-u", "--", "."], { env: index });
+    const tracked = git(cwd, ["write-tree"], { env: index }).stdout.trim();
+    sizes.changes = await gitToFile(
+      cwd,
+      [...DIFF, "HEAD", tracked],
+      changesFile,
+      limit,
+    );
+
+    const untracked = git(cwd, [
+      "ls-files",
+      "-z",
+      "--others",
+      "--exclude-standard",
+      "--",
+      ".",
+      ...exclude,
+    ]).stdout.split("\0");
+    let untrackedBytes = 0;
+    for (const path of untracked.filter(Boolean)) {
+      untrackedBytes += lstatSync(join(cwd, path)).size;
+    }
+    if (untrackedBytes > limit) {
+      sizes.untracked = -1;
+    } else if (untrackedBytes > 0 || untracked.length > 1) {
+      git(cwd, ["add", "-A", "--", ".", ...exclude], { env: index });
+      const all = git(cwd, ["write-tree"], { env: index }).stdout.trim();
+      sizes.untracked = await gitToFile(
+        cwd,
+        [...DIFF, tracked, all],
+        untrackedFile,
+        limit,
+      );
+    }
+  } finally {
+    rmSync(index.GIT_INDEX_FILE, { force: true });
+  }
+  for (const [name, file] of [
+    ["changes", changesFile],
+    ["untracked", untrackedFile],
+  ]) {
+    if (sizes[name] === 0) rmSync(file, { force: true });
+  }
+  return sizes;
+}
+
+async function prepareIn(dir, repo, home, limit, worktreesDir, head) {
+  const parts = {};
+  const worktrees = listWorktrees(repo, worktreesDir);
+
+  const tips = ["HEAD", ...worktrees.map((w) => w.ref), "--branches"];
   const unpushed = git(repo, [
     "rev-list",
     "--count",
-    "HEAD",
-    "--branches",
+    ...tips,
     "--not",
     "--remotes",
   ]);
@@ -313,8 +456,7 @@ async function prepareIn(dir, repo, home, limit, head) {
       "create",
       "-q",
       join(dir, "git"),
-      "HEAD",
-      "--branches",
+      ...tips,
       "--not",
       "--remotes",
     ]);
@@ -322,54 +464,16 @@ async function prepareIn(dir, repo, home, limit, head) {
     parts.git = size > limit ? -1 : size;
   }
 
-  // A copy of the index, so staged new files count as changes, and the
-  // husk's own index does not change.
-  const index = { GIT_INDEX_FILE: join(dir, "index") };
-  const real = resolvePath(
+  const work = await writeWork(
     repo,
-    git(repo, ["rev-parse", "--git-path", "index"]).stdout.trim(),
-  );
-  try {
-    copyFileSync(real, index.GIT_INDEX_FILE);
-  } catch {
-    git(repo, ["read-tree", "HEAD"], { env: index });
-  }
-  git(repo, ["add", "-u", "--", "."], { env: index });
-  const tracked = git(repo, ["write-tree"], { env: index }).stdout.trim();
-  parts.changes = await gitToFile(
-    repo,
-    [...DIFF, "HEAD", tracked],
+    dir,
     join(dir, "changes"),
+    join(dir, "untracked"),
     limit,
+    [`:(exclude)${ORB_BACKUP.join("/")}`],
   );
-
-  const exclude = `:(exclude)${ORB_BACKUP.join("/")}`;
-  const untracked = git(repo, [
-    "ls-files",
-    "-z",
-    "--others",
-    "--exclude-standard",
-    "--",
-    ".",
-    exclude,
-  ]).stdout.split("\0");
-  let untrackedBytes = 0;
-  for (const path of untracked.filter(Boolean)) {
-    untrackedBytes += lstatSync(join(repo, path)).size;
-  }
-  if (untrackedBytes > limit) {
-    parts.untracked = -1;
-  } else if (untrackedBytes > 0 || untracked.length > 1) {
-    git(repo, ["add", "-A", "--", ".", exclude], { env: index });
-    const all = git(repo, ["write-tree"], { env: index }).stdout.trim();
-    parts.untracked = await gitToFile(
-      repo,
-      [...DIFF, tracked, all],
-      join(dir, "untracked"),
-      limit,
-    );
-  }
-  rmSync(index.GIT_INDEX_FILE, { force: true });
+  parts.changes = work.changes;
+  parts.untracked = work.untracked;
 
   if (isRealDir(home, SESSION)) {
     parts.session = archive(
@@ -385,6 +489,44 @@ async function prepareIn(dir, repo, home, limit, head) {
       limit,
     );
   }
+
+  if (worktrees.length > 0) {
+    const meta = Buffer.from(
+      JSON.stringify(
+        worktrees.map(({ id, branch, head }) => ({ id, branch, head })),
+      ),
+    );
+    writeFileSync(join(dir, "worktrees"), meta, { mode: 0o600 });
+    parts.worktrees = meta.length > limit ? -1 : meta.length;
+    // One diff file for each worktree, then one archive for each kind.
+    const changesDir = join(dir, "wt-changes");
+    const untrackedDir = join(dir, "wt-untracked");
+    mkdirSync(changesDir, { mode: 0o700 });
+    mkdirSync(untrackedDir, { mode: 0o700 });
+    let changesOver = false;
+    let untrackedOver = false;
+    for (const worktree of worktrees) {
+      const sizes = await writeWork(
+        worktree.path,
+        dir,
+        join(changesDir, worktree.id),
+        join(untrackedDir, worktree.id),
+        limit,
+        [],
+      );
+      if (sizes.changes === -1) changesOver = true;
+      if (sizes.untracked === -1) untrackedOver = true;
+    }
+    parts["worktree-changes"] = changesOver
+      ? -1
+      : archive(changesDir, join(dir, "worktree-changes"), limit);
+    parts["worktree-untracked"] = untrackedOver
+      ? -1
+      : archive(untrackedDir, join(dir, "worktree-untracked"), limit);
+    rmSync(changesDir, { recursive: true, force: true });
+    rmSync(untrackedDir, { recursive: true, force: true });
+  }
+
   for (const [name, size] of Object.entries(parts)) {
     if (size === 0) {
       delete parts[name];
@@ -393,7 +535,7 @@ async function prepareIn(dir, repo, home, limit, head) {
   }
   return {
     dir,
-    branch: branch.ok ? branch.stdout.trim() : null,
+    branch: currentBranch(repo),
     head,
     parts,
   };
@@ -434,7 +576,75 @@ function parseBackup(data) {
   return { branch: header.branch, head: header.head, parts };
 }
 
-async function restore(repo, home) {
+/**
+ * Reads and checks the worktree parts of a backup: [{id, branch, head,
+ * changes, untracked}], with each diff a Buffer or undefined.
+ */
+function parseWorktrees(parts) {
+  if (!parts.worktrees) {
+    if (parts["worktree-changes"] || parts["worktree-untracked"]) {
+      throw new Error("the backup has worktree diffs and no worktrees");
+    }
+    return [];
+  }
+  const list = JSON.parse(parts.worktrees.toString());
+  if (!Array.isArray(list)) throw new Error("bad worktrees part");
+  const worktrees = new Map();
+  for (const entry of list) {
+    const { id, branch, head } = entry ?? {};
+    if (typeof id !== "string" || !WORKTREE_ID.test(id) || worktrees.has(id)) {
+      throw new Error(`bad worktree ${JSON.stringify(id)}`);
+    }
+    if (typeof head !== "string" || !/^[0-9a-f]{40}$/.test(head)) {
+      throw new Error("bad worktree head commit");
+    }
+    if (
+      branch !== null &&
+      (typeof branch !== "string" || branch.startsWith("-"))
+    ) {
+      throw new Error("bad worktree branch");
+    }
+    worktrees.set(id, { id, branch, head });
+  }
+  for (const kind of ["changes", "untracked"]) {
+    const data = parts[`worktree-${kind}`];
+    if (!data) continue;
+    for (const record of readArchive(data)) {
+      const worktree = worktrees.get(record.names.join("/"));
+      if (record.names.length !== 1 || !worktree || worktree[kind]) {
+        throw new Error(`bad worktree ${kind} record`);
+      }
+      worktree[kind] = record.data;
+    }
+  }
+  return [...worktrees.values()];
+}
+
+/** Makes `worktreesDir` if it is missing. It must not be a symlink. */
+function makeWorktreesDir(worktreesDir) {
+  try {
+    const stat = lstatSync(worktreesDir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`${worktreesDir} is not a directory`);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    mkdirSync(worktreesDir, { mode: 0o755 });
+  }
+}
+
+/** Applies the binary diffs `patches` in the work tree `cwd`. */
+function applyPatches(cwd, dir, patches) {
+  for (const data of patches) {
+    if (!data) continue;
+    const patch = join(dir, "patch");
+    writeFileSync(patch, data);
+    git(cwd, ["apply", "--binary", "--whitespace=nowarn", patch]);
+    rmSync(patch, { force: true });
+  }
+}
+
+async function restore(repo, home, worktreesDir) {
   // The first line of stdin is the clone's Basic auth value, or empty. The
   // token relay does not run yet, so a fetch cannot use the credential
   // helper. As in the clone, the value goes to git in GIT_CONFIG_*
@@ -452,6 +662,7 @@ async function restore(repo, home) {
     GIT_CONFIG_VALUE_1: auth ? `Authorization: Basic ${auth}` : "",
   };
   const { branch, head, parts } = parseBackup(input.subarray(newline + 1));
+  const worktrees = parseWorktrees(parts);
   if (!isRealDir(repo, [".git"])) throw new Error(`${repo} has no git repo`);
   const dir = mkdtempSync(join(tmpdir(), "hd-restore-"));
   try {
@@ -484,10 +695,14 @@ async function restore(repo, home) {
         git(repo, ["update-ref", ref, sha]);
       }
     }
-    const exists = () =>
-      git(repo, ["cat-file", "-e", `${head}^{commit}`], { allowFail: true }).ok;
-    if (!exists()) fetchOrigin();
-    if (!exists()) throw new Error(`commit ${head} is not in the repo`);
+    const exists = (commit) =>
+      git(repo, ["cat-file", "-e", `${commit}^{commit}`], { allowFail: true })
+        .ok;
+    for (const commit of [head, ...worktrees.map((w) => w.head)]) {
+      if (!exists(commit)) fetchOrigin();
+      if (!exists(commit))
+        throw new Error(`commit ${commit} is not in the repo`);
+    }
     if (branch !== null) {
       if (branch.startsWith("-")) throw new Error("bad branch");
       git(repo, ["check-ref-format", "--branch", branch]);
@@ -495,11 +710,39 @@ async function restore(repo, home) {
     } else {
       git(repo, ["checkout", "--quiet", "--force", "--detach", head, "--"]);
     }
-    for (const name of ["changes", "untracked"]) {
-      if (!parts[name]) continue;
-      const patch = join(dir, name);
-      writeFileSync(patch, parts[name]);
-      git(repo, ["apply", "--binary", "--whitespace=nowarn", patch]);
+    applyPatches(repo, dir, [parts.changes, parts.untracked]);
+    if (worktrees.length > 0) makeWorktreesDir(worktreesDir);
+    for (const worktree of worktrees) {
+      // A new path only, so git never writes through a symlink there.
+      const path = join(worktreesDir, worktree.id);
+      try {
+        lstatSync(path);
+        throw new Error(`${path} exists`);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      if (worktree.branch !== null) {
+        git(repo, ["check-ref-format", "--branch", worktree.branch]);
+        git(repo, [
+          "worktree",
+          "add",
+          "--quiet",
+          "-B",
+          worktree.branch,
+          path,
+          worktree.head,
+        ]);
+      } else {
+        git(repo, [
+          "worktree",
+          "add",
+          "--quiet",
+          "--detach",
+          path,
+          worktree.head,
+        ]);
+      }
+      applyPatches(path, dir, [worktree.changes, worktree.untracked]);
     }
     if (parts.session) unarchive(parts.session, home, SESSION);
     if (parts["orb-backup"]) unarchive(parts["orb-backup"], repo, ORB_BACKUP);
@@ -509,16 +752,24 @@ async function restore(repo, home) {
   return { restored: true };
 }
 
-const [command, repo, home, limit] = process.argv.slice(1);
+const args = process.argv.slice(1);
+const [command, repo, home] = args;
+const absolute = (path) => typeof path === "string" && path.startsWith("/");
 try {
   let result;
-  if (command === "prepare" && repo && home && Number(limit) > 0) {
-    result = await prepare(repo, home, Number(limit));
-  } else if (command === "restore" && repo && home) {
-    result = await restore(repo, home);
+  if (
+    command === "prepare" &&
+    repo &&
+    home &&
+    Number(args[3]) > 0 &&
+    absolute(args[4])
+  ) {
+    result = await prepare(repo, home, Number(args[3]), resolvePath(args[4]));
+  } else if (command === "restore" && repo && home && absolute(args[3])) {
+    result = await restore(repo, home, resolvePath(args[3]));
   } else {
     throw new Error(
-      "usage: prepare <repo> <home> <limit> | restore <repo> <home>",
+      "usage: prepare <repo> <home> <limit> <worktrees> | restore <repo> <home> <worktrees>",
     );
   }
   process.stdout.write(`${JSON.stringify(result)}\n`);

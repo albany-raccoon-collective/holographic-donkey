@@ -1474,7 +1474,7 @@ test.if(inGroup("a"))(
   -p AmbientCapabilities='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p CapabilityBoundingSet='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \\
-  -p ReadWritePaths='/workspace/repo /home/husk /tmp' -p PrivateDevices=yes \\
+  -p ReadWritePaths='/workspace/repo -/workspace/worktrees /home/husk /tmp' -p PrivateDevices=yes \\
   -p ReadOnlyPaths='/sys/kernel /sys/devices /sys/module /sys/power /sys/firmware /sys/block /sys/bus /sys/class /sys/dev /sys/fs' \\
   -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \\
   -p WorkingDirectory=/workspace/repo \\
@@ -1878,7 +1878,7 @@ test.if(inGroup("b"))(
   -p AmbientCapabilities='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p CapabilityBoundingSet='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \\
-  -p ReadWritePaths='/workspace/repo /home/husk /tmp' -p PrivateDevices=yes \\
+  -p ReadWritePaths='/workspace/repo -/workspace/worktrees /home/husk /tmp' -p PrivateDevices=yes \\
   -p ReadOnlyPaths='/sys/kernel /sys/devices /sys/module /sys/power /sys/firmware /sys/block /sys/bus /sys/class /sys/dev /sys/fs' \\
   -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \\
   -p WorkingDirectory=/workspace/repo \\

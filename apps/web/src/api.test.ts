@@ -412,15 +412,22 @@ describe("fake API with no GitHub App", () => {
 describe("web UI source", () => {
   test("never stores tokens, reads cookies, or renders raw HTML", async () => {
     const forbidden =
-      /localStorage|sessionStorage|document\.cookie|dangerouslySetInnerHTML|innerHTML|srcDoc/;
+      /sessionStorage|document\.cookie|dangerouslySetInnerHTML|innerHTML|srcDoc/;
+    // Only the UI preferences helper may use localStorage (#609).
+    const prefsOnly = /localStorage/;
     const glob = new Bun.Glob("**/*.{ts,tsx}");
     const offenders: string[] = [];
+    let prefsUsesStorage = false;
     for await (const file of glob.scan(import.meta.dir)) {
       if (file.endsWith(".test.ts")) continue;
       const text = await Bun.file(`${import.meta.dir}/${file}`).text();
-      if (forbidden.test(text)) offenders.push(file);
+      if (file === "prefs.ts") prefsUsesStorage = prefsOnly.test(text);
+      if (forbidden.test(text) || (file !== "prefs.ts" && prefsOnly.test(text)))
+        offenders.push(file);
     }
     expect(offenders).toEqual([]);
+    // The glob found the helper, so the exception is not for a missing file.
+    expect(prefsUsesStorage).toBe(true);
   });
 
   test("builds pages with no inline scripts or styles", async () => {

@@ -193,7 +193,8 @@ export class HostHub {
    * Picks a connected host with room for `need`, and reserves the room.
    * `prefer` gets the husk if it has room, such as the host with a backup.
    * With `only`, no other host gets it. `huskId` names the reservation for
-   * `unplace`, and holds it until `release`.
+   * `unplace` and `hold`. The next capacity report drops it, unless `hold`
+   * holds it.
    */
   place(
     need: Need,
@@ -218,7 +219,9 @@ export class HostHub {
       if (current) this.reserved.set(hostId, reserve(current, need));
       if (current && huskId) {
         const husks = this.reservedFor.get(hostId) ?? new Map();
-        husks.set(huskId, { need, held: true });
+        // Not held yet: if the caller fails before `hold`, the next report
+        // frees the room.
+        husks.set(huskId, { need, held: false });
         this.reservedFor.set(hostId, husks);
       }
     }

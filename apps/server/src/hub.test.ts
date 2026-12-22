@@ -483,7 +483,12 @@ test("a held reservation stays after a capacity report until release and the nex
     await until(() => reportsHandled > count);
   };
   const need = { size: { cpus: 4, memoryMiB: 8192, diskGiB: 50 }, gpus: 0 };
+  // place alone does not hold: the next report frees the room.
+  expect(hub.place(need, undefined, false, "husk-x")).toBe("host-1");
+  expect(hub.place(need)).toBeUndefined();
+  await report();
   expect(hub.place(need, undefined, false, "husk-a")).toBe("host-1");
+  hub.hold("host-1", "husk-a", need);
   // The spawn of husk-a runs. A report that does not show it yet does not
   // free its room.
   await report();
@@ -495,11 +500,12 @@ test("a held reservation stays after a capacity report until release and the nex
   expect(hub.place(need)).toBeUndefined();
   await report();
   expect(hub.place(need, undefined, false, "husk-b")).toBe("host-1");
-  // A reservation without a hold, such as one without a name, goes at the
-  // next report; unplace of a held one after a report still gives it back.
+  // unplace of a held reservation after a report still gives it back.
   hub.unplace("host-1", "husk-b");
   expect(hub.place(need, undefined, false, "husk-c")).toBe("host-1");
+  hub.hold("host-1", "husk-c", need);
   await report();
+  expect(hub.place(need)).toBeUndefined();
   hub.unplace("host-1", "husk-c");
   expect(hub.place(need)).toBe("host-1");
   await report();

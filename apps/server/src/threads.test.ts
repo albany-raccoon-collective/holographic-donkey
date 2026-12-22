@@ -2061,6 +2061,67 @@ describe("GitHub tokens", () => {
     expect(hub.place(all)).toBe("host-1");
   });
 
+  test("a failure between place and hold holds no room after the next capacity report (#601)", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+      runner: { autoComplete: false },
+    });
+    await readyTemplate(h, projectId, "host-1");
+    const hub = h.app.services.hub;
+    await until(() => hub.capacity("host-1") !== undefined);
+    const free = hub.capacity("host-1");
+    if (!free) throw new Error("no capacity");
+    const all = {
+      size: {
+        cpus: free.cpus.free,
+        memoryMiB: free.memoryMiB.free,
+        diskGiB: free.diskGiB.free,
+      },
+      gpus: 0,
+    };
+    // The INSERT of the new husk, after `place`, fails one time.
+    const db = h.app.services.db;
+    const query = db.query;
+    let thrown = false;
+    db.query = (async (text: string, params?: unknown[]) => {
+      if (text.includes("INSERT INTO husks")) {
+        db.query = query;
+        thrown = true;
+        throw new Error("test: insert failed");
+      }
+      return query(text, params);
+    }) as typeof query;
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "Clone it",
+    });
+    await until(() =>
+      h.lines.some((line) => line.includes("thread pump failed")),
+    );
+    expect(thrown).toBe(true);
+    // place reserved the room, and nothing holds it.
+    expect(hub.place(all)).toBeUndefined();
+    // Cancel the queued turn, so no retry places the husk again.
+    const cancelled = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+    );
+    expect(cancelled.status).toBe(202);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "cancelled",
+    );
+    expect(host.agent.runningJobIds).toHaveLength(0);
+    const before = hub.capacity("host-1");
+    await host.connect();
+    await until(() => {
+      const now = hub.capacity("host-1");
+      return now !== undefined && now !== before;
+    });
+    expect(hub.place(all)).toBe("host-1");
+  });
+
   test("a creating husk gets no read token after its spawn times out", async () => {
     await h.close();
     h = await startServer({ jobTimeoutMs: 500 });

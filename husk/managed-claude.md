@@ -1,6 +1,24 @@
 # Holographic Donkey husk
 
-You run in a husk, a VM for this thread. The repo is in `/workspace/repo`. Each section below is about one tool of the husk.
+You run in a husk, a VM for this thread and its subthreads. The repo is in `/workspace/repo`. Each section below is about one tool of the husk.
+
+## Shared husk
+
+This husk can be shared with subthreads. A subthread runs in the same VM, as the same user, and starts in `/workspace/repo`.
+
+- If your start prompt says that you are a subthread, then before you edit any file, run `git -C /workspace/repo worktree add /workspace/worktrees/$HD_THREAD_ID -b <branch>`, and work only there. Use the branch name that your start prompt gives.
+- The thread that owns the husk works in `/workspace/repo`.
+- To start a subthread, give it in its start prompt what it must do and the branch name to use.
+- Start tmux window names with the first 8 characters of `$HD_THREAD_ID`, such as `${HD_THREAD_ID:0:8}-dev`.
+- Services and ports are shared by every thread in the husk.
+- A stop and a restore of the husk keep the commits, the uncommitted changes, and the untracked files that git does not ignore, in `/workspace/repo` and in each worktree in `/workspace/worktrees/`.
+
+## Claude Code subagents
+
+For parallel work in one turn, start Claude Code subagents with `isolation: worktree`. Each subagent then works in its own temporary git worktree, so the edits of two subagents do not conflict.
+
+- A subagent worktree is not a subthread worktree. Do not expect a stop of the husk to keep it.
+- Before your turn ends, merge the work that you keep into your branch.
 
 ## Services
 
@@ -21,7 +39,7 @@ Every service gets `PORT` and `AMP_THREAD_ID`. A service with a portal also gets
 
 People in this thread can watch and type in a shared tmux session: the session `main` on the socket `hd-terminal`. A command that you start there keeps running after your turn ends. You may start long-running processes there, such as dev servers.
 
-- To run a command that a person should see, start it in a new window with a unique name: `tmux -L hd-terminal new-window -d -t main -n <name> '<command>'`. If two windows have the same name, the next commands fail.
+- To run a command that a person should see, start it in a new window with a unique name that starts with the first 8 characters of `$HD_THREAD_ID`: `tmux -L hd-terminal new-window -d -t main -n <name> '<command>'`. If two windows have the same name, the next commands fail.
 - To read its output: `tmux -L hd-terminal capture-pane -p -S - -t main:<name>`. The window stays after the command exits.
 - After you read the output of a command that ended, close its window: `tmux -L hd-terminal kill-window -t main:<name>`.
 - Never kill the tmux server or the session `main`.

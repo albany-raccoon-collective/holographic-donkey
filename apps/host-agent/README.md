@@ -40,13 +40,18 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 - The backup is one file per husk in `<state dir>/backups/`, mode 0600, named from a SHA-256 of the husk ID.
   Each stop replaces it.
   `husk/backup.mjs` collects the parts in the husk as `husk`: a `git bundle` of the commits that no remote branch has (`HEAD --branches --not --remotes`), the checked-out branch and commit, a binary diff of the uncommitted changes (staged and not staged), a binary diff of the untracked files that git does not ignore, the regular files in `/home/husk/.claude/projects/-workspace-repo/`, and the regular files in `.amp/in/orb-backup/`.
+  It also backs up each git worktree of the repo at `/workspace/worktrees/<id>`, where a subthread works (#614): its branch and commit in the part `worktrees`, its uncommitted changes in `worktree-changes`, and its untracked files in `worktree-untracked`.
+  The bundle also has the HEAD of each worktree (`worktrees/<name>/HEAD`), so a detached worktree keeps its commits.
+  A backup from a husk without worktrees has none of these parts, so it has the same form as a backup from an older host agent, and a newer host agent restores both.
   The host agent reads each part as `husk`, and stops at one byte over the size that the husk gave.
 - The limit is `HD_BACKUP_LIMIT_MIB` MiB (default 100), which `run` passes as `backupLimitBytes`.
+  It is one limit for the whole husk: the repo and every worktree.
   `run` does not start if the value is not a whole number from 1 to 1024.
   The upper bound is 1024 because `husk/backup.mjs` refuses a restore input over 1 GiB, and the host agent and the husk both read the whole file into memory.
   `hd-setup install --backup-limit-mib <n>` sets the value; see [deploy/README.md](../../deploy/README.md#backup-size-limit).
 - Each kept backup uses host disk up to the limit.
   Over the limit, the host agent drops `untracked`, then `orb-backup`, and lists them in `dropped`.
+  `untracked` in `dropped` means the untracked files of the repo and of every worktree.
   It never drops the git parts or the session; if they alone are over the limit, the stop fails and the VM keeps running with its full memory.
   The control plane tries the stop again at each pass of its sweeper.
   To fix it, raise the limit.
@@ -56,6 +61,7 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
   With no backup file, it reports `restored: false`.
   If the restore step fails, the spawn fails with `restore-failed`, and the host agent keeps the backup file, so the control plane can try again with a new husk.
   Other spawn failures, such as a failed clone, keep their own codes.
+  The restore adds each worktree with `git worktree add` at `/workspace/worktrees/<id>`, then applies its diffs there.
 - `delete` removes the husk's backup unless `keepBackup` is true.
   Without `keepBackup`, it succeeds also for a husk that does not exist, and removes the backup.
   With `keepBackup`, such a husk fails with `husk-not-found`.
@@ -74,6 +80,9 @@ A symlink in the repo goes into the diff only as a link, and git does not read t
 At restore, git refuses to apply a diff through a symlink or out of the repo.
 The session and `orb-backup` files go into a new directory, which then replaces the target.
 The script refuses a bad path, such as one with `..`, and a directory on the way that is a symlink.
+The script backs up a worktree only if `/workspace/worktrees` and the worktree's directory are real directories, and git records the worktree at that path.
+A symlink there to a worktree, or to a directory outside, is not followed.
+At restore, the script refuses a `/workspace/worktrees` that is a symlink, and a worktree path that exists, so `git worktree add` never writes through a symlink.
 
 Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
 

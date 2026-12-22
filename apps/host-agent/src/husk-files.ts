@@ -27,6 +27,8 @@ import { type HuskDriver, outputError } from "./driver.ts";
 export const HUSK_FILES_DIR = "/opt/holographic-donkey";
 /** Where the project's repo is cloned. The agent runner works there. */
 export const REPO_DIR = "/workspace/repo";
+/** Where a subthread makes its git worktree, as `<WORKTREES_DIR>/<thread id>`. */
+export const WORKTREES_DIR = "/workspace/worktrees";
 
 export const HUSK_FILES = {
   relayBridge: `${HUSK_FILES_DIR}/relay-bridge.mjs`,

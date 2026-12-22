@@ -73,6 +73,8 @@ function makeRunner(options: Partial<AgentRunnerOptions> = {}): AgentRunner {
       ...baseEnv,
       FAKE_CLAUDE_LOG: join(dir, "claude.jsonl"),
       FAKE_CLAUDE_STATE_DIR: stateDir,
+      // Must not reach Claude Code: each turn's own thread ID replaces it.
+      HD_THREAD_ID: "thread-from-runner",
       ANTHROPIC_API_KEY: "must-not-reach-claude",
       CLAUDE_CODE_OAUTH_TOKEN: "must-not-reach-claude",
       ANTHROPIC_AUTH_TOKEN: "must-not-reach-claude",
@@ -129,10 +131,11 @@ const start = (
   resumeSessionId: string | null = null,
   model: ModelChoice | null = null,
   ghToken: string | null = null,
+  threadId = "thread-1",
 ) =>
   ({
     type: "turn.start",
-    threadId: "thread-1",
+    threadId,
     turnId,
     senderUserId: "user-a",
     text,
@@ -420,6 +423,18 @@ test("a turn's ghToken reaches only that turn's Claude Code as GH_TOKEN, and nev
   for (const file of walk(join(dir, "state"))) {
     expect(readFileSync(file, "utf8")).not.toContain(token);
   }
+});
+
+test("each turn's Claude Code gets its own thread ID as HD_THREAD_ID, not the runner's or an earlier turn's", async () => {
+  const conn = connectTo(makeRunner());
+  const turn = async (turnId: string, threadId: string) => {
+    conn.send(start(turnId, "hello", null, null, null, threadId));
+    await until(() => conn.ended(turnId).length === 1);
+    return (claudeRuns().at(-1) as ClaudeRun).vars.HD_THREAD_ID;
+  };
+  expect(await turn("turn-tid-1", "thread-a")).toBe("thread-a");
+  expect(await turn("turn-tid-2", "thread-b")).toBe("thread-b");
+  expect(await turn("turn-tid-3", "thread-a")).toBe("thread-a");
 });
 
 test("a turn's ghToken wins over a GH_TOKEN in envFile; without one, the file's value stays", async () => {

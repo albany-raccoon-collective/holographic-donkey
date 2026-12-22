@@ -75,6 +75,8 @@ function makeRunner(options: Partial<AgentRunnerOptions> = {}): AgentRunner {
       FAKE_CLAUDE_STATE_DIR: stateDir,
       // Must not reach Claude Code: each turn's own thread ID replaces it.
       HD_THREAD_ID: "thread-from-runner",
+      // Must not reach Claude Code: each turn's own ID replaces it.
+      HD_TURN_ID: "turn-from-runner",
       ANTHROPIC_API_KEY: "must-not-reach-claude",
       CLAUDE_CODE_OAUTH_TOKEN: "must-not-reach-claude",
       ANTHROPIC_AUTH_TOKEN: "must-not-reach-claude",
@@ -308,7 +310,7 @@ test("each turn runs claude with its own effort after extraArgs, also when resum
   }
 });
 
-test("runner.hello gets runner.accepts with effort, once and before the next line is handled", () => {
+test("runner.hello gets runner.accepts with effort and turnIdEnv, once and before the next line is handled", () => {
   const runner = makeRunner();
   const lines = new LineDecoder();
   const sent: AgentRunnerOutputLine[] = [];
@@ -325,7 +327,7 @@ test("runner.hello gets runner.accepts with effort, once and before the next lin
     ]),
   );
   expect(sent.slice(0, 2)).toEqual([
-    { type: "runner.accepts", turnStartFields: ["effort"] },
+    { type: "runner.accepts", turnStartFields: ["effort", "turnIdEnv"] },
     {
       type: "turn.started",
       turnId: "turn-hello",
@@ -435,6 +437,22 @@ test("each turn's Claude Code gets its own thread ID as HD_THREAD_ID, not the ru
   expect(await turn("turn-tid-1", "thread-a")).toBe("thread-a");
   expect(await turn("turn-tid-2", "thread-b")).toBe("thread-b");
   expect(await turn("turn-tid-3", "thread-a")).toBe("thread-a");
+});
+
+test("each turn's Claude Code gets its own turn ID as HD_TURN_ID, with or without turnIdEnv", async () => {
+  const conn = connectTo(makeRunner());
+  const turn = async (message: ReturnType<typeof start>) => {
+    conn.send(message);
+    await until(() => conn.ended(message.turnId).length === 1);
+    return (claudeRuns().at(-1) as ClaudeRun).vars.HD_TURN_ID;
+  };
+  const first = {
+    ...start("turn-env-a", "hello", null, null, null, "thread-a"),
+    turnIdEnv: true as const,
+  };
+  const second = start("turn-env-b", "hello", null, null, null, "thread-b");
+  expect(await turn(first)).toBe("turn-env-a");
+  expect(await turn(second)).toBe("turn-env-b");
 });
 
 test("a turn's ghToken wins over a GH_TOKEN in envFile; without one, the file's value stays", async () => {

@@ -76,7 +76,11 @@ const CREDENTIAL_ENV = [
 
 // The optional `turn.start` fields that `launch()` uses, which the runner
 // reports in `runner.accepts` (#336). Add a field here only with its code.
-const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = ["effort"];
+// `turnIdEnv` needs no code: the runner sets `HD_TURN_ID` for every turn.
+const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = [
+  "effort",
+  "turnIdEnv",
+];
 
 // Environment variables that the runner removes, because the turn sets them
 // with a flag. `CLAUDE_CODE_EFFORT_LEVEL` wins over `--effort` in Claude Code.
@@ -497,6 +501,11 @@ export class AgentRunner {
       // make its worktree at /workspace/worktrees/<thread-id>. It is not a
       // secret, and it replaces any value in the runner's own environment.
       HD_THREAD_ID: start.threadId,
+      // The turn's own ID (#619), so that `apiKeyHelper` and the other
+      // helpers can name their turn in the relay header `x-hd-turn-id`
+      // (#616). The runner sets it for every turn, also when `turn.start`
+      // has no `turnIdEnv`, and it replaces any value in its own environment.
+      HD_TURN_ID: start.turnId,
     };
     for (const name of [...CREDENTIAL_ENV, ...TURN_FLAG_ENV]) delete env[name];
 

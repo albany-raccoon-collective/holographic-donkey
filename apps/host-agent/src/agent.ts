@@ -53,6 +53,7 @@ import {
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
+  setGitIdentity,
   writeEnvFile,
   writeHuskIdentity,
 } from "./husk-files.ts";
@@ -741,6 +742,11 @@ export class HostAgent {
         );
       }
       await cloneRepo(this.driver, huskId, job.project, answer.token);
+      // The commit author is the identity that the husk pushes as (#650).
+      if (answer.kind !== "github") {
+        throw new Error(`the answer for ${job.project.repo} has no identity`);
+      }
+      await setGitIdentity(this.driver, huskId, answer.identity.login);
       if (job.restoreFrom) {
         // Only this step fails with restore-failed, so the control plane
         // can retry the restore (#132). The backup file stays.

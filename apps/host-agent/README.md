@@ -20,6 +20,15 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 `run` refuses a URL that is not `wss://`, and never logs the token.
 `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice.
 
+## Git author
+
+- In a `spawn`, after the clone, the host agent sets the husk user's global git `user.name` and `user.email` (#650).
+  `user.name` is the `identity.login` of the `github` `read` token answer, the account that the husk pushes as.
+  `user.email` is `<login>@users.noreply.github.com`, so no real email address goes into a husk.
+  The values go to `git config --global` as arguments, without a shell.
+  If the step fails, the spawn fails with the git error.
+  The config stays as it was at the spawn, and husks that exist now get it at their next spawn.
+
 ## Stop, backup, restore, and resume
 
 - `pause`: first, the host agent gives the guest's file cache back to the host (#156).

@@ -886,21 +886,24 @@ test("#629: at the limit of a host, its oldest ended entry goes first, and other
 test("#629: at the limit of a host whose entries all run, a new call runs without a kept answer", async () => {
   const { bob, b } = await fixture();
   const { turnId, huskId } = await runningTurn(bob, b);
-  let runs = 0;
+  /** How many times each request ran, by its JSON-RPC id. */
+  const runs = new Map<unknown, number>();
   const blocked: (() => void)[] = [];
   const { calls } = testCalls(async (_caller, message) => {
-    const run = ++runs;
-    if (run <= 2) {
+    const id = "id" in message ? message.id : 0;
+    const n = (runs.get(id) ?? 0) + 1;
+    runs.set(id, n);
+    if (id !== "r3") {
       await new Promise<void>((resolve) => blocked.push(resolve));
     }
-    return okAnswer(message, `run ${run}`);
+    return okAnswer(message, `${id} run ${n}`);
   }, 2);
   const frame = (requestId: string): HuskMcp => ({
     type: "husk.mcp",
     requestId,
     huskId,
     turnId,
-    message: { jsonrpc: "2.0", id: 7, method: "tools/call" },
+    message: { jsonrpc: "2.0", id: requestId, method: "tools/call" },
   });
   const textOf = async (answer: Promise<HuskMcpResult["response"]>) =>
     answerOf(await answer).result.content[0].text as string;
@@ -909,16 +912,22 @@ test("#629: at the limit of a host whose entries all run, a new call runs withou
   const r2 = calls.answer("host-1", frame("r2"));
   await until(() => blocked.length === 2);
   // Both entries run: r3 runs, and is not kept.
-  expect(await textOf(calls.answer("host-1", frame("r3")))).toBe("run 3");
+  expect(await textOf(calls.answer("host-1", frame("r3")))).toBe("r3 run 1");
   expect(calls.keptCount).toBe(2);
-  expect(await textOf(calls.answer("host-1", frame("r3")))).toBe("run 4");
+  expect(await textOf(calls.answer("host-1", frame("r3")))).toBe("r3 run 2");
   // The running entries stay, and their resends wait for them.
   const again = calls.answer("host-1", frame("r1"));
   for (const resolve of blocked) resolve();
-  expect(await textOf(r1)).toBe("run 1");
-  expect(await textOf(again)).toBe("run 1");
-  expect(await textOf(r2)).toBe("run 2");
-  expect(runs).toBe(4);
+  expect(await textOf(r1)).toBe("r1 run 1");
+  expect(await textOf(again)).toBe("r1 run 1");
+  expect(await textOf(r2)).toBe("r2 run 1");
+  expect(runs).toEqual(
+    new Map<unknown, number>([
+      ["r1", 1],
+      ["r2", 1],
+      ["r3", 2],
+    ]),
+  );
 });
 
 /**

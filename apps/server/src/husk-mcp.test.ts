@@ -267,6 +267,35 @@ test("a husk with no running turn gets no-active-turn for every message, also in
   expect(await auditRows()).toEqual([]);
 });
 
+test("a husk marked deleted gets no-active-turn, also while its turn still runs", async () => {
+  const { bob, b, tool } = await fixture();
+  const { turnId, huskId } = await runningTurn(bob, b);
+  expect((await tool(huskId, "list_projects")).projects).toBeDefined();
+  await h.db.query("UPDATE husks SET state = 'deleted' WHERE id = $1", [
+    huskId,
+  ]);
+  expect((await turnRow(turnId))?.status).toBe("running");
+  expect(await tool(huskId, "list_projects")).toEqual(NO_TURN);
+});
+
+test("a message that the SDK refuses before dispatch gets a JSON-RPC error with the request's id", async () => {
+  const { bob, b, host } = await fixture();
+  const { huskId } = await runningTurn(bob, b);
+  // A 2026-07-28 envelope with no client capabilities.
+  const response = await host.agent.callMcp(huskId, {
+    jsonrpc: "2.0",
+    id: "bad-envelope",
+    method: "tools/list",
+    params: {
+      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+    },
+  });
+  const answer = answerOf(response);
+  expect(answer.id).toBe("bad-envelope");
+  expect(answer.error.code).toBe(-32602);
+  expect(answer.error.message).toContain("clientCapabilities");
+});
+
 test("during a turn, initialize, tools/list, and calls work in the 2025 and 2026-07-28 eras, and a notification is accepted", async () => {
   const { bob, b, host, rpc } = await fixture();
   const { huskId } = await runningTurn(bob, b);
@@ -314,13 +343,13 @@ test("during a turn, initialize, tools/list, and calls work in the 2025 and 2026
   expect(called.result.structuredContent).toEqual({
     projects: api.body.projects,
   });
-  // Text only (U6).
+  // Text only (#367 U6).
   expect(called.result.content.map((c: { type: string }) => c.type)).toEqual([
     "text",
   ]);
 });
 
-test("D2 D: a husk call reads, sends to, cancels, and archives a thread the sender reaches in another owner's project, and is refused where the web UI refuses", async () => {
+test("#367 D2 D: a husk call reads, sends to, cancels, and archives a thread the sender reaches in another owner's project, and is refused where the web UI refuses", async () => {
   const { bob, p, t, a, b, rpc, tool } = await fixture();
   // bob's turn runs in bob's own thread B, in bob's project.
   const { huskId } = await runningTurn(bob, b);
@@ -386,7 +415,7 @@ test("D2 D: a husk call reads, sends to, cancels, and archives a thread the send
   expect(start.error.code).toBe(web.body.error.code);
 });
 
-test("D5 A and U3: a start and a send from a husk mark their source and parent, the harness text has one header line, and a retry makes nothing new", async () => {
+test("#367 D5 A and #367 U3: a start and a send from a husk mark their source and parent, the harness text has one header line, and a retry makes nothing new", async () => {
   const { alice, p, s, a, starts, rpc, tool } = await fixture();
   // alice's turn runs in S, so a husk call can start threads in P.
   const caller = await runningTurn(alice, s);
@@ -503,7 +532,7 @@ test("D5 A and U3: a start and a send from a husk mark their source and parent, 
   expect(unknown.result.structuredContent.error.code).toBe("not-found");
 });
 
-test("U4: a send with no model or effort uses the sender's defaults", async () => {
+test("#367 U4: a send with no model or effort uses the sender's defaults", async () => {
   const { bob, s, b, tool } = await fixture();
   await bob.client.req("PUT", "/api/me/default-model", {
     defaultModel: "haiku",
@@ -568,7 +597,7 @@ test("a result stays under the cap of callTool", async () => {
   expect(result.structuredContent.events[0].cut).toBe(true);
 });
 
-test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the text blocks of a result (U6)", async () => {
+test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the text blocks of a result (#367 U6)", async () => {
   const { bob, b } = await fixture();
   const { turnId, huskId } = await runningTurn(bob, b);
   const callers: unknown[] = [];

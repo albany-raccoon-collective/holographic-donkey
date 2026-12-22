@@ -315,14 +315,15 @@ An unexpected failure gets `internal`.
 **Husk calls** (#370). The agent in a husk calls the same tools through its token relay, not over the network.
 The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and the server answers with one `husk.mcp.result` for the same `requestId` (packages/protocol, #368).
 
-- The server runs each message with the same JSON-RPC handler and tools as `/mcp`, in both eras, as the sender of the husk's running turn, with scope `send` (D2 D, U2). The tools then allow what that user can do in the web UI, in every project, also projects of other owners. A start still needs the project owner, as `POST /api/threads` does.
+- The server runs each message with the same JSON-RPC handler and tools as `/mcp`, in both eras, as the sender of the husk's running turn, with scope `send` (#367 D2 D, #367 U2). The tools then allow what that user can do in the web UI, in every project, also projects of other owners. A start still needs the project owner, as `POST /api/threads` does.
 - `no-active-turn`: the husk has no running turn, or is not on the calling host. This is for every message, also `initialize`, `tools/list`, and notifications.
 - The server checks the turn when the message comes. A call that runs when its turn ends still finishes. The next call gets `no-active-turn`.
 - A tool error, and a JSON-RPC error, is in the answer, not a relay error. `unavailable` says only that the call did not run.
 - A notification gets `accepted: true`.
-- The answer to `tools/call` has text content only (U6), and the result cap above.
-- A message that a husk call sends has the source `{ kind: "agent", threadId, turnId }`, and a thread that a husk call starts has the calling thread as `parentThreadId` (D5 A).
-- The text that the harness gets for an agent message starts with one header line: `[Message from the agent of thread <id> (title "<title>"). To reply, call the send_message tool with threadId <id>.]`. The title is the source thread's title at the start of the turn, in JSON quotes, with control characters and line breaks as spaces. The stored message text, which `Turn.text` shows, has no header. A message from a person has no header.
+- The answer to `tools/call` has text content only (#367 U6), and the result cap above.
+- A message that a husk call sends has the source `{ kind: "agent", threadId, turnId }`, and a thread that a husk call starts has the calling thread as `parentThreadId` (#367 D5 A).
+- The text that the harness gets for an agent message starts with one header line: `[Message from the agent of thread <id> (title "<title>"). To reply, call the send_message tool with threadId <id>.]`. The title is the source thread's title when the server sends `turn.start`, in JSON quotes, with control characters and line breaks as spaces. The server reads the title again each time it sends `turn.start` for the turn, such as after a reconnect. The stored message text, which `Turn.text` shows, has no header. A message from a person has no header.
+- The header line gives the source thread's title to the agent of the target thread, so members of the target thread who cannot open the source thread can learn the title through that agent (#367 D5 A).
 - The husk listener has no `/mcp`. Husks reach the tools only through the relay.
 
 **OAuth.** The server has no OAuth.

@@ -241,7 +241,7 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
  */
 export type MessageSource = "person" | "github" | "agent";
 
-/** The thread and turn of a husk call that sends a message (#370, D5 A). */
+/** The thread and turn of a husk call that sends a message (#370, #367 D5 A). */
 export interface MessageFrom {
   threadId: string;
   turnId: string;
@@ -268,10 +268,11 @@ const turnSource = (row: Row): TurnSource =>
       : "person";
 
 /**
- * The text that the harness gets for a message (#370, D5 A). An agent
+ * The text that the harness gets for a message (#370, #367 D5 A). An agent
  * message starts with one header line that names the source thread and how
  * to reply. The stored message has no header. The title is the source
- * thread's title now, on one line.
+ * thread's title when the server sends `turn.start`, on one line. The
+ * server reads it again each time it sends `turn.start` for the turn.
  */
 export function harnessText(
   text: string,

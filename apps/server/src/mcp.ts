@@ -98,19 +98,10 @@ async function rpcAnswer(
       continue;
     }
     const parsed = JsonRpcResponseSchema.safeParse(value);
+    // A rejection before dispatch, such as a bad envelope, also has the
+    // request's id: the SDK sends id null only for a body that is not one
+    // JSON-RPC message, and rpcRequest always sends one.
     if (parsed.success && parsed.data.id === id) return parsed.data;
-    // A rejection before dispatch, such as a bad envelope, can have id null.
-    const rejected = JsonRpcResponseSchema.safeParse({
-      ...(value as object),
-      id,
-    });
-    if (
-      rejected.success &&
-      "error" in rejected.data &&
-      (value as { id?: unknown }).id == null
-    ) {
-      return rejected.data;
-    }
   }
   return undefined;
 }

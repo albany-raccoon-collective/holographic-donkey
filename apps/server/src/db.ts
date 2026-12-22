@@ -781,7 +781,7 @@ const MIGRATIONS: string[] = [
   ALTER TABLE github_poll_prs ADD COLUMN author_association text;
   ALTER TABLE github_poll_prs ADD COLUMN head_repo text;
   `,
-  // Husk calls (#370, D5 A). A message that a husk call sends has
+  // Husk calls (#370, #367 D5 A). A message that a husk call sends has
   // source 'agent', and the thread and turn of the call. A thread that a
   // husk call starts has the calling thread as its parent, for cleanup and
   // display only. Threads are soft-deleted, so the parent stays.

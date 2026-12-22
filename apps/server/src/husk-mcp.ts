@@ -11,7 +11,7 @@ import type { McpCaller } from "./mcp-tools.ts";
 // MCP calls from a husk (#370). The host agent sends each JSON-RPC message
 // of `hd-mcp` in the husk as `husk.mcp`, with the husk's ID. The control
 // plane runs it with the tools and the JSON-RPC handler of `/mcp`, as the
-// sender of the husk's running turn, with scope `send` (D2 D, U2). The tools
+// sender of the husk's running turn, with scope `send` (#367 D2 D, #367 U2). The tools
 // check the sender's rights, as for the web UI. A husk with no running turn
 // gets `no-active-turn` for every message, also `initialize`.
 
@@ -73,7 +73,7 @@ export class HuskMcpCalls {
 }
 
 /**
- * The answer with only the text blocks of a tool result (U6): Claude Code
+ * The answer with only the text blocks of a tool result (#367 U6): Claude Code
  * writes a result with an image to a file in the husk. The tools return
  * text only, so this changes nothing today.
  */

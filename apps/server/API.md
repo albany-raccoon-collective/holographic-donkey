@@ -53,10 +53,11 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived` |
 | 413 | `result-too-large`, for an MCP tool result only |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
+| 429 | `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, `hop-limit`, `husk-call-rate`, `sender-call-rate` |
 | 500 | `internal` |
 | 502 | `backup-delete-failed` |
 
@@ -100,7 +101,7 @@ type Thread = {
   parentThreadId: string | null; // the thread whose agent started this thread in a husk call (#370); null for a thread that a person started. For display and cleanup only: nothing goes from a parent to its children.
   depth: number; // the distance to the farthest ancestor (#371): 0 for a thread that a person started, else the parent's depth plus 1 when a husk call starts it. Depth has no cap.
   husk: {
-    state: "pending" | "creating" | "running" | "paused" | "stopped" | "deleted" | "failed";
+    state: "creating" | "running" | "paused" | "stopped" | "deleted" | "failed";
     lastUsedAt: string; // the later of the last agent work and the last interaction
     stopsAt: string | null; // when a paused husk stops, if nobody uses it first
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
@@ -159,7 +160,7 @@ The invite link in the web UI is `<WEB_ORIGIN>/invite/<token>`.
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/me/second-factors` | | `{ totp: boolean, passkeys: Passkey[], recoveryCodesLeft }` | `Passkey` is `{ id, name, createdAt, lastUsedAt }`. Stage `enroll` or `active`. |
+| `GET /api/me/second-factors` | | `{ totp: boolean, passkeys: Passkey[], recoveryCodesLeft }` | `Passkey` is `{ id, name, createdAt, lastUsedAt }`. `lastUsedAt` is null until the passkey is used. Stage `enroll` or `active`. |
 | `POST /api/me/totp/setup` | `{}` | `{ secret, otpauthUrl }` | **(reauth)** Starts TOTP setup. Show `otpauthUrl` as a QR code. The secret is not saved until confirm. |
 | `POST /api/me/totp/confirm` | `{ code }` | `{ recoveryCodes?: string[], stage, csrfToken }` | **(reauth)** Saves TOTP. If it is the account's first second factor, the response has 10 recovery codes, the stage becomes `active`, and the session ID changes. Show the codes one time; the server keeps only hashes. |
 | `DELETE /api/me/totp` | | 204 | **(reauth)** 409 `last-second-factor` if nothing else remains. |
@@ -385,7 +386,7 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
 | `GET /api/projects` | | `{ projects: Project[] }` | |
-| `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | 201 `{ project }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }` (`{ cpus: 4, memoryMiB: 8192, diskGiB: 30 }` with `nestedIncus`), `creator`, `false`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
+| `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | 201 `{ project, branchRules }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }` (`{ cpus: 4, memoryMiB: 8192, diskGiB: 30 }` with `nestedIncus`), `creator`, `false`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
 | `GET /api/projects/:id/branch-rules` | | `{ branchRules }` | Owner only. `branchRules` is `{ status: "read", forcePushBlocked, deletionBlocked, forcePushBypass, deletionBypass, fullCheck }`, or `{ status: "unknown" }` when the server cannot read the base branch's GitHub rules (#43). `*Blocked` is true only if GitHub blocks the action for everyone. `*Bypass` lists the rules that block the action but that some actors can bypass: `"ruleset"` (a bypass list) or `"classic"` (classic protection without `enforce_admins`). `fullCheck` is false if the server could not read classic protection or a ruleset's bypass list, so the answer is from the rulesets only (#295). `POST /api/projects` returns `branchRules` next to `project` too. |
 | `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | `{ project }` | A change of `nestedIncus` rebuilds the project's setup templates, and no husk copies a template built with the other setting. Husks that exist keep their template; only new husks get the new setting. Turning it on without `huskSize` raises each part of the size to at least 4 CPU, 8192 MiB, and 30 GiB; turning it off keeps the size. `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |

@@ -65,6 +65,7 @@ function thread(change: Partial<Thread> = {}): Thread {
     turnQueued: false,
     archivedAt: null,
     parentThreadId: null,
+    depth: 0,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",
@@ -80,6 +81,7 @@ function turn(id: string, change: Partial<ApiTurn> = {}): ApiTurn {
     senderUserId: alice.id,
     text: "hello",
     source: "person",
+    hopCount: 0,
     model: null,
     effort: null,
     status: "completed",
@@ -1751,7 +1753,9 @@ describe("failed restore", () => {
       status: 200,
       body: {
         thread: thread({
-          notices: [{ message: notice, at: "2026-12-11T00:00:00Z" }],
+          notices: [
+            { message: notice, kind: null, at: "2026-12-11T00:00:00Z" },
+          ],
         }),
       },
     });
@@ -1918,8 +1922,8 @@ describe("failed restore", () => {
     const { page, socket } = await openThread(
       thread({
         notices: [
-          { message: "between", at: "2026-12-02T00:00:00Z" },
-          { message: "last", at: "2026-12-04T00:00:00Z" },
+          { message: "between", kind: null, at: "2026-12-02T00:00:00Z" },
+          { message: "last", kind: null, at: "2026-12-04T00:00:00Z" },
         ],
       }),
       turns,

@@ -1,3 +1,10 @@
+import {
+  type TerminalServerFrame,
+  type TerminalWaitReason,
+  TerminalWaitReasonSchema,
+} from "@holographic-donkey/protocol";
+import { z } from "zod";
+
 // The terminal WebSocket of a thread (#86, #77 decision 5):
 // `GET /api/threads/:id/terminal?cols=&rows=`. Binary frames carry terminal
 // bytes both ways. The browser sends text frames only to resize. Before the
@@ -36,7 +43,7 @@ export function terminalUrl(
   return `${scheme}//${location.host}/api/threads/${encodeURIComponent(threadId)}/terminal?cols=${size.cols}&rows=${size.rows}`;
 }
 
-const waitTexts: Record<string, string> = {
+const waitTexts: Record<TerminalWaitReason, string> = {
   start: "Starting a husk now…",
   wake: "Waking the husk…",
   cap: "Waits: you already have your maximum number of running turns. The terminal connects when one of your turns ends.",
@@ -45,9 +52,9 @@ const waitTexts: Record<string, string> = {
     "Waits: the project is being prepared. The terminal connects when it is ready. This can take some minutes.",
 };
 
-/** Why the terminal waits, in words. */
-export function waitText(reason: string): string {
-  return waitTexts[reason] ?? "Waiting for the husk…";
+/** Why the terminal waits, in words. Null: a reason that this page does not know. */
+export function waitText(reason: TerminalWaitReason | null): string {
+  return reason === null ? "Waiting for the husk…" : waitTexts[reason];
 }
 
 const closeTexts: Record<number, string> = {
@@ -69,21 +76,38 @@ export function closeText(code: number, reason: string): string {
   return closeTexts[code] ?? "The terminal connection was lost.";
 }
 
-type ServerFrame = { type: "waiting"; reason: string } | { type: "ready" };
+/**
+ * A text frame from the server. A `waiting` frame with a reason that this page
+ * does not know, such as one from a newer server, has the reason null.
+ */
+type ServerFrame = TerminalServerFrame | { type: "waiting"; reason: null };
+
+// Loose: a newer server can add fields to a frame.
+const ServerFrameSchema = z.discriminatedUnion("type", [
+  z.looseObject({
+    type: z.literal("waiting"),
+    reason: z
+      .string()
+      .transform(
+        (reason) => TerminalWaitReasonSchema.safeParse(reason).data ?? null,
+      ),
+  }),
+  z.looseObject({ type: z.literal("ready") }),
+]);
 
 function parseServerFrame(data: string): ServerFrame | null {
+  let value: unknown;
   try {
-    const value: unknown = JSON.parse(data);
-    if (typeof value !== "object" || value === null) return null;
-    const frame = value as Record<string, unknown>;
-    if (frame.type === "ready") return { type: "ready" };
-    if (frame.type === "waiting" && typeof frame.reason === "string") {
-      return { type: "waiting", reason: frame.reason };
-    }
+    value = JSON.parse(data);
   } catch {
     // A frame that is not JSON is skipped.
+    return null;
   }
-  return null;
+  const frame = ServerFrameSchema.safeParse(value);
+  if (!frame.success) return null;
+  return frame.data.type === "ready"
+    ? { type: "ready" }
+    : { type: "waiting", reason: frame.data.reason };
 }
 
 /**

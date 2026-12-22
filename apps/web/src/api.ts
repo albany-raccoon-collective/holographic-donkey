@@ -3,10 +3,20 @@ import {
   type Effort,
   ENV_VALUE_MAX_BYTES,
   type HuskSize,
+  type HuskView,
+  type HuskViewState,
   type ModelChoice,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
-  type ServicesReport,
+  type ServicesView,
+  type StreamFrame,
+  type Thread,
+  type ThreadNotice,
+  type Turn,
+  type TurnSource,
+  type TurnUsage,
+  type TurnWaiting,
+  type User,
 } from "@holographic-donkey/protocol";
 import type {
   PublicKeyCredentialCreationOptionsJSON,
@@ -21,12 +31,7 @@ import type {
 // HttpOnly `__Host-hd_session` cookie.
 
 export type Stage = "second-factor" | "enroll" | "active";
-export type User = {
-  id: string;
-  username: string;
-  displayName: string;
-  isAdmin: boolean;
-};
+export type { User };
 export type Session = { user: User; stage: Stage };
 export type AuthResult = Session & { csrfToken: string };
 
@@ -72,101 +77,17 @@ export type Template = {
   builtAt: string | null;
   reason: string | null;
 };
-export type Usage = {
-  inputTokens: number;
-  outputTokens: number;
-  cacheCreationInputTokens: number;
-  cacheReadInputTokens: number;
+/** The tokens billed to a turn's sender. */
+export type Usage = TurnUsage;
+export type {
+  HuskViewState as HuskState,
+  Thread,
+  ThreadNotice,
+  TurnSource,
+  TurnWaiting,
 };
-/**
- * Who wrote a turn's text (#579, #370). `person` is the sender. `github` is
- * the server, from GitHub events of the sender's subscription. The object is
- * the agent of another thread's turn, in a husk call as that turn's sender.
- * The reader can be outside the source thread.
- */
-export type TurnSource =
-  | "person"
-  | "github"
-  | { kind: "agent"; threadId: string; turnId: string };
-export type ApiTurn = {
-  id: string;
-  threadId: string;
-  senderUserId: string;
-  text: string;
-  source: TurnSource;
-  /** The model the turn runs with. Null is Claude Code's own default. */
-  model: ModelChoice | null;
-  /** The effort the turn runs with. Null is Claude Code's own default. */
-  effort: Effort | null;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled";
-  reason: string | null;
-  /** Why a queued turn waits. Null when the turn is not queued. */
-  waiting: TurnWaiting | null;
-  createdAt: string;
-  startedAt: string | null;
-  endedAt: string | null;
-  usage: Usage;
-};
-export type TurnWaiting = "cap" | "room" | "template";
-export type HuskState =
-  | "pending"
-  | "creating"
-  | "running"
-  | "paused"
-  | "stopped"
-  | "deleted"
-  | "failed";
-export type Thread = {
-  id: string;
-  projectId: string;
-  repo: string;
-  title: string;
-  creatorUserId: string;
-  members: User[];
-  husk: Husk | null;
-  /** The running turn. */
-  activeTurnId: string | null;
-  /** True if a turn is queued (#460). */
-  turnQueued: boolean;
-  /** When a member archived the thread, or null (#460). */
-  archivedAt: string | null;
-  /**
-   * The thread whose agent started this thread in a husk call (#370), or null
-   * for a thread that a person started. The reader can be outside it.
-   */
-  parentThreadId: string | null;
-  /**
-   * Only in `GET /api/threads`, for the user who asks: no turn is queued or
-   * running, and the newest turn ended after the user last opened the thread.
-   */
-  yourTurn?: boolean;
-  /**
-   * Set while a failed restore blocks the thread (#132). `message` is the
-   * host's error, at most 500 characters. Start fresh clears it.
-   */
-  restoreFailed: { message: string; at: string } | null;
-  /** The last 50 lines the server posted in the thread, oldest first. */
-  notices: ThreadNotice[];
-  createdAt: string;
-  updatedAt: string;
-};
-export type ThreadNotice = {
-  message: string;
-  /** `secrets-too-large` (#111), or null for a plain notice. */
-  kind?: string | null;
-  at: string;
-};
-export type Husk = {
-  state: HuskState;
-  /** The later of the last agent work and the last interaction. */
-  lastUsedAt: string;
-  /** When a paused husk stops, if nobody uses it first. */
-  stopsAt: string | null;
-  /** When a paused or stopped husk is deleted, if nobody uses it first. */
-  deletesAt: string | null;
-  /** False: the husk could not restore the thread's earlier husk. */
-  restored: boolean | null;
-};
+export type ApiTurn = Turn;
+export type Husk = HuskView;
 /** The most portals in one thread (#78 D7). */
 export const MAX_PORTALS = 16;
 /** The lowest and highest port that a portal can use. */
@@ -304,19 +225,7 @@ export type Repo = { repo: string; private: boolean; defaultBranch: string };
 export type PasskeyRequestOptions = PublicKeyCredentialRequestOptionsJSON;
 export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
 
-/**
- * The latest services report of a thread's husk (#79 D8). Every string in it
- * comes from the husk, which is untrusted.
- */
-export type ServicesView = ServicesReport & { updatedAt: string };
-
-/** One text frame on the thread stream WebSocket. */
-export type StreamFrame =
-  | { type: "agent-event"; seq: number; event: unknown }
-  | { type: "turn"; turn: ApiTurn }
-  | { type: "thread"; thread: Thread }
-  /** `null` means the husk sent no report yet. */
-  | { type: "services"; services: ServicesView | null };
+export type { ServicesView, StreamFrame };
 
 export class ApiError extends Error {
   constructor(

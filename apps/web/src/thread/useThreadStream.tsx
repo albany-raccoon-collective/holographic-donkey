@@ -1,6 +1,7 @@
 import {
-  ServicesReportSchema,
-  TimestampSchema,
+  ServicesViewSchema,
+  ThreadSchema,
+  TurnSchema,
 } from "@holographic-donkey/protocol";
 import { useEffect, useState } from "react";
 import { z } from "zod";
@@ -126,49 +127,50 @@ function initial(): StreamState {
   };
 }
 
-const UserSchema = z.looseObject({
-  id: z.string(),
-  username: z.string(),
-  displayName: z.string(),
-  isAdmin: z.boolean(),
-});
-const UsageSchema = z.looseObject({
-  inputTokens: z.number(),
-  outputTokens: z.number(),
-  cacheCreationInputTokens: z.number(),
-  cacheReadInputTokens: z.number(),
-});
-const TurnSchema = z.looseObject({
-  id: z.string(),
-  threadId: z.string(),
-  senderUserId: z.string(),
-  text: z.string(),
-  status: z.enum(["queued", "running", "completed", "failed", "cancelled"]),
-  reason: z.string().nullable(),
-  usage: UsageSchema,
-});
-const ThreadSchema = z.looseObject({
-  id: z.string(),
-  projectId: z.string(),
-  repo: z.string(),
-  title: z.string(),
-  creatorUserId: z.string(),
-  members: z.array(UserSchema),
-  husk: z.looseObject({ state: z.string() }).nullable(),
-  activeTurnId: z.string().nullable(),
-  restoreFailed: z
-    .looseObject({ message: z.string(), at: z.string() })
-    .nullable(),
-  notices: z.array(z.looseObject({ message: z.string(), at: z.string() })),
-});
+/**
+ * A parser built from a strict protocol schema that also accepts fields it
+ * does not know, at every level, so that a newer server can add a field. It
+ * checks every field that the schema has. Object and array checks, such as
+ * `.max()` on an array, are not kept, so use it only for schemas that have
+ * none, as the thread and turn schemas.
+ */
+export function loose<T extends z.ZodType>(schema: T): z.ZodType<z.output<T>> {
+  return loosen(schema) as z.ZodType<z.output<T>>;
+}
+
+function loosen(schema: z.ZodType): z.ZodType {
+  if (schema instanceof z.ZodObject) {
+    const shape: Record<string, z.ZodType> = {};
+    for (const [key, field] of Object.entries(
+      schema.shape as Record<string, z.ZodType>,
+    )) {
+      shape[key] = loosen(field);
+    }
+    return z.looseObject(shape);
+  }
+  if (schema instanceof z.ZodNullable) {
+    return loosen(schema.unwrap() as z.ZodType).nullable();
+  }
+  if (schema instanceof z.ZodOptional) {
+    return loosen(schema.unwrap() as z.ZodType).optional();
+  }
+  if (schema instanceof z.ZodArray) {
+    return z.array(loosen(schema.element as z.ZodType));
+  }
+  if (schema instanceof z.ZodUnion) {
+    const options = (schema.options as z.ZodType[]).map(loosen);
+    return z.union(options as [z.ZodType, z.ZodType, ...z.ZodType[]]);
+  }
+  return schema;
+}
+
+const LooseTurnSchema = loose(TurnSchema);
+const LooseThreadSchema = loose(ThreadSchema);
 
 // The report comes from an untrusted husk, so its fields get the protocol's
 // check, and `updatedAt` must be a timestamp. The object itself is loose: an
 // extra top-level field does not fail the frame, as in every other frame.
-const ServicesViewSchema = z.looseObject({
-  ...ServicesReportSchema.shape,
-  updatedAt: TimestampSchema,
-});
+const LooseServicesViewSchema = z.looseObject(ServicesViewSchema.shape);
 
 /**
  * Checks a frame's shape. The `event` of an `agent-event` frame is checked
@@ -180,15 +182,19 @@ const FrameSchema = z.discriminatedUnion("type", [
     seq: z.int(),
     event: z.unknown(),
   }),
-  z.looseObject({ type: z.literal("turn"), turn: TurnSchema }),
-  z.looseObject({ type: z.literal("thread"), thread: ThreadSchema }),
+  z.looseObject({ type: z.literal("turn"), turn: LooseTurnSchema }),
+  z.looseObject({ type: z.literal("thread"), thread: LooseThreadSchema }),
   z.looseObject({
     type: z.literal("services"),
-    services: ServicesViewSchema.nullable(),
+    services: LooseServicesViewSchema.nullable(),
   }),
 ]);
 
-function parseFrame(data: unknown): StreamFrame | null {
+/**
+ * A frame, or null for a frame that fails the check. The `event` of an
+ * `agent-event` frame is not checked yet.
+ */
+export function parseFrame(data: unknown): StreamFrame | null {
   if (typeof data !== "string") return null;
   let value: unknown;
   try {
@@ -197,5 +203,6 @@ function parseFrame(data: unknown): StreamFrame | null {
     return null;
   }
   const frame = FrameSchema.safeParse(value);
+  // Only `event` is not checked here: `applyMessage` checks it.
   return frame.success ? (frame.data as StreamFrame) : null;
 }

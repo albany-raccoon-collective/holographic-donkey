@@ -1,9 +1,14 @@
 import {
+  AddMemberRequestSchema,
   type AgentEvent,
-  type Effort,
-  EffortSchema,
-  type ModelChoice,
-  ModelChoiceSchema,
+  CreateThreadRequestSchema,
+  type HuskViewState,
+  RenameThreadRequestSchema,
+  type SendMessageRequest,
+  SendMessageRequestSchema,
+  SendNowRequestSchema,
+  type Thread,
+  ThreadTitleSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import { toUser } from "../auth/sessions.ts";
@@ -22,7 +27,6 @@ import {
 import { idleDeadlines, lastUsed } from "../husks.ts";
 import type { Services } from "../services.ts";
 import { type MessageFrom, turnViews } from "../turns.ts";
-import { USERNAME } from "./auth.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
 import { ownedProject } from "./projects.ts";
 
@@ -50,7 +54,7 @@ export async function threadView(
   db: Db,
   threadId: string,
   settings: LifecycleSettings,
-) {
+): Promise<Thread | undefined> {
   const row = await one(
     db,
     `SELECT t.*, p.repo FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = $1`,
@@ -100,7 +104,7 @@ export async function threadView(
     members: members.map(toUser),
     husk: husk
       ? {
-          state: husk.state as string,
+          state: husk.state as HuskViewState,
           lastUsedAt: new Date(lastUsed(husk)).toISOString(),
           stopsAt: iso(deadlines?.stopsAt),
           deletesAt: iso(deadlines?.deletesAt),
@@ -125,7 +129,7 @@ export async function threadView(
     })),
     createdAt: new Date(row.created_at as string).toISOString(),
     updatedAt: new Date(row.updated_at as string).toISOString(),
-  };
+  } satisfies Thread;
 }
 
 /** Stored agent events after `afterSeq`, oldest first. */
@@ -209,22 +213,12 @@ export async function readEvents(
 }
 
 /** A thread title, for `POST /api/threads` and `start_thread`. */
-export const TITLE = z.string().trim().min(1).max(200);
+export const TITLE = ThreadTitleSchema;
 
 /** The fields of a message, for `POST /api/threads/:id/messages` and the MCP send tools. */
-export const MESSAGE_FIELDS = {
-  turnId: z.uuid(),
-  text: z.string().min(1).max(100_000),
-  model: ModelChoiceSchema.nullable().optional(),
-  effort: EffortSchema.nullable().optional(),
-};
+export const MESSAGE_FIELDS = SendMessageRequestSchema.shape;
 
-interface MessageInput {
-  turnId: string;
-  text: string;
-  model?: ModelChoice | null;
-  effort?: Effort | null;
-}
+type MessageInput = SendMessageRequest;
 
 /**
  * The model and the effort of a message from the user. Without them, the
@@ -419,13 +413,7 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            projectId: z.string().min(1).max(128),
-            title: TITLE.optional(),
-          }),
-        );
+        const input = await body(ctx, CreateThreadRequestSchema);
         return json(
           { thread: await createThread(s, user(ctx).id, input) },
           201,
@@ -446,10 +434,7 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({ title: z.string().trim().min(1).max(200) }),
-        );
+        const input = await body(ctx, RenameThreadRequestSchema);
         const thread = await memberThread(
           s.db,
           user(ctx).id,
@@ -545,7 +530,7 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/members",
       access: ["active"],
       handler: async (ctx) => {
-        const { username } = await body(ctx, z.object({ username: USERNAME }));
+        const { username } = await body(ctx, AddMemberRequestSchema);
         const me = user(ctx);
         const thread = await memberThread(s.db, me.id, ctx.params.id as string);
         creatorOnly(thread, me.id);
@@ -625,7 +610,7 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/messages",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(ctx, z.object(MESSAGE_FIELDS));
+        const input = await body(ctx, SendMessageRequestSchema);
         const { turn } = await sendMessage(
           s,
           user(ctx).id,
@@ -656,10 +641,7 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/turns/:turnId/send-now",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({ runningTurnId: z.string().nullable() }),
-        );
+        const input = await body(ctx, SendNowRequestSchema);
         const thread = await memberThread(
           s.db,
           user(ctx).id,

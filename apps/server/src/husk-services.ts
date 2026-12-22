@@ -1,9 +1,10 @@
 import type {
   HuskServicesReport,
   ServiceStatus,
+  ServicesView,
 } from "@holographic-donkey/protocol";
 import { type Db, one } from "./db.ts";
-import type { ServicesView, ThreadEvents } from "./events.ts";
+import type { ThreadEvents } from "./events.ts";
 import { currentHuskId } from "./husks.ts";
 
 // Husk services health (#79, #152). The host agent forwards each husk's

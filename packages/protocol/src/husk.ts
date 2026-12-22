@@ -111,8 +111,9 @@ export const RELAY_MCP_ENDPOINT = { method: "POST", path: "/mcp" } as const;
 /**
  * The body of `POST /mcp`: one JSON-RPC request or notification, the
  * `message` of `husk.mcp`. A batch is not accepted. The husk never sends
- * `huskId`; the host agent adds it to `husk.mcp`, so a husk cannot act as
- * another husk.
+ * `huskId` or `turnId`, and the schema refuses both; the host agent adds them
+ * to `husk.mcp`, so a husk cannot act as another husk or as the sender of
+ * another turn (#592).
  */
 export const RelayMcpRequestSchema = HuskMcpSchema.shape.message;
 export type RelayMcpRequest = z.infer<typeof RelayMcpRequestSchema>;

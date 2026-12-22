@@ -711,8 +711,10 @@ export type EnvResponse = z.infer<typeof EnvResponseSchema>;
 
 // MCP calls from a husk (#368). The relay's `POST /mcp` takes one JSON-RPC
 // message, and the host agent sends it on unchanged as `husk.mcp`. The host
-// agent fills in `huskId` itself, so a husk cannot act as another husk. The
-// control plane runs the call as the sender of the husk's running turn.
+// agent fills in `huskId` and `turnId` itself, so a husk cannot act as another
+// husk or as the sender of another turn (#592). The control plane runs the
+// call as the sender of turn `turnId`, and only while that turn runs in the
+// husk.
 
 /**
  * One JSON-RPC message from a husk. The host agent sends an unanswered
@@ -725,17 +727,29 @@ export const HuskMcpSchema = z.strictObject({
   /** Unique per connection; matches the result. */
   requestId: IdSchema,
   huskId: HuskIdSchema,
+  /**
+   * The turn that ran in the husk when the host agent got the call from the
+   * relay (#592). The host agent knows it from the `turn.start` it sent, and
+   * never takes it from the husk. A turn stops being the running turn when
+   * the host agent sees its `turn.ended`. When no turn runs in the husk, the
+   * host agent sends no `husk.mcp`, and answers the relay itself with
+   * `no-active-turn` (403). A resend after a reconnect keeps the first
+   * `turnId`. The control plane answers `no-active-turn` when `turnId` is not
+   * the running turn of the husk.
+   */
+  turnId: IdSchema,
   message: JsonRpcCallSchema,
 });
 export type HuskMcp = z.infer<typeof HuskMcpSchema>;
 
 export const HuskMcpErrorSchema = z.strictObject({
   /**
-   * `no-active-turn`: the husk has no running turn, or is not on the calling
-   * host. `unavailable`: the control plane could not run the call. The host
-   * agent also answers `unavailable` when it cannot reach the control plane
-   * before its timeout. Until then, it keeps the call and sends it again after
-   * a reconnect.
+   * `no-active-turn`: the husk has no running turn, `turnId` is not its
+   * running turn, or the husk is not on the calling host. `unavailable`: the
+   * control plane could not run the call.
+   * The host agent also answers `unavailable` when it cannot reach the
+   * control plane before its timeout. Until then, it keeps the call and sends
+   * it again after a reconnect.
    */
   code: z.enum(["no-active-turn", "unavailable"]),
   message: z.string().min(1),

@@ -198,6 +198,7 @@ async function setup(
     log?: (message: string) => void;
     tokenTimeoutMs?: number;
     runningHusks?: number;
+    capacityIntervalMs?: number;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -209,6 +210,7 @@ async function setup(
     log: options.log ?? (() => {}),
     tokenTimeoutMs: options.tokenTimeoutMs,
     runningHusks: options.runningHusks,
+    capacityIntervalMs: options.capacityIntervalMs,
   });
   agents.push(agent);
   await agent.init();
@@ -831,6 +833,76 @@ const capacityReports = (wire: ReturnType<typeof link>) =>
   wire.state.framesFromHost.filter(
     (frame) => typeof frame === "string" && frame.includes('"capacity"'),
   ).length;
+
+/**
+ * A fake driver whose memory total the test can change with no husk event,
+ * as a change of the Incus project limits does, and that counts its reads.
+ */
+function limitsDriver() {
+  const driver = new FakeDriver();
+  const base = driver.capacity.bind(driver);
+  const limits = { memoryMiB: 32768, reads: 0 };
+  driver.capacity = async () => {
+    limits.reads++;
+    const capacity = await base();
+    return {
+      ...capacity,
+      memoryMiB: { total: limits.memoryMiB, free: limits.memoryMiB },
+    };
+  };
+  return { driver, limits };
+}
+
+const CAPACITY_PERIOD_MS = 20;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("a change of the project limits with no husk event sends one capacity report within one period (#593)", async () => {
+  const { driver, limits } = limitsDriver();
+  const { cp, wire } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  const before = capacityReports(wire);
+  limits.memoryMiB = 49152;
+  await sleep(CAPACITY_PERIOD_MS * 1.5);
+  await settle();
+  expect(capacityReports(wire)).toBe(before + 1);
+  expect(cp.capacity.get("chocolate")?.memoryMiB.total).toBe(49152);
+  // The numbers stay the same from now on, so no more reports go.
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(capacityReports(wire)).toBe(before + 1);
+});
+
+test("with the same capacity, the capacity timer reads it but sends no report (#593)", async () => {
+  const { driver, limits } = limitsDriver();
+  const { wire } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  const before = capacityReports(wire);
+  const reads = limits.reads;
+  await sleep(CAPACITY_PERIOD_MS * 4);
+  await settle();
+  expect(limits.reads).toBeGreaterThan(reads);
+  expect(capacityReports(wire)).toBe(before);
+});
+
+test("after the connection closes, the capacity timer reads nothing more (#593)", async () => {
+  const { driver, limits } = limitsDriver();
+  const { wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  await sleep(CAPACITY_PERIOD_MS * 2);
+  wire.hostEnd.close();
+  await settle();
+  expect(agent.connected).toBe(false);
+  const reads = limits.reads;
+  await sleep(CAPACITY_PERIOD_MS * 4);
+  await settle();
+  expect(limits.reads).toBe(reads);
+});
 
 test("with a running count, a host allows the count and one more awake husk while no build runs, and a pause frees a slot", async () => {
   const { cp, wire, driver } = await setup({ runningHusks: 1 });

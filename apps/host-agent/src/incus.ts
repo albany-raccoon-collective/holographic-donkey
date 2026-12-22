@@ -280,6 +280,11 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    * what it lets the next spawn have. Without a project limit, CPUs and
    * memory fall back to the host's totals, and disk to the storage pool of
    * the default profile's root disk: its real size and free space.
+   *
+   * Without a project CPU limit, all the host's cores are free. Incus adds
+   * up the `limits.cpu` of every instance, stopped and paused ones too, but
+   * CPU in a VM is a share of time, and memory and disk are the real limits.
+   * So CPU never blocks a placement then (#565).
    */
   async capacity(): Promise<Capacity> {
     const [state, host] = (await Promise.all([
@@ -307,7 +312,10 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       };
     }
     return {
-      cpus: resource(cpu, host.cpu.total, 1),
+      cpus:
+        cpu.limit >= 0
+          ? resource(cpu, 0, 1)
+          : { total: host.cpu.total, free: host.cpu.total },
       memoryMiB: resource(memory, host.memory.total, MiB),
       diskGiB,
       gpus: [],

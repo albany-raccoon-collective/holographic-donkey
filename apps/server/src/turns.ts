@@ -231,29 +231,28 @@ export async function turnViews(
     params,
   );
   return rows.map(
-    (row) =>
-      ({
-        id: row.id as string,
-        threadId: row.thread_id as string,
-        senderUserId: row.sender_user_id as string,
-        text: row.text as string,
-        /** Who wrote the message (#579, #370). */
-        source: turnSource(row),
-        /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
-        hopCount: Number(row.hop_count ?? 0),
-        model: turnModel(row),
-        effort: turnEffort(row),
-        status: row.status as TurnStatus,
-        reason: (row.reason as string | null) ?? null,
-        waiting:
-          row.status === "queued"
-            ? ((row.waiting as TurnWaiting | null) ?? null)
-            : null,
-        createdAt: iso(row.queued_at) as string,
-        startedAt: iso(row.started_at),
-        endedAt: iso(row.ended_at),
-        usage: toUsage(row),
-      }) satisfies TurnView,
+    (row): TurnView => ({
+      id: row.id as string,
+      threadId: row.thread_id as string,
+      senderUserId: row.sender_user_id as string,
+      text: row.text as string,
+      /** Who wrote the message (#579, #370). */
+      source: turnSource(row),
+      /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
+      hopCount: Number(row.hop_count ?? 0),
+      model: turnModel(row),
+      effort: turnEffort(row),
+      status: row.status as TurnStatus,
+      reason: (row.reason as string | null) ?? null,
+      waiting:
+        row.status === "queued"
+          ? ((row.waiting as TurnWaiting | null) ?? null)
+          : null,
+      createdAt: iso(row.queued_at) as string,
+      startedAt: iso(row.started_at),
+      endedAt: iso(row.ended_at),
+      usage: toUsage(row),
+    }),
   );
 }
 

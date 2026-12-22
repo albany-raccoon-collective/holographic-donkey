@@ -129,7 +129,7 @@ export async function threadView(
     })),
     createdAt: new Date(row.created_at as string).toISOString(),
     updatedAt: new Date(row.updated_at as string).toISOString(),
-  } satisfies Thread;
+  };
 }
 
 /** Stored agent events after `afterSeq`, oldest first. */

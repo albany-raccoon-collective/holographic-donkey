@@ -127,6 +127,7 @@ describe("sidebar", () => {
       activeTurnId: "turn-1",
       turnQueued: false,
       archivedAt: null,
+      parentThreadId: null,
       restoreFailed: null,
       notices: [],
       createdAt: "2026-12-10T00:00:00Z",
@@ -163,6 +164,57 @@ describe("sidebar", () => {
     expect(group()).toBe("Inactive");
   });
 
+  test("gives the sidebar's threads to the thread page for its links (#372)", async () => {
+    const t: Thread = {
+      id: "thread-1",
+      projectId: "proj-1",
+      repo: "owner/repo",
+      title: "Fix the cache",
+      creatorUserId: alice.id,
+      members: [alice],
+      husk: null,
+      activeTurnId: null,
+      turnQueued: false,
+      archivedAt: null,
+      parentThreadId: null,
+      restoreFailed: null,
+      notices: [],
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+    };
+    const child: Thread = {
+      ...t,
+      id: "thread-2",
+      title: "Split the cache",
+      parentThreadId: "thread-1",
+    };
+    history.replaceState(null, "", "/threads/thread-1");
+    net.answer("GET /api/session", {
+      status: 200,
+      body: { user: alice, stage: "active", csrfToken: "t" },
+    });
+    net.answer("GET /api/threads", {
+      status: 200,
+      body: { threads: [child, t] },
+    });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: t },
+    });
+    net.answer("GET /api/threads/thread-1/turns", {
+      status: 200,
+      body: { turns: [] },
+    });
+    const page = await render(<App />);
+    await settle();
+    const links = [
+      ...page.querySelectorAll('main [aria-label="Started threads"] a'),
+    ];
+    expect(links.map((a) => a.getAttribute("href"))).toEqual([
+      "/threads/thread-2",
+    ]);
+  });
+
   test("opening a thread marks it seen, then loads the threads again (#460)", async () => {
     const t: Thread = {
       id: "thread-1",
@@ -175,6 +227,7 @@ describe("sidebar", () => {
       activeTurnId: null,
       turnQueued: false,
       archivedAt: null,
+      parentThreadId: null,
       restoreFailed: null,
       notices: [],
       createdAt: "2026-12-10T00:00:00Z",
@@ -230,6 +283,7 @@ describe("sidebar", () => {
         activeTurnId: "turn-1",
         turnQueued: false,
         archivedAt: null,
+        parentThreadId: null,
         restoreFailed: null,
         notices: [],
         createdAt: "2026-12-10T00:00:00Z",

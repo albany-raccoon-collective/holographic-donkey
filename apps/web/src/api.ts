@@ -79,10 +79,15 @@ export type Usage = {
   cacheReadInputTokens: number;
 };
 /**
- * Who wrote a turn's text (#579). `person` is the sender. `github` is the
- * server, from GitHub events of the sender's subscription.
+ * Who wrote a turn's text (#579, #370). `person` is the sender. `github` is
+ * the server, from GitHub events of the sender's subscription. The object is
+ * the agent of another thread's turn, in a husk call as that turn's sender.
+ * The reader can be outside the source thread.
  */
-export type TurnSource = "person" | "github";
+export type TurnSource =
+  | "person"
+  | "github"
+  | { kind: "agent"; threadId: string; turnId: string };
 export type ApiTurn = {
   id: string;
   threadId: string;
@@ -125,6 +130,11 @@ export type Thread = {
   turnQueued: boolean;
   /** When a member archived the thread, or null (#460). */
   archivedAt: string | null;
+  /**
+   * The thread whose agent started this thread in a husk call (#370), or null
+   * for a thread that a person started. The reader can be outside it.
+   */
+  parentThreadId: string | null;
   /**
    * Only in `GET /api/threads`, for the user who asks: no turn is queued or
    * running, and the newest turn ended after the user last opened the thread.

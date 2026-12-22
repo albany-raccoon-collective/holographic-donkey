@@ -67,6 +67,10 @@ The services on ports 5173, 6006, and 20417 declare a portal, so their rows say 
 The service portal on port 4321 has no service in the report, so its row keeps Delete.
 On "Codeword notes", the GitHub subscriptions panel (#580) lists two active subscriptions, one of Alice and one of Bob, and leaves out a third that expired.
 Its fourth turn is a message from Bob's subscription, so it has the mark "From GitHub", and its event text has HTML that shows as text.
+The agent of "Codeword notes" started "Split the notes parser" and sent its first message, so that thread shows "Started by" and its message links to "Codeword notes" (#372).
+"Codeword notes" lists it under "Started threads".
+Its fifth turn comes from "Bob's private plan", which Alice is not in, so Alice sees only "From another thread", and Bob sees the link and the title.
+That thread also started "Bob's plan follow-up", which Bob shared with Alice, so Alice sees "Started by another thread" there.
 
 `bun run build` writes the production files to `dist/`.
 
@@ -81,7 +85,8 @@ Its fourth turn is a message from Bob's subscription, so it has the mark "From G
 | `src/pages/` | The screens, and `secrets.tsx`, the secrets editor that Account settings and each project card share |
 | `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
 | `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
-| `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) |
+| `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
+| `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372) |
 | `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |
 | `dev/fake-terminal.ts` | The fake terminal socket, for the dev server |

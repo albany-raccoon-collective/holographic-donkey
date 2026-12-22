@@ -526,7 +526,7 @@ describe("fake API GitHub subscriptions (#580)", () => {
     const { api } = setup();
     await logIn(api);
     const { turns } = await api.get<{
-      turns: { id: string; source: string; senderUserId: string }[];
+      turns: { id: string; source: unknown; senderUserId: string }[];
     }>("/api/threads/thread-1/turns");
     expect(turns.map((t) => [t.id, t.source, t.senderUserId] as const)).toEqual(
       [
@@ -534,8 +534,43 @@ describe("fake API GitHub subscriptions (#580)", () => {
         ["turn-2", "person", "user-bob"],
         ["turn-3", "person", "user-alice"],
         ["turn-4", "github", "user-bob"],
+        [
+          "turn-1b",
+          { kind: "agent", threadId: "thread-11", turnId: "turn-11" },
+          "user-bob",
+        ],
       ],
     );
+  });
+});
+
+describe("fake API agent messages and threads (#372)", () => {
+  type Listed = { id: string; parentThreadId: string | null };
+  const listed = async (username: string) => {
+    const { api } = setup();
+    await logIn(api, username);
+    const { threads } = await api.get<{ threads: Listed[] }>("/api/threads");
+    return { api, threads };
+  };
+
+  test("Alice has the child of Codeword notes, and not Bob's private thread", async () => {
+    const { api, threads } = await listed("alice");
+    const parentOf = new Map(threads.map((t) => [t.id, t.parentThreadId]));
+    expect(parentOf.get("thread-10")).toBe("thread-1");
+    expect(parentOf.get("thread-12")).toBe("thread-11");
+    expect(parentOf.get("thread-1")).toBeNull();
+    expect(parentOf.has("thread-11")).toBe(false);
+    const { turns } = await api.get<{ turns: { source: unknown }[] }>(
+      "/api/threads/thread-10/turns",
+    );
+    expect(turns.map((t) => t.source)).toEqual([
+      { kind: "agent", threadId: "thread-1", turnId: "turn-1" },
+    ]);
+  });
+
+  test("Bob has his private thread", async () => {
+    const { threads } = await listed("bob");
+    expect(threads.map((t) => t.id)).toContain("thread-11");
   });
 });
 

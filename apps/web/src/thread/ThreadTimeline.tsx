@@ -4,7 +4,7 @@ import type { ModelChoice, ThreadNotice, TurnSource, Usage } from "../api.ts";
 import { Link } from "../router.tsx";
 import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
 import { Markdown } from "./Markdown.tsx";
-import { SourceMark } from "./SourceMark.tsx";
+import { isAgentSource, type MemberThread, SourceMark } from "./SourceMark.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -57,6 +57,8 @@ type Props = {
    * gets a mark. Undefined shows no mark.
    */
   source?: (turnId: string) => TurnSource | undefined;
+  /** The reader's own threads, for the link on a message from another thread (#372). */
+  memberThread?: MemberThread;
 };
 
 export function ThreadTimeline({
@@ -70,6 +72,7 @@ export function ThreadTimeline({
   model,
   messageText,
   source,
+  memberThread,
 }: Props) {
   // Each notice shows before the first turn created after it, or at the end.
   // A notice never shows before an older notice.
@@ -121,6 +124,7 @@ export function ThreadTimeline({
             model={model?.(turn.turnId)}
             message={messageText?.(turn.turnId)}
             source={source?.(turn.turnId)}
+            memberThread={memberThread}
           />,
         ];
       })}
@@ -156,6 +160,7 @@ function TurnView({
   model,
   message,
   source,
+  memberThread,
 }: {
   turn: Turn;
   userName: (userId: string) => string;
@@ -165,6 +170,7 @@ function TurnView({
   model: ModelChoice | null | undefined;
   message: string | undefined;
   source: TurnSource | undefined;
+  memberThread: MemberThread | undefined;
 }) {
   const sender =
     senderUserId === undefined ? "Unknown sender" : userName(senderUserId);
@@ -183,13 +189,19 @@ function TurnView({
         aria-label={
           source === "github"
             ? `Message from GitHub, sent as ${sender}`
-            : `Message from ${sender}`
+            : isAgentSource(source)
+              ? `Message from another thread, sent as ${sender}`
+              : `Message from ${sender}`
         }
       >
         <header className="turn-header">
           <span className="turn-sender">{sender}</span>
           {senderUserId !== undefined && (
-            <SourceMark source={source} subscriber={payerName(senderUserId)} />
+            <SourceMark
+              source={source}
+              subscriber={payerName(senderUserId)}
+              memberThread={memberThread}
+            />
           )}
         </header>
         {showMessage && <p className="item-prompt">{message}</p>}

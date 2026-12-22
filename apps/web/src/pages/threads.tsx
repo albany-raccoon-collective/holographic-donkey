@@ -21,8 +21,9 @@ import {
 import { Link, navigate } from "../router.tsx";
 import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
-import { SourceMark } from "../thread/SourceMark.tsx";
+import { type MemberThread, SourceMark } from "../thread/SourceMark.tsx";
 import { TerminalTab } from "../thread/TerminalTab.tsx";
+import { ThreadFamily } from "../thread/ThreadFamily.tsx";
 import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useFollowLatest } from "../thread/useFollowLatest.ts";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
@@ -157,12 +158,15 @@ export function ThreadPage({
   me,
   onSessionEnded,
   onChanged,
+  threads,
 }: {
   threadId: string;
   me: User;
   onSessionEnded: () => void;
   /** Runs when the thread's title, turn, or husk state changes. */
   onChanged?: () => void;
+  /** The reader's threads from `GET /api/threads`, as the sidebar has them. */
+  threads?: Thread[];
 }) {
   const loaded = useLoad(
     () =>
@@ -195,6 +199,7 @@ export function ThreadPage({
       me={me}
       onSessionEnded={onSessionEnded}
       onChanged={onChanged}
+      threads={threads}
     />
   );
 }
@@ -205,12 +210,18 @@ export function ThreadView({
   me,
   onSessionEnded,
   onChanged,
+  threads,
 }: {
   thread: Thread;
   initialTurns: ApiTurn[];
   me: User;
   onSessionEnded: () => void;
   onChanged?: () => void;
+  /**
+   * The reader's threads from `GET /api/threads` (#372). The page shows the
+   * title of another thread only if it is in this list. Undefined shows none.
+   */
+  threads?: Thread[];
 }) {
   const stream = useThreadStream(loadedThread.id, onSessionEnded);
   const action = useAction();
@@ -298,6 +309,7 @@ export function ThreadView({
   // Each turn is billed to its sender's own Anthropic credential.
   const payerName = (id: string) =>
     id === me.id ? "you" : (names.get(id) ?? "Former member");
+  const memberThread: MemberThread = (id) => threads?.find((t) => t.id === id);
   const shown = new Set(stream.timeline.turns.map((t) => t.turnId));
   // Turns the runner never started: queued, or cancelled while queued.
   const waiting = Object.values(turns).filter(
@@ -348,6 +360,11 @@ export function ThreadView({
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
           <HuskNote husk={husk} preparing={preparing} />
+          <ThreadFamily
+            thread={thread}
+            threads={threads}
+            memberThread={memberThread}
+          />
           {thread.archivedAt && (
             <p className="husk-note muted small">
               This thread is archived for all members. A new message unarchives
@@ -446,6 +463,7 @@ export function ThreadView({
           model={(turnId) => turns[turnId]?.model}
           messageText={(turnId) => turns[turnId]?.text}
           source={(turnId) => turns[turnId]?.source}
+          memberThread={memberThread}
         />
         {waiting.map((turn) => (
           <article
@@ -459,6 +477,7 @@ export function ThreadView({
               <SourceMark
                 source={turn.source}
                 subscriber={payerName(turn.senderUserId)}
+                memberThread={memberThread}
               />
               <span className="turn-model muted small">
                 {modelLabel(turn.model)}

@@ -107,10 +107,12 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   # sudo. Keep UID 1500 the same as HUSK_UID in apps/host-agent/src/incus.ts.
   # build-template runs .agents/setup as root instead.
   useradd --create-home --uid 1500 --user-group --shell /bin/bash husk
-  # agent-runner.service has ReadWritePaths=/workspace/repo /home/husk /tmp,
-  # and systemd does not start it if a path is missing, so both exist from
-  # the first boot. The clone at spawn fills the empty /workspace/repo.
-  install -d -o husk -g husk /workspace /workspace/repo
+  # agent-runner.service has ReadWritePaths=/workspace/repo
+  # -/workspace/worktrees /home/husk /tmp, and systemd does not start it if
+  # a path without "-" is missing, so they exist from the first boot. The
+  # clone at spawn fills the empty /workspace/repo. A subthread makes its
+  # worktree in /workspace/worktrees (#614).
+  install -d -o husk -g husk /workspace /workspace/repo /workspace/worktrees
   install -d -o husk -g husk -m 0750 /home/husk
   # The agent runner runs as its own user, hd-runner, and owns its socket and
   # state. Claude Code, the repo, the relay socket, and the terminal belong to husk.

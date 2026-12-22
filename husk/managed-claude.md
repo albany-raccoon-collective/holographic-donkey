@@ -11,7 +11,7 @@ This husk can be shared with subthreads. A subthread runs in the same VM, as the
 - To start a subthread, give it in its start prompt what it must do and the branch name to use.
 - Start tmux window names with the first 8 characters of `$HD_THREAD_ID`, such as `${HD_THREAD_ID:0:8}-dev`.
 - Services and ports are shared by every thread in the husk.
-- A stop and a restore of the husk keep the commits, the uncommitted changes, and the untracked files that git does not ignore, in `/workspace/repo` and in each worktree in `/workspace/worktrees/`.
+- A stop and a restore of the husk keep the commits and the uncommitted changes in `/workspace/repo` and in each worktree in `/workspace/worktrees/`. They also keep the untracked files that git does not ignore, but if the backup is over its size limit, the untracked files are dropped first. Commit the work that you must keep.
 
 ## Claude Code subagents
 

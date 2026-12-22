@@ -985,6 +985,88 @@ test("a restore refuses a worktrees directory that is a symlink, and writes noth
   expect(readdirSync(target)).toEqual([]);
 });
 
+test("a restore refuses a worktree ID that is not one plain name, and makes no directory", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const head = host.git(host.repo("husk-1"), "rev-parse", "HEAD");
+  for (const [n, id] of ["../x", "a/b", ".x"].entries()) {
+    const worktrees = Buffer.from(JSON.stringify([{ id, branch: null, head }]));
+    const header = `${JSON.stringify({
+      version: 1,
+      branch: "main",
+      head,
+      parts: [{ name: "worktrees", bytes: worktrees.length }],
+    })}\n`;
+    const from = `old-${n}`;
+    mkdirSync(host.backupDir, { recursive: true });
+    writeFileSync(
+      backupFile(host.backupDir, from),
+      Buffer.concat([Buffer.from(header), worktrees]),
+    );
+    const huskId = `husk-${n + 2}`;
+    const result = await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId,
+      restoreFrom: from,
+    });
+    if (result.ok) throw new Error(`the spawn with ${id} did not fail`);
+    expect(result.error.code).toBe("restore-failed");
+    expect(result.error.message).toContain("bad worktree");
+    // The clone made only the repo and the home.
+    expect(readdirSync(join(host.root, huskId)).sort()).toEqual([
+      "home",
+      "repo",
+    ]);
+  }
+});
+
+test("a worktree's changes over the limit give worktree-changes -1 and fail the stop", async () => {
+  const limit = backupLimitBytes("1");
+  const host = await setupLocal({ backupLimitBytes: limit });
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const { a } = makeWorktreeWork(host);
+  writeFileSync(join(a, "big.bin"), "");
+  host.git(a, "add", "big.bin");
+  host.git(a, "commit", "-qm", "big");
+  // A tracked change over 1 MiB: its binary diff is larger still.
+  writeFileSync(
+    join(a, "big.bin"),
+    Buffer.concat(
+      Array.from({ length: 17 }, () =>
+        crypto.getRandomValues(new Uint8Array(64 * 1024)),
+      ),
+    ),
+  );
+  // As the host agent runs it.
+  const prepare = Bun.spawnSync([
+    "node",
+    "--input-type=module",
+    "-e",
+    readFileSync(join(HUSK_DIR, "backup.mjs"), "utf8"),
+    "--",
+    "prepare",
+    host.repo("husk-1"),
+    host.home("husk-1"),
+    String(limit),
+    host.worktrees("husk-1"),
+  ]);
+  const output = JSON.parse(prepare.stdout.toString());
+  rmSync(output.dir, { recursive: true, force: true });
+  expect(output.parts["worktree-changes"]).toBe(-1);
+
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (stopped.ok) throw new Error("the stop did not fail");
+  expect(stopped.error.message).toContain(
+    `the worktree-changes part of the backup is larger than ${limit} bytes`,
+  );
+  expect(existsSync(backupFile(host.backupDir, "husk-1"))).toBe(false);
+});
+
 test("a restore refuses a worktree path that exists, also a symlink to an empty directory", async () => {
   const host = await setupLocal();
   const { cp } = host;

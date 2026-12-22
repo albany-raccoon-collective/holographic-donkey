@@ -28,13 +28,15 @@ NoNewPrivileges=yes
 # With CAP_SETUID the runner could become uid 0 and write root-owned files,
 # so the file system is read-only for this unit, which includes Claude Code.
 # ProtectSystem=strict does not cover /home and /root; ProtectHome does.
-# Claude Code must write only these: the repo, its home (~/.claude holds the
-# sessions that --resume needs), and /tmp (it fails at start without
-# /tmp/claude-<uid>). /tmp stays shared with the terminal, not private.
+# Claude Code must write only these: the repo, the subthread worktrees in
+# /workspace/worktrees (#614), its home (~/.claude holds the sessions that
+# --resume needs), and /tmp (it fails at start without /tmp/claude-<uid>).
+# /tmp stays shared with the terminal, not private. The "-" lets the unit
+# start in a husk from an older base VM that has no /workspace/worktrees.
 # StateDirectory= is writable on its own.
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/workspace/repo /home/husk /tmp
+ReadWritePaths=/workspace/repo -/workspace/worktrees /home/husk /tmp
 # ProtectSystem=strict leaves /dev, /proc, and /sys writable, so uid 0 could
 # write the raw disk, sysctls, sysfs, and cgroups without a capability.
 # PrivateDevices gives the unit a /dev with only pseudo devices.

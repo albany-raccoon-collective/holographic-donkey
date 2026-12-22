@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { AgentEvent } from "@holographic-donkey/protocol";
+import type { AgentEvent, StreamChannel } from "@holographic-donkey/protocol";
 import type { SecretBox } from "./crypto.ts";
 import type { Db } from "./db.ts";
 import {
@@ -11,6 +11,7 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
+import { TURN_EVENTS_DROPPED_KIND } from "./turns.ts";
 
 // #568: a reader that sees a thread's event also sees each earlier event of
 // the thread, and the live stream sends the events in seq order.
@@ -348,6 +349,97 @@ test("a failed event transaction releases the thread's lock, and the next event 
   await until(() => live.seqs().length === 3);
   expect(live.seqs()).toEqual(all.map((e) => e.seq));
   live.close();
+});
+
+test("after a refused line, the lines already queued on its channel are not stored, and the replay stores them in order (#586)", async () => {
+  const { alice, threadId } = await githubThread();
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+  });
+  // Keep the server's end of each agent-events channel, to see when bytes
+  // reach the server.
+  const hub = h.app.services.hub;
+  const openAgentEvents = hub.openAgentEvents.bind(hub);
+  const channels: StreamChannel[] = [];
+  hub.openAgentEvents = (hostId, huskId) => {
+    const channel = openAgentEvents(hostId, huskId);
+    channels.push(channel);
+    return channel;
+  };
+  const running = await runningTurn(alice, threadId);
+  const live = openStream(alice, threadId);
+  await live.ready;
+  const [first] = channels;
+  if (!first?.onData) throw new Error("no agent-events channel");
+  const onData = first.onData;
+  let received = "";
+  first.onData = (data) => {
+    received += new TextDecoder().decode(data);
+    onData(data);
+  };
+  const runner = host.runners.get(running.huskId);
+  const transaction = h.db.transaction.bind(h.db);
+  // The first transaction that inserts `late` waits until `next` is in the
+  // channel's queue, and then fails before the commit.
+  let failed = false;
+  h.db.transaction = <T>(fn: (tx: Db) => Promise<T>) =>
+    transaction(async (tx) => {
+      let late = false;
+      const result = await fn({
+        ...tx,
+        query: <R>(text: string, params?: unknown[]) => {
+          if (
+            !failed &&
+            text.startsWith("INSERT INTO turn_events") &&
+            isLate(JSON.parse(String(params?.[2])))
+          ) {
+            late = true;
+          }
+          return tx.query<R>(text, params);
+        },
+      });
+      if (late) {
+        runner?.pushEvent(running.turnId, {
+          type: "system",
+          subtype: "status",
+          status: "next",
+        });
+        await until(() => received.includes('"next"'));
+        failed = true;
+        throw new Error("commit broke");
+      }
+      return result;
+    });
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "late",
+  });
+  await until(() => failed);
+  // The runner replays `late` and `next` on the next channel.
+  let all: Stored[] = [];
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length === 3;
+  });
+  expect(
+    all.map((e) =>
+      e.event.type === "turn.event"
+        ? (e.event.event as { status?: string }).status
+        : e.event.type,
+    ),
+  ).toEqual(["turn.started", "late", "next"]);
+  const seqs = all.map((e) => e.seq);
+  expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+  expect(channels.length).toBeGreaterThanOrEqual(2);
+  await until(() => live.seqs().length === 3);
+  expect(live.seqs()).toEqual(all.map((e) => e.seq));
+  live.close();
+  const notices = await h.db.query(
+    "SELECT 1 FROM thread_notices WHERE thread_id = $1 AND kind = $2",
+    [threadId, TURN_EVENTS_DROPPED_KIND],
+  );
+  expect(notices).toHaveLength(0);
 });
 
 test.skipIf(!process.env.HD_TEST_DATABASE_URL)(

@@ -162,7 +162,7 @@ export class SecondFactors {
     );
     if (!pending) return false;
     const secret = await this.box.open(pending.sealed, `totp-setup:${userId}`);
-    const result = await verifyTotp({
+    const result = await checkTotp({
       secret,
       token: code.trim(),
       epochTolerance: 30,
@@ -196,7 +196,7 @@ export class SecondFactors {
     );
     const lastStep =
       user.totp_last_step === null ? undefined : Number(user.totp_last_step);
-    const result = await verifyTotp({
+    const result = await checkTotp({
       secret,
       token: code.trim(),
       epochTolerance: 30,
@@ -423,6 +423,26 @@ export class SecondFactors {
         [userId],
       );
     });
+  }
+}
+
+/** The otplib errors for a token that is not 6 digits. */
+const TOKEN_ERRORS = new Set(["TokenLengthError", "TokenFormatError"]);
+
+/**
+ * Runs otplib `verify`. A token with the wrong length or a character that is
+ * not a digit is a code that does not match, the same as a wrong 6-digit code.
+ */
+async function checkTotp(
+  options: Parameters<typeof verifyTotp>[0],
+): Promise<Awaited<ReturnType<typeof verifyTotp>>> {
+  try {
+    return await verifyTotp(options);
+  } catch (error) {
+    if (error instanceof Error && TOKEN_ERRORS.has(error.name)) {
+      return { valid: false };
+    }
+    throw error;
   }
 }
 

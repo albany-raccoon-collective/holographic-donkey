@@ -480,6 +480,94 @@ describe("second factors", () => {
     expect(again.status).toBe(401);
   });
 
+  // Too long, too short, not digits, and the 16-character schema limit.
+  const BAD_FORMAT_CODES = ["1234567", "12345", "12345a", "9".repeat(16)];
+
+  /** A 6-digit code that is not the current one. */
+  async function wrongCode(secret: string): Promise<string> {
+    return (await totp(h, secret)) === "000000" ? "111111" : "000000";
+  }
+
+  test("a TOTP code that is not 6 digits gets the answer of a wrong code at the second-factor step", async () => {
+    const user = await activeUser(h, "alice");
+    const { client } = await login("alice");
+    const wrong = await client.req("POST", "/api/auth/second-factor/totp", {
+      code: await wrongCode(user.totpSecret),
+    });
+    expect(wrong.status).toBe(401);
+    expect(wrong.body.error.code).toBe("invalid-credentials");
+    for (const code of BAD_FORMAT_CODES) {
+      const reply = await client.req("POST", "/api/auth/second-factor/totp", {
+        code,
+      });
+      expect([code, reply.status, reply.body]).toEqual([
+        code,
+        wrong.status,
+        wrong.body,
+      ]);
+    }
+  });
+
+  test("a TOTP code that is not 6 digits gets the answer of a wrong code at reauth", async () => {
+    const user = await activeUser(h, "alice");
+    const wrong = await user.client.req("POST", "/api/auth/reauth", {
+      totpCode: await wrongCode(user.totpSecret),
+    });
+    expect(wrong.status).toBe(401);
+    expect(wrong.body.error.code).toBe("invalid-credentials");
+    for (const code of BAD_FORMAT_CODES) {
+      const reply = await user.client.req("POST", "/api/auth/reauth", {
+        totpCode: code,
+      });
+      expect([code, reply.status, reply.body]).toEqual([
+        code,
+        wrong.status,
+        wrong.body,
+      ]);
+    }
+  });
+
+  test("a TOTP code that is not 6 digits gets the answer of a wrong code at setup confirm", async () => {
+    await createUser(h, "alice");
+    const { client } = await login("alice");
+    const confirm = async (code: (secret: string) => Promise<string>) => {
+      const setup = await client.req("POST", "/api/me/totp/setup", {});
+      expect(setup.status).toBe(200);
+      return client.req("POST", "/api/me/totp/confirm", {
+        code: await code(setup.body.secret),
+      });
+    };
+    const wrong = await confirm(wrongCode);
+    expect(wrong.status).toBe(401);
+    expect(wrong.body.error.code).toBe("invalid-credentials");
+    for (const code of BAD_FORMAT_CODES) {
+      const reply = await confirm(async () => code);
+      expect([code, reply.status, reply.body]).toEqual([
+        code,
+        wrong.status,
+        wrong.body,
+      ]);
+    }
+    // The setup still works with a good code after the bad ones.
+    const good = await confirm((secret) => totp(h, secret));
+    expect(good.status).toBe(200);
+  });
+
+  test("a TOTP code that is not 6 digits counts against the rate limit", async () => {
+    const user = await activeUser(h, "alice");
+    const { client } = await login("alice");
+    const send = (code: string) =>
+      client.req("POST", "/api/auth/second-factor/totp", { code });
+    // The account has 5 free failures; the sixth failure starts the wait.
+    for (const code of [...BAD_FORMAT_CODES, "12", "abcdef"]) {
+      const reply = await send(code);
+      expect([code, reply.status]).toEqual([code, 401]);
+    }
+    const limited = await send(await totp(h, user.totpSecret));
+    expect(limited.status).toBe(429);
+    expect(limited.body.error.code).toBe("rate-limited");
+  });
+
   test("setup gives 10 recovery codes, each works one time", async () => {
     // Enroll through the API, because the codes must come from the confirm reply.
     await createUser(h, "alice");

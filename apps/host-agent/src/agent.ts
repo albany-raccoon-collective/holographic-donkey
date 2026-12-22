@@ -74,8 +74,9 @@ import {
 } from "./template.ts";
 
 /**
- * The token relay socket in each husk, owned by the husk user with mode 0600.
- * The git credential helper and `apiKeyHelper` call it.
+ * The relay socket in each husk, owned by the husk user with mode 0600.
+ * The git credential helper and `apiKeyHelper` call `POST /token`, and
+ * `hd-mcp` calls `POST /mcp` (#369).
  */
 export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
 /**

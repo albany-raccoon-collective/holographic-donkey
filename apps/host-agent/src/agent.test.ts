@@ -4080,7 +4080,12 @@ async function mcpSetup(
       body,
       unix: socket,
     });
-    return { status: res.status, body: await res.json() };
+    const json = (await res.json()) as {
+      ok: boolean;
+      answer?: { id: unknown; [key: string]: unknown };
+      error?: { code: string; message: string };
+    };
+    return { status: res.status, body: json };
   };
   const hdMcp = async (args: string[], stdin = "") => {
     const child = Bun.spawn(["node", join(HUSK_DIR, "hd-mcp.mjs"), ...args], {
@@ -4210,7 +4215,7 @@ test("a delete ends the husk's running turn for POST /mcp", async () => {
 });
 
 test("POST /mcp refuses a body over 1 MiB with 413, and a body that is not one JSON-RPC message, or that names huskId or turnId, with 400", async () => {
-  const { cp, post, toRunner } = await mcpSetup();
+  const { cp, post, socket, toRunner } = await mcpSetup();
   await toRunner(turnStart("turn-1"));
   const sized = (bytes: number) => {
     const head =
@@ -4223,6 +4228,22 @@ test("POST /mcp refuses a body over 1 MiB with 413, and a body that is not one J
   const big = await post(sized(RELAY_MCP_MAX_BODY_BYTES + 1));
   expect(big.status).toBe(413);
   expect(big.body.ok).toBe(false);
+  // A chunked body has no Content-Length; the relay counts its bytes.
+  const text = sized(RELAY_MCP_MAX_BODY_BYTES + 1);
+  const chunked = await fetch("http://relay/mcp", {
+    method: "POST",
+    body: new ReadableStream({
+      start(controller) {
+        const bytes = new TextEncoder().encode(text);
+        for (let i = 0; i < bytes.length; i += 65536) {
+          controller.enqueue(bytes.slice(i, i + 65536));
+        }
+        controller.close();
+      },
+    }),
+    unix: socket,
+  });
+  expect(chunked.status).toBe(413);
   expect(cp.mcpRequests).toHaveLength(1);
 
   for (const body of [
@@ -4288,7 +4309,7 @@ test("a POST /mcp call gets 503 unavailable after the timeout, and a late answer
   await settle();
   const next = await post('{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
   expect(next.status).toBe(200);
-  expect(next.body.answer.id).toBe(2);
+  expect(next.body.answer?.id).toBe(2);
   expect(wire.invalid).toEqual([]);
 });
 

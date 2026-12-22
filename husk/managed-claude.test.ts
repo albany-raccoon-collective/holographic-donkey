@@ -33,7 +33,7 @@ test("the hd section names only tools of the control plane, and the ones that st
   // The handlers never run, so the services are not needed.
   const tools = new Set(mcpTools({} as Services).map((tool) => tool.name));
   const named = [...(section ?? "").matchAll(/`([a-z]+(?:_[a-z]+)+)`/g)].map(
-    (match) => match[1],
+    (match) => match[1] ?? "",
   );
   expect(named.length).toBeGreaterThan(0);
   for (const name of named) expect(tools).toContain(name);

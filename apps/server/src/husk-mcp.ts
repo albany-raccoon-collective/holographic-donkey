@@ -12,28 +12,33 @@ import { type McpCaller, toolError } from "./mcp-tools.ts";
 
 // MCP calls from a husk (#370). The host agent sends each JSON-RPC message
 // of `hd-mcp` in the husk as `husk.mcp`, with the husk's ID. The control
-// plane runs it with the tools and the JSON-RPC handler of `/mcp`, as the
-// sender of the husk's running turn, with scope `send` (#367 D2 D, #367 U2). The tools
-// check the sender's rights, as for the web UI. A husk with no running turn,
-// or whose running turn is not the call's `turnId` (#592, #371), gets
-// `no-active-turn` for every message, also `initialize`. Each `tools/call`
-// counts against the husk call rates (#371).
+// plane runs it with the tools and the JSON-RPC handler of `/mcp`. It runs it
+// as the sender of the husk's running turn, with scope `send` (#367 D2 D,
+// #367 U2). The tools check the sender's rights, as for the web UI. Some
+// husks have no running turn, or a running turn that is not the call's
+// `turnId` (#592, #371). Such a husk gets `no-active-turn` for every message,
+// also `initialize`. Each `tools/call` counts against the husk call rates
+// (#371).
 //
 // After a reconnect, the host agent sends each unanswered `husk.mcp` again,
 // unchanged, with the same `requestId` (#629). The server keeps the answer of
-// each frame by host ID and `requestId`, so a resend gets the first answer,
-// or waits for the first run, and does not run or count again. The map is in
-// memory: a resend after a server restart can run a call again.
+// each frame by host ID and `requestId`. A resend gets the first answer, or
+// waits for the first run. It does not run or count again. The map is in
+// memory, so a resend after a server restart can run a call again.
 
 type Answer = HuskMcpResult["response"];
 
 /**
- * How long the server keeps an answer after the call ends (#629): longer than
- * the 60 s that the host agent waits for an answer.
+ * How long the server keeps an answer after the call ends (#629). This is
+ * longer than the 60 s that the host agent waits for an answer.
  */
 export const KEEP_ANSWER_MS = 5 * 60_000;
 
+/** The most answers that the server keeps for one host (#629). */
+export const MAX_KEPT_PER_HOST = 10_000;
+
 interface Kept {
+  hostId: string;
   /** The SHA-256 of the frame: a resend is the same frame. */
   frame: string;
   answer: Promise<Answer>;
@@ -55,6 +60,8 @@ export class HuskMcpCalls {
       rates: HuskCallRates;
       /** Milliseconds, for the expiry of the kept answers. */
       now: () => number;
+      /** The most kept answers for each host. The default is `MAX_KEPT_PER_HOST`. */
+      maxKeptPerHost?: number;
     },
   ) {}
 
@@ -67,43 +74,69 @@ export class HuskMcpCalls {
   }
 
   /**
-   * Answers one `husk.mcp` from `hostId`. A frame that has the key of an
-   * earlier frame (host ID and `requestId`) and is the same frame gets the
-   * answer of the earlier frame, also while that call still runs. A
-   * different frame with the same key, such as after a host agent restart
-   * that starts its request IDs again, runs on its own and takes the key.
+   * Answers one `husk.mcp` from `hostId`. The key of a frame is its host ID
+   * and `requestId`. A frame with the key of an earlier frame, and the same
+   * content, gets the answer of the earlier frame. This is also true while
+   * that call still runs. A host agent restart starts its request IDs again.
+   * So a different frame with the same key runs on its own and takes the key.
+   * A thrown run is kept too, so its resend gets `unavailable` again.
+   *
+   * At the limit of a host, the oldest ended entry of that host goes first.
+   * If all the entries of the host still run, the call runs without a kept
+   * answer.
    */
   answer(hostId: string, request: HuskMcp): Promise<Answer> {
     const now = this.deps.now();
-    for (const [key, kept] of this.kept) {
-      if (kept.expiresAt <= now) this.kept.delete(key);
-    }
     const key = JSON.stringify([hostId, request.requestId]);
+    let count = 0;
+    let oldest: string | undefined;
+    let oldestEnd = Number.POSITIVE_INFINITY;
+    for (const [k, kept] of this.kept) {
+      if (kept.expiresAt <= now) {
+        this.kept.delete(k);
+      } else if (kept.hostId === hostId && k !== key) {
+        count++;
+        if (kept.expiresAt < oldestEnd) {
+          oldest = k;
+          oldestEnd = kept.expiresAt;
+        }
+      }
+    }
     const frame = createHash("sha256")
       .update(JSON.stringify(request))
       .digest("hex");
     const kept = this.kept.get(key);
     if (kept?.frame === frame) return kept.answer;
+    const answer = this.run(hostId, request);
+    if (count >= (this.deps.maxKeptPerHost ?? MAX_KEPT_PER_HOST)) {
+      if (oldest === undefined) {
+        this.deps.log.warn("husk mcp answer not kept: all entries run", {
+          hostId,
+        });
+        return answer;
+      }
+      this.kept.delete(oldest);
+    }
     const entry: Kept = {
+      hostId,
       frame,
-      answer: this.run(hostId, request),
+      answer,
       expiresAt: Number.POSITIVE_INFINITY,
     };
     this.kept.set(key, entry);
     const ended = () => {
       entry.expiresAt = this.deps.now() + KEEP_ANSWER_MS;
     };
-    entry.answer.then(ended, ended);
-    return entry.answer;
+    answer.then(ended, ended);
+    return answer;
   }
 
   /**
-   * Runs one `husk.mcp` from `hostId`. The husk must be on that host, and
-   * its running turn must be `request.turnId`, when the call comes. So a
-   * call of an ended turn, also one that the host agent sends again after a
-   * reconnect and that did not come before, gets `no-active-turn`. A turn
-   * that ends during the call does not stop it; the next call gets
-   * `no-active-turn`.
+   * Runs one `husk.mcp` from `hostId`. When the call comes, the husk must be
+   * on that host, and its running turn must be `request.turnId`. So a call of
+   * an ended turn gets `no-active-turn`. This is also true for a resend after
+   * a reconnect whose first copy did not come. A turn that ends during the
+   * call does not stop it. The next call gets `no-active-turn`.
    */
   private async run(hostId: string, request: HuskMcp): Promise<Answer> {
     const turn = await one<{

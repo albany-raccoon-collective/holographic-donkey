@@ -99,19 +99,29 @@ describe("auth request limits (#643)", () => {
     expect(ok.status).toBe(200);
   });
 
-  test("TOTP routes refuse a code of 17 characters", async () => {
+  test("TOTP routes refuse a code of 17 characters, and take 16", async () => {
     const alice = await activeUser(h, "alice");
     const long = "1".repeat(17);
+    const at = "1".repeat(16);
+    /** The answer of a code that gets past the schema and does not match. */
+    const notMatched = (reply: Reply) => {
+      expect(reply.status).toBe(401);
+      expect(reply.body.error.code).toBe("invalid-credentials");
+    };
     const client = await halfLoggedIn();
     refused(
       await client.req("POST", "/api/auth/second-factor/totp", { code: long }),
       ["code"],
     );
-    // No check of 16 characters here: a code that is not 6 digits gives
-    // 500 after the schema (#644).
+    notMatched(
+      await client.req("POST", "/api/auth/second-factor/totp", { code: at }),
+    );
 
     refused(
       await alice.client.req("POST", "/api/auth/reauth", { totpCode: long }),
+    );
+    notMatched(
+      await alice.client.req("POST", "/api/auth/reauth", { totpCode: at }),
     );
 
     await reauth(h, alice);
@@ -121,6 +131,9 @@ describe("auth request limits (#643)", () => {
     refused(
       await alice.client.req("POST", "/api/me/totp/confirm", { code: long }),
       ["code"],
+    );
+    notMatched(
+      await alice.client.req("POST", "/api/me/totp/confirm", { code: at }),
     );
   });
 

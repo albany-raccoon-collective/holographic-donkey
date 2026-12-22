@@ -199,6 +199,17 @@ Agreed on #25:
 - The token relay is HTTP on `/run/holographic-donkey/relay.sock`, owned by `husk`, mode 0600.
   `POST /token` takes the `request` field of `TokenRequestSchema` without a `huskId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
   The host agent runs `husk/relay-bridge.mjs` in each running husk as root, so it adds the husk's ID itself.
+- The same socket serves `POST /mcp` (#369): one JSON-RPC message, `RelayMcpRequestSchema`.
+  The bridge answers a body over 1 MiB with 413 and passes the body to the host agent as text.
+  The host agent answers 400 for a body that is not one JSON-RPC message, or that names `huskId` or `turnId`.
+  It sends `husk.mcp` with the husk's ID, the running turn's ID, and the checked body unchanged, not the parsed object (#585 review).
+  It answers with the `response` of `husk.mcp.result` and the status of `relayMcpStatus`: 200 also for a notification's `accepted` and for a tool error or a JSON-RPC error.
+  The running turn comes from the `agent-events` channel: a `turn.start` or the turn in a `turn.resume` from the control plane sets it, and that turn's `turn.ended` from the runner, an empty `turn.resume`, a stop, or a delete clears it.
+  The host agent only reads the `agent-events` lines that it relays; it does not change, hold back, or reorder a byte (decision on #369).
+  Only lines from the control plane set the turn, so the turn ID never comes from the husk (#592).
+  When no turn runs, the host agent sends no `husk.mcp` and answers 403 `no-active-turn` itself (#592).
+  Without a connection, the call waits and is sent again after the next `register.accepted`, with its first `turnId`.
+  After `MCP_TIMEOUT_MS` (60 s) with no answer, it answers 503 `unavailable`, and drops a late answer.
 - The agent runner listens on `/run/holographic-donkey/agent-runner.sock`, which systemd creates for it (`agent-runner.socket`), owned by `hd-runner`, mode 0600.
   `/run/holographic-donkey` is root:root 0755 through tmpfiles.d.
   The host agent connects to it as root, one connection per `agent-events` channel, and passes bytes through unchanged.
@@ -246,7 +257,7 @@ Agreed on #25:
 Each husk runs the services of its repo's `.amp/services.yaml` with `hd-services` (`husk/services/`, #79).
 Services are systemd user units of `husk`, so they keep running through a pause and come back after a stop and start.
 
-- At spawn, the host agent installs `/opt/holographic-donkey/hd-services.mjs`, `/usr/local/bin/hd-services`, `/opt/holographic-donkey/amp.mjs` with its wrapper `/usr/local/bin/amp` (the `amp` shim), and the managed `/etc/claude-code/CLAUDE.md`.
+- At spawn, the host agent installs `/opt/holographic-donkey/hd-services.mjs`, `/usr/local/bin/hd-services`, `/opt/holographic-donkey/amp.mjs` with its wrapper `/usr/local/bin/amp` (the `amp` shim), `/opt/holographic-donkey/hd-mcp.mjs` with its wrapper `/usr/local/bin/hd-mcp` (#369), and the managed `/etc/claude-code/CLAUDE.md`.
   It runs `loginctl enable-linger husk`, and waits up to 10 s for husk's user manager.
   Spawn does this, not `build-base.sh`, so a template from an older base VM also works.
 - After each spawn and each wake of a `stopped` husk, after `~/.env` and `.agents/resume`, it runs `hd-services ensure --boot --json` as `husk`, with a 120 s timeout.

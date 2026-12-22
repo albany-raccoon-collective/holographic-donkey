@@ -189,6 +189,26 @@ test.if(inGroup("a"))(
     const cp = new FakeControlPlane({
       tokens,
       heartbeatIntervalMs: 60_000,
+      // tools/list through hd-mcp (#369) gets one tool. Another request
+      // gets "method not found", and a notification is accepted.
+      mcp: ({ message }) => {
+        if (!("id" in message)) return { ok: true, accepted: true };
+        return {
+          ok: true,
+          answer:
+            message.method === "tools/list"
+              ? {
+                  jsonrpc: "2.0",
+                  id: message.id,
+                  result: { tools: [{ name: "fake_tool" }] },
+                }
+              : {
+                  jsonrpc: "2.0",
+                  id: message.id,
+                  error: { code: -32601, message: "no method" },
+                },
+        };
+      },
       env: (request) =>
         request.huskId === huskId
           ? { ok: true, entries: secrets, portalUrl: null, threadId: null }
@@ -376,6 +396,31 @@ test.if(inGroup("a"))(
         type: "turn.started",
         turnId: "turn-1",
       });
+
+      // #369: while turn-1 runs, hd-mcp, as husk, sends tools/list through
+      // the relay, and the host agent adds the husk's ID and the turn's ID.
+      const listed = await exec([
+        "sh",
+        "-c",
+        `printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | hd-mcp`,
+      ]);
+      expect(listed.exitCode).toBe(0);
+      expect(JSON.parse(listed.stdout)).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { tools: [{ name: "fake_tool" }] },
+      });
+      expect(
+        cp.mcpRequests.map((r) =>
+          JSON.stringify([r.huskId, r.turnId, r.message]),
+        ),
+      ).toContain(
+        JSON.stringify([
+          huskId,
+          "turn-1",
+          { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        ]),
+      );
 
       // #238: the image has the Claude Code that build-base.sh pins at
       // /usr/bin/claude, and the runner starts it by that path.

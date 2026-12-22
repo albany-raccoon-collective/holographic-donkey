@@ -35,7 +35,7 @@ import {
   type TurnEnded,
 } from "@holographic-donkey/protocol";
 import { AGENT_PATH_MAX_LENGTH } from "./agent-path.ts";
-import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
+import { AgentRunner, type AgentRunnerOptions, MCP_CONFIG } from "./runner.ts";
 import { listenAgentRunner } from "./server.ts";
 import { TurnLog } from "./turn-log.ts";
 
@@ -212,6 +212,18 @@ test("a turn sends turn.started, each event unchanged, and turn.ended", async ()
     "--thinking-display",
     "summarized",
   ]);
+  // One stdio server, hd, runs hd-mcp (#369). Without --strict-mcp-config,
+  // the repo's .mcp.json still loads.
+  const mcpConfigs = (run?.args ?? []).filter((a) =>
+    a.startsWith("--mcp-config"),
+  );
+  expect(mcpConfigs).toEqual([`--mcp-config=${JSON.stringify(MCP_CONFIG)}`]);
+  expect(MCP_CONFIG).toEqual({
+    mcpServers: {
+      hd: { type: "stdio", command: "/usr/local/bin/hd-mcp", args: [] },
+    },
+  });
+  expect(run?.args).not.toContain("--strict-mcp-config");
   // Claude Code never gets a credential from the runner's environment.
   expect(run?.envNames).not.toContain("ANTHROPIC_API_KEY");
   expect(run?.envNames).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");

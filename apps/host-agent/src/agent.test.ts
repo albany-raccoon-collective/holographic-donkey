@@ -27,10 +27,13 @@ import {
   HUSK_ENV_PATH,
   HUSK_PAUSED_REASON,
   HUSK_STOPPED_REASON,
+  type HuskMcp,
+  type HuskMcpResult,
   type HuskState,
   type Job,
   type JobResult,
   PORTAL_URL_PATH,
+  RELAY_MCP_MAX_BODY_BYTES,
   STREAM_INITIAL_WINDOW,
   servicesReportExamples,
   THREAD_ID_PATH,
@@ -44,6 +47,7 @@ import {
   HostAgent,
   HUSK_DELETED_CHANNEL_REASON,
   HUSK_WAKE_FAILED_CHANNEL_REASON,
+  MCP_TIMEOUT_MS,
   NO_TERMINAL_REASON,
   TERMINAL_DOWN_REASON,
   TERMINAL_STALLED_REASON,
@@ -131,8 +135,10 @@ function link(cp: FakeControlPlane) {
   cp.accept(cpEnd);
   const invalid: string[] = [];
   const held: Frame[] = [];
+  const heldMcp: Frame[] = [];
   const state = {
     holdCredit: false,
+    holdMcpResults: false,
     dropAcks: false,
     framesFromHost: [] as Frame[],
   };
@@ -166,6 +172,14 @@ function link(cp: FakeControlPlane) {
       held.push(frame);
       return;
     }
+    if (
+      state.holdMcpResults &&
+      typeof frame === "string" &&
+      frame.includes('"husk.mcp.result"')
+    ) {
+      heldMcp.push(frame);
+      return;
+    }
     if (!toHost.closed) toHost.send(frame);
   };
   toHost.onClose = () => toCp.close();
@@ -178,6 +192,10 @@ function link(cp: FakeControlPlane) {
     releaseCredit: () => {
       state.holdCredit = false;
       for (const frame of held.splice(0)) toHost.send(frame);
+    },
+    releaseMcpResults: () => {
+      state.holdMcpResults = false;
+      for (const frame of heldMcp.splice(0)) toHost.send(frame);
     },
   };
 }
@@ -197,6 +215,7 @@ async function setup(
     cp?: FakeControlPlane;
     log?: (message: string) => void;
     tokenTimeoutMs?: number;
+    mcpTimeoutMs?: number;
     runningHusks?: number;
     capacityIntervalMs?: number;
   } = {},
@@ -209,6 +228,7 @@ async function setup(
     store: options.store,
     log: options.log ?? (() => {}),
     tokenTimeoutMs: options.tokenTimeoutMs,
+    mcpTimeoutMs: options.mcpTimeoutMs,
     runningHusks: options.runningHusks,
     capacityIntervalMs: options.capacityIntervalMs,
   });
@@ -3962,3 +3982,529 @@ test("the host agent starts hd-services watch again 5 s after it exits", async (
   await settle();
   expect(cp.servicesReports.at(-1)).toMatchObject({ huskId: "husk-1" });
 }, 10_000);
+
+// MCP calls from a husk (#369): the real relay bridge and the real hd-mcp
+// run on this machine, as if in the husk. The agent runner is a FakeProcess.
+
+/** Answers as the control plane does: `tools/list`, `tools/call`, and an unknown method. */
+function mcpAnswers(request: HuskMcp): HuskMcpResult["response"] {
+  const { message } = request;
+  if (!("id" in message)) return { ok: true, accepted: true };
+  const { id } = message;
+  if (message.method === "tools/list") {
+    return {
+      ok: true,
+      answer: {
+        jsonrpc: "2.0",
+        id,
+        result: { tools: [{ name: "get_thread" }] },
+      },
+    };
+  }
+  if (message.method === "tools/call") {
+    const name = message.params?.name;
+    if (name === "boom") {
+      return {
+        ok: true,
+        answer: { jsonrpc: "2.0", id, error: { code: -32602, message: "bad" } },
+      };
+    }
+    return {
+      ok: true,
+      answer: {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: `ran ${String(name)}` }],
+          isError: name === "fails",
+        },
+      },
+    };
+  }
+  return {
+    ok: true,
+    answer: { jsonrpc: "2.0", id, result: { method: message.method } },
+  };
+}
+
+async function mcpSetup(
+  options: {
+    mcp?: (request: HuskMcp) => HuskMcpResult["response"] | undefined;
+    mcpTimeoutMs?: number;
+  } = {},
+) {
+  const dir = mkdtempSync(join(tmpdir(), "relay-mcp-"));
+  tempDirs.push(dir);
+  const socket = join(dir, "relay.sock");
+  const runners: FakeProcess[] = [];
+  const driver = new FakeDriver({
+    open: (huskId, command) => {
+      if (command.includes(HUSK_FILES.relayBridge)) {
+        return spawnProcess([
+          "node",
+          join(HUSK_DIR, "relay-bridge.mjs"),
+          socket,
+        ]);
+      }
+      const process = new FakeProcess(huskId, command);
+      if (command.includes(HUSK_FILES.connect)) runners.push(process);
+      return process;
+    },
+  });
+  const cp = new FakeControlPlane({ mcp: options.mcp ?? mcpAnswers });
+  const ctx = await setup({ driver, cp, mcpTimeoutMs: options.mcpTimeoutMs });
+  await cp.sendJob("chocolate", spawn);
+  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
+    await Bun.sleep(20);
+  }
+  const events = cp.openStream("chocolate", {
+    kind: "agent-events",
+    huskId: "husk-1",
+  });
+  await settle();
+  const runner = runners.at(-1);
+  if (!runner) throw new Error("no runner connection");
+  /** Sends one line from the control plane to the runner. */
+  const toRunner = async (message: object) => {
+    events.write(new TextEncoder().encode(`${JSON.stringify(message)}\n`));
+    await settle();
+  };
+  /** Sends one line from the runner to the control plane. */
+  const fromRunner = async (message: object) => {
+    runner.emit(`${JSON.stringify(message)}\n`);
+    await settle();
+  };
+  const post = async (body: string, path = "/mcp") => {
+    const res = await fetch(`http://relay${path}`, {
+      method: "POST",
+      body,
+      unix: socket,
+    });
+    const json = (await res.json()) as {
+      ok: boolean;
+      accepted?: boolean;
+      answer?: { id: unknown; [key: string]: unknown };
+      error?: { code: string; message: string };
+    };
+    return { status: res.status, body: json };
+  };
+  const hdMcp = async (args: string[], stdin = "") => {
+    const child = Bun.spawn(["node", join(HUSK_DIR, "hd-mcp.mjs"), ...args], {
+      stdin: new TextEncoder().encode(stdin),
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, HD_RELAY_SOCKET: socket },
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    return { stdout, stderr, code };
+  };
+  return {
+    ...ctx,
+    socket,
+    runner,
+    runners,
+    events,
+    toRunner,
+    fromRunner,
+    post,
+    hdMcp,
+  };
+}
+
+const turnStart = (turnId: string) => ({
+  type: "turn.start",
+  threadId: "thread-1",
+  turnId,
+  text: "hi",
+});
+
+test("hd-mcp sends each message to the control plane unchanged, with the husk's ID and the running turn's ID, and writes each answer", async () => {
+  const { cp, wire, toRunner, hdMcp } = await mcpSetup();
+  await toRunner(turnStart("turn-1"));
+  // `__proto__` stays in the frame, because the host agent sends on the
+  // text that it checked and not the parsed object (#585 review).
+  const list =
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"__proto__":{"x":1},"cursor":"c"}}';
+  const lines = [
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    list,
+  ];
+  const { stdout, code } = await hdMcp([], `${lines.join("\n")}\n`);
+  expect(code).toBe(0);
+  const answers = stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  // A notification gets no line.
+  expect(answers.sort((a, b) => a.id - b.id)).toEqual([
+    { jsonrpc: "2.0", id: 1, result: { method: "initialize" } },
+    { jsonrpc: "2.0", id: 2, result: { tools: [{ name: "get_thread" }] } },
+  ]);
+  expect(cp.mcpRequests.map((r) => [r.huskId, r.turnId])).toEqual([
+    ["husk-1", "turn-1"],
+    ["husk-1", "turn-1"],
+    ["husk-1", "turn-1"],
+  ]);
+  const frames = wire.state.framesFromHost.filter(
+    (f): f is string => typeof f === "string" && f.includes('"husk.mcp"'),
+  );
+  expect(frames).toHaveLength(3);
+  for (const line of lines) {
+    expect(frames.some((f) => f.endsWith(`,"message":${line}}`))).toBe(true);
+  }
+  expect(wire.invalid).toEqual([]);
+});
+
+test("POST /mcp gets 403 no-active-turn and sends no husk.mcp while no turn runs: before turn.start, after turn.ended, and after an empty turn.resume", async () => {
+  const { cp, post, toRunner, fromRunner } = await mcpSetup();
+  const call = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  const noTurn = {
+    status: 403,
+    body: {
+      ok: false,
+      error: {
+        code: "no-active-turn",
+        message: "No turn is running in this husk.",
+      },
+    },
+  };
+  expect(await post(call)).toEqual(noTurn);
+  expect(cp.mcpRequests).toEqual([]);
+  // The husk cannot set the turn: a turn.start from the runner's side is not
+  // a turn that the control plane started.
+  await fromRunner(turnStart("turn-from-husk"));
+  await fromRunner({ type: "turn.started", turnId: "turn-from-husk" });
+  expect(await post(call)).toEqual(noTurn);
+  expect(cp.mcpRequests).toEqual([]);
+
+  await toRunner(turnStart("turn-1"));
+  expect((await post(call)).status).toBe(200);
+  // The end of another turn does not end this one.
+  await fromRunner({
+    type: "turn.ended",
+    turnId: "turn-0",
+    outcome: { status: "completed" },
+  });
+  expect((await post(call)).status).toBe(200);
+  await fromRunner({
+    type: "turn.ended",
+    turnId: "turn-1",
+    outcome: { status: "completed" },
+  });
+  expect(await post(call)).toEqual(noTurn);
+  expect(cp.mcpRequests.map((r) => r.turnId)).toEqual(["turn-1", "turn-1"]);
+
+  // A new channel's turn.resume names the turn that still runs.
+  await toRunner({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-2", afterSeq: 4 }],
+  });
+  expect((await post(call)).status).toBe(200);
+  expect(cp.mcpRequests.at(-1)?.turnId).toBe("turn-2");
+  await toRunner({ type: "turn.resume", turns: [] });
+  expect(await post(call)).toEqual(noTurn);
+  expect(cp.mcpRequests).toHaveLength(3);
+});
+
+test("a delete ends the husk's running turn for POST /mcp", async () => {
+  const { cp, post, socket, toRunner } = await mcpSetup();
+  await toRunner(turnStart("turn-1"));
+  const call = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  expect((await post(call)).status).toBe(200);
+  const deleted = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+  });
+  expect(deleted.ok).toBe(true);
+  // A husk with the same ID again, and no turn.start since.
+  rmSync(socket, { force: true });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
+    await Bun.sleep(20);
+  }
+  expect((await post(call)).status).toBe(403);
+  expect(cp.mcpRequests).toHaveLength(1);
+});
+
+test("POST /mcp refuses a body over 1 MiB with 413, and a body that is not one JSON-RPC message, or that names huskId or turnId, with 400", async () => {
+  const { cp, post, socket, toRunner } = await mcpSetup();
+  await toRunner(turnStart("turn-1"));
+  const sized = (bytes: number) => {
+    const head =
+      '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"';
+    const tail = '"}}';
+    return `${head}${"x".repeat(bytes - head.length - tail.length)}${tail}`;
+  };
+  expect(RELAY_MCP_MAX_BODY_BYTES).toBe(1024 * 1024);
+  expect((await post(sized(RELAY_MCP_MAX_BODY_BYTES))).status).toBe(200);
+  const big = await post(sized(RELAY_MCP_MAX_BODY_BYTES + 1));
+  expect(big.status).toBe(413);
+  expect(big.body.ok).toBe(false);
+  // A chunked body has no Content-Length; the relay counts its bytes.
+  const text = sized(RELAY_MCP_MAX_BODY_BYTES + 1);
+  const chunked = await fetch("http://relay/mcp", {
+    method: "POST",
+    body: new ReadableStream({
+      start(controller) {
+        const bytes = new TextEncoder().encode(text);
+        for (let i = 0; i < bytes.length; i += 65536) {
+          controller.enqueue(bytes.slice(i, i + 65536));
+        }
+        controller.close();
+      },
+    }),
+    unix: socket,
+  });
+  expect(chunked.status).toBe(413);
+  expect(cp.mcpRequests).toHaveLength(1);
+
+  for (const body of [
+    "not json",
+    '[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]',
+    '{"jsonrpc":"1.0","id":1,"method":"tools/list"}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","huskId":"husk-2"}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","turnId":"turn-9"}',
+  ]) {
+    const refused = await post(body);
+    expect([body, refused.status]).toEqual([body, 400]);
+    expect(refused.body.ok).toBe(false);
+  }
+  expect(cp.mcpRequests).toHaveLength(1);
+  expect((await post("{}", "/other")).status).toBe(404);
+});
+
+test("a POST /mcp call waits for a reconnect and is sent again with its first turnId", async () => {
+  const { agent, cp, wire, post, toRunner } = await mcpSetup();
+  await toRunner(turnStart("turn-1"));
+  wire.drop();
+  await settle();
+  const answer = post('{"jsonrpc":"2.0","id":7,"method":"tools/list"}');
+  await Bun.sleep(100);
+  expect(cp.mcpRequests).toEqual([]);
+  const next = link(cp);
+  expect((await agent.connect(next.hostEnd)).type).toBe("register.accepted");
+  expect(await answer).toEqual({
+    status: 200,
+    body: {
+      ok: true,
+      answer: {
+        jsonrpc: "2.0",
+        id: 7,
+        result: { tools: [{ name: "get_thread" }] },
+      },
+    },
+  });
+  expect(cp.mcpRequests.map((r) => r.turnId)).toEqual(["turn-1"]);
+  expect(next.invalid).toEqual([]);
+});
+
+test("a POST /mcp call gets 503 unavailable after the timeout, and a late answer is dropped", async () => {
+  expect(MCP_TIMEOUT_MS).toBe(60_000);
+  const { wire, post, toRunner } = await mcpSetup({ mcpTimeoutMs: 300 });
+  await toRunner(turnStart("turn-1"));
+  wire.state.holdMcpResults = true;
+  const started = Date.now();
+  const late = await post('{"jsonrpc":"2.0","id":1,"method":"tools/list"}');
+  expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+  expect(late).toEqual({
+    status: 503,
+    body: {
+      ok: false,
+      error: {
+        code: "unavailable",
+        message: "The control plane did not answer in time.",
+      },
+    },
+  });
+  // The late answer finds no call, and the next call gets its own answer.
+  wire.releaseMcpResults();
+  await settle();
+  const next = await post('{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
+  expect(next.status).toBe(200);
+  expect(next.body.answer?.id).toBe(2);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("hd-mcp call sends one tools/call and prints its result, and a tool error, a JSON-RPC error, or a relay error exits with code 1", async () => {
+  const { cp, toRunner, hdMcp } = await mcpSetup();
+  const refused = await hdMcp(["call", "get_thread", '{"threadId":"t-1"}']);
+  expect(refused.code).toBe(1);
+  expect(refused.stderr).toContain("no-active-turn");
+
+  await toRunner(turnStart("turn-1"));
+  const ran = await hdMcp(["call", "get_thread", '{"threadId":"t-1"}']);
+  expect(ran.code).toBe(0);
+  expect(JSON.parse(ran.stdout)).toEqual({
+    content: [{ type: "text", text: "ran get_thread" }],
+    isError: false,
+  });
+  expect(cp.mcpRequests.at(-1)?.message).toEqual({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "get_thread", arguments: { threadId: "t-1" } },
+  });
+  const withServer = await hdMcp(["--server", "hd", "call", "list_projects"]);
+  expect(withServer.code).toBe(0);
+  expect(cp.mcpRequests.at(-1)?.message).toMatchObject({
+    params: { name: "list_projects", arguments: {} },
+  });
+
+  const toolError = await hdMcp(["call", "fails"]);
+  expect(toolError.code).toBe(1);
+  expect(JSON.parse(toolError.stdout).isError).toBe(true);
+  const rpcError = await hdMcp(["call", "boom"]);
+  expect(rpcError.code).toBe(1);
+  expect(rpcError.stderr).toContain("bad");
+  const badJson = await hdMcp(["call", "get_thread", "{"]);
+  expect(badJson.code).toBe(2);
+});
+
+test("hd-mcp --server accepts only hd, and a relay error answers a request with a JSON-RPC error", async () => {
+  const { cp, hdMcp } = await mcpSetup();
+  for (const args of [["--server", "github"], ["--server"], ["nope"]]) {
+    const run = await hdMcp(args, '{"jsonrpc":"2.0","id":1,"method":"x"}\n');
+    expect([args, run.code]).toEqual([args, 2]);
+    expect(run.stdout).toBe("");
+  }
+  expect(cp.mcpRequests).toEqual([]);
+  // No turn runs, so the relay answers 403, and the client gets an error answer.
+  const served = await hdMcp(
+    ["--server", "hd"],
+    '{"jsonrpc":"2.0","id":"a","method":"tools/list"}\n{"jsonrpc":"2.0","id":42,"method":"tools/list"}\n',
+  );
+  expect(served.code).toBe(0);
+  const refusals = served.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  // Each error answer keeps its request's ID, a string or a number.
+  const error = {
+    code: -32000,
+    message: "no-active-turn: No turn is running in this husk.",
+  };
+  expect(refusals).toHaveLength(2);
+  expect(refusals).toContainEqual({ jsonrpc: "2.0", id: "a", error });
+  expect(refusals).toContainEqual({ jsonrpc: "2.0", id: 42, error });
+});
+
+test("installHuskFiles installs hd-mcp in /opt, and /usr/local/bin/hd-mcp runs it with node", async () => {
+  const driver = new FakeDriver();
+  await installHuskFiles(driver, "husk-1");
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[4] === path);
+  const script = installed(HUSK_FILES.hdMcp);
+  expect(script?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "hd-mcp.mjs")).text(),
+  );
+  expect(script?.command.at(-1)).toBe("644");
+  const wrapper = installed(HUSK_FILES.hdMcpCommand);
+  expect(HUSK_FILES.hdMcpCommand).toBe("/usr/local/bin/hd-mcp");
+  expect(wrapper?.options.stdin).toBe(
+    `#!/bin/sh\nexec node ${HUSK_FILES.hdMcp} "$@"\n`,
+  );
+  expect(wrapper?.command.at(-1)).toBe("755");
+});
+
+test("the turn of husk.mcp follows turn.start, clears at the turn's end, and after a channel reopen comes from the new turn.start or turn.resume, and the relayed bytes do not change", async () => {
+  const { cp, wire, runner, runners, events, post, toRunner } =
+    await mcpSetup();
+  const call = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  const turnOf = async () => {
+    const { status } = await post(call);
+    return status === 200 ? cp.mcpRequests.at(-1)?.turnId : status;
+  };
+  const text = new TextDecoder();
+  const encode = (value: string) => new TextEncoder().encode(value);
+
+  // Lines split across chunks, in both directions, reach the other side
+  // byte for byte, and the host agent still reads them.
+  const toRunnerText = `${JSON.stringify(turnStart("turn-1"))}\n{"type":"turn.ack","turnId":"turn-0"}\nnot json\n`;
+  for (let i = 0; i < toRunnerText.length; i += 7) {
+    events.write(encode(toRunnerText.slice(i, i + 7)));
+  }
+  await settle();
+  expect(runner.written.map((b) => text.decode(b)).join("")).toBe(toRunnerText);
+  expect(await turnOf()).toBe("turn-1");
+
+  let gotFromRunner = "";
+  events.onData = (data) => {
+    gotFromRunner += text.decode(data);
+  };
+  const ended = JSON.stringify({
+    type: "turn.ended",
+    turnId: "turn-1",
+    outcome: { status: "completed" },
+  });
+  const fromRunnerText = `{"type":"turn.event","turnId":"turn-1","seq":1,"event":{"type":"x"}}\n${ended}\n`;
+  for (let i = 0; i < fromRunnerText.length; i += 5) {
+    runner.emit(fromRunnerText.slice(i, i + 5));
+  }
+  await settle();
+  expect(gotFromRunner).toBe(fromRunnerText);
+  // The turn ended, so the next call sends no husk.mcp and no turnId.
+  const sent = cp.mcpRequests.length;
+  expect(await turnOf()).toBe(403);
+  expect(cp.mcpRequests).toHaveLength(sent);
+
+  // The next turn.start gives the next turn.
+  await toRunner(turnStart("turn-2"));
+  expect(await turnOf()).toBe("turn-2");
+
+  // The channel closes before the host agent sees the end of turn-2.
+  // Each reopened channel's turn.start or turn.resume gives the turn.
+  const reopen = async (line: object) => {
+    const channel = cp.openStream("chocolate", {
+      kind: "agent-events",
+      huskId: "husk-1",
+    });
+    await settle();
+    channel.write(encode(`${JSON.stringify(line)}\n`));
+    await settle();
+    return channel;
+  };
+  events.close();
+  await settle();
+  const second = await reopen(turnStart("turn-3"));
+  expect(runners).toHaveLength(2);
+  expect(await turnOf()).toBe("turn-3");
+  second.close();
+  await settle();
+  const third = await reopen({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-4", afterSeq: 0 }],
+  });
+  expect(await turnOf()).toBe("turn-4");
+  third.close();
+  await settle();
+  const fourth = await reopen({ type: "turn.resume", turns: [] });
+  expect(await turnOf()).toBe(403);
+  fourth.write(encode(`${JSON.stringify(turnStart("turn-5"))}\n`));
+  await settle();
+  expect(await turnOf()).toBe("turn-5");
+
+  // Every husk.mcp frame carries the turn that the control plane started.
+  const turnIds = wire.state.framesFromHost
+    .filter((f): f is string => typeof f === "string")
+    .map((f) => JSON.parse(f))
+    .filter((m) => m.type === "husk.mcp")
+    .map((m) => m.turnId);
+  expect(turnIds).toEqual(["turn-1", "turn-2", "turn-3", "turn-4", "turn-5"]);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a notification to POST /mcp during a turn gets 200 and its accepted answer", async () => {
+  const { cp, post, toRunner } = await mcpSetup();
+  await toRunner(turnStart("turn-1"));
+  expect(
+    await post('{"jsonrpc":"2.0","method":"notifications/initialized"}'),
+  ).toEqual({ status: 200, body: { ok: true, accepted: true } });
+  expect(cp.mcpRequests.map((r) => [r.turnId, r.message])).toEqual([
+    ["turn-1", { jsonrpc: "2.0", method: "notifications/initialized" }],
+  ]);
+});

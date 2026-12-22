@@ -12,6 +12,8 @@ import {
   HUSK_ENV_PATH,
   HUSK_PAUSED_REASON,
   HUSK_STOPPED_REASON,
+  type HuskMcp,
+  type HuskMcpResult,
   type HuskState,
   isReservedEnvName,
   type Job,
@@ -21,8 +23,11 @@ import {
   LineDecoder,
   PortalUrlPatternSchema,
   PROTOCOL_VERSION,
+  RELAY_BAD_REQUEST_STATUS,
   type RegisterAccepted,
   type RegisterRejected,
+  RelayMcpRequestSchema,
+  relayMcpStatus,
   type ServicesReport,
   ServicesReportSchema,
   StreamChannel,
@@ -69,8 +74,9 @@ import {
 } from "./template.ts";
 
 /**
- * The token relay socket in each husk, owned by the husk user with mode 0600.
- * The git credential helper and `apiKeyHelper` call it.
+ * The relay socket in each husk, owned by the husk user with mode 0600.
+ * The git credential helper and `apiKeyHelper` call `POST /token`, and
+ * `hd-mcp` calls `POST /mcp` (#369).
  */
 export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
 /**
@@ -126,6 +132,11 @@ const LOG_TAIL_CHARS = 500;
  * (20 s worked and 30 s did not on orb-vms), so an exit after it is a stall.
  */
 const TERMINAL_STALL_MS = 20_000;
+/**
+ * How long a `POST /mcp` call waits for the control plane's answer, across
+ * reconnects, before the relay answers 503 `unavailable` (#369).
+ */
+export const MCP_TIMEOUT_MS = 60_000;
 /** How often a registered host agent reads its capacity (#593). */
 const CAPACITY_INTERVAL_MS = 60_000;
 
@@ -137,6 +148,7 @@ export const NOTHING_LISTENS_EXIT_CODE = 2;
 
 type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
+type McpAnswer = HuskMcpResult["response"];
 /** The body of `env.response`, without `type` and `requestId`. */
 type EnvAnswer =
   | {
@@ -173,6 +185,8 @@ export interface HostAgentOptions {
   runnerSocket?: string;
   /** How long a token or env request waits for an answer, across reconnects. Default 30 s. */
   tokenTimeoutMs?: number;
+  /** How long a `POST /mcp` call waits for an answer, across reconnects. Default `MCP_TIMEOUT_MS`. */
+  mcpTimeoutMs?: number;
   /** How often the host agent reads the capacity while registered. Only tests change it. Default 60 s. */
   capacityIntervalMs?: number;
   log?: (message: string) => void;
@@ -191,11 +205,14 @@ interface TerminalChannel {
 interface Answers {
   "token.request": TokenAnswer;
   "env.request": EnvAnswer;
+  "husk.mcp": McpAnswer;
 }
 
-/** A `token.request` or `env.request` that waits for its answer. */
+/** A `token.request`, `env.request`, or `husk.mcp` that waits for its answer. */
 interface PendingRequest {
-  message: TokenRequest | EnvRequest;
+  type: keyof Answers;
+  /** The control frame, sent again after each `register.accepted`. */
+  frame: string;
   resolve: (answer: Answers[keyof Answers]) => void;
 }
 
@@ -226,6 +243,14 @@ export class HostAgent {
   private readonly pendingRequests = new Map<string, PendingRequest>();
   private nextRequestId = 1;
   private readonly relays = new Map<string, HuskProcess>();
+  /**
+   * The turn that runs in each husk (#592), from the `agent-events` channel:
+   * set by the `turn.start` that the control plane sends, or by the turn in
+   * its `turn.resume`, and cleared by that turn's `turn.ended` from the
+   * runner. `husk.mcp` carries it, and a husk with none gets
+   * `no-active-turn` at once.
+   */
+  private readonly runningTurns = new Map<string, string>();
   /** `hd-services watch` in each running husk. */
   private readonly watchers = new Map<string, HuskProcess>();
   /** The latest services report of each husk, and when it was last sent. */
@@ -367,7 +392,7 @@ export class HostAgent {
           this.sendResult(jobId, result);
         }
         for (const pending of this.pendingRequests.values()) {
-          this.send(pending.message);
+          this.sendFrame(this.transport, pending.frame);
         }
         // The control plane keeps services reports only in memory.
         for (const huskId of this.services.keys()) this.sendServices(huskId);
@@ -405,6 +430,10 @@ export class HostAgent {
         this.answered("env.request", requestId, answer);
         return;
       }
+      case "husk.mcp.result":
+        // A late answer, after the timeout, finds no pending call.
+        this.answered("husk.mcp", message.requestId, message.response);
+        return;
       case "templates.prune":
         // Under the build lock, so a build of a project that was deleted
         // while it ran saves its template first, and this prune deletes it.
@@ -1011,24 +1040,79 @@ export class HostAgent {
   private ask<M extends TokenRequest | EnvRequest>(
     message: (requestId: string) => M,
   ): Promise<Answers[M["type"]]> {
-    const requestId = `request-${this.nextRequestId++}`;
+    const requestId = this.newRequestId();
+    const built = message(requestId);
+    return this.pend<M["type"]>(
+      requestId,
+      built.type,
+      encodeControl(built),
+      this.options.tokenTimeoutMs ?? 30_000,
+    );
+  }
+
+  private newRequestId(): string {
+    return `request-${this.nextRequestId++}`;
+  }
+
+  /**
+   * Sends a control frame now, or once the connection is back, until
+   * `timeoutMs`, and resolves with the answer of type `type`, or with
+   * `unavailable` after the timeout.
+   */
+  private pend<T extends keyof Answers>(
+    requestId: string,
+    type: T,
+    frame: string,
+    timeoutMs: number,
+  ): Promise<Answers[T]> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(requestId);
         resolve(unavailable("The control plane did not answer in time."));
-      }, this.options.tokenTimeoutMs ?? 30_000);
+      }, timeoutMs);
       const pending: PendingRequest = {
-        message: message(requestId),
+        type,
+        frame,
         resolve: (answer) => {
           clearTimeout(timer);
           // `answered()` resolves only a request of the answered type, so
           // the answer is of this request's type.
-          resolve(answer as Answers[M["type"]]);
+          resolve(answer as Answers[T]);
         },
       };
       this.pendingRequests.set(requestId, pending);
-      if (this.accepted) this.send(pending.message);
+      if (this.accepted) this.sendFrame(this.transport, frame);
     });
+  }
+
+  /**
+   * Sends one JSON-RPC message of the husk as `husk.mcp` during turn
+   * `turnId`, and resolves with the answer, or with `unavailable` after
+   * `mcpTimeoutMs`. `body` is the text that the relay got and that passed
+   * `RelayMcpRequestSchema`. It goes into the frame unchanged, not as the
+   * parsed object, because a parse can drop a key such as `__proto__` (#585
+   * review).
+   */
+  private requestMcp(
+    huskId: string,
+    turnId: string,
+    body: string,
+  ): Promise<McpAnswer> {
+    const requestId = this.newRequestId();
+    const head: Omit<HuskMcp, "message"> = {
+      type: "husk.mcp",
+      requestId,
+      huskId,
+      turnId,
+    };
+    // `body` is one JSON object, so it is a valid JSON value in its place.
+    const frame = `${JSON.stringify(head).slice(0, -1)},"message":${body}}`;
+    return this.pend(
+      requestId,
+      "husk.mcp",
+      frame,
+      this.options.mcpTimeoutMs ?? MCP_TIMEOUT_MS,
+    );
   }
 
   /** Resolves the pending request with this ID if it is of the answered type. */
@@ -1038,7 +1122,7 @@ export class HostAgent {
     answer: Answers[T],
   ): void {
     const pending = this.pendingRequests.get(requestId);
-    if (pending?.message.type !== type) return;
+    if (pending?.type !== type) return;
     this.pendingRequests.delete(requestId);
     pending.resolve(answer);
   }
@@ -1073,6 +1157,9 @@ export class HostAgent {
   private stopRelay(huskId: string): void {
     const relay = this.relays.get(huskId);
     this.relays.delete(huskId);
+    // A stop or a delete ends the husk's turn; its runner reports the end
+    // only after the next start.
+    this.runningTurns.delete(huskId);
     relay?.kill();
   }
 
@@ -1230,10 +1317,19 @@ export class HostAgent {
   ): Promise<void> {
     let id: unknown;
     let status: number;
-    let body: TokenAnswer;
+    let body: TokenAnswer | McpAnswer;
     try {
-      const message = JSON.parse(line) as { id: unknown; request: unknown };
+      const message = JSON.parse(line) as {
+        id: unknown;
+        request?: unknown;
+        mcp?: unknown;
+      };
       id = message.id;
+      if (typeof message.mcp === "string") {
+        ({ status, body } = await this.answerMcp(huskId, message.mcp));
+        await this.replyRelay(relay, id, status, body);
+        return;
+      }
       const request = TokenAskSchema.safeParse(message.request);
       if (!request.success) {
         status = 400;
@@ -1258,11 +1354,64 @@ export class HostAgent {
       );
       return;
     }
+    await this.replyRelay(relay, id, status, body);
+  }
+
+  private async replyRelay(
+    relay: HuskProcess,
+    id: unknown,
+    status: number,
+    body: unknown,
+  ): Promise<void> {
     try {
       await relay.write(`${JSON.stringify({ id, status, body })}\n`);
     } catch {
       // The relay exited; it is restarted separately.
     }
+  }
+
+  /**
+   * Answers one `POST /mcp` body of the husk (#369): 400 for a body that is
+   * not one JSON-RPC message or that names `huskId` or `turnId`, 403
+   * `no-active-turn` when no turn runs in the husk, and otherwise the
+   * control plane's answer with the status of `relayMcpStatus`. Without a
+   * connection, the call waits for a reconnect until `mcpTimeoutMs`.
+   */
+  private async answerMcp(
+    huskId: string,
+    body: string,
+  ): Promise<{ status: number; body: McpAnswer }> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return {
+        status: RELAY_BAD_REQUEST_STATUS,
+        body: unavailable("The body is not JSON."),
+      };
+    }
+    const checked = RelayMcpRequestSchema.safeParse(parsed);
+    if (!checked.success) {
+      return {
+        status: RELAY_BAD_REQUEST_STATUS,
+        body: unavailable(
+          `The body is not one JSON-RPC message: ${checked.error.message}`,
+        ),
+      };
+    }
+    const turnId = this.runningTurns.get(huskId);
+    if (turnId === undefined) {
+      const answer: McpAnswer = {
+        ok: false,
+        error: {
+          code: "no-active-turn",
+          message: "No turn is running in this husk.",
+        },
+      };
+      return { status: relayMcpStatus(answer), body: answer };
+    }
+    const answer = await this.requestMcp(huskId, turnId, body);
+    return { status: relayMcpStatus(answer), body: answer };
   }
 
   // Stream channels
@@ -1470,12 +1619,61 @@ export class HostAgent {
       ["node", HUSK_FILES.connect, this.options.runnerSocket ?? RUNNER_SOCKET],
       "root",
     );
+    // The bytes go through unchanged. The host agent only reads the turn
+    // messages that say which turn runs, for `husk.mcp` (#592).
+    const fromRunner = new LineDecoder();
     this.pipe(
       huskId,
       channel,
       runner,
       () => "The agent runner closed the connection.",
+      (data) => {
+        for (const line of fromRunner.push(data)) {
+          this.watchRunnerLine(huskId, line);
+        }
+      },
     );
+    const toRunner = new LineDecoder();
+    const write = channel.onData;
+    channel.onData = (data) => {
+      for (const line of toRunner.push(data)) {
+        this.watchControlPlaneLine(huskId, line);
+      }
+      write?.(data);
+    };
+  }
+
+  /** Reads a `turn.start` or `turn.resume` line to the runner. */
+  private watchControlPlaneLine(huskId: string, line: string): void {
+    const message = parseTurnLine(line);
+    if (message?.type === "turn.start" && typeof message.turnId === "string") {
+      this.runningTurns.set(huskId, message.turnId);
+    } else if (
+      message?.type === "turn.resume" &&
+      Array.isArray(message.turns)
+    ) {
+      // The control plane lists the turn that it still counts as running.
+      const turn: unknown = message.turns.at(-1);
+      const turnId =
+        turn && typeof turn === "object" && "turnId" in turn
+          ? turn.turnId
+          : undefined;
+      if (typeof turnId === "string") this.runningTurns.set(huskId, turnId);
+      else this.runningTurns.delete(huskId);
+    }
+  }
+
+  /** Reads a `turn.ended` line from the runner. */
+  private watchRunnerLine(huskId: string, line: string): void {
+    // Most lines are `turn.event`; parse only the lines that can end a turn.
+    if (!line.includes('"turn.ended"')) return;
+    const message = parseTurnLine(line);
+    if (
+      message?.type === "turn.ended" &&
+      message.turnId === this.runningTurns.get(huskId)
+    ) {
+      this.runningTurns.delete(huskId);
+    }
   }
 
   /**
@@ -1490,6 +1688,7 @@ export class HostAgent {
     channel: StreamChannel,
     child: HuskProcess,
     endReason: () => string | Promise<string>,
+    onOutput?: (data: Uint8Array) => void,
   ): void {
     const onClose = channel.onClose;
     const closed = new Promise<void>((resolve) => {
@@ -1518,6 +1717,7 @@ export class HostAgent {
         for (;;) {
           const { done, value } = await reader.read();
           if (done || channel.closed) break;
+          onOutput?.(value);
           channel.write(value);
           // Stop reading at the credit window, so the child waits too.
           if (channel.bufferedBytes > 0) {
@@ -1540,6 +1740,18 @@ export class HostAgent {
       if (channel.bufferedBytes === 0) channel.close(reason);
       else channel.onDrain = () => channel.close(reason);
     })();
+  }
+}
+
+/** One line of the `agent-events` channel as an object, or undefined. */
+function parseTurnLine(
+  line: string,
+): { type?: unknown; turnId?: unknown; turns?: unknown } | undefined {
+  try {
+    const message: unknown = JSON.parse(line);
+    return message && typeof message === "object" ? message : undefined;
+  } catch {
+    return undefined;
   }
 }
 

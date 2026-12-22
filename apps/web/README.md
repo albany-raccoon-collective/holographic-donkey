@@ -73,6 +73,9 @@ The agent of "Codeword notes" started "Split the notes parser" and sent its firs
 Its fifth turn comes from "Bob's private plan", which Alice is not in, so Alice sees only "From another thread", and Bob sees the link and the title.
 That thread also started "Bob's plan follow-up", which Bob shared with Alice, so Alice sees "Started by another thread" there.
 The fake counts the depth of each thread from its parents, so both started threads show "Depth 1" (#600).
+The agent of "Codeword notes" also started the subthread "Review the parser split", which shares its husk, so the subthread has the "Subthread" mark, its page says "Shares the husk of Codeword notes", and its portals are those of "Codeword notes" (#615).
+The turns of one husk run one at a time, so a message on the subthread while a turn of "Codeword notes" runs waits for the husk.
+A delete of "Codeword notes" gets 409 `thread-has-subthreads` until the subthread is deleted.
 
 `bun run build` writes the production files to `dist/`.
 
@@ -88,7 +91,7 @@ The fake counts the depth of each thread from its parents, so both started threa
 | `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
 | `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
-| `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372) |
+| `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372); the "Subthread" mark of a subthread, and its "Shares the husk of" line (#615) |
 | `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |
 | `dev/fake-terminal.ts` | The fake terminal socket, for the dev server |

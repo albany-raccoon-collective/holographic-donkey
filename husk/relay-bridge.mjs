@@ -13,7 +13,14 @@
 //           it gives the socket to that user with mode 0600.
 // stdout lines: {"id": 1, "request": <body of POST /token, parsed>}
 //               {"id": 2, "mcp": "<body of POST /mcp, as text>"}
+//               Each line also has "turnIdHeader": [<value>, ...] when the
+//               request had the header x-hd-turn-id (#618).
 // stdin lines:  {"id": 1, "status": 200, "body": <response>}
+//
+// The header x-hd-turn-id names the caller's turn (#616). This file imports
+// only `node:` modules, so it cannot use parseRelayTurnIdHeader. It sends each
+// value of the header, as Node got it, and the host agent checks them. Two
+// headers, or a value that is not an Id, get 400 from the host agent.
 //
 // A `POST /mcp` body goes to the host agent as text, unchanged, so the host
 // agent checks it with the schema and sends on the same bytes (#585 review).
@@ -32,6 +39,9 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MCP_MAX_BODY_BYTES = 1024 * 1024;
 const PAYLOAD_TOO_LARGE = 413;
 
+// RELAY_TURN_ID_HEADER in packages/protocol/src/husk.ts.
+const TURN_ID_HEADER = "x-hd-turn-id";
+
 const pending = new Map();
 let nextId = 1;
 
@@ -40,12 +50,20 @@ function reply(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-/** Sends one request to the host agent, and answers `res` when it answers. */
-function forward(res, fields) {
+/**
+ * Sends one request of `req` to the host agent, and answers `res` when it
+ * answers. Each value of the turn ID header goes on separately, not joined
+ * with commas, because an Id can hold a comma.
+ */
+function forward(req, res, fields) {
   const id = nextId++;
   pending.set(id, res);
   res.on("close", () => pending.delete(id));
-  process.stdout.write(`${JSON.stringify({ id, ...fields })}\n`);
+  const turnIdHeader = req.headersDistinct[TURN_ID_HEADER];
+  const line = turnIdHeader
+    ? { id, ...fields, turnIdHeader }
+    : { id, ...fields };
+  process.stdout.write(`${JSON.stringify(line)}\n`);
 }
 
 function serveToken(req, res) {
@@ -67,7 +85,7 @@ function serveToken(req, res) {
       });
       return;
     }
-    forward(res, { request });
+    forward(req, res, { request });
   });
 }
 
@@ -103,7 +121,7 @@ function serveMcp(req, res) {
   });
   req.on("end", () => {
     if (refused) return;
-    forward(res, { mcp: Buffer.concat(chunks).toString("utf8") });
+    forward(req, res, { mcp: Buffer.concat(chunks).toString("utf8") });
   });
 }
 

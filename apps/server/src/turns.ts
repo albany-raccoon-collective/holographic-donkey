@@ -525,6 +525,15 @@ export class Turns {
     let created = true;
     try {
       await db.transaction(async (tx) => {
+        // The parent thread row first, then the sender's row in
+        // checkAgentSend: the order of `send` and the GitHub messages. The
+        // foreign key of parent_thread_id takes this lock anyway, but after
+        // the sender's row, which can deadlock with a send into the parent.
+        if (from) {
+          await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR KEY SHARE", [
+            from.threadId,
+          ]);
+        }
         // The limits of a husk call (#371), before this thread exists, so
         // that the counts do not hold it.
         const hopCount =

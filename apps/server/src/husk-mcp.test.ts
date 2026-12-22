@@ -1011,3 +1011,32 @@ test("#371: an agent-started thread with no husk is open while it has a queued t
   await ended(child.turn.id);
   expect((await start()).thread).toBeDefined();
 });
+
+test("#371: a start with parent S and a send into S by one sender at the same time do not deadlock", async () => {
+  const { alice, p, s, t, tool } = await fixture({
+    agentLimits: {
+      startsPerTurn: 100,
+      openThreadsPerSender: 100,
+      messagesPerTurn: 100,
+    },
+  });
+  // alice's turn in S starts children of S; her turn in T sends into S.
+  const parent = await runningTurn(alice, s);
+  const sender = await runningTurn(alice, t);
+  for (let i = 0; i < 30; i++) {
+    const [started, sent] = await Promise.all([
+      tool(parent.huskId, "start_thread", {
+        projectId: p,
+        turnId: crypto.randomUUID(),
+        text: "child",
+      }),
+      tool(sender.huskId, "send_message", {
+        threadId: s,
+        turnId: crypto.randomUUID(),
+        text: "into S",
+      }),
+    ]);
+    expect(started.error).toBeUndefined();
+    expect(sent.error).toBeUndefined();
+  }
+}, 30_000);

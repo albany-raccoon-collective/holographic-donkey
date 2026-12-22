@@ -19,9 +19,11 @@ export interface AgentSend {
  * Checks the limits for one start or send of a husk call, in the
  * transaction that inserts the message, and returns the hop count of the
  * new message. It locks the sender's row first, so two calls of one sender
- * check one at a time, and each sees the other's committed message. A
- * caller that also locks a thread row locks it before this, as the GitHub
- * subscriptions do. A message whose turn ID exists already is a retry: it
+ * check one at a time, and each sees the other's committed message. Every
+ * caller locks a thread row before this, never after: `send` locks the
+ * target thread (`FOR UPDATE`), `start` locks the parent thread (`FOR KEY
+ * SHARE`), and the GitHub messages lock their thread, so the order is
+ * always thread row, then sender row. A message whose turn ID exists already is a retry: it
  * gets no check, and makes nothing.
  */
 export async function checkAgentSend(

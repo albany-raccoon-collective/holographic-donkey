@@ -82,3 +82,38 @@ test("GITHUB_EVENT_POLL_SECONDS sets the GitHub event poll, default 30 s", async
     ).rejects.toThrow("GITHUB_EVENT_POLL_SECONDS");
   }
 });
+
+test("#371: the husk call limits are server settings with the D3 Q2 start values", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+  };
+  expect((await loadConfig(base)).agentLimits).toEqual({
+    startsPerTurn: 5,
+    openThreadsPerSender: 8,
+    messagesPerTurn: 20,
+    maxHopCount: 20,
+    huskCallsPerMinute: 60,
+    senderCallsPerMinute: 120,
+  });
+  const set = await loadConfig({
+    ...base,
+    AGENT_STARTS_PER_TURN: "1",
+    AGENT_OPEN_THREADS_PER_SENDER: "2",
+    AGENT_MESSAGES_PER_TURN: "3",
+    AGENT_MAX_HOP_COUNT: "4",
+    HUSK_CALLS_PER_MINUTE: "5",
+    SENDER_HUSK_CALLS_PER_MINUTE: "6",
+  });
+  expect(set.agentLimits).toEqual({
+    startsPerTurn: 1,
+    openThreadsPerSender: 2,
+    messagesPerTurn: 3,
+    maxHopCount: 4,
+    huskCallsPerMinute: 5,
+    senderCallsPerMinute: 6,
+  });
+  expect(loadConfig({ ...base, AGENT_MAX_HOP_COUNT: "0" })).rejects.toThrow(
+    "AGENT_MAX_HOP_COUNT",
+  );
+});

@@ -54,6 +54,12 @@ export type ErrorCode =
   | "unsupported-media-type"
   | "result-too-large"
   | "rate-limited"
+  | "turn-start-limit"
+  | "open-thread-limit"
+  | "turn-message-limit"
+  | "hop-limit"
+  | "husk-call-rate"
+  | "sender-call-rate"
   | "internal"
   | "backup-delete-failed";
 
@@ -95,6 +101,12 @@ const STATUS: Record<ErrorCode, number> = {
   "unsupported-media-type": 415,
   "result-too-large": 413,
   "rate-limited": 429,
+  "turn-start-limit": 429,
+  "open-thread-limit": 429,
+  "turn-message-limit": 429,
+  "hop-limit": 429,
+  "husk-call-rate": 429,
+  "sender-call-rate": 429,
   internal: 500,
   "backup-delete-failed": 502,
 };

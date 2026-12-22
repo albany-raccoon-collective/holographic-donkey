@@ -119,6 +119,8 @@ The two fakes talk only through encoded frames, so connect them with `createTran
   The host agent fills in `huskId` in `husk.mcp` itself, so a husk cannot act as another husk.
   The host agent also fills in `turnId` itself, as it fills in `huskId`: the turn that ran in the husk when it got the call from the relay (#592).
   It knows that turn from the `turn.start` it sent, and never takes it from the husk.
+  A turn stops being the running turn when the host agent sees its `turn.ended`.
+  When no turn runs in the husk, the host agent sends no `husk.mcp`, and answers the relay itself with `no-active-turn` (403).
   The relay body has no `turnId`, and the schema refuses one.
   A resend after a reconnect keeps the first `turnId`.
   The host agent sends the message on unchanged, and the relay gives back the `response` of `husk.mcp.result` unchanged.
@@ -127,7 +129,7 @@ The two fakes talk only through encoded frames, so connect them with `createTran
   `no-active-turn` gets 403, and `unavailable` gets 503.
   The host agent answers `unavailable` when it cannot reach the control plane before its timeout.
   Until then, it keeps the call and sends it again after a reconnect.
-  The control plane runs the call as the sender of the husk's running turn, and answers only for a husk on the calling host.
+  The control plane runs the call as the sender of turn `turnId`, and answers only for a husk on the calling host.
   The control plane answers `no-active-turn` when `turnId` is not the running turn of that husk, so a call never runs as the sender of a later turn (#592).
   The host agent sends an unanswered `husk.mcp` again after each `register.accepted`, as it does for `token.request`.
   A call that starts a thread or sends a message carries an ID that the caller makes, so a repeat does the work only once.

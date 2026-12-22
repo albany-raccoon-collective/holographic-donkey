@@ -730,7 +730,10 @@ export const HuskMcpSchema = z.strictObject({
   /**
    * The turn that ran in the husk when the host agent got the call from the
    * relay (#592). The host agent knows it from the `turn.start` it sent, and
-   * never takes it from the husk. A resend after a reconnect keeps the first
+   * never takes it from the husk. A turn stops being the running turn when
+   * the host agent sees its `turn.ended`. When no turn runs in the husk, the
+   * host agent sends no `husk.mcp`, and answers the relay itself with
+   * `no-active-turn` (403). A resend after a reconnect keeps the first
    * `turnId`. The control plane answers `no-active-turn` when `turnId` is not
    * the running turn of the husk.
    */
@@ -742,8 +745,8 @@ export type HuskMcp = z.infer<typeof HuskMcpSchema>;
 export const HuskMcpErrorSchema = z.strictObject({
   /**
    * `no-active-turn`: the husk has no running turn, `turnId` is not its
-   * running turn, or the husk is not on the calling host. `unavailable`: the control plane could not run the call. The host
-   * agent also answers `unavailable` when it cannot reach the control plane
+   * running turn, or the husk is not on the calling host. `unavailable`: the
+   * control plane could not run the call. The host agent also answers `unavailable` when it cannot reach the control plane
    * before its timeout. Until then, it keeps the call and sends it again after
    * a reconnect.
    */

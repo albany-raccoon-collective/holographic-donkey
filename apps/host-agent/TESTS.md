@@ -4,7 +4,7 @@ The real Incus tests of the host agent are opt-in.
 [README.md](README.md#tests) says how to run them.
 Each section below describes one test, in the order they run.
 The tests are in two groups that share no state (#433).
-Group a is Spawn, Nested Incus, Memory reclaim, Terminal, and Turn survival.
+Group a is Spawn, Workspace of an older base VM, Nested Incus, Memory reclaim, Terminal, and Turn survival.
 Group b is Template build, Stop and restore, Setup secrets, Services, and Running count.
 With two projects, the groups run at the same time, one in each project.
 After each test, an `afterEach` hook deletes the husks and templates that the test made, also when it failed (#462).
@@ -14,7 +14,15 @@ So each test starts with only the base VM, and no test uses a husk or template o
 
 It spawns a husk from the template, runs `exec`, checks the git credential helper (read for a fetch, write only for a push, refused for another repo), that `husk` has no sudo, and the socket owners, opens an `agent-events` channel to the runner, sends `tools/list` through `hd-mcp` as `husk` while the turn runs and checks that the fake control plane got it with the husk's ID and the turn's ID (#369), opens `portal` channels to HTTP servers that `husk` runs on `127.0.0.1` and on `::1` and checks that `connect.mjs` runs as `husk`, checks that a port where nothing listens closes its channel with a reason, checks that a login shell of `husk` has `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` (set `HD_PORTAL_HOST_SUFFIX` if the base VM was built with another suffix), checks that Claude Code runs as `husk` with no capabilities and that `husk` cannot open the runner socket, pauses and wakes the husk with a tmux process running, and deletes it.
 It checks that `/usr/bin/claude --version` gives the version that `build-base.sh` pins, and that the runner has `HD_CLAUDE_PATH=/usr/bin/claude` (#238).
+It checks that `/workspace` is `root:root 755` and holds only `repo` and `worktrees`, both `husk:husk`, and that `husk` cannot move the repo, delete the worktrees directory, or make a link in `/workspace` (#653).
 It also spawns the husk with test secrets and checks that `/home/husk/.env` is `husk:husk` 0600, that `hd-runner` cannot read it, that login and interactive bash shells of `husk` and a systemd unit with `EnvironmentFile=` read each value back exactly, and that a secret removed while the husk is paused is gone after the wake.
+
+## Workspace of an older base VM
+
+For #653, it makes a husk from the base VM with no spawn job, and gives it the layout of an older base VM: `/workspace` is `husk:husk`, with no `worktrees` directory.
+It runs `installHuskFiles`, and checks that `/workspace` is `root:root 755` and that `repo` and a new `worktrees` are `husk:husk 755`.
+Then it gives `/workspace` to `husk` again, and `husk` replaces the worktrees directory, and then the repo, with a link to `/etc`.
+Each time, it checks that `installHuskFiles` fails and names the link, that `/etc` did not change, and that `/workspace` is `root:root 755`.
 
 ## Template build
 
@@ -30,7 +38,9 @@ It keeps at most three VMs.
 It stops a husk with an unpushed commit, an uncommitted change, an untracked file, a session file, a file in `.amp/in/orb-backup/`, and symlinks out of the repo.
 It checks that the project's memory usage counts 256 MiB for the stopped husk and the full size again after the wake, and that `.agents/resume` ran as `husk` and did not hold the wake past about 10 s.
 A second `stop` of the stopped husk must keep the saved `user.hd.size`.
+It also stops a git worktree in `/workspace/worktrees/wt1` with an unpushed commit on its own branch and an untracked file.
 Then it deletes the husk with `keepBackup`, spawns the next husk with `restoreFrom`, and checks that all five come back on the same branch, with `restored: true`.
+It checks that the worktree comes back with its branch, commit, and untracked file, in a `/workspace` that is `root:root 755` (#653).
 Last, it checks that a wake that Incus refuses for lack of quota fails with `no-capacity` and leaves the husk stopped and shrunk.
 
 ## Setup secrets

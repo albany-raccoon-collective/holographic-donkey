@@ -64,6 +64,8 @@ import {
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
+  WORKSPACE_DIR,
+  WORKSPACE_SCRIPT,
   WORKTREES_DIR,
 } from "./husk-files.ts";
 import { backupLimitBytes } from "./index.ts";
@@ -261,8 +263,8 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
     output: { kind: "spawn", huskId: "husk-1", restored: false },
   });
   // The clone used a token the control plane gave for this husk's repo.
-  const clone = driver.execs.find((e) => e.command.includes(REPO_DIR));
-  expect(clone?.command).toContain(project.repo);
+  const clone = driver.execs.find((e) => e.command.includes(project.repo));
+  expect(clone?.command).toContain(REPO_DIR);
   // It reaches the clone on stdin, never in the command's arguments.
   expect(clone?.options.stdin).toBe(
     `${btoa("x-access-token:ghs_for_husk-1")}\n`,
@@ -2470,7 +2472,9 @@ test("a base branch that looks like a git option fails the spawn before any clon
   });
   expect(result.ok).toBe(false);
   expect(cp.stateReports.at(-1)?.state).toBe("failed");
-  expect(driver.execs.some((e) => e.command.includes(REPO_DIR))).toBe(false);
+  expect(driver.execs.some((e) => e.command.includes(project.repo))).toBe(
+    false,
+  );
   expect(wire.invalid).toEqual([]);
 });
 
@@ -2544,7 +2548,7 @@ test("spawn and wake write the husk's secrets to its env file, and no value leak
   const driver = new FakeDriver({
     exec: async (_husk, command, options) => {
       if (!command.includes(HUSK_ENV_PATH)) {
-        if (command.includes(REPO_DIR)) order.push("clone");
+        if (command.includes(project.repo)) order.push("clone");
         return { exitCode: 0, stdout: "", stderr: "" };
       }
       order.push("env");
@@ -4395,6 +4399,199 @@ test("keepConnected stops when the control plane rejects the protocol version", 
   await connection.done;
   expect(opens).toBe(1);
   expect(cp.rejections[0]?.requiredProtocolVersion).toBe(99);
+});
+
+const isWorkspaceStep = (command: string[]) => command[2] === WORKSPACE_SCRIPT;
+
+test("spawn and a template build secure /workspace as root first, before the clone", async () => {
+  const { cp, driver } = await setup({ driver: buildDriver() });
+  for (const job of [spawn, build(COMMIT_A)]) {
+    driver.execs.length = 0;
+    expect((await cp.sendJob("chocolate", job)).ok).toBe(true);
+    const first = driver.execs[0];
+    expect(first?.command).toEqual([
+      "bash",
+      "-c",
+      WORKSPACE_SCRIPT,
+      "bash",
+      WORKSPACE_DIR,
+      REPO_DIR,
+      WORKTREES_DIR,
+    ]);
+    expect(first?.options.user).toBe("root");
+    expect(driver.execs.filter((e) => isWorkspaceStep(e.command))).toHaveLength(
+      1,
+    );
+    const clone = driver.execs.findIndex((e) =>
+      e.command.includes(project.repo),
+    );
+    expect(clone).toBeGreaterThan(0);
+  }
+});
+
+test("a failed /workspace step fails the spawn and the template build before the clone", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      isWorkspaceStep(command)
+        ? {
+            exitCode: 1,
+            stdout: "",
+            stderr: "/workspace/worktrees is a symlink",
+          }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp } = await setup({ driver });
+  const failed = await cp.sendJob("chocolate", spawn);
+  expect(failed.ok).toBe(false);
+  expect(failed.ok ? "" : failed.error.message).toContain(
+    "securing /workspace failed: /workspace/worktrees is a symlink",
+  );
+  const built = await cp.sendJob("chocolate", build(COMMIT_A));
+  expect(built.ok).toBe(false);
+  expect(built.ok ? "" : built.error.message).toContain(
+    "/workspace/worktrees is a symlink",
+  );
+  // Neither job cloned.
+  expect(driver.execs.some((e) => e.command.includes(project.repo))).toBe(
+    false,
+  );
+});
+
+/**
+ * Runs WORKSPACE_SCRIPT on this machine on a scratch /workspace, with a
+ * `chown` that only logs, because the test does not run as root.
+ */
+function runWorkspaceScript(prepare: (ws: string) => void) {
+  const root = mkdtempSync(join(tmpdir(), "host-agent-workspace-"));
+  tempDirs.push(root);
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const chowns = join(root, "chown.log");
+  writeFileSync(
+    join(bin, "chown"),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${chowns}'\n`,
+  );
+  chmodSync(join(bin, "chown"), 0o755);
+  const ws = join(root, "workspace");
+  mkdirSync(ws, { mode: 0o777 });
+  chmodSync(ws, 0o777);
+  prepare(ws);
+  const run = Bun.spawnSync(
+    [
+      "bash",
+      "-c",
+      WORKSPACE_SCRIPT,
+      "bash",
+      ws,
+      join(ws, "repo"),
+      join(ws, "worktrees"),
+    ],
+    { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
+  );
+  return {
+    ws,
+    exitCode: run.exitCode,
+    stderr: run.stderr.toString(),
+    chowns: existsSync(chowns) ? readFileSync(chowns, "utf8") : "",
+  };
+}
+
+test("the /workspace script makes /workspace root's 0755 and creates a missing worktrees directory as husk's", () => {
+  const old = runWorkspaceScript((ws) => mkdirSync(join(ws, "repo")));
+  expect(old.stderr).toBe("");
+  expect(old.exitCode).toBe(0);
+  expect(statSync(old.ws).mode & 0o777).toBe(0o755);
+  expect(statSync(join(old.ws, "worktrees")).isDirectory()).toBe(true);
+  expect(statSync(join(old.ws, "worktrees")).mode & 0o777).toBe(0o755);
+  // /workspace becomes root's before the script looks at the paths in it.
+  expect(old.chowns).toBe(
+    `root:root -- ${old.ws}\nhusk:husk -- ${old.ws}/worktrees\n`,
+  );
+
+  // A new base VM has both, and the script changes only /workspace.
+  const current = runWorkspaceScript((ws) => {
+    mkdirSync(join(ws, "repo"));
+    mkdirSync(join(ws, "worktrees"));
+    writeFileSync(join(ws, "worktrees", "kept"), "kept\n");
+  });
+  expect(current.exitCode).toBe(0);
+  expect(current.chowns).toBe(`root:root -- ${current.ws}\n`);
+  expect(readFileSync(join(current.ws, "worktrees", "kept"), "utf8")).toBe(
+    "kept\n",
+  );
+});
+
+test("the /workspace script fails on a symlink or a file at /workspace, the repo, or the worktrees directory", () => {
+  const target = mkdtempSync(join(tmpdir(), "host-agent-target-"));
+  tempDirs.push(target);
+  const cases: [string, (ws: string) => void, string][] = [
+    [
+      "a link to a directory at the repo",
+      (ws) => {
+        symlinkSync(target, join(ws, "repo"));
+        mkdirSync(join(ws, "worktrees"));
+      },
+      "repo is a symlink",
+    ],
+    [
+      "a link to a directory at the worktrees directory",
+      (ws) => {
+        mkdirSync(join(ws, "repo"));
+        symlinkSync(target, join(ws, "worktrees"));
+      },
+      "worktrees is a symlink",
+    ],
+    [
+      "a dangling link at the worktrees directory",
+      (ws) => {
+        mkdirSync(join(ws, "repo"));
+        symlinkSync(join(target, "missing"), join(ws, "worktrees"));
+      },
+      "worktrees is a symlink",
+    ],
+    [
+      "a file at the worktrees directory",
+      (ws) => {
+        mkdirSync(join(ws, "repo"));
+        writeFileSync(join(ws, "worktrees"), "");
+      },
+      "worktrees is not a directory",
+    ],
+    ["no repo", () => {}, "repo is not a directory"],
+  ];
+  for (const [name, prepare, error] of cases) {
+    const result = runWorkspaceScript(prepare);
+    expect([name, result.exitCode, result.stderr]).toEqual([
+      name,
+      1,
+      `${result.ws}/${error}\n`,
+    ]);
+    // /workspace became root's before the check of the path in it, so husk
+    // could not swap the path after the check. The target is not changed.
+    expect([name, result.chowns]).toEqual([
+      name,
+      `root:root -- ${result.ws}\n`,
+    ]);
+    expect(readdirSync(target)).toEqual([]);
+  }
+
+  // A link at /workspace itself fails before any chown.
+  const root = mkdtempSync(join(tmpdir(), "host-agent-workspace-"));
+  tempDirs.push(root);
+  const link = join(root, "workspace");
+  symlinkSync(target, link);
+  const run = Bun.spawnSync([
+    "bash",
+    "-c",
+    WORKSPACE_SCRIPT,
+    "bash",
+    link,
+    join(link, "repo"),
+    join(link, "worktrees"),
+  ]);
+  expect(run.exitCode).toBe(1);
+  expect(run.stderr.toString()).toBe(`${link} is a symlink\n`);
+  expect(statSync(target).mode & 0o777).not.toBe(0o755);
 });
 
 test("installHuskFiles installs the amp shim in /opt, and /usr/local/bin/amp runs it with node", async () => {

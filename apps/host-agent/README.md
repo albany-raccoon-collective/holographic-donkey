@@ -238,6 +238,8 @@ Agreed on #25:
   The host agent connects to it as root, one connection per `agent-events` channel, and passes bytes through unchanged.
   It takes the runner's output only as fast as the control plane grants credit.
 - The repo is cloned to `/workspace/repo`, owned by `husk`.
+  `/workspace` itself is `root:root 755`, so `husk` cannot replace `/workspace/repo` or `/workspace/worktrees` with a symlink that the runner's `ReadWritePaths=` would follow (#653).
+  At spawn and at template build, before the clone, the host agent makes `/workspace` root's again, creates a missing `/workspace/worktrees` as `husk`'s, and fails the job if one of the three paths is a symlink or not a directory.
   `exec` jobs run there as `husk`.
 - The husk's secrets (#80) are in `/home/husk/.env` (`HUSK_ENV_PATH`), owned by `husk`, mode 0600, in the `formatEnvFile()` format.
   The host agent gets them with `env.request` and writes the file as `husk`, with the text on stdin and a rename from a temporary file in the same directory.

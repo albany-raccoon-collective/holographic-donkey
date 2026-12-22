@@ -1,13 +1,18 @@
 import {
   type AddPortalRequest,
+  type AdminUser,
+  type AnthropicCredential,
+  type AuthResult,
   type BranchBypass,
   type BranchRules,
   type BranchRulesResponse,
-  type Capacity,
   type CreateProjectRequest,
   type CreateProjectResponse,
   type Effort,
   ENV_VALUE_MAX_BYTES,
+  type ErrorBody,
+  type ErrorCode,
+  type FactorAdded,
   type GithubConnectionResponse,
   type GithubConnectRequest,
   type GithubConnectResponse,
@@ -16,19 +21,25 @@ import {
   type GithubSubscription,
   type GithubSubscriptionFilter,
   type GithubSubscriptionListResponse,
+  type HostInfo,
   type HuskSize,
   type HuskView,
   type HuskViewState,
+  type InviteInfo,
   MAX_PORT,
   MAX_PORTALS,
+  type McpTokenView,
   MIN_PORT,
   type ModelChoice,
+  type Passkey,
   type Portal,
   type PortalListResponse,
   type PortalResponse,
   type ProjectListResponse,
   type ProjectResponse,
   type ProjectView,
+  type AutoUpdateInfo as ProtocolAutoUpdateInfo,
+  type Session as ProtocolSession,
   type StreamFrame as ProtocolStreamFrame,
   type Thread as ProtocolThread,
   type TurnSource as ProtocolTurnSource,
@@ -37,10 +48,13 @@ import {
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
   type GithubRepo as Repo,
+  type SecondFactorStatus,
   type SecretListItem,
   type SecretListResponse,
   type SecretResponse,
   type ServicesView,
+  type SessionInfo,
+  type SessionStage,
   type TemplateView,
   type ThreadNotice,
   type Turn,
@@ -60,10 +74,12 @@ import type {
 // never puts a token in browser storage: the session lives in the server's
 // HttpOnly `__Host-hd_session` cookie.
 
-export type Stage = "second-factor" | "enroll" | "active";
-export type { User };
-export type Session = { user: User; stage: Stage };
-export type AuthResult = Session & { csrfToken: string };
+export type Stage = SessionStage;
+export type { AuthResult, User };
+/** `GET /api/session`. */
+export type SessionResponse = ProtocolSession;
+/** Who is logged in, and how far login got. */
+export type Session = Pick<ProtocolSession, "user" | "stage">;
 
 export type { Effort, HuskSize, ModelChoice };
 /** The API's `Project`, with its newest setup template build. */
@@ -110,95 +126,38 @@ export type {
   GithubSubscription,
   GithubSubscriptionFilter,
   GithubSubscriptionListResponse,
+  Passkey,
   Portal,
   PortalListResponse,
   PortalResponse,
+  SessionInfo,
 };
 // The portal limits (#78 D7) come from protocol.
 export { MAX_PORT, MAX_PORTALS, MIN_PORT };
-export type Passkey = {
-  id: string;
-  name: string;
-  createdAt: string;
-  lastUsedAt: string;
-};
-export type SecondFactors = {
-  totp: boolean;
-  passkeys: Passkey[];
-  recoveryCodesLeft: number;
-};
+export type SecondFactors = SecondFactorStatus;
 /** The response to adding a TOTP app or a passkey. */
-export type FactorAdded = {
-  recoveryCodes?: string[];
-  stage: Stage;
-  csrfToken: string;
-};
-export type SessionInfo = {
-  id: string;
-  current: boolean;
-  stage: Stage;
-  createdAt: string;
-  lastUsedAt: string;
-  expiresAt: string;
-  userAgent: string;
-  ip: string;
-};
-export type McpToken = {
-  id: string;
-  name: string;
-  scope: "read" | "send";
-  createdAt: string;
-  expiresAt: string;
-  lastUsedAt: string | null;
-  expired: boolean;
-};
-export type AnthropicCredential = {
-  kind: "api-key" | "subscription";
-  last4: string;
-  updatedAt: string;
-};
+export type { FactorAdded };
+export type McpToken = McpTokenView;
+export type { AnthropicCredential };
 /**
  * A personal or project secret in a list. The API never sends its value.
  * `reserved` is true for a name that became reserved after the server stored
  * the secret; the server never sends such a secret to a husk.
  */
 export type SecretInfo = SecretListItem;
-export type { PutSecretRequest, SecretListResponse, SecretResponse };
-export type AdminUser = User & {
-  hasSecondFactor: boolean;
-  /** How many turns the user can run at one time. Null: the server default. */
-  maxConcurrentTurns: number | null;
-  createdAt: string;
-};
-/** A host agent, as `GET /api/admin/hosts` returns it. */
-export type HostInfo = {
-  id: string;
-  /** Whether the host agent is connected now, from the live connection. */
-  connected: boolean;
-  connectedSince: string | null;
-  /** The host's last capacity report. Null: it never sent one. */
-  capacity: Capacity | null;
-  /** How many husks are placed on the host and not deleted or failed. */
-  husks: number;
+export type {
+  AdminUser,
+  HostInfo,
+  InviteInfo,
+  PutSecretRequest,
+  SecretListResponse,
+  SecretResponse,
 };
 /**
  * The auto-update state that `hd-setup` pushes into hd-control, as
  * `GET /api/admin/auto-update` returns it. Null: the server cannot read it.
  */
-export type AutoUpdateInfo = {
-  on: boolean;
-  lastCheck: string | null;
-  lastResult: string | null;
-  /** The last failed auto-update, until a successful update or `on`. */
-  failed: { at: string | null; reason: string } | null;
-} | null;
-export type InviteInfo = {
-  id: string;
-  createdAt: string;
-  expiresAt: string;
-  usedAt: string | null;
-  usedByUserId: string | null;
-};
+export type AutoUpdateInfo = ProtocolAutoUpdateInfo | null;
 export type { Repo };
 /** `GET /api/github/connection`. */
 export type GithubConnection = GithubConnectionResponse;
@@ -306,13 +265,17 @@ export class Api {
       if (error.code === "unauthenticated") this.onUnauthenticated?.();
       throw error;
     }
-    if (isRecord(data) && typeof data.csrfToken === "string") {
-      this.csrfToken = data.csrfToken;
+    // The session, a login step, and an added second factor give a new CSRF
+    // token. The session and a reauth give `reauthUntil`.
+    const fields: Partial<Pick<ProtocolSession, "csrfToken" | "reauthUntil">> =
+      isRecord(data) ? data : {};
+    if (typeof fields.csrfToken === "string") {
+      this.csrfToken = fields.csrfToken;
     }
-    if (isRecord(data) && "reauthUntil" in data) {
+    if ("reauthUntil" in fields) {
       this.reauthUntil =
-        typeof data.reauthUntil === "string"
-          ? Date.parse(data.reauthUntil)
+        typeof fields.reauthUntil === "string"
+          ? Date.parse(fields.reauthUntil)
           : null;
     }
     return data as T;
@@ -342,7 +305,10 @@ export class Api {
 }
 
 function toApiError(response: Response, data: unknown): ApiError {
-  const error = isRecord(data) && isRecord(data.error) ? data.error : {};
+  // A proxy, or a newer server, can send another body, so each field is
+  // checked.
+  const error: Partial<Record<keyof ErrorBody["error"], unknown>> =
+    isRecord(data) && isRecord(data.error) ? data.error : {};
   const header = Number(response.headers.get("Retry-After"));
   const retryAfter =
     typeof error.retryAfterSeconds === "number"
@@ -371,7 +337,7 @@ export const api = new Api();
 const orList = (items: readonly string[]) =>
   new Intl.ListFormat("en-US", { type: "disjunction" }).format(items);
 
-const errorTexts: Record<string, string> = {
+const errorTexts: Partial<Record<ErrorCode, string>> = {
   "invalid-credentials": "The username, password, or code is not correct.",
   "username-taken": "That username is taken.",
   "invite-invalid":
@@ -429,6 +395,11 @@ export function passkeyErrorText(error: unknown): string {
   return errorText(error);
 }
 
+/** Whether `errorTexts` has a text for a code from the server. */
+function hasErrorText(code: string | null): code is ErrorCode {
+  return code !== null && Object.hasOwn(errorTexts, code);
+}
+
 /** A message for the user about a failed request. */
 export function errorText(error: unknown): string {
   if (error instanceof ApiError) {
@@ -437,7 +408,9 @@ export function errorText(error: unknown): string {
         ? "Too many attempts. Wait, then try again."
         : `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`;
     }
-    return (error.code && errorTexts[error.code]) ?? error.message;
+    return (
+      (hasErrorText(error.code) && errorTexts[error.code]) || error.message
+    );
   }
   if (error instanceof Error) return error.message;
   return String(error);

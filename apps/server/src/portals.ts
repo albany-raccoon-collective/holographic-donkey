@@ -47,8 +47,6 @@ import type { StartOutcome, Turns } from "./turns.ts";
 // port, so one channel carries many requests.
 
 export const PORTAL_COOKIE = "__Host-hd_portal";
-/** The most portals in one thread. */
-export { MAX_PORTALS };
 
 const CODE_TTL_SECONDS = 60;
 /** An idle keep-alive channel closes after this time. */

@@ -1,10 +1,19 @@
+import {
+  type AdminAutoUpdateResponse,
+  type AdminHostListResponse,
+  type AdminInviteListResponse,
+  type AdminUserListResponse,
+  type CreateInviteResponse,
+  MAX_CONCURRENT_TURNS_LIMIT,
+  type SetMaxConcurrentTurnsRequest,
+  type SetMaxConcurrentTurnsResponse,
+} from "@holographic-donkey/protocol";
 import { type FormEvent, useState } from "react";
 import {
   type AdminUser,
   type AutoUpdateInfo,
   api,
   type HostInfo,
-  type InviteInfo,
 } from "../api.ts";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
@@ -17,10 +26,10 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
     () =>
       api.sensitive(() =>
         Promise.all([
-          api.get<{ users: AdminUser[] }>("/api/admin/users"),
-          api.get<{ invites: InviteInfo[] }>("/api/admin/invites"),
-          api.get<{ hosts: HostInfo[] }>("/api/admin/hosts"),
-          api.get<{ autoUpdate: AutoUpdateInfo }>("/api/admin/auto-update"),
+          api.get<AdminUserListResponse>("/api/admin/users"),
+          api.get<AdminInviteListResponse>("/api/admin/invites"),
+          api.get<AdminHostListResponse>("/api/admin/hosts"),
+          api.get<AdminAutoUpdateResponse>("/api/admin/auto-update"),
         ]),
       ),
     [],
@@ -95,9 +104,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
             onClick={() =>
               action.run(async () => {
                 const { invite } = await api.sensitive(() =>
-                  api.post<{
-                    invite: { id: string; url: string; expiresAt: string };
-                  }>("/api/admin/invites"),
+                  api.post<CreateInviteResponse>("/api/admin/invites"),
                 );
                 setNewInvite(invite);
                 data.reload();
@@ -360,12 +367,9 @@ function CapControl({ user }: { user: AdminUser }) {
     action.run(async () => {
       const cap = value.trim() === "" ? null : Number(value);
       const result = await api.sensitive(() =>
-        api.put<{
-          maxConcurrentTurns: number | null;
-          defaultMaxConcurrentTurns: number;
-        }>(
+        api.put<SetMaxConcurrentTurnsResponse>(
           `/api/admin/users/${encodeURIComponent(user.id)}/max-concurrent-turns`,
-          { maxConcurrentTurns: cap },
+          { maxConcurrentTurns: cap } satisfies SetMaxConcurrentTurnsRequest,
         ),
       );
       setSaved(
@@ -380,7 +384,7 @@ function CapControl({ user }: { user: AdminUser }) {
       <input
         type="number"
         min={1}
-        max={100}
+        max={MAX_CONCURRENT_TURNS_LIMIT}
         step={1}
         className="cap-input"
         aria-label={`Max running turns for ${user.username}`}

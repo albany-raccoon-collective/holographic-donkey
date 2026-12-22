@@ -1,16 +1,33 @@
 import {
+  AddPasskeyRequestSchema,
+  type AnthropicCredential,
+  type AnthropicCredentialResponse,
+  ChangePasswordRequestSchema,
+  CreateMcpTokenRequestSchema,
+  type CreateMcpTokenResponse,
+  type DefaultEffortResponse,
+  type DefaultModelResponse,
   type Effort,
-  EffortSchema,
+  EmptyRequestSchema,
+  type FactorAdded,
+  type McpTokenListResponse,
   type ModelChoice,
-  ModelChoiceSchema,
+  type PasskeyAdded,
+  type PasskeyOptionsResponse,
+  PutAnthropicCredentialRequestSchema,
+  PutDefaultEffortRequestSchema,
+  PutDefaultModelRequestSchema,
+  type PutDefaultModelResponse,
+  type RecoveryCodesResponse,
+  type SecondFactorStatus,
+  type SessionListResponse,
+  TotpCodeRequestSchema,
+  type TotpSetupResponse,
+  type TurnUsage,
+  type UsageResponse,
 } from "@holographic-donkey/protocol";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
-import { z } from "zod";
-import {
-  MCP_EXPIRY_DAYS,
-  MCP_SCOPES,
-  mcpTokenView,
-} from "../auth/mcp-tokens.ts";
+import { mcpTokenView } from "../auth/mcp-tokens.ts";
 import {
   hashPassword,
   passwordProblem,
@@ -45,7 +62,7 @@ export function usageSelect(where: string): string {
     FROM usage u ${where}`;
 }
 
-export function toUsage(row: Record<string, unknown> | undefined) {
+export function toUsage(row: Record<string, unknown> | undefined): TurnUsage {
   return {
     inputTokens: Number(row?.input_tokens ?? 0),
     outputTokens: Number(row?.output_tokens ?? 0),
@@ -61,7 +78,10 @@ export function meRoutes(s: Services): Route[] {
    * After a second factor is added: if it is the first one, makes recovery
    * codes and moves the session to `active` with a new session ID.
    */
-  const afterAdd = async (ctx: AuthedCtx, method: string) => {
+  const afterAdd = async (
+    ctx: AuthedCtx,
+    method: string,
+  ): Promise<FactorAdded> => {
     const { user, session } = ctx.auth;
     await s.audit.record({
       action: "second-factor.added",
@@ -107,7 +127,11 @@ export function meRoutes(s: Services): Route[] {
       pattern: "/api/me/second-factors",
       access: [...SETUP_STAGES],
       handler: async (ctx) =>
-        json(await s.secondFactors.status(authed(ctx).user.id)),
+        json(
+          (await s.secondFactors.status(
+            authed(ctx).user.id,
+          )) satisfies SecondFactorStatus,
+        ),
     },
     {
       method: "POST",
@@ -115,10 +139,14 @@ export function meRoutes(s: Services): Route[] {
       access: [...SETUP_STAGES],
       reauth: reauthUnlessEnrolling,
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        await body(ctx, EmptyRequestSchema);
         const { user, session } = authed(ctx);
         return json(
-          await s.secondFactors.startTotp(user.id, user.username, session.id),
+          (await s.secondFactors.startTotp(
+            user.id,
+            user.username,
+            session.id,
+          )) satisfies TotpSetupResponse,
         );
       },
     },
@@ -128,15 +156,14 @@ export function meRoutes(s: Services): Route[] {
       access: [...SETUP_STAGES],
       reauth: reauthUnlessEnrolling,
       handler: async (ctx) => {
-        const { code } = await body(
-          ctx,
-          z.object({ code: z.string().max(16) }),
-        );
+        const { code } = await body(ctx, TotpCodeRequestSchema);
         const { user, session } = authed(ctx);
         await limited(s, [RateLimiter.ip(ctx.ip)], () =>
           s.secondFactors.confirmTotp(user.id, session.id, code),
         );
-        return json(await afterAdd(ctx as AuthedCtx, "totp"));
+        return json(
+          (await afterAdd(ctx as AuthedCtx, "totp")) satisfies FactorAdded,
+        );
       },
     },
     {
@@ -159,11 +186,16 @@ export function meRoutes(s: Services): Route[] {
       access: [...SETUP_STAGES],
       reauth: reauthUnlessEnrolling,
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        await body(ctx, EmptyRequestSchema);
         const { user, session } = authed(ctx);
+        const options = await s.secondFactors.registrationOptions(
+          user,
+          session.id,
+        );
+        // A spread copy, as in `POST /api/auth/passkey/options`.
         return json({
-          options: await s.secondFactors.registrationOptions(user, session.id),
-        });
+          options: { ...options },
+        } satisfies PasskeyOptionsResponse);
       },
     },
     {
@@ -172,13 +204,7 @@ export function meRoutes(s: Services): Route[] {
       access: [...SETUP_STAGES],
       reauth: reauthUnlessEnrolling,
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            response: z.looseObject({ id: z.string().max(1024) }),
-            name: z.string().trim().min(1).max(64),
-          }),
-        );
+        const input = await body(ctx, AddPasskeyRequestSchema);
         const { user, session } = authed(ctx);
         const passkey = await s.secondFactors.register(
           user.id,
@@ -193,7 +219,10 @@ export function meRoutes(s: Services): Route[] {
           );
         }
         return json(
-          { passkey, ...(await afterAdd(ctx as AuthedCtx, "passkey")) },
+          {
+            passkey,
+            ...(await afterAdd(ctx as AuthedCtx, "passkey")),
+          } satisfies PasskeyAdded,
           201,
         );
       },
@@ -220,7 +249,7 @@ export function meRoutes(s: Services): Route[] {
       access: ["active"],
       reauth: true,
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        await body(ctx, EmptyRequestSchema);
         const { user } = authed(ctx);
         const recoveryCodes = await s.secondFactors.newRecoveryCodes(user.id);
         await s.audit.record({
@@ -229,7 +258,7 @@ export function meRoutes(s: Services): Route[] {
           subjectUserId: user.id,
           ip: ctx.ip,
         });
-        return json({ recoveryCodes });
+        return json({ recoveryCodes } satisfies RecoveryCodesResponse);
       },
     },
     // Account
@@ -238,13 +267,7 @@ export function meRoutes(s: Services): Route[] {
       pattern: "/api/me/password",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            currentPassword: z.string().min(1).max(1024),
-            newPassword: z.string().max(1024),
-          }),
-        );
+        const input = await body(ctx, ChangePasswordRequestSchema);
         const { user, session } = authed(ctx);
         await limited(
           s,
@@ -292,7 +315,7 @@ export function meRoutes(s: Services): Route[] {
             userAgent: session.userAgent,
             ip: session.ip,
           })),
-        });
+        } satisfies SessionListResponse);
       },
     },
     {
@@ -322,7 +345,9 @@ export function meRoutes(s: Services): Route[] {
       handler: async (ctx) => {
         const tokens = await s.mcpTokens.list(authed(ctx).user.id);
         const now = s.now();
-        return json({ tokens: tokens.map((t) => mcpTokenView(t, now)) });
+        return json({
+          tokens: tokens.map((t) => mcpTokenView(t, now)),
+        } satisfies McpTokenListResponse);
       },
     },
     {
@@ -331,14 +356,7 @@ export function meRoutes(s: Services): Route[] {
       access: ["active"],
       reauth: true,
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            name: z.string().trim().min(1).max(64),
-            scope: z.enum(MCP_SCOPES),
-            expiresInDays: z.literal(MCP_EXPIRY_DAYS).default(30),
-          }),
-        );
+        const input = await body(ctx, CreateMcpTokenRequestSchema);
         const { user } = authed(ctx);
         const { value, token } = await s.mcpTokens.create(
           user.id,
@@ -353,7 +371,13 @@ export function meRoutes(s: Services): Route[] {
           ip: ctx.ip,
           details: { tokenId: token.id, name: token.name, scope: token.scope },
         });
-        return json({ value, token: mcpTokenView(token, s.now()) }, 201);
+        return json(
+          {
+            value,
+            token: mcpTokenView(token, s.now()),
+          } satisfies CreateMcpTokenResponse,
+          201,
+        );
       },
     },
     {
@@ -383,7 +407,9 @@ export function meRoutes(s: Services): Route[] {
       pattern: "/api/me/anthropic-credential",
       access: ["active"],
       handler: async (ctx) =>
-        json({ credential: await credentialInfo(s, authed(ctx).user.id) }),
+        json({
+          credential: await credentialInfo(s, authed(ctx).user.id),
+        } satisfies AnthropicCredentialResponse),
     },
     {
       method: "PUT",
@@ -391,13 +417,7 @@ export function meRoutes(s: Services): Route[] {
       access: ["active"],
       reauth: true,
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            kind: z.enum(["api-key", "subscription"]),
-            value: z.string().trim().min(8).max(4096),
-          }),
-        );
+        const input = await body(ctx, PutAnthropicCredentialRequestSchema);
         const { user } = authed(ctx);
         await s.db.query(
           `INSERT INTO anthropic_credentials (user_id, kind, value_sealed, last4, updated_at)
@@ -418,7 +438,9 @@ export function meRoutes(s: Services): Route[] {
           ip: ctx.ip,
           details: { kind: input.kind },
         });
-        return json({ credential: await credentialInfo(s, user.id) });
+        return json({
+          credential: await credentialInfo(s, user.id),
+        } satisfies AnthropicCredentialResponse);
       },
     },
     {
@@ -457,7 +479,7 @@ export function meRoutes(s: Services): Route[] {
         return json({
           defaultModel: row?.default_model ?? null,
           observedDefaultModel: row?.observed_default_model ?? null,
-        });
+        } satisfies DefaultModelResponse);
       },
     },
     {
@@ -465,15 +487,14 @@ export function meRoutes(s: Services): Route[] {
       pattern: "/api/me/default-model",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({ defaultModel: ModelChoiceSchema.nullable() }),
-        );
+        const input = await body(ctx, PutDefaultModelRequestSchema);
         await s.db.query("UPDATE users SET default_model = $2 WHERE id = $1", [
           authed(ctx).user.id,
           input.defaultModel,
         ]);
-        return json({ defaultModel: input.defaultModel });
+        return json({
+          defaultModel: input.defaultModel,
+        } satisfies PutDefaultModelResponse);
       },
     },
     {
@@ -483,22 +504,21 @@ export function meRoutes(s: Services): Route[] {
       handler: async (ctx) =>
         json({
           defaultEffort: await defaultEffort(s.db, authed(ctx).user.id),
-        }),
+        } satisfies DefaultEffortResponse),
     },
     {
       method: "PUT",
       pattern: "/api/me/default-effort",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({ defaultEffort: EffortSchema.nullable() }),
-        );
+        const input = await body(ctx, PutDefaultEffortRequestSchema);
         await s.db.query("UPDATE users SET default_effort = $2 WHERE id = $1", [
           authed(ctx).user.id,
           input.defaultEffort,
         ]);
-        return json({ defaultEffort: input.defaultEffort });
+        return json({
+          defaultEffort: input.defaultEffort,
+        } satisfies DefaultEffortResponse);
       },
     },
     {
@@ -523,10 +543,10 @@ export function meRoutes(s: Services): Route[] {
         return json({
           total: toUsage(total),
           byThread: byThread.map((row) => ({
-            threadId: row.thread_id,
+            threadId: row.thread_id as string,
             usage: toUsage(row),
           })),
-        });
+        } satisfies UsageResponse);
       },
     },
   ];
@@ -558,8 +578,15 @@ export async function defaultEffort(
   return row?.default_effort ?? null;
 }
 
-async function credentialInfo(s: Services, userId: string) {
-  const row = await one<{ kind: string; last4: string; updated_at: Date }>(
+async function credentialInfo(
+  s: Services,
+  userId: string,
+): Promise<AnthropicCredential | null> {
+  const row = await one<{
+    kind: AnthropicCredential["kind"];
+    last4: string;
+    updated_at: Date;
+  }>(
     s.db,
     "SELECT kind, last4, updated_at FROM anthropic_credentials WHERE user_id = $1",
     [userId],

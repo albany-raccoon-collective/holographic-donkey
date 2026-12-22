@@ -1,3 +1,8 @@
+import type {
+  Passkey,
+  SecondFactorStatus,
+  TotpSetupResponse,
+} from "@holographic-donkey/protocol";
 import {
   type AuthenticationResponseJSON,
   generateAuthenticationOptions,
@@ -79,19 +84,6 @@ function bindingColumn(binding: Binding): [string, string] {
     : ["anon_hash", binding.anonHash];
 }
 
-export interface Passkey {
-  id: string;
-  name: string;
-  createdAt: string;
-  lastUsedAt: string | null;
-}
-
-export interface SecondFactorStatus {
-  totp: boolean;
-  passkeys: Passkey[];
-  recoveryCodesLeft: number;
-}
-
 export class SecondFactors {
   private readonly rpId: string;
 
@@ -145,7 +137,7 @@ export class SecondFactors {
     userId: string,
     username: string,
     sessionId: string,
-  ): Promise<{ secret: string; otpauthUrl: string }> {
+  ): Promise<TotpSetupResponse> {
     const secret = generateSecret();
     await this.challenges.put(
       "totp-setup",

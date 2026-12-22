@@ -1,3 +1,15 @@
+import {
+  type AdminAutoUpdateResponse,
+  type AdminHostListResponse,
+  type AdminInviteListResponse,
+  type AdminUserListResponse,
+  type AutoUpdateInfo,
+  type Capacity,
+  type CreateInviteResponse,
+  EmptyRequestSchema,
+  SetMaxConcurrentTurnsRequestSchema,
+  type SetMaxConcurrentTurnsResponse,
+} from "@holographic-donkey/protocol";
 import { z } from "zod";
 import {
   type AuthedCtx,
@@ -13,7 +25,9 @@ import { createInvite } from "./auth.ts";
 // Every admin route needs an active admin session with a recent authentication.
 const admin = { access: ["active" as const], admin: true, reauth: true };
 
-// The status file that deploy/auto-update.sh writes (#67).
+// The status file that deploy/auto-update.sh writes (#67). It is `z.object`,
+// not the strict `AutoUpdateInfoSchema`, so a field that a newer script adds
+// does not make the state unknown. The parse drops such a field.
 const AUTO_UPDATE_STATUS = z.object({
   on: z.boolean(),
   lastCheck: z.iso.datetime().nullable(),
@@ -38,15 +52,16 @@ export function adminRoutes(s: Services): Route[] {
         );
         return json({
           users: rows.map((row) => ({
-            id: row.id,
-            username: row.username,
-            displayName: row.display_name,
-            isAdmin: row.is_admin,
-            hasSecondFactor: row.has_second_factor,
-            maxConcurrentTurns: row.max_concurrent_turns ?? null,
+            id: row.id as string,
+            username: row.username as string,
+            displayName: row.display_name as string,
+            isAdmin: row.is_admin as boolean,
+            hasSecondFactor: row.has_second_factor as boolean,
+            maxConcurrentTurns:
+              (row.max_concurrent_turns as number | null) ?? null,
             createdAt: new Date(row.created_at as string).toISOString(),
           })),
-        });
+        } satisfies AdminUserListResponse);
       },
     },
     {
@@ -56,9 +71,7 @@ export function adminRoutes(s: Services): Route[] {
       handler: async (ctx) => {
         const { maxConcurrentTurns } = await body(
           ctx,
-          z.object({
-            maxConcurrentTurns: z.int().min(1).max(100).nullable(),
-          }),
+          SetMaxConcurrentTurnsRequestSchema,
         );
         const id = ctx.params.id as string;
         const rows = await s.db.query(
@@ -78,7 +91,7 @@ export function adminRoutes(s: Services): Route[] {
         return json({
           maxConcurrentTurns,
           defaultMaxConcurrentTurns: s.config.lifecycle.maxConcurrentTurns,
-        });
+        } satisfies SetMaxConcurrentTurnsResponse);
       },
     },
     {
@@ -86,7 +99,7 @@ export function adminRoutes(s: Services): Route[] {
       method: "POST",
       pattern: "/api/admin/users/:id/reset-second-factor",
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        await body(ctx, EmptyRequestSchema);
         const id = ctx.params.id as string;
         const found = await s.db.query("SELECT 1 FROM users WHERE id = $1", [
           id,
@@ -111,7 +124,7 @@ export function adminRoutes(s: Services): Route[] {
         // hd-setup on the machine pushes this file after each auto-update
         // command. A missing or bad file is an unknown state, not an error.
         const path = s.config.autoUpdateStatusFile;
-        let autoUpdate: z.infer<typeof AUTO_UPDATE_STATUS> | null = null;
+        let autoUpdate: AutoUpdateInfo | null = null;
         try {
           if (path) {
             const parsed = AUTO_UPDATE_STATUS.safeParse(
@@ -122,7 +135,7 @@ export function adminRoutes(s: Services): Route[] {
         } catch {
           // Missing, unreadable, or not JSON.
         }
-        return json({ autoUpdate });
+        return json({ autoUpdate } satisfies AdminAutoUpdateResponse);
       },
     },
     {
@@ -145,11 +158,11 @@ export function adminRoutes(s: Services): Route[] {
               id,
               connected: since !== undefined,
               connectedSince: since?.toISOString() ?? null,
-              capacity: row.capacity ?? null,
+              capacity: (row.capacity as Capacity | null) ?? null,
               husks: Number(row.husks),
             };
           }),
-        });
+        } satisfies AdminHostListResponse);
       },
     },
     {
@@ -164,13 +177,14 @@ export function adminRoutes(s: Services): Route[] {
           value ? new Date(value as string).toISOString() : null;
         return json({
           invites: rows.map((row) => ({
-            id: row.id,
-            createdAt: iso(row.created_at),
-            expiresAt: iso(row.expires_at),
+            id: row.id as string,
+            // Both columns are NOT NULL.
+            createdAt: iso(row.created_at) as string,
+            expiresAt: iso(row.expires_at) as string,
             usedAt: iso(row.used_at),
-            usedByUserId: row.used_by ?? null,
+            usedByUserId: (row.used_by as string | null) ?? null,
           })),
-        });
+        } satisfies AdminInviteListResponse);
       },
     },
     {
@@ -178,7 +192,7 @@ export function adminRoutes(s: Services): Route[] {
       method: "POST",
       pattern: "/api/admin/invites",
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        await body(ctx, EmptyRequestSchema);
         const invite = await createInvite(s, actor(ctx));
         await s.audit.record({
           action: "invite.created",
@@ -186,7 +200,7 @@ export function adminRoutes(s: Services): Route[] {
           ip: ctx.ip,
           details: { inviteId: invite.id },
         });
-        return json({ invite }, 201);
+        return json({ invite } satisfies CreateInviteResponse, 201);
       },
     },
     {

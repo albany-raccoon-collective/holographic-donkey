@@ -25,8 +25,12 @@ import {
   TURN_START_OPTIONAL_FIELDS,
   type TurnCursor,
   type TurnOutcome,
+  type TurnSource,
   type TurnStart,
+  type TurnStatus,
   type TurnTokenClaims,
+  type Turn as TurnView,
+  type TurnWaiting,
   withAcceptedFields,
 } from "@holographic-donkey/protocol";
 import { checkAgentSend } from "./agent-limits.ts";
@@ -105,7 +109,7 @@ const REOPEN_DELAY_MS = 1000;
 export const REFUSED_EVENT_LIMIT = 3;
 
 /** Why a queued turn has not started. */
-export type TurnWaiting = "cap" | "room" | "template";
+export type { TurnWaiting };
 
 /** What `ensureHusk` did: the husk runs, it waits, or it failed. */
 type HuskOutcome =
@@ -122,12 +126,7 @@ type StoredEvent = { seq: number; event: AgentEvent };
 /** Inserts one event into `turn_events` in a `storeEvents` transaction. */
 type InsertEvent = (event: AgentEvent) => Promise<StoredEvent>;
 
-export type TurnStatus =
-  | "queued"
-  | "running"
-  | "completed"
-  | "failed"
-  | "cancelled";
+export type { TurnStatus };
 
 export interface TurnsDeps {
   db: Db;
@@ -213,7 +212,11 @@ const iso = (value: unknown) =>
   value ? new Date(value as string).toISOString() : null;
 
 /** The API's `Turn` shape for each of `turnIds`, in their order. */
-export async function turnViews(db: Db, where: string, params: unknown[]) {
+export async function turnViews(
+  db: Db,
+  where: string,
+  params: unknown[],
+): Promise<TurnView[]> {
   const rows = await db.query(
     `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
@@ -227,28 +230,30 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
      ORDER BY t.queued_at, t.id`,
     params,
   );
-  return rows.map((row) => ({
-    id: row.id as string,
-    threadId: row.thread_id as string,
-    senderUserId: row.sender_user_id as string,
-    text: row.text as string,
-    /** Who wrote the message (#579, #370). */
-    source: turnSource(row),
-    /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
-    hopCount: Number(row.hop_count ?? 0),
-    model: turnModel(row),
-    effort: turnEffort(row),
-    status: row.status as TurnStatus,
-    reason: (row.reason as string | null) ?? null,
-    waiting:
-      row.status === "queued"
-        ? ((row.waiting as TurnWaiting | null) ?? null)
-        : null,
-    createdAt: iso(row.queued_at) as string,
-    startedAt: iso(row.started_at),
-    endedAt: iso(row.ended_at),
-    usage: toUsage(row),
-  }));
+  return rows.map(
+    (row): TurnView => ({
+      id: row.id as string,
+      threadId: row.thread_id as string,
+      senderUserId: row.sender_user_id as string,
+      text: row.text as string,
+      /** Who wrote the message (#579, #370). */
+      source: turnSource(row),
+      /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
+      hopCount: Number(row.hop_count ?? 0),
+      model: turnModel(row),
+      effort: turnEffort(row),
+      status: row.status as TurnStatus,
+      reason: (row.reason as string | null) ?? null,
+      waiting:
+        row.status === "queued"
+          ? ((row.waiting as TurnWaiting | null) ?? null)
+          : null,
+      createdAt: iso(row.queued_at) as string,
+      startedAt: iso(row.started_at),
+      endedAt: iso(row.ended_at),
+      usage: toUsage(row),
+    }),
+  );
 }
 
 /**
@@ -269,10 +274,7 @@ export interface MessageFrom {
  * The `source` of the API's `Turn`: the `person` and `github` strings of
  * #579, or an object for an agent message, with its source thread and turn.
  */
-export type TurnSource =
-  | "person"
-  | "github"
-  | { kind: "agent"; threadId: string; turnId: string };
+export type { TurnSource };
 
 const turnSource = (row: Row): TurnSource =>
   row.source === "agent"

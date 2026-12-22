@@ -13,6 +13,9 @@ import {
   type HuskSize,
   LineDecoder,
   type StreamChannel,
+  StreamFrameSchema,
+  ThreadSchema,
+  TurnSchema,
 } from "@holographic-donkey/protocol";
 import { repoPermissions } from "./github.ts";
 import { githubConnections } from "./routes/github.ts";
@@ -4050,5 +4053,110 @@ describe("sidebar groups (#460)", () => {
     expect(archivedAt).toBeString();
     expect((await unarchive(carol)).status).toBe(404);
     expect((await listed(alice, threadId))?.archivedAt).toBe(archivedAt);
+  });
+});
+
+describe("API shapes (#38)", () => {
+  test("thread, turn, and stream frame responses parse with the shared strict schemas", async () => {
+    const { alice, threadId } = await sharedThread();
+    await connectHost(h, "host-1");
+    await h.db.query(
+      "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+      [
+        threadId,
+        "A notice with a kind",
+        "secrets-too-large",
+        h.app.services.now(),
+      ],
+    );
+    const ws = new WebSocket(
+      `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+      {
+        headers: {
+          origin: WEB_ORIGIN,
+          cookie: `__Host-hd_session=${alice.client.session}`,
+        },
+      } as never,
+    );
+    const frames: unknown[] = [];
+    ws.onmessage = (m) => frames.push(JSON.parse(String(m.data)));
+    await new Promise((resolve) => {
+      ws.onopen = resolve;
+    });
+    const sent = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/messages`,
+      { turnId: crypto.randomUUID(), text: "Go" },
+    );
+    expect(sent.status).toBe(202);
+    TurnSchema.parse(sent.body.turn);
+    await until(() =>
+      frames.some(
+        (f) =>
+          (f as { type: string; event?: { type: string } }).event?.type ===
+          "turn.ended",
+      ),
+    );
+    await until(() =>
+      frames.some(
+        (f) =>
+          (f as { type: string; thread?: { husk: unknown } }).type ===
+            "thread" &&
+          (f as { thread: { husk: unknown } }).thread.husk !== null,
+      ),
+    );
+    ws.close();
+    // Strict: a frame with a missing or an extra field fails.
+    const parsed = frames.map((f) => StreamFrameSchema.parse(f));
+    const types = new Set(parsed.map((f) => f.type));
+    expect([...types].sort()).toEqual([
+      "agent-event",
+      "services",
+      "thread",
+      "turn",
+    ]);
+
+    const one = await alice.client.req("GET", `/api/threads/${threadId}`);
+    const thread = ThreadSchema.parse(one.body.thread);
+    expect(thread.husk).not.toBeNull();
+    expect(thread.notices.map((n) => n.kind)).toEqual(["secrets-too-large"]);
+    expect(thread.yourTurn).toBeUndefined();
+    const list = await alice.client.req("GET", "/api/threads");
+    const listed = ThreadSchema.parse(list.body.threads[0]);
+    expect(listed.yourTurn).toBeBoolean();
+    const renamed = await alice.client.req(
+      "PATCH",
+      `/api/threads/${threadId}`,
+      { title: "Renamed" },
+    );
+    ThreadSchema.parse(renamed.body.thread);
+    for (const turn of await turns(alice, threadId)) TurnSchema.parse(turn);
+  });
+
+  test("the strict schemas refuse a view without one of its fields", async () => {
+    const { alice, threadId } = await sharedThread();
+    const thread = (await alice.client.req("GET", `/api/threads/${threadId}`))
+      .body.thread;
+    expect(Object.keys(thread).sort()).toEqual(
+      Object.keys(ThreadSchema.shape)
+        .filter((key) => key !== "yourTurn")
+        .sort(),
+    );
+    for (const key of Object.keys(thread)) {
+      const { [key]: _, ...without } = thread;
+      expect(ThreadSchema.safeParse(without).success).toBe(false);
+    }
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId: crypto.randomUUID(),
+      text: "Go",
+    });
+    const [turn] = await turns(alice, threadId);
+    expect(Object.keys(turn).sort()).toEqual(
+      Object.keys(TurnSchema.shape).sort(),
+    );
+    for (const key of Object.keys(turn)) {
+      const { [key]: _, ...without } = turn;
+      expect(TurnSchema.safeParse(without).success).toBe(false);
+    }
   });
 });

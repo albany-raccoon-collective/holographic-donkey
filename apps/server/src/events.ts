@@ -1,19 +1,10 @@
-import type { AgentEvent, ServiceStatus } from "@holographic-donkey/protocol";
+import type { ServicesView, StreamFrame } from "@holographic-donkey/protocol";
 
 /** The API's `ServicesView` shape (see API.md): a husk's latest services report. */
-export interface ServicesView {
-  configError: string | null;
-  services: ServiceStatus[];
-  /** When the server received the report. */
-  updatedAt: string;
-}
+export type { ServicesView };
 
 /** One message on the browser's thread WebSocket (see API.md). */
-export type StreamMessage =
-  | { type: "agent-event"; seq: number; event: AgentEvent }
-  | { type: "turn"; turn: unknown }
-  | { type: "thread"; thread: unknown }
-  | { type: "services"; services: ServicesView | null };
+export type StreamMessage = StreamFrame;
 
 /** A browser watching a thread. */
 export interface Subscriber {

@@ -65,6 +65,7 @@ function thread(change: Partial<Thread> = {}): Thread {
     turnQueued: false,
     archivedAt: null,
     parentThreadId: null,
+    depth: 0,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",
@@ -80,6 +81,7 @@ function turn(id: string, change: Partial<ApiTurn> = {}): ApiTurn {
     senderUserId: alice.id,
     text: "hello",
     source: "person",
+    hopCount: 0,
     model: null,
     effort: null,
     status: "completed",
@@ -510,6 +512,57 @@ describe("thread stream", () => {
       next?.send(text);
     });
     expect(page.querySelectorAll(".item-text")).toHaveLength(1);
+  });
+
+  test("shows a fallback for a model, a waiting reason, a source, and a husk state that a newer server adds, and drops a turn with an unknown status (#38)", async () => {
+    const { page, socket } = await openThread();
+    await step(() => {
+      socket.send({
+        type: "turn",
+        turn: turn("turn-new", {
+          status: "queued",
+          model: "next-model",
+          waiting: "later",
+          source: "robot",
+          text: "new values",
+        } as never),
+      });
+      socket.send({
+        type: "turn",
+        turn: turn("turn-robot", {
+          status: "queued",
+          source: { kind: "robot", threadId: "thread-0", turnId: "turn-0" },
+          text: "robot source",
+        } as never),
+      });
+      socket.send({
+        type: "turn",
+        turn: turn("turn-paused", {
+          status: "paused",
+          text: "paused turn",
+        } as never),
+      });
+      socket.send({
+        type: "thread",
+        thread: thread({
+          husk: { ...thread().husk, state: "hibernating" } as never,
+        }),
+      });
+    });
+    const text = page.textContent ?? "";
+    expect(text).toContain("new values");
+    expect(text).toContain("Unknown model");
+    expect(text).toContain("This turn waits to start.");
+    expect(text).toContain("From another source");
+    expect(text).toContain("Husk state unknown");
+    expect(text).not.toContain("paused turn");
+    // Both unknown sources, the string and the object, get the fallback mark.
+    expect(page.querySelectorAll(".source-badge")).toHaveLength(2);
+    for (const badge of page.querySelectorAll(".source-badge")) {
+      expect(badge.textContent).toBe("From another source");
+    }
+    expect(text).toContain("robot source");
+    expect(text).not.toContain("From another thread");
   });
 
   test("close code 4401 ends the session", async () => {
@@ -1751,7 +1804,9 @@ describe("failed restore", () => {
       status: 200,
       body: {
         thread: thread({
-          notices: [{ message: notice, at: "2026-12-11T00:00:00Z" }],
+          notices: [
+            { message: notice, kind: null, at: "2026-12-11T00:00:00Z" },
+          ],
         }),
       },
     });
@@ -1918,8 +1973,8 @@ describe("failed restore", () => {
     const { page, socket } = await openThread(
       thread({
         notices: [
-          { message: "between", at: "2026-12-02T00:00:00Z" },
-          { message: "last", at: "2026-12-04T00:00:00Z" },
+          { message: "between", kind: null, at: "2026-12-02T00:00:00Z" },
+          { message: "last", kind: null, at: "2026-12-04T00:00:00Z" },
         ],
       }),
       turns,

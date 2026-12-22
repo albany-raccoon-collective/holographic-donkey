@@ -1,4 +1,5 @@
 export * from "./agent-events.ts";
+export * from "./browser-api.ts";
 export * from "./env.ts";
 export * from "./fakes.ts";
 export * from "./fixtures.ts";

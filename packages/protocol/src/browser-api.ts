@@ -1,0 +1,261 @@
+import { z } from "zod";
+import {
+  AgentEventSchema,
+  EffortSchema,
+  ModelChoiceSchema,
+} from "./agent-events.ts";
+import { HuskStateSchema, ServicesReportSchema } from "./host-protocol.ts";
+import { IdSchema, TimestampSchema } from "./projects.ts";
+
+// The browser ↔ control plane API, stage 1 (#38): the thread stream, threads,
+// turns, and the thread terminal frames. `apps/server/API.md` describes each
+// shape. The server builds these objects and checks them at compile time
+// only; its tests parse them with these schemas. The response schemas are
+// strict. The web UI builds loose parsers from them, so that a newer server
+// can add a field.
+
+/** A user, as the API shows it. */
+export const UserSchema = z.strictObject({
+  id: IdSchema,
+  username: z.string(),
+  displayName: z.string(),
+  isAdmin: z.boolean(),
+});
+export type User = z.infer<typeof UserSchema>;
+
+/**
+ * The tokens billed to a turn's sender. `UsageSchema` in `agent-events.ts` is
+ * the usage of one Claude Code message, a different object.
+ */
+export const TurnUsageSchema = z.strictObject({
+  inputTokens: z.int().min(0),
+  outputTokens: z.int().min(0),
+  cacheCreationInputTokens: z.int().min(0),
+  cacheReadInputTokens: z.int().min(0),
+});
+export type TurnUsage = z.infer<typeof TurnUsageSchema>;
+
+/**
+ * Who wrote a turn's text (#579, #370). `person` is the sender. `github` is
+ * the server, from GitHub events of the sender's subscription. The object is
+ * the agent of another thread's turn, in a husk call as that turn's sender.
+ * The reader can be outside the source thread.
+ */
+export const TurnSourceSchema = z.union([
+  z.literal("person"),
+  z.literal("github"),
+  z.strictObject({
+    kind: z.literal("agent"),
+    threadId: IdSchema,
+    turnId: IdSchema,
+  }),
+]);
+export type TurnSource = z.infer<typeof TurnSourceSchema>;
+
+export const TurnStatusSchema = z.enum([
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type TurnStatus = z.infer<typeof TurnStatusSchema>;
+
+/** Why a queued turn has not started. */
+export const TurnWaitingSchema = z.enum(["cap", "room", "template"]);
+export type TurnWaiting = z.infer<typeof TurnWaitingSchema>;
+
+/** The API's `Turn`. */
+export const TurnSchema = z.strictObject({
+  id: IdSchema,
+  threadId: IdSchema,
+  senderUserId: IdSchema,
+  text: z.string(),
+  source: TurnSourceSchema,
+  /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
+  hopCount: z.int().min(0),
+  /** The model the turn runs with. Null is Claude Code's own default. */
+  model: ModelChoiceSchema.nullable(),
+  /** The effort the turn runs with. Null is Claude Code's own default. */
+  effort: EffortSchema.nullable(),
+  status: TurnStatusSchema,
+  reason: z.string().nullable(),
+  /** Why a queued turn waits. Null when the turn is not queued. */
+  waiting: TurnWaitingSchema.nullable(),
+  createdAt: TimestampSchema,
+  startedAt: TimestampSchema.nullable(),
+  endedAt: TimestampSchema.nullable(),
+  /** Billed to `senderUserId`. */
+  usage: TurnUsageSchema,
+});
+export type Turn = z.infer<typeof TurnSchema>;
+
+/**
+ * A husk's state in the API: the host agent's states, and `pending`, which
+ * API.md lists but the server never sends (#624 decides if it goes).
+ */
+export const HuskViewStateSchema = z.enum([
+  "pending",
+  ...HuskStateSchema.options,
+]);
+export type HuskViewState = z.infer<typeof HuskViewStateSchema>;
+
+/** The thread's newest husk, as `Thread.husk` shows it. */
+export const HuskViewSchema = z.strictObject({
+  state: HuskViewStateSchema,
+  /** The later of the last agent work and the last interaction. */
+  lastUsedAt: TimestampSchema,
+  /** When a paused husk stops, if nobody uses it first. */
+  stopsAt: TimestampSchema.nullable(),
+  /** When a paused or stopped husk is deleted, if nobody uses it first. */
+  deletesAt: TimestampSchema.nullable(),
+  /** False: the husk could not restore the thread's earlier husk. */
+  restored: z.boolean().nullable(),
+});
+export type HuskView = z.infer<typeof HuskViewSchema>;
+
+/** One line the server posted in a thread. */
+export const ThreadNoticeSchema = z.strictObject({
+  message: z.string(),
+  /** Such as `secrets-too-large` (#111), or null for a plain notice. Always sent. */
+  kind: z.string().nullable(),
+  at: TimestampSchema,
+});
+export type ThreadNotice = z.infer<typeof ThreadNoticeSchema>;
+
+/** The API's `Thread`. */
+export const ThreadSchema = z.strictObject({
+  id: IdSchema,
+  projectId: IdSchema,
+  repo: z.string(),
+  title: z.string(),
+  creatorUserId: IdSchema,
+  /**
+   * The thread whose agent started this thread in a husk call (#370), or null
+   * for a thread that a person started. The reader can be outside it.
+   */
+  parentThreadId: IdSchema.nullable(),
+  /** The distance to the farthest ancestor (#371): 0 for a thread that a person started. No cap. */
+  depth: z.int().min(0),
+  members: z.array(UserSchema),
+  husk: HuskViewSchema.nullable(),
+  /** The running turn. */
+  activeTurnId: IdSchema.nullable(),
+  /** True if a turn is queued (#460). */
+  turnQueued: z.boolean(),
+  /** When a member archived the thread, or null (#460). */
+  archivedAt: TimestampSchema.nullable(),
+  /**
+   * Set while a failed restore blocks the thread (#132). `message` is the
+   * host's error, at most 500 characters. Start fresh clears it.
+   */
+  restoreFailed: z
+    .strictObject({ message: z.string(), at: TimestampSchema })
+    .nullable(),
+  /** The last 50 lines the server posted in the thread, oldest first. */
+  notices: z.array(ThreadNoticeSchema),
+  /**
+   * Only in `GET /api/threads` and `list_threads`, for the user who asks: no
+   * turn is queued or running, and the newest turn ended after the user last
+   * opened the thread.
+   */
+  yourTurn: z.boolean().optional(),
+  createdAt: TimestampSchema,
+  updatedAt: TimestampSchema,
+});
+export type Thread = z.infer<typeof ThreadSchema>;
+
+/**
+ * The latest services report of a thread's husk (#79 D8). Every string in it
+ * comes from the husk, which is untrusted.
+ */
+export const ServicesViewSchema = ServicesReportSchema.extend({
+  /** When the server received the report. */
+  updatedAt: TimestampSchema,
+});
+export type ServicesView = z.infer<typeof ServicesViewSchema>;
+
+/** One text frame on the thread stream WebSocket. */
+export const StreamFrameSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("agent-event"),
+    seq: z.int().min(1),
+    event: AgentEventSchema,
+  }),
+  z.strictObject({ type: z.literal("turn"), turn: TurnSchema }),
+  z.strictObject({ type: z.literal("thread"), thread: ThreadSchema }),
+  z.strictObject({
+    type: z.literal("services"),
+    /** Null: the husk sent no report yet, or it stopped, was deleted, or failed. */
+    services: ServicesViewSchema.nullable(),
+  }),
+]);
+export type StreamFrame = z.infer<typeof StreamFrameSchema>;
+
+/** Why a thread terminal waits for the husk. */
+export const TerminalWaitReasonSchema = z.enum([
+  "start",
+  "wake",
+  "cap",
+  "room",
+  "template",
+]);
+export type TerminalWaitReason = z.infer<typeof TerminalWaitReasonSchema>;
+
+/** One text frame from the server on the thread terminal WebSocket. */
+export const TerminalServerFrameSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("waiting"),
+    reason: TerminalWaitReasonSchema,
+  }),
+  z.strictObject({ type: z.literal("ready") }),
+]);
+export type TerminalServerFrame = z.infer<typeof TerminalServerFrameSchema>;
+
+// Request bodies of the thread routes. They are `z.object`, not strict: the
+// server drops a field it does not know, as it did before #38.
+
+/** A thread title: `POST /api/threads`, `PATCH /api/threads/:id`, and `start_thread`. */
+export const ThreadTitleSchema = z.string().trim().min(1).max(200);
+
+/** A username: 2 to 32 letters, digits, `-`, and `_`, in lowercase after the check. */
+export const UsernameSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9_-]{1,31}$/i, "Use 2 to 32 letters, digits, - or _.")
+  .transform((name) => name.toLowerCase());
+
+/** `POST /api/threads`. */
+export const CreateThreadRequestSchema = z.object({
+  projectId: IdSchema,
+  title: ThreadTitleSchema.optional(),
+});
+export type CreateThreadRequest = z.input<typeof CreateThreadRequestSchema>;
+
+/** `PATCH /api/threads/:id`. */
+export const RenameThreadRequestSchema = z.object({
+  title: ThreadTitleSchema,
+});
+export type RenameThreadRequest = z.input<typeof RenameThreadRequestSchema>;
+
+/** `POST /api/threads/:id/members`. */
+export const AddMemberRequestSchema = z.object({ username: UsernameSchema });
+export type AddMemberRequest = z.input<typeof AddMemberRequestSchema>;
+
+/**
+ * `POST /api/threads/:id/messages`. The MCP tools `start_thread` and
+ * `send_message` use the same fields. Without `model` or `effort`, the turn
+ * uses the sender's defaults.
+ */
+export const SendMessageRequestSchema = z.object({
+  turnId: z.uuid(),
+  text: z.string().min(1).max(100_000),
+  model: ModelChoiceSchema.nullable().optional(),
+  effort: EffortSchema.nullable().optional(),
+});
+export type SendMessageRequest = z.input<typeof SendMessageRequestSchema>;
+
+/** `POST /api/threads/:id/turns/:turnId/send-now` (#474). */
+export const SendNowRequestSchema = z.object({
+  runningTurnId: z.string().nullable(),
+});
+export type SendNowRequest = z.input<typeof SendNowRequestSchema>;

@@ -1,4 +1,8 @@
-import type { StreamChannel } from "@holographic-donkey/protocol";
+import type {
+  StreamChannel,
+  TerminalServerFrame,
+  TerminalWaitReason,
+} from "@holographic-donkey/protocol";
 import type { ServerWebSocket } from "bun";
 import { z } from "zod";
 import type { AuditLog } from "./audit.ts";
@@ -51,7 +55,10 @@ export function parseSize(url: URL): Size | undefined {
 }
 
 /** Why a terminal waits for the husk, as the `waiting` frame says it. */
-type Waiting = "start" | "wake" | "cap" | "room" | "template";
+type Waiting = TerminalWaitReason;
+
+/** The JSON text of a frame to the browser. */
+const frameText = (frame: TerminalServerFrame) => JSON.stringify(frame);
 
 export type TerminalData = {
   kind: "terminal";
@@ -346,7 +353,7 @@ export class Terminal {
         this.close(4410, "The husk's host did not answer the terminal open.");
       }
     }, this.deps.jobTimeoutMs ?? JOB_TIMEOUT_MS);
-    this.ws.send(JSON.stringify({ type: "ready" }));
+    this.ws.send(frameText({ type: "ready" }));
     if (this.pendingSize)
       hub.resizeTerminal(target.hostId, channel, this.pendingSize);
     const pending = this.pending;
@@ -379,7 +386,7 @@ export class Terminal {
   private wait(reason: Waiting): void {
     if (this.closing || this.waiting === reason) return;
     this.waiting = reason;
-    this.ws.send(JSON.stringify({ type: "waiting", reason }));
+    this.ws.send(frameText({ type: "waiting", reason }));
   }
 
   /** Input counts as an interaction for the husk's idle timers. */

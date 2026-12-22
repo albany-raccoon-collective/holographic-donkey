@@ -56,7 +56,11 @@ const DELETE_WARNING_MS = 3 * DAY_MS;
 /** What the thread header and the sidebar say about the husk. */
 export function huskLabel(husk: Husk | null, preparing: boolean): string {
   if (preparing) return "Preparing the project";
-  return husk ? (huskLabels[husk.state] ?? husk.state) : "No husk yet";
+  if (!husk) return "No husk yet";
+  // A state that this page does not know, such as one from a newer server.
+  return Object.hasOwn(huskLabels, husk.state)
+    ? (huskLabels[husk.state] as string)
+    : "Husk state unknown";
 }
 
 // The server's text for a `secrets-too-large` notice names only the project
@@ -80,8 +84,11 @@ function waitText(turn: ApiTurn, isMe: boolean, name: string): string | null {
       return "No host has room for a husk now, or the host with this thread's saved work is full or offline. This turn starts when room comes back.";
     case "template":
       return TEMPLATE_WAIT_TEXT;
-    default:
+    case null:
       return null;
+    default:
+      // A reason that this page does not know, such as one from a newer server.
+      return "This turn waits to start.";
   }
 }
 

@@ -4,6 +4,7 @@ import {
   STREAM_INITIAL_WINDOW,
   type StreamChannel,
   TERMINAL_SESSION,
+  TerminalServerFrameSchema,
 } from "@holographic-donkey/protocol";
 import type { ServerWebSocket } from "bun";
 import {
@@ -152,8 +153,10 @@ function openTerminal(
   let output = "";
   const decoder = new TextDecoder();
   ws.onmessage = (event) => {
-    if (typeof event.data === "string") texts.push(JSON.parse(event.data));
-    else output += decoder.decode(new Uint8Array(event.data as ArrayBuffer));
+    // Every text frame has the shared shape (#38).
+    if (typeof event.data === "string") {
+      texts.push(TerminalServerFrameSchema.parse(JSON.parse(event.data)));
+    } else output += decoder.decode(new Uint8Array(event.data as ArrayBuffer));
   };
   const opened = new Promise<void>((resolve) => {
     ws.onopen = () => resolve();

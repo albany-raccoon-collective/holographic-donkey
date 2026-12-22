@@ -45,7 +45,7 @@ type Props = {
    */
   createdAt?: (turnId: string) => string | undefined;
   /** The model of a turn, from its `Turn`. Undefined shows no model. */
-  model?: (turnId: string) => ModelChoice | null | undefined;
+  model?: (turnId: string) => ModelChoice | (string & {}) | null | undefined;
   /**
    * The message a turn's sender wrote, from its `Turn`. Claude Code does not
    * send it back as a `user` event, so the page shows it above the reply. A
@@ -167,7 +167,7 @@ function TurnView({
   payerName: (userId: string) => string;
   billed: Props["billed"];
   senderUserId: string | undefined;
-  model: ModelChoice | null | undefined;
+  model: ModelChoice | (string & {}) | null | undefined;
   message: string | undefined;
   source: TurnSource | undefined;
   memberThread: MemberThread | undefined;

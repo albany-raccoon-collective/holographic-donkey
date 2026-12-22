@@ -4240,13 +4240,16 @@ test("POST /token sends the turn of the x-hd-turn-id header in token.request, th
       turnId: "turn-7",
     },
   });
-  // Without it, as in the terminal, the request names no turn.
-  expect((await askGit({})).code).toBe(0);
-  expect(asked.at(-1)?.request).toEqual({
-    kind: "github",
-    repo: project.repo,
-    permission: "read",
-  });
+  // Without it, as in the terminal, or with it empty, the request names no
+  // turn.
+  for (const env of [{}, { HD_TURN_ID: "" }]) {
+    expect((await askGit(env)).code).toBe(0);
+    expect(asked.at(-1)?.request).toEqual({
+      kind: "github",
+      repo: project.repo,
+      permission: "read",
+    });
+  }
 
   // A `turn` request with the header.
   const turn = await rawPost(
@@ -4995,8 +4998,13 @@ test("POST /mcp with the x-hd-turn-id header sends that turn with turnIdFrom hus
     (await hdMcp(["call", "get_thread"], "", { HD_TURN_ID: "turn-6" })).code,
   ).toBe(0);
   expect((await hdMcp(["call", "get_thread"])).code).toBe(0);
+  // An empty HD_TURN_ID names no turn either.
+  expect(
+    (await hdMcp(["call", "get_thread"], "", { HD_TURN_ID: "" })).code,
+  ).toBe(0);
   expect(sent().slice(1)).toEqual([
     ["husk-1", "turn-6", "husk"],
+    ["husk-1", "turn-1", "host"],
     ["husk-1", "turn-1", "host"],
   ]);
   // The husk cannot set huskId in the body.
@@ -5021,7 +5029,7 @@ test("POST /mcp with the x-hd-turn-id header sends that turn with turnIdFrom hus
     expect([headers, refused.status]).toEqual([headers, 400]);
     expect(refused.body.ok).toBe(false);
   }
-  expect(cp.mcpRequests).toHaveLength(3);
+  expect(cp.mcpRequests).toHaveLength(4);
   expect(wire.invalid).toEqual([]);
 });
 

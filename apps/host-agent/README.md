@@ -215,13 +215,12 @@ If a build made the template from another base VM than the current one, such as 
 Agreed on #25:
 
 - The token relay is HTTP on `/run/holographic-donkey/relay.sock`, owned by `husk`, mode 0600.
-  `POST /token` takes the `request` field of `TokenRequestSchema` without a `huskId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
+  `POST /token` takes `RelayTokenRequestSchema`, so the body cannot name `huskId` or `turnId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
   The host agent runs `husk/relay-bridge.mjs` in each running husk as root, so it adds the husk's ID itself.
 - Both `POST /token` and `POST /mcp` take the optional header `x-hd-turn-id`, `RELAY_TURN_ID_HEADER` (#616, #618).
   The bridge sends each value of the header to the host agent as Node got it, in `turnIdHeader`, and the host agent checks them with `parseRelayTurnIdHeader`.
   Two or more headers, or a value that is not an `Id`, get 400, and nothing goes to the control plane.
   The host agent puts the value in `turnId` of `token.request`, or in `turnId` of `husk.mcp` with `turnIdFrom: "husk"`, and the control plane checks that the turn runs in that husk.
-  The body of `POST /token` must pass `RelayTokenRequestSchema`, so it cannot name `huskId` or `turnId`.
   With no header, a `token.request` has no `turnId`, and `husk.mcp` gets the running turn below with `turnIdFrom: "host"`.
 - The same socket serves `POST /mcp` (#369): one JSON-RPC message, `RelayMcpRequestSchema`.
   The bridge answers a body over 1 MiB with 413 and passes the body to the host agent as text.

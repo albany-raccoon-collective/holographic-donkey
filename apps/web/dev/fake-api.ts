@@ -1149,6 +1149,11 @@ export function createFakeApi({
         .at(-1) ?? "";
     return ended !== "" && ended > (t.seenAt?.[userId] ?? "");
   };
+  /** The distance to the farthest ancestor (#371), as the server counts it. */
+  const depthOf = (t: FakeThread): number => {
+    const parent = t.parentThreadId ? threads.get(t.parentThreadId) : undefined;
+    return parent ? depthOf(parent) + 1 : 0;
+  };
   const threadView = (t: FakeThread) => ({
     id: t.id,
     projectId: t.projectId,
@@ -1173,6 +1178,7 @@ export function createFakeApi({
     turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),
     archivedAt: t.archivedAt ?? null,
     parentThreadId: t.parentThreadId ?? null,
+    depth: depthOf(t),
     restoreFailed: t.restoreFailed ?? null,
     notices: (t.notices ?? [])
       .slice(-50)

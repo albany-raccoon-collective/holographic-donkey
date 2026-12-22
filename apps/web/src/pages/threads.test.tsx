@@ -440,6 +440,38 @@ describe("agent messages and thread links (#372)", () => {
     expectNoInjectedMarkup(page);
   });
 
+  test("shows the depth of a thread above depth 0 next to its parent", async () => {
+    const { page } = await openThread(
+      thread({ parentThreadId: "thread-src", depth: 2 }),
+      [],
+      alice,
+      [],
+      undefined,
+      [thread(), source],
+    );
+    const parent = page.querySelector(".thread-parent");
+    expect(parent?.textContent).toBe(
+      `Started by ${hostile("source title")} · Depth 2`,
+    );
+    expect(parent?.querySelector(".thread-depth")?.textContent).toBe(
+      " · Depth 2",
+    );
+  });
+
+  test("shows no depth for a thread at depth 0", async () => {
+    const { page } = await openThread(
+      thread({ parentThreadId: "thread-src", depth: 0 }),
+      [],
+      alice,
+      [],
+      undefined,
+      [thread(), source],
+    );
+    expect(page.querySelector(".thread-parent")).not.toBeNull();
+    expect(page.querySelector(".thread-depth")).toBeNull();
+    expect(page.textContent).not.toContain("Depth");
+  });
+
   test("shows a parent that the reader is not in with no link and no title", async () => {
     const { page } = await openThread(
       thread({ parentThreadId: "thread-src" }),

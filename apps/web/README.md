@@ -72,6 +72,7 @@ The agent of "Codeword notes" started "Split the notes parser" and sent its firs
 "Codeword notes" lists it under "Started threads".
 Its fifth turn comes from "Bob's private plan", which Alice is not in, so Alice sees only "From another thread", and Bob sees the link and the title.
 That thread also started "Bob's plan follow-up", which Bob shared with Alice, so Alice sees "Started by another thread" there.
+The fake counts the depth of each thread from its parents, so both started threads show "Depth 1" (#600).
 
 `bun run build` writes the production files to `dist/`.
 

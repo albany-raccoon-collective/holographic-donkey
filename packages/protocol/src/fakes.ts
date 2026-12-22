@@ -344,17 +344,25 @@ export class FakeHostAgent {
   }
 
   /**
-   * Sends `husk.mcp` with one JSON-RPC message from `huskId`, as the real
-   * host agent does for each `POST /mcp`, and resolves with the answer. The
-   * fake sends an unanswered one again after each `register.accepted`. It
+   * Sends `husk.mcp` with one JSON-RPC message from `huskId`, made during
+   * turn `turnId`, as the real host agent does for each `POST /mcp`, and
+   * resolves with the answer. The fake sends an unanswered one again after
+   * each `register.accepted`, with the same `requestId` and `turnId`. It
    * never sends `husk.mcp` on its own.
    */
   callMcp(
     huskId: string,
+    turnId: string,
     message: JsonRpcCall,
   ): Promise<HuskMcpResult["response"]> {
     const requestId = `mcp-${this.nextRequestId++}`;
-    const request: HuskMcp = { type: "husk.mcp", requestId, huskId, message };
+    const request: HuskMcp = {
+      type: "husk.mcp",
+      requestId,
+      huskId,
+      turnId,
+      message,
+    };
     const response = new Promise<HuskMcpResult["response"]>((resolve) =>
       this.mcpRequests.set(requestId, { message: request, resolve }),
     );

@@ -91,6 +91,8 @@ describe("POST /mcp takes one JSON-RPC request or notification", () => {
     ["jsonrpc 1.0", { ...toolsList, jsonrpc: "1.0" }],
     ["a huskId", { ...toolsCall, huskId: "husk-2" }],
     ["a huskId in a notification", { ...initialized, huskId: "husk-2" }],
+    ["a turnId", { ...toolsCall, turnId: "turn-2" }],
+    ["a turnId in a notification", { ...initialized, turnId: "turn-2" }],
     ["no method", { jsonrpc: "2.0", id: 1 }],
     ["an empty method", { ...toolsList, method: "" }],
     ["a null id", { ...toolsList, id: null }],
@@ -225,6 +227,7 @@ test("husk.mcp goes only from the host agent, and husk.mcp.result only from the 
     type: "husk.mcp",
     requestId: "mcp-1",
     huskId: "husk-1",
+    turnId: "turn-1",
     message: toolsCall,
   };
   const result = {
@@ -242,6 +245,16 @@ test("husk.mcp goes only from the host agent, and husk.mcp.result only from the 
   );
   const { huskId: _, ...noHusk } = request;
   expect(HuskMcpSchema.safeParse(noHusk).success).toBe(false);
+  // turnId is required and is a non-empty ID (#592).
+  const { turnId: __, ...noTurn } = request;
+  expect(HuskMcpSchema.safeParse(noTurn).success).toBe(false);
+  expect(HostMessageSchema.safeParse(noTurn).success).toBe(false);
+  expect(HuskMcpSchema.safeParse({ ...request, turnId: "" }).success).toBe(
+    false,
+  );
+  expect(HuskMcpSchema.safeParse({ ...request, turnId: null }).success).toBe(
+    false,
+  );
   expect(
     HuskMcpSchema.safeParse({ ...request, message: [toolsCall] }).success,
   ).toBe(false);
@@ -264,7 +277,7 @@ test("a call through both fakes gets its answer, and a notification is accepted"
   });
   await connect(host, cp);
 
-  expect(await host.callMcp("husk-1", toolsCall)).toEqual({
+  expect(await host.callMcp("husk-1", "turn-1", toolsCall)).toEqual({
     ok: true,
     answer: {
       jsonrpc: "2.0",
@@ -272,14 +285,24 @@ test("a call through both fakes gets its answer, and a notification is accepted"
       result: { content: [{ type: "text", text: "tools/call" }] },
     },
   });
-  expect(await host.callMcp("husk-1", initialized)).toEqual({
+  expect(await host.callMcp("husk-1", "turn-1", initialized)).toEqual({
     ok: true,
     accepted: true,
   });
-  // The control plane got the message unchanged, with the host's huskId.
-  expect(cp.mcpRequests.map((r) => [r.huskId, r.message])).toEqual([
-    ["husk-1", toolsCall],
-    ["husk-1", initialized],
+  expect(await host.callMcp("husk-1", "turn-2", toolsList)).toEqual({
+    ok: true,
+    answer: {
+      jsonrpc: "2.0",
+      id: "list-1",
+      result: { content: [{ type: "text", text: "tools/list" }] },
+    },
+  });
+  // The control plane got the message unchanged, with the host's huskId and
+  // the turnId of each call.
+  expect(cp.mcpRequests.map((r) => [r.huskId, r.turnId, r.message])).toEqual([
+    ["husk-1", "turn-1", toolsCall],
+    ["husk-1", "turn-1", initialized],
+    ["husk-1", "turn-2", toolsList],
   ]);
 });
 
@@ -287,7 +310,7 @@ test("the default fake control plane answers a request with method not found", a
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();
   await connect(host, cp);
-  expect(await host.callMcp("husk-1", toolsList)).toEqual({
+  expect(await host.callMcp("husk-1", "turn-1", toolsList)).toEqual({
     ok: true,
     answer: {
       jsonrpc: "2.0",
@@ -295,7 +318,7 @@ test("the default fake control plane answers a request with method not found", a
       error: { code: -32601, message: "no method tools/list" },
     },
   });
-  expect(await host.callMcp("husk-1", initialized)).toEqual({
+  expect(await host.callMcp("husk-1", "turn-1", initialized)).toEqual({
     ok: true,
     accepted: true,
   });
@@ -311,7 +334,7 @@ test("an unanswered husk.mcp is sent again after a reconnect, and gets its answe
         ok: true,
         answer: {
           jsonrpc: "2.0",
-          id: (message as { id: number }).id,
+          id: (message as { id: number | string }).id,
           result: {},
         },
       };
@@ -320,7 +343,7 @@ test("an unanswered husk.mcp is sent again after a reconnect, and gets its answe
   await connect(host, cp);
 
   let answer: unknown;
-  void host.callMcp("husk-1", toolsCall).then((a) => {
+  void host.callMcp("husk-1", "turn-1", toolsCall).then((a) => {
     answer = a;
   });
   await settle();
@@ -329,6 +352,8 @@ test("an unanswered husk.mcp is sent again after a reconnect, and gets its answe
 
   host.disconnect();
   await settle();
+  // Turn T2 starts while the host agent is away, and makes a call of its own.
+  void host.callMcp("husk-1", "turn-2", toolsList);
   drop = false;
   await connect(host, cp);
   await settle();
@@ -338,16 +363,20 @@ test("an unanswered husk.mcp is sent again after a reconnect, and gets its answe
     answer: { jsonrpc: "2.0", id: 2, result: {} },
   });
   // The same request ID came again, so the control plane can see the repeat.
-  const [first, second] = cp.mcpRequests as [HuskMcp, HuskMcp];
-  expect(cp.mcpRequests).toHaveLength(2);
+  // It keeps the first turnId, not the turn that runs now (#592).
+  const [first, second, third] = cp.mcpRequests as [HuskMcp, HuskMcp, HuskMcp];
+  expect(cp.mcpRequests).toHaveLength(3);
+  expect(first.turnId).toBe("turn-1");
   expect(second).toEqual(first);
+  expect(third.turnId).toBe("turn-2");
+  expect(third.message).toEqual(toolsList);
 
   // An answered call is not sent again after the next reconnect.
   host.disconnect();
   await settle();
   await connect(host, cp);
   await settle();
-  expect(cp.mcpRequests).toHaveLength(2);
+  expect(cp.mcpRequests).toHaveLength(3);
 });
 
 test("a late second answer to one requestId changes nothing: the call resolves once, with the first answer", async () => {
@@ -384,7 +413,7 @@ test("a late second answer to one requestId changes nothing: the call resolves o
   await host.connect(hostEnd);
 
   const answers: unknown[] = [];
-  const call = host.callMcp("husk-1", toolsCall);
+  const call = host.callMcp("husk-1", "turn-1", toolsCall);
   void call.then((a) => answers.push(a));
   await settle();
 
@@ -401,17 +430,17 @@ test("a late second answer to one requestId changes nothing: the call resolves o
   expect(host.connected).toBe(true);
 });
 
-test("a host agent with protocol version 14 is refused with the text to upgrade it", async () => {
-  expect(PROTOCOL_VERSION).toBe(15);
-  const host = new FakeHostAgent({ hostId: "chocolate", protocolVersion: 14 });
+test("a host agent with protocol version 15 is refused with the text to upgrade it", async () => {
+  expect(PROTOCOL_VERSION).toBe(16);
+  const host = new FakeHostAgent({ hostId: "chocolate", protocolVersion: 15 });
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply).toEqual({
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 15,
+    requiredProtocolVersion: 16,
     message:
-      "This control plane needs host protocol version 15, but the host agent speaks version 14. Upgrade the host agent.",
+      "This control plane needs host protocol version 16, but the host agent speaks version 15. Upgrade the host agent.",
   });
 });
 
@@ -421,7 +450,7 @@ test("the fake host agent sends husk.mcp as an encoded frame that the validators
   cpEnd.onFrame = (frame) => frames.push(frame as string);
   const host = new FakeHostAgent({ hostId: "chocolate" });
   void host.connect(hostEnd);
-  void host.callMcp("husk-1", toolsList);
+  void host.callMcp("husk-1", "turn-1", toolsList);
   return settle().then(() => {
     const messages = frames.map(decodeHostMessage);
     expect(messages.map((m) => m.type)).toEqual(["register", "husk.mcp"]);

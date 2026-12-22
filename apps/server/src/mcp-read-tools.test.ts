@@ -180,6 +180,9 @@ describe("each tool gives its web route's data", () => {
     const short = (t: Record<string, unknown>) => ({
       id: t.id,
       title: t.title,
+      kind: t.kind,
+      huskThreadId: t.huskThreadId,
+      parentThreadId: t.parentThreadId,
       projectId: t.projectId,
       repo: t.repo,
       activeTurnId: t.activeTurnId,

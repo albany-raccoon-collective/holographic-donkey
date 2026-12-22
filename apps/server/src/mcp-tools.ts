@@ -12,6 +12,7 @@ import {
   MESSAGE_FIELDS,
   readEvents,
   sendMessage,
+  startSubthread,
   startThread,
   TITLE,
   threadTurns,
@@ -26,7 +27,7 @@ import type { Services } from "./services.ts";
 /** The husk of a husk call (#370), and the turn that runs in it. */
 export interface HuskCaller {
   huskId: string;
-  /** The husk's thread: the source of each message, and the parent of each thread, that the call makes. */
+  /** The running turn's thread, the owner of the husk or a subthread (#613): the source of each message, and the parent of each thread, that the call makes. */
   threadId: string;
   /** The running turn, whose sender is the caller. */
   turnId: string;
@@ -108,6 +109,12 @@ const START_INPUT = z.object({
   ...MESSAGE_FIELDS,
 });
 
+/** `start_thread` without the project: a subthread uses its husk's (#613). */
+const START_SUBTHREAD_INPUT = z.object({
+  title: TITLE.optional(),
+  ...MESSAGE_FIELDS,
+});
+
 const SEND_INPUT = z.object({ threadId: THREAD_ID, ...MESSAGE_FIELDS });
 
 const SUBSCRIBE_INPUT = z.object({ threadId: THREAD_ID, ...SUBSCRIBE_FIELDS });
@@ -131,7 +138,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "list_threads",
-      description: `List the threads you are a member of, newest first, with each thread's ID, title, project, repo, running turn, husk state, and "your turn". Default: threads that are not archived. If more is true, call again with offset: nextOffset. A thread that is archived between pages can move, so list again to see it. ${UNTRUSTED}`,
+      description: `List the threads you are a member of, newest first, with each thread's ID, title, kind (thread, or subthread in the husk of huskThreadId), parent, project, repo, running turn, husk state, and "your turn". Default: threads that are not archived. If more is true, call again with offset: nextOffset. A thread that is archived between pages can move, so list again to see it. ${UNTRUSTED}`,
       input: z.object({
         archived: z.boolean().default(false),
         offset: z.int().min(0).default(0),
@@ -147,6 +154,9 @@ export function mcpTools(s: Services): McpTool[] {
           .map((t) => ({
             id: t.id,
             title: t.title,
+            kind: t.kind,
+            huskThreadId: t.huskThreadId,
+            parentThreadId: t.parentThreadId,
             projectId: t.projectId,
             repo: t.repo,
             activeTurnId: t.activeTurnId,
@@ -170,7 +180,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "get_thread",
-      description: `Read a thread's status: the thread, with its husk state, members, and notices, and its queued and running turns and its last ended turn. A queued turn's waiting says why it waits: cap, room, or template. ${UNTRUSTED}`,
+      description: `Read a thread's status: the thread, with its husk state, members, and notices, and its queued and running turns and its last ended turn. The thread's kind is thread, or subthread: a subthread runs in the husk of huskThreadId. A queued turn's waiting says why it waits: cap, room, template, or husk (a turn of another thread in the same husk runs). ${UNTRUSTED}`,
       input: z.object({ threadId: THREAD_ID }),
       scope: "read",
       handler: async (caller, args) => {
@@ -321,6 +331,31 @@ export function mcpTools(s: Services): McpTool[] {
       handler: async (caller, args) => {
         const input = args as z.infer<typeof START_INPUT>;
         const { thread, turn, created } = await startThread(
+          s,
+          caller.userId,
+          input,
+          caller.husk,
+        );
+        if (created) {
+          await audited(s, "mcp.thread-started", caller, thread.id, turn.id);
+        }
+        return { thread, turn };
+      },
+    },
+    {
+      name: "start_subthread",
+      description: `Start a subthread of your thread with its first message. The subthread runs in your husk, with your project, repo, terminal, portals, and services, and your thread is its parent. It makes no husk. The turns of the threads in one husk run one at a time. Only a turn of the creator of the husk's owner thread can call this. A subthread starts in /workspace/repo: tell it in the message what to do, such as to make its own worktree with git worktree add /workspace/worktrees/<its thread ID> -b <branch>. Returns the subthread and its queued turn. ${SEND_RULES} ${UNTRUSTED}`,
+      input: START_SUBTHREAD_INPUT,
+      scope: "send",
+      handler: async (caller, args) => {
+        if (!caller.husk) {
+          throw new HttpError(
+            "forbidden",
+            "Only an agent in a husk can start a subthread, during a running turn. Use start_thread.",
+          );
+        }
+        const input = args as z.infer<typeof START_SUBTHREAD_INPUT>;
+        const { thread, turn, created } = await startSubthread(
           s,
           caller.userId,
           input,

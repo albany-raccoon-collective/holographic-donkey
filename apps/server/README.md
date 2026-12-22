@@ -51,6 +51,8 @@ To add a tool, add it to `mcpTools` with a name, a description, a Zod input obje
 `callTool` caps each result at 20,000 characters (`MAX_RESULT_CHARS`), for every caller.
 A tool that returns a list uses `fitPage`, so that a page holds as many items as fit.
 The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the same functions as their routes in `routes/threads.ts`, so a turn from a tool is billed to the token's user and gets that user's cap.
+`start_subthread` (#613) is only for husk calls. It makes a subthread, a thread with `threads.husk_thread_id` set to the thread that owns the husk.
+The husk lookups, the idle checks, and the lock of the turn pump (`Turns.withThread`) go to that owner, so the turns of one husk run one at a time.
 [API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
 `husk-mcp.ts` answers `husk.mcp`, the MCP calls of the agent in a husk (#370).
 It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the husk's running turn, with scope `send`.

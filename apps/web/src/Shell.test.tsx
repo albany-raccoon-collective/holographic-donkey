@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { Thread, User } from "./api.ts";
-import { prefKey, storage } from "./prefs.ts";
 import { navigate, useLocation } from "./router.tsx";
 import { COLLAPSED_PREF, Shell } from "./Shell.tsx";
 import {
@@ -53,7 +52,7 @@ let reload: () => void = () => {};
 beforeEach(() => {
   net = resetNetwork();
   history.replaceState(null, "", "/");
-  storage()?.clear();
+  globalThis.localStorage.clear();
 });
 
 function answerThreads(threads: Thread[]) {
@@ -242,7 +241,8 @@ describe("collapsible groups (#609)", () => {
         return expanded;
       })
       .map((section) => section.getAttribute("aria-label"));
-  const stored = () => storage()?.getItem(prefKey(COLLAPSED_PREF));
+  const key = `hd.prefs.${COLLAPSED_PREF}`;
+  const stored = () => globalThis.localStorage.getItem(key);
 
   test("collapses Archived and opens the other groups by default", async () => {
     const page = await open(all());
@@ -312,12 +312,34 @@ describe("collapsible groups (#609)", () => {
     ["a value that is not true or false", '{"Archived":"no","Active":true}'],
     ["null", "null"],
   ])("uses the defaults when the stored value is %s", async (_, raw) => {
-    storage()?.setItem(prefKey(COLLAPSED_PREF), raw);
+    globalThis.localStorage.setItem(key, raw);
     const page = await open(all());
     expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
     // A choice after that replaces the bad value.
     await step(() => heading(page, "Active").click());
     expect(JSON.parse(stored() ?? "null")).toEqual({ Active: true });
+  });
+
+  test("uses the defaults and does not throw when storage is not available", async () => {
+    const was = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    expect(was).toBeDefined();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+    });
+    try {
+      const page = await open(all());
+      expect(shown(page)).toEqual(["Your turn", "Active", "Inactive"]);
+      // The choice still works for this page.
+      await step(() => heading(page, "Archived").click());
+      await step(() => heading(page, "Active").click());
+      expect(shown(page)).toEqual(["Your turn", "Inactive", "Archived"]);
+    } finally {
+      if (was) Object.defineProperty(globalThis, "localStorage", was);
+    }
+    expect(stored()).toBeNull();
   });
 
   test("opens the collapsed group of the open thread, and does not store that", async () => {

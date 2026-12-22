@@ -419,7 +419,8 @@ describe("web UI source", () => {
     const offenders: string[] = [];
     let prefsUsesStorage = false;
     for await (const file of glob.scan(import.meta.dir)) {
-      if (file.endsWith(".test.ts")) continue;
+      // Test files do not ship.
+      if (/\.test\.tsx?$/.test(file)) continue;
       const text = await Bun.file(`${import.meta.dir}/${file}`).text();
       if (file === "prefs.ts") prefsUsesStorage = prefsOnly.test(text);
       if (forbidden.test(text) || (file !== "prefs.ts" && prefsOnly.test(text)))

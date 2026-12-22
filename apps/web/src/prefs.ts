@@ -29,7 +29,7 @@ export function writePref(key: string, value: unknown) {
   }
 }
 
-export const prefKey = (key: string) => `hd.prefs.${key}`;
+const prefKey = (key: string) => `hd.prefs.${key}`;
 
-/** The browser's storage, or undefined where there is none. Tests use it to store raw values. */
-export const storage = (): Storage | undefined => globalThis.localStorage;
+/** The browser's storage, or undefined where there is none. Reading it can throw. */
+const storage = (): Storage | undefined => globalThis.localStorage;

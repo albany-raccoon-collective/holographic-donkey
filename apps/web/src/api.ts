@@ -1,21 +1,51 @@
 import {
+  type AddPortalRequest,
+  type BranchBypass,
+  type BranchRules,
+  type BranchRulesResponse,
   type Capacity,
+  type CreateProjectRequest,
+  type CreateProjectResponse,
   type Effort,
   ENV_VALUE_MAX_BYTES,
+  type GithubConnectionResponse,
+  type GithubConnectRequest,
+  type GithubConnectResponse,
+  type GithubEventKind,
+  type GithubReposResponse,
+  type GithubSubscription,
+  type GithubSubscriptionFilter,
+  type GithubSubscriptionListResponse,
   type HuskSize,
   type HuskView,
   type HuskViewState,
+  MAX_PORT,
+  MAX_PORTALS,
+  MIN_PORT,
   type ModelChoice,
+  type Portal,
+  type PortalListResponse,
+  type PortalResponse,
+  type ProjectListResponse,
+  type ProjectResponse,
+  type ProjectView,
   type StreamFrame as ProtocolStreamFrame,
   type Thread as ProtocolThread,
   type TurnSource as ProtocolTurnSource,
   type TurnWaiting as ProtocolTurnWaiting,
+  type PutSecretRequest,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
+  type GithubRepo as Repo,
+  type SecretListItem,
+  type SecretListResponse,
+  type SecretResponse,
   type ServicesView,
+  type TemplateView,
   type ThreadNotice,
   type Turn,
   type TurnUsage,
+  type UpdateProjectRequest,
   type User,
 } from "@holographic-donkey/protocol";
 import type {
@@ -36,46 +66,18 @@ export type Session = { user: User; stage: Stage };
 export type AuthResult = Session & { csrfToken: string };
 
 export type { Effort, HuskSize, ModelChoice };
-export type Project = {
-  id: string;
-  repo: string;
-  baseBranch: string;
-  huskSize: HuskSize;
-  githubIdentity: "creator" | "bot";
-  /** The template installs Incus, so husks can launch VMs (#422). */
-  nestedIncus: boolean;
-  ownerUserId: string;
-  createdAt: string;
-  /** The project's newest setup template build. Null until the first build starts. */
-  template: Template | null;
-};
-/**
- * Whether GitHub blocks force-push and deletion on a project's base branch
- * for everyone (#43, #295). `unknown`: the server could not read the
- * branch's rules.
- */
-export type BranchRules =
-  | {
-      status: "read";
-      forcePushBlocked: boolean;
-      deletionBlocked: boolean;
-      /** The rules that block force-push but that some actors can bypass. */
-      forcePushBypass: BranchBypass[];
-      deletionBypass: BranchBypass[];
-      /**
-       * False if the server could not read classic protection or a
-       * ruleset's bypass list, so the result is from the rulesets only.
-       */
-      fullCheck: boolean;
-    }
-  | { status: "unknown" };
-/** `ruleset`: a ruleset with a bypass list. `classic`: classic protection that does not apply to admins. */
-export type BranchBypass = "ruleset" | "classic";
-export type Template = {
-  state: "building" | "ready" | "failed";
-  commit: string | null;
-  builtAt: string | null;
-  reason: string | null;
+/** The API's `Project`, with its newest setup template build. */
+export type Project = ProjectView;
+export type Template = TemplateView;
+export type {
+  BranchBypass,
+  BranchRules,
+  BranchRulesResponse,
+  CreateProjectRequest,
+  CreateProjectResponse,
+  ProjectListResponse,
+  ProjectResponse,
+  UpdateProjectRequest,
 };
 /**
  * A protocol type as the web reads it from the server: each enum, such as a
@@ -102,56 +104,22 @@ export type Husk = Open<HuskView>;
 export type Thread = Open<ProtocolThread>;
 /** `status` stays strict: the web drops a turn with a status it does not know. */
 export type ApiTurn = Open<Omit<Turn, "status">> & { status: Turn["status"] };
-/** The most portals in one thread (#78 D7). */
-export const MAX_PORTALS = 16;
-/** The lowest and highest port that a portal can use. */
-export const MIN_PORT = 1;
-export const MAX_PORT = 65535;
-export type GithubEventKind =
-  | "issue.opened"
-  | "issue.closed"
-  | "issue.comment"
-  | "pr.opened"
-  | "pr.closed"
-  | "pr.merged"
-  | "pr.review"
-  | "pr.review_comment"
-  | "ci.completed";
-export type GithubSubscriptionFilter =
-  | { type: "repo" }
-  | { type: "number"; number: number }
-  | { type: "branch"; branch: string };
-/** A thread's subscription to GitHub events of its project repo (#579). */
-export type GithubSubscription = {
-  id: string;
-  threadId: string;
-  /** The sender of each event message. */
-  subscriberUserId: string;
-  repo: string;
-  kinds: GithubEventKind[];
-  filter: GithubSubscriptionFilter;
-  includeOutsideAuthors: boolean;
-  createdAt: string;
-  expiresAt: string;
-  endedAt: string | null;
-  endReason:
-    | "unsubscribed"
-    | "expired"
-    | "closed"
-    | "archived"
-    | "deleted"
-    | "left"
-    | null;
+export type {
+  AddPortalRequest,
+  GithubEventKind,
+  GithubSubscription,
+  GithubSubscriptionFilter,
+  GithubSubscriptionListResponse,
+  Portal,
+  PortalListResponse,
+  PortalResponse,
 };
-/** A port of the thread's husk that members open at `url` (#78 D7). */
-export type Portal = {
-  port: number;
-  url: string;
-  /** The title of the service on the port, from the untrusted husk (#161). */
-  title: string | null;
-  /** The ID of the user who added the portal, or null if a service did. */
-  createdBy: string | null;
-  createdAt: string;
+export {
+  MAX_PORT,
+  /** The most portals in one thread (#78 D7). */
+  MAX_PORTALS,
+  /** The lowest and highest port that a portal can use. */
+  MIN_PORT,
 };
 export type Passkey = {
   id: string;
@@ -195,11 +163,12 @@ export type AnthropicCredential = {
   updatedAt: string;
 };
 /**
- * A personal or project secret. The API never sends its value. `reserved` is
- * true for a name that became reserved after the server stored the secret;
- * the server never sends such a secret to a husk.
+ * A personal or project secret in a list. The API never sends its value.
+ * `reserved` is true for a name that became reserved after the server stored
+ * the secret; the server never sends such a secret to a husk.
  */
-export type SecretInfo = { name: string; updatedAt: string; reserved: boolean };
+export type SecretInfo = SecretListItem;
+export type { PutSecretRequest, SecretListResponse, SecretResponse };
 export type AdminUser = User & {
   hasSecondFactor: boolean;
   /** How many turns the user can run at one time. Null: the server default. */
@@ -235,7 +204,14 @@ export type InviteInfo = {
   usedAt: string | null;
   usedByUserId: string | null;
 };
-export type Repo = { repo: string; private: boolean; defaultBranch: string };
+export type { Repo };
+/** `GET /api/github/connection`. */
+export type GithubConnection = GithubConnectionResponse;
+export type {
+  GithubConnectRequest,
+  GithubConnectResponse,
+  GithubReposResponse,
+};
 export type PasskeyRequestOptions = PublicKeyCredentialRequestOptionsJSON;
 export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
 

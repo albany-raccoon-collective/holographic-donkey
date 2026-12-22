@@ -4,7 +4,13 @@ import {
   valueParts,
 } from "@holographic-donkey/protocol";
 import { type FormEvent, type ReactNode, useRef, useState } from "react";
-import { api, type SecretInfo } from "../api.ts";
+import {
+  api,
+  type PutSecretRequest,
+  type SecretInfo,
+  type SecretListResponse,
+  type SecretResponse,
+} from "../api.ts";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 
 /**
@@ -22,7 +28,7 @@ export function SecretsEditor({
   path: string;
   about: ReactNode;
 }) {
-  const list = useLoad(() => api.get<{ secrets: SecretInfo[] }>(path), [path]);
+  const list = useLoad(() => api.get<SecretListResponse>(path), [path]);
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
   const [multiline, setMultiline] = useState(false);
@@ -44,7 +50,11 @@ export function SecretsEditor({
     setSaved(null);
     const target = name.trim();
     action.run(async () => {
-      await api.sensitive(() => api.put(secretPath(target), { value }));
+      await api.sensitive(() =>
+        api.put<SecretResponse>(secretPath(target), {
+          value,
+        } satisfies PutSecretRequest),
+      );
       // The value is never shown again, so drop it from the page too.
       setValue("");
       setName("");

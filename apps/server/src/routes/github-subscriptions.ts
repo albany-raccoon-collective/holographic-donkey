@@ -1,3 +1,7 @@
+import type {
+  GithubSubscriptionListResponse,
+  GithubSubscriptionResponse,
+} from "@holographic-donkey/protocol";
 import { SubscribeSchema } from "../github-subscriptions.ts";
 import { type AuthedCtx, body, json, type Route } from "../http.ts";
 import type { Services } from "../services.ts";
@@ -19,7 +23,7 @@ export function githubSubscriptionRoutes(s: Services): Route[] {
             user(ctx).id,
             ctx.params.id as string,
           ),
-        }),
+        } satisfies GithubSubscriptionListResponse),
     },
     {
       method: "POST",
@@ -34,7 +38,7 @@ export function githubSubscriptionRoutes(s: Services): Route[] {
               ctx.params.id as string,
               input,
             ),
-          },
+          } satisfies GithubSubscriptionResponse,
           201,
         );
       },
@@ -50,7 +54,7 @@ export function githubSubscriptionRoutes(s: Services): Route[] {
             ctx.params.id as string,
             ctx.params.subscriptionId as string,
           ),
-        });
+        } satisfies GithubSubscriptionResponse);
       },
     },
   ];

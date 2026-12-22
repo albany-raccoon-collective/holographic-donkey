@@ -1,3 +1,8 @@
+import {
+  PutSecretRequestSchema,
+  type SecretListResponse,
+  type SecretResponse,
+} from "@holographic-donkey/protocol";
 import { z } from "zod";
 import { type AuthedCtx, body, json, noContent, type Route } from "../http.ts";
 import type { SecretScope } from "../secrets.ts";
@@ -8,7 +13,9 @@ import { ownedProject } from "./projects.ts";
 // A project secret change rebuilds the project's templates (#97).
 
 // The value is checked in Secrets.put, so its error never echoes it.
-const VALUE_BODY = z.object({ value: z.unknown().optional() });
+const VALUE_BODY = PutSecretRequestSchema.extend({
+  value: z.unknown().optional(),
+});
 
 export function secretRoutes(s: Services): Route[] {
   const auth = (ctx: unknown) => (ctx as AuthedCtx).auth;
@@ -36,7 +43,9 @@ export function secretRoutes(s: Services): Route[] {
       pattern: base,
       access: ["active"],
       handler: async (ctx) =>
-        json({ secrets: await s.secrets.list(scope, await ownerId(ctx)) }),
+        json({
+          secrets: await s.secrets.list(scope, await ownerId(ctx)),
+        } satisfies SecretListResponse),
     },
     {
       method: "PUT",
@@ -54,7 +63,7 @@ export function secretRoutes(s: Services): Route[] {
           actor(ctx),
         );
         if (scope === "project") await s.templates.secretsChanged(owner);
-        return json({ secret });
+        return json({ secret } satisfies SecretResponse);
       },
     },
     {

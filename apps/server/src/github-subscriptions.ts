@@ -1,10 +1,15 @@
-import { z } from "zod";
-import { type Db, one, type Row } from "./db.ts";
 import {
-  GITHUB_EVENT_KINDS,
-  type GithubEventKind,
-  type WatchedRepo,
-} from "./github-events.ts";
+  type GithubEventKind as ApiGithubEventKind,
+  GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS,
+  GITHUB_SUBSCRIPTION_MAX_EXPIRY_DAYS,
+  type GithubSubscription,
+  type GithubSubscriptionEndReason,
+  type GithubSubscriptionFilter,
+  SubscribeGithubRequestSchema,
+} from "@holographic-donkey/protocol";
+import type { z } from "zod";
+import { type Db, one, type Row } from "./db.ts";
+import type { GithubEventKind, WatchedRepo } from "./github-events.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
@@ -20,8 +25,8 @@ import type { Turns } from "./turns.ts";
 // boundary lines, and the text of outside authors is never in it.
 
 /** A subscription ends this many days after it starts, by default. */
-export const DEFAULT_EXPIRY_DAYS = 7;
-export const MAX_EXPIRY_DAYS = 30;
+export const DEFAULT_EXPIRY_DAYS = GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS;
+export const MAX_EXPIRY_DAYS = GITHUB_SUBSCRIPTION_MAX_EXPIRY_DAYS;
 /** The most active subscriptions of one thread. */
 export const MAX_THREAD_SUBSCRIPTIONS = 20;
 /** The most active subscriptions of one user, on all threads. */
@@ -64,46 +69,26 @@ const CI_RESULTS = new Set([
   "completed",
 ]);
 
-const FILTER = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("repo") }),
-  z.object({ type: z.literal("number"), number: z.int().min(1) }),
-  z.object({
-    type: z.literal("branch"),
-    branch: z.string().min(1).max(255),
-  }),
-]);
-export type SubscriptionFilter = z.infer<typeof FILTER>;
+// The event kinds of the store and of the API are the same list. The
+// compiler checks each direction.
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const sameKinds: Same<GithubEventKind, ApiGithubEventKind> = true;
+void sameKinds;
+
+export type SubscriptionFilter = GithubSubscriptionFilter;
 
 /** The fields of a new subscription, for the route and `subscribe_github`. */
-export const SUBSCRIBE_FIELDS = {
-  kinds: z
-    .array(z.enum(GITHUB_EVENT_KINDS))
-    .min(1)
-    .max(GITHUB_EVENT_KINDS.length),
-  filter: FILTER.default({ type: "repo" }),
-  includeOutsideAuthors: z.boolean().default(false),
-  expiresInDays: z
-    .int()
-    .min(1)
-    .max(MAX_EXPIRY_DAYS)
-    .default(DEFAULT_EXPIRY_DAYS),
-};
-export const SubscribeSchema = z.object(SUBSCRIBE_FIELDS);
+export const SUBSCRIBE_FIELDS = SubscribeGithubRequestSchema.shape;
+export const SubscribeSchema = SubscribeGithubRequestSchema;
 export type SubscribeInput = z.infer<typeof SubscribeSchema>;
 
-export type EndReason =
-  | "unsubscribed"
-  | "expired"
-  | "closed"
-  | "archived"
-  | "deleted"
-  | "left";
+export type EndReason = GithubSubscriptionEndReason;
 
 const iso = (value: unknown) =>
   value ? new Date(value as string).toISOString() : null;
 
 /** The API's `GithubSubscription` shape. */
-export function subscriptionView(row: Row) {
+export function subscriptionView(row: Row): GithubSubscription {
   const kinds = (
     typeof row.kinds === "string" ? JSON.parse(row.kinds) : row.kinds
   ) as GithubEventKind[];
@@ -127,7 +112,7 @@ export function subscriptionView(row: Row) {
     endReason: (row.end_reason as EndReason | null) ?? null,
   };
 }
-export type GithubSubscriptionView = ReturnType<typeof subscriptionView>;
+export type GithubSubscriptionView = GithubSubscription;
 
 /** One stored event, as the matcher and the message read it. */
 interface EventRow {

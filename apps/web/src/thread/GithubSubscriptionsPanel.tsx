@@ -3,6 +3,7 @@ import {
   type GithubEventKind,
   type GithubSubscription,
   type GithubSubscriptionFilter,
+  type GithubSubscriptionListResponse,
   type User,
 } from "../api.ts";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
@@ -54,7 +55,7 @@ export function GithubSubscriptionsPanel({
 }) {
   const base = `/api/threads/${encodeURIComponent(threadId)}/github-subscriptions`;
   const loaded = useLoad(
-    () => api.get<{ subscriptions: GithubSubscription[] }>(base),
+    () => api.get<GithubSubscriptionListResponse>(base),
     [base],
   );
   const action = useAction();

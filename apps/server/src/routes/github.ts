@@ -1,4 +1,9 @@
-import { z } from "zod";
+import {
+  type GithubConnectionResponse,
+  GithubConnectRequestSchema,
+  type GithubConnectResponse,
+  type GithubReposResponse,
+} from "@holographic-donkey/protocol";
 import { randomToken } from "../crypto.ts";
 import { GithubConnections } from "../github.ts";
 import {
@@ -50,14 +55,14 @@ export function githubRoutes(s: Services): Route[] {
         json({
           connection: await connections.info(authed(ctx).user.id),
           installUrl: s.github?.installUrl ?? null,
-        }),
+        } satisfies GithubConnectionResponse),
     },
     {
       method: "POST",
       pattern: "/api/github/connect",
       access: ["active"],
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        await body(ctx, GithubConnectRequestSchema);
         const app = requireApp();
         const state = randomToken(32);
         await s.challenges.put(
@@ -66,7 +71,9 @@ export function githubRoutes(s: Services): Route[] {
           {},
           { ttlMs: STATE_TTL_MS, lookup: state },
         );
-        return json({ url: app.authorizeUrl(state) });
+        return json({
+          url: app.authorizeUrl(state),
+        } satisfies GithubConnectResponse);
       },
     },
     {
@@ -137,7 +144,7 @@ export function githubRoutes(s: Services): Route[] {
             private: isPrivate,
             defaultBranch,
           })),
-        });
+        } satisfies GithubReposResponse);
       },
     },
   ];

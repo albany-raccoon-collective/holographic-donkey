@@ -1,10 +1,13 @@
 import { type FormEvent, useState } from "react";
 import {
+  type AddPortalRequest,
   api,
   MAX_PORT,
   MAX_PORTALS,
   MIN_PORT,
   type Portal,
+  type PortalListResponse,
+  type PortalResponse,
   type ServicesView,
   type User,
 } from "../api.ts";
@@ -46,7 +49,7 @@ export function PortalsPanel({
   services: ServicesView | null;
 }) {
   const base = `/api/threads/${encodeURIComponent(threadId)}/portals`;
-  const loaded = useLoad(() => api.get<{ portals: Portal[] }>(base), [base]);
+  const loaded = useLoad(() => api.get<PortalListResponse>(base), [base]);
   const [port, setPort] = useState("");
   const action = useAction();
   const portals = loaded.data?.portals ?? [];
@@ -83,7 +86,10 @@ export function PortalsPanel({
   const add = (event: FormEvent) => {
     event.preventDefault();
     change(
-      () => api.post(base, { port: Number(port) }),
+      () =>
+        api.post<PortalResponse>(base, {
+          port: Number(port),
+        } satisfies AddPortalRequest),
       () => setPort(""),
     );
   };

@@ -3,23 +3,23 @@ import {
   ApiError,
   api,
   type BranchBypass,
-  type BranchRules,
+  type BranchRulesResponse,
+  type CreateProjectRequest,
   errorText,
+  type GithubConnection,
+  type GithubConnectRequest,
+  type GithubConnectResponse,
+  type GithubReposResponse,
   type HuskSize,
   type Project,
-  type Repo,
+  type ProjectListResponse,
   type Thread,
+  type UpdateProjectRequest,
   type User,
 } from "../api.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 import { SecretsEditor } from "./secrets.tsx";
-
-type Connection = {
-  connection: { login: string; connectedAt: string } | null;
-  /** Null when the server has no GitHub App. */
-  installUrl: string | null;
-};
 
 /** Settings › GitHub: connect, see, and disconnect the GitHub account. */
 export function GithubPage() {
@@ -30,7 +30,7 @@ export function GithubPage() {
     if (location.includes("?")) navigate("/settings/github", true);
   }, [location]);
   const github = useLoad(
-    () => api.get<Connection>("/api/github/connection"),
+    () => api.get<GithubConnection>("/api/github/connection"),
     [],
   );
   const action = useAction();
@@ -92,8 +92,9 @@ export function GithubPage() {
                   onClick={() =>
                     action.run(
                       async () => {
-                        const { url } = await api.post<{ url: string }>(
+                        const { url } = await api.post<GithubConnectResponse>(
                           "/api/github/connect",
+                          {} satisfies GithubConnectRequest,
                         );
                         if (!isGithubUrl(url)) {
                           throw new Error(
@@ -232,7 +233,7 @@ const NESTED_INCUS_HELP = `Agents in the husk use a restricted Incus project. Th
 
 export function ProjectsPage({ me }: { me: User }) {
   const projects = useLoad(
-    () => api.get<{ projects: Project[] }>("/api/projects"),
+    () => api.get<ProjectListResponse>("/api/projects"),
     [],
   );
   const action = useAction();
@@ -329,7 +330,7 @@ export function ProjectsPage({ me }: { me: User }) {
 function BranchRulesWarning({ project }: { project: Project }) {
   const rules = useLoad(
     () =>
-      api.get<{ branchRules: BranchRules }>(
+      api.get<BranchRulesResponse>(
         `/api/projects/${encodeURIComponent(project.id)}/branch-rules`,
       ),
     [project.id, project.repo, project.baseBranch],
@@ -497,7 +498,7 @@ function NestedIncusSetting({
             action.run(async () => {
               await api.patch(
                 `/api/projects/${encodeURIComponent(project.id)}`,
-                { nestedIncus },
+                { nestedIncus } satisfies UpdateProjectRequest,
               );
               onChanged();
             });
@@ -558,7 +559,7 @@ function RepointProject({
       async () => {
         await api.patch(`/api/projects/${encodeURIComponent(project.id)}`, {
           repo,
-        });
+        } satisfies UpdateProjectRequest);
         setRepo("");
         onRepointed();
       },
@@ -603,7 +604,7 @@ function RepointProject({
 
 function NewProject({ onCreated }: { onCreated: () => void }) {
   const repos = useLoad(
-    () => api.get<{ repos: Repo[] }>("/api/github/repos"),
+    () => api.get<GithubReposResponse>("/api/github/repos"),
     [],
   );
   const [repo, setRepo] = useState("");
@@ -626,7 +627,7 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
         huskSize: size,
         githubIdentity: identity,
         nestedIncus,
-      });
+      } satisfies CreateProjectRequest);
       setRepo("");
       setBaseBranch("");
       onCreated();

@@ -43,6 +43,7 @@ const STATUS: Record<ErrorCode, number> = {
   "anthropic-credential-missing": 409,
   "turn-ended": 409,
   "project-has-threads": 409,
+  "thread-has-subthreads": 409,
   "repo-mismatch": 409,
   "too-many-secrets": 409,
   "portal-limit": 409,

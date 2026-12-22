@@ -101,6 +101,9 @@ export async function threadView(
     parentThreadId: (row.parent_thread_id as string | null) ?? null,
     /** The distance to the farthest ancestor (#371): 0 for a thread that a person started. No cap. */
     depth: Number(row.depth ?? 0),
+    /** Every thread has its own husk until subthreads come (#613). */
+    kind: "thread",
+    huskThreadId: null,
     members: members.map(toUser),
     husk: husk
       ? {

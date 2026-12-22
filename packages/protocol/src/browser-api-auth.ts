@@ -41,6 +41,7 @@ export const ErrorCodeSchema = z.enum([
   "anthropic-credential-missing",
   "turn-ended",
   "project-has-threads",
+  "thread-has-subthreads",
   "repo-mismatch",
   "too-many-secrets",
   "portal-limit",

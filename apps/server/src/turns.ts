@@ -118,7 +118,10 @@ type HuskOutcome =
   | { failed: string };
 
 /** What `startHusk` did. */
-export type StartOutcome = "running" | TurnWaiting | { error: string };
+export type StartOutcome =
+  | "running"
+  | Exclude<TurnWaiting, "husk">
+  | { error: string };
 
 /** A stored turn event and its `seq`. */
 type StoredEvent = { seq: number; event: AgentEvent };

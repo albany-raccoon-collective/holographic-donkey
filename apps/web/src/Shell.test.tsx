@@ -40,6 +40,8 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     archivedAt: null,
     parentThreadId: null,
     depth: 0,
+    kind: "thread",
+    huskThreadId: null,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",

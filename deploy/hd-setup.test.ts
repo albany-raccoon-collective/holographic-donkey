@@ -676,11 +676,13 @@ proxy_device hd-api 8443`);
 // Sources lib.sh and redefines add_zabbly_repo with its /etc/apt paths in the
 // test directory. Without this, the tests read the apt sources of the machine:
 // in a husk with nested Incus, zabbly-incus-stable.sources exists, and
-// add_zabbly_repo returns at once (#558). grep stops the test if no path
-// changed.
+// add_zabbly_repo returns at once (#558). The [[ ]] check stops the test if
+// no path changed. It is not a pipe into grep -q: grep -q can exit before
+// declare -f writes all of its output, and then pipefail gives exit 141
+// (SIGPIPE) under load (#639).
 const zabblyLib = () => `. ${join(import.meta.dir, "lib.sh")}
 eval "$(declare -f add_zabbly_repo | sed 's|/etc/apt|${dir}/etc/apt|g')"
-declare -f add_zabbly_repo | grep -q '${dir}/etc/apt/sources.list.d/zabbly-incus-stable.sources'`;
+[[ $(declare -f add_zabbly_repo) == *'${dir}/etc/apt/sources.list.d/zabbly-incus-stable.sources'* ]]`;
 
 test("add_zabbly_repo names the fingerprint of a wrong key, not of its subkey, and stops", () => {
   const r = bash(`${zabblyLib()}

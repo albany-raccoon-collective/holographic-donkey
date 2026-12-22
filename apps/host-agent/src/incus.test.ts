@@ -586,7 +586,14 @@ test.if(inGroup("a"))(
         (await driver.list()).find((h) => h.huskId === huskId)?.state,
       ).toBe("paused");
       await Bun.sleep(3000);
+      // #81: a wake from paused takes under 1 s. This counts only the host
+      // agent's wake job (incus resume, and no .agents/resume in REPO), not
+      // the control plane part (#506).
+      const wakeStarted = performance.now();
       output(await cp.sendJob("incus-test", { kind: "wake", huskId }));
+      const wakeMs = Math.round(performance.now() - wakeStarted);
+      console.error(`wake from paused took ${wakeMs} ms`);
+      expect(wakeMs).toBeLessThan(1000);
       const after = await exec([
         "tmux",
         "display",

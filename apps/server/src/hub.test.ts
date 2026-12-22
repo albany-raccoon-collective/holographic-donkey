@@ -459,6 +459,63 @@ test("unplace gives back the room of one named reservation, once", async () => {
   expect(hub.place(need)).toBeUndefined();
 });
 
+test("a held reservation stays after a capacity report until release and the next report (#601)", async () => {
+  // Room for one husk of this size.
+  const capacity = {
+    cpus: { total: 8, free: 4 },
+    memoryMiB: { total: 16384, free: 8192 },
+    diskGiB: { total: 100, free: 50 },
+    gpus: [],
+  };
+  const agent = new FakeHostAgent({ hostId: "host-1", capacity });
+  const transport = pair("host-1");
+  await agent.connect(transport);
+  await until(() => !!hub.capacity("host-1"));
+  let reportsHandled = 0;
+  if (hub.handlers) {
+    hub.handlers.capacity = () => {
+      reportsHandled += 1;
+    };
+  }
+  const report = async () => {
+    const count = reportsHandled;
+    transport.send(encodeControl({ type: "capacity", capacity }));
+    await until(() => reportsHandled > count);
+  };
+  const need = { size: { cpus: 4, memoryMiB: 8192, diskGiB: 50 }, gpus: 0 };
+  expect(hub.place(need, undefined, false, "husk-a")).toBe("host-1");
+  // The spawn of husk-a runs. A report that does not show it yet does not
+  // free its room.
+  await report();
+  expect(hub.place(need, undefined, false, "husk-b")).toBeUndefined();
+  await report();
+  expect(hub.place(need)).toBeUndefined();
+  // The spawn ends. The room stays reserved until the next report.
+  hub.release("host-1", "husk-a");
+  expect(hub.place(need)).toBeUndefined();
+  await report();
+  expect(hub.place(need, undefined, false, "husk-b")).toBe("host-1");
+  // A reservation without a hold, such as one without a name, goes at the
+  // next report; unplace of a held one after a report still gives it back.
+  hub.unplace("host-1", "husk-b");
+  expect(hub.place(need, undefined, false, "husk-c")).toBe("host-1");
+  await report();
+  hub.unplace("host-1", "husk-c");
+  expect(hub.place(need)).toBe("host-1");
+  await report();
+  // hold reserves the room again after a report dropped it.
+  hub.hold("host-1", "husk-d", need);
+  await report();
+  expect(hub.place(need)).toBeUndefined();
+  // hold of a reservation that exists does not reserve it twice.
+  hub.release("host-1", "husk-d");
+  hub.hold("host-1", "husk-d", need);
+  hub.unplace("host-1", "husk-d");
+  expect(hub.place(need)).toBe("host-1");
+  await report();
+  expect(hub.place(need)).toBe("host-1");
+});
+
 test("a portal open waits for a free slot for a limited time, and a limited number of opens wait", async () => {
   hub = new HostHub(
     db,

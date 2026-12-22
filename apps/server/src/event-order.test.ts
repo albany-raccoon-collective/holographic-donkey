@@ -624,12 +624,14 @@ test("the end of a turn clears the refusal count of its line (#597)", async () =
     subtype: "status",
     status: "late",
   });
-  await until(() => failures.count === 1);
   const refusals = (
     h.app.services.turns as unknown as {
       refusals: Map<string, unknown>;
     }
   ).refusals;
+  // The server records the refusal only after the rollback, so wait for the
+  // map, not only for the failed insert.
+  await until(() => failures.count === 1 && refusals.has(running.turnId));
   expect(refusals.has(running.turnId)).toBe(true);
   // Deleting the thread ends its running turn on the server.
   await h.app.services.turns.deleteThread(threadId);

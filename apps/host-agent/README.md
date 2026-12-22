@@ -215,17 +215,22 @@ If a build made the template from another base VM than the current one, such as 
 Agreed on #25:
 
 - The token relay is HTTP on `/run/holographic-donkey/relay.sock`, owned by `husk`, mode 0600.
-  `POST /token` takes the `request` field of `TokenRequestSchema` without a `huskId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
+  `POST /token` takes `RelayTokenRequestSchema`, so the body cannot name `huskId` or `turnId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
   The host agent runs `husk/relay-bridge.mjs` in each running husk as root, so it adds the husk's ID itself.
+- Both `POST /token` and `POST /mcp` take the optional header `x-hd-turn-id`, `RELAY_TURN_ID_HEADER` (#616, #618).
+  The bridge sends each value of the header to the host agent as Node got it, in `turnIdHeader`, and the host agent checks them with `parseRelayTurnIdHeader`.
+  Two or more headers, or a value that is not an `Id`, get 400, and nothing goes to the control plane.
+  The host agent puts the value in `turnId` of `token.request`, or in `turnId` of `husk.mcp` with `turnIdFrom: "husk"`, and the control plane checks that the turn runs in that husk.
+  With no header, a `token.request` has no `turnId`, and `husk.mcp` gets the running turn below with `turnIdFrom: "host"`.
 - The same socket serves `POST /mcp` (#369): one JSON-RPC message, `RelayMcpRequestSchema`.
   The bridge answers a body over 1 MiB with 413 and passes the body to the host agent as text.
   The host agent answers 400 for a body that is not one JSON-RPC message, or that names `huskId` or `turnId`.
-  It sends `husk.mcp` with the husk's ID, the running turn's ID, and the checked body unchanged, not the parsed object (#585 review).
+  It sends `husk.mcp` with the husk's ID, the turn's ID, and the checked body unchanged, not the parsed object (#585 review).
   It answers with the `response` of `husk.mcp.result` and the status of `relayMcpStatus`: 200 also for a notification's `accepted` and for a tool error or a JSON-RPC error.
   The running turn comes from the `agent-events` channel: a `turn.start` or the turn in a `turn.resume` from the control plane sets it, and that turn's `turn.ended` from the runner, an empty `turn.resume`, a stop, or a delete clears it.
   The host agent only reads the `agent-events` lines that it relays; it does not change, hold back, or reorder a byte (decision on #369).
-  Only lines from the control plane set the turn, so the turn ID never comes from the husk (#592).
-  When no turn runs, the host agent sends no `husk.mcp` and answers 403 `no-active-turn` itself (#592).
+  Only lines from the control plane set the running turn (#592); a husk names its turn only in the header (decision 3A on #608).
+  When the call has no header and no turn runs, the host agent sends no `husk.mcp` and answers 403 `no-active-turn` itself (#592).
   Without a connection, the call waits and is sent again after the next `register.accepted`, with its first `turnId`.
   After `MCP_TIMEOUT_MS` (60 s) with no answer, it answers 503 `unavailable`, and drops a late answer.
 - The agent runner listens on `/run/holographic-donkey/agent-runner.sock`, which systemd creates for it (`agent-runner.socket`), owned by `hd-runner`, mode 0600.

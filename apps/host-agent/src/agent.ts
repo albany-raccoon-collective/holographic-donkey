@@ -23,10 +23,12 @@ import {
   LineDecoder,
   PortalUrlPatternSchema,
   PROTOCOL_VERSION,
+  parseRelayTurnIdHeader,
   RELAY_BAD_REQUEST_STATUS,
   type RegisterAccepted,
   type RegisterRejected,
   RelayMcpRequestSchema,
+  RelayTokenRequestSchema,
   relayMcpStatus,
   type ServicesReport,
   ServicesReportSchema,
@@ -34,7 +36,6 @@ import {
   type StreamOpen,
   TERMINAL_TMUX_SOCKET,
   type TokenRequest,
-  TokenRequestSchema,
   type TokenResponse,
   type Transport,
 } from "@holographic-donkey/protocol";
@@ -149,6 +150,7 @@ export const NOTHING_LISTENS_EXIT_CODE = 2;
 
 type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
+type TurnIdFrom = HuskMcp["turnIdFrom"];
 type McpAnswer = HuskMcpResult["response"];
 /** The body of `env.response`, without `type` and `requestId`. */
 type EnvAnswer =
@@ -163,7 +165,22 @@ type EnvAnswer =
 type HuskEnv = Omit<Extract<EnvAnswer, { ok: true }>, "ok">;
 type RegisterReply = RegisterAccepted | RegisterRejected;
 
-const TokenAskSchema = TokenRequestSchema.shape.request;
+/**
+ * Reads the `turnIdHeader` of a relay line: each value of the header
+ * `x-hd-turn-id` that the request had (#618). The relay sends the values as
+ * Node got them, and the host agent checks them here.
+ */
+function relayTurnId(
+  values: unknown,
+): { ok: true; turnId: string | null } | { ok: false; message: string } {
+  if (
+    values !== undefined &&
+    !(Array.isArray(values) && values.every((v) => typeof v === "string"))
+  ) {
+    return { ok: false, message: "The turn ID header is not valid." };
+  }
+  return parseRelayTurnIdHeader(values);
+}
 
 export interface HostAgentOptions {
   hostId: string;
@@ -1093,7 +1110,7 @@ export class HostAgent {
 
   /**
    * Sends one JSON-RPC message of the husk as `husk.mcp` during turn
-   * `turnId`, and resolves with the answer, or with `unavailable` after
+   * `turnId`, which came from `turnIdFrom`, and resolves with the answer, or with `unavailable` after
    * `mcpTimeoutMs`. `body` is the text that the relay got and that passed
    * `RelayMcpRequestSchema`. It goes into the frame unchanged, not as the
    * parsed object, because a parse can drop a key such as `__proto__` (#585
@@ -1102,6 +1119,7 @@ export class HostAgent {
   private requestMcp(
     huskId: string,
     turnId: string,
+    turnIdFrom: TurnIdFrom,
     body: string,
   ): Promise<McpAnswer> {
     const requestId = this.newRequestId();
@@ -1110,7 +1128,7 @@ export class HostAgent {
       requestId,
       huskId,
       turnId,
-      turnIdFrom: "host",
+      turnIdFrom,
     };
     // `body` is one JSON object, so it is a valid JSON value in its place.
     const frame = `${JSON.stringify(head).slice(0, -1)},"message":${body}}`;
@@ -1330,16 +1348,33 @@ export class HostAgent {
         id: unknown;
         request?: unknown;
         mcp?: unknown;
+        turnIdHeader?: unknown;
       };
       id = message.id;
+      // A bad header gets 400 and reaches nothing (#618).
+      const header = relayTurnId(message.turnIdHeader);
+      if (!header.ok) {
+        await this.replyRelay(
+          relay,
+          id,
+          RELAY_BAD_REQUEST_STATUS,
+          unavailable(header.message),
+        );
+        return;
+      }
       if (typeof message.mcp === "string") {
-        ({ status, body } = await this.answerMcp(huskId, message.mcp));
+        ({ status, body } = await this.answerMcp(
+          huskId,
+          message.mcp,
+          header.turnId,
+        ));
         await this.replyRelay(relay, id, status, body);
         return;
       }
-      const request = TokenAskSchema.safeParse(message.request);
+      // The relay body never names a turn; only the header does (#616).
+      const request = RelayTokenRequestSchema.safeParse(message.request);
       if (!request.success) {
-        status = 400;
+        status = RELAY_BAD_REQUEST_STATUS;
         body = unavailable(
           `The token request is not valid: ${request.error.message}`,
         );
@@ -1351,8 +1386,13 @@ export class HostAgent {
         );
       } else {
         // The husk never names itself: the relay runs in one husk, so the
-        // host agent fills in its ID.
-        body = await this.requestToken(huskId, request.data);
+        // host agent fills in its ID. With no header, the request names no
+        // turn, as before #618.
+        const ask: TokenAsk =
+          header.turnId === null
+            ? request.data
+            : { ...request.data, turnId: header.turnId };
+        body = await this.requestToken(huskId, ask);
         status = body.ok ? 200 : body.error.code === "unavailable" ? 503 : 403;
       }
     } catch (error) {
@@ -1379,14 +1419,19 @@ export class HostAgent {
 
   /**
    * Answers one `POST /mcp` body of the husk (#369): 400 for a body that is
-   * not one JSON-RPC message or that names `huskId` or `turnId`, 403
-   * `no-active-turn` when no turn runs in the husk, and otherwise the
-   * control plane's answer with the status of `relayMcpStatus`. Without a
-   * connection, the call waits for a reconnect until `mcpTimeoutMs`.
+   * not one JSON-RPC message or that names `huskId` or `turnId`, and
+   * otherwise the control plane's answer with the status of
+   * `relayMcpStatus`. `headerTurnId` is the turn that the husk named in the
+   * header `x-hd-turn-id` (#618), and goes on with `turnIdFrom: "husk"`; the
+   * control plane checks it. With no header, the call goes on with the turn
+   * that the host agent knows, or gets 403 `no-active-turn` when it knows
+   * none. Without a connection, the call waits for a reconnect until
+   * `mcpTimeoutMs`.
    */
   private async answerMcp(
     huskId: string,
     body: string,
+    headerTurnId: string | null,
   ): Promise<{ status: number; body: McpAnswer }> {
     let parsed: unknown;
     try {
@@ -1406,6 +1451,10 @@ export class HostAgent {
         ),
       };
     }
+    if (headerTurnId !== null) {
+      const answer = await this.requestMcp(huskId, headerTurnId, "husk", body);
+      return { status: relayMcpStatus(answer), body: answer };
+    }
     const turnId = this.runningTurns.get(huskId);
     if (turnId === undefined) {
       const answer: McpAnswer = {
@@ -1417,7 +1466,7 @@ export class HostAgent {
       };
       return { status: relayMcpStatus(answer), body: answer };
     }
-    const answer = await this.requestMcp(huskId, turnId, body);
+    const answer = await this.requestMcp(huskId, turnId, "host", body);
     return { status: relayMcpStatus(answer), body: answer };
   }
 

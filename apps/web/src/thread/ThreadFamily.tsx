@@ -5,7 +5,8 @@ import { type MemberThread, ThreadLink } from "./SourceMark.tsx";
  * The parent and the children of a thread (#372), for display only. The page
  * knows only the reader's own threads (`GET /api/threads`), so it links the
  * parent only for its members, and lists only the children that the reader is
- * in. The server has no route for the children.
+ * in. The server has no route for the children. The depth (#600) shows only
+ * above 0.
  */
 export function ThreadFamily({
   thread,
@@ -31,6 +32,9 @@ export function ThreadFamily({
         <p className="thread-parent">
           Started by{" "}
           {parent ? <ThreadLink thread={parent} /> : "another thread"}
+          {thread.depth > 0 && (
+            <span className="thread-depth"> · Depth {thread.depth}</span>
+          )}
         </p>
       )}
       {children.length > 0 && (

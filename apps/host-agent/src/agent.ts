@@ -126,6 +126,9 @@ const LOG_TAIL_CHARS = 500;
  * (20 s worked and 30 s did not on orb-vms), so an exit after it is a stall.
  */
 const TERMINAL_STALL_MS = 20_000;
+/** How often a registered host agent reads its capacity (#593). */
+const CAPACITY_INTERVAL_MS = 60_000;
+
 /** A WebSocket close reason holds at most 123 bytes, so every channel close reason must fit. */
 export const TERMINAL_STALLED_REASON =
   "The terminal stopped because the browser did not read its output for too long. Reconnect to attach again.";
@@ -170,6 +173,8 @@ export interface HostAgentOptions {
   runnerSocket?: string;
   /** How long a token or env request waits for an answer, across reconnects. Default 30 s. */
   tokenTimeoutMs?: number;
+  /** How often the host agent reads the capacity while registered. Only tests change it. Default 60 s. */
+  capacityIntervalMs?: number;
   log?: (message: string) => void;
 }
 
@@ -234,6 +239,7 @@ export class HostAgent {
   >();
   private readonly locks = new Map<string, Promise<unknown>>();
   private heartbeat?: ReturnType<typeof setInterval>;
+  private capacityTimer?: ReturnType<typeof setInterval>;
   private lastFrameAt = 0;
   private lastCapacity?: string;
   private stopped = false;
@@ -327,6 +333,7 @@ export class HostAgent {
     this.transport = undefined;
     this.accepted = false;
     clearInterval(this.heartbeat);
+    clearInterval(this.capacityTimer);
     const channels = [...this.channels.values()];
     this.channels = new Map();
     for (const channel of channels) channel.ended("connection dropped");
@@ -354,6 +361,7 @@ export class HostAgent {
       case "register.accepted":
         this.accepted = true;
         this.startHeartbeat(message.heartbeatIntervalMs);
+        this.startCapacityTimer();
         void this.sendCapacity(true);
         for (const [jobId, result] of this.store.unacked()) {
           this.sendResult(jobId, result);
@@ -435,6 +443,20 @@ export class HostAgent {
       }
       this.send({ type: "heartbeat", sentAt: new Date().toISOString() });
     }, intervalMs);
+  }
+
+  /**
+   * Reads the capacity each period and sends it if it changed, so a change
+   * of the Incus project limits with no husk event still starts the turns
+   * that wait for room (#593).
+   */
+  private startCapacityTimer(): void {
+    clearInterval(this.capacityTimer);
+    const transport = this.transport;
+    this.capacityTimer = setInterval(() => {
+      if (!transport || transport !== this.transport) return;
+      void this.sendCapacity();
+    }, this.options.capacityIntervalMs ?? CAPACITY_INTERVAL_MS);
   }
 
   private async sendCapacity(force = false): Promise<void> {

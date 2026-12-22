@@ -529,6 +529,14 @@ describe("thread stream", () => {
       });
       socket.send({
         type: "turn",
+        turn: turn("turn-robot", {
+          status: "queued",
+          source: { kind: "robot", threadId: "thread-0", turnId: "turn-0" },
+          text: "robot source",
+        } as never),
+      });
+      socket.send({
+        type: "turn",
         turn: turn("turn-paused", {
           status: "paused",
           text: "paused turn",
@@ -548,6 +556,13 @@ describe("thread stream", () => {
     expect(text).toContain("From another source");
     expect(text).toContain("Husk state unknown");
     expect(text).not.toContain("paused turn");
+    // Both unknown sources, the string and the object, get the fallback mark.
+    expect(page.querySelectorAll(".source-badge")).toHaveLength(2);
+    for (const badge of page.querySelectorAll(".source-badge")) {
+      expect(badge.textContent).toBe("From another source");
+    }
+    expect(text).toContain("robot source");
+    expect(text).not.toContain("From another thread");
   });
 
   test("close code 4401 ends the session", async () => {

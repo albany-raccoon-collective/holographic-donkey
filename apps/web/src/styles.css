@@ -338,6 +338,39 @@ details[open] > summary > .tool-summary {
   color: var(--muted);
 }
 
+/* A group heading is a button that opens and closes its list (#609). */
+.sidebar-label > .sidebar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+.sidebar-group::before {
+  content: "▾";
+  width: 1em;
+}
+
+.sidebar-group[aria-expanded="false"]::before {
+  content: "▸";
+}
+
+.sidebar-group-name {
+  flex: 1;
+}
+
+.sidebar-count {
+  font-weight: 400;
+}
+
 .sidebar-thread {
   display: block;
   padding: 6px 8px;
@@ -1003,6 +1036,11 @@ button:hover:not(:disabled) {
 
 button.primary:hover:not(:disabled) {
   background: #364fc7;
+}
+
+.sidebar-label > .sidebar-group:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
 }
 
 button.link:hover:not(:disabled) {

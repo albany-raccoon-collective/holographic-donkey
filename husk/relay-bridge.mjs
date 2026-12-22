@@ -1,18 +1,23 @@
 #!/usr/bin/env node
-// The token relay endpoint inside a husk. The host agent runs this with
-// `incus exec` and keeps it running while the husk runs. It serves
-// `POST /token` on a Unix socket for the git credential helper and
-// `apiKeyHelper`, and passes each request to the host agent as one JSON line
-// on stdout. The host agent answers with one JSON line on stdin. Because the
-// host agent started this process in one husk, it knows which husk asks, so
-// requests never name a husk.
+// The relay endpoint inside a husk. The host agent runs this with
+// `incus exec` and keeps it running while the husk runs. It serves, on a Unix
+// socket, `POST /token` for the git credential helper and `apiKeyHelper`, and
+// `POST /mcp` for `hd-mcp` (#369). It passes each request to the host agent
+// as one JSON line on stdout. The host agent answers with one JSON line on
+// stdin. Because the host agent started this process in one husk, it knows
+// which husk asks, so requests never name a husk.
 //
 // Usage: relay-bridge.mjs [socket] [owner]
 //   socket: default /run/holographic-donkey/relay.sock
 //   owner:  the user who may connect, default husk. When this runs as root,
 //           it gives the socket to that user with mode 0600.
-// stdout lines: {"id": 1, "request": <body of POST /token>}
+// stdout lines: {"id": 1, "request": <body of POST /token, parsed>}
+//               {"id": 2, "mcp": "<body of POST /mcp, as text>"}
 // stdin lines:  {"id": 1, "status": 200, "body": <response>}
+//
+// A `POST /mcp` body goes to the host agent as text, unchanged, so the host
+// agent checks it with the schema and sends on the same bytes (#585 review).
+// A body over 1 MiB gets 413 here and does not go on.
 
 import { chmodSync, chownSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -22,6 +27,10 @@ import { createInterface } from "node:readline";
 const socket = process.argv[2] ?? "/run/holographic-donkey/relay.sock";
 const owner = process.argv[3] ?? "husk";
 const MAX_BODY_BYTES = 64 * 1024;
+// RELAY_MCP_MAX_BODY_BYTES and RELAY_PAYLOAD_TOO_LARGE_STATUS in
+// packages/protocol/src/husk.ts.
+const MCP_MAX_BODY_BYTES = 1024 * 1024;
+const PAYLOAD_TOO_LARGE = 413;
 
 const pending = new Map();
 let nextId = 1;
@@ -31,14 +40,15 @@ function reply(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-const server = createServer((req, res) => {
-  if (req.method !== "POST" || req.url !== "/token") {
-    reply(res, 404, {
-      ok: false,
-      error: { code: "unavailable", message: "Use POST /token." },
-    });
-    return;
-  }
+/** Sends one request to the host agent, and answers `res` when it answers. */
+function forward(res, fields) {
+  const id = nextId++;
+  pending.set(id, res);
+  res.on("close", () => pending.delete(id));
+  process.stdout.write(`${JSON.stringify({ id, ...fields })}\n`);
+}
+
+function serveToken(req, res) {
   const chunks = [];
   let size = 0;
   req.on("data", (chunk) => {
@@ -57,11 +67,55 @@ const server = createServer((req, res) => {
       });
       return;
     }
-    const id = nextId++;
-    pending.set(id, res);
-    res.on("close", () => pending.delete(id));
-    process.stdout.write(`${JSON.stringify({ id, request })}\n`);
+    forward(res, { request });
   });
+}
+
+function tooLarge(res) {
+  res.setHeader("connection", "close");
+  reply(res, PAYLOAD_TOO_LARGE, {
+    ok: false,
+    error: {
+      code: "unavailable",
+      message: `The body is over ${MCP_MAX_BODY_BYTES} bytes.`,
+    },
+  });
+}
+
+function serveMcp(req, res) {
+  if (Number(req.headers["content-length"]) > MCP_MAX_BODY_BYTES) {
+    tooLarge(res);
+    req.resume();
+    return;
+  }
+  const chunks = [];
+  let size = 0;
+  let refused = false;
+  req.on("data", (chunk) => {
+    if (refused) return;
+    size += chunk.length;
+    if (size > MCP_MAX_BODY_BYTES) {
+      // Answer now, and read the rest of the body without keeping it.
+      refused = true;
+      chunks.length = 0;
+      tooLarge(res);
+    } else chunks.push(chunk);
+  });
+  req.on("end", () => {
+    if (refused) return;
+    forward(res, { mcp: Buffer.concat(chunks).toString("utf8") });
+  });
+}
+
+const server = createServer((req, res) => {
+  if (req.method === "POST" && req.url === "/token") serveToken(req, res);
+  else if (req.method === "POST" && req.url === "/mcp") serveMcp(req, res);
+  else {
+    reply(res, 404, {
+      ok: false,
+      error: { code: "unavailable", message: "Use POST /token or POST /mcp." },
+    });
+  }
 });
 
 createInterface({ input: process.stdin }).on("line", (line) => {

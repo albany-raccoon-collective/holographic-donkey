@@ -53,6 +53,18 @@ export const CLAUDE_FLAGS = [
   "summarized",
 ] as const;
 
+/**
+ * The `--mcp-config` of each turn (#369): one stdio server, `hd`, that runs
+ * `hd-mcp` (husk/hd-mcp.mjs), which the host agent installs at spawn. The
+ * runner does not pass `--strict-mcp-config`, so the repo's `.mcp.json` still
+ * loads. #494 adds the integration servers to `mcpServers`.
+ */
+export const MCP_CONFIG = {
+  mcpServers: {
+    hd: { type: "stdio", command: "/usr/local/bin/hd-mcp", args: [] },
+  },
+} as const;
+
 // Environment variables that could give Claude Code a credential of its own.
 // Claude Code in a husk gets only the turn token, from `apiKeyHelper`.
 const CREDENTIAL_ENV = [
@@ -467,6 +479,9 @@ export class AgentRunner {
       ...CLAUDE_FLAGS,
       "--settings",
       JSON.stringify({ apiKeyHelper: this.options.apiKeyHelper }),
+      // Claude Code takes more than one value after `--mcp-config`, so the
+      // `=` form keeps the next argument out of it.
+      `--mcp-config=${JSON.stringify(MCP_CONFIG)}`,
       ...(this.options.extraArgs ?? []),
       // After extraArgs, so the turn's model and effort win over a
       // `--model` or `--effort` there.

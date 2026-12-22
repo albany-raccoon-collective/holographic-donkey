@@ -65,6 +65,8 @@ The other threads have no report yet, so they show no panel.
 On "Codeword notes", the Portals panel (#230) has three portals that services added, one with a title of almost 200 characters, and two that members added.
 The services on ports 5173, 6006, and 20417 declare a portal, so their rows say "Comes from the service" and have no Delete (#237).
 The service portal on port 4321 has no service in the report, so its row keeps Delete.
+On "Codeword notes", the GitHub subscriptions panel (#580) lists two active subscriptions, one of Alice and one of Bob, and leaves out a third that expired.
+Its fourth turn is a message from Bob's subscription, so it has the mark "From GitHub", and its event text has HTML that shows as text.
 
 `bun run build` writes the production files to `dist/`.
 
@@ -78,6 +80,8 @@ The service portal on port 4321 has no service in the report, so its row keeps D
 | `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |
 | `src/pages/` | The screens, and `secrets.tsx`, the secrets editor that Account settings and each project card share |
 | `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
+| `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
+| `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) |
 | `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |
 | `dev/fake-terminal.ts` | The fake terminal socket, for the dev server |

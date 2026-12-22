@@ -1,9 +1,10 @@
 import type { ContentBlock } from "@holographic-donkey/protocol";
 import { Fragment } from "react";
-import type { ModelChoice, ThreadNotice, Usage } from "../api.ts";
+import type { ModelChoice, ThreadNotice, TurnSource, Usage } from "../api.ts";
 import { Link } from "../router.tsx";
 import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { SourceMark } from "./SourceMark.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -51,6 +52,11 @@ type Props = {
    * `user` text event replaces it.
    */
   messageText?: (turnId: string) => string | undefined;
+  /**
+   * Who wrote a turn's message, from its `Turn` (#580). A message from GitHub
+   * gets a mark. Undefined shows no mark.
+   */
+  source?: (turnId: string) => TurnSource | undefined;
 };
 
 export function ThreadTimeline({
@@ -63,6 +69,7 @@ export function ThreadTimeline({
   createdAt,
   model,
   messageText,
+  source,
 }: Props) {
   // Each notice shows before the first turn created after it, or at the end.
   // A notice never shows before an older notice.
@@ -113,6 +120,7 @@ export function ThreadTimeline({
             senderUserId={turn.senderUserId ?? sender?.(turn.turnId)}
             model={model?.(turn.turnId)}
             message={messageText?.(turn.turnId)}
+            source={source?.(turn.turnId)}
           />,
         ];
       })}
@@ -147,6 +155,7 @@ function TurnView({
   senderUserId,
   model,
   message,
+  source,
 }: {
   turn: Turn;
   userName: (userId: string) => string;
@@ -155,6 +164,7 @@ function TurnView({
   senderUserId: string | undefined;
   model: ModelChoice | null | undefined;
   message: string | undefined;
+  source: TurnSource | undefined;
 }) {
   const sender =
     senderUserId === undefined ? "Unknown sender" : userName(senderUserId);
@@ -168,9 +178,19 @@ function TurnView({
   const replyAt = found === -1 ? turn.items.length : found;
   return (
     <div className="turn-group" data-turn-id={turn.turnId}>
-      <article className="turn turn-user" aria-label={`Message from ${sender}`}>
+      <article
+        className="turn turn-user"
+        aria-label={
+          source === "github"
+            ? `Message from GitHub, sent as ${sender}`
+            : `Message from ${sender}`
+        }
+      >
         <header className="turn-header">
           <span className="turn-sender">{sender}</span>
+          {senderUserId !== undefined && (
+            <SourceMark source={source} subscriber={payerName(senderUserId)} />
+          )}
         </header>
         {showMessage && <p className="item-prompt">{message}</p>}
         {turn.items.slice(0, replyAt).map((item) => (

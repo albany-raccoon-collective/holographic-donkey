@@ -486,6 +486,59 @@ describe("fake API lifecycle", () => {
   });
 });
 
+describe("fake API GitHub subscriptions (#580)", () => {
+  type List = { subscriptions: { id: string; endReason: string | null }[] };
+  const base = "/api/threads/thread-1/github-subscriptions";
+  const ids = async (api: Api) =>
+    (await api.get<List>(base)).subscriptions.map((s) => s.id);
+  const outcome = (request: Promise<unknown>) =>
+    request.then(
+      () => null,
+      (error: ApiError) => `${error.status} ${error.code}`,
+    );
+
+  test("lists the active seeds oldest first, and removes one as the server does", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    // sub-3 expired, so it is not in the list.
+    expect(await ids(api)).toEqual(["sub-1", "sub-2"]);
+    const removed = await api.delete<{ subscription: { endReason: string } }>(
+      `${base}/sub-1`,
+    );
+    expect(removed.subscription.endReason).toBe("unsubscribed");
+    expect(await ids(api)).toEqual(["sub-2"]);
+    // An ended subscription comes back again with 200.
+    await api.delete(`${base}/sub-1`);
+    expect(await outcome(api.delete(`${base}/sub-9`))).toBe("404 not-found");
+  });
+
+  test("answers 404 to a user who is not a member, and an archive ends them", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    const other = "/api/threads/thread-2/github-subscriptions";
+    expect(await outcome(api.get(other))).toBe("404 not-found");
+    expect(await outcome(api.delete(`${other}/sub-1`))).toBe("404 not-found");
+    await api.post("/api/threads/thread-1/archive", {});
+    expect(await ids(api)).toEqual([]);
+  });
+
+  test("seeds one message from GitHub on Codeword notes", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const { turns } = await api.get<{
+      turns: { id: string; source: string; senderUserId: string }[];
+    }>("/api/threads/thread-1/turns");
+    expect(turns.map((t) => [t.id, t.source, t.senderUserId] as const)).toEqual(
+      [
+        ["turn-1", "person", "user-alice"],
+        ["turn-2", "person", "user-bob"],
+        ["turn-3", "person", "user-alice"],
+        ["turn-4", "github", "user-bob"],
+      ],
+    );
+  });
+});
+
 describe("fake API model (#220)", () => {
   type Sent = { turn: { model: string | null } };
   const message = (api: Api, body: object) =>

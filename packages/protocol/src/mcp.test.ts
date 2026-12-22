@@ -8,10 +8,12 @@ import {
   HuskMcpSchema,
 } from "./host-protocol.ts";
 import {
+  parseRelayTurnIdHeader,
   RELAY_BAD_REQUEST_STATUS,
   RELAY_MCP_ENDPOINT,
   RELAY_MCP_MAX_BODY_BYTES,
   RELAY_PAYLOAD_TOO_LARGE_STATUS,
+  RELAY_TURN_ID_HEADER,
   RelayMcpRequestSchema,
   RelayMcpResponseSchema,
   relayMcpStatus,
@@ -228,6 +230,7 @@ test("husk.mcp goes only from the host agent, and husk.mcp.result only from the 
     requestId: "mcp-1",
     huskId: "husk-1",
     turnId: "turn-1",
+    turnIdFrom: "host",
     message: toolsCall,
   };
   const result = {
@@ -258,6 +261,58 @@ test("husk.mcp goes only from the host agent, and husk.mcp.result only from the 
   expect(
     HuskMcpSchema.safeParse({ ...request, message: [toolsCall] }).success,
   ).toBe(false);
+  // turnIdFrom says where turnId came from, and is required (#616).
+  expect(
+    HuskMcpSchema.safeParse({ ...request, turnIdFrom: "husk" }).success,
+  ).toBe(true);
+  const { turnIdFrom: ___, ...noFrom } = request;
+  expect(HuskMcpSchema.safeParse(noFrom).success).toBe(false);
+  expect(
+    HuskMcpSchema.safeParse({ ...request, turnIdFrom: "relay" }).success,
+  ).toBe(false);
+  expect(
+    HuskMcpSchema.safeParse({ ...request, turnIdFrom: "husk", turnId: "" })
+      .success,
+  ).toBe(false);
+});
+
+test("x-hd-turn-id is optional, at most once, and an Id (#616)", () => {
+  expect(RELAY_TURN_ID_HEADER).toBe("x-hd-turn-id");
+  expect(parseRelayTurnIdHeader(undefined)).toEqual({ ok: true, turnId: null });
+  expect(parseRelayTurnIdHeader([])).toEqual({ ok: true, turnId: null });
+  expect(parseRelayTurnIdHeader(["turn-1"])).toEqual({
+    ok: true,
+    turnId: "turn-1",
+  });
+  // An Id can hold a comma, so the values are never split.
+  expect(parseRelayTurnIdHeader(["a,b"])).toEqual({ ok: true, turnId: "a,b" });
+  expect(parseRelayTurnIdHeader(["t".repeat(128)]).ok).toBe(true);
+  expect(parseRelayTurnIdHeader(["turn-1", "turn-1"])).toEqual({
+    ok: false,
+    message: "The request has the x-hd-turn-id header more than once.",
+  });
+  expect(parseRelayTurnIdHeader(["turn-1", "turn-2"]).ok).toBe(false);
+  expect(parseRelayTurnIdHeader([""])).toEqual({
+    ok: false,
+    message: "The x-hd-turn-id header is not a valid ID.",
+  });
+  expect(parseRelayTurnIdHeader(["t".repeat(129)]).ok).toBe(false);
+});
+
+test("the fake host agent sends turnIdFrom host by default, and husk when a test names it (#616)", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const cp = new FakeControlPlane({
+    mcp: () => ({ ok: true, accepted: true }),
+  });
+  await connect(host, cp);
+  await host.callMcp("husk-1", "turn-1", initialized);
+  await host.callMcp("husk-1", "turn-2", initialized, "husk");
+  expect(
+    cp.mcpRequests.map(({ turnId, turnIdFrom }) => ({ turnId, turnIdFrom })),
+  ).toEqual([
+    { turnId: "turn-1", turnIdFrom: "host" },
+    { turnId: "turn-2", turnIdFrom: "husk" },
+  ]);
 });
 
 test("a call through both fakes gets its answer, and a notification is accepted", async () => {
@@ -430,17 +485,17 @@ test("a late second answer to one requestId changes nothing: the call resolves o
   expect(host.connected).toBe(true);
 });
 
-test("a host agent with protocol version 15 is refused with the text to upgrade it", async () => {
-  expect(PROTOCOL_VERSION).toBe(16);
-  const host = new FakeHostAgent({ hostId: "chocolate", protocolVersion: 15 });
+test("a host agent with protocol version 16 is refused with the text to upgrade it", async () => {
+  expect(PROTOCOL_VERSION).toBe(17);
+  const host = new FakeHostAgent({ hostId: "chocolate", protocolVersion: 16 });
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply).toEqual({
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 16,
+    requiredProtocolVersion: 17,
     message:
-      "This control plane needs host protocol version 16, but the host agent speaks version 15. Upgrade the host agent.",
+      "This control plane needs host protocol version 17, but the host agent speaks version 16. Upgrade the host agent.",
   });
 });
 

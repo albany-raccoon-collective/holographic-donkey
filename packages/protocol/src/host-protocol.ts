@@ -592,6 +592,30 @@ export type TerminalResize = z.infer<typeof TerminalResizeSchema>;
 
 // Tokens for helpers inside a husk, relayed by the host agent. The host agent
 // fills in `huskId` itself, so a husk cannot ask for another husk's tokens.
+// The husk can name its turn in the relay header `x-hd-turn-id` (#616), and
+// the host agent then sends it as `turnId`. The control plane checks that the
+// named turn runs in that husk.
+
+/** The `kind: "turn"` request in the body of the relay's `POST /token`. */
+export const RelayTurnTokenBodySchema = z.strictObject({
+  kind: z.literal("turn"),
+});
+
+/** The `kind: "github"` request in the body of the relay's `POST /token`. */
+export const RelayGithubTokenBodySchema = GithubTokenRequestSchema.extend({
+  kind: z.literal("github"),
+});
+
+/**
+ * The turn that a token request names (#616): the value of the relay header
+ * `x-hd-turn-id`, which the host agent copies here. It never comes from the
+ * relay body. Absent when the husk sent no header, as an older husk does.
+ * The control plane answers `no-active-turn` when the named turn does not run
+ * in the husk. With no `turnId`, a `turn` request is served only while
+ * exactly one turn runs in the husk, and a `github` request while any turn of
+ * the husk runs.
+ */
+const TokenRequestTurnIdSchema = IdSchema.optional();
 
 /**
  * In a `build-template` job, the host agent asks for the clone token itself,
@@ -607,10 +631,10 @@ export const TokenRequestSchema = z.strictObject({
   requestId: IdSchema,
   huskId: IdSchema,
   request: z.discriminatedUnion("kind", [
-    /** `apiKeyHelper`: the current turn's token for the husk's thread. */
-    z.strictObject({ kind: z.literal("turn") }),
+    /** `apiKeyHelper`: the token of the named turn, or of the current turn. */
+    RelayTurnTokenBodySchema.extend({ turnId: TokenRequestTurnIdSchema }),
     /** The git credential helper. Only the project's repos are served. */
-    GithubTokenRequestSchema.extend({ kind: z.literal("github") }),
+    RelayGithubTokenBodySchema.extend({ turnId: TokenRequestTurnIdSchema }),
   ]),
 });
 export type TokenRequest = z.infer<typeof TokenRequestSchema>;
@@ -711,10 +735,11 @@ export type EnvResponse = z.infer<typeof EnvResponseSchema>;
 
 // MCP calls from a husk (#368). The relay's `POST /mcp` takes one JSON-RPC
 // message, and the host agent sends it on unchanged as `husk.mcp`. The host
-// agent fills in `huskId` and `turnId` itself, so a husk cannot act as another
-// husk or as the sender of another turn (#592). The control plane runs the
-// call as the sender of turn `turnId`, and only while that turn runs in the
-// husk.
+// agent fills in `huskId` itself, so a husk cannot act as another husk. It
+// fills in `turnId` from the relay header `x-hd-turn-id` when the husk sent
+// one, and else from the `turn.start` it sent (#592, #616). The control plane
+// runs the call as the sender of turn `turnId`, and only while that turn runs
+// in the husk.
 
 /**
  * One JSON-RPC message from a husk. The host agent sends an unanswered
@@ -728,24 +753,30 @@ export const HuskMcpSchema = z.strictObject({
   requestId: IdSchema,
   huskId: HuskIdSchema,
   /**
-   * The turn that ran in the husk when the host agent got the call from the
-   * relay (#592). The host agent knows it from the `turn.start` it sent, and
-   * never takes it from the husk. A turn stops being the running turn when
-   * the host agent sees its `turn.ended`. When no turn runs in the husk, the
-   * host agent sends no `husk.mcp`, and answers the relay itself with
-   * `no-active-turn` (403). A resend after a reconnect keeps the first
-   * `turnId`. The control plane answers `no-active-turn` when `turnId` is not
-   * the running turn of the husk.
+   * The turn of the call (#592, #616). When the husk sent the relay header
+   * `x-hd-turn-id`, it is that value, and `turnIdFrom` is `husk`. Otherwise
+   * it is the turn that ran in the husk when the host agent got the call from
+   * the relay, which the host agent knows from the `turn.start` it sent, and
+   * `turnIdFrom` is `host`. A turn stops being the running turn when the host
+   * agent sees its `turn.ended`. When the husk named no turn and no turn runs
+   * in the husk, the host agent sends no `husk.mcp`, and answers the relay
+   * itself with `no-active-turn` (403). A resend after a reconnect keeps the
+   * first `turnId`. The control plane answers `no-active-turn` when `turnId`
+   * does not run in the husk, and, for `turnIdFrom: "host"`, also while two
+   * or more turns run in the husk.
    */
   turnId: IdSchema,
+  /** Where `turnId` came from: the relay header (`husk`) or the host agent (`host`). */
+  turnIdFrom: z.enum(["husk", "host"]),
   message: JsonRpcCallSchema,
 });
 export type HuskMcp = z.infer<typeof HuskMcpSchema>;
 
 export const HuskMcpErrorSchema = z.strictObject({
   /**
-   * `no-active-turn`: the husk has no running turn, `turnId` is not its
-   * running turn, or the husk is not on the calling host. `unavailable`: the
+   * `no-active-turn`: the husk has no running turn, `turnId` does not run
+   * in it, `turnIdFrom` is `host` and two or more turns run in it, or the
+   * husk is not on the calling host. `unavailable`: the
    * control plane could not run the call.
    * The host agent also answers `unavailable` when it cannot reach the
    * control plane before its timeout. Until then, it keeps the call and sends

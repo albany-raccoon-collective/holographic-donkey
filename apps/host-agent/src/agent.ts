@@ -1110,6 +1110,7 @@ export class HostAgent {
       requestId,
       huskId,
       turnId,
+      turnIdFrom: "host",
     };
     // `body` is one JSON object, so it is a valid JSON value in its place.
     const frame = `${JSON.stringify(head).slice(0, -1)},"message":${body}}`;

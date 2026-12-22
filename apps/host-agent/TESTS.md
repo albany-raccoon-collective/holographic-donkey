@@ -19,7 +19,9 @@ It also spawns the husk with test secrets and checks that `/home/husk/.env` is `
 
 ## Workspace of an older base VM
 
-For #653, it makes a husk from the base VM with no spawn job, and gives it the layout of an older base VM: `/workspace` is `husk:husk`, with no `worktrees` directory.
+For #653, it makes a husk from the base VM with no spawn job.
+It checks that the base VM has `/workspace` as `root:root 755`, and `repo` and `worktrees` as `husk:husk 755`.
+Then it gives the layout of an older base VM: `/workspace` is `husk:husk`, with no `worktrees` directory.
 It runs `installHuskFiles`, and checks that `/workspace` is `root:root 755` and that `repo` and a new `worktrees` are `husk:husk 755`.
 Then it gives `/workspace` to `husk` again, and `husk` replaces the worktrees directory, and then the repo, with a link to `/etc`.
 Each time, it checks that `installHuskFiles` fails and names the link, that `/etc` did not change, and that `/workspace` is `root:root 755`.

@@ -677,6 +677,15 @@ test.if(inGroup("a"))(
         (error: Error) => error.message,
       );
     await driver.spawn(workspaceId, template, size);
+    // The base VM from this build-base.sh has the new layout.
+    expect(
+      await run(
+        "root",
+        "stat -c '%U:%G %a %F' /workspace /workspace/repo /workspace/worktrees",
+      ),
+    ).toBe(
+      "root:root 755 directory\nhusk:husk 755 directory\nhusk:husk 755 directory\n",
+    );
     // A base VM older than #649 and #653: /workspace is husk's, with no
     // worktrees directory.
     await run(

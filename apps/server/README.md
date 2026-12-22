@@ -57,7 +57,9 @@ The husk lookups, the idle checks, and the lock of the turn pump (`Turns.withThr
 `husk-mcp.ts` answers `husk.mcp`, the MCP calls of the agent in a husk (#370).
 It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the husk's running turn, with scope `send`.
 The hub answers `husk.mcp` outside its frame queue, so a slow tool does not hold the host's other frames.
-A call runs only when its `turnId` is the husk's running turn (#592, #371).
+A call runs only when its `turnId` is a running turn of the husk (#592, #371), and runs as that turn's sender (#617).
+A call whose `turnId` the host agent chose runs only while it is the husk's one running turn (#617).
+A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time, one for each thread (#617).
 The server keeps the answer of each `husk.mcp` in memory, by host ID and `requestId`, for 5 minutes after the call ends (#629).
 A frame that the host agent sends again after a reconnect gets the first answer, and does not run or count again.
 Each host has at most 10,000 kept answers; at the limit, its oldest ended answer goes first.

@@ -1194,15 +1194,22 @@ export class Turns {
       });
       return refuse("no-active-turn", "This host has no such husk.");
     }
+    // A request that names its turn (#616, #617) is served only while that
+    // turn runs in this husk. One that names no turn is the fallback rule.
+    const named = request.request.turnId;
     if (request.request.kind === "turn") {
-      const row = await one(
-        this.deps.db,
-        `SELECT tt.turn_id, tt.token_sealed, tt.expires_at
-         FROM turn_tokens tt JOIN turns t ON t.id = tt.turn_id
+      // The husk's running turns, or only the named one. With no name, the
+      // token is served only while exactly one turn runs in the husk, so a
+      // turn never gets the token of another turn that runs at the same time.
+      const rows = await this.deps.db.query(
+        `SELECT t.id AS turn_id, tt.token_sealed, tt.expires_at
+         FROM turns t LEFT JOIN turn_tokens tt ON tt.turn_id = t.id
+           AND tt.revoked_at IS NULL AND tt.expires_at > $3
          WHERE t.husk_id = $1 AND t.status = 'running'
-           AND tt.revoked_at IS NULL AND tt.expires_at > $2`,
-        [request.huskId, this.deps.now()],
+           AND ($2::text IS NULL OR t.id = $2)`,
+        [request.huskId, named ?? null, this.deps.now()],
       );
+      const row = rows.length === 1 ? rows[0] : undefined;
       if (!row?.token_sealed) {
         return refuse("no-active-turn", "No turn is running in this husk.");
       }
@@ -1221,14 +1228,19 @@ export class Turns {
     // One exception: a spawn clones the repo before its turn runs. So a
     // creating husk whose thread has a queued turn gets a read token, and the
     // repo check below keeps it to the project's repo.
+    // A github request that names no turn is served while any turn of the
+    // husk runs, because every thread in a husk has one creator (#608 2A).
     const running = await one(
       this.deps.db,
-      "SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'",
-      [request.huskId],
+      `SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'
+         AND ($2::text IS NULL OR id = $2)`,
+      [request.huskId, named ?? null],
     );
     // A husk that a portal starts has no turn, so it clones the same way.
+    // The clone names no turn.
     const cloning =
       !running &&
+      named === undefined &&
       permission === "read" &&
       husk.state === "creating" &&
       (this.portalStarts.has(husk.thread_id as string) ||
@@ -1655,6 +1667,11 @@ export class Turns {
    * subthreads (#613). One turn of them runs at a time: the others wait with
    * `husk`. The next turn is the first of all their queued turns, in the
    * order of one thread's queue: send now first, then the oldest.
+   *
+   * A husk whose runner accepts `turnIdEnv` runs turns of its threads at the
+   * same time (#617), at most one for each thread: the next turn is then
+   * the first queued turn of a thread with no running turn. After it
+   * starts, the pump runs again for the next thread.
    */
   private async pump(threadId: string): Promise<void> {
     const ownerId = await this.huskOwner(threadId);
@@ -1668,15 +1685,17 @@ export class Turns {
        ORDER BY t.queued_at, t.id`,
       [ownerId],
     );
+    const busy = running.map((turn) => turn.thread_id as string);
+    let together = false;
     if (running.length > 0) {
       // The reopen first: its check of the channel comes with no await after
       // the read of the running turns, so it never acts on an old read.
       await this.reopen(running);
-      await this.markHuskWaiting(
-        ownerId,
-        running.map((turn) => turn.thread_id as string),
-      );
-      return;
+      together = this.runsTogether(running);
+      if (!together) {
+        await this.markHuskWaiting(ownerId, busy);
+        return;
+      }
     }
     await this.markHuskWaiting(ownerId, []);
     const next = await one(
@@ -1684,9 +1703,9 @@ export class Turns {
       `SELECT t.*, m.text FROM turns t JOIN messages m ON m.turn_id = t.id
        JOIN threads th ON th.id = t.thread_id
        WHERE coalesce(th.husk_thread_id, th.id) = $1 AND th.deleted_at IS NULL
-         AND t.status = 'queued'
+         AND t.status = 'queued' AND t.thread_id <> ALL($2::text[])
        ORDER BY t.sent_now_at DESC NULLS LAST, t.queued_at, t.id LIMIT 1`,
-      [ownerId],
+      [ownerId, busy],
     );
     if (!next) return;
     const nextThreadId = next.thread_id as string;
@@ -1707,13 +1726,51 @@ export class Turns {
     if (!(await this.caps.take(next))) return;
     // startTurn gives the slot back when it commits the turn as running.
     const slot = { held: true };
+    let started: string | undefined;
     try {
-      await this.startTurn(owner, thread, next, slot);
+      started = await this.startTurn(owner, thread, next, slot, together);
     } finally {
       if (slot.held) this.caps.release(sender);
     }
     // The slot is free again if the turn failed or waits for room.
     await this.caps.kickSender(sender);
+    // The turn runs now, so the runner accepts turnIdEnv: the next thread's
+    // turn can start at the same time.
+    if (started && this.acceptsTurnIdEnv(started)) {
+      this.kick(ownerId);
+    }
+  }
+
+  /**
+   * True when the husk of the running turns can run more turns at the same
+   * time (#617): the turns all run in one running husk, each got its
+   * `turn.start` with `turnIdEnv`, and the runner on the open channel
+   * accepted `turnIdEnv`. A runner that has not reported yet counts as one
+   * that does not accept it. Its report kicks the husk. A turn that started
+   * without `turnIdEnv`, such as after a late report, names no turn in its
+   * calls, so no other turn runs beside it.
+   */
+  private runsTogether(running: Row[]): boolean {
+    const huskId = (running[0] as Row).husk_id as string;
+    if (
+      running.some(
+        (turn) =>
+          turn.husk_id !== huskId ||
+          turn.husk_state !== "running" ||
+          turn.turn_id_env !== true,
+      )
+    ) {
+      return false;
+    }
+    return this.acceptsTurnIdEnv(huskId);
+  }
+
+  /** True when the open channel of the husk has a runner that accepted `turnIdEnv`. */
+  private acceptsTurnIdEnv(huskId: string): boolean {
+    const entry = this.channels.get(huskId);
+    return (
+      !!entry && !entry.channel.closed && !!entry.accepts?.includes("turnIdEnv")
+    );
   }
 
   /** A thread that is not deleted, with its project, for the pump. */
@@ -1798,14 +1855,17 @@ export class Turns {
 
   /**
    * Puts the husk of `owner` on a host and starts the turn of `thread` in
-   * it. `thread` is the owner, or one of its subthreads (#613).
+   * it. `thread` is the owner, or one of its subthreads (#613). With
+   * `together`, other turns of the husk run (#617). Returns the husk's ID
+   * when the turn started.
    */
   private async startTurn(
     owner: Row,
     thread: Row,
     next: Row,
     slot: { held: boolean },
-  ): Promise<void> {
+    together: boolean,
+  ): Promise<string | undefined> {
     const threadId = thread.id as string;
     const turnId = next.id as string;
     const roomKicks = this.roomKicks;
@@ -1859,8 +1919,9 @@ export class Turns {
         return;
       }
       slot.held = false;
-      // The turns of the husk's other threads now wait for it (#613).
-      await this.markHuskWaiting(owner.id as string, [threadId]);
+      // The turns of the husk's other threads now wait for it (#613), unless
+      // the husk runs turns at the same time (#617).
+      if (!together) await this.markHuskWaiting(owner.id as string, [threadId]);
       await this.mintGhToken(thread, turnId);
       await this.sendStart(husk.hostId, husk.id, threadId, next, true);
     } finally {
@@ -1869,6 +1930,7 @@ export class Turns {
     await this.husks.worked(threadId);
     await this.publishTurn(turnId);
     this.onThreadChanged?.(threadId);
+    return husk.id;
   }
 
   /** Fails a queued turn, and kicks the thread for its next turn. */
@@ -2353,9 +2415,9 @@ export class Turns {
    * A `turn.start` with an optional field, such as `effort`, waits for the
    * runner's `runner.accepts` and leaves out each field the runner does not
    * accept. During that wait the turn is in `unsent` too, also for a resend,
-   * and the turn's status is read again after it. A `turn.start` with no
-   * optional field does not wait: the check, the channel open, and the
-   * write have no await between them.
+   * and the turn's status is read again after it. Each `turn.start` has
+   * `turnIdEnv: true` (#617), so each waits for the report, at most once for
+   * each channel.
    */
   private async sendStart(
     hostId: string,
@@ -2429,6 +2491,8 @@ export class Turns {
       // No effort is no key: an older runner refuses any unknown key.
       ...(effort === null ? {} : { effort }),
       ghToken,
+      // The runner sets HD_TURN_ID, so the husk names its turn (#617).
+      turnIdEnv: true,
     };
     let message = start;
     const needsReport = TURN_START_OPTIONAL_FIELDS.some(
@@ -2457,6 +2521,14 @@ export class Turns {
     if ((first || needsReport) && !this.unsent.delete(turnId)) return;
     const sent = this.write(huskId, message);
     if (!sent) return;
+    if (message.turnIdEnv === true) {
+      // After the write: until this update, the pump does not run another
+      // turn beside this one (#617).
+      await this.deps.db.query(
+        "UPDATE turns SET turn_id_env = true WHERE id = $1 AND NOT turn_id_env",
+        [turnId],
+      );
+    }
     clearTimeout(this.startTimers.get(turnId));
     const timer = setTimeout(() => {
       this.startTimers.delete(turnId);
@@ -2538,6 +2610,8 @@ export class Turns {
       // Kept for the life of the channel. A late report counts for the next turn.start.
       entry.accepts = event.turnStartFields;
       entry.reported();
+      // The husk can now run the turns of its other threads (#617).
+      if (entry.accepts.includes("turnIdEnv")) this.kick(entry.threadId);
       return;
     }
     // A husk may only speak for turns that run on it.

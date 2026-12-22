@@ -5,7 +5,7 @@ import type {
   JsonRpcResponse,
 } from "@holographic-donkey/protocol";
 import type { HuskCallRates } from "./agent-limits.ts";
-import { type Db, one } from "./db.ts";
+import type { Db } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { RpcOutcome } from "./mcp.ts";
 import { type McpCaller, toolError } from "./mcp-tools.ts";
@@ -15,8 +15,9 @@ import { type McpCaller, toolError } from "./mcp-tools.ts";
 // plane runs it with the tools and the JSON-RPC handler of `/mcp`. It runs it
 // as the sender of the husk's running turn, with scope `send` (#367 D2 D,
 // #367 U2). The tools check the sender's rights, as for the web UI. Some
-// husks have no running turn, or a running turn that is not the call's
-// `turnId` (#592, #371). Such a husk gets `no-active-turn` for every message,
+// husks have no running turn, or no running turn that is the call's
+// `turnId` (#592, #371), or two running turns and a call whose `turnId` the
+// host agent chose (#617). Such a husk gets `no-active-turn` for every message,
 // also `initialize`. Each `tools/call` counts against the husk call rates
 // (#371).
 //
@@ -133,25 +134,32 @@ export class HuskMcpCalls {
 
   /**
    * Runs one `husk.mcp` from `hostId`. When the call comes, the husk must be
-   * on that host, and its running turn must be `request.turnId`. So a call of
+   * on that host, and `request.turnId` must be a running turn of it. For
+   * `turnIdFrom: "host"`, it must also be the husk's only running turn
+   * (#616, #617). The check binds the call to the husk, not to a process in
+   * it, so a turn can name another running turn of the same husk. So a call of
    * an ended turn gets `no-active-turn`. This is also true for a resend after
    * a reconnect whose first copy did not come. A turn that ends during the
    * call does not stop it. The next call gets `no-active-turn`.
    */
   private async run(hostId: string, request: HuskMcp): Promise<Answer> {
-    const turn = await one<{
+    // Every running turn of the husk, so that the fallback rule can count
+    // them (#616): a turn that the host agent chose (`turnIdFrom: "host"`)
+    // runs only while it is the husk's one running turn. The husk names its
+    // turn only when turns can run at the same time in it.
+    const running = await this.deps.db.query<{
       id: string;
       thread_id: string;
       sender_user_id: string;
     }>(
-      this.deps.db,
       `SELECT t.id, t.thread_id, t.sender_user_id FROM turns t
        JOIN husks h ON h.id = t.husk_id
        WHERE t.husk_id = $1 AND h.host_id = $2 AND h.state <> 'deleted'
-         AND t.status = 'running' AND t.id = $3`,
-      [request.huskId, hostId, request.turnId],
+         AND t.status = 'running'`,
+      [request.huskId, hostId],
     );
-    if (!turn) {
+    const turn = running.find((row) => row.id === request.turnId);
+    if (!turn || (request.turnIdFrom === "host" && running.length > 1)) {
       return {
         ok: false,
         error: {

@@ -1,14 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
-import type {
-  ClaudeCodeEvent,
-  HuskMcpResult,
-  JsonRpcCall,
-  TurnStart,
+import {
+  type ClaudeCodeEvent,
+  encodeControl,
+  type HuskMcp,
+  type HuskMcpResult,
+  type JsonRpcCall,
+  type Transport,
+  type TurnStart,
 } from "@holographic-donkey/protocol";
 import { HuskCallRates } from "./agent-limits.ts";
 import { DEFAULT_AGENT_LIMITS } from "./config.ts";
-import { HuskMcpCalls } from "./husk-mcp.ts";
+import { HuskMcpCalls, KEEP_ANSWER_MS } from "./husk-mcp.ts";
 import { createLogger } from "./log.ts";
+import type { RpcOutcome } from "./mcp.ts";
 import { MAX_RESULT_CHARS, type McpTool, mcpTools } from "./mcp-tools.ts";
 import {
   type ActiveUser,
@@ -38,6 +42,8 @@ const SHARED_TITLE = 'Shared "one"\nline two';
 
 /** A test tool that waits until the test releases it. */
 let entered = false;
+/** How many times the test tool started. */
+let blockRuns = 0;
 let release = () => {};
 const withBlockTool = (s: Parameters<typeof mcpTools>[0]): McpTool[] => [
   ...mcpTools(s),
@@ -48,6 +54,7 @@ const withBlockTool = (s: Parameters<typeof mcpTools>[0]): McpTool[] => [
     scope: "read",
     handler: async () => {
       entered = true;
+      blockRuns++;
       await new Promise<void>((resolve) => {
         release = resolve;
       });
@@ -106,6 +113,7 @@ async function newThread(user: ActiveUser, projectId: string, title: string) {
  */
 async function fixture(options: Parameters<typeof startServer>[0] = {}) {
   entered = false;
+  blockRuns = 0;
   huskTurns.clear();
   h = await startServer({ mcpTools: withBlockTool, ...options });
   const alice = await activeUser(h, "alice");
@@ -622,6 +630,7 @@ test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the 
       () => DEFAULT_AGENT_LIMITS,
       () => 0,
     ),
+    now: () => 0,
     call: async (caller, message) => {
       callers.push(caller);
       return {
@@ -663,6 +672,377 @@ test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the 
       husk: { huskId, threadId: b, turnId },
     },
   ]);
+});
+
+// #629: a resent husk.mcp gets the first answer, and runs and counts once.
+
+test("#629: HuskMcpCalls keeps each answer by host ID and requestId, a resend waits for the running call, and an answer goes after 5 minutes", async () => {
+  const { bob, b } = await fixture();
+  const { turnId, huskId } = await runningTurn(bob, b);
+  let t = 1_000;
+  let runs = 0;
+  let unblock = () => {};
+  const calls = new HuskMcpCalls({
+    db: h.db,
+    log: createLogger(() => {}),
+    rates: new HuskCallRates(
+      () => DEFAULT_AGENT_LIMITS,
+      () => t,
+    ),
+    now: () => t,
+    call: async (_caller, message) => {
+      const run = ++runs;
+      if (run === 1) {
+        await new Promise<void>((resolve) => {
+          unblock = resolve;
+        });
+      }
+      return {
+        ok: true,
+        answer: {
+          jsonrpc: "2.0",
+          id: "id" in message ? message.id : 0,
+          result: { content: [{ type: "text", text: `run ${run}` }] },
+        },
+      };
+    },
+  });
+  const frame = (requestId: string, id = 7): HuskMcp => ({
+    type: "husk.mcp",
+    requestId,
+    huskId,
+    turnId,
+    message: { jsonrpc: "2.0", id, method: "tools/call" },
+  });
+  const textOf = async (answer: Promise<HuskMcpResult["response"]>) =>
+    answerOf(await answer).result.content[0].text as string;
+
+  // A resend while the first copy runs waits for it, also past 5 minutes.
+  const first = calls.answer("host-1", frame("r1"));
+  const resent = calls.answer("host-1", frame("r1"));
+  await until(() => runs === 1);
+  t += KEEP_ANSWER_MS + 1;
+  const late = calls.answer("host-1", frame("r1"));
+  unblock();
+  expect(await textOf(first)).toBe("run 1");
+  expect(await textOf(resent)).toBe("run 1");
+  expect(await textOf(late)).toBe("run 1");
+  expect(runs).toBe(1);
+
+  // An answered frame sent again gets the same answer, until 5 minutes pass.
+  t += KEEP_ANSWER_MS - 1;
+  expect(await textOf(calls.answer("host-1", frame("r1")))).toBe("run 1");
+  expect(runs).toBe(1);
+
+  // The same requestId from another host runs on its own.
+  expect(await calls.answer("host-2", frame("r1"))).toEqual(NO_TURN);
+  // A different frame with the same key runs on its own.
+  expect(await textOf(calls.answer("host-1", frame("r1", 8)))).toBe("run 2");
+  expect(await textOf(calls.answer("host-1", frame("r2")))).toBe("run 3");
+  expect(calls.keptCount).toBe(3);
+
+  // 5 minutes after they ended, the old keys are gone.
+  t += KEEP_ANSWER_MS;
+  expect(await textOf(calls.answer("host-1", frame("r3")))).toBe("run 4");
+  expect(calls.keptCount).toBe(1);
+  expect(await textOf(calls.answer("host-1", frame("r2")))).toBe("run 5");
+});
+
+/** A HuskMcpCalls on a test clock, with a `call` that the test gives. */
+function testCalls(
+  call: ConstructorParameters<typeof HuskMcpCalls>[0]["call"],
+  maxKeptPerHost?: number,
+) {
+  const clock = { t: 1_000 };
+  const calls = new HuskMcpCalls({
+    db: h.db,
+    log: createLogger(() => {}),
+    rates: new HuskCallRates(
+      () => DEFAULT_AGENT_LIMITS,
+      () => clock.t,
+    ),
+    now: () => clock.t,
+    call,
+    maxKeptPerHost,
+  });
+  return { calls, clock };
+}
+
+const okAnswer = (message: HuskMcp["message"], text: string): RpcOutcome => ({
+  ok: true,
+  answer: {
+    jsonrpc: "2.0",
+    id: "id" in message ? message.id : 0,
+    result: { content: [{ type: "text", text }] },
+  },
+});
+
+test("#629: a thrown run is kept: its resend does not run again and gets unavailable, and it goes after 5 minutes", async () => {
+  const { bob, b, host } = await fixture();
+  const { turnId, huskId } = await runningTurn(bob, b);
+  let runs = 0;
+  const { calls, clock } = testCalls(async () => {
+    runs++;
+    throw new Error("the database went away");
+  });
+  const frame: HuskMcp = {
+    type: "husk.mcp",
+    requestId: "r1",
+    huskId,
+    turnId,
+    message: { jsonrpc: "2.0", id: 7, method: "tools/call" },
+  };
+  await expect(calls.answer("host-1", frame)).rejects.toThrow("went away");
+  await expect(calls.answer("host-1", frame)).rejects.toThrow("went away");
+  expect(runs).toBe(1);
+  expect(calls.keptCount).toBe(1);
+
+  // The hub answers each copy of a thrown run with unavailable.
+  const hub = h.app.services.hub;
+  const handlers = hub.handlers as NonNullable<typeof hub.handlers>;
+  handlers.mcp = (hostId, request) => calls.answer(hostId, request);
+  const resent = await host.agent.callMcp(huskId, turnId, frame.message);
+  expect(resent).toEqual({
+    ok: false,
+    error: {
+      code: "unavailable",
+      message: "The control plane could not run the call.",
+    },
+  });
+  expect(runs).toBe(2);
+  expect(calls.keptCount).toBe(2);
+
+  clock.t += KEEP_ANSWER_MS;
+  await expect(
+    calls.answer("host-1", { ...frame, requestId: "r2" }),
+  ).rejects.toThrow("went away");
+  expect(runs).toBe(3);
+  expect(calls.keptCount).toBe(1);
+  clock.t += KEEP_ANSWER_MS;
+  // Any call sweeps; this one is from another host, which gets no-active-turn.
+  expect(await calls.answer("host-2", frame)).toEqual(NO_TURN);
+  expect(calls.keptCount).toBe(1);
+  clock.t += KEEP_ANSWER_MS;
+  expect(await calls.answer("host-2", { ...frame, requestId: "r9" })).toEqual(
+    NO_TURN,
+  );
+  // Only the entry of the last call stays.
+  expect(calls.keptCount).toBe(1);
+});
+
+test("#629: at the limit of a host, its oldest ended entry goes first, and other hosts keep theirs", async () => {
+  const { bob, b } = await fixture();
+  const { turnId, huskId } = await runningTurn(bob, b);
+  /** How many times each request ran, by its JSON-RPC id. */
+  const runs = new Map<unknown, number>();
+  let unblock = () => {};
+  const { calls, clock } = testCalls(async (_caller, message) => {
+    const id = "id" in message ? message.id : 0;
+    const n = (runs.get(id) ?? 0) + 1;
+    runs.set(id, n);
+    if (id === "r1" && n === 1) {
+      await new Promise<void>((resolve) => {
+        unblock = resolve;
+      });
+    }
+    return okAnswer(message, `${id} run ${n}`);
+  }, 2);
+  const frame = (requestId: string): HuskMcp => ({
+    type: "husk.mcp",
+    requestId,
+    huskId,
+    turnId,
+    message: { jsonrpc: "2.0", id: requestId, method: "tools/call" },
+  });
+  const textOf = async (hostId: string, requestId: string) =>
+    answerOf(await calls.answer(hostId, frame(requestId))).result.content[0]
+      .text as string;
+
+  // r1 starts first and ends last: r2 is the oldest by end time.
+  const r1 = calls.answer("host-1", frame("r1"));
+  await until(() => runs.has("r1"));
+  clock.t += 10;
+  expect(await textOf("host-1", "r2")).toBe("r2 run 1");
+  clock.t += 10;
+  unblock();
+  await r1;
+  // host-2 has one entry (no-active-turn); it does not count for host-1.
+  expect(await calls.answer("host-2", frame("r1"))).toEqual(NO_TURN);
+  expect(calls.keptCount).toBe(3);
+
+  clock.t += 10;
+  // host-1 is at its limit: r3 removes r2, and r1 stays.
+  expect(await textOf("host-1", "r3")).toBe("r3 run 1");
+  expect(calls.keptCount).toBe(3);
+  expect(await textOf("host-1", "r1")).toBe("r1 run 1");
+  expect(await calls.answer("host-2", frame("r1"))).toEqual(NO_TURN);
+  // r2 runs again, and removes r1, now the oldest.
+  expect(await textOf("host-1", "r2")).toBe("r2 run 2");
+  expect(await textOf("host-1", "r3")).toBe("r3 run 1");
+  expect(await textOf("host-1", "r1")).toBe("r1 run 2");
+  expect(calls.keptCount).toBe(3);
+});
+
+test("#629: at the limit of a host whose entries all run, a new call runs without a kept answer", async () => {
+  const { bob, b } = await fixture();
+  const { turnId, huskId } = await runningTurn(bob, b);
+  /** How many times each request ran, by its JSON-RPC id. */
+  const runs = new Map<unknown, number>();
+  const blocked: (() => void)[] = [];
+  const { calls } = testCalls(async (_caller, message) => {
+    const id = "id" in message ? message.id : 0;
+    const n = (runs.get(id) ?? 0) + 1;
+    runs.set(id, n);
+    if (id !== "r3") {
+      await new Promise<void>((resolve) => blocked.push(resolve));
+    }
+    return okAnswer(message, `${id} run ${n}`);
+  }, 2);
+  const frame = (requestId: string): HuskMcp => ({
+    type: "husk.mcp",
+    requestId,
+    huskId,
+    turnId,
+    message: { jsonrpc: "2.0", id: requestId, method: "tools/call" },
+  });
+  const textOf = async (answer: Promise<HuskMcpResult["response"]>) =>
+    answerOf(await answer).result.content[0].text as string;
+
+  const r1 = calls.answer("host-1", frame("r1"));
+  const r2 = calls.answer("host-1", frame("r2"));
+  await until(() => blocked.length === 2);
+  // Both entries run: r3 runs, and is not kept.
+  expect(await textOf(calls.answer("host-1", frame("r3")))).toBe("r3 run 1");
+  expect(calls.keptCount).toBe(2);
+  expect(await textOf(calls.answer("host-1", frame("r3")))).toBe("r3 run 2");
+  // The running entries stay, and their resends wait for them.
+  const again = calls.answer("host-1", frame("r1"));
+  for (const resolve of blocked) resolve();
+  expect(await textOf(r1)).toBe("r1 run 1");
+  expect(await textOf(again)).toBe("r1 run 1");
+  expect(await textOf(r2)).toBe("r2 run 1");
+  expect(runs).toEqual(
+    new Map<unknown, number>([
+      ["r1", 1],
+      ["r2", 1],
+      ["r3", 2],
+    ]),
+  );
+});
+
+/**
+ * Sends `request` two times on the host's connection, as the host agent
+ * does when it resends a frame, and resolves with the two answers.
+ */
+async function sendTwice(
+  host: Awaited<ReturnType<typeof connectHost>>,
+  request: HuskMcp,
+): Promise<HuskMcpResult["response"][]> {
+  const transport = (host.agent as unknown as { transport: Transport })
+    .transport;
+  const answers: HuskMcpResult["response"][] = [];
+  const receive = transport.onFrame;
+  transport.onFrame = (frame) => {
+    if (typeof frame === "string") {
+      const message = JSON.parse(frame);
+      if (
+        message.type === "husk.mcp.result" &&
+        message.requestId === request.requestId
+      ) {
+        answers.push(message.response);
+      }
+    }
+    receive?.(frame);
+  };
+  transport.send(encodeControl(request));
+  transport.send(encodeControl(request));
+  await until(() => answers.length === 2, 10_000);
+  transport.onFrame = receive;
+  return answers;
+}
+
+const toolFrame = (
+  requestId: string,
+  huskId: string,
+  name: string,
+  args: Record<string, unknown> = {},
+): HuskMcp => ({
+  type: "husk.mcp",
+  requestId,
+  huskId,
+  turnId: turnOf(huskId),
+  message: {
+    jsonrpc: "2.0",
+    id: requestId,
+    method: "tools/call",
+    params: { name, arguments: args },
+  },
+});
+
+test("#629: a resent subscribe_github makes one subscription, and both copies get its answer", async () => {
+  const { bob, b, host } = await fixture();
+  const { huskId } = await runningTurn(bob, b);
+  const [first, second] = await sendTwice(
+    host,
+    toolFrame("sub-1", huskId, "subscribe_github", {
+      threadId: b,
+      kinds: ["ci.completed"],
+    }),
+  );
+  const made = answerOf(first as HuskMcpResult["response"]).result;
+  expect(made.isError).toBeFalsy();
+  expect(second).toEqual(first);
+  const rows = await h.db.query<{ id: string }>(
+    "SELECT id FROM github_subscriptions WHERE thread_id = $1",
+    [b],
+  );
+  expect(rows.map((row) => row.id)).toEqual([
+    made.structuredContent.subscription.id,
+  ]);
+});
+
+test("#629: a resent tools/call counts once against the husk call rates", async () => {
+  const { bob, b, host, tool } = await fixture({
+    agentLimits: { huskCallsPerMinute: 2, senderCallsPerMinute: 100 },
+  });
+  const { huskId } = await runningTurn(bob, b);
+  const [first, second] = await sendTwice(
+    host,
+    toolFrame("rate-1", huskId, "list_projects"),
+  );
+  expect(
+    answerOf(first as HuskMcpResult["response"]).result.isError,
+  ).toBeFalsy();
+  expect(second).toEqual(first);
+  // One call counted: one more call fits, and the next is over the rate.
+  expect((await tool(huskId, "list_projects")).projects).toBeDefined();
+  expect((await tool(huskId, "list_projects")).error.code).toBe(
+    "husk-call-rate",
+  );
+});
+
+test("#629: a resend after a reconnect while the first copy runs gets one answer from one run", async () => {
+  const { bob, b, host, tool } = await fixture();
+  const { huskId } = await runningTurn(bob, b);
+  const hub = h.app.services.hub;
+  const handlers = hub.handlers as NonNullable<typeof hub.handlers>;
+  const mcp = handlers.mcp;
+  let frames = 0;
+  handlers.mcp = (hostId, request) => {
+    frames++;
+    return mcp(hostId, request);
+  };
+  const call = tool(huskId, "test_block");
+  await until(() => entered);
+  // The answer of the first copy goes to the old connection.
+  host.agent.disconnect();
+  await until(() => !hub.isConnected("host-1"));
+  await host.connect();
+  // The host agent sent the frame again, and it waits for the first run.
+  await until(() => frames === 2);
+  release();
+  expect(await call).toEqual({ done: true });
+  expect(blockRuns).toBe(1);
 });
 
 // #371: depth, hop counts, the limits of #367 D3 Q2, and the turnId check.

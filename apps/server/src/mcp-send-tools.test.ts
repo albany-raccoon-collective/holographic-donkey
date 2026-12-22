@@ -12,6 +12,7 @@ import {
   activeUser,
   connectHost,
   type Harness,
+  readyTemplate,
   reauth,
   startServer,
   until,
@@ -672,6 +673,9 @@ describe("archive_thread", () => {
 
 test("a read token does not see or call the send tools, and the calls change nothing", async () => {
   const { alice, projectId, shared } = await fixture({ autoComplete: false });
+  // A ready template: the spawn needs no build, so the pump that the send
+  // kicks starts the turn, and idle() waits for all of it (#607).
+  await readyTemplate(h, projectId, "host-1");
   const send = await mcp(alice);
   const queued = crypto.randomUUID();
   await send.call("send_message", {
@@ -698,6 +702,7 @@ test("a read token does not see or call the send tools, and the calls change not
   await h.app.services.turns.idle();
   const threads = await h.db.query("SELECT id FROM threads ORDER BY id");
   const turns = await h.db.query("SELECT id, status FROM turns ORDER BY id");
+  expect(turns).toEqual([{ id: queued, status: "running" }]);
   for (const [name, args] of [
     ["start_thread", { projectId, text: "x", turnId: crypto.randomUUID() }],
     [

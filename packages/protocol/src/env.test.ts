@@ -222,7 +222,9 @@ test("bash runs no code from a value and does not stop for any bash variable nam
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+  // The test runs bash once for each case and takes about 4 s alone. The default
+  // 5 s timeout is too short when `bun test --parallel` loads the machine.
+}, 20_000);
 
 test("values are 1 to 65,536 UTF-8 bytes with no NUL", () => {
   expect(EnvValueSchema.safeParse("x").success).toBe(true);

@@ -65,10 +65,7 @@ export class HuskServices {
       updatedAt: this.deps.now().toISOString(),
     };
     this.latestByHusk.set(huskId, { threadId: husk.thread_id, view });
-    this.deps.events.publish(husk.thread_id, {
-      type: "services",
-      services: view,
-    });
+    await this.publish(husk.thread_id, view);
     await this.onReport?.(husk.thread_id, message.services);
   }
 
@@ -99,9 +96,26 @@ export class HuskServices {
     const entry = this.latestByHusk.get(huskId);
     if (!entry) return;
     this.latestByHusk.delete(huskId);
-    this.deps.events.publish(entry.threadId, {
-      type: "services",
-      services: null,
-    });
+    // The owner's page gets it at once; a failed read loses only the
+    // subthreads' copies, and their next page load reads the view again.
+    void this.publish(entry.threadId, null).catch(() => undefined);
+  }
+
+  /**
+   * Sends the services view to the pages of the husk's owner and of each of
+   * its subthreads (#613): a subthread uses its owner's services.
+   */
+  private async publish(
+    ownerId: string,
+    services: ServicesView | null,
+  ): Promise<void> {
+    this.deps.events.publish(ownerId, { type: "services", services });
+    const rows = await this.deps.db.query<{ id: string }>(
+      "SELECT id FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL",
+      [ownerId],
+    );
+    for (const { id } of rows) {
+      this.deps.events.publish(id, { type: "services", services });
+    }
   }
 }

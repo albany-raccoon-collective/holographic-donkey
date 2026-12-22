@@ -31,6 +31,7 @@ import {
 } from "./http.ts";
 import { type HostHub, MAX_PORTAL_CHANNELS, PortalBusyError } from "./hub.ts";
 import type { HuskServices } from "./husk-services.ts";
+import { currentHuskId } from "./husks.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { memberThread } from "./routes/threads.ts";
@@ -865,9 +866,8 @@ export class Portals {
     const husks = this.deps.turns.husks;
     const husk = await one(
       this.deps.db,
-      `SELECT id, host_id, state FROM husks
-       WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed')
-       ORDER BY created_at DESC LIMIT 1`,
+      // A subthread's portal uses its owner's husk (#613).
+      `SELECT id, host_id, state FROM husks WHERE id = (${currentHuskId("$1")})`,
       [threadId],
     );
     if (husk?.state === "running" && husk.host_id) {

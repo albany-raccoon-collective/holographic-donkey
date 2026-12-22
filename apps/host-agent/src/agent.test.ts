@@ -4242,7 +4242,7 @@ test("POST /token sends the turn of the x-hd-turn-id header in token.request, th
   });
   // Without it, as in the terminal, or with it empty, the request names no
   // turn.
-  for (const env of [{}, { HD_TURN_ID: "" }]) {
+  for (const env of [{}, { HD_TURN_ID: "" }] as Record<string, string>[]) {
     expect((await askGit(env)).code).toBe(0);
     expect(asked.at(-1)?.request).toEqual({
       kind: "github",

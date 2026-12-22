@@ -4101,7 +4101,17 @@ async function mcpSetup(
     ]);
     return { stdout, stderr, code };
   };
-  return { ...ctx, socket, runner, toRunner, fromRunner, post, hdMcp };
+  return {
+    ...ctx,
+    socket,
+    runner,
+    runners,
+    events,
+    toRunner,
+    fromRunner,
+    post,
+    hdMcp,
+  };
 }
 
 const turnStart = (turnId: string) => ({
@@ -4162,6 +4172,12 @@ test("POST /mcp gets 403 no-active-turn and sends no husk.mcp while no turn runs
       },
     },
   };
+  expect(await post(call)).toEqual(noTurn);
+  expect(cp.mcpRequests).toEqual([]);
+  // The husk cannot set the turn: a turn.start from the runner's side is not
+  // a turn that the control plane started.
+  await fromRunner(turnStart("turn-from-husk"));
+  await fromRunner({ type: "turn.started", turnId: "turn-from-husk" });
   expect(await post(call)).toEqual(noTurn);
   expect(cp.mcpRequests).toEqual([]);
 
@@ -4388,4 +4404,91 @@ test("installHuskFiles installs hd-mcp in /opt, and /usr/local/bin/hd-mcp runs i
     `#!/bin/sh\nexec node ${HUSK_FILES.hdMcp} "$@"\n`,
   );
   expect(wrapper?.command.at(-1)).toBe("755");
+});
+
+test("the turn of husk.mcp follows turn.start, clears at the turn's end, and after a channel reopen comes from the new turn.start or turn.resume, and the relayed bytes do not change", async () => {
+  const { cp, wire, runner, runners, events, post, toRunner } =
+    await mcpSetup();
+  const call = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  const turnOf = async () => {
+    const { status } = await post(call);
+    return status === 200 ? cp.mcpRequests.at(-1)?.turnId : status;
+  };
+  const text = new TextDecoder();
+  const encode = (value: string) => new TextEncoder().encode(value);
+
+  // Lines split across chunks, in both directions, reach the other side
+  // byte for byte, and the host agent still reads them.
+  const toRunnerText = `${JSON.stringify(turnStart("turn-1"))}\n{"type":"turn.ack","turnId":"turn-0"}\nnot json\n`;
+  for (let i = 0; i < toRunnerText.length; i += 7) {
+    events.write(encode(toRunnerText.slice(i, i + 7)));
+  }
+  await settle();
+  expect(runner.written.map((b) => text.decode(b)).join("")).toBe(toRunnerText);
+  expect(await turnOf()).toBe("turn-1");
+
+  let gotFromRunner = "";
+  events.onData = (data) => {
+    gotFromRunner += text.decode(data);
+  };
+  const ended = JSON.stringify({
+    type: "turn.ended",
+    turnId: "turn-1",
+    outcome: { status: "completed" },
+  });
+  const fromRunnerText = `{"type":"turn.event","turnId":"turn-1","seq":1,"event":{"type":"x"}}\n${ended}\n`;
+  for (let i = 0; i < fromRunnerText.length; i += 5) {
+    runner.emit(fromRunnerText.slice(i, i + 5));
+  }
+  await settle();
+  expect(gotFromRunner).toBe(fromRunnerText);
+  // The turn ended, so the next call sends no husk.mcp and no turnId.
+  const sent = cp.mcpRequests.length;
+  expect(await turnOf()).toBe(403);
+  expect(cp.mcpRequests).toHaveLength(sent);
+
+  // The next turn.start gives the next turn.
+  await toRunner(turnStart("turn-2"));
+  expect(await turnOf()).toBe("turn-2");
+
+  // The channel closes before the host agent sees the end of turn-2.
+  // Each reopened channel's turn.start or turn.resume gives the turn.
+  const reopen = async (line: object) => {
+    const channel = cp.openStream("chocolate", {
+      kind: "agent-events",
+      huskId: "husk-1",
+    });
+    await settle();
+    channel.write(encode(`${JSON.stringify(line)}\n`));
+    await settle();
+    return channel;
+  };
+  events.close();
+  await settle();
+  const second = await reopen(turnStart("turn-3"));
+  expect(runners).toHaveLength(2);
+  expect(await turnOf()).toBe("turn-3");
+  second.close();
+  await settle();
+  const third = await reopen({
+    type: "turn.resume",
+    turns: [{ turnId: "turn-4", afterSeq: 0 }],
+  });
+  expect(await turnOf()).toBe("turn-4");
+  third.close();
+  await settle();
+  const fourth = await reopen({ type: "turn.resume", turns: [] });
+  expect(await turnOf()).toBe(403);
+  fourth.write(encode(`${JSON.stringify(turnStart("turn-5"))}\n`));
+  await settle();
+  expect(await turnOf()).toBe("turn-5");
+
+  // Every husk.mcp frame carries the turn that the control plane started.
+  const turnIds = wire.state.framesFromHost
+    .filter((f): f is string => typeof f === "string")
+    .map((f) => JSON.parse(f))
+    .filter((m) => m.type === "husk.mcp")
+    .map((m) => m.turnId);
+  expect(turnIds).toEqual(["turn-1", "turn-2", "turn-3", "turn-4", "turn-5"]);
+  expect(wire.invalid).toEqual([]);
 });

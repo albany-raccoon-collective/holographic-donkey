@@ -205,6 +205,8 @@ Agreed on #25:
   It sends `husk.mcp` with the husk's ID, the running turn's ID, and the checked body unchanged, not the parsed object (#585 review).
   It answers with the `response` of `husk.mcp.result` and the status of `relayMcpStatus`: 200 also for a notification's `accepted` and for a tool error or a JSON-RPC error.
   The running turn comes from the `agent-events` channel: a `turn.start` or the turn in a `turn.resume` from the control plane sets it, and that turn's `turn.ended` from the runner, an empty `turn.resume`, a stop, or a delete clears it.
+  The host agent only reads the `agent-events` lines that it relays; it does not change, hold back, or reorder a byte (decision on #369).
+  Only lines from the control plane set the turn, so the turn ID never comes from the husk (#592).
   When no turn runs, the host agent sends no `husk.mcp` and answers 403 `no-active-turn` itself (#592).
   Without a connection, the call waits and is sent again after the next `register.accepted`, with its first `turnId`.
   After `MCP_TIMEOUT_MS` (60 s) with no answer, it answers 503 `unavailable`, and drops a late answer.

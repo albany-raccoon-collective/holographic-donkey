@@ -128,8 +128,10 @@ The two fakes talk only through encoded frames, so connect them with `createTran
   The fallback rule for a call that names no turn: it gets the answer of #592 only while exactly one turn runs in the husk.
   With two or more running turns, a `turn` token request or a `husk.mcp` call that names no turn gets `no-active-turn`.
   A `github` request that names no turn, such as `git push` from the terminal, is still served while any turn of the husk runs, because every thread in a husk has one creator (decision 2A of #608).
-  The runner sets `HD_TURN_ID` for a turn only when its `turn.start` has `turnIdEnv: true`, an optional field in `TURN_START_OPTIONAL_FIELDS` (#619).
+  The runner of #619 sets `HD_TURN_ID` for every turn, with or without `turnIdEnv` in its `turn.start`.
+  `turnIdEnv: true` is an optional field in `TURN_START_OPTIONAL_FIELDS`, and a runner that lists it in `runner.accepts` tells the control plane that it sets `HD_TURN_ID`, so it can run turns at the same time.
   The control plane runs a second turn at the same time in a husk only when that husk's runner accepts `turnIdEnv` (#617).
+  An `Id` has no control characters (U+0000 to U+001F and U+007F), so a turn ID can go into `HD_TURN_ID` and the header `x-hd-turn-id` (#659).
   `PROTOCOL_VERSION` is 17 for this, because `token.request` and `husk.mcp` changed.
 - MCP calls from a husk (#368): the relay's `POST /mcp` takes one JSON-RPC request or notification, at most `RELAY_MCP_MAX_BODY_BYTES` (1 MiB).
   The relay answers a larger body with 413, and a body that is not one JSON-RPC message, such as a batch, with 400.

@@ -279,12 +279,13 @@ export const TurnStartSchema = z.strictObject({
    */
   ghToken: z.string().min(1).nullable(),
   /**
-   * Asks the runner to set `HD_TURN_ID` to `turnId` in Claude Code's
-   * environment for this turn (#616, #619), so that the helpers in the husk
-   * can name their turn in the relay header `x-hd-turn-id`. Absent means the
-   * runner does not set it. The control plane sends it to every runner that
-   * accepts it, and runs a second turn at the same time in a husk only when
-   * that husk's runner accepts it (#617).
+   * Tells the control plane, through `runner.accepts`, that the runner sets
+   * `HD_TURN_ID` to `turnId` in Claude Code's environment for each turn
+   * (#616, #619), so that the helpers in the husk can name their turn in the
+   * relay header `x-hd-turn-id`. A runner that accepts it sets `HD_TURN_ID`
+   * for every turn, with or without this field. The control plane sends it
+   * to every runner that accepts it, and runs a second turn at the same time
+   * in a husk only when that husk's runner accepts it (#617).
    */
   turnIdEnv: z.literal(true).optional(),
 });

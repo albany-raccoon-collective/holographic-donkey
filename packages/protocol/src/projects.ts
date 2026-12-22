@@ -1,7 +1,16 @@
 import { z } from "zod";
 
-/** An ID the control plane assigns: users, threads, turns, husks, hosts, jobs. */
-export const IdSchema = z.string().min(1).max(128);
+/**
+ * An ID the control plane assigns: users, threads, turns, husks, hosts, jobs.
+ * It has no control characters (U+0000 to U+001F and U+007F), so that an ID
+ * can go into an HTTP header or a line of text without CR or LF (#659).
+ */
+export const IdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the regex refuses them.
+  .regex(/^[^\u0000-\u001f\u007f]*$/, "expected no control characters");
 
 /** An ISO 8601 timestamp with a timezone, such as `2026-12-10T02:15:54.498Z`. */
 export const TimestampSchema = z.iso.datetime({ offset: true });

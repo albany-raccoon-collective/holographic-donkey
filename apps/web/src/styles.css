@@ -743,6 +743,12 @@ tr.total td {
   color: #6741d9;
 }
 
+.badge.subthread {
+  background: #fff4e6;
+  color: #a34a00;
+  border: 1px dashed currentColor;
+}
+
 .badge.running {
   background: #edf2ff;
   color: var(--accent);

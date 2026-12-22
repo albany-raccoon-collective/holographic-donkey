@@ -365,6 +365,8 @@ const errorTexts: Partial<Record<ErrorCode, string>> = {
   "invalid-port": `A port is a whole number from ${MIN_PORT} to ${MAX_PORT}.`,
   "portal-limit": `This thread has ${MAX_PORTALS} portals, the maximum. Delete one first.`,
   "project-has-threads": "Delete the threads of this project first.",
+  "thread-has-subthreads":
+    "Subthreads share the husk of this thread. Delete the subthreads first, then delete this thread.",
   "reauth-required": "You must confirm your identity to do this.",
   "user-not-found": "No user has that username.",
   "not-found": "It does not exist, or you do not have access to it.",

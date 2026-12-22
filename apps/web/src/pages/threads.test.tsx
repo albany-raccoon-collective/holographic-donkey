@@ -17,6 +17,7 @@ import {
   setupDom,
   step,
   typeInto,
+  unmount,
 } from "../test-dom.tsx";
 import { NewThreadPage, ThreadView } from "./threads.tsx";
 
@@ -518,6 +519,234 @@ describe("agent messages and thread links (#372)", () => {
     expect(page.querySelector(".thread-family")).toBeNull();
     expect(page.textContent).not.toContain("Started threads");
     expect(page.textContent).not.toContain("Started by");
+  });
+});
+
+describe("subthreads (#615)", () => {
+  const owner = thread({ id: "thread-owner", title: hostile("owner title") });
+  const pausedHusk = {
+    state: "paused",
+    lastUsedAt: "2026-12-10T00:00:00Z",
+    stopsAt: null,
+    deletesAt: null,
+    restored: null,
+  };
+  // The server sends the owner's husk as the subthread's husk (#613).
+  const sub = thread({
+    parentThreadId: "thread-owner",
+    depth: 1,
+    kind: "subthread",
+    huskThreadId: "thread-owner",
+    husk: pausedHusk,
+  });
+  const answerOwnerPortals = () =>
+    net.answer("GET /api/threads/thread-owner/portals", {
+      status: 200,
+      body: { portals: [] },
+    });
+
+  test("on the parent's page, a child subthread has the Subthread mark, and a child thread has none", async () => {
+    const childThread = thread({
+      id: "thread-c1",
+      title: "Child thread",
+      parentThreadId: "thread-1",
+      depth: 1,
+    });
+    const childSub = thread({
+      id: "thread-c2",
+      title: "Child subthread",
+      parentThreadId: "thread-1",
+      depth: 1,
+      kind: "subthread",
+      huskThreadId: "thread-1",
+    });
+    const { page } = await openThread(thread(), [], alice, [], undefined, [
+      thread(),
+      childThread,
+      childSub,
+    ]);
+    const items = [
+      ...page.querySelectorAll('[aria-label="Started threads"] li'),
+    ];
+    expect(items.map((li) => li.textContent)).toEqual([
+      "Child thread",
+      "Child subthreadSubthread",
+    ]);
+    expect(items[0]?.querySelector(".badge")).toBeNull();
+    expect(items[1]?.querySelector(".badge.subthread")?.textContent).toBe(
+      "Subthread",
+    );
+    // The parent itself is a thread, so it has no owner line.
+    expect(page.querySelector(".thread-husk-owner")).toBeNull();
+  });
+
+  test("a subthread's page links the owner and shows the owner's husk state", async () => {
+    answerOwnerPortals();
+    const { page } = await openThread(sub, [], alice, [], undefined, [
+      sub,
+      owner,
+    ]);
+    const line = page.querySelector(".thread-husk-owner");
+    expect(line?.textContent).toBe(
+      `Subthread Shares the husk of ${hostile("owner title")}`,
+    );
+    expect(line?.querySelector("a")?.getAttribute("href")).toBe(
+      "/threads/thread-owner",
+    );
+    expect(page.querySelector(".husk-state")?.textContent).toBe("Husk paused");
+    expectNoInjectedMarkup(page);
+  });
+
+  test("a subthread's page names no owner that the reader is not in", async () => {
+    const { page } = await openThread(sub, [], alice, [], undefined, [sub]);
+    const line = page.querySelector(".thread-husk-owner");
+    expect(line?.textContent).toBe(
+      "Subthread Shares the husk of another thread",
+    );
+    expect(line?.querySelector("a")).toBeNull();
+  });
+
+  test("the portals of a subthread come from the owner's husk", async () => {
+    answerOwnerPortals();
+    await openThread(sub, [], alice, [], undefined, [sub, owner]);
+    await settle();
+    expect(net.sent("GET /api/threads/thread-owner/portals")).toHaveLength(1);
+    expect(net.sent("GET /api/threads/thread-1/portals")).toHaveLength(0);
+  });
+
+  test("a reader who is not in the owner keeps the subthread's own portals", async () => {
+    await openThread(sub, [], alice, [], undefined, [sub]);
+    await settle();
+    expect(net.sent("GET /api/threads/thread-1/portals")).toHaveLength(1);
+    expect(net.sent("GET /api/threads/thread-owner/portals")).toHaveLength(0);
+  });
+
+  test("before the thread list loads, a subthread asks only for its own portals", async () => {
+    answerOwnerPortals();
+    await openThread(sub, [], alice, [], undefined, undefined);
+    await settle();
+    expect(net.sent("GET /api/threads/thread-1/portals")).toHaveLength(1);
+    expect(net.sent("GET /api/threads/thread-owner/portals")).toHaveLength(0);
+  });
+
+  test("the owner's portals show the names of the owner's members, and say whose portals they are", async () => {
+    const carol: User = { ...alice, id: "user-carol", displayName: "Carol" };
+    const ownerWithCarol = { ...owner, members: [alice, carol] };
+    net.answer("GET /api/threads/thread-owner/portals", {
+      status: 200,
+      body: {
+        portals: [
+          {
+            port: 5173,
+            url: "https://thread-owner-p5173.local/",
+            title: null,
+            createdBy: carol.id,
+            createdAt: "2026-12-10T00:00:00Z",
+          },
+        ],
+      },
+    });
+    // Carol is in the owner only, not in the subthread.
+    const { page } = await openThread(sub, [], alice, [], undefined, [
+      sub,
+      ownerWithCarol,
+    ]);
+    await settle();
+    const panel = page.querySelector(".portals");
+    expect(panel?.textContent).toContain("added by Carol");
+    expect(panel?.textContent).not.toContain("a former member");
+    expect(panel?.textContent).toContain(
+      `This subthread shares the husk of “${hostile("owner title")}”, so these are the portals of that thread. Only members of that thread can open them.`,
+    );
+    expect(panel?.textContent).not.toContain(
+      "Only members of this thread can open it.",
+    );
+    // The owner's title shows only as text.
+    expect(panel?.querySelectorAll("img")).toHaveLength(0);
+  });
+
+  test("a thread keeps its own portals and shows no owner line", async () => {
+    const { page } = await openThread(thread(), [], alice, [], undefined, [
+      thread(),
+    ]);
+    await settle();
+    expect(net.sent("GET /api/threads/thread-1/portals")).toHaveLength(1);
+    expect(page.querySelector(".portals")?.textContent).toContain(
+      "Only members of this thread can open it.",
+    );
+    expect(page.querySelector(".thread-family")).toBeNull();
+    expect(page.querySelector(".badge.subthread")).toBeNull();
+  });
+
+  test("the web does not trust the kind rule that the loose parser drops (#611)", async () => {
+    // A subthread with no parent still names its owner.
+    answerOwnerPortals();
+    const orphan = await openThread(
+      { ...sub, parentThreadId: null, depth: 0 },
+      [],
+      alice,
+      [],
+      undefined,
+      [owner],
+    );
+    expect(
+      orphan.page.querySelector(".thread-husk-owner")?.textContent,
+    ).toContain("Shares the husk of");
+    // Each page stays in the document until it unmounts.
+    await unmount();
+    // A thread with a huskThreadId is still a thread, and a subthread with no
+    // huskThreadId has no owner to name.
+    for (const odd of [
+      thread({ huskThreadId: "thread-owner" }),
+      thread({ kind: "subthread", parentThreadId: "thread-owner", depth: 1 }),
+    ]) {
+      const { page } = await openThread(odd, [], alice, [], undefined, [
+        odd,
+        owner,
+      ]);
+      expect(page.querySelector(".thread-husk-owner")).toBeNull();
+      expect(page.querySelector(".badge.subthread")).toBeNull();
+      await unmount();
+    }
+  });
+
+  test("a turn that waits for the husk says that another turn runs in the same husk", async () => {
+    const waits = turn("t-husk", { status: "queued", waiting: "husk" });
+    const { page } = await openThread(sub, [waits]);
+    const card =
+      page.querySelector('[data-turn-id="t-husk"]')?.textContent ?? "";
+    expect(card).toContain(
+      "A turn of another thread runs in the same husk. The turns of one husk run one at a time, so this turn starts when that turn ends.",
+    );
+    expect(card).not.toContain("This turn waits to start.");
+  });
+
+  test("a delete that subthreads block says to delete the subthreads first", async () => {
+    history.replaceState(null, "", "/threads/thread-1");
+    const { page } = await openThread();
+    await step(() => button(page, "Delete thread").click());
+    const confirm = page.querySelector('[role="dialog"]');
+    if (!confirm) throw new Error("no dialog");
+    net.answer("DELETE /api/threads/thread-1", {
+      status: 409,
+      body: {
+        error: { code: "thread-has-subthreads", message: "Has subthreads." },
+      },
+    });
+    await step(() => button(confirm, "Delete thread").click());
+    await settle();
+    expect(confirm.querySelector('[role="alert"]')?.textContent).toBe(
+      "Subthreads share the husk of this thread. Delete the subthreads first, then delete this thread.",
+    );
+    expect(location.pathname).toBe("/threads/thread-1");
+  });
+
+  test("the delete of a subthread says that the shared husk is kept", async () => {
+    const { page } = await openThread(sub);
+    await step(() => button(page, "Delete thread").click());
+    expect(page.querySelector('[role="dialog"]')?.textContent).toContain(
+      "A running turn stops. The subthread's worktree is removed. The husk that it shares is kept.",
+    );
   });
 });
 

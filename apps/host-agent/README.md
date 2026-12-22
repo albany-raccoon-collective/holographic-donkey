@@ -95,6 +95,7 @@ With no value, the host agent limits no awake husks, as before #408.
 - A `build-template` job waits until no more husks are awake than the count, and while it waits or runs, no husk takes its room.
 - A `stop` of a paused husk resumes it for the backup without a slot, because the stop frees the room again soon after.
 - After a `pause`, `stop`, `delete`, or build, the host agent sends `capacity` also if the numbers did not change, because Incus counts a paused husk's memory, and the report starts the turns that wait for room.
+- While registered, the host agent also reads the capacity every 60 s and sends it if it changed, so a change of the project limits starts the waiting turns with no husk event (#593).
 
 ## Terminal
 
@@ -184,7 +185,7 @@ If a build made the template from another base VM than the current one, such as 
 | `driver.ts` | The driver interface, and the local process and PTY wrappers that the Incus driver uses |
 | `connection.ts` | The WebSocket transport, and reconnecting with backoff |
 | `job-store.ts` | Job IDs and results on disk, kept 24 hours after `job.ack` |
-| `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, the template methods, and API calls with `?project=`. Every name it passes to `incus` is a checked instance name after `--`. Capacity is the project's limits less its usage; with no project disk limit, disk is the real size and free space of the default profile's root pool. |
+| `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, the template methods, and API calls with `?project=`. Every name it passes to `incus` is a checked instance name after `--`. Capacity is the project's limits less its usage; with no project disk limit, disk is the real size and free space of the default profile's root pool. With no project CPU limit, all host cores are free, because CPU is a share of time (#565). |
 | `template.ts` | Builds a project's template from a `build-template` job, and names templates |
 | `lifecycle.ts` | The backup file of a stop, the restore of a spawn with `restoreFrom`, and `.agents/resume` |
 | `husk-files.ts` | Installs the scripts from `husk/` and the managed `CLAUDE.md` in each new husk, turns on linger for `husk`, clones the repo with a throwaway token, and writes the husk's env file |

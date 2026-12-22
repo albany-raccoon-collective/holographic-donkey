@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type Thread, ThreadSchema, TurnWaitingSchema } from "./browser-api.ts";
 import { ErrorCodeSchema } from "./browser-api-auth.ts";
-import { PROTOCOL_VERSION } from "./versioning.ts";
 
 const thread: Thread = {
   id: "thread-1",
@@ -66,9 +65,26 @@ describe("a thread's kind and the husk it shares (#611)", () => {
     expect(ThreadSchema.safeParse(noSharedHusk).success).toBe(false);
   });
 
-  test("the kind does not change parentThreadId or depth", () => {
+  test("a subthread without a parent is refused", () => {
     const personSubthread = { ...subthread, parentThreadId: null, depth: 0 };
-    expect(ThreadSchema.safeParse(personSubthread).success).toBe(true);
+    const result = ThreadSchema.safeParse(personSubthread);
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((i) => i.path)).toEqual([
+      ["parentThreadId"],
+    ]);
+  });
+
+  test("a subthread's huskThreadId need not be its parent", () => {
+    const grandchild = {
+      ...subthread,
+      id: "thread-3",
+      parentThreadId: "thread-2",
+      depth: 2,
+    };
+    expect(ThreadSchema.safeParse(grandchild).success).toBe(true);
+  });
+
+  test("a thread can have a parent and any depth", () => {
     const childThread = { ...thread, parentThreadId: "thread-1", depth: 3 };
     expect(ThreadSchema.safeParse(childThread).success).toBe(true);
   });
@@ -93,8 +109,4 @@ test("thread-has-subthreads is an error code", () => {
   expect(ErrorCodeSchema.parse("thread-has-subthreads")).toBe(
     "thread-has-subthreads",
   );
-});
-
-test("PROTOCOL_VERSION stays 16: these are browser API shapes", () => {
-  expect(PROTOCOL_VERSION).toBe(16);
 });

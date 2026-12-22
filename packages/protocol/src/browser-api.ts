@@ -134,8 +134,8 @@ export const ThreadKindSchema = z.enum(["thread", "subthread"]);
 export type ThreadKind = z.infer<typeof ThreadKindSchema>;
 
 /**
- * The API's `Thread`. A `subthread` has a `huskThreadId`, and a `thread` has
- * none.
+ * The API's `Thread`. A `subthread` has a `huskThreadId` and a
+ * `parentThreadId`, and a `thread` has no `huskThreadId`.
  */
 export const ThreadSchema = z
   .strictObject({
@@ -151,7 +151,7 @@ export const ThreadSchema = z
     parentThreadId: IdSchema.nullable(),
     /** The distance to the farthest ancestor (#371): 0 for a thread that a person started. No cap. */
     depth: z.int().min(0),
-    /** `thread`, or `subthread` (#611). The kind does not change `parentThreadId` or `depth`. */
+    /** `thread`, or `subthread` (#611). `parentThreadId` and `depth` keep their meaning for both kinds, but a subthread always has a parent. */
     kind: ThreadKindSchema,
     /**
      * For a subthread, the thread that owns the husk that the subthread shares
@@ -190,6 +190,13 @@ export const ThreadSchema = z
     {
       message: "A subthread has a huskThreadId, and a thread has none",
       path: ["huskThreadId"],
+    },
+  )
+  .refine(
+    (thread) => thread.kind !== "subthread" || thread.parentThreadId !== null,
+    {
+      message: "A subthread has a parentThreadId",
+      path: ["parentThreadId"],
     },
   );
 export type Thread = z.infer<typeof ThreadSchema>;

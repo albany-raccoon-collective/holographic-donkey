@@ -1179,6 +1179,8 @@ export function createFakeApi({
     archivedAt: t.archivedAt ?? null,
     parentThreadId: t.parentThreadId ?? null,
     depth: depthOf(t),
+    kind: "thread",
+    huskThreadId: null,
     restoreFailed: t.restoreFailed ?? null,
     notices: (t.notices ?? [])
       .slice(-50)

@@ -344,9 +344,12 @@ try {
   ];
 
   check(
-    "runner.hello gets runner.accepts with effort",
+    "runner.hello gets runner.accepts with effort and turnIdEnv",
     JSON.stringify(accepts) ===
-      JSON.stringify({ type: "runner.accepts", turnStartFields: ["effort"] }),
+      JSON.stringify({
+        type: "runner.accepts",
+        turnStartFields: ["effort", "turnIdEnv"],
+      }),
     accepts,
   );
   // Without --effort, Claude Code 2.1.337 sends its default, medium (#225).

@@ -17,6 +17,8 @@ const thread: Thread = {
   creatorUserId: user.id,
   parentThreadId: null,
   depth: 2,
+  kind: "thread",
+  huskThreadId: null,
   members: [user],
   husk: {
     state: "running",

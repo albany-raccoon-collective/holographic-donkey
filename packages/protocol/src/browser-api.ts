@@ -61,8 +61,11 @@ export const TurnStatusSchema = z.enum([
 ]);
 export type TurnStatus = z.infer<typeof TurnStatusSchema>;
 
-/** Why a queued turn has not started. */
-export const TurnWaitingSchema = z.enum(["cap", "room", "template"]);
+/**
+ * Why a queued turn has not started. `husk`: another turn runs in the same
+ * husk, as when a subthread shares its husk (#611).
+ */
+export const TurnWaitingSchema = z.enum(["cap", "room", "template", "husk"]);
 export type TurnWaiting = z.infer<typeof TurnWaitingSchema>;
 
 /** The API's `Turn`. */
@@ -123,46 +126,72 @@ export const ThreadNoticeSchema = z.strictObject({
 });
 export type ThreadNotice = z.infer<typeof ThreadNoticeSchema>;
 
-/** The API's `Thread`. */
-export const ThreadSchema = z.strictObject({
-  id: IdSchema,
-  projectId: IdSchema,
-  repo: z.string(),
-  title: z.string(),
-  creatorUserId: IdSchema,
-  /**
-   * The thread whose agent started this thread in a husk call (#370), or null
-   * for a thread that a person started. The reader can be outside it.
-   */
-  parentThreadId: IdSchema.nullable(),
-  /** The distance to the farthest ancestor (#371): 0 for a thread that a person started. No cap. */
-  depth: z.int().min(0),
-  members: z.array(UserSchema),
-  husk: HuskViewSchema.nullable(),
-  /** The running turn. */
-  activeTurnId: IdSchema.nullable(),
-  /** True if a turn is queued (#460). */
-  turnQueued: z.boolean(),
-  /** When a member archived the thread, or null (#460). */
-  archivedAt: TimestampSchema.nullable(),
-  /**
-   * Set while a failed restore blocks the thread (#132). `message` is the
-   * host's error, at most 500 characters. Start fresh clears it.
-   */
-  restoreFailed: z
-    .strictObject({ message: z.string(), at: TimestampSchema })
-    .nullable(),
-  /** The last 50 lines the server posted in the thread, oldest first. */
-  notices: z.array(ThreadNoticeSchema),
-  /**
-   * Only in `GET /api/threads` and `list_threads`, for the user who asks: no
-   * turn is queued or running, and the newest turn ended after the user last
-   * opened the thread.
-   */
-  yourTurn: z.boolean().optional(),
-  createdAt: TimestampSchema,
-  updatedAt: TimestampSchema,
-});
+/**
+ * A thread's kind (#611). A `thread` has its own husk. A `subthread` has no
+ * husk of its own: it shares the husk of `huskThreadId`.
+ */
+export const ThreadKindSchema = z.enum(["thread", "subthread"]);
+export type ThreadKind = z.infer<typeof ThreadKindSchema>;
+
+/**
+ * The API's `Thread`. A `subthread` has a `huskThreadId`, and a `thread` has
+ * none.
+ */
+export const ThreadSchema = z
+  .strictObject({
+    id: IdSchema,
+    projectId: IdSchema,
+    repo: z.string(),
+    title: z.string(),
+    creatorUserId: IdSchema,
+    /**
+     * The thread whose agent started this thread in a husk call (#370), or null
+     * for a thread that a person started. The reader can be outside it.
+     */
+    parentThreadId: IdSchema.nullable(),
+    /** The distance to the farthest ancestor (#371): 0 for a thread that a person started. No cap. */
+    depth: z.int().min(0),
+    /** `thread`, or `subthread` (#611). The kind does not change `parentThreadId` or `depth`. */
+    kind: ThreadKindSchema,
+    /**
+     * For a subthread, the thread that owns the husk that the subthread shares
+     * (#611). Null for a thread.
+     */
+    huskThreadId: IdSchema.nullable(),
+    members: z.array(UserSchema),
+    husk: HuskViewSchema.nullable(),
+    /** The running turn. */
+    activeTurnId: IdSchema.nullable(),
+    /** True if a turn is queued (#460). */
+    turnQueued: z.boolean(),
+    /** When a member archived the thread, or null (#460). */
+    archivedAt: TimestampSchema.nullable(),
+    /**
+     * Set while a failed restore blocks the thread (#132). `message` is the
+     * host's error, at most 500 characters. Start fresh clears it.
+     */
+    restoreFailed: z
+      .strictObject({ message: z.string(), at: TimestampSchema })
+      .nullable(),
+    /** The last 50 lines the server posted in the thread, oldest first. */
+    notices: z.array(ThreadNoticeSchema),
+    /**
+     * Only in `GET /api/threads` and `list_threads`, for the user who asks: no
+     * turn is queued or running, and the newest turn ended after the user last
+     * opened the thread.
+     */
+    yourTurn: z.boolean().optional(),
+    createdAt: TimestampSchema,
+    updatedAt: TimestampSchema,
+  })
+  .refine(
+    (thread) =>
+      (thread.kind === "subthread") === (thread.huskThreadId !== null),
+    {
+      message: "A subthread has a huskThreadId, and a thread has none",
+      path: ["huskThreadId"],
+    },
+  );
 export type Thread = z.infer<typeof ThreadSchema>;
 
 /**

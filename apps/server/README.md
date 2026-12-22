@@ -56,6 +56,7 @@ The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the sa
 It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the husk's running turn, with scope `send`.
 The hub answers `husk.mcp` outside its frame queue, so a slow tool does not hold the host's other frames.
 A call runs only when its `turnId` is the husk's running turn (#592, #371).
+The server keeps the answer of each `husk.mcp` in memory by host ID and `requestId` for 5 minutes after the call ends, so a frame that the host agent sends again after a reconnect gets the first answer and does not run or count again (#629).
 `agent-limits.ts` has the husk call limits (#371): the start and send limits run in the transaction that inserts the message, under the sender's row lock, and the call rates count in memory.
 
 To add the endpoint to Claude Code, follow [Use from Claude Code](#use-from-claude-code).

@@ -329,6 +329,7 @@ export function createApp(deps: AppDeps): App {
       () => config.agentLimits,
       () => now().getTime(),
     ),
+    now: () => now().getTime(),
   });
 
   const router = new Router();

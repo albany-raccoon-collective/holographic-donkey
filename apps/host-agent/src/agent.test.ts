@@ -13,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -4060,6 +4061,54 @@ test("terminal output over the credit window arrives in order and complete, and 
   expect(wire.invalid).toEqual([]);
 });
 
+/** `env` without `HD_TURN_ID`, so a test runs a helper as the terminal does. */
+function withoutTurnId(env: NodeJS.ProcessEnv): Record<string, string> {
+  const copy: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (name !== "HD_TURN_ID" && value !== undefined) copy[name] = value;
+  }
+  return copy;
+}
+
+/**
+ * Sends one raw HTTP/1.0 POST over a Unix socket, so a test can send a header
+ * two times, which `fetch` joins into one. Resolves with the status and the
+ * parsed body. HTTP/1.0 keeps the answer from being chunked.
+ */
+function rawPost(
+  socket: string,
+  path: string,
+  headers: [string, string][],
+  body: string,
+): Promise<{
+  status: number;
+  body: { ok: boolean; error?: { message: string } };
+}> {
+  return new Promise((resolve, reject) => {
+    const conn = createConnection({ path: socket });
+    const chunks: Buffer[] = [];
+    conn.on("data", (chunk: Buffer) => chunks.push(chunk));
+    conn.on("error", reject);
+    conn.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      const status = Number(text.split(" ")[1]);
+      resolve({
+        status,
+        body: JSON.parse(text.slice(text.indexOf("\r\n\r\n") + 4)),
+      });
+    });
+    const head = [
+      `POST ${path} HTTP/1.0`,
+      "host: relay",
+      "connection: close",
+      "content-type: application/json",
+      `content-length: ${Buffer.byteLength(body)}`,
+      ...headers.map(([name, value]) => `${name}: ${value}`),
+    ];
+    conn.write(`${head.join("\r\n")}\r\n\r\n${body}`);
+  });
+}
+
 test("the git credential helper gets a read token for the project's repo and is refused for another", async () => {
   const dir = mkdtempSync(join(tmpdir(), "relay-"));
   tempDirs.push(dir);
@@ -4093,7 +4142,7 @@ test("the git credential helper gets a read token for the project's repo and is 
         ),
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env, HD_RELAY_SOCKET: socket },
+        env: { ...withoutTurnId(process.env), HD_RELAY_SOCKET: socket },
       },
     );
     const [stdout, stderr, code] = await Promise.all([
@@ -4129,6 +4178,127 @@ test("the git credential helper gets a read token for the project's repo and is 
   expect(offline.code).toBe(1);
   expect(offline.stderr).toContain("not connected");
   expect(Date.now() - started).toBeLessThan(5000);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("POST /token sends the turn of the x-hd-turn-id header in token.request, the git helper sends HD_TURN_ID, and two headers or a bad value get 400 and reach nothing (#618)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-turn-"));
+  tempDirs.push(dir);
+  const socket = join(dir, "relay.sock");
+  const driver = new FakeDriver({
+    open: (huskId, command) =>
+      command.includes(HUSK_FILES.relayBridge)
+        ? spawnProcess(["node", join(HUSK_DIR, "relay-bridge.mjs"), socket])
+        : new FakeProcess(huskId, command),
+  });
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  const { wire } = await setup({ driver, cp });
+  await cp.sendJob("chocolate", spawn);
+  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
+    await Bun.sleep(20);
+  }
+  const askGit = async (env: Record<string, string>) => {
+    const child = Bun.spawn(
+      ["node", join(HUSK_DIR, "git-credential-holographic-donkey.mjs"), "get"],
+      {
+        stdin: new TextEncoder().encode(
+          `protocol=https\nhost=github.com\npath=${project.repo}.git\n\n`,
+        ),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...withoutTurnId(process.env),
+          HD_RELAY_SOCKET: socket,
+          ...env,
+        },
+      },
+    );
+    const [stdout, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      child.exited,
+    ]);
+    return { stdout, code };
+  };
+
+  // With HD_TURN_ID, the helper names the turn, and the host agent sends it
+  // with the husk's ID.
+  const named = await askGit({ HD_TURN_ID: "turn-7" });
+  expect(named.code).toBe(0);
+  expect(named.stdout).toContain("password=ghs_for_husk-1\n");
+  expect(asked.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    request: {
+      kind: "github",
+      repo: project.repo,
+      permission: "read",
+      turnId: "turn-7",
+    },
+  });
+  // Without it, as in the terminal, the request names no turn.
+  expect((await askGit({})).code).toBe(0);
+  expect(asked.at(-1)?.request).toEqual({
+    kind: "github",
+    repo: project.repo,
+    permission: "read",
+  });
+
+  // A `turn` request with the header.
+  const turn = await rawPost(
+    socket,
+    "/token",
+    [["x-hd-turn-id", "turn-8"]],
+    '{"kind":"turn"}',
+  );
+  expect(turn.status).toBe(200);
+  expect(asked.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    request: { kind: "turn", turnId: "turn-8" },
+  });
+  const count = asked.length;
+
+  // The husk cannot set huskId or turnId in the body.
+  for (const body of [
+    '{"kind":"turn","huskId":"husk-2"}',
+    '{"kind":"turn","turnId":"turn-9"}',
+  ]) {
+    const refused = await rawPost(socket, "/token", [], body);
+    expect([body, refused.status]).toEqual([body, 400]);
+  }
+  // Two headers, or a value that is not an Id, get 400.
+  for (const headers of [
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["x-hd-turn-id", "turn-2"],
+    ],
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["X-HD-Turn-Id", "turn-1"],
+    ],
+    [["x-hd-turn-id", ""]],
+    [["x-hd-turn-id", "x".repeat(300)]],
+  ] as [string, string][][]) {
+    const refused = await rawPost(socket, "/token", headers, '{"kind":"turn"}');
+    expect([headers, refused.status]).toEqual([headers, 400]);
+    expect(refused.body.ok).toBe(false);
+  }
+  const twice = await rawPost(
+    socket,
+    "/token",
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["x-hd-turn-id", "turn-2"],
+    ],
+    '{"kind":"turn"}',
+  );
+  expect(twice.body.error?.message).toContain("more than once");
+  // None of them reached the control plane.
+  expect(asked).toHaveLength(count);
   expect(wire.invalid).toEqual([]);
 });
 
@@ -4557,12 +4727,16 @@ async function mcpSetup(
     };
     return { status: res.status, body: json };
   };
-  const hdMcp = async (args: string[], stdin = "") => {
+  const hdMcp = async (
+    args: string[],
+    stdin = "",
+    env: Record<string, string> = {},
+  ) => {
     const child = Bun.spawn(["node", join(HUSK_DIR, "hd-mcp.mjs"), ...args], {
       stdin: new TextEncoder().encode(stdin),
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, HD_RELAY_SOCKET: socket },
+      env: { ...withoutTurnId(process.env), HD_RELAY_SOCKET: socket, ...env },
     });
     const [stdout, stderr, code] = await Promise.all([
       new Response(child.stdout).text(),
@@ -4796,6 +4970,58 @@ test("a POST /mcp call gets 503 unavailable after the timeout, and a late answer
   const next = await post('{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
   expect(next.status).toBe(200);
   expect(next.body.answer?.id).toBe(2);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("POST /mcp with the x-hd-turn-id header sends that turn with turnIdFrom husk, also when the host agent knows another turn or none, hd-mcp sends HD_TURN_ID, and two headers or a bad value get 400 and reach nothing (#618)", async () => {
+  const { cp, wire, socket, toRunner, hdMcp } = await mcpSetup();
+  const call = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  const sent = () =>
+    cp.mcpRequests.map((r) => [r.huskId, r.turnId, r.turnIdFrom]);
+
+  // No turn runs that the host agent knows, but the husk names one; the
+  // control plane checks it.
+  const named = await hdMcp([], `${call}\n`, { HD_TURN_ID: "turn-5" });
+  expect(named.code).toBe(0);
+  expect(JSON.parse(named.stdout).result).toEqual({
+    tools: [{ name: "get_thread" }],
+  });
+  expect(sent()).toEqual([["husk-1", "turn-5", "husk"]]);
+
+  // With a running turn, the header still wins, and no header gives the
+  // host agent's turn as before.
+  await toRunner(turnStart("turn-1"));
+  expect(
+    (await hdMcp(["call", "get_thread"], "", { HD_TURN_ID: "turn-6" })).code,
+  ).toBe(0);
+  expect((await hdMcp(["call", "get_thread"])).code).toBe(0);
+  expect(sent().slice(1)).toEqual([
+    ["husk-1", "turn-6", "husk"],
+    ["husk-1", "turn-1", "host"],
+  ]);
+  // The husk cannot set huskId in the body.
+  const withHusk = await rawPost(
+    socket,
+    "/mcp",
+    [["x-hd-turn-id", "turn-6"]],
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","huskId":"husk-2"}',
+  );
+  expect(withHusk.status).toBe(400);
+
+  // Two headers, or a value that is not an Id, get 400.
+  for (const headers of [
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["x-hd-turn-id", "turn-2"],
+    ],
+    [["x-hd-turn-id", ""]],
+    [["x-hd-turn-id", "x".repeat(300)]],
+  ] as [string, string][][]) {
+    const refused = await rawPost(socket, "/mcp", headers, call);
+    expect([headers, refused.status]).toEqual([headers, 400]);
+    expect(refused.body.ok).toBe(false);
+  }
+  expect(cp.mcpRequests).toHaveLength(3);
   expect(wire.invalid).toEqual([]);
 });
 

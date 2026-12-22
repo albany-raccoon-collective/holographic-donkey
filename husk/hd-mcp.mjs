@@ -16,12 +16,16 @@
 //
 // `--server` accepts only `hd` for now; #493 adds the integration names
 // (#491 I1 A1). Another name, or a bad command, exits with code 2.
-// HD_RELAY_SOCKET overrides the relay socket.
+// HD_RELAY_SOCKET overrides the relay socket. When HD_TURN_ID is set, each
+// call names that turn in the header x-hd-turn-id (#618), and the host agent
+// sends it on in place of the turn that it knows. Without it, as in the shared
+// terminal, a call names no turn.
 import { request } from "node:http";
 import { createInterface } from "node:readline";
 
 const SOCKET =
   process.env.HD_RELAY_SOCKET ?? "/run/holographic-donkey/relay.sock";
+const TURN_ID = process.env.HD_TURN_ID;
 const SERVERS = ["hd"];
 const USAGE = "usage: hd-mcp [--server hd] [call <tool> [<json arguments>]]";
 // A JSON-RPC server error, for a message that the relay did not answer.
@@ -47,6 +51,8 @@ function post(text) {
         headers: {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(text),
+          // RELAY_TURN_ID_HEADER in packages/protocol/src/husk.ts.
+          ...(TURN_ID ? { "x-hd-turn-id": TURN_ID } : {}),
         },
       },
       (res) => {

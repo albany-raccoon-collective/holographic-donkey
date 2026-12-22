@@ -278,6 +278,15 @@ export const TurnStartSchema = z.strictObject({
    * control plane could not make one; the turn then runs without `gh`.
    */
   ghToken: z.string().min(1).nullable(),
+  /**
+   * Asks the runner to set `HD_TURN_ID` to `turnId` in Claude Code's
+   * environment for this turn (#616, #619), so that the helpers in the husk
+   * can name their turn in the relay header `x-hd-turn-id`. Absent means the
+   * runner does not set it. The control plane sends it to every runner that
+   * accepts it, and runs a second turn at the same time in a husk only when
+   * that husk's runner accepts it (#617).
+   */
+  turnIdEnv: z.literal(true).optional(),
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
 
@@ -288,7 +297,7 @@ export type TurnStart = z.infer<typeof TurnStartSchema>;
  * runner that listed it in `runner.accepts`. Add each new optional
  * `turn.start` field here.
  */
-export const TURN_START_OPTIONAL_FIELDS = ["effort"] as const;
+export const TURN_START_OPTIONAL_FIELDS = ["effort", "turnIdEnv"] as const;
 export type TurnStartOptionalField =
   (typeof TURN_START_OPTIONAL_FIELDS)[number];
 

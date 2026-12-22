@@ -1,10 +1,12 @@
-import type { z } from "zod";
+import { z } from "zod";
 import {
   HuskMcpResultSchema,
   HuskMcpSchema,
-  TokenRequestSchema,
+  RelayGithubTokenBodySchema,
+  RelayTurnTokenBodySchema,
   TokenResponseSchema,
 } from "./host-protocol.ts";
+import { IdSchema } from "./projects.ts";
 
 // The interfaces inside a husk between the host track and the agent track,
 // as #25 proposed them
@@ -71,11 +73,15 @@ export const HUSK_REPO_PATH = "/workspace/repo";
 export const RELAY_TOKEN_ENDPOINT = { method: "POST", path: "/token" } as const;
 
 /**
- * The body of `POST /token`: the `request` of `token.request`. The husk never
- * sends `huskId`; the host agent adds it, so a husk cannot ask for another
- * husk's tokens.
+ * The body of `POST /token`: the `request` of `token.request` without
+ * `turnId`. The husk never sends `huskId`; the host agent adds it, so a husk
+ * cannot ask for another husk's tokens. The husk names its turn only in the
+ * header `RELAY_TURN_ID_HEADER`, and the schema refuses `turnId` in the body.
  */
-export const RelayTokenRequestSchema = TokenRequestSchema.shape.request;
+export const RelayTokenRequestSchema = z.discriminatedUnion("kind", [
+  RelayTurnTokenBodySchema,
+  RelayGithubTokenBodySchema,
+]);
 export type RelayTokenRequest = z.infer<typeof RelayTokenRequestSchema>;
 
 /**
@@ -85,7 +91,52 @@ export type RelayTokenRequest = z.infer<typeof RelayTokenRequestSchema>;
 export const RelayTokenResponseSchema = TokenResponseSchema.shape.response;
 export type RelayTokenResponse = z.infer<typeof RelayTokenResponseSchema>;
 
-/** The status of a `POST /token` or `POST /mcp` response whose body is not a valid request. */
+/**
+ * The request header in which a husk names the turn of a `POST /token` or
+ * `POST /mcp` call (#616), such as `x-hd-turn-id: turn-1`. It is optional, and
+ * an older husk does not send it. A request may have it at most once, and its
+ * value must be an `Id`. The host agent copies the value into `turnId` of
+ * `token.request` or `husk.mcp`, and sends `turnIdFrom: "husk"` in
+ * `husk.mcp`. The control plane checks that the named turn runs in that husk.
+ * Read it with `parseRelayTurnIdHeader`.
+ */
+export const RELAY_TURN_ID_HEADER = "x-hd-turn-id";
+
+export type RelayTurnIdHeader =
+  | { ok: true; turnId: string | null }
+  | { ok: false; message: string };
+
+/**
+ * Reads `RELAY_TURN_ID_HEADER` from every value of the header that the request
+ * had, each one separate, such as Node's `req.headersDistinct["x-hd-turn-id"]`
+ * (`undefined` or `[]` when the request had none). Do not pass values that an
+ * HTTP library joined with commas, because an `Id` can hold a comma. A request
+ * with the header two or more times, or with a value that is not an `Id`, is
+ * not valid, and the relay answers it with `RELAY_BAD_REQUEST_STATUS`.
+ */
+export function parseRelayTurnIdHeader(
+  values: readonly string[] | undefined,
+): RelayTurnIdHeader {
+  if (values === undefined || values.length === 0) {
+    return { ok: true, turnId: null };
+  }
+  if (values.length > 1) {
+    return {
+      ok: false,
+      message: `The request has the ${RELAY_TURN_ID_HEADER} header more than once.`,
+    };
+  }
+  const checked = IdSchema.safeParse(values[0]);
+  if (!checked.success) {
+    return {
+      ok: false,
+      message: `The ${RELAY_TURN_ID_HEADER} header is not a valid ID.`,
+    };
+  }
+  return { ok: true, turnId: checked.data };
+}
+
+/** The status of a `POST /token` or `POST /mcp` response whose body or `RELAY_TURN_ID_HEADER` is not valid. */
 export const RELAY_BAD_REQUEST_STATUS = 400;
 
 /**
@@ -110,10 +161,11 @@ export const RELAY_MCP_ENDPOINT = { method: "POST", path: "/mcp" } as const;
 
 /**
  * The body of `POST /mcp`: one JSON-RPC request or notification, the
- * `message` of `husk.mcp`. A batch is not accepted. The husk never sends
- * `huskId` or `turnId`, and the schema refuses both; the host agent adds them
- * to `husk.mcp`, so a husk cannot act as another husk or as the sender of
- * another turn (#592).
+ * `message` of `husk.mcp`. A batch is not accepted. The body has no `huskId`
+ * or `turnId`, and the schema refuses both. The host agent adds `huskId` to
+ * `husk.mcp`, so a husk cannot act as another husk. The husk names its turn
+ * only in the header `RELAY_TURN_ID_HEADER` (#616); else the host agent adds
+ * the turn it knows (#592).
  */
 export const RelayMcpRequestSchema = HuskMcpSchema.shape.message;
 export type RelayMcpRequest = z.infer<typeof RelayMcpRequestSchema>;

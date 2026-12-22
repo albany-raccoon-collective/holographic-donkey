@@ -10,7 +10,7 @@ import {
 } from "./agent-events.ts";
 import { FakeAgentRunner, FakeControlPlane, FakeHostAgent } from "./fakes.ts";
 import { servicesReportExamples } from "./fixtures.ts";
-import type { Job } from "./host-protocol.ts";
+import type { Job, TokenRequest } from "./host-protocol.ts";
 import { STREAM_INITIAL_WINDOW } from "./host-protocol.ts";
 import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
 import {
@@ -866,6 +866,34 @@ test("by default the control plane answers env requests with no entries", async 
   });
 });
 
+test("the fake host agent sends token requests with the turnId a test names, and none without it (#616)", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const seen: TokenRequest["request"][] = [];
+  const cp = new FakeControlPlane({
+    tokens: ({ request }) => {
+      seen.push(request);
+      return { ok: false, error: { code: "no-active-turn", message: "none" } };
+    },
+  });
+  await connect(host, cp);
+  const github = {
+    repo: "ceceradio/holographic-donkey",
+    permission: "read" as const,
+  };
+  await host.requestTurnToken("husk-1");
+  await host.requestTurnToken("husk-1", "turn-1");
+  await host.requestGithubToken("husk-1", github);
+  await host.requestGithubToken("husk-1", github, "turn-2");
+  expect(seen).toEqual([
+    { kind: "turn" },
+    { kind: "turn", turnId: "turn-1" },
+    { kind: "github", ...github },
+    { kind: "github", ...github, turnId: "turn-2" },
+  ]);
+  expect("turnId" in (seen[0] as object)).toBe(false);
+  expect("turnId" in (seen[2] as object)).toBe(false);
+});
+
 test("a host agent with the protocol version before this one is rejected", async () => {
   const host = new FakeHostAgent({
     hostId: "chocolate",
@@ -874,7 +902,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(16);
+  expect(PROTOCOL_VERSION).toBe(17);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {
@@ -1208,7 +1236,7 @@ describe("turns over an agent-events channel", () => {
     ]);
     expect(events.received[0]).toEqual({
       type: "runner.accepts",
-      turnStartFields: ["effort"],
+      turnStartFields: ["effort", "turnIdEnv"],
     });
     expect(runner.efforts.get("turn-1")).toBe("high");
     expect(runner.refusedStarts).toEqual([]);

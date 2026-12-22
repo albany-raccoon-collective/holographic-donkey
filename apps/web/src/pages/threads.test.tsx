@@ -18,7 +18,7 @@ import {
   step,
   typeInto,
 } from "../test-dom.tsx";
-import { ThreadView } from "./threads.tsx";
+import { NewThreadPage, ThreadView } from "./threads.tsx";
 
 setupDom();
 
@@ -1990,5 +1990,25 @@ describe("failed restore", () => {
           : (el.getAttribute("data-turn-id") ?? ""),
     );
     expect(order).toEqual(["t-old", "between", "t-new", "last"]);
+  });
+});
+
+describe("input limits (#625)", () => {
+  test("the new thread title stops at the server's 200 characters", async () => {
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: { projects: [{ id: "proj-1", repo: "owner/repo" }] },
+    });
+    const page = await render(<NewThreadPage />);
+    await settle();
+    const input = page.querySelector<HTMLInputElement>(
+      'input[aria-label="Title"]',
+    );
+    expect(input?.maxLength).toBe(200);
+  });
+
+  test("the message box stops at the server's 100,000 characters", async () => {
+    const { page } = await openThread();
+    expect(page.querySelector("textarea")?.maxLength).toBe(100_000);
   });
 });

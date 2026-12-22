@@ -18,6 +18,7 @@ import {
   type Thread,
   type User,
 } from "../api.ts";
+import { MESSAGE_TEXT_MAX, THREAD_TITLE_MAX } from "../limits.ts";
 import { Link, navigate } from "../router.tsx";
 import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
@@ -145,6 +146,7 @@ export function NewThreadPage() {
               className="grow"
               aria-label="Title"
               placeholder="Title (optional)"
+              maxLength={THREAD_TITLE_MAX}
               value={title}
               onChange={(event) => setTitle(event.target.value)}
             />
@@ -598,9 +600,6 @@ export function ThreadView({
   );
 }
 
-/** The longest title the server takes. */
-const TITLE_MAX = 200;
-
 /**
  * The thread's title. The creator can rename it (#473): Rename swaps the
  * heading for an input, Enter or Save sends it, and Escape or Cancel ends the
@@ -665,7 +664,7 @@ function ThreadTitle({
           ref={input}
           className="grow"
           aria-label="Thread title"
-          maxLength={TITLE_MAX}
+          maxLength={THREAD_TITLE_MAX}
           value={draft}
           disabled={action.busy}
           onChange={(event) => setDraft(event.target.value)}
@@ -962,6 +961,7 @@ function ReplyBox({
             : "Message the agent"
         }
         rows={3}
+        maxLength={MESSAGE_TEXT_MAX}
         value={text}
         onChange={(event) => {
           setText(event.target.value);

@@ -7,6 +7,11 @@ import {
   type Session,
   totpErrorText,
 } from "../api.ts";
+import {
+  PASSWORD_MAX,
+  PASSWORD_MIN,
+  passwordLengthProblem,
+} from "../limits.ts";
 import { navigate } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 import {
@@ -274,6 +279,11 @@ export function InvitePage({
       action.setError("The two passwords are different.");
       return;
     }
+    const lengthProblem = passwordLengthProblem(form.password);
+    if (lengthProblem) {
+      action.setError(lengthProblem);
+      return;
+    }
     action.run(async () => {
       const result = await api.post<AuthResult>(
         `/api/invites/${encodeURIComponent(token)}/accept`,
@@ -321,13 +331,14 @@ export function InvitePage({
             onChange={(event) => set("displayName")(event.target.value)}
           />
         </Field>
-        <Field label="Password" hint="12 to 128 characters. Any characters.">
+        <Field
+          label="Password"
+          hint={`${PASSWORD_MIN} to ${PASSWORD_MAX} characters. Any characters.`}
+        >
           <input
             type="password"
             autoComplete="new-password"
             required
-            minLength={12}
-            maxLength={128}
             value={form.password}
             onChange={(event) => set("password")(event.target.value)}
           />

@@ -10,6 +10,11 @@ import {
   type Usage,
 } from "../api.ts";
 import {
+  PASSWORD_MAX,
+  PASSWORD_MIN,
+  passwordLengthProblem,
+} from "../limits.ts";
+import {
   EffortSelect,
   ErrorText,
   Field,
@@ -536,6 +541,11 @@ function PasswordPanel() {
       action.setError("The two new passwords are different.");
       return;
     }
+    const lengthProblem = passwordLengthProblem(form.next);
+    if (lengthProblem) {
+      action.setError(lengthProblem);
+      return;
+    }
     action.run(async () => {
       await api.put("/api/me/password", {
         currentPassword: form.current,
@@ -560,13 +570,14 @@ function PasswordPanel() {
             }
           />
         </Field>
-        <Field label="New password" hint="12 to 128 characters.">
+        <Field
+          label="New password"
+          hint={`${PASSWORD_MIN} to ${PASSWORD_MAX} characters.`}
+        >
           <input
             type="password"
             autoComplete="new-password"
             required
-            minLength={12}
-            maxLength={128}
             value={form.next}
             onChange={(event) => setForm({ ...form, next: event.target.value })}
           />

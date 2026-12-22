@@ -1286,14 +1286,23 @@ export function createFakeApi({
   }
 
   function passwordProblem(password: string | null): Response | null {
-    const length = password === null ? 0 : [...password].length;
-    if (password === null || length < 12 || length > 128) {
-      return fail(400, "invalid-request", "password: 12 to 128 characters", {
-        issues: [{ path: ["password"], message: "12 to 128 characters" }],
-      });
+    if (password === null) {
+      return fail(400, "invalid-request", "password: Required");
+    }
+    // Like the server: code points after NFC, and the server's messages.
+    const length = [...password.normalize("NFC")].length;
+    if (length < 12) {
+      return fail(400, "weak-password", "Use at least 12 characters.");
+    }
+    if (length > 128) {
+      return fail(400, "weak-password", "Use at most 128 characters.");
     }
     if (COMMON_PASSWORDS.has(password.toLowerCase())) {
-      return fail(400, "weak-password", "This password is too common.");
+      return fail(
+        400,
+        "weak-password",
+        "This password is too common. Choose another one.",
+      );
     }
     return null;
   }

@@ -671,6 +671,65 @@ describe("fake API subthreads (#615)", () => {
     });
     await api.post(`/api/threads/thread-13/turns/${subTurn.id}/cancel`, {});
   });
+
+  test("an archive of the owner keeps the husk running while a subthread's turn runs", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const huskOf = async (id: string) =>
+      (await api.get<{ thread: Listed }>(`/api/threads/${id}`)).thread.husk
+        ?.state;
+    // An archive of a subthread only hides it, also when the husk is idle.
+    await api.post("/api/threads/thread-13/archive", {});
+    expect(await huskOf("thread-1")).toBe("running");
+    const subTurn = (await send(api, "thread-13")).turn;
+    await until(
+      async () =>
+        (await turnOf(api, "thread-13", subTurn.id))?.status === "running",
+    );
+    await api.post("/api/threads/thread-1/archive", {});
+    expect(await huskOf("thread-1")).toBe("running");
+    await api.post(`/api/threads/thread-13/turns/${subTurn.id}/cancel`, {});
+    await until(
+      async () =>
+        (await turnOf(api, "thread-13", subTurn.id))?.status === "cancelled",
+    );
+    // With no turn on any thread of the husk, an archive pauses it.
+    await api.post("/api/threads/thread-1/archive", {});
+    expect(await huskOf("thread-1")).toBe("paused");
+    expect(await huskOf("thread-13")).toBe("paused");
+  });
+
+  test("a subthread's terminal opens the owner's running husk at once", async () => {
+    const { api, fake, jar } = setup();
+    await logIn(api);
+    const server = Bun.serve({
+      port: 0,
+      fetch: (request, srv) => fake.handle(request, srv as never),
+      websocket: fake.websocket,
+    });
+    try {
+      const socket = new WebSocket(
+        `ws://localhost:${server.port}/api/threads/thread-13/terminal?cols=80&rows=24`,
+        {
+          headers: {
+            Origin: ORIGIN,
+            Cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; "),
+          },
+        } as never,
+      );
+      const first = await new Promise<string>((resolve, reject) => {
+        socket.onmessage = (event) => {
+          if (typeof event.data === "string") resolve(event.data);
+        };
+        socket.onclose = (event) => reject(new Error(`closed ${event.code}`));
+      });
+      socket.close();
+      // The owner's husk runs, so the terminal does not wait for a start.
+      expect(JSON.parse(first)).toEqual({ type: "ready" });
+    } finally {
+      server.stop(true);
+    }
+  });
 });
 
 describe("fake API model (#220)", () => {

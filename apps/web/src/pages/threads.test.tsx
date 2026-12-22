@@ -621,12 +621,59 @@ describe("subthreads (#615)", () => {
     expect(net.sent("GET /api/threads/thread-owner/portals")).toHaveLength(0);
   });
 
+  test("before the thread list loads, a subthread asks only for its own portals", async () => {
+    answerOwnerPortals();
+    await openThread(sub, [], alice, [], undefined, undefined);
+    await settle();
+    expect(net.sent("GET /api/threads/thread-1/portals")).toHaveLength(1);
+    expect(net.sent("GET /api/threads/thread-owner/portals")).toHaveLength(0);
+  });
+
+  test("the owner's portals show the names of the owner's members, and say whose portals they are", async () => {
+    const carol: User = { ...alice, id: "user-carol", displayName: "Carol" };
+    const ownerWithCarol = { ...owner, members: [alice, carol] };
+    net.answer("GET /api/threads/thread-owner/portals", {
+      status: 200,
+      body: {
+        portals: [
+          {
+            port: 5173,
+            url: "https://thread-owner-p5173.local/",
+            title: null,
+            createdBy: carol.id,
+            createdAt: "2026-12-10T00:00:00Z",
+          },
+        ],
+      },
+    });
+    // Carol is in the owner only, not in the subthread.
+    const { page } = await openThread(sub, [], alice, [], undefined, [
+      sub,
+      ownerWithCarol,
+    ]);
+    await settle();
+    const panel = page.querySelector(".portals");
+    expect(panel?.textContent).toContain("added by Carol");
+    expect(panel?.textContent).not.toContain("a former member");
+    expect(panel?.textContent).toContain(
+      `This subthread shares the husk of “${hostile("owner title")}”, so these are the portals of that thread. Only members of that thread can open them.`,
+    );
+    expect(panel?.textContent).not.toContain(
+      "Only members of this thread can open it.",
+    );
+    // The owner's title shows only as text.
+    expect(panel?.querySelectorAll("img")).toHaveLength(0);
+  });
+
   test("a thread keeps its own portals and shows no owner line", async () => {
     const { page } = await openThread(thread(), [], alice, [], undefined, [
       thread(),
     ]);
     await settle();
     expect(net.sent("GET /api/threads/thread-1/portals")).toHaveLength(1);
+    expect(page.querySelector(".portals")?.textContent).toContain(
+      "Only members of this thread can open it.",
+    );
     expect(page.querySelector(".thread-family")).toBeNull();
     expect(page.querySelector(".badge.subthread")).toBeNull();
   });

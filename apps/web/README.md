@@ -91,7 +91,7 @@ A delete of "Codeword notes" gets 409 `thread-has-subthreads` until the subthrea
 | `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
 | `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
-| `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372) |
+| `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372); the "Subthread" mark of a subthread, and its "Shares the husk of" line (#615) |
 | `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |
 | `dev/fake-terminal.ts` | The fake terminal socket, for the dev server |

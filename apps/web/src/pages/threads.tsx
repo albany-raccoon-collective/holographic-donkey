@@ -344,14 +344,14 @@ export function ThreadView({
     return () => clearInterval(timer);
   }, [deletesAt]);
   const deleteSoon = deletesAt !== null && deletesAt - now <= DELETE_WARNING_MS;
-  // A subthread uses the portals of the thread that owns its husk (#615). A
-  // reader who is not in that thread keeps the subthread's own portals.
-  const portalsThreadId =
-    isSubthread(thread) &&
-    thread.huskThreadId !== null &&
-    (threads === undefined || memberThread(thread.huskThreadId))
-      ? thread.huskThreadId
-      : thread.id;
+  // A subthread uses the portals of the thread that owns its husk (#615),
+  // with the owner's members. Only a reader who is in the owner can read
+  // them, so until the thread list shows that, and for a reader who is not in
+  // the owner, the panel keeps the subthread's own portals.
+  const portalsOwner =
+    isSubthread(thread) && thread.huskThreadId !== null && threads !== undefined
+      ? memberThread(thread.huskThreadId)
+      : undefined;
   // The server sends false only when the agent lost earlier turns (#128).
   const forgot = husk?.restored === false;
 
@@ -449,8 +449,9 @@ export function ThreadView({
         {terminalShown && <TerminalTab threadId={thread.id} />}
         <SharePanel thread={thread} me={me} />
         <PortalsPanel
-          threadId={portalsThreadId}
-          members={thread.members}
+          threadId={portalsOwner?.id ?? thread.id}
+          members={portalsOwner?.members ?? thread.members}
+          ownerTitle={portalsOwner?.title}
           me={me}
           services={stream.services}
         />

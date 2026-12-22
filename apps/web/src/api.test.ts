@@ -12,7 +12,9 @@ import {
   Api,
   ApiError,
   type AuthResult,
+  errorText,
   type Project,
+  passkeyErrorText,
 } from "./api.ts";
 
 const ORIGIN = "http://localhost";
@@ -663,5 +665,66 @@ describe("fake API effort (#225)", () => {
         code: "invalid-request",
       });
     }
+  });
+});
+
+describe("error texts (#625)", () => {
+  test("weak-password shows the server message, which says the reason", () => {
+    for (const message of [
+      "Use at least 12 characters.",
+      "Use at most 128 characters.",
+      "This password is too common. Choose another one.",
+    ]) {
+      expect(errorText(new ApiError(400, "weak-password", message))).toBe(
+        message,
+      );
+    }
+  });
+
+  test("a refused passkey gets a passkey message, not the password one", () => {
+    const refused = new ApiError(
+      401,
+      "invalid-credentials",
+      "The passkey was not accepted.",
+    );
+    expect(passkeyErrorText(refused)).toBe(
+      "The passkey was not accepted. Try again, or use another passkey.",
+    );
+    expect(errorText(refused)).toBe(
+      "The username, password, or code is not correct.",
+    );
+    expect(passkeyErrorText(new ApiError(403, "forbidden", "x"))).toBe(
+      errorText(new ApiError(403, "forbidden", "x")),
+    );
+  });
+});
+
+describe("fake API passwords (#625)", () => {
+  test("refuses a new password like the server: code points after NFC, with the server's messages", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const change = (newPassword: string) =>
+      api
+        .put("/api/me/password", {
+          currentPassword: FAKE_PASSWORD,
+          newPassword,
+        })
+        .then(
+          () => null,
+          (error: ApiError) => [error.code, error.message],
+        );
+    expect(await change("😀".repeat(11))).toEqual([
+      "weak-password",
+      "Use at least 12 characters.",
+    ]);
+    expect(await change("e\u0301".repeat(11))).toEqual([
+      "weak-password",
+      "Use at least 12 characters.",
+    ]);
+    expect(await change("x".repeat(129))).toEqual([
+      "weak-password",
+      "Use at most 128 characters.",
+    ]);
+    expect(await change("😀".repeat(128))).toBeNull();
   });
 });

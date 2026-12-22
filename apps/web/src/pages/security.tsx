@@ -10,6 +10,7 @@ import {
   type FactorAdded,
   type PasskeyCreationOptions,
   type PasskeyRequestOptions,
+  passkeyErrorText,
   type SecondFactors,
   totpErrorText,
 } from "../api.ts";
@@ -155,7 +156,7 @@ export function SecondFactorSetup({
       });
       setPasskeyName("");
       onAdded(result);
-    });
+    }, passkeyErrorText);
   };
 
   return (

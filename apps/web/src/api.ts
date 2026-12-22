@@ -373,8 +373,6 @@ const orList = (items: readonly string[]) =>
 
 const errorTexts: Record<string, string> = {
   "invalid-credentials": "The username, password, or code is not correct.",
-  "weak-password":
-    "That password is on the list of common passwords. Choose another one.",
   "username-taken": "That username is taken.",
   "invite-invalid":
     "This invite link does not work. It was used, it expired, or an admin deleted it.",
@@ -416,6 +414,17 @@ const errorTexts: Record<string, string> = {
 export function totpErrorText(error: unknown): string {
   if (error instanceof ApiError && error.code === "invalid-credentials") {
     return "That code is not correct, or it was used already. Each code works one time: wait for the next code in your authenticator app, then try again.";
+  }
+  return errorText(error);
+}
+
+/**
+ * A message for a failed passkey registration. The server refuses a passkey
+ * with `invalid-credentials`, the same code as a wrong password.
+ */
+export function passkeyErrorText(error: unknown): string {
+  if (error instanceof ApiError && error.code === "invalid-credentials") {
+    return "The passkey was not accepted. Try again, or use another passkey.";
   }
   return errorText(error);
 }

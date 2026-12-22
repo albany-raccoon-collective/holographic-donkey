@@ -4,8 +4,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -61,6 +63,7 @@ import {
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
+  WORKTREES_DIR,
 } from "./husk-files.ts";
 import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
@@ -356,15 +359,19 @@ function localHusks() {
   git(seed, "push", "-q", origin, "main");
   const repo = (huskId: string) => join(root, huskId, "repo");
   const home = (huskId: string) => join(root, huskId, "home");
+  const worktrees = (huskId: string) => join(root, huskId, "worktrees");
   const map = (huskId: string, arg: string) =>
     arg === REPO_DIR
       ? repo(huskId)
-      : arg === "/home/husk"
-        ? home(huskId)
-        : arg === RESUME_LOG
-          ? join(home(huskId), "resume.log")
-          : arg;
+      : arg === WORKTREES_DIR
+        ? worktrees(huskId)
+        : arg === "/home/husk"
+          ? home(huskId)
+          : arg === RESUME_LOG
+            ? join(home(huskId), "resume.log")
+            : arg;
   const runs: { huskId: string; command: string[] }[] = [];
+  const hooks: { beforeRestore?: (huskId: string) => void } = {};
   // A git that plays a private repo: a fetch without the clone's auth
   // header fails. It logs each fetch's header and arguments.
   const bin = join(root, "bin");
@@ -406,6 +413,7 @@ exec '${Bun.which("git")}' "$@"
           origin,
           repo(huskId),
         );
+        hooks.beforeRestore?.(huskId);
       }
       if (!local) return { exitCode: 0, stdout: "", stderr: "" };
       runs.push({ huskId, command });
@@ -435,10 +443,12 @@ exec '${Bun.which("git")}' "$@"
     root,
     repo,
     home,
+    worktrees,
     git,
     driver,
     runs,
     fetches,
+    hooks,
     backupDir: join(root, "backups"),
   };
 }
@@ -693,6 +703,410 @@ test("a restore fetches a pushed branch that the template clone lacks, with the 
     .slice(restoreExec)
     .find((e) => e.command.includes("restore"));
   expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
+});
+
+/**
+ * Leaves work in two worktrees of husk-1 under its worktrees directory:
+ * `aaaa` on branch `sub-a` with an unpushed commit, and `bbbb` detached on
+ * a commit that no branch has. Each has changes, a staged new file, and an
+ * untracked file.
+ */
+function makeWorktreeWork(host: ReturnType<typeof localHusks>) {
+  const repo = host.repo("husk-1");
+  const worktrees = host.worktrees("husk-1");
+  mkdirSync(worktrees, { recursive: true });
+  const a = join(worktrees, "aaaa");
+  const b = join(worktrees, "bbbb");
+  host.git(repo, "worktree", "add", "-q", "-b", "sub-a", a);
+  host.git(repo, "worktree", "add", "-q", "--detach", b);
+  for (const [path, name] of [
+    [a, "a"],
+    [b, "b"],
+  ] as const) {
+    writeFileSync(join(path, `${name}-commit.txt`), `${name} commit\n`);
+    host.git(path, "add", `${name}-commit.txt`);
+    host.git(path, "commit", "-qm", `${name} unpushed`);
+    writeFileSync(join(path, "README"), `base\n${name} changed\n`);
+    writeFileSync(join(path, `${name}-staged.txt`), `${name} staged\n`);
+    host.git(path, "add", `${name}-staged.txt`);
+    writeFileSync(join(path, `${name}-untracked.txt`), `${name} untracked\n`);
+  }
+  return { a, b, bHead: host.git(b, "rev-parse", "HEAD") };
+}
+
+/** The part names in the header of a backup file. */
+function backupPartNames(file: string): string[] {
+  const data = readFileSync(file);
+  const header = JSON.parse(data.subarray(0, data.indexOf(10)).toString());
+  return header.parts.map((part: { name: string }) => part.name);
+}
+
+test("a stop and a restore keep the commits, changes, and untracked files of the repo and of each worktree, and follow no symlink", async () => {
+  const host = await setupLocal();
+  const { cp, wire } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  const { a, bHead } = makeWorktreeWork(host);
+  // A symlink in a worktree is kept only as a link.
+  symlinkSync("/etc", join(a, "escape"));
+  // A worktree outside the worktrees directory is not backed up: not
+  // through a symlink to it there, and not for a plain directory there
+  // with its name.
+  const outside = join(host.root, "elsewhere", "eeee");
+  host.git(host.repo("husk-1"), "worktree", "add", "-q", "-b", "out", outside);
+  writeFileSync(join(outside, "outside-secret.txt"), "outside secret\n");
+  symlinkSync(outside, join(host.worktrees("husk-1"), "cccc"));
+  mkdirSync(join(host.worktrees("husk-1"), "eeee"));
+  // A worktree whose directory became a symlink is not backed up.
+  const swapped = join(host.worktrees("husk-1"), "dddd");
+  host.git(host.repo("husk-1"), "worktree", "add", "-q", "-b", "sw", swapped);
+  rmSync(swapped, { recursive: true, force: true });
+  symlinkSync(outside, swapped);
+
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).toEqual([
+    "git",
+    "changes",
+    "untracked",
+    "session",
+    "orb-backup",
+    "worktrees",
+    "worktree-changes",
+    "worktree-untracked",
+  ]);
+  expect(readFileSync(file).includes("outside secret")).toBe(false);
+
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  const repo = host.repo("husk-2");
+  expect(host.git(repo, "branch", "--show-current")).toBe("feature");
+  expect(host.git(repo, "log", "-1", "--format=%s")).toBe("unpushed");
+  expect(readFileSync(join(repo, "README"), "utf8")).toBe("base\nchanged\n");
+  expect(readFileSync(join(repo, "untracked.txt"), "utf8")).toBe("untracked\n");
+
+  const worktrees = host.worktrees("husk-2");
+  const a2 = join(worktrees, "aaaa");
+  const b2 = join(worktrees, "bbbb");
+  expect(host.git(a2, "branch", "--show-current")).toBe("sub-a");
+  expect(host.git(b2, "branch", "--show-current")).toBe("");
+  expect(host.git(b2, "rev-parse", "HEAD")).toBe(bHead);
+  for (const [path, name] of [
+    [a2, "a"],
+    [b2, "b"],
+  ] as const) {
+    expect(host.git(path, "log", "-1", "--format=%s")).toBe(`${name} unpushed`);
+    expect(readFileSync(join(path, "README"), "utf8")).toBe(
+      `base\n${name} changed\n`,
+    );
+    expect(readFileSync(join(path, `${name}-staged.txt`), "utf8")).toBe(
+      `${name} staged\n`,
+    );
+    expect(readFileSync(join(path, `${name}-untracked.txt`), "utf8")).toBe(
+      `${name} untracked\n`,
+    );
+  }
+  expect(readlinkSync(join(a2, "escape"))).toBe("/etc");
+  expect(existsSync(join(worktrees, "cccc"))).toBe(false);
+  expect(existsSync(join(worktrees, "dddd"))).toBe(false);
+  expect(existsSync(join(worktrees, "eeee"))).toBe(false);
+  // The worktrees are worktrees of the restored repo.
+  expect(host.git(repo, "worktree", "list", "--porcelain")).toContain(
+    `worktree ${a2}\n`,
+  );
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a backup over the limit drops the untracked files of the repo and of every worktree together, and keeps the worktree changes", async () => {
+  const host = await setupLocal({ backupLimitBytes: backupLimitBytes("1") });
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  const { a } = makeWorktreeWork(host);
+  // Each worktree is under the limit alone; with the repo it is over.
+  const half = () =>
+    Buffer.concat(
+      Array.from({ length: 9 }, () =>
+        crypto.getRandomValues(new Uint8Array(64 * 1024)),
+      ),
+    );
+  writeFileSync(join(host.repo("husk-1"), "big-untracked.bin"), half());
+  writeFileSync(join(a, "big-untracked.bin"), half());
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (!stopped.ok || stopped.output.kind !== "stop")
+    throw new Error("stop failed");
+  expect(stopped.output.backup?.dropped).toEqual(["untracked"]);
+  expect(stopped.output.backup?.bytes).toBeLessThanOrEqual(1024 * 1024);
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).toEqual([
+    "git",
+    "changes",
+    "session",
+    "orb-backup",
+    "worktrees",
+    "worktree-changes",
+  ]);
+
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  const a2 = join(host.worktrees("husk-2"), "aaaa");
+  expect(readFileSync(join(a2, "README"), "utf8")).toBe("base\na changed\n");
+  expect(existsSync(join(a2, "a-untracked.txt"))).toBe(false);
+  expect(existsSync(join(host.repo("husk-2"), "untracked.txt"))).toBe(false);
+});
+
+test("a backup from a husk with no worktrees has only the parts of an older host agent, and restores no worktree", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  // An empty worktrees directory is the same as none.
+  mkdirSync(host.worktrees("husk-1"));
+  await stopAndKeepBackup(cp, "husk-1");
+  expect(backupPartNames(backupFile(host.backupDir, "husk-1"))).toEqual([
+    "git",
+    "changes",
+    "untracked",
+    "session",
+    "orb-backup",
+  ]);
+  await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  const repo = host.repo("husk-2");
+  expect(host.git(repo, "log", "-1", "--format=%s")).toBe("unpushed");
+  expect(readFileSync(join(repo, "untracked.txt"), "utf8")).toBe("untracked\n");
+  expect(existsSync(host.worktrees("husk-2"))).toBe(false);
+  expect(host.git(repo, "worktree", "list", "--porcelain")).not.toContain(
+    "worktrees",
+  );
+});
+
+test("a backup file that an older host agent wrote restores", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const head = host.git(host.repo("husk-1"), "rev-parse", "HEAD");
+  // The form of husk/backup.mjs before worktrees: version 1, with the
+  // parts git, changes, untracked, session, and orb-backup only.
+  const changes = Buffer.from(
+    [
+      "diff --git a/README b/README",
+      "--- a/README",
+      "+++ b/README",
+      "@@ -1 +1,2 @@",
+      " base",
+      "+old agent",
+      "",
+    ].join("\n"),
+  );
+  const session = Buffer.concat([
+    Buffer.from(
+      `${JSON.stringify({ path: "s.jsonl", mode: 0o600, bytes: 4 })}\n`,
+    ),
+    Buffer.from("old\n"),
+  ]);
+  const header = `${JSON.stringify({
+    version: 1,
+    branch: "main",
+    head,
+    parts: [
+      { name: "changes", bytes: changes.length },
+      { name: "session", bytes: session.length },
+    ],
+  })}\n`;
+  mkdirSync(host.backupDir, { recursive: true });
+  writeFileSync(
+    backupFile(host.backupDir, "husk-1"),
+    Buffer.concat([Buffer.from(header), changes, session]),
+  );
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  expect(readFileSync(join(host.repo("husk-2"), "README"), "utf8")).toBe(
+    "base\nold agent\n",
+  );
+  expect(
+    readFileSync(
+      join(host.home("husk-2"), ".claude/projects/-workspace-repo/s.jsonl"),
+      "utf8",
+    ),
+  ).toBe("old\n");
+});
+
+test("a restore refuses a worktrees directory that is a symlink, and writes nothing through it", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWorktreeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  // The new husk's worktrees directory is a symlink. The clone step makes
+  // a new husk directory, so put the link in place from the clone's exec.
+  const target = join(host.root, "target");
+  mkdirSync(target);
+  host.hooks.beforeRestore = (huskId) =>
+    symlinkSync(target, host.worktrees(huskId));
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("is not a directory");
+  expect(readdirSync(target)).toEqual([]);
+});
+
+test("a restore refuses a worktree ID that is not one plain name, and makes no directory", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const head = host.git(host.repo("husk-1"), "rev-parse", "HEAD");
+  for (const [n, id] of ["../x", "a/b", ".x"].entries()) {
+    const worktrees = Buffer.from(JSON.stringify([{ id, branch: null, head }]));
+    const header = `${JSON.stringify({
+      version: 1,
+      branch: "main",
+      head,
+      parts: [{ name: "worktrees", bytes: worktrees.length }],
+    })}\n`;
+    const from = `old-${n}`;
+    mkdirSync(host.backupDir, { recursive: true });
+    writeFileSync(
+      backupFile(host.backupDir, from),
+      Buffer.concat([Buffer.from(header), worktrees]),
+    );
+    const huskId = `husk-${n + 2}`;
+    const result = await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId,
+      restoreFrom: from,
+    });
+    if (result.ok) throw new Error(`the spawn with ${id} did not fail`);
+    expect(result.error.code).toBe("restore-failed");
+    expect(result.error.message).toContain("bad worktree");
+    // The clone made only the repo and the home.
+    expect(readdirSync(join(host.root, huskId)).sort()).toEqual([
+      "home",
+      "repo",
+    ]);
+  }
+});
+
+test("a worktree's changes over the limit give worktree-changes -1 and fail the stop", async () => {
+  const limit = backupLimitBytes("1");
+  const host = await setupLocal({ backupLimitBytes: limit });
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const { a } = makeWorktreeWork(host);
+  writeFileSync(join(a, "big.bin"), "");
+  host.git(a, "add", "big.bin");
+  host.git(a, "commit", "-qm", "big");
+  // A tracked change over 1 MiB: its binary diff is larger still.
+  writeFileSync(
+    join(a, "big.bin"),
+    Buffer.concat(
+      Array.from({ length: 17 }, () =>
+        crypto.getRandomValues(new Uint8Array(64 * 1024)),
+      ),
+    ),
+  );
+  // As the host agent runs it.
+  const prepare = Bun.spawnSync([
+    "node",
+    "--input-type=module",
+    "-e",
+    readFileSync(join(HUSK_DIR, "backup.mjs"), "utf8"),
+    "--",
+    "prepare",
+    host.repo("husk-1"),
+    host.home("husk-1"),
+    String(limit),
+    host.worktrees("husk-1"),
+  ]);
+  const output = JSON.parse(prepare.stdout.toString());
+  rmSync(output.dir, { recursive: true, force: true });
+  expect(output.parts["worktree-changes"]).toBe(-1);
+
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (stopped.ok) throw new Error("the stop did not fail");
+  expect(stopped.error.message).toContain(
+    `the worktree-changes part of the backup is larger than ${limit} bytes`,
+  );
+  expect(existsSync(backupFile(host.backupDir, "husk-1"))).toBe(false);
+});
+
+test("a restore refuses a worktree path that exists, also a symlink to an empty directory", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWorktreeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  const target = join(host.root, "target");
+  mkdirSync(target);
+  host.hooks.beforeRestore = (huskId) => {
+    mkdirSync(host.worktrees(huskId));
+    symlinkSync(target, join(host.worktrees(huskId), "aaaa"));
+  };
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("aaaa exists");
+  expect(readdirSync(target)).toEqual([]);
+});
+
+test("a backup does not follow a worktrees directory that is a symlink", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  // git records the real path of a worktree, so the directory becomes a
+  // symlink after the worktree is made there.
+  const linked = join(host.worktrees("husk-1"), "ffff");
+  mkdirSync(host.worktrees("husk-1"));
+  host.git(host.repo("husk-1"), "worktree", "add", "-q", "-b", "f", linked);
+  writeFileSync(join(linked, "linked-secret.txt"), "linked secret\n");
+  const real = join(host.root, "real-worktrees");
+  renameSync(host.worktrees("husk-1"), real);
+  symlinkSync(real, host.worktrees("husk-1"));
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).not.toContain("worktrees");
+  expect(readFileSync(file).includes("linked secret")).toBe(false);
 });
 
 test("a restore that fails gives restore-failed and keeps the backup", async () => {

@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import type { Backup, BackupPart } from "@holographic-donkey/protocol";
 import backupScript from "../../../husk/backup.mjs" with { type: "text" };
 import { type ExecOutput, type HuskDriver, outputError } from "./driver.ts";
-import { REPO_DIR } from "./husk-files.ts";
+import { REPO_DIR, WORKTREES_DIR } from "./husk-files.ts";
 
 // The steps around a stop and a start: the backup that `stop` writes, the
 // restore in a `spawn` with `restoreFrom`, and `.agents/resume`. The husk
@@ -29,11 +29,30 @@ export const RESUME_LOG = `${HUSK_HOME}/.cache/holographic-donkey/resume.log`;
 /** How long a spawn or wake waits for `.agents/resume` before it lets it run on. */
 export const RESUME_WAIT_SECONDS = 10;
 
-/** The backup parts in the order they are in the file. */
-const PARTS = ["git", "changes", "untracked", "session", "orb-backup"] as const;
+/**
+ * The backup parts in the order they are in the file. A backup from a husk
+ * without worktrees has only the first five, as before the worktree parts.
+ */
+const PARTS = [
+  "git",
+  "changes",
+  "untracked",
+  "session",
+  "orb-backup",
+  "worktrees",
+  "worktree-changes",
+  "worktree-untracked",
+] as const;
 type PartName = (typeof PARTS)[number];
-/** The parts that may be left out, in the order the host agent drops them. */
-const DROP_ORDER: BackupPart[] = ["untracked", "orb-backup"];
+/**
+ * The parts that may be left out, in the order the host agent drops them,
+ * with the file parts of each. `untracked` is the untracked files of the
+ * repo and of every worktree, so the husk has one limit.
+ */
+const DROP_ORDER: [BackupPart, PartName[]][] = [
+  ["untracked", ["untracked", "worktree-untracked"]],
+  ["orb-backup", ["orb-backup"]],
+];
 const STEP_TIMEOUT_MS = 10 * 60_000;
 const READ_TIMEOUT_MS = 2 * 60_000;
 
@@ -79,7 +98,13 @@ export async function writeBackup(
 ): Promise<Backup | null> {
   const output = await driver.exec(
     huskId,
-    backupCommand(["prepare", REPO_DIR, HUSK_HOME, String(limit)]),
+    backupCommand([
+      "prepare",
+      REPO_DIR,
+      HUSK_HOME,
+      String(limit),
+      WORKTREES_DIR,
+    ]),
     { user: "husk", timeoutMs: STEP_TIMEOUT_MS },
   );
   const result = scriptResult(output.stdout);
@@ -112,7 +137,10 @@ export async function writeBackup(
     }
     // A part of -1 bytes is larger than the limit, and the husk did not write it.
     const dropped: BackupPart[] = [];
-    const isDropped = (name: PartName) => dropped.some((part) => part === name);
+    const isDropped = (name: PartName) =>
+      DROP_ORDER.some(
+        ([part, names]) => dropped.includes(part) && names.includes(name),
+      );
     const kept = () =>
       PARTS.filter((name) => (sizes.get(name) ?? -1) >= 0 && !isDropped(name));
     const header = () =>
@@ -127,9 +155,11 @@ export async function writeBackup(
     const total = () =>
       kept().reduce((sum, name) => sum + (sizes.get(name) ?? 0), 0) +
       header().length;
-    for (const part of DROP_ORDER) {
-      if (!sizes.has(part)) continue;
-      if (sizes.get(part) === -1 || total() > limit) dropped.push(part);
+    for (const [part, names] of DROP_ORDER) {
+      if (!names.some((name) => sizes.has(name))) continue;
+      if (names.some((name) => sizes.get(name) === -1) || total() > limit) {
+        dropped.push(part);
+      }
     }
     for (const name of PARTS) {
       if (sizes.get(name) === -1 && !isDropped(name)) {
@@ -228,7 +258,7 @@ export async function restoreBackup(
   }
   const output = await driver.exec(
     huskId,
-    backupCommand(["restore", REPO_DIR, HUSK_HOME]),
+    backupCommand(["restore", REPO_DIR, HUSK_HOME, WORKTREES_DIR]),
     {
       user: "husk",
       stdin: Buffer.concat([

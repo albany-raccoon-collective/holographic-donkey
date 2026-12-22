@@ -180,10 +180,21 @@ describe("project template", () => {
     isAdmin: false,
   };
 
-  async function openProjects(ownerUserId: string, nestedIncus = false) {
+  async function openProjects(
+    ownerUserId: string,
+    nestedIncus = false,
+    template?: Record<string, unknown>,
+  ) {
     net.answer("GET /api/projects", {
       status: 200,
-      body: { projects: [project(ownerUserId, nestedIncus)] },
+      body: {
+        projects: [
+          {
+            ...project(ownerUserId, nestedIncus),
+            ...(template && { template }),
+          },
+        ],
+      },
     });
     net.answer("GET /api/github/repos", {
       status: 200,
@@ -218,6 +229,16 @@ describe("project template", () => {
       "New husks do not start until a build succeeds",
     );
     expect(page.textContent).not.toContain("start without setup");
+  });
+
+  test("an unknown template state shows a neutral text, not Failed (#636)", async () => {
+    const page = await openProjects(me.id, false, {
+      state: "paused",
+      commit: "9f3c2a1b7e6d5c4b",
+      builtAt: "2026-12-10T00:00:00Z",
+    });
+    expect(page.textContent).toContain("State unknown.");
+    expect(page.textContent).not.toContain("Failed");
   });
 
   test("has no rebuild button for a user who is not the owner", async () => {
@@ -304,6 +325,12 @@ describe("project template", () => {
           deletionBlocked: true,
         }),
       ).toBeNull();
+    });
+
+    test("an unknown status shows a fallback text and does not throw (#636)", async () => {
+      expect(await withRules({ status: "stale" })).toContain(
+        "Base branch rules status unknown",
+      );
     });
 
     test("names what GitHub does not block", async () => {

@@ -353,6 +353,16 @@ function BranchRulesWarning({ project }: { project: Project }) {
       </p>
     );
   }
+  if (rules.status !== "read") {
+    // A status this web does not know (#636): no bypass lists to read.
+    return (
+      <p className="branch-warning" role="status">
+        <strong>Base branch rules status unknown:</strong> the server sent a
+        status that this page does not know, so it cannot tell if force-push and
+        deletion are blocked on {branch}. Make sure that GitHub blocks them.
+      </p>
+    );
+  }
   const actions = [
     {
       name: "force-push",
@@ -435,6 +445,9 @@ function TemplateStatus({
     state = `Building at commit ${shortCommit(template.commit)}. New threads wait until it is ready.`;
   } else if (template.state === "ready") {
     state = `Ready at commit ${shortCommit(template.commit)}, built ${formatTime(template.builtAt)}.`;
+  } else if (template.state !== "failed") {
+    // A state this web does not know (#636): say so, do not call it failed.
+    state = "State unknown.";
   } else {
     state = `Failed at commit ${shortCommit(template.commit)}, ${formatTime(template.builtAt)}. ${
       project.nestedIncus

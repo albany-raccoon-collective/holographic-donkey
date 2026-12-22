@@ -29,8 +29,9 @@ import {
   type TurnTokenClaims,
   withAcceptedFields,
 } from "@holographic-donkey/protocol";
+import { checkAgentSend } from "./agent-limits.ts";
 import { SenderCaps } from "./caps.ts";
-import type { LifecycleSettings } from "./config.ts";
+import type { AgentLimits, LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one, type Row } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
@@ -130,6 +131,8 @@ export interface TurnsDeps {
   github?: GithubApp;
   githubConnections: GithubConnections;
   settings: LifecycleSettings;
+  /** The limits on husk calls (#371). */
+  agentLimits: AgentLimits;
   templates: Templates;
   /** The secrets that a husk of the thread can have, to mask in its events (#91) and in host error text (#299). */
   secretValues: (threadId: string) => Promise<SecretMaskEntry[]>;
@@ -205,7 +208,7 @@ const iso = (value: unknown) =>
 /** The API's `Turn` shape for each of `turnIds`, in their order. */
 export async function turnViews(db: Db, where: string, params: unknown[]) {
   const rows = await db.query(
-    `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id,
+    `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
        coalesce(sum(u.output_tokens), 0)::bigint AS output_tokens,
        coalesce(sum(u.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
@@ -213,7 +216,7 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
      FROM turns t JOIN messages m ON m.turn_id = t.id
      LEFT JOIN usage u ON u.turn_id = t.id
      WHERE ${where}
-     GROUP BY t.id, m.text, m.source, m.source_thread_id, m.source_turn_id
+     GROUP BY t.id, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count
      ORDER BY t.queued_at, t.id`,
     params,
   );
@@ -224,6 +227,8 @@ export async function turnViews(db: Db, where: string, params: unknown[]) {
     text: row.text as string,
     /** Who wrote the message (#579, #370). */
     source: turnSource(row),
+    /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
+    hopCount: Number(row.hop_count ?? 0),
     model: turnModel(row),
     effort: turnEffort(row),
     status: row.status as TurnStatus,
@@ -309,11 +314,13 @@ async function insertTurn(
     source?: "person" | "github";
     /** For an agent message (#370): its source thread and turn. */
     from?: MessageFrom;
+    /** The hop count (#371): 0 for a message from a person or GitHub. */
+    hopCount?: number;
   },
 ): Promise<boolean> {
   const inserted = await tx.query(
-    `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source, source_thread_id, source_turn_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
+    `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source, source_thread_id, source_turn_id, hop_count)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
     [
       t.turnId,
       t.threadId,
@@ -322,6 +329,7 @@ async function insertTurn(
       t.from ? "agent" : (t.source ?? "person"),
       t.from?.threadId ?? null,
       t.from?.turnId ?? null,
+      t.hopCount ?? 0,
     ],
   );
   if (inserted.length === 0) return false;
@@ -411,6 +419,16 @@ export class Turns {
       await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
         threadId,
       ]);
+      // The limits of a husk call (#371), after the thread lock.
+      const hopCount =
+        from &&
+        (await checkAgentSend(
+          tx,
+          this.deps.agentLimits,
+          { ...from, senderUserId },
+          turnId,
+          "send",
+        ));
       const inserted = await insertTurn(tx, {
         threadId,
         senderUserId,
@@ -419,6 +437,7 @@ export class Turns {
         model,
         effort,
         from,
+        hopCount,
       });
       if (inserted) {
         // A new message unarchives the thread.
@@ -506,9 +525,22 @@ export class Turns {
     let created = true;
     try {
       await db.transaction(async (tx) => {
+        // The limits of a husk call (#371), before this thread exists, so
+        // that the counts do not hold it.
+        const hopCount =
+          from &&
+          (await checkAgentSend(
+            tx,
+            this.deps.agentLimits,
+            { ...from, senderUserId: creatorUserId },
+            turnId,
+            "start",
+          ));
+        // depth: the parent's depth plus 1, or 0 (#371). No cap.
         await tx.query(
-          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id)
-           VALUES ($1, $2, $3, $4, $5, $5, $6)`,
+          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth)
+           VALUES ($1, $2, $3, $4, $5, $5, $6, $7,
+             coalesce((SELECT p.depth + 1 FROM threads p WHERE p.id = $6), 0))`,
           [
             threadId,
             projectId,
@@ -516,6 +548,7 @@ export class Turns {
             title,
             this.deps.now(),
             from?.threadId ?? null,
+            from?.turnId ?? null,
           ],
         );
         await tx.query(
@@ -532,6 +565,7 @@ export class Turns {
           model,
           effort,
           from,
+          hopCount,
         });
         if (!inserted) throw used;
       });

@@ -10,7 +10,9 @@ import { generate } from "otplib";
 import { type App, type AppDeps, createApp } from "../app.ts";
 import { hashPassword } from "../auth/passwords.ts";
 import {
+  type AgentLimits,
   type Config,
+  DEFAULT_AGENT_LIMITS,
   DEFAULT_LIFECYCLE,
   type LifecycleSettings,
 } from "../config.ts";
@@ -305,6 +307,7 @@ export async function startServer(
     webDistDir?: string;
     autoUpdateStatusFile?: string;
     lifecycle?: Partial<LifecycleSettings>;
+    agentLimits?: Partial<AgentLimits>;
     portalDomain?: string;
     mcpTools?: AppDeps["mcpTools"];
   } = {},
@@ -337,6 +340,7 @@ export async function startServer(
     trustProxy: false,
     huskTemplate: "husk-template",
     lifecycle: { ...DEFAULT_LIFECYCLE, ...options.lifecycle },
+    agentLimits: { ...DEFAULT_AGENT_LIMITS, ...options.agentLimits },
     basePollIntervalMs: 300_000,
     githubEventPollMs: 30_000,
     buildTimeoutMs: 3_600_000,

@@ -95,6 +95,8 @@ export async function threadView(
     creatorUserId: row.creator_user_id as string,
     /** The thread whose agent started this thread in a husk call, or null (#370). */
     parentThreadId: (row.parent_thread_id as string | null) ?? null,
+    /** The distance to the farthest ancestor (#371): 0 for a thread that a person started. No cap. */
+    depth: Number(row.depth ?? 0),
     members: members.map(toUser),
     husk: husk
       ? {

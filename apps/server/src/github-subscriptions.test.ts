@@ -130,6 +130,7 @@ interface TurnView {
   status: string;
   senderUserId: string;
   source: string;
+  hopCount: number;
   text: string;
 }
 const turnsOf = async (user: ActiveUser, threadId: string) =>
@@ -350,6 +351,8 @@ describe("delivery", () => {
     const turn = sent[0] as TurnView;
     expect(turn.senderUserId).toBe(bob.id);
     expect(turn.status).toBe("completed");
+    // A GitHub event message counts as a person's message (#371).
+    expect(turn.hopCount).toBe(0);
     expect(turn.text.split("\n")[0]).toBe(UNTRUSTED_LINE);
     const parts = blocks(turn.text);
     expect(parts).toHaveLength(3);

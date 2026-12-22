@@ -5,6 +5,8 @@ import type {
   JsonRpcCall,
   TurnStart,
 } from "@holographic-donkey/protocol";
+import { HuskCallRates } from "./agent-limits.ts";
+import { DEFAULT_AGENT_LIMITS } from "./config.ts";
 import { HuskMcpCalls } from "./husk-mcp.ts";
 import { createLogger } from "./log.ts";
 import { MAX_RESULT_CHARS, type McpTool, mcpTools } from "./mcp-tools.ts";
@@ -22,6 +24,13 @@ import {
 
 let h: Harness;
 afterEach(() => h?.close());
+
+/**
+ * The turn that `runningTurn` last ran in each husk: the `turnId` that the
+ * host agent puts in each `husk.mcp` (#592). It stays after the turn ends.
+ */
+const huskTurns = new Map<string, string>();
+const turnOf = (huskId: string) => huskTurns.get(huskId) ?? "no-turn";
 
 const REPO = "scratch-org/scratch-repo";
 const BOB_REPO = "scratch-org/bobs-repo";
@@ -95,9 +104,10 @@ async function newThread(user: ActiveUser, projectId: string, title: string) {
  * bob, and thread A, only hers. bob owns project Q with thread B. Turns keep
  * running until a test ends them. `starts` holds each `turn.start`.
  */
-async function fixture() {
+async function fixture(options: Parameters<typeof startServer>[0] = {}) {
   entered = false;
-  h = await startServer({ mcpTools: withBlockTool });
+  huskTurns.clear();
+  h = await startServer({ mcpTools: withBlockTool, ...options });
   const alice = await activeUser(h, "alice");
   const bob = await activeUser(h, "bob");
   for (const user of [alice, bob]) {
@@ -138,7 +148,7 @@ async function fixture() {
     method: string,
     params?: Record<string, unknown>,
   ) =>
-    host.agent.callMcp(huskId, "turn-1", {
+    host.agent.callMcp(huskId, turnOf(huskId), {
       jsonrpc: "2.0",
       id: nextId++,
       method,
@@ -196,7 +206,9 @@ async function runningTurn(user: ActiveUser, threadId: string, text = "Go") {
     async () => (await turnRow(turnId))?.status === "running",
     10_000,
   );
-  return { turnId, huskId: (await turnRow(turnId))?.husk_id as string };
+  const huskId = (await turnRow(turnId))?.husk_id as string;
+  huskTurns.set(huskId, turnId);
+  return { turnId, huskId };
 }
 
 /** Ends a running turn in its runner, and waits until the server ends it. */
@@ -263,9 +275,9 @@ test("a husk with no running turn gets no-active-turn for every message, also in
     jsonrpc: "2.0",
     method: "notifications/initialized",
   };
-  expect(await host.agent.callMcp(huskId, "turn-1", notification)).toEqual(
-    NO_TURN,
-  );
+  expect(
+    await host.agent.callMcp(huskId, turnOf(huskId), notification),
+  ).toEqual(NO_TURN);
   expect(await auditRows()).toEqual([]);
 });
 
@@ -284,7 +296,7 @@ test("a message that the SDK refuses before dispatch gets a JSON-RPC error with 
   const { bob, b, host } = await fixture();
   const { huskId } = await runningTurn(bob, b);
   // A 2026-07-28 envelope with no client capabilities.
-  const response = await host.agent.callMcp(huskId, "turn-1", {
+  const response = await host.agent.callMcp(huskId, turnOf(huskId), {
     jsonrpc: "2.0",
     id: "bad-envelope",
     method: "tools/list",
@@ -312,7 +324,7 @@ test("during a turn, initialize, tools/list, and calls work in the 2025 and 2026
   expect(init.result.protocolVersion).toBe("2025-06-18");
   expect(init.result.serverInfo.name).toBe("holographic-donkey");
   expect(
-    await host.agent.callMcp(huskId, "turn-1", {
+    await host.agent.callMcp(huskId, turnOf(huskId), {
       jsonrpc: "2.0",
       method: "notifications/initialized",
     }),
@@ -606,6 +618,10 @@ test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the 
   const calls = new HuskMcpCalls({
     db: h.db,
     log: createLogger(() => {}),
+    rates: new HuskCallRates(
+      () => DEFAULT_AGENT_LIMITS,
+      () => 0,
+    ),
     call: async (caller, message) => {
       callers.push(caller);
       return {
@@ -627,7 +643,7 @@ test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the 
     type: "husk.mcp" as const,
     requestId: "r1",
     huskId,
-    turnId: "turn-1",
+    turnId,
     message: { jsonrpc: "2.0" as const, id: 7, method: "tools/call" },
   };
   expect(await calls.answer("host-2", request)).toEqual(NO_TURN);
@@ -647,4 +663,351 @@ test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the 
       husk: { huskId, threadId: b, turnId },
     },
   ]);
+});
+
+// #371: depth, hop counts, the limits of #367 D3 Q2, and the turnId check.
+
+/** Waits until the first turn of a thread runs, and records its husk. */
+async function runningFirstTurn(turnId: string) {
+  await until(
+    async () => (await turnRow(turnId))?.status === "running",
+    10_000,
+  );
+  const huskId = (await turnRow(turnId))?.husk_id as string;
+  huskTurns.set(huskId, turnId);
+  return huskId;
+}
+
+const countRows = async (sql: string, params: unknown[] = []) =>
+  Number((await h.db.query<{ n: number | string }>(sql, params))[0]?.n ?? 0);
+
+test("#592, #371: a husk.mcp whose turnId is not the husk's running turn gets no-active-turn, also when it comes again after a reconnect", async () => {
+  const { bob, b, host } = await fixture();
+  const first = await runningTurn(bob, b);
+  await finish(host, first.huskId, first.turnId);
+  const second = await runningTurn(bob, b);
+  // One husk ran both turns: T1 ended, T2 runs.
+  expect(second.huskId).toBe(first.huskId);
+  const huskId = second.huskId;
+  const listProjects = (id: number): JsonRpcCall => ({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name: "list_projects", arguments: {} },
+  });
+
+  // A call of T1 while T2 runs, and one with a turn ID that never ran.
+  expect(
+    await host.agent.callMcp(huskId, first.turnId, listProjects(1)),
+  ).toEqual(NO_TURN);
+  expect(
+    await host.agent.callMcp(huskId, "never-ran", listProjects(2)),
+  ).toEqual(NO_TURN);
+  // A call of T2 works.
+  const ok = await host.agent.callMcp(huskId, second.turnId, listProjects(3));
+  expect(answerOf(ok).result.isError).toBeFalsy();
+
+  // A call of T1 that the host agent sends again after a reconnect.
+  host.agent.disconnect();
+  await until(() => !h.app.services.hub.isConnected("host-1"));
+  const resent = host.agent.callMcp(huskId, first.turnId, listProjects(4));
+  const again = host.agent.callMcp(huskId, second.turnId, listProjects(5));
+  await host.connect();
+  expect(await resent).toEqual(NO_TURN);
+  expect(answerOf(await again).result.isError).toBeFalsy();
+  expect(await auditRows()).toEqual([]);
+});
+
+test("#371: depth is 0 for a person's thread and the parent's depth plus 1 for a thread that a husk call starts; hop counts go 0, 1, 2", async () => {
+  const { alice, p, s, a, tool } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const start = (huskId: string, title: string) =>
+    tool(huskId, "start_thread", {
+      projectId: p,
+      title,
+      turnId: crypto.randomUUID(),
+      text: "work",
+    });
+
+  const child = await start(caller.huskId, "Child");
+  expect(child.thread.depth).toBe(1);
+  expect(child.turn.hopCount).toBe(1);
+  const childHusk = await runningFirstTurn(child.turn.id);
+  const grandchild = await start(childHusk, "Grandchild");
+  expect(grandchild.thread.depth).toBe(2);
+  expect(grandchild.turn.hopCount).toBe(2);
+  const hop2 = await tool(childHusk, "send_message", {
+    threadId: a,
+    turnId: crypto.randomUUID(),
+    text: "from the child",
+  });
+  expect(hop2.turn.hopCount).toBe(2);
+
+  // The thread view shows it; a person's thread and message are 0.
+  const view = async (id: string) =>
+    (await alice.client.req("GET", `/api/threads/${id}`)).body.thread;
+  expect((await view(s)).depth).toBe(0);
+  expect((await view(child.thread.id)).depth).toBe(1);
+  expect((await view(grandchild.thread.id)).depth).toBe(2);
+  const sTurns = (await alice.client.req("GET", `/api/threads/${s}/turns`)).body
+    .turns;
+  expect(sTurns[0].hopCount).toBe(0);
+  // A person's message to an agent-started thread is 0, and its thread keeps its depth.
+  const person = await alice.client.req(
+    "POST",
+    `/api/threads/${grandchild.thread.id}/messages`,
+    { turnId: crypto.randomUUID(), text: "from alice" },
+  );
+  expect(person.body.turn.hopCount).toBe(0);
+});
+
+test("#371: a message over the hop count limit is refused, and nothing is sent", async () => {
+  const { alice, p, s, a, tool } = await fixture({
+    agentLimits: { maxHopCount: 1 },
+  });
+  const caller = await runningTurn(alice, s);
+  const child = await tool(caller.huskId, "start_thread", {
+    projectId: p,
+    turnId: crypto.randomUUID(),
+    text: "work",
+  });
+  expect(child.turn.hopCount).toBe(1);
+  const childHusk = await runningFirstTurn(child.turn.id);
+  const turnId = crypto.randomUUID();
+  const refused = await tool(childHusk, "send_message", {
+    threadId: a,
+    turnId,
+    text: "hop 2",
+  });
+  expect(refused.error.code).toBe("hop-limit");
+  expect(refused.error.message).toContain("hop count limit of 1");
+  const startId = crypto.randomUUID();
+  const refusedStart = await tool(childHusk, "start_thread", {
+    projectId: p,
+    turnId: startId,
+    text: "hop 2",
+  });
+  expect(refusedStart.error.code).toBe("hop-limit");
+  expect(
+    await countRows(
+      "SELECT count(*) AS n FROM messages WHERE turn_id IN ($1, $2)",
+      [turnId, startId],
+    ),
+  ).toBe(0);
+  expect(
+    await countRows(
+      "SELECT count(*) AS n FROM threads WHERE parent_thread_id = $1",
+      [child.thread.id],
+    ),
+  ).toBe(0);
+});
+
+test("#371: agent messages in one turn: starts count, the next is refused, a retry still gets its turn, and a new turn has its own count", async () => {
+  const { bob, s, t, b, host, tool } = await fixture({
+    agentLimits: { messagesPerTurn: 2 },
+    // The sent turns also run, so the next turn in B needs room in the cap.
+    lifecycle: { maxConcurrentTurns: 10 },
+  });
+  const first = await runningTurn(bob, b);
+  const send = (threadId: string, turnId = crypto.randomUUID()) =>
+    tool(first.huskId, "send_message", { threadId, turnId, text: "hi" });
+  const one = { threadId: s, turnId: crypto.randomUUID(), text: "one" };
+  expect((await tool(first.huskId, "send_message", one)).turn.id).toBe(
+    one.turnId,
+  );
+  expect((await send(t)).turn).toBeDefined();
+  const refusedId = crypto.randomUUID();
+  const refused = await send(s, refusedId);
+  expect(refused.error.code).toBe("turn-message-limit");
+  expect(refused.error.message).toContain("(2)");
+  expect(
+    await countRows("SELECT count(*) AS n FROM messages WHERE turn_id = $1", [
+      refusedId,
+    ]),
+  ).toBe(0);
+  // A retry of a sent message is not a new message.
+  expect((await tool(first.huskId, "send_message", one)).turn.id).toBe(
+    one.turnId,
+  );
+  // The next turn in the husk starts at 0.
+  await finish(host, first.huskId, first.turnId);
+  await runningTurn(bob, b);
+  expect((await send(s)).turn).toBeDefined();
+});
+
+test("#371: starts in one turn: the next start is refused, and nothing is started", async () => {
+  const { alice, p, s, tool } = await fixture({
+    agentLimits: { startsPerTurn: 1 },
+  });
+  const caller = await runningTurn(alice, s);
+  const start = (turnId = crypto.randomUUID()) =>
+    tool(caller.huskId, "start_thread", { projectId: p, turnId, text: "go" });
+  const firstId = crypto.randomUUID();
+  expect((await start(firstId)).thread).toBeDefined();
+  const refused = await start();
+  expect(refused.error.code).toBe("turn-start-limit");
+  expect(refused.error.message).toContain("starts in one turn (1)");
+  // A retry of the first start still gets its thread.
+  expect((await start(firstId)).turn.id).toBe(firstId);
+  expect(
+    await countRows(
+      "SELECT count(*) AS n FROM threads WHERE parent_thread_id = $1",
+      [s],
+    ),
+  ).toBe(1);
+});
+
+test("#371: open agent-started threads of a sender: the next start is refused until a husk stops", async () => {
+  const { alice, p, s, a, tool } = await fixture({
+    agentLimits: { openThreadsPerSender: 1 },
+  });
+  const caller = await runningTurn(alice, s);
+  const start = () =>
+    tool(caller.huskId, "start_thread", {
+      projectId: p,
+      turnId: crypto.randomUUID(),
+      text: "go",
+    });
+  const child = await start();
+  // Open with no husk yet: its turn is queued.
+  const refused = await start();
+  expect(refused.error.code).toBe("open-thread-limit");
+  expect(refused.error.message).toContain("for each sender (1)");
+  // A send is not a start: it is not refused.
+  expect(
+    (
+      await tool(caller.huskId, "send_message", {
+        threadId: a,
+        turnId: crypto.randomUUID(),
+        text: "still fine",
+      })
+    ).turn,
+  ).toBeDefined();
+  // Open while its husk runs.
+  const childHusk = await runningFirstTurn(child.turn.id);
+  expect((await start()).error.code).toBe("open-thread-limit");
+  // Not open when its husk is stopped.
+  await h.db.query("UPDATE husks SET state = 'stopped' WHERE id = $1", [
+    childHusk,
+  ]);
+  expect((await start()).thread).toBeDefined();
+});
+
+test("#371: two starts at the same time at a limit of 1 get one refusal", async () => {
+  const { alice, p, s, tool } = await fixture({
+    agentLimits: { startsPerTurn: 1 },
+  });
+  const caller = await runningTurn(alice, s);
+  const results = await Promise.all(
+    [1, 2].map(() =>
+      tool(caller.huskId, "start_thread", {
+        projectId: p,
+        turnId: crypto.randomUUID(),
+        text: "go",
+      }),
+    ),
+  );
+  expect(results.filter((r) => r.thread).length).toBe(1);
+  expect(results.filter((r) => r.error).map((r) => r.error.code)).toEqual([
+    "turn-start-limit",
+  ]);
+  expect(
+    await countRows(
+      "SELECT count(*) AS n FROM threads WHERE parent_thread_id = $1",
+      [s],
+    ),
+  ).toBe(1);
+});
+
+test("#371: two sends at the same time at a limit of 1 agent message get one refusal", async () => {
+  const { bob, s, t, b, tool } = await fixture({
+    agentLimits: { messagesPerTurn: 1 },
+  });
+  const caller = await runningTurn(bob, b);
+  const results = await Promise.all(
+    [s, t].map((threadId) =>
+      tool(caller.huskId, "send_message", {
+        threadId,
+        turnId: crypto.randomUUID(),
+        text: "go",
+      }),
+    ),
+  );
+  expect(results.filter((r) => r.turn).length).toBe(1);
+  expect(results.filter((r) => r.error).map((r) => r.error.code)).toEqual([
+    "turn-message-limit",
+  ]);
+});
+
+test("#371: husk call rates: tools/call of one husk and of one sender, in any minute", async () => {
+  const { bob, s, b, rpc, tool } = await fixture({
+    agentLimits: { huskCallsPerMinute: 2, senderCallsPerMinute: 3 },
+  });
+  const one = await runningTurn(bob, b);
+  const two = await runningTurn(bob, s);
+  expect(two.huskId).not.toBe(one.huskId);
+  const called = async (huskId: string) =>
+    (await tool(huskId, "list_projects")).error?.code ?? "ok";
+
+  expect(await called(one.huskId)).toBe("ok");
+  // tools/list and initialize do not count.
+  for (let i = 0; i < 3; i++) {
+    expect(answerOf(await rpc(one.huskId, "tools/list")).result).toBeDefined();
+  }
+  expect(await called(one.huskId)).toBe("ok");
+  const husk = await tool(one.huskId, "list_projects");
+  expect(husk.error.code).toBe("husk-call-rate");
+  expect(husk.error.message).toContain("(2 a minute)");
+  // The other husk of the same sender: one more call, then the sender rate.
+  expect(await called(two.huskId)).toBe("ok");
+  const sender = await tool(two.huskId, "list_projects");
+  expect(sender.error.code).toBe("sender-call-rate");
+  expect(sender.error.message).toContain("(3 a minute)");
+  // A refused call is a tool error inside a JSON-RPC answer.
+  const raw = await rpc(two.huskId, "tools/call", {
+    name: "list_projects",
+    arguments: {},
+  });
+  expect(raw.ok).toBe(true);
+  expect(answerOf(raw).result.isError).toBe(true);
+  // A minute later, the calls are free again.
+  h.advance(60_000);
+  expect(await called(one.huskId)).toBe("ok");
+  expect(await called(two.huskId)).toBe("ok");
+});
+
+test("#371: an agent-started thread with no husk is open while it has a queued turn", async () => {
+  // A cap of 1: the child's turn waits for alice's running turn, with no husk.
+  const { alice, p, s, tool } = await fixture({
+    agentLimits: { openThreadsPerSender: 1 },
+    lifecycle: { maxConcurrentTurns: 1 },
+  });
+  const caller = await runningTurn(alice, s);
+  const start = () =>
+    tool(caller.huskId, "start_thread", {
+      projectId: p,
+      turnId: crypto.randomUUID(),
+      text: "go",
+    });
+  const child = await start();
+  await until(async () =>
+    (
+      await alice.client.req("GET", `/api/threads/${child.thread.id}/turns`)
+    ).body.turns.some((t: { waiting: string | null }) => t.waiting === "cap"),
+  );
+  expect(
+    await countRows("SELECT count(*) AS n FROM husks WHERE thread_id = $1", [
+      child.thread.id,
+    ]),
+  ).toBe(0);
+  expect((await start()).error.code).toBe("open-thread-limit");
+  // With its turn cancelled, it has no husk and no turn: not open.
+  const cancelled = await alice.client.req(
+    "POST",
+    `/api/threads/${child.thread.id}/turns/${child.turn.id}/cancel`,
+    {},
+  );
+  expect(cancelled.status).toBeLessThan(300);
+  await ended(child.turn.id);
+  expect((await start()).thread).toBeDefined();
 });

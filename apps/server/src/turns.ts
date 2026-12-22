@@ -1662,11 +1662,17 @@ export class Turns {
       nestedIncus: thread.nested_incus as boolean,
     };
     const choice = await this.deps.templates.choose(project.id, hostId);
-    if (choice === "wait") return { waiting: "template" };
+    if (choice === "wait") {
+      // No spawn runs during the wait, so the next capacity report frees
+      // the room. `hold` reserves it again when the spawn starts.
+      this.deps.hub.release(hostId, huskId);
+      return { waiting: "template" };
+    }
     if ("failed" in choice) {
       // A spawn that timed out can still make the husk on the host (#449).
       // Keep its row and room, so its late result lands on a known husk.
       if (await this.deps.hub.jobs.hostOf(`spawn:${huskId}`)) {
+        this.deps.hub.release(hostId, huskId);
         return fail(choice.failed);
       }
       // No spawn went to the host, so forget the husk and the room that
@@ -1680,6 +1686,9 @@ export class Turns {
       this.onThreadChanged?.(threadId);
       return fail(choice.failed);
     }
+    // A capacity report during the spawn can come before Incus copies the
+    // VM, so the reservation stays until the spawn ends (#601).
+    this.deps.hub.hold(hostId, huskId, { size, gpus: 0 });
     // The same job ID on a retry, so the host spawns the husk once.
     const result = await runJob(
       this.deps.hub,
@@ -1695,7 +1704,7 @@ export class Turns {
         gpus: 0,
         ...(restoreFrom ? { restoreFrom } : {}),
       },
-    );
+    ).finally(() => this.deps.hub.release(hostId, huskId));
     // The spawn may still finish; the next turn joins the same job ID.
     if (result === "timeout") return fail(HOST_TIMEOUT_REASON);
     if (

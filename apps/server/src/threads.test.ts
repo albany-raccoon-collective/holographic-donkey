@@ -10,6 +10,7 @@ import {
   type FakeAgentRunner,
   type FakeAgentRunnerOptions,
   HUSK_DELETED_REASON,
+  type HuskSize,
   LineDecoder,
   type StreamChannel,
 } from "@holographic-donkey/protocol";
@@ -2004,6 +2005,121 @@ describe("GitHub tokens", () => {
       ok: false,
       error: { code: "no-active-turn" },
     });
+  });
+
+  test("a capacity report during a spawn does not free its room until the spawn ends (#601)", async () => {
+    const { alice, threadId, projectId, host } = await creatingHusk();
+    const [project] = await h.db.query<{ husk_size: HuskSize }>(
+      "SELECT husk_size FROM projects WHERE id = $1",
+      [projectId],
+    );
+    const size = project?.husk_size as HuskSize;
+    const hub = h.app.services.hub;
+    // The fake host reports the same room on each connect, so a report does
+    // not show the husk.
+    const free = hub.capacity("host-1");
+    if (!free) throw new Error("no capacity");
+    const all = {
+      size: {
+        cpus: free.cpus.free,
+        memoryMiB: free.memoryMiB.free,
+        diskGiB: free.diskGiB.free,
+      },
+      gpus: 0,
+    };
+    const rest = {
+      size: {
+        cpus: all.size.cpus - size.cpus,
+        memoryMiB: all.size.memoryMiB - size.memoryMiB,
+        diskGiB: all.size.diskGiB - size.diskGiB,
+      },
+      gpus: 0,
+    };
+    /** A new connection of the fake host sends a new capacity report. */
+    const report = async () => {
+      const before = hub.capacity("host-1");
+      await host.connect();
+      await until(() => {
+        const now = hub.capacity("host-1");
+        return now !== undefined && now !== before;
+      });
+    };
+    await report();
+    // The spawn runs, so its room stays reserved: the rest is free, and
+    // not more.
+    expect(hub.place(all)).toBeUndefined();
+    expect(hub.place(rest)).toBe("host-1");
+    await report();
+    host.agent.completeJobs();
+    // The turn runs after the spawn ended.
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "running",
+    );
+    // The room stays reserved until the next report, which frees it.
+    expect(hub.place(all)).toBeUndefined();
+    await report();
+    expect(hub.place(all)).toBe("host-1");
+  });
+
+  test("a failure between place and hold holds no room after the next capacity report (#601)", async () => {
+    const { alice, threadId, projectId } = await sharedThread("creator");
+    const host = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+      runner: { autoComplete: false },
+    });
+    await readyTemplate(h, projectId, "host-1");
+    const hub = h.app.services.hub;
+    await until(() => hub.capacity("host-1") !== undefined);
+    const free = hub.capacity("host-1");
+    if (!free) throw new Error("no capacity");
+    const all = {
+      size: {
+        cpus: free.cpus.free,
+        memoryMiB: free.memoryMiB.free,
+        diskGiB: free.diskGiB.free,
+      },
+      gpus: 0,
+    };
+    // The INSERT of the new husk, after `place`, fails one time.
+    const db = h.app.services.db;
+    const query = db.query;
+    let thrown = false;
+    db.query = (async (text: string, params?: unknown[]) => {
+      if (text.includes("INSERT INTO husks")) {
+        db.query = query;
+        thrown = true;
+        throw new Error("test: insert failed");
+      }
+      return query(text, params);
+    }) as typeof query;
+    const turnId = crypto.randomUUID();
+    await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
+      turnId,
+      text: "Clone it",
+    });
+    await until(() =>
+      h.lines.some((line) => line.includes("thread pump failed")),
+    );
+    expect(thrown).toBe(true);
+    // place reserved the room, and nothing holds it.
+    expect(hub.place(all)).toBeUndefined();
+    // Cancel the queued turn, so no retry places the husk again.
+    const cancelled = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/turns/${turnId}/cancel`,
+    );
+    expect(cancelled.status).toBe(202);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "cancelled",
+    );
+    expect(host.agent.runningJobIds).toHaveLength(0);
+    const before = hub.capacity("host-1");
+    await host.connect();
+    await until(() => {
+      const now = hub.capacity("host-1");
+      return now !== undefined && now !== before;
+    });
+    expect(hub.place(all)).toBe("host-1");
   });
 
   test("a creating husk gets no read token after its spawn times out", async () => {

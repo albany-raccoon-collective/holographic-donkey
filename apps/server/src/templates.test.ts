@@ -169,6 +169,57 @@ describe("template builds", () => {
     });
   });
 
+  test("a turn that waits for the template holds no room, and its spawn holds the room again (#601)", async () => {
+    const alice = await owner();
+    const one = await connectHost(h, "host-1", {
+      host: { autoComplete: false },
+    });
+    const hub = h.app.services.hub;
+    const projectId = await project(alice);
+    await until(() => builds(one.agent).length === 1);
+    const threadId = await thread(alice, projectId);
+    await send(alice, threadId);
+    await until(async () => {
+      const [turn] = await turns(alice, threadId);
+      return turn?.status === "queued" && turn.waiting === "template";
+    });
+    const free = hub.capacity("host-1");
+    if (!free) throw new Error("no capacity");
+    const all = {
+      size: {
+        cpus: free.cpus.free,
+        memoryMiB: free.memoryMiB.free,
+        diskGiB: free.diskGiB.free,
+      },
+      gpus: 0,
+    };
+    /** A new connection of the fake host sends the same capacity report. */
+    const report = async () => {
+      const before = hub.capacity("host-1");
+      await one.connect();
+      await until(() => {
+        const now = hub.capacity("host-1");
+        return now !== undefined && now !== before;
+      });
+    };
+    // No spawn runs during the wait, so a report frees the husk's room.
+    expect(hub.place(all)).toBeUndefined();
+    await report();
+    expect(hub.place(all)).toBe("host-1");
+    await report();
+    // The build ends and the spawn starts: a report does not free its room.
+    one.agent.completeJobs();
+    await until(() => spawns(one.agent).length === 1);
+    await report();
+    expect(hub.place(all)).toBeUndefined();
+    one.agent.completeJobs();
+    await until(
+      async () => (await turns(alice, threadId))[0]?.status === "completed",
+    );
+    await report();
+    expect(hub.place(all)).toBe("host-1");
+  });
+
   test("a new project reads the base branch head once for all connected hosts", async () => {
     const alice = await owner();
     const one = await connectHost(h, "host-1", {

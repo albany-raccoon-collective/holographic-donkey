@@ -7,7 +7,8 @@ import { ErrorText, useLoad } from "./ui.tsx";
 /**
  * The page with the sidebar: the user's threads in groups, and the other
  * screens at the bottom (#451). At phone width, a menu button opens it.
- * `children` gets `reload`, which loads the threads again.
+ * `children` gets `reload`, which loads the threads again, and the threads,
+ * or undefined while they load.
  */
 export function Shell({
   user,
@@ -18,7 +19,7 @@ export function Shell({
   user: User;
   path: string;
   onLogout: () => void;
-  children: (reload: () => void) => ReactNode;
+  children: (reload: () => void, threads: Thread[] | undefined) => ReactNode;
 }) {
   // Each new path loads the threads again, as the thread list page did.
   const threads = useLoad(
@@ -143,7 +144,9 @@ export function Shell({
           </div>
         </nav>
       </aside>
-      <main className="page">{children(threads.reload)}</main>
+      <main className="page">
+        {children(threads.reload, threads.data?.threads)}
+      </main>
     </div>
   );
 }

@@ -128,6 +128,8 @@ type FakeThread = {
   activeTurnId: string | null;
   /** When a member archived the thread (#460). Absent means not archived. */
   archivedAt?: string | null;
+  /** The thread whose agent started this one (#370). Absent means a person. */
+  parentThreadId?: string | null;
   /** When each member last opened the thread page (#460). */
   seenAt?: Record<string, string>;
   createdAt: string;
@@ -1041,6 +1043,82 @@ export function createFakeApi({
       reason: restoreFailedReason(restoreError),
     },
   );
+  // Messages and threads from agents (#372). The agent of "Codeword notes"
+  // started "Split the notes parser" and sent its first message. Bob's
+  // private thread, which Alice is not in, sent a message to "Codeword notes"
+  // and started a thread that Bob shared with Alice. So Alice sees a link and
+  // a title for the first, and only "From another thread" for the second.
+  const agentSource = (threadId: string, turnId: string) => ({
+    kind: "agent" as const,
+    threadId,
+    turnId,
+  });
+  const withScript = (threadId: string, turnIds: string[]) => {
+    const target = threads.get(threadId);
+    if (!target) return;
+    for (const turnId of turnIds) {
+      const turn = turns.get(turnId);
+      if (!turn) continue;
+      const more: AgentEvent[] = [
+        ...script(turn),
+        {
+          type: "turn.ended",
+          turnId: turn.id,
+          outcome: { status: "completed" },
+        },
+      ];
+      target.events.push(
+        ...more.map((event, i) => ({
+          seq: target.events.length + i + 1,
+          event,
+        })),
+      );
+    }
+  };
+  seedThread(
+    "thread-10",
+    "Split the notes parser",
+    DAY / 3,
+    { state: "paused", lastUsedAt: Date.now() - DAY / 3, restored: null },
+    { parentThreadId: "thread-1" },
+  );
+  seedTurn(
+    "turn-10",
+    "user-alice",
+    "Move the parser in notes.txt handling to its own module, then tell me the new path.",
+    "completed",
+    success,
+    {
+      threadId: "thread-10",
+      at: Date.now() - DAY / 3,
+      source: agentSource("thread-1", "turn-1"),
+    },
+  );
+  withScript("thread-10", ["turn-10"]);
+  seedThread(
+    "thread-11",
+    "Bob's private plan",
+    DAY / 4,
+    { state: "paused", lastUsedAt: Date.now() - DAY / 4, restored: null },
+    { creatorUserId: "user-bob", memberIds: ["user-bob"] },
+  );
+  seedThread("thread-12", "Bob's plan follow-up", DAY / 5, null, {
+    creatorUserId: "user-bob",
+    memberIds: ["user-bob", "user-alice"],
+    parentThreadId: "thread-11",
+  });
+  seedTurn(
+    "turn-1b",
+    "user-bob",
+    "The plan needs the codeword file. Is notes.txt final?",
+    "completed",
+    success,
+    {
+      at: Date.now() - DAY / 4,
+      source: agentSource("thread-11", "turn-11"),
+    },
+  );
+  withScript("thread-1", ["turn-1b"]);
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -1094,6 +1172,7 @@ export function createFakeApi({
     activeTurnId: t.activeTurnId,
     turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),
     archivedAt: t.archivedAt ?? null,
+    parentThreadId: t.parentThreadId ?? null,
     restoreFailed: t.restoreFailed ?? null,
     notices: (t.notices ?? [])
       .slice(-50)

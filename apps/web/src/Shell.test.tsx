@@ -37,6 +37,7 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     activeTurnId: null,
     turnQueued: false,
     archivedAt: null,
+    parentThreadId: null,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",

@@ -64,6 +64,7 @@ function thread(change: Partial<Thread> = {}): Thread {
     activeTurnId: null,
     turnQueued: false,
     archivedAt: null,
+    parentThreadId: null,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",
@@ -127,6 +128,7 @@ async function openThread(
   me: User = alice,
   portals: Portal[] = [],
   onChanged?: () => void,
+  threads?: Thread[],
 ) {
   net.answer(`GET /api/threads/${t.id}/portals`, {
     status: 200,
@@ -143,6 +145,7 @@ async function openThread(
       me={me}
       onSessionEnded={() => sessionEnded++}
       onChanged={onChanged}
+      threads={threads}
     />,
   );
   const socket = FakeSocket.all.at(-1);
@@ -320,6 +323,165 @@ describe("GitHub messages (#580)", () => {
     expect(github?.querySelector(".item-prompt")?.textContent).toBe(eventText);
     expect(person?.querySelector(".source-mark")).toBeNull();
     expectNoInjectedMarkup(page);
+  });
+});
+
+describe("agent messages and thread links (#372)", () => {
+  const agent = (threadId: string) =>
+    ({ kind: "agent", threadId, turnId: "turn-x" }) as const;
+  const source = thread({ id: "thread-src", title: hostile("source title") });
+  const child = thread({
+    id: "thread-child",
+    title: "Child thread",
+    parentThreadId: "thread-1",
+  });
+  const other = thread({ id: "thread-other", title: "Other thread" });
+
+  test("links a message from a thread that the reader is in, with its title", async () => {
+    const { page, socket } = await openThread(
+      thread(),
+      [turn("turn-1", { source: agent("thread-src"), text: "from agent" })],
+      alice,
+      [],
+      undefined,
+      [thread(), source, other],
+    );
+    await step(() => socket.send(started("turn-1")));
+    const [message] = [...page.querySelectorAll("article.turn-user")];
+    const mark = message?.querySelector(".source-mark");
+    expect(mark?.textContent).toBe(
+      `From another thread ${hostile("source title")}`,
+    );
+    const link = mark?.querySelector("a");
+    expect(link?.getAttribute("href")).toBe("/threads/thread-src");
+    expect(link?.textContent).toBe(hostile("source title"));
+    expect(message?.getAttribute("aria-label")).toBe(
+      "Message from another thread, sent as Alice (you)",
+    );
+    expect(message?.querySelector(".item-prompt")?.textContent).toBe(
+      "from agent",
+    );
+    expectNoInjectedMarkup(page);
+  });
+
+  test("shows no link and no title for a thread that the reader is not in", async () => {
+    const { page, socket } = await openThread(
+      thread(),
+      [
+        turn("turn-1", { source: agent("thread-src") }),
+        turn("turn-2", { source: agent("thread-src"), status: "queued" }),
+      ],
+      alice,
+      [],
+      undefined,
+      [thread(), other],
+    );
+    await step(() => socket.send(started("turn-1")));
+    const marks = [...page.querySelectorAll("article.turn-user .source-mark")];
+    expect(marks).toHaveLength(2);
+    for (const mark of marks) {
+      expect(mark.textContent).toBe("From another thread");
+      expect(mark.querySelector("a")).toBeNull();
+    }
+    expect(page.textContent).not.toContain("source title");
+  });
+
+  test("a queued agent message links to its thread", async () => {
+    const { page } = await openThread(
+      thread(),
+      [turn("turn-1", { source: agent("thread-src"), status: "queued" })],
+      alice,
+      [],
+      undefined,
+      [thread(), source],
+    );
+    const link = page.querySelector("article.turn-user .source-mark a");
+    expect(link?.getAttribute("href")).toBe("/threads/thread-src");
+  });
+
+  test("a person's message and a GitHub message keep their marks", async () => {
+    const { page, socket } = await openThread(
+      thread(),
+      [turn("turn-1"), turn("turn-2", { source: "github" })],
+      alice,
+      [],
+      undefined,
+      [thread(), source],
+    );
+    await step(() => {
+      socket.send(started("turn-1"));
+      socket.send(started("turn-2"));
+    });
+    const [person, github] = [...page.querySelectorAll("article.turn-user")];
+    expect(person?.querySelector(".source-mark")).toBeNull();
+    expect(github?.querySelector(".source-mark")?.textContent).toBe(
+      "From GitHub subscribed by you",
+    );
+  });
+
+  test("links the parent that the reader is in", async () => {
+    const { page } = await openThread(
+      thread({ parentThreadId: "thread-src" }),
+      [],
+      alice,
+      [],
+      undefined,
+      [thread(), source],
+    );
+    const parent = page.querySelector(".thread-parent");
+    expect(parent?.textContent).toBe(`Started by ${hostile("source title")}`);
+    expect(parent?.querySelector("a")?.getAttribute("href")).toBe(
+      "/threads/thread-src",
+    );
+    // A thread with a parent and no children has no "Started threads".
+    expect(page.textContent).not.toContain("Started threads");
+    expectNoInjectedMarkup(page);
+  });
+
+  test("shows a parent that the reader is not in with no link and no title", async () => {
+    const { page } = await openThread(
+      thread({ parentThreadId: "thread-src" }),
+      [],
+      alice,
+      [],
+      undefined,
+      [thread(), other],
+    );
+    const parent = page.querySelector(".thread-parent");
+    expect(parent?.textContent).toBe("Started by another thread");
+    expect(parent?.querySelector("a")).toBeNull();
+  });
+
+  test("lists the started threads that the reader is in", async () => {
+    const second = thread({
+      id: "thread-child-2",
+      title: "Second child",
+      parentThreadId: "thread-1",
+    });
+    const { page } = await openThread(thread(), [], alice, [], undefined, [
+      thread(),
+      child,
+      other,
+      second,
+    ]);
+    const section = page.querySelector('[aria-label="Started threads"]');
+    const links = [...(section?.querySelectorAll("a") ?? [])];
+    expect(links.map((a) => [a.getAttribute("href"), a.textContent])).toEqual([
+      ["/threads/thread-child", "Child thread"],
+      ["/threads/thread-child-2", "Second child"],
+    ]);
+    expect(page.querySelector(".thread-parent")).toBeNull();
+  });
+
+  test("shows no family section without a parent or children", async () => {
+    const { page } = await openThread(thread(), [], alice, [], undefined, [
+      thread(),
+      other,
+      thread({ id: "thread-x", parentThreadId: "thread-other" }),
+    ]);
+    expect(page.querySelector(".thread-family")).toBeNull();
+    expect(page.textContent).not.toContain("Started threads");
+    expect(page.textContent).not.toContain("Started by");
   });
 });
 

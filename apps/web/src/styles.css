@@ -1267,3 +1267,22 @@ button.link:hover:not(:disabled) {
 .subscription-filter {
   overflow-wrap: anywhere;
 }
+
+/* The parent and the started threads of a thread (#372). */
+.thread-family p {
+  margin: 4px 0 0;
+}
+.thread-family ul {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.thread-family li {
+  display: inline;
+  margin-left: 6px;
+}
+.thread-family a,
+.source-mark a {
+  overflow-wrap: anywhere;
+}

@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
-import { ApiError, api, type Session, type User } from "./api.ts";
+import { ApiError, api, type Session, type Thread, type User } from "./api.ts";
 import { AccountPage } from "./pages/account.tsx";
 import { AdminPage } from "./pages/admin.tsx";
 import {
@@ -131,12 +131,13 @@ export function App() {
   } else {
     page = (
       <Shell user={session.user} path={path} onLogout={logout}>
-        {(reloadThreads) => (
+        {(reloadThreads, threads) => (
           <ActivePage
             path={path}
             user={session.user}
             onLoggedOut={loggedOut}
             onThreadChanged={reloadThreads}
+            threads={threads}
           />
         )}
       </Shell>
@@ -163,11 +164,13 @@ function ActivePage({
   user,
   onLoggedOut,
   onThreadChanged,
+  threads,
 }: {
   path: string;
   user: User;
   onLoggedOut: () => void;
   onThreadChanged: () => void;
+  threads: Thread[] | undefined;
 }) {
   const id = segment(path.match(/^\/threads\/([^/]+)$/)?.[1]);
   if (id) {
@@ -178,6 +181,7 @@ function ActivePage({
         me={user}
         onSessionEnded={onLoggedOut}
         onChanged={onThreadChanged}
+        threads={threads}
       />
     );
   }

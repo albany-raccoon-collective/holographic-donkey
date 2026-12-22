@@ -1434,18 +1434,35 @@ describe("efforts", () => {
     expect(await notices(alice, threadId)).toEqual([]);
   });
 
-  test("a turn with no effort on an old runner starts at once, with no wait for its report", async () => {
+  test("turnIdEnv: true goes only to a runner that accepts it; an old runner gets turns without it after one wait for its report (#617)", async () => {
     await h.close();
-    // Longer than `until` waits, so a wait for the report fails the test.
-    h = await startServer({ runnerAcceptsTimeoutMs: 60_000 });
+    const wait = 1500;
+    h = await startServer({ runnerAcceptsTimeoutMs: wait });
     const { alice, threadId } = await sharedThread();
     const { host, starts } = await recordingHost({ turnStartFields: null });
     await send(alice, threadId);
+    await until(() => allDone(alice, threadId), wait + 3000);
+    const sentAt = Date.now();
     await send(alice, threadId, { effort: null });
     await until(() => allDone(alice, threadId));
+    // The second turn.start on the channel does not wait again.
+    expect(Date.now() - sentAt).toBeLessThan(wait);
+    expect(starts()).toHaveLength(2);
+    expect(starts().some((start) => "turnIdEnv" in start)).toBe(false);
     expect(starts().some((start) => "effort" in start)).toBe(false);
     expect([...host.runners.values()][0]?.refusedStarts).toEqual([]);
     expect(await notices(alice, threadId)).toEqual([]);
+  });
+
+  test("a runner that accepts turnIdEnv gets turnIdEnv: true in each turn.start (#617)", async () => {
+    const { alice, threadId } = await sharedThread();
+    const { host, starts } = await recordingHost();
+    await send(alice, threadId);
+    await send(alice, threadId);
+    await until(() => allDone(alice, threadId));
+    expect(starts()).toHaveLength(2);
+    expect(starts().every((start) => start.turnIdEnv === true)).toBe(true);
+    expect([...host.runners.values()][0]?.refusedStarts).toEqual([]);
   });
 
   test("a turn with an effort on an old runner runs without it and shows a notice; the channel waits once", async () => {

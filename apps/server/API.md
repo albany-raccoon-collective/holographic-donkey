@@ -126,7 +126,8 @@ type Thread = {
 - `cap`: the sender already has their cap of running turns, on any thread. The turn holds no host room. It starts when one of the sender's turns ends.
 - `room`: no host has room. It starts when room comes back.
 - `template`: the project's setup template builds.
-- `husk`: a turn of another thread in the same husk runs (#613). The turns of one husk run one at a time. When that turn ends, the first queued turn of the husk's threads starts: a send-now turn first, then the oldest.
+- `husk`: a turn of another thread in the same husk runs, for a husk whose runner does not accept `turnIdEnv` (#613). The turns of one husk run one at a time. When that turn ends, the first queued turn of the husk's threads starts: a send-now turn first, then the oldest.
+  A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time, and its turns do not wait with `husk` (#617).
 
 Usernames match `^[a-z0-9][a-z0-9_-]{1,31}$`, compared in lowercase.
 
@@ -325,8 +326,11 @@ An unexpected failure gets `internal`.
 **Husk calls** (#370). The agent in a husk calls the same tools through its token relay, not over the network.
 The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and the server answers with one `husk.mcp.result` for the same `requestId` (packages/protocol, #368).
 
-- The server runs each message with the same JSON-RPC handler and tools as `/mcp`, in both eras, as the sender of the husk's running turn, with scope `send` (#367 D2 D, #367 U2). The tools then allow what that user can do in the web UI, in every project, also projects of other owners. A start still needs the project owner, as `POST /api/threads` does.
-- `no-active-turn`: the husk has no running turn, the call's `turnId` (#592) is not the husk's running turn, or the husk is not on the calling host. This is for every message, also `initialize`, `tools/list`, and notifications.
+- The server runs each message with the same JSON-RPC handler and tools as `/mcp`, in both eras, as the sender of the turn that the call names, with scope `send` (#367 D2 D, #367 U2, #617). The tools then allow what that user can do in the web UI, in every project, also projects of other owners. A start still needs the project owner, as `POST /api/threads` does.
+- `no-active-turn`: the husk has no running turn, the call's `turnId` (#592) is not a running turn of the husk, or the husk is not on the calling host. This is for every message, also `initialize`, `tools/list`, and notifications.
+- The call runs as the sender of the turn that it names (#617). The husk names its turn in the relay header `x-hd-turn-id`, and then `turnIdFrom` is `husk` (#616).
+- A call whose `turnId` the host agent chose (`turnIdFrom: "host"`) gets `no-active-turn` while two or more turns run in the husk (#617).
+- The check binds a call to the husk, not to a process in it. So a turn in a husk can name another running turn of the same husk. That turn's sender can be a different user, because a subthread gets its parent's members (#608 decision 3A).
 - A call of an ended turn gets `no-active-turn` while a later turn runs in the husk, also when the host agent sends it again after a reconnect (#371).
 - The server checks the turn when the message comes. A call that runs when its turn ends still finishes. The next call gets `no-active-turn`.
 - A tool error, and a JSON-RPC error, is in the answer, not a relay error. `unavailable` says only that the call did not run.
@@ -336,6 +340,13 @@ The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and
 - The text that the harness gets for an agent message starts with one header line: `[Message from the agent of thread <id> (title "<title>"). To reply, call the send_message tool with threadId <id>.]`. The title is the source thread's title when the server sends `turn.start`, in JSON quotes, with control characters and line breaks as spaces. The server reads the title again each time it sends `turn.start` for the turn, such as after a reconnect. The stored message text, which `Turn.text` shows, has no header. A message from a person has no header.
 - The header line gives the source thread's title to the agent of the target thread, so members of the target thread who cannot open the source thread can learn the title through that agent (#367 D5 A).
 - The husk listener has no `/mcp`. Husks reach the tools only through the relay.
+
+**Husk tokens** (#617). The host agent sends each token request of a husk's helpers as `token.request`, with the husk's ID and, when the husk named one, the turn's ID (#616).
+
+- A request that names a turn gets an answer only while that turn is running in the calling husk. Else it gets `no-active-turn`.
+- A `turn` request that names no turn gets the token of the husk's running turn only while exactly one turn runs in the husk. With none, or two or more, it gets `no-active-turn`.
+- A `github` request that names no turn, such as `git push` from the terminal, gets a token while any turn of the husk runs, because every thread in a husk has one creator (#608 decision 2A). The clone of a new husk names no turn and needs no running turn.
+- As for husk calls, a turn can name another running turn of the same husk.
 
 **Subthreads** (#613, #608 stage 1).
 `start_subthread` makes a subthread that runs in the husk of the calling thread.
@@ -354,6 +365,10 @@ It makes no husk, and the scheduler reserves no host room for it.
   It is open while its husk is not stopped or deleted.
 - Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads.
   A turn waits with `waiting: "husk"` while a turn of another thread of the husk runs.
+- A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time (#617), one turn at a time for each thread.
+  The server then sends `turnIdEnv: true` in `turn.start`, and the runner sets `HD_TURN_ID` for the turn.
+  The husk runs a turn beside other turns only while each of its running turns got `turnIdEnv`.
+  A husk whose runner does not accept it runs one turn at a time, as above.
 - A subthread starts in `/workspace/repo`.
   The start message tells it what to do, such as to make its own worktree at `/workspace/worktrees/<subthread ID>`.
 - It uses the owner's terminal, portals, and services.

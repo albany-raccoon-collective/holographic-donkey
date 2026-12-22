@@ -124,6 +124,7 @@ The two fakes talk only through encoded frames, so connect them with `createTran
   The relay body never has `turnId`, and the schemas refuse one.
   The host agent copies the header value into `turnId` of `token.request` (for `turn` and `github`) or of `husk.mcp`, and sends `turnIdFrom: "husk"` in `husk.mcp`.
   The server checks that the named turn is running in that husk, and else answers `no-active-turn`.
+  The check binds a call to the husk, not to a process in it. So a turn in a husk can name another running turn of the same husk. That turn's sender can be a different user, because a subthread gets its parent's members (decision 3A of #608).
   Husks keep the runner and helpers they were made with, so an older husk sends no header for a long time.
   The fallback rule for a call that names no turn: it gets the answer of #592 only while exactly one turn runs in the husk.
   With two or more running turns, a `turn` token request or a `husk.mcp` call that names no turn gets `no-active-turn`.

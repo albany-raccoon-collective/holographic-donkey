@@ -1,7 +1,5 @@
 import {
   type GithubEventKind as ApiGithubEventKind,
-  GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS,
-  GITHUB_SUBSCRIPTION_MAX_EXPIRY_DAYS,
   type GithubSubscription,
   type GithubSubscriptionEndReason,
   type GithubSubscriptionFilter,
@@ -24,9 +22,6 @@ import type { Turns } from "./turns.ts";
 // The message text is the server's: event text is quoted between random
 // boundary lines, and the text of outside authors is never in it.
 
-/** A subscription ends this many days after it starts, by default. */
-export const DEFAULT_EXPIRY_DAYS = GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS;
-export const MAX_EXPIRY_DAYS = GITHUB_SUBSCRIPTION_MAX_EXPIRY_DAYS;
 /** The most active subscriptions of one thread. */
 export const MAX_THREAD_SUBSCRIPTIONS = 20;
 /** The most active subscriptions of one user, on all threads. */
@@ -75,14 +70,10 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 const sameKinds: Same<GithubEventKind, ApiGithubEventKind> = true;
 void sameKinds;
 
-export type SubscriptionFilter = GithubSubscriptionFilter;
-
 /** The fields of a new subscription, for the route and `subscribe_github`. */
 export const SUBSCRIBE_FIELDS = SubscribeGithubRequestSchema.shape;
 export const SubscribeSchema = SubscribeGithubRequestSchema;
 export type SubscribeInput = z.infer<typeof SubscribeSchema>;
-
-export type EndReason = GithubSubscriptionEndReason;
 
 const iso = (value: unknown) =>
   value ? new Date(value as string).toISOString() : null;
@@ -92,7 +83,7 @@ export function subscriptionView(row: Row): GithubSubscription {
   const kinds = (
     typeof row.kinds === "string" ? JSON.parse(row.kinds) : row.kinds
   ) as GithubEventKind[];
-  const filter: SubscriptionFilter =
+  const filter: GithubSubscriptionFilter =
     row.filter_type === "number"
       ? { type: "number", number: Number(row.filter_number) }
       : row.filter_type === "branch"
@@ -109,10 +100,9 @@ export function subscriptionView(row: Row): GithubSubscription {
     createdAt: iso(row.created_at) as string,
     expiresAt: iso(row.expires_at) as string,
     endedAt: iso(row.ended_at),
-    endReason: (row.end_reason as EndReason | null) ?? null,
+    endReason: (row.end_reason as GithubSubscriptionEndReason | null) ?? null,
   };
 }
-export type GithubSubscriptionView = GithubSubscription;
 
 /** One stored event, as the matcher and the message read it. */
 interface EventRow {
@@ -365,7 +355,7 @@ export class GithubSubscriptions {
     userId: string,
     threadId: string,
     input: SubscribeInput,
-  ): Promise<GithubSubscriptionView> {
+  ): Promise<GithubSubscription> {
     const thread = await memberThread(this.deps.db, userId, threadId);
     const db = this.deps.db;
     const credential = await db.query(
@@ -474,7 +464,7 @@ export class GithubSubscriptions {
     userId: string,
     threadId: string,
     subscriptionId: string,
-  ): Promise<GithubSubscriptionView> {
+  ): Promise<GithubSubscription> {
     await memberThread(this.deps.db, userId, threadId);
     const rows = await this.deps.db.query(
       `UPDATE github_subscriptions SET ended_at = $3, end_reason = 'unsubscribed'
@@ -498,10 +488,7 @@ export class GithubSubscriptions {
   }
 
   /** A member's view of the thread's active subscriptions, oldest first. */
-  async list(
-    userId: string,
-    threadId: string,
-  ): Promise<GithubSubscriptionView[]> {
+  async list(userId: string, threadId: string): Promise<GithubSubscription[]> {
     await memberThread(this.deps.db, userId, threadId);
     await this.endExpired();
     const rows = await this.deps.db.query(
@@ -512,7 +499,7 @@ export class GithubSubscriptions {
     return rows.map(subscriptionView);
   }
 
-  private async view(id: string): Promise<GithubSubscriptionView> {
+  private async view(id: string): Promise<GithubSubscription> {
     const row = await one(
       this.deps.db,
       "SELECT * FROM github_subscriptions WHERE id = $1",

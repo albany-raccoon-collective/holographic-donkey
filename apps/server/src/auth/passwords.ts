@@ -1,9 +1,9 @@
-// Passwords follow NIST SP 800-63B: 12 to 128 characters of any Unicode, no
-// character class rules, no forced changes, and no common passwords. Hashing
-// is Argon2id through Bun.password.
+import { passwordLengthProblem } from "@holographic-donkey/protocol";
 
-export const MIN_PASSWORD_LENGTH = 12;
-export const MAX_PASSWORD_LENGTH = 128;
+// Passwords follow NIST SP 800-63B: 12 to 128 characters of any Unicode, no
+// character class rules, no forced changes, and no common passwords. The
+// length limits and their check are in `packages/protocol`, so the web uses
+// the same ones. Hashing is Argon2id through Bun.password.
 
 const ARGON2 = {
   algorithm: "argon2id",
@@ -29,13 +29,8 @@ async function commonPasswords(): Promise<Set<string>> {
 export async function passwordProblem(
   password: string,
 ): Promise<string | undefined> {
-  const length = [...password.normalize("NFC")].length;
-  if (length < MIN_PASSWORD_LENGTH) {
-    return `Use at least ${MIN_PASSWORD_LENGTH} characters.`;
-  }
-  if (length > MAX_PASSWORD_LENGTH) {
-    return `Use at most ${MAX_PASSWORD_LENGTH} characters.`;
-  }
+  const length = passwordLengthProblem(password);
+  if (length) return length;
   if ((await commonPasswords()).has(password.toLowerCase())) {
     return "This password is too common. Choose another one.";
   }

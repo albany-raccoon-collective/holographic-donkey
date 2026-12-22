@@ -1,3 +1,4 @@
+import type { McpTokenScope, McpTokenView } from "@holographic-donkey/protocol";
 import { randomToken, sha256 } from "../crypto.ts";
 import { type Db, one } from "../db.ts";
 import { toUser, type User } from "./sessions.ts";
@@ -8,9 +9,7 @@ import { toUser, type User } from "./sessions.ts";
 // on `/mcp`: the browser API takes the session cookie and nothing else.
 
 /** `read`: the read tools. `send`: the read tools and the send tools. */
-export type McpScope = "read" | "send";
-export const MCP_SCOPES = ["read", "send"] as const;
-export const MCP_EXPIRY_DAYS = [7, 30, 90] as const;
+export type McpScope = McpTokenScope;
 export const MCP_TOKEN_PREFIX = "hd_mcp_";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -51,7 +50,7 @@ const toToken = (row: McpTokenRow): McpToken => ({
 const EXPIRED_LISTED_MS = 7 * DAY_MS;
 
 /** The token as the API shows it at `now`: never the value or the hash. */
-export const mcpTokenView = (token: McpToken, now: Date) => ({
+export const mcpTokenView = (token: McpToken, now: Date): McpTokenView => ({
   id: token.id,
   name: token.name,
   scope: token.scope,

@@ -30,8 +30,6 @@ const EXPIRE_INTERVAL_MS = 60 * 1000;
 /** Only projects with a thread used in this time are polled. */
 export const POLL_USED_WITHIN_MS = 7 * 24 * 60 * 60 * 1000;
 
-export type { TemplateState };
-
 /**
  * The template a spawn copies, or "wait" while the project's first build on
  * the host runs. `templateId` is null for `HUSK_TEMPLATE`, which a spawn

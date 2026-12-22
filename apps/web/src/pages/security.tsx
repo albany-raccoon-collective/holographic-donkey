@@ -1,3 +1,12 @@
+import type {
+  AddPasskeyRequest,
+  PasskeyAdded,
+  ReauthRequest,
+  ReauthResponse,
+  RecoveryCodesResponse,
+  TotpCodeRequest,
+  TotpSetupResponse,
+} from "@holographic-donkey/protocol";
 import {
   browserSupportsWebAuthn,
   startAuthentication,
@@ -124,7 +133,7 @@ export function SecondFactorSetup({
   const startTotp = () =>
     action.run(async () => {
       const result = await guard(() =>
-        api.post<{ secret: string; otpauthUrl: string }>("/api/me/totp/setup"),
+        api.post<TotpSetupResponse>("/api/me/totp/setup"),
       );
       setTotp({ secret: result.secret, url: result.otpauthUrl });
     });
@@ -133,7 +142,9 @@ export function SecondFactorSetup({
     event.preventDefault();
     action.run(async () => {
       const result = await guard(() =>
-        api.post<FactorAdded>("/api/me/totp/confirm", { code: code.trim() }),
+        api.post<FactorAdded>("/api/me/totp/confirm", {
+          code: code.trim(),
+        } satisfies TotpCodeRequest),
       );
       setTotp(null);
       setCode("");
@@ -149,10 +160,10 @@ export function SecondFactorSetup({
           options: PasskeyCreationOptions;
         }>("/api/me/passkeys/options");
         const response = await startRegistration({ optionsJSON: options });
-        return api.post<FactorAdded>("/api/me/passkeys", {
-          response,
+        return api.post<PasskeyAdded>("/api/me/passkeys", {
+          response: { ...response },
           name: passkeyName.trim() || "Passkey",
-        });
+        } satisfies AddPasskeyRequest);
       });
       setPasskeyName("");
       onAdded(result);
@@ -254,9 +265,11 @@ export function ReauthDialog({ onDone }: { onDone: (ok: boolean) => void }) {
     event.preventDefault();
     action.run(
       async () => {
-        await api.post(
+        await api.post<ReauthResponse>(
           "/api/auth/reauth",
-          method === "password" ? { password: value } : { totpCode: value },
+          (method === "password"
+            ? { password: value }
+            : { totpCode: value }) satisfies ReauthRequest,
         );
         onDone(true);
       },
@@ -265,7 +278,9 @@ export function ReauthDialog({ onDone }: { onDone: (ok: boolean) => void }) {
   };
   const passkey = () =>
     action.run(async () => {
-      await api.post("/api/auth/reauth", { passkey: await passkeyAssertion() });
+      await api.post<ReauthResponse>("/api/auth/reauth", {
+        passkey: { ...(await passkeyAssertion()) },
+      } satisfies ReauthRequest);
       onDone(true);
     });
 
@@ -429,9 +444,7 @@ export function SecurityPage() {
             onClick={() =>
               action.run(async () => {
                 const result = await api.sensitive(() =>
-                  api.post<{ recoveryCodes: string[] }>(
-                    "/api/me/recovery-codes",
-                  ),
+                  api.post<RecoveryCodesResponse>("/api/me/recovery-codes"),
                 );
                 setCodes(result.recoveryCodes);
                 factors.reload();

@@ -96,6 +96,13 @@ export type StartFreshOutcome = "done" | "not-blocked" | "delete-failed";
 /** How long to wait before reopening a closed agent-events channel. */
 const REOPEN_DELAY_MS = 1000;
 
+/**
+ * After the server refuses the same `turn.event` seq of one turn this many
+ * times in a row, it skips that seq with a `turn-events-dropped` notice, so
+ * the later events of the turn are stored (#597).
+ */
+export const REFUSED_EVENT_LIMIT = 3;
+
 /** Why a queued turn has not started. */
 export type TurnWaiting = "cap" | "room" | "template";
 
@@ -300,6 +307,12 @@ export class Turns {
   private readonly unsent = new Set<string>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly intervals = new Set<ReturnType<typeof setInterval>>();
+  /**
+   * For each running turn, the seq of its last refused `turn.event` line and
+   * how many times in a row the server refused it (#597). In memory only: a
+   * restart resets the counts.
+   */
+  private readonly refusals = new Map<string, { seq: number; count: number }>();
   /** The `turn.started` wait of each turn, from its last `turn.start`. */
   private readonly startTimers = new Map<
     string,
@@ -1789,9 +1802,16 @@ export class Turns {
     channel.onData = (data) => {
       for (const line of lines.push(data)) {
         entry.queue = entry.queue
-          .then(() => {
+          .then(async () => {
             if (entry.refused) return;
-            return this.receive(entry, line);
+            try {
+              await this.receive(entry, line);
+            } catch (error) {
+              // A line refused too many times is skipped, and the channel
+              // goes on with the next line.
+              if (await this.skipRefused(entry, line)) return;
+              throw error;
+            }
           })
           .catch((error) => {
             entry.refused = true;
@@ -2056,7 +2076,10 @@ export class Turns {
       case "turn.event": {
         if (turn.status !== "running") return;
         const prevSeq = Number(turn.last_event_seq ?? 0);
-        if (event.seq <= prevSeq) return;
+        if (event.seq <= prevSeq) {
+          this.clearRefusal(event.turnId, event.seq);
+          return;
+        }
         if (event.seq > prevSeq + 1) {
           await this.recordEventsDropped(
             threadId,
@@ -2092,6 +2115,7 @@ export class Turns {
           );
         }
         await this.storeTurnEvent(threadId, event);
+        this.clearRefusal(event.turnId, event.seq);
         return;
       }
       case "turn.ended":
@@ -2100,6 +2124,90 @@ export class Turns {
         this.ack(entry, event.turnId);
         this.kick(threadId);
         return;
+    }
+  }
+
+  /** Clears the refusal count of a turn's seq after that seq is handled (#597). */
+  private clearRefusal(turnId: string, seq: number): void {
+    const refusal = this.refusals.get(turnId);
+    if (refusal && refusal.seq <= seq) this.refusals.delete(turnId);
+  }
+
+  /**
+   * Counts a refusal of a `turn.event` line (#597). When the same seq of the
+   * turn is refused `REFUSED_EVENT_LIMIT` times in a row, moves the turn's
+   * cursor past that seq, stores one `turn-events-dropped` notice for it,
+   * and returns true. Returns false for each other line, and when the skip
+   * fails.
+   */
+  private async skipRefused(
+    entry: AgentChannel,
+    line: string,
+  ): Promise<boolean> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    const result = AgentRunnerOutputLineSchema.safeParse(parsed);
+    if (!result.success || result.data.type !== "turn.event") return false;
+    const event = result.data;
+    const { turnId, seq } = event;
+    const last = this.refusals.get(turnId);
+    const count = last?.seq === seq ? last.count + 1 : 1;
+    this.refusals.set(turnId, { seq, count });
+    if (count < REFUSED_EVENT_LIMIT) return false;
+    try {
+      const skipped = await this.deps.db.transaction(async (tx) => {
+        const current = await one<{
+          thread_id: string;
+          last_event_seq: string | number;
+        }>(
+          tx,
+          "SELECT thread_id, last_event_seq FROM turns WHERE id = $1 AND husk_id = $2 AND status = 'running' FOR UPDATE",
+          [turnId, entry.huskId],
+        );
+        if (!current) return undefined;
+        const prevSeq = Number(current.last_event_seq ?? 0);
+        if (seq <= prevSeq) return undefined;
+        const dropped = seq - prevSeq;
+        await tx.query("UPDATE turns SET last_event_seq = $2 WHERE id = $1", [
+          turnId,
+          seq,
+        ]);
+        const message =
+          dropped === 1
+            ? `1 turn event was lost because the server could not store it ${REFUSED_EVENT_LIMIT} times.`
+            : `${dropped} turn events were lost because the server could not store one of them ${REFUSED_EVENT_LIMIT} times.`;
+        await tx.query(
+          "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+          [
+            current.thread_id,
+            message,
+            TURN_EVENTS_DROPPED_KIND,
+            this.deps.now(),
+          ],
+        );
+        return current.thread_id;
+      });
+      if (skipped === undefined) return false;
+      this.refusals.delete(turnId);
+      this.deps.log.warn("agent event refused too many times; skipped", {
+        huskId: entry.huskId,
+        turnId,
+        seq,
+      });
+      this.onThreadChanged?.(skipped);
+      return true;
+    } catch (error) {
+      this.deps.log.warn("could not skip a refused agent event", {
+        huskId: entry.huskId,
+        turnId,
+        seq,
+        error,
+      });
+      return false;
     }
   }
 
@@ -2239,6 +2347,7 @@ export class Turns {
     }
     clearTimeout(this.startTimers.get(turnId));
     this.startTimers.delete(turnId);
+    this.refusals.delete(turnId);
     await this.publishEnded(threadId, ended.stored);
     const turn = await one(
       this.deps.db,

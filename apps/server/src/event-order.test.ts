@@ -442,6 +442,184 @@ test("after a refused line, the lines already queued on its channel are not stor
   expect(notices).toHaveLength(0);
 });
 
+/**
+ * Makes each transaction that inserts the `late` event fail before its
+ * commit, while `fail()` gives true. Returns how many times it failed.
+ */
+function failLateInserts(fail: () => boolean) {
+  const failures = { count: 0 };
+  const transaction = h.db.transaction.bind(h.db);
+  h.db.transaction = <T>(fn: (tx: Db) => Promise<T>) =>
+    transaction(async (tx) => {
+      let late = false;
+      const result = await fn({
+        ...tx,
+        query: <R>(text: string, params?: unknown[]) => {
+          if (
+            text.startsWith("INSERT INTO turn_events") &&
+            isLate(JSON.parse(String(params?.[2])))
+          ) {
+            late = true;
+          }
+          return tx.query<R>(text, params);
+        },
+      });
+      if (late && fail()) {
+        failures.count++;
+        throw new Error("commit broke");
+      }
+      return result;
+    });
+  return failures;
+}
+
+const statuses = (events: Stored[]) =>
+  events.map((e) =>
+    e.event.type === "turn.event"
+      ? (e.event.event as { status?: string }).status
+      : e.event.type,
+  );
+
+async function droppedNotices(threadId: string) {
+  return h.db.query<{ message: string }>(
+    "SELECT message FROM thread_notices WHERE thread_id = $1 AND kind = $2",
+    [threadId, TURN_EVENTS_DROPPED_KIND],
+  );
+}
+
+test("a line that is refused each time is skipped after 3 refusals, with one notice, and the later events are stored (#597)", async () => {
+  const { alice, threadId } = await githubThread();
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+  });
+  const running = await runningTurn(alice, threadId);
+  const failures = failLateInserts(() => true);
+  const runner = host.runners.get(running.huskId);
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "late",
+  });
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "next",
+  });
+  let all: Stored[] = [];
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length === 2;
+  }, 10_000);
+  expect(statuses(all)).toEqual(["turn.started", "next"]);
+  expect(failures.count).toBe(3);
+  const notices = await droppedNotices(threadId);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.message).toContain("1 turn event was lost");
+  const turn = await h.db.query<{ last_event_seq: string | number }>(
+    "SELECT last_event_seq FROM turns WHERE id = $1",
+    [running.turnId],
+  );
+  // `late` is seq 1 and `next` is seq 2: the cursor is past both.
+  expect(Number(turn[0]?.last_event_seq)).toBe(2);
+  // A later event of the turn is stored too, with no new notice.
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "last",
+  });
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length === 3;
+  });
+  expect(statuses(all)).toEqual(["turn.started", "next", "last"]);
+  expect(await droppedNotices(threadId)).toHaveLength(1);
+  expect(failures.count).toBe(3);
+}, 15_000);
+
+test("a line that is refused once is stored on the replay, with no notice (#597)", async () => {
+  const { alice, threadId } = await githubThread();
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+  });
+  const running = await runningTurn(alice, threadId);
+  let failed = 0;
+  const failures = failLateInserts(() => failed++ < 1);
+  const runner = host.runners.get(running.huskId);
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "late",
+  });
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "next",
+  });
+  let all: Stored[] = [];
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length === 3;
+  }, 5_000);
+  expect(statuses(all)).toEqual(["turn.started", "late", "next"]);
+  expect(failures.count).toBe(1);
+  expect(await droppedNotices(threadId)).toHaveLength(0);
+});
+
+test("a line that is refused twice, then stored, clears its count (#597)", async () => {
+  const { alice, threadId } = await githubThread();
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+  });
+  const running = await runningTurn(alice, threadId);
+  let failed = 0;
+  const failures = failLateInserts(() => failed++ < 2);
+  const runner = host.runners.get(running.huskId);
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "late",
+  });
+  let all: Stored[] = [];
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length === 2;
+  }, 10_000);
+  expect(statuses(all)).toEqual(["turn.started", "late"]);
+  expect(failures.count).toBe(2);
+  const refusals = (
+    h.app.services.turns as unknown as {
+      refusals: Map<string, unknown>;
+    }
+  ).refusals;
+  expect(refusals.has(running.turnId)).toBe(false);
+  expect(await droppedNotices(threadId)).toHaveLength(0);
+}, 15_000);
+
+test("the end of a turn clears the refusal count of its line (#597)", async () => {
+  const { alice, threadId } = await githubThread();
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+  });
+  const running = await runningTurn(alice, threadId);
+  const failures = failLateInserts(() => true);
+  const runner = host.runners.get(running.huskId);
+  runner?.pushEvent(running.turnId, {
+    type: "system",
+    subtype: "status",
+    status: "late",
+  });
+  await until(() => failures.count === 1);
+  const refusals = (
+    h.app.services.turns as unknown as {
+      refusals: Map<string, unknown>;
+    }
+  ).refusals;
+  expect(refusals.has(running.turnId)).toBe(true);
+  // Deleting the thread ends its running turn on the server.
+  await h.app.services.turns.deleteThread(threadId);
+  expect(refusals.has(running.turnId)).toBe(false);
+});
+
 test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
   "a held event write on one thread does not delay another thread, on Postgres (#568)",
   async () => {

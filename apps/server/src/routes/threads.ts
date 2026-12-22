@@ -21,7 +21,7 @@ import {
 } from "../http.ts";
 import { idleDeadlines, lastUsed } from "../husks.ts";
 import type { Services } from "../services.ts";
-import { turnViews } from "../turns.ts";
+import { type MessageFrom, turnViews } from "../turns.ts";
 import { USERNAME } from "./auth.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
 import { ownedProject } from "./projects.ts";
@@ -93,6 +93,8 @@ export async function threadView(
     repo: row.repo as string,
     title: row.title as string,
     creatorUserId: row.creator_user_id as string,
+    /** The thread whose agent started this thread in a husk call, or null (#370). */
+    parentThreadId: (row.parent_thread_id as string | null) ?? null,
     members: members.map(toUser),
     husk: husk
       ? {
@@ -276,12 +278,14 @@ export async function createThread(
 /**
  * A new thread in the user's own project with its first message: the MCP
  * tool `start_thread` (#513). The same turn ID again gives the same thread
- * and turn, and `created` is false.
+ * and turn, and `created` is false. `from` is the thread and turn of a husk
+ * call (#370): the message's source, and the new thread's parent.
  */
 export async function startThread(
   s: Services,
   userId: string,
   input: { projectId: string; title?: string } & MessageInput,
+  from?: MessageFrom,
 ) {
   const project = await ownedProject(s, userId, input.projectId);
   const { model, effort } = await messageChoices(s, userId, input);
@@ -293,19 +297,22 @@ export async function startThread(
     input.text,
     model,
     effort,
+    from && { threadId: from.threadId, turnId: from.turnId },
   );
   return { thread: await foundView(s, threadId), turn, created };
 }
 
 /**
  * A member's message: `POST /api/threads/:id/messages` and the MCP tool
- * `send_message`. `created` is false for the same turn ID again.
+ * `send_message`. `created` is false for the same turn ID again. `from` is
+ * the thread and turn of a husk call (#370), the message's source.
  */
 export async function sendMessage(
   s: Services,
   userId: string,
   threadId: string,
   input: MessageInput,
+  from?: MessageFrom,
 ) {
   const thread = await memberThread(s.db, userId, threadId);
   const { model, effort } = await messageChoices(s, userId, input);
@@ -316,6 +323,7 @@ export async function sendMessage(
     input.text,
     model,
     effort,
+    from && { threadId: from.threadId, turnId: from.turnId },
   );
 }
 

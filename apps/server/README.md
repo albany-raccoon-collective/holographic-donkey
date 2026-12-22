@@ -52,6 +52,9 @@ To add a tool, add it to `mcpTools` with a name, a description, a Zod input obje
 A tool that returns a list uses `fitPage`, so that a page holds as many items as fit.
 The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the same functions as their routes in `routes/threads.ts`, so a turn from a tool is billed to the token's user and gets that user's cap.
 [API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
+`husk-mcp.ts` answers `husk.mcp`, the MCP calls of the agent in a husk (#370).
+It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the husk's running turn, with scope `send`.
+The hub answers `husk.mcp` outside its frame queue, so a slow tool does not hold the host's other frames.
 
 To add the endpoint to Claude Code, follow [Use from Claude Code](#use-from-claude-code).
 

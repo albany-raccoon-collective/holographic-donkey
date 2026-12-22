@@ -26,6 +26,7 @@ import {
   SESSION_COOKIE,
 } from "./http.ts";
 import { HostHub } from "./hub.ts";
+import { HuskMcpCalls } from "./husk-mcp.ts";
 import { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
@@ -273,6 +274,7 @@ export function createApp(deps: AppDeps): App {
     token: async (hostId, request) =>
       (await templates.token(hostId, request)) ?? turns.token(hostId, request),
     env: (hostId, huskId) => secrets.envFor(hostId, huskId),
+    mcp: (hostId, request) => huskMcp.answer(hostId, request),
     huskState: (hostId, report) => turns.huskState(hostId, report),
     huskServices: (hostId, report) => huskServices.report(hostId, report),
     registered: async (hostId) => {
@@ -315,6 +317,12 @@ export function createApp(deps: AppDeps): App {
     mcpTokens: services.mcpTokens,
     tools: (deps.mcpTools ?? mcpTools)(services),
     log,
+  });
+  // Husk calls (#370): the same handler and tools as /mcp.
+  const huskMcp = new HuskMcpCalls({
+    db,
+    log,
+    call: (caller, message) => mcp.call(caller, message),
   });
 
   const router = new Router();

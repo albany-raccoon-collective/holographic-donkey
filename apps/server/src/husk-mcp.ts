@@ -13,8 +13,8 @@ import { type McpCaller, toolError } from "./mcp-tools.ts";
 // MCP calls from a husk (#370). The host agent sends each JSON-RPC message
 // of `hd-mcp` in the husk as `husk.mcp`, with the husk's ID. The control
 // plane runs it with the tools and the JSON-RPC handler of `/mcp`. It runs it
-// as the sender of the husk's running turn, with scope `send` (#367 D2 D,
-// #367 U2). The tools check the sender's rights, as for the web UI. Some
+// as the sender of the turn that the call names, with scope `send` (#367 D2
+// D, #367 U2, #617). The tools check the sender's rights, as for the web UI. Some
 // husks have no running turn, or no running turn that is the call's
 // `turnId` (#592, #371), or two running turns and a call whose `turnId` the
 // host agent chose (#617). Such a husk gets `no-active-turn` for every message,

@@ -1663,8 +1663,8 @@ export class Turns {
 
   /**
    * Starts the next turn of the husk of `threadId`, or reopens the channel of
-   * its running turn. The husk's threads are its owner and the owner's
-   * subthreads (#613). One turn of them runs at a time: the others wait with
+   * its running turn, for a husk whose runner does not accept `turnIdEnv`.
+   * The husk's threads are its owner and the owner's subthreads (#613). One turn of them runs at a time: the others wait with
    * `husk`. The next turn is the first of all their queued turns, in the
    * order of one thread's queue: send now first, then the oldest.
    *

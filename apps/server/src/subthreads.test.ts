@@ -917,3 +917,32 @@ test("after a channel reopen, a turn of another thread waits with husk until the
   expect((await turnRow(a.turnId))?.status).toBe("running");
   expect(host.runners.get(a.huskId)?.running.has(a.turnId)).toBe(true);
 }, 20_000);
+
+test("in a turnIdEnv husk, two threads whose turns wait while a turn without turnIdEnv runs alone both run when it ends (#617)", async () => {
+  const { alice, s, host, tool, fixtureState } = await fixture(
+    { runnerAcceptsTimeoutMs: 300 },
+    true,
+  );
+  fixtureState.holdHello = true;
+  const a = await runningTurn(alice, s);
+  // The report comes after the wait, so A has no turnIdEnv and runs alone.
+  await until(() => host.runners.get(a.huskId)?.running.has(a.turnId) === true);
+  fixtureState.holdHello = false;
+  fixtureState.releaseHello();
+  await until(() => (host.runners.get(a.huskId)?.hellos ?? 0) === 1);
+  const queued: string[] = [];
+  for (const text of ["B", "C"]) {
+    const started = await tool(a.huskId, a.turnId, "start_subthread", {
+      turnId: crypto.randomUUID(),
+      text,
+    });
+    queued.push(started.turn.id as string);
+  }
+  for (const turnId of queued) {
+    await until(async () => (await turnRow(turnId))?.waiting === "husk");
+  }
+  await finish(host, a.huskId, a.turnId);
+  for (const turnId of queued) await running(turnId);
+  expect((await turnRow(queued[0] as string))?.husk_id).toBe(a.huskId);
+  expect((await turnRow(queued[1] as string))?.husk_id).toBe(a.huskId);
+});

@@ -4082,6 +4082,7 @@ async function mcpSetup(
     });
     const json = (await res.json()) as {
       ok: boolean;
+      accepted?: boolean;
       answer?: { id: unknown; [key: string]: unknown };
       error?: { code: string; message: string };
     };
@@ -4375,17 +4376,21 @@ test("hd-mcp --server accepts only hd, and a relay error answers a request with 
   // No turn runs, so the relay answers 403, and the client gets an error answer.
   const served = await hdMcp(
     ["--server", "hd"],
-    '{"jsonrpc":"2.0","id":"a","method":"tools/list"}\n',
+    '{"jsonrpc":"2.0","id":"a","method":"tools/list"}\n{"jsonrpc":"2.0","id":42,"method":"tools/list"}\n',
   );
   expect(served.code).toBe(0);
-  expect(JSON.parse(served.stdout)).toEqual({
-    jsonrpc: "2.0",
-    id: "a",
-    error: {
-      code: -32000,
-      message: "no-active-turn: No turn is running in this husk.",
-    },
-  });
+  const refusals = served.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  // Each error answer keeps its request's ID, a string or a number.
+  const error = {
+    code: -32000,
+    message: "no-active-turn: No turn is running in this husk.",
+  };
+  expect(refusals).toHaveLength(2);
+  expect(refusals).toContainEqual({ jsonrpc: "2.0", id: "a", error });
+  expect(refusals).toContainEqual({ jsonrpc: "2.0", id: 42, error });
 });
 
 test("installHuskFiles installs hd-mcp in /opt, and /usr/local/bin/hd-mcp runs it with node", async () => {
@@ -4491,4 +4496,15 @@ test("the turn of husk.mcp follows turn.start, clears at the turn's end, and aft
     .map((m) => m.turnId);
   expect(turnIds).toEqual(["turn-1", "turn-2", "turn-3", "turn-4", "turn-5"]);
   expect(wire.invalid).toEqual([]);
+});
+
+test("a notification to POST /mcp during a turn gets 200 and its accepted answer", async () => {
+  const { cp, post, toRunner } = await mcpSetup();
+  await toRunner(turnStart("turn-1"));
+  expect(
+    await post('{"jsonrpc":"2.0","method":"notifications/initialized"}'),
+  ).toEqual({ status: 200, body: { ok: true, accepted: true } });
+  expect(cp.mcpRequests.map((r) => [r.turnId, r.message])).toEqual([
+    ["turn-1", { jsonrpc: "2.0", method: "notifications/initialized" }],
+  ]);
 });

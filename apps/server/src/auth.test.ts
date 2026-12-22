@@ -6,6 +6,7 @@ import {
   createUser,
   type Harness,
   PASSWORD,
+  type Reply,
   reauth,
   startServer,
   totp,
@@ -553,19 +554,60 @@ describe("second factors", () => {
     expect(good.status).toBe(200);
   });
 
-  test("a TOTP code that is not 6 digits counts against the rate limit", async () => {
-    const user = await activeUser(h, "alice");
-    const { client } = await login("alice");
-    const send = (code: string) =>
-      client.req("POST", "/api/auth/second-factor/totp", { code });
-    // The account has 5 free failures; the sixth failure starts the wait.
-    for (const code of [...BAD_FORMAT_CODES, "12", "abcdef"]) {
+  /**
+   * Sends `failures` wrong-format codes, each refused with 401, then a correct
+   * code, which must wait: each wrong-format code counted as a failure.
+   */
+  async function expectFormatCounted(
+    failures: number,
+    send: (code: string) => Promise<Reply>,
+    correct: () => Promise<string>,
+  ): Promise<void> {
+    for (let i = 0; i < failures; i++) {
+      const code = BAD_FORMAT_CODES[i % BAD_FORMAT_CODES.length] as string;
       const reply = await send(code);
-      expect([code, reply.status]).toEqual([code, 401]);
+      expect([i, code, reply.status]).toEqual([i, code, 401]);
     }
-    const limited = await send(await totp(h, user.totpSecret));
+    const limited = await send(await correct());
     expect(limited.status).toBe(429);
     expect(limited.body.error.code).toBe("rate-limited");
+  }
+
+  test("a TOTP code that is not 6 digits counts against the rate limit at the second-factor step", async () => {
+    const user = await activeUser(h, "alice");
+    const { client } = await login("alice");
+    // The account has 5 free failures; the sixth failure starts the wait.
+    await expectFormatCounted(
+      6,
+      (code) => client.req("POST", "/api/auth/second-factor/totp", { code }),
+      () => totp(h, user.totpSecret),
+    );
+  });
+
+  test("a TOTP code that is not 6 digits counts against the rate limit at reauth", async () => {
+    const user = await activeUser(h, "alice");
+    // The account has 5 free failures; the sixth failure starts the wait.
+    await expectFormatCounted(
+      6,
+      (code) => user.client.req("POST", "/api/auth/reauth", { totpCode: code }),
+      () => totp(h, user.totpSecret),
+    );
+  });
+
+  test("a TOTP code that is not 6 digits counts against the rate limit at setup confirm", async () => {
+    await createUser(h, "alice");
+    const { client } = await login("alice");
+    const CORRECT = "correct";
+    // Each confirm uses up the pending setup, so each try starts a new one.
+    const send = async (code: string) => {
+      const setup = await client.req("POST", "/api/me/totp/setup", {});
+      expect(setup.status).toBe(200);
+      return client.req("POST", "/api/me/totp/confirm", {
+        code: code === CORRECT ? await totp(h, setup.body.secret) : code,
+      });
+    };
+    // Confirm counts only against the IP key, which has 20 free failures.
+    await expectFormatCounted(21, send, async () => CORRECT);
   });
 
   test("setup gives 10 recovery codes, each works one time", async () => {

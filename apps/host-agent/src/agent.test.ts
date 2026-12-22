@@ -1104,6 +1104,61 @@ test("a clone that fails in a spawn with restoreFrom does not give restore-faile
   });
 });
 
+test.each([
+  ["bot", "holographic-donkey-chocolate[bot]"],
+  ["creator", "cece"],
+] as const)(
+  "a spawn sets the git author from a %s identity, as arguments",
+  async (kind, login) => {
+    const driver = new FakeDriver();
+    const cp = new FakeControlPlane({
+      tokens: (request) => {
+        const answer = projectTokens(request);
+        return answer.ok && answer.kind === "github"
+          ? { ...answer, identity: { kind, login } }
+          : answer;
+      },
+    });
+    await setup({ driver, cp });
+    expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+    const configs = driver.execs.filter(
+      (e) => e.command[1] === "config" && e.command[3]?.startsWith("user."),
+    );
+    expect(configs.map((e) => e.command)).toEqual([
+      ["git", "config", "--global", "user.name", login],
+      [
+        "git",
+        "config",
+        "--global",
+        "user.email",
+        `${login}@users.noreply.github.com`,
+      ],
+    ]);
+    for (const e of configs) expect(e.options.user).toBe("husk");
+    // It runs after the clone.
+    const all = driver.execs.map((e) => e.command);
+    const cloneAt = all.findIndex((c) => c.includes(project.repo));
+    expect(all.indexOf(configs[0]?.command ?? [])).toBeGreaterThan(cloneAt);
+  },
+);
+
+test("a git config that fails fails the spawn with a clear error", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      command[1] === "config" && command[3] === "user.name"
+        ? { exitCode: 1, stdout: "", stderr: "error: could not lock config" }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp } = await setup({ driver });
+  expect(await cp.sendJob("chocolate", spawn)).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: expect.stringContaining("git user.name"),
+    },
+  });
+});
+
 test("delete without keepBackup removes the backup, also for a husk that is gone", async () => {
   const host = await setupLocal();
   const { cp } = host;

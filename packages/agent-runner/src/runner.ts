@@ -493,6 +493,10 @@ export class AgentRunner {
       ...(this.options.env ?? process.env),
       ANTHROPIC_BASE_URL: this.options.anthropicBaseUrl,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      // The turn's own thread ID (#612), so an agent in a shared husk can
+      // make its worktree at /workspace/worktrees/<thread-id>. It is not a
+      // secret, and it replaces any value in the runner's own environment.
+      HD_THREAD_ID: start.threadId,
     };
     for (const name of [...CREDENTIAL_ENV, ...TURN_FLAG_ENV]) delete env[name];
 

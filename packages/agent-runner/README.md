@@ -58,6 +58,10 @@ The Terminal section of the managed `CLAUDE.md` (`husk/managed-claude.md`) tells
 It tells Claude Code to give each command window a unique name, to read the output with `capture-pane -p -S -`, and to close the window with `kill-window` afterwards.
 It also allows long-running processes, such as dev servers, in this session (#214; this replaces #59).
 
+The runner sets `HD_THREAD_ID` to the turn's `threadId` in Claude Code's environment for each turn (#612), so an agent in a shared husk can make its worktree at `/workspace/worktrees/<thread-id>`.
+The runner makes no worktree itself.
+It replaces any `HD_THREAD_ID` in the runner's own environment, and the env file cannot set it, because `HD_*` names are reserved.
+
 Claude Code never gets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`; it gets only the turn token from `apiKeyHelper`.
 
 When `turn.start` has a `ghToken` (#264), the runner sets it as `GH_TOKEN` for that turn's Claude Code only, so `gh` works in the turn.

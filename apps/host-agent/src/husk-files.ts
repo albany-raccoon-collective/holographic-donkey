@@ -205,6 +205,35 @@ export async function cloneRepo(
   }
 }
 
+/**
+ * Sets the husk user's global git `user.name` and `user.email` from the
+ * GitHub login that the husk pushes as. The email is the login's GitHub
+ * noreply address, so no real address goes into a husk. The values are
+ * arguments to git, not shell text.
+ */
+export async function setGitIdentity(
+  driver: HuskDriver,
+  huskId: string,
+  login: string,
+): Promise<void> {
+  const email = `${login}@users.noreply.github.com`;
+  for (const [key, value] of [
+    ["user.name", login],
+    ["user.email", email],
+  ] as const) {
+    const output = await driver.exec(
+      huskId,
+      ["git", "config", "--global", key, value],
+      { user: "husk", timeoutMs: 30_000 },
+    );
+    if (output.exitCode !== 0) {
+      throw new Error(
+        `setting git ${key} to the GitHub identity failed: ${outputError(output)}`,
+      );
+    }
+  }
+}
+
 // Replaces the env file as the husk user, so the file belongs to husk:husk.
 // The text comes on stdin. mktemp makes a new 0600 file next to the target,
 // and `mv -T` renames it over the target, so a reader never sees half a file

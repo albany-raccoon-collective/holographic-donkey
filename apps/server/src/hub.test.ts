@@ -15,6 +15,7 @@ import {
 import { createTestDb, type Db } from "./db.ts";
 import {
   HostHub,
+  type HubHandlers,
   MAX_PORTAL_CHANNELS,
   MAX_PORTAL_WAITERS,
   PortalBusyError,
@@ -26,6 +27,8 @@ import { until } from "./test/harness.ts";
 let db: Db;
 let hub: HostHub;
 let reports: HuskStateReport[];
+/** The hub's `mcp` handler. Default: a JSON-RPC answer with the request's id. */
+let mcpHandler: HubHandlers["mcp"];
 /** Every frame on every connection, checked against the validators. */
 let frames: { from: "host" | "control-plane"; frame: Frame }[];
 
@@ -33,6 +36,14 @@ beforeEach(async () => {
   db = await createTestDb();
   reports = [];
   frames = [];
+  mcpHandler = async (_hostId, request) => ({
+    ok: true,
+    answer: {
+      jsonrpc: "2.0",
+      id: "id" in request.message ? request.message.id : 0,
+      result: { huskId: request.huskId },
+    },
+  });
   hub = new HostHub(
     db,
     new MemoryKv(),
@@ -56,6 +67,7 @@ beforeEach(async () => {
             identity: { kind: "creator", login: "fake-creator" },
           }
         : { ok: false, error: { code: "no-active-turn", message: "none" } },
+    mcp: (hostId, request) => mcpHandler(hostId, request),
     huskState: async (_hostId, report) => {
       reports.push(report);
     },
@@ -303,6 +315,75 @@ test("a frame that fails the validators closes the connection", async () => {
   expect(hub.isConnected("host-1")).toBe(true);
 });
 
+test("husk.mcp gets one husk.mcp.result: no-active-turn for a husk of no host or another host, and a slow call does not hold other frames (#370)", async () => {
+  await huskRow("husk-1");
+  await huskRow("husk-2");
+  await db.query("INSERT INTO hosts (id, token_hash) VALUES ('host-2', 'y')");
+  await db.query("UPDATE husks SET host_id = 'host-2' WHERE id = 'husk-2'");
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const calls: string[] = [];
+  mcpHandler = async (hostId, request) => {
+    calls.push(`${hostId}:${request.huskId}`);
+    if ("id" in request.message && request.message.id === "slow") await held;
+    return {
+      ok: true,
+      answer: {
+        jsonrpc: "2.0",
+        id: "id" in request.message ? request.message.id : 0,
+        result: {},
+      },
+    };
+  };
+  const { agent } = await connect();
+  const call = (huskId: string, id: string) =>
+    agent.callMcp(huskId, { jsonrpc: "2.0", id, method: "tools/list" });
+
+  const noHusk = await call("husk-none", "a");
+  const otherHost = await call("husk-2", "b");
+  for (const response of [noHusk, otherHost]) {
+    expect(response).toEqual({
+      ok: false,
+      error: { code: "no-active-turn", message: "This host has no such husk." },
+    });
+  }
+  // The handler never saw the husks that are not on this host.
+  expect(calls).toEqual([]);
+
+  const slow = call("husk-1", "slow");
+  // A later call and a token request get answers while the slow call runs.
+  expect(await call("husk-1", "fast")).toEqual({
+    ok: true,
+    answer: { jsonrpc: "2.0", id: "fast", result: {} },
+  });
+  await until(() => calls.length === 2);
+  release();
+  expect(await slow).toEqual({
+    ok: true,
+    answer: { jsonrpc: "2.0", id: "slow", result: {} },
+  });
+  expect(calls).toEqual(["host-1:husk-1", "host-1:husk-1"]);
+});
+
+test("husk.mcp gets unavailable when the handler throws (#370)", async () => {
+  await huskRow("husk-1");
+  mcpHandler = async () => {
+    throw new Error("boom");
+  };
+  const { agent } = await connect();
+  expect(
+    await agent.callMcp("husk-1", { jsonrpc: "2.0", id: 1, method: "ping" }),
+  ).toEqual({
+    ok: false,
+    error: {
+      code: "unavailable",
+      message: "The control plane could not run the call.",
+    },
+  });
+});
+
 test("register.husks reconciles husk state", async () => {
   await huskRow("h-paused", "running");
   await huskRow("h-gone", "running");
@@ -393,6 +474,10 @@ test("a portal open waits for a free slot for a limited time, and a limited numb
       threadId: null,
     }),
     token: async () => ({
+      ok: false,
+      error: { code: "no-active-turn", message: "none" },
+    }),
+    mcp: async () => ({
       ok: false,
       error: { code: "no-active-turn", message: "none" },
     }),

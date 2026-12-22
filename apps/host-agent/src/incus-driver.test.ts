@@ -20,11 +20,14 @@ const log = join(dir, "log");
 const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
 
-function stub(diskLimit: number): string {
-  const path = join(dir, `incus-${diskLimit}`);
+function stub(
+  diskLimit: number,
+  cpu: { limit: number; usage: number } = { limit: 12, usage: 3 },
+): string {
+  const path = join(dir, `incus-${diskLimit}-${cpu.limit}-${cpu.usage}`);
   const state = {
     resources: {
-      cpu: { limit: 12, usage: 3 },
+      cpu,
       memory: { limit: 24 * GiB, usage: 2 * GiB + 512 * MiB },
       disk: { limit: diskLimit, usage: 11 * GiB + 1 },
     },
@@ -60,6 +63,15 @@ test("capacity is the project's limits less its usage", async () => {
 test("without a project disk limit, disk is the root pool's real size and free space", async () => {
   const driver = new IncusDriver({ project: "p", incus: stub(-1) });
   expect((await driver.capacity()).diskGiB).toEqual({ total: 150, free: 129 });
+});
+
+test("without a project CPU limit, CPU never blocks a placement (#565)", async () => {
+  // Usage 20 is over the host's 16 cores, but stopped and paused husks count.
+  const driver = new IncusDriver({
+    project: "p",
+    incus: stub(40 * GiB, { limit: -1, usage: 20 }),
+  });
+  expect((await driver.capacity()).cpus).toEqual({ total: 16, free: 16 });
 });
 
 test("a template name that is not an Incus instance name never reaches incus", async () => {

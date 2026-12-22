@@ -23,13 +23,24 @@ import type { Services } from "./services.ts";
 // as the running turn's sender. A tool calls the same server code as the
 // web API, and throws an `HttpError` with the web API's codes.
 
-/** Who calls a tool: a user, with the scope of the call. */
-export interface McpCaller {
-  userId: string;
-  scope: McpScope;
-  /** The MCP token's ID, for the audit rows of the send tools. */
-  tokenId: string;
+/** The husk of a husk call (#370), and the turn that runs in it. */
+export interface HuskCaller {
+  huskId: string;
+  /** The husk's thread: the source of each message, and the parent of each thread, that the call makes. */
+  threadId: string;
+  /** The running turn, whose sender is the caller. */
+  turnId: string;
 }
+
+/**
+ * Who calls a tool: a user, with the scope of the call. A call to `/mcp`
+ * has the MCP token's ID; a husk call (#370) has the husk and its turn. The
+ * audit rows of the send tools name one of them.
+ */
+export type McpCaller = { userId: string; scope: McpScope } & (
+  | { tokenId: string; husk?: undefined }
+  | { husk: HuskCaller; tokenId?: undefined }
+);
 
 export interface McpTool {
   name: string;
@@ -78,7 +89,13 @@ const audited = (
     action,
     actorUserId: caller.userId,
     details: {
-      tokenId: caller.tokenId,
+      ...(caller.husk
+        ? {
+            huskId: caller.husk.huskId,
+            sourceThreadId: caller.husk.threadId,
+            sourceTurnId: caller.husk.turnId,
+          }
+        : { tokenId: caller.tokenId }),
       threadId,
       ...(turnId && { turnId }),
       ...(subscriptionId && { subscriptionId }),
@@ -307,6 +324,7 @@ export function mcpTools(s: Services): McpTool[] {
           s,
           caller.userId,
           input,
+          caller.husk,
         );
         if (created) {
           await audited(s, "mcp.thread-started", caller, thread.id, turn.id);
@@ -326,6 +344,7 @@ export function mcpTools(s: Services): McpTool[] {
           caller.userId,
           threadId,
           input,
+          caller.husk,
         );
         if (created) {
           await audited(s, "mcp.message-sent", caller, turn.threadId, turn.id);

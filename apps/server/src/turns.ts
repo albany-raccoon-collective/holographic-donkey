@@ -47,7 +47,13 @@ import {
 } from "./github.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
-import { currentHuskId, Husks, runJob } from "./husks.ts";
+import {
+  currentHuskId,
+  Husks,
+  huskOwnerOf,
+  runJob,
+  subthreadIds,
+} from "./husks.ts";
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import type { Templates } from "./templates.ts";
@@ -115,6 +121,12 @@ export const WORKTREE_REMOVE_COMMAND = (path: string) => [
 /** How long each worktree `exec` job may run in the husk. */
 const WORKTREE_EXEC_TIMEOUT_MS = 60_000;
 
+/**
+ * How long the server waits for the answer of each worktree `exec` job
+ * (#654). The owner's lock is held while it waits, so this is short.
+ */
+export const WORKTREE_EXEC_WAIT_MS = WORKTREE_EXEC_TIMEOUT_MS + 15_000;
+
 /** The `thread_notices.kind` when a deleted subthread's worktree stays (#613). */
 export const WORKTREE_NOT_REMOVED_KIND = "worktree-not-removed";
 
@@ -177,6 +189,8 @@ export interface TurnsDeps {
   turnStartTimeoutMs?: number;
   /** How long a channel waits for `runner.accepts`. Default `RUNNER_ACCEPTS_TIMEOUT_MS`. */
   runnerAcceptsTimeoutMs?: number;
+  /** How long the server waits for each worktree `exec` job. Default `WORKTREE_EXEC_WAIT_MS` (#654). */
+  worktreeExecWaitMs?: number;
   now: () => Date;
 }
 
@@ -381,7 +395,10 @@ export class Turns {
   private readonly channels = new Map<string, AgentChannel>();
   /** One lock for each husk owner: the owner and its subthreads share it (#613). */
   private readonly locks = new Map<string, Promise<void>>();
-  /** The husk owner of each thread (#613). It never changes, so it is kept. */
+  /**
+   * The husk owner of each thread that is not deleted (#613). It never
+   * changes, so it is kept until the thread's delete (#654).
+   */
   private readonly owners = new Map<string, string>();
   /** Lock calls that wait for their thread's owner, for `idle`. */
   private readonly resolving = new Set<Promise<void>>();
@@ -860,23 +877,13 @@ export class Turns {
    */
   async deleteThread(threadId: string): Promise<void> {
     const ownerId = await this.huskOwner(threadId);
+    // The thread is deleted, so `huskOwner` keeps no new entry for it.
+    this.owners.delete(threadId);
     if (ownerId !== threadId) {
       await this.deleteSubthread(ownerId, threadId);
       return;
     }
-    const queued = await this.storeEvents(threadId, async (tx, insert) => {
-      const rows = await tx.query<{ id: string }>(
-        `UPDATE turns SET status = 'cancelled', ended_at = $2
-         WHERE thread_id = $1 AND status = 'queued' RETURNING id`,
-        [threadId, this.deps.now()],
-      );
-      const stored = [];
-      for (const { id } of rows) {
-        stored.push(await this.storeEnded(insert, id, { status: "cancelled" }));
-      }
-      return stored;
-    });
-    for (const ended of queued) await this.publishEnded(threadId, ended);
+    await this.cancelQueued(threadId);
     // The running turn ends now, even if its host is away.
     const running = await this.deps.db.query<{ id: string }>(
       "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running'",
@@ -925,15 +932,8 @@ export class Turns {
     }
   }
 
-  /**
-   * Ends the turns of a deleted subthread (#613). Its running turn gets
-   * `turn.stop` in the owner's husk, and the next turn of the husk starts.
-   * Then the server removes the subthread's worktree in the background.
-   */
-  private async deleteSubthread(
-    ownerId: string,
-    threadId: string,
-  ): Promise<void> {
+  /** Cancels the queued turns of a deleted thread, and publishes their ends. */
+  private async cancelQueued(threadId: string): Promise<void> {
     const queued = await this.storeEvents(threadId, async (tx, insert) => {
       const rows = await tx.query<{ id: string }>(
         `UPDATE turns SET status = 'cancelled', ended_at = $2
@@ -947,6 +947,18 @@ export class Turns {
       return stored;
     });
     for (const ended of queued) await this.publishEnded(threadId, ended);
+  }
+
+  /**
+   * Ends the turns of a deleted subthread (#613). Its running turn gets
+   * `turn.stop` in the owner's husk, and the next turn of the husk starts.
+   * Then the server removes the subthread's worktree in the background.
+   */
+  private async deleteSubthread(
+    ownerId: string,
+    threadId: string,
+  ): Promise<void> {
+    await this.cancelQueued(threadId);
     const running = await this.deps.db.query<{ id: string; husk_id: string }>(
       "SELECT id, husk_id FROM turns WHERE thread_id = $1 AND status = 'running'",
       [threadId],
@@ -995,7 +1007,7 @@ export class Turns {
         const exec = async (command: string[]) => {
           const result = await runJob(
             this.deps.hub,
-            this.deps.jobTimeoutMs,
+            this.deps.worktreeExecWaitMs ?? WORKTREE_EXEC_WAIT_MS,
             husk.host_id as string,
             `exec:${husk.id}:${crypto.randomUUID()}`,
             {
@@ -1247,7 +1259,7 @@ export class Turns {
         (await one(
           this.deps.db,
           `SELECT 1 FROM turns t JOIN threads th ON th.id = t.thread_id
-           WHERE coalesce(th.husk_thread_id, th.id) = $1 AND t.status = 'queued'`,
+           WHERE ${huskOwnerOf("th")} = $1 AND t.status = 'queued'`,
           [husk.thread_id],
         )));
     if (!running && !cloning) {
@@ -1553,13 +1565,15 @@ export class Turns {
   private async huskOwner(threadId: string): Promise<string> {
     const known = this.owners.get(threadId);
     if (known !== undefined) return known;
-    const row = await one<{ owner: string }>(
+    const row = await one<{ owner: string; deleted: boolean }>(
       this.deps.db,
-      "SELECT coalesce(husk_thread_id, id) AS owner FROM threads WHERE id = $1",
+      `SELECT ${huskOwnerOf()} AS owner, deleted_at IS NOT NULL AS deleted
+       FROM threads WHERE id = $1`,
       [threadId],
     );
     if (!row) return threadId;
-    this.owners.set(threadId, row.owner);
+    // A deleted thread's entry is not kept, so `owners` does not grow (#654).
+    if (!row.deleted) this.owners.set(threadId, row.owner);
     return row.owner;
   }
 
@@ -1590,13 +1604,9 @@ export class Turns {
    */
   private huskChanged(ownerId: string): void {
     this.onThreadChanged?.(ownerId);
-    void this.deps.db
-      .query<{ id: string }>(
-        "SELECT id FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL",
-        [ownerId],
-      )
-      .then((rows) => {
-        for (const { id } of rows) this.onThreadChanged?.(id);
+    void subthreadIds(this.deps.db, ownerId)
+      .then((ids) => {
+        for (const id of ids) this.onThreadChanged?.(id);
       })
       .catch((error) =>
         this.deps.log.error("subthread views not sent", { ownerId, error }),
@@ -1681,7 +1691,7 @@ export class Turns {
       `SELECT t.*, m.text, h.host_id, h.state AS husk_state FROM turns t
        JOIN messages m ON m.turn_id = t.id JOIN threads th ON th.id = t.thread_id
        LEFT JOIN husks h ON h.id = t.husk_id
-       WHERE coalesce(th.husk_thread_id, th.id) = $1 AND t.status = 'running'
+       WHERE ${huskOwnerOf("th")} = $1 AND t.status = 'running'
        ORDER BY t.queued_at, t.id`,
       [ownerId],
     );
@@ -1702,7 +1712,7 @@ export class Turns {
       this.deps.db,
       `SELECT t.*, m.text FROM turns t JOIN messages m ON m.turn_id = t.id
        JOIN threads th ON th.id = t.thread_id
-       WHERE coalesce(th.husk_thread_id, th.id) = $1 AND th.deleted_at IS NULL
+       WHERE ${huskOwnerOf("th")} = $1 AND th.deleted_at IS NULL
          AND t.status = 'queued' AND t.thread_id <> ALL($2::text[])
        ORDER BY t.sent_now_at DESC NULLS LAST, t.queued_at, t.id LIMIT 1`,
       [ownerId, busy],
@@ -1833,7 +1843,7 @@ export class Turns {
     busy: string[],
   ): Promise<void> {
     const group = `FROM threads th WHERE th.id = q.thread_id
-      AND coalesce(th.husk_thread_id, th.id) = $1 AND q.status = 'queued'`;
+      AND ${huskOwnerOf("th")} = $1 AND q.status = 'queued'`;
     const changed = await this.deps.db.query<{ id: string }>(
       `UPDATE turns q SET waiting = NULL ${group} AND q.waiting = 'husk'
          AND (cardinality($2::text[]) = 0 OR q.thread_id = ANY($2::text[]))

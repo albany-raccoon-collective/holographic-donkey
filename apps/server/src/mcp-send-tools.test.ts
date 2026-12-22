@@ -236,8 +236,10 @@ test("end to end: an SDK client starts a thread, reads it to turn.ended, sends a
     id: replyId,
     threadId,
     senderUserId: alice.id,
-    status: "queued",
   });
+  // The husk runs, so the pump can start the reply's turn before
+  // send_message reads it back (#663).
+  expect(["queued", "running"]).toContain(sent.turn.status);
   const second = await readToEnd(call, threadId, replyId, first.next);
   expect(second.events.map((e) => e.type)).toEqual([
     "turn.started",

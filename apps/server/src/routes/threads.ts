@@ -24,7 +24,7 @@ import {
   notFound,
   type Route,
 } from "../http.ts";
-import { idleDeadlines, lastUsed } from "../husks.ts";
+import { huskOwnerOf, idleDeadlines, lastUsed } from "../husks.ts";
 import type { Services } from "../services.ts";
 import { type MessageFrom, turnViews } from "../turns.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
@@ -61,7 +61,7 @@ export async function threadView(
     `SELECT t.*, p.repo, o.restore_failed_at AS husk_restore_failed_at,
        o.restore_failed_message AS husk_restore_failed_message
      FROM threads t JOIN projects p ON p.id = t.project_id
-     JOIN threads o ON o.id = coalesce(t.husk_thread_id, t.id)
+     JOIN threads o ON o.id = ${huskOwnerOf("t")}
      WHERE t.id = $1`,
     [threadId],
   );
@@ -324,7 +324,7 @@ export async function startSubthread(
   const parent = await one(
     s.db,
     `SELECT o.id AS owner_id, o.project_id, o.creator_user_id
-     FROM threads t JOIN threads o ON o.id = coalesce(t.husk_thread_id, t.id)
+     FROM threads t JOIN threads o ON o.id = ${huskOwnerOf("t")}
      WHERE t.id = $1 AND t.deleted_at IS NULL AND o.deleted_at IS NULL`,
     [from.threadId],
   );

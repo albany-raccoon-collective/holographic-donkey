@@ -5,7 +5,7 @@ import type {
 } from "@holographic-donkey/protocol";
 import { type Db, one } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
-import { currentHuskId } from "./husks.ts";
+import { currentHuskId, subthreadIds } from "./husks.ts";
 
 // Husk services health (#79, #152). The host agent forwards each husk's
 // `hd-services watch` report. The server keeps the latest report per husk in
@@ -110,11 +110,7 @@ export class HuskServices {
     services: ServicesView | null,
   ): Promise<void> {
     this.deps.events.publish(ownerId, { type: "services", services });
-    const rows = await this.deps.db.query<{ id: string }>(
-      "SELECT id FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL",
-      [ownerId],
-    );
-    for (const { id } of rows) {
+    for (const id of await subthreadIds(this.deps.db, ownerId)) {
       this.deps.events.publish(id, { type: "services", services });
     }
   }

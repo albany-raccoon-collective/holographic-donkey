@@ -339,7 +339,11 @@ test("husk.mcp gets one husk.mcp.result: no-active-turn for a husk of no host or
   };
   const { agent } = await connect();
   const call = (huskId: string, id: string) =>
-    agent.callMcp(huskId, { jsonrpc: "2.0", id, method: "tools/list" });
+    agent.callMcp(huskId, "turn-1", {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/list",
+    });
 
   const noHusk = await call("husk-none", "a");
   const otherHost = await call("husk-2", "b");
@@ -374,7 +378,11 @@ test("husk.mcp gets unavailable when the handler throws (#370)", async () => {
   };
   const { agent } = await connect();
   expect(
-    await agent.callMcp("husk-1", { jsonrpc: "2.0", id: 1, method: "ping" }),
+    await agent.callMcp("husk-1", "turn-1", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ping",
+    }),
   ).toEqual({
     ok: false,
     error: {

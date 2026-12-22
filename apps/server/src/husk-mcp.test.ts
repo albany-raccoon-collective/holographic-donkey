@@ -138,7 +138,7 @@ async function fixture() {
     method: string,
     params?: Record<string, unknown>,
   ) =>
-    host.agent.callMcp(huskId, {
+    host.agent.callMcp(huskId, "turn-1", {
       jsonrpc: "2.0",
       id: nextId++,
       method,
@@ -263,7 +263,9 @@ test("a husk with no running turn gets no-active-turn for every message, also in
     jsonrpc: "2.0",
     method: "notifications/initialized",
   };
-  expect(await host.agent.callMcp(huskId, notification)).toEqual(NO_TURN);
+  expect(await host.agent.callMcp(huskId, "turn-1", notification)).toEqual(
+    NO_TURN,
+  );
   expect(await auditRows()).toEqual([]);
 });
 
@@ -282,7 +284,7 @@ test("a message that the SDK refuses before dispatch gets a JSON-RPC error with 
   const { bob, b, host } = await fixture();
   const { huskId } = await runningTurn(bob, b);
   // A 2026-07-28 envelope with no client capabilities.
-  const response = await host.agent.callMcp(huskId, {
+  const response = await host.agent.callMcp(huskId, "turn-1", {
     jsonrpc: "2.0",
     id: "bad-envelope",
     method: "tools/list",
@@ -310,7 +312,7 @@ test("during a turn, initialize, tools/list, and calls work in the 2025 and 2026
   expect(init.result.protocolVersion).toBe("2025-06-18");
   expect(init.result.serverInfo.name).toBe("holographic-donkey");
   expect(
-    await host.agent.callMcp(huskId, {
+    await host.agent.callMcp(huskId, "turn-1", {
       jsonrpc: "2.0",
       method: "notifications/initialized",
     }),
@@ -625,6 +627,7 @@ test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the 
     type: "husk.mcp" as const,
     requestId: "r1",
     huskId,
+    turnId: "turn-1",
     message: { jsonrpc: "2.0" as const, id: 7, method: "tools/call" },
   };
   expect(await calls.answer("host-2", request)).toEqual(NO_TURN);

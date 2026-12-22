@@ -151,6 +151,12 @@ interface AgentChannel {
   threadId: string;
   /** Agent events from one channel are handled one at a time, in order. */
   queue: Promise<void>;
+  /**
+   * True after the server refused a line of this channel. The lines after it
+   * are not handled: the runner replays them on the next channel, after the
+   * stored cursor (#586).
+   */
+  refused?: boolean;
   /** The optional `turn.start` fields from the runner's `runner.accepts`, if it sent one. */
   accepts?: readonly string[];
   /** Ends the wait for `runner.accepts`: on the report, or when the channel closes. */
@@ -1783,8 +1789,12 @@ export class Turns {
     channel.onData = (data) => {
       for (const line of lines.push(data)) {
         entry.queue = entry.queue
-          .then(() => this.receive(entry, line))
+          .then(() => {
+            if (entry.refused) return;
+            return this.receive(entry, line);
+          })
           .catch((error) => {
+            entry.refused = true;
             this.deps.log.warn("agent event refused; closing the channel", {
               huskId,
               error,

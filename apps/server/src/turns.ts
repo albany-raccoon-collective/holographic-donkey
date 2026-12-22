@@ -583,9 +583,12 @@ export class Turns {
             from.threadId,
           ]);
         }
-        // A delete of the owner takes this row with FOR UPDATE, and then
-        // checks for subthreads, so a subthread never lands on a deleted
-        // owner (#613, #608 decision 4A).
+        // The race (#613, #608 decision 4A): a delete of the owner and this
+        // start run at the same time. The delete locks the owner row with
+        // FOR UPDATE, finds no subthread, and sets deleted_at. Without this
+        // check, the start then commits a subthread on a deleted owner, and
+        // nothing can delete the owner's husk for it. FOR KEY SHARE waits
+        // for the delete's commit, and then reads the new deleted_at.
         if (huskThreadId) {
           const owner = await one(
             tx,

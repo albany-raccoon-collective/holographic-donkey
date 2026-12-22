@@ -337,17 +337,30 @@ The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and
 - The header line gives the source thread's title to the agent of the target thread, so members of the target thread who cannot open the source thread can learn the title through that agent (#367 D5 A).
 - The husk listener has no `/mcp`. Husks reach the tools only through the relay.
 
-**Subthreads** (#613, #608 stage 1). `start_subthread` makes a subthread that runs in the husk of the calling thread. It makes no husk, and the scheduler reserves no host room for it.
+**Subthreads** (#613, #608 stage 1).
+`start_subthread` makes a subthread that runs in the husk of the calling thread.
+It makes no husk, and the scheduler reserves no host room for it.
 
-- Only a husk call can use it, during a running turn. A call to `/mcp` gets `forbidden`.
-- The turn's sender must be the creator of the thread that owns the husk (#608 decision 2A). Else the call gets `forbidden`, and no thread is made.
-- The subthread uses the project, the repo, and the husk of the husk's owner. Its creator is the turn's sender. It gets the calling thread's members.
-- `parentThreadId` is the calling thread, and `depth` is the parent's depth plus 1, as for `start_thread`. `huskThreadId` is the thread that owns the husk, also when the caller is a subthread.
-- It counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`. It is open while its husk is not stopped or deleted.
-- Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads. A turn waits with `waiting: "husk"` while a turn of another thread of the husk runs.
-- A subthread starts in `/workspace/repo`. The start message tells it what to do, such as to make its own worktree at `/workspace/worktrees/<subthread ID>`.
-- It uses the owner's terminal, portals, and services. The husk pauses or stops for idle time only when none of its threads has a queued or running turn, and an open stream, terminal, or portal of any of its threads keeps it awake.
-- The saved work of the husk is kept with the owner. A spawn that does not restore it clears the Claude Code session of every thread in the husk. Start fresh on the owner or on a subthread clears the owner's block and the session of every thread in the husk.
+- Only a husk call can use it, during a running turn.
+  A call to `/mcp` gets `forbidden`.
+- The turn's sender must be the creator of the thread that owns the husk (#608 decision 2A).
+  Else the call gets `forbidden`, and no thread is made.
+- The subthread uses the project, the repo, and the husk of the husk's owner.
+  Its creator is the turn's sender.
+  It gets the calling thread's members.
+- `parentThreadId` is the calling thread, and `depth` is the parent's depth plus 1, as for `start_thread`.
+  `huskThreadId` is the thread that owns the husk, also when the caller is a subthread.
+- It counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`.
+  It is open while its husk is not stopped or deleted.
+- Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads.
+  A turn waits with `waiting: "husk"` while a turn of another thread of the husk runs.
+- A subthread starts in `/workspace/repo`.
+  The start message tells it what to do, such as to make its own worktree at `/workspace/worktrees/<subthread ID>`.
+- It uses the owner's terminal, portals, and services.
+  The husk pauses or stops for idle time only when none of its threads has a queued or running turn, and an open stream, terminal, or portal of any of its threads keeps it awake.
+- The saved work of the husk is kept with the owner.
+  A spawn that does not restore it clears the Claude Code session of every thread in the husk.
+  Start fresh on the owner or on a subthread clears the owner's block and the session of every thread in the husk.
 
 **Husk call limits** (#371, #367 D3 Q2).
 Each limit is a server setting ([README](README.md#settings)).

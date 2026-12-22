@@ -1,5 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import type { HuskMcpResult, Job } from "@holographic-donkey/protocol";
+import {
+  encodeLine,
+  type HuskMcpResult,
+  type Job,
+  LineDecoder,
+} from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
 import { callTool, mcpTools } from "./mcp-tools.ts";
 import {
@@ -78,9 +83,25 @@ async function fixture(options: Parameters<typeof startServer>[0] = {}) {
     execAnswer: (_job: Exec) => ({ exitCode: 0, stdout: "", stderr: "" }),
   };
   const jobs: Job[] = [];
+  /** Turn IDs whose `turn.stop` the runner never gets, as a runner that does not answer. */
+  const dropStops = new Set<string>();
   const host = await connectHost(h, "host-1", {
     runner: { autoComplete: false },
     host: {
+      onStream: (open, channel) => {
+        if (open.kind !== "agent-events") return channel.close("no");
+        host.runnerFor(open.huskId).attach(channel);
+        const inner = channel.onData;
+        const lines = new LineDecoder();
+        channel.onData = (data) => {
+          for (const line of lines.push(data)) {
+            const message = JSON.parse(line);
+            if (message.type === "turn.stop" && dropStops.has(message.turnId))
+              continue;
+            inner?.(encodeLine(message));
+          }
+        };
+      },
       exec: (job) => {
         execs.push(job);
         return fixtureState.execAnswer(job);
@@ -111,7 +132,18 @@ async function fixture(options: Parameters<typeof startServer>[0] = {}) {
       ? { error: answer.result.structuredContent.error }
       : answer.result.structuredContent;
   };
-  return { alice, bob, p, s, host, execs, jobs, fixtureState, tool };
+  return {
+    alice,
+    bob,
+    p,
+    s,
+    host,
+    execs,
+    jobs,
+    fixtureState,
+    dropStops,
+    tool,
+  };
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: a JSON-RPC answer
@@ -602,4 +634,30 @@ test("an archive of a subthread only hides it; an archive of the owner keeps its
   ).toBe(200);
   await until(() => jobs.some((job) => job.kind === "pause"));
   expect((await threadOf(alice, sub)).archivedAt).toBeNull();
+});
+
+test("a delete of a subthread starts the owner's waiting turn, also when the runner does not answer turn.stop", async () => {
+  const { alice, s, host, tool, dropStops } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const subTurn = started.turn.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(subTurn);
+  await until(
+    () => host.runners.get(caller.huskId)?.running.has(subTurn) === true,
+  );
+  const ownerNext = await send(alice, s);
+  await until(async () => (await turnRow(ownerNext))?.waiting === "husk");
+  // The runner never gets the stop, so it sends no turn.ended to kick the pump.
+  dropStops.add(subTurn);
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${started.thread.id}`))
+      .status,
+  ).toBe(204);
+  await running(ownerNext);
+  expect((await turnRow(ownerNext))?.waiting).toBeNull();
+  expect(host.runners.get(caller.huskId)?.running.has(subTurn)).toBe(true);
 });

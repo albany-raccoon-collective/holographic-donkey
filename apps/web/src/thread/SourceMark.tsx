@@ -18,8 +18,23 @@ export function ThreadLink({ thread }: { thread: Thread }) {
 /** True for a message that the agent of another thread sent (#372). */
 export function isAgentSource(
   source: TurnSource | undefined,
-): source is Extract<TurnSource, { kind: "agent" }> {
-  return typeof source === "object" && source !== null;
+): source is { kind: "agent"; threadId: string; turnId: string } {
+  return (
+    typeof source === "object" && source !== null && source.kind === "agent"
+  );
+}
+
+/**
+ * True for a source that this page does not know, such as one from a newer
+ * server (#38). Its message shows a fallback mark.
+ */
+export function isUnknownSource(source: TurnSource | undefined): boolean {
+  return (
+    source !== undefined &&
+    source !== "person" &&
+    source !== "github" &&
+    !isAgentSource(source)
+  );
 }
 
 /**
@@ -51,6 +66,13 @@ export function SourceMark({
             <ThreadLink thread={from} />
           </>
         )}
+      </span>
+    );
+  }
+  if (isUnknownSource(source)) {
+    return (
+      <span className="source-mark small">
+        <span className="source-badge">From another source</span>
       </span>
     );
   }

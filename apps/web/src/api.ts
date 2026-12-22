@@ -6,16 +6,16 @@ import {
   type HuskView,
   type HuskViewState,
   type ModelChoice,
+  type StreamFrame as ProtocolStreamFrame,
+  type Thread as ProtocolThread,
+  type TurnSource as ProtocolTurnSource,
+  type TurnWaiting as ProtocolTurnWaiting,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
   type ServicesView,
-  type StreamFrame,
-  type Thread,
   type ThreadNotice,
   type Turn,
-  type TurnSource,
   type TurnUsage,
-  type TurnWaiting,
   type User,
 } from "@holographic-donkey/protocol";
 import type {
@@ -77,17 +77,31 @@ export type Template = {
   builtAt: string | null;
   reason: string | null;
 };
+/**
+ * A protocol type as the web reads it from the server: each enum, such as a
+ * model or a husk state, also takes any other string, because a newer server
+ * can add a value (#38). The UI shows a fallback text for a value it does not
+ * know.
+ */
+export type Open<T> = T extends string
+  ? string extends T
+    ? T
+    : T | (string & {})
+  : T extends readonly (infer U)[]
+    ? Open<U>[]
+    : T extends object
+      ? { [K in keyof T]: Open<T[K]> }
+      : T;
 /** The tokens billed to a turn's sender. */
 export type Usage = TurnUsage;
-export type {
-  HuskViewState as HuskState,
-  Thread,
-  ThreadNotice,
-  TurnSource,
-  TurnWaiting,
-};
-export type ApiTurn = Turn;
-export type Husk = HuskView;
+export type { ThreadNotice };
+export type HuskState = Open<HuskViewState>;
+export type TurnSource = Open<ProtocolTurnSource>;
+export type TurnWaiting = Open<ProtocolTurnWaiting>;
+export type Husk = Open<HuskView>;
+export type Thread = Open<ProtocolThread>;
+/** `status` stays strict: the web drops a turn with a status it does not know. */
+export type ApiTurn = Open<Omit<Turn, "status">> & { status: Turn["status"] };
 /** The most portals in one thread (#78 D7). */
 export const MAX_PORTALS = 16;
 /** The lowest and highest port that a portal can use. */
@@ -225,7 +239,12 @@ export type Repo = { repo: string; private: boolean; defaultBranch: string };
 export type PasskeyRequestOptions = PublicKeyCredentialRequestOptionsJSON;
 export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
 
-export type { ServicesView, StreamFrame };
+export type { ServicesView };
+/** One text frame on the thread stream WebSocket, as the web reads it. */
+export type StreamFrame =
+  | Exclude<ProtocolStreamFrame, { type: "turn" | "thread" }>
+  | { type: "turn"; turn: ApiTurn }
+  | { type: "thread"; thread: Thread };
 
 export class ApiError extends Error {
   constructor(

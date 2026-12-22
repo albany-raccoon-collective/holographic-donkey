@@ -105,8 +105,8 @@ describe("parseFrame (#38)", () => {
       [["depth"], undefined],
       [["depth"], "2"],
       [["turnQueued"], undefined],
-      [["husk", "state"], "sleeping"],
       [["husk", "lastUsedAt"], "yesterday"],
+      [["husk", "state"], 3],
       [["members", 0, "username"], undefined],
       [["notices", 0, "kind"], undefined],
       [["restoreFailed"], { message: "x" }],
@@ -120,17 +120,40 @@ describe("parseFrame (#38)", () => {
     for (const [path, to] of [
       [["hopCount"], undefined],
       [["waiting"], undefined],
-      [["waiting"], "later"],
       [["source"], undefined],
-      [["source"], "robot"],
       [["source", "turnId"], undefined],
-      [["model"], "gpt"],
       [["createdAt"], undefined],
+      [["status"], "paused"],
+      [["model"], 5],
+      [["waiting"], 1],
       [["usage", "inputTokens"], undefined],
     ] as const) {
       const bad = changed(turn, [...path], to);
       expect(parseFrame(text({ type: "turn", turn: bad }))).toBeNull();
     }
+  });
+
+  test("keeps a value that a newer server adds to an enum, but not a new turn status", () => {
+    const newerTurn = {
+      ...turn,
+      model: "next-model",
+      effort: "extreme",
+      waiting: "later",
+      source: { kind: "robot", threadId: "thread-0", turnId: "turn-0" },
+    };
+    expect(parseFrame(text({ type: "turn", turn: newerTurn }))).toEqual({
+      type: "turn",
+      turn: newerTurn,
+    });
+    const robot = { ...turn, source: "robot" };
+    expect(parseFrame(text({ type: "turn", turn: robot }))).not.toBeNull();
+    const newerThread = changed(thread, ["husk", "state"], "hibernating");
+    expect(parseFrame(text({ type: "thread", thread: newerThread }))).toEqual({
+      type: "thread",
+      thread: newerThread,
+    } as never);
+    const paused = { ...turn, status: "paused" };
+    expect(parseFrame(text({ type: "turn", turn: paused }))).toBeNull();
   });
 
   test("skips text that is not a frame", () => {

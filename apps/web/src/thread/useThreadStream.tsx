@@ -2,10 +2,17 @@ import {
   ServicesViewSchema,
   ThreadSchema,
   TurnSchema,
+  TurnStatusSchema,
 } from "@holographic-donkey/protocol";
 import { useEffect, useState } from "react";
 import { z } from "zod";
-import type { ApiTurn, ServicesView, StreamFrame, Thread } from "../api.ts";
+import type {
+  ApiTurn,
+  Open,
+  ServicesView,
+  StreamFrame,
+  Thread,
+} from "../api.ts";
 import { applyMessage, emptyTimeline, type Timeline } from "./timeline.ts";
 
 export type StreamState = {
@@ -128,25 +135,28 @@ function initial(): StreamState {
 }
 
 /**
- * A parser built from a strict protocol schema that also accepts fields it
- * does not know, at every level, so that a newer server can add a field. It
- * checks every field that the schema has. Object and array checks, such as
- * `.max()` on an array, are not kept, so use it only for schemas that have
- * none, as the thread and turn schemas.
+ * A parser built from a strict protocol schema for data from a newer server
+ * (#38). It accepts fields that it does not know, at every level, and each
+ * enum or string literal of the schema, such as a model, a husk state, or a
+ * source kind, accepts any string. The UI shows a fallback text for a value
+ * that it does not know. It checks every other field that the schema has.
+ * Object and array checks, such as `.max()` on an array, are not kept, so use
+ * it only for schemas that have none, as the thread and turn schemas.
  */
-export function loose<T extends z.ZodType>(schema: T): z.ZodType<z.output<T>> {
-  return loosen(schema) as z.ZodType<z.output<T>>;
+export function loose<T extends z.ZodType>(
+  schema: T,
+): z.ZodType<Open<z.output<T>>> {
+  return loosen(schema) as z.ZodType<Open<z.output<T>>>;
 }
 
 function loosen(schema: z.ZodType): z.ZodType {
-  if (schema instanceof z.ZodObject) {
-    const shape: Record<string, z.ZodType> = {};
-    for (const [key, field] of Object.entries(
-      schema.shape as Record<string, z.ZodType>,
-    )) {
-      shape[key] = loosen(field);
-    }
-    return z.looseObject(shape);
+  if (schema instanceof z.ZodObject) return z.looseObject(looseShape(schema));
+  if (schema instanceof z.ZodEnum) return z.string();
+  if (
+    schema instanceof z.ZodLiteral &&
+    [...schema.values].every((value) => typeof value === "string")
+  ) {
+    return z.string();
   }
   if (schema instanceof z.ZodNullable) {
     return loosen(schema.unwrap() as z.ZodType).nullable();
@@ -164,7 +174,22 @@ function loosen(schema: z.ZodType): z.ZodType {
   return schema;
 }
 
-const LooseTurnSchema = loose(TurnSchema);
+function looseShape(schema: z.ZodObject): Record<string, z.ZodType> {
+  const shape: Record<string, z.ZodType> = {};
+  for (const [key, field] of Object.entries(
+    schema.shape as Record<string, z.ZodType>,
+  )) {
+    shape[key] = loosen(field);
+  }
+  return shape;
+}
+
+// The turn `status` stays strict, as before #38: the page drops a turn with
+// a status that it does not know.
+const LooseTurnSchema = z.looseObject({
+  ...looseShape(TurnSchema),
+  status: TurnStatusSchema,
+}) as unknown as z.ZodType<ApiTurn>;
 const LooseThreadSchema = loose(ThreadSchema);
 
 // The report comes from an untrusted husk, so its fields get the protocol's

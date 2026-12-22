@@ -199,6 +199,18 @@ describe("TerminalSocket", () => {
     ]);
   });
 
+  test("frames with fields that a newer server adds still count (#38)", () => {
+    const { fake, statuses } = open();
+    fake.onopen?.();
+    fake.onmessage?.({ data: '{"type":"waiting","reason":"wake","x":1}' });
+    fake.onmessage?.({ data: '{"type":"ready","x":1}' });
+    expect(statuses).toEqual([
+      { kind: "connecting" },
+      { kind: "waiting", text: "Waking the husk…" },
+      { kind: "connected" },
+    ]);
+  });
+
   test("it does not reconnect by itself", async () => {
     const { fake } = open();
     fake.onopen?.();

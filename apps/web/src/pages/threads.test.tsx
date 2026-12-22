@@ -514,6 +514,42 @@ describe("thread stream", () => {
     expect(page.querySelectorAll(".item-text")).toHaveLength(1);
   });
 
+  test("shows a fallback for a model, a waiting reason, a source, and a husk state that a newer server adds, and drops a turn with an unknown status (#38)", async () => {
+    const { page, socket } = await openThread();
+    await step(() => {
+      socket.send({
+        type: "turn",
+        turn: turn("turn-new", {
+          status: "queued",
+          model: "next-model",
+          waiting: "later",
+          source: "robot",
+          text: "new values",
+        } as never),
+      });
+      socket.send({
+        type: "turn",
+        turn: turn("turn-paused", {
+          status: "paused",
+          text: "paused turn",
+        } as never),
+      });
+      socket.send({
+        type: "thread",
+        thread: thread({
+          husk: { ...thread().husk, state: "hibernating" } as never,
+        }),
+      });
+    });
+    const text = page.textContent ?? "";
+    expect(text).toContain("new values");
+    expect(text).toContain("Unknown model");
+    expect(text).toContain("This turn waits to start.");
+    expect(text).toContain("From another source");
+    expect(text).toContain("Husk state unknown");
+    expect(text).not.toContain("paused turn");
+  });
+
   test("close code 4401 ends the session", async () => {
     const { socket } = await openThread();
     await step(() => socket.serverClose(4401));

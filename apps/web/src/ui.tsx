@@ -124,9 +124,15 @@ const modelNames: Record<ModelChoice, string> = {
   haiku: "Haiku",
 };
 
-/** A model's label. null is Claude Code's own default. */
-export function modelLabel(model: ModelChoice | null): string {
-  return model === null ? "Claude Code default" : modelNames[model];
+/**
+ * A model's label. null is Claude Code's own default. A model that this page
+ * does not know, such as one from a newer server, gets a fallback text.
+ */
+export function modelLabel(model: ModelChoice | (string & {}) | null): string {
+  if (model === null) return "Claude Code default";
+  return Object.hasOwn(modelNames, model)
+    ? modelNames[model as ModelChoice]
+    : "Unknown model";
 }
 
 /**

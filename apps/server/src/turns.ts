@@ -2117,6 +2117,8 @@ export class Turns {
         await this.husks.evict(
           retryHost ? [retryHost] : this.deps.hub.connectedHostIds(),
           threadId,
+          false,
+          { size, gpus: 0 },
         );
         return waitForRoom();
       }
@@ -2215,6 +2217,7 @@ export class Turns {
           [hostId],
           threadId,
           result.error.reason === "awake-limit",
+          { size, gpus: 0 },
         );
         return waitForRoom();
       }

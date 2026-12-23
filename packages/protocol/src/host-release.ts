@@ -35,9 +35,10 @@ export const HostReleaseSchema = z.object({
   runningTurns: z.int().min(0),
   /**
    * `accepted`: the host has a registered connection now.
-   * `refused-protocol`: the last `register` of this host on this server
-   * process was refused for its version, and no accepted connection came
-   * after it. `none`: neither.
+   * `refused-protocol`: the host has no registered connection now, and this
+   * server process recorded an `incompatible-protocol` rejection of this
+   * host after its last accepted connection.
+   * `none`: neither.
    */
   registration: z.enum(["accepted", "refused-protocol", "none"]),
 });

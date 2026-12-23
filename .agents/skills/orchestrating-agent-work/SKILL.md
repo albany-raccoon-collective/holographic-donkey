@@ -20,7 +20,7 @@ If the repo lacks this workflow (no `.agents/factory.json`, or no CONTRIBUTING.m
 This skill has two paths. Use the path of the place where you run.
 
 - **Amp path**: you are an Amp thread. You have `create_thread`, `send_thread_message`, artifacts, GitHub subscriptions, and `amp.update_thread`.
-- **HD path**: you are a Claude Code session, such as `hd-orch` on chocolate, with only `gh` and the HD MCP tools: `list_projects`, `list_threads`, `get_thread`, `read_events`, `list_portals`, `start_thread`, `send_message`, `cancel_turn`, and `archive_thread`. `apps/server/API.md` (section "MCP endpoint") gives their inputs and results.
+- **HD path**: you are a Claude Code session, such as `hd-orch` on chocolate, with only `gh` and the HD MCP tools: `list_projects`, `list_threads`, `get_thread`, `read_events`, `list_portals`, `start_thread`, `send_message`, `cancel_turn`, `archive_thread`, and `delete_husk`. `apps/server/API.md` (section "MCP endpoint") gives their inputs and results.
 
 Each step below gives the Amp tool first. On the HD path, use the replacement in this table:
 
@@ -380,6 +380,27 @@ If the head moved after the review, ask the reviewer for a new review first. Aft
 - If `archive_thread` gets the `turn-active` error (a tool result with `isError: true`), the thread has a queued or running turn. Keep it in the state file, set `archivePending` to true, and call `archive_thread` again on the next wake (step 1 of "Wake and poll").
 - When `archive_thread` succeeds, remove the thread from the state file. Tell the user which threads you archived.
 - Do not send a finished thread more messages: a new message wakes its husk.
+
+### Free the disk of a husk (HD path)
+
+`delete_husk` (`{ threadId }`) deletes the husk of a thread.
+It keeps the thread, its events, and the husk's backup, and the next message to the thread restores the work.
+The tool writes a fresh backup first.
+Only the creator of the thread can use it, so use it only on threads that you started.
+Do not delete the husk of each thread that you archive.
+The timer from #667 deletes the husk of an archived thread after 1 hour, if the husk has a current backup.
+Use `delete_husk` only in these two cases:
+
+- The `husks` disk is low: a turn waits for room, or a spawn fails on the disk quota.
+- A finished thread must free room now.
+
+Use it only on a thread with no queued or running turn.
+`deleted: false` means that the thread had no husk. Nothing changed.
+Handle each error (a tool result with `isError: true`) as follows:
+
+- `turn-active`: a turn of the thread, or of a subthread in the same husk, is queued or running. The husk is not touched. Wait for the turn to end, or pick another thread.
+- `husk-is-shared`: the thread is a subthread, and its husk belongs to its owner thread. Delete the owner thread's husk only if all threads of that husk are done.
+- `husk-job-failed`: the host did not do the job, and the husk is not deleted. Do not retry in a loop. Retry one time after 5 minutes. If it fails again, report it to the decider with the thread link.
 
 ## Gotchas
 

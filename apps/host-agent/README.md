@@ -46,6 +46,10 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 - `wake` of a stopped husk: after `env.request`, the host agent sets the saved size back, and then runs `incus start`.
   If Incus refuses the size for the project quota (`Reached maximum aggregate value`), the job fails with `no-capacity`, and the husk stays stopped and shrunk.
   Any other error fails the job with its own message, because the control plane waits for room after `no-capacity`.
+- `spawn`: if Incus refuses the `incus copy` for the project quota (`Reached maximum aggregate value`), the host agent deletes a partial copy, and the job fails with `no-capacity` (#669).
+  The host agent then forgets the husk without a `failed` report, and sends a capacity report also if the numbers did not change.
+  If the delete of the partial copy fails, the job fails with the delete error.
+  Any other copy error fails the job with its own message.
 - The backup is one file per husk in `<state dir>/backups/`, mode 0600, named from a SHA-256 of the husk ID.
   Each stop replaces it.
   `husk/backup.mjs` collects the parts in the husk as `husk`: a `git bundle` of the commits that no remote branch has (`HEAD --branches --not --remotes`), the checked-out branch and commit, a binary diff of the uncommitted changes (staged and not staged), a binary diff of the untracked files that git does not ignore, the regular files in `/home/husk/.claude/projects/-workspace-repo/`, and the regular files in `.amp/in/orb-backup/`.

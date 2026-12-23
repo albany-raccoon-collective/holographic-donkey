@@ -343,7 +343,21 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
               : `no template ${template} on this host`,
           );
         }
-        await this.copy(template, name, size, `${HUSK_ID_KEY}=${huskId}`);
+        await this.copy(template, name, size, `${HUSK_ID_KEY}=${huskId}`).catch(
+          async (error) => {
+            // Only a project quota error means "no room" (#669). Any other
+            // error fails the job with its own message, as in `wake`.
+            if (!QUOTA_ERROR.test(errorMessage(error))) throw error;
+            // Incus can leave a partial copy, which holds quota.
+            await this.run(["delete", "-f", "--", name]).catch((e) => {
+              if (!/not found/i.test(errorMessage(e))) throw e;
+            });
+            throw new JobFailure(
+              "no-capacity",
+              `Incus refused to copy template ${template} for husk ${huskId} with ${size.cpus} CPUs, ${size.memoryMiB} MiB, and ${size.diskGiB} GiB: ${errorMessage(error)}`,
+            );
+          },
+        );
       });
     } catch (error) {
       // The spawn fails with no-template also if this delete fails.

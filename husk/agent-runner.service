@@ -34,6 +34,11 @@ NoNewPrivileges=yes
 # /tmp stays shared with the terminal, not private. The "-" lets the unit
 # start in a husk from an older base VM that has no /workspace/worktrees.
 # StateDirectory= is writable on its own.
+# systemd follows a symlink in ReadWritePaths=, also in a "-" entry, and
+# makes the link's target writable. So /workspace must belong to root (#653):
+# then husk cannot replace /workspace/repo or /workspace/worktrees with a
+# link. /home and /tmp belong to root already. build-base.sh makes
+# /workspace root's, and the host agent's spawn checks it again.
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/workspace/repo -/workspace/worktrees /home/husk /tmp

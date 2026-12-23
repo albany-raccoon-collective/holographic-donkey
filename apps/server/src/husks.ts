@@ -143,10 +143,11 @@ export const huskArchivedAt = (ownerParam: string) =>
 /**
  * When the sweeper stops and deletes an idle husk, in epoch milliseconds, if
  * nobody uses it first. Each is null while the husk is in another state.
- * `husk.husk_archived_at` is the `huskArchivedAt` of the husk: an archived husk
- * is deleted `archivedDeleteAfterMs` after its last use and its archive, if
- * that is earlier, and it stops no later than that, so the stop writes the
- * backup first (#667).
+ * `husk.husk_archived_at` is the `huskArchivedAt` of the husk. An archived
+ * husk with a backup newer than its last use is deleted
+ * `archivedDeleteAfterMs` after its last use and its archive, if that is
+ * earlier than the normal deadline. A paused archived husk stops no later
+ * than that, so the stop writes the backup first (#667).
  */
 export function idleDeadlines(
   husk: Row,
@@ -157,7 +158,16 @@ export function idleDeadlines(
     return { stopsAt: null, deletesAt: null };
   }
   let deletesAt = used + settings.deleteAfterMs;
-  if (husk.husk_archived_at != null) {
+  // A stopped husk goes early only with a backup newer than its last use,
+  // so a husk that stopped with no stop job, such as after a host restart,
+  // keeps its work for `deleteAfterMs`. A paused husk shows the early time:
+  // its stop comes first and writes the backup.
+  const backedUp =
+    husk.state === "paused" ||
+    (husk.backup_host_id != null &&
+      husk.backup_at != null &&
+      ms(husk.backup_at) >= used);
+  if (husk.husk_archived_at != null && backedUp) {
     const archived = Math.max(used, ms(husk.husk_archived_at));
     deletesAt = Math.min(deletesAt, archived + settings.archivedDeleteAfterMs);
   }
@@ -572,8 +582,8 @@ export class Husks {
       }
       if (result.output.kind === "stop" && result.output.backup) {
         await this.deps.db.query(
-          "UPDATE husks SET backup_host_id = $2 WHERE id = $1",
-          [huskId, hostId],
+          "UPDATE husks SET backup_host_id = $2, backup_at = $3 WHERE id = $1",
+          [huskId, hostId, this.deps.now()],
         );
       }
       await this.deps.huskState(hostId, {

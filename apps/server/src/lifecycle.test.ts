@@ -1505,17 +1505,20 @@ test("an archived owner with a subthread that is not archived keeps the deleteAf
   expect((await threadOf(alice, owner)).husk.deletesAt).toBe(
     iso(start + 60_000),
   );
+  // The owner is archived last, so a view that keys the archive on the
+  // subthread alone shows 35 s, not 40 s.
   await h.db.query("UPDATE threads SET archived_at = $2 WHERE id = $1", [
     owner,
-    new Date(start),
+    new Date(start + 5_000),
   ]);
   await h.db.query("UPDATE threads SET archived_at = $2 WHERE id = $1", [
     sub,
-    new Date(start + 5_000),
+    new Date(start),
   ]);
   expect((await threadOf(alice, owner)).husk.deletesAt).toBe(
     iso(start + 40_000),
   );
+  expect((await threadOf(alice, sub)).husk.deletesAt).toBe(iso(start + 40_000));
   await sweep();
   expect(fake.agent.husks.get(first)).toBe("deleted");
   expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
@@ -1539,10 +1542,18 @@ test("an unarchive after the sweep reads the husks and before the lock stops the
     withThread(threadId: string, fn: () => Promise<unknown>): Promise<unknown>;
   };
   let release!: () => void;
+  let holding!: () => void;
+  const locked = new Promise<void>((resolve) => (holding = resolve));
   const held = turns.withThread(
     threadId,
-    () => new Promise<void>((resolve) => (release = resolve)),
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+        holding();
+      }),
   );
+  // The lock runs `fn` after the work already queued for the thread.
+  await locked;
   // The sweep asks for the lock only after its query found the husk due.
   const original = turns.withThread.bind(turns);
   let asked!: () => void;
@@ -1568,4 +1579,35 @@ test("an unarchive after the sweep reads the husks and before the lock stops the
   expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause", "stop"]);
   expect((await huskOf(threadId)).state).toBe("stopped");
   expect(fake.agent.husks.get(first)).toBe("stopped");
+});
+
+test("an archived husk that a host reports as stopped, with no stop job, keeps the deleteAfterMs deadline (#667)", async () => {
+  const { alice, newThread } = await setup(ARCHIVED);
+  const fake = await host();
+  const threadId = await newThread();
+  const first = await workedThread(alice, threadId, fake);
+  const start = h.app.services.now().getTime();
+  await archive(alice, threadId);
+  await until(async () => (await huskOf(threadId)).state === "paused");
+  // The host reports the VM as stopped, as its reconcile after a restart
+  // does. No stop job ran, so no backup was written.
+  (
+    fake.agent as unknown as {
+      setState(huskId: string, state: string): void;
+    }
+  ).setState(first, "stopped");
+  await until(async () => (await huskOf(threadId)).state === "stopped");
+  expect(fake.agent.backups.has(first)).toBe(false);
+  expect((await threadOf(alice, threadId)).husk.deletesAt).toBe(
+    iso(start + 60_000),
+  );
+  h.advance(35_000);
+  await sweep();
+  h.advance(24_000);
+  await sweep();
+  expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause"]);
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(1_000);
+  await sweep();
+  expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause", "delete"]);
 });

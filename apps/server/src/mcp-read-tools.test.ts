@@ -268,7 +268,18 @@ describe("each tool gives its web route's data", () => {
     await finish(await send("A"));
     h.advance(1000);
     await finish(await send("B"));
-    await until(running(await send("C")));
+    const c = await send("C");
+    await until(running(c));
+    // The runner has the turn before the server stores `turn.started`. Wait
+    // for `startedAt`, so that no read below comes before that write.
+    await until(async () =>
+      (
+        await alice.client.req("GET", `/api/threads/${shared}/turns`)
+      ).body.turns.some(
+        (t: { id: string; startedAt: string | null }) =>
+          t.id === c && t.startedAt !== null,
+      ),
+    );
     await send("D");
 
     const turns = (

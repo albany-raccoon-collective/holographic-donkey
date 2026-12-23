@@ -4103,6 +4103,28 @@ function withoutTurnId(env: NodeJS.ProcessEnv): Record<string, string> {
 }
 
 /**
+ * Waits until the relay bridge listens on its Unix socket, and throws if it
+ * does not within 4 seconds. Node makes the socket file and listens in one
+ * step, so the file means that a connection works. It uses `statSync`:
+ * `Bun.file(path).exists()` is false for a socket, so a wait on it always
+ * ran to its limit (#693).
+ */
+async function relaySocket(socket: string): Promise<void> {
+  const isSocket = () => {
+    try {
+      return statSync(socket).isSocket();
+    } catch {
+      return false;
+    }
+  };
+  const end = Date.now() + 4000;
+  while (!isSocket()) {
+    if (Date.now() > end) throw new Error(`no relay socket at ${socket}`);
+    await Bun.sleep(10);
+  }
+}
+
+/**
  * Sends one raw HTTP/1.0 POST over a Unix socket, so a test can send a header
  * two times, which `fetch` joins into one. Resolves with the status and the
  * parsed body. HTTP/1.0 keeps the answer from being chunked.
@@ -4161,9 +4183,7 @@ test("the git credential helper gets a read token for the project's repo and is 
   });
   const { wire } = await setup({ driver, cp });
   await cp.sendJob("chocolate", spawn);
-  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
-    await Bun.sleep(20);
-  }
+  await relaySocket(socket);
 
   const askGit = async (path: string) => {
     const child = Bun.spawn(
@@ -4232,9 +4252,7 @@ test("POST /token sends the turn of the x-hd-turn-id header in token.request, th
   });
   const { wire } = await setup({ driver, cp });
   await cp.sendJob("chocolate", spawn);
-  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
-    await Bun.sleep(20);
-  }
+  await relaySocket(socket);
   const askGit = async (env: Record<string, string>) => {
     const child = Bun.spawn(
       ["node", join(HUSK_DIR, "git-credential-holographic-donkey.mjs"), "get"],
@@ -4921,9 +4939,7 @@ async function mcpSetup(
   const cp = new FakeControlPlane({ mcp: options.mcp ?? mcpAnswers });
   const ctx = await setup({ driver, cp, mcpTimeoutMs: options.mcpTimeoutMs });
   await cp.sendJob("chocolate", spawn);
-  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
-    await Bun.sleep(20);
-  }
+  await relaySocket(socket);
   const events = cp.openStream("chocolate", {
     kind: "agent-events",
     huskId: "husk-1",
@@ -5095,9 +5111,7 @@ test("a delete ends the husk's running turn for POST /mcp", async () => {
   // A husk with the same ID again, and no turn.start since.
   rmSync(socket, { force: true });
   expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
-  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
-    await Bun.sleep(20);
-  }
+  await relaySocket(socket);
   expect((await post(call)).status).toBe(403);
   expect(cp.mcpRequests).toHaveLength(1);
 });

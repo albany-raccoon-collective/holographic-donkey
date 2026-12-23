@@ -5,8 +5,11 @@ import { z } from "zod";
 // idle state. It is an HTTP route, not a WebSocket message, so a host that
 // the control plane refuses for its protocol version can still read it.
 
-/** The path of the route on the husk listener. */
-export const HOST_RELEASE_PATH = "/hosts/release";
+/** The method and path of the route on the husk listener. */
+export const HOST_RELEASE_ENDPOINT = {
+  method: "GET",
+  path: "/hosts/release",
+} as const;
 
 /**
  * The body of a 200 answer to `GET /hosts/release` on the husk listener.

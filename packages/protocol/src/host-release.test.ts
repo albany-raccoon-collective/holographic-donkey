@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  HOST_RELEASE_PATH,
+  HOST_RELEASE_ENDPOINT,
   type HostRelease,
   HostReleaseSchema,
   PROTOCOL_VERSION,
@@ -67,7 +67,10 @@ describe("HostReleaseSchema (#672)", () => {
   });
 
   test("the route and PROTOCOL_VERSION stay as decided", () => {
-    expect(HOST_RELEASE_PATH).toBe("/hosts/release");
+    expect(HOST_RELEASE_ENDPOINT).toEqual({
+      method: "GET",
+      path: "/hosts/release",
+    });
     expect(PROTOCOL_VERSION).toBe(17);
   });
 });

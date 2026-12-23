@@ -1,7 +1,9 @@
-# On the control plane's machine: one auto-update check. hd-auto-update.timer
-# starts it, and `hd-setup auto-update on` installs it. It runs the copy of
-# deploy/ in /var/lib/holographic-donkey/deploy. `journalctl -u
-# hd-auto-update` shows each step.
+# One auto-update check, on the control plane's machine and on a second
+# machine (add-host). On the control plane, it follows the branch. On a
+# second machine, it follows the commit of the control plane (#674).
+# hd-auto-update.timer starts it, and `hd-setup auto-update on` installs it.
+# It runs the copy of deploy/ in /var/lib/holographic-donkey/deploy.
+# `journalctl -u hd-auto-update` shows each step.
 [Unit]
 Description=Holographic Donkey auto-update
 After=incus.service network-online.target

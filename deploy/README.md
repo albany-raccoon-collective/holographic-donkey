@@ -375,9 +375,41 @@ If a newer commit without an approval is on top of it, a check makes 3 calls, be
 A check while the approved commit waits only for turns makes no call.
 If it used its 30 calls, a check does nothing, and a later check goes on.
 
-Auto-update runs only on the control plane's machine, because it reads the running turns from the database.
-**A second machine (`add-host`) does not update by itself.**
-After each auto-update, run `sudo ~/holographic-donkey/deploy/hd-setup update` on each second machine, so its host agent runs the same commit as the control plane.
+### Auto-update on a second machine
+
+A second machine (`add-host`) can follow the control plane by itself (#674).
+Turn it on there with the same gate flags: `sudo ~/holographic-donkey/deploy/hd-setup auto-update on --approvers <IDs>`.
+`on` stops if the control plane does not serve `GET /hosts/release` yet. Update the control plane first.
+
+The order of updates:
+
+1. The control plane updates, and its services check passes.
+2. Only then does it write the commit to `/etc/holographic-donkey/release.json` in `hd-control`. `install`, `update`, `upgrade-control finish`, and the auto-update write it. A rollback never writes it.
+3. Every 5 minutes, the timer on the second machine reads `GET /hosts/release` from `hd-host`, with the host token and the control plane's CA.
+4. It installs that commit in `hd-host` only if the commit is on the branch, newer than the commit in `hd-host`, and a person approved it or a commit after it in the environment of the gate.
+5. It waits until no turn runs on this host, for 1 hour at most, as on the control plane.
+6. The health check: `hd-host-agent` runs, and within 60 seconds the control plane accepts its connection.
+7. On a failure, it installs the old commit again, writes the reason to `auto-update.failed`, and turns auto-update off. `hd-setup status` shows `FAILED` and the reason.
+
+After a change of the protocol version, the control plane refuses the old host agent until the second machine updates.
+In that gap, the second machine takes no work, and its turns cannot start.
+The gap is at most 5 minutes plus the install, because the timer does not wait for idle while the control plane refuses the host agent.
+If the update fails in that gap, the rollback gives back a host agent that the control plane refuses, and the failure says so.
+Then run `sudo ~/holographic-donkey/deploy/hd-setup update` on the second machine.
+
+The second machine reads GitHub itself: `git` for the code, and anonymous API reads for the gate.
+It makes at most 10 API calls each hour, because it can share a public IP with the control plane.
+
+`update` on a second machine installs the commit of the control plane by default.
+If the control plane does not answer at `/hosts/release`, `update` installs the head of the branch, and prints a warning that the host can be newer than the control plane.
+`--commit <commit>` still installs the commit that you give.
+
+One manual step for each second machine, after the first deploy of this feature on the control plane:
+
+1. On the second machine, get the new `deploy/` files and install the control plane's commit: `git -C ~/holographic-donkey pull && sudo ~/holographic-donkey/deploy/hd-setup update`.
+2. Then turn on auto-update there: `sudo ~/holographic-donkey/deploy/hd-setup auto-update on --approvers <IDs>`.
+
+Without `auto-update on`, a second machine does not update by itself. Then run `update` on it after each update of the control plane.
 
 ## Upgrade hd-control to Ubuntu 26.04
 

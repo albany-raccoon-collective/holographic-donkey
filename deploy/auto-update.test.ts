@@ -132,7 +132,7 @@ put_unit() { say "unit $1"; }
 `
     : `
 ${vars}
-src=${dir}/src branch=main gh_repo=owner/repo
+src=${dir}/src branch=main gh_repo=owner/repo control_address=192.168.1.20
 approval_env=chocolate approvers=${APPROVER_ID} approval_workflow=${WF_PATH} approval_workflow_id=\${WF_ID_SET-${WF_ID}}
 say() { printf '%s\\n' "$*"; }
 step() { say "== $*"; }
@@ -189,6 +189,20 @@ rebuild_template() { call "rebuild $1 $2"; }
 auto_update_off() { call "off $*"; }
 # Records each status that the command pushes into hd-control, one JSON line.
 push_status() { jq -c . "$1" >>"$state_dir/pushed"; }
+# Records each release that the control plane publishes for its hosts.
+push_release() { jq -c . "$1" >>"$state_dir/released"; }
+# A second machine (#674). RELEASE is the answer of GET /hosts/release, and
+# RELEASE_DOWN makes the route not answer. HOST_DEPLOYED is the commit in
+# hd-host. FAIL_HOST_HEALTH fails the health check after the install, and
+# FAIL_ROLLBACK fails the rollback.
+host_release() {
+  printf '%s\n' release >>"$state_dir/route"
+  [[ -z \${RELEASE_DOWN:-} ]] || return 22
+  if [[ -f $state_dir/release-next ]]; then cat "$state_dir/release-next"; else printf '%s' "\${RELEASE:-}"; fi
+}
+host_deployed_commit() { printf '%s\n' "\${HOST_DEPLOYED:-$DEPLOYED}"; }
+host_healthy() { [[ -z \${FAIL_HOST_HEALTH:-} ]]; }
+rollback_host() { call "rollback-host $1"; [[ -z \${FAIL_ROLLBACK:-} ]]; }
 `;
   const r = Bun.spawnSync(["bash", "-c", prelude + body], {
     env: {
@@ -1621,4 +1635,550 @@ test("install.sh and copy_deploy copy the top-level files of deploy/, skip a sub
     expect(readFileSync(join(dir, to, "hd-setup"), "utf8")).toBe("new\n");
     expect(statSync(join(dir, to, "install.sh")).mode & 0o777).toBe(0o775);
   }
+});
+
+// --- The release of the control plane, and a second machine (#674) --------
+
+const released = () =>
+  read("released")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+
+test("the control plane publishes its release only after the services check passed, and a failed update or its rollback publishes none", () => {
+  // install.sh writes installed-commit, so deployed_commit then reads NEW.
+  const body = `update_containers() { call "update $1"; DEPLOYED=$1; [[ -z \${FAIL_UPDATE:-} ]]; }
+services_healthy() { call health; [[ -z \${FAIL_HEALTH:-} ]]; }
+push_release() { call publish; jq -c . "$1" >>"$state_dir/released"; }
+auto_run`;
+  const r = sh(body);
+  expect(r.code).toBe(0);
+  expect(read("calls")).toBe(
+    `update ${NEW}\nhealth\npublish\nrebuild ${OLD} ${NEW}\n`,
+  );
+  expect(released()).toEqual([
+    {
+      commit: NEW,
+      at: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/),
+    },
+  ]);
+
+  for (const fail of ["FAIL_UPDATE", "FAIL_HEALTH"]) {
+    for (const f of ["calls", "released", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    expect(sh(body, { [fail]: "1" }).code).toBe(1);
+    expect(read("calls")).toContain(`rollback ${OLD}`);
+    expect(read("calls")).not.toContain("publish");
+    expect(released()).toEqual([]);
+  }
+});
+
+test("publish_release writes the installed commit of hd-control, and only a commit ID", () => {
+  const ok = sh("publish_release");
+  expect(ok.code).toBe(0);
+  expect(released()).toEqual([{ commit: OLD, at: expect.any(String) }]);
+  for (const bad of ["abc", "", `${OLD}\n${NEW}`, OLD.toUpperCase()]) {
+    rmSync(join(dir, "released"), { force: true });
+    const r = sh("publish_release", { DEPLOYED: bad });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("cannot read the installed commit in hd-control");
+    expect(released()).toEqual([]);
+  }
+  // A failed push warns and does not fail the caller.
+  const failed = sh("push_release() { false; }; publish_release");
+  expect(failed.code).toBe(0);
+  expect(failed.out).toContain(
+    "cannot write the release to /etc/holographic-donkey/release.json",
+  );
+});
+
+const release = (
+  r: { commit?: unknown; runningTurns?: unknown; registration?: unknown } = {},
+) =>
+  JSON.stringify({
+    commit: NEW,
+    runningTurns: 0,
+    registration: "accepted",
+    ...r,
+  });
+// The order of the commits on the branch: OLD, then NEW, then NEWER.
+const order = `commit_is_newer() {
+  local o=" ${OLD} ${NEW} ${NEWER} " a b
+  a=\${o%% $1 *} b=\${o%% $2 *}
+  ((\${#a} <= \${#b}))
+}
+update_containers() { call "update $1 \${*:3}"; [[ -z \${FAIL_UPDATE:-} ]]; }`;
+const hostRun = (env: Record<string, string> = {}, body = "") =>
+  sh(`${order}\n${body}\nauto_run_host`, { RELEASE: release(), ...env });
+
+test("on a second machine, a check installs the control plane's commit in hd-host only, and never publishes a release", () => {
+  const r = hostRun();
+  expect(r.code).toBe(0);
+  expect(read("calls")).toBe(`update ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("LAST_RESULT")).toBe(
+    `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  expect(value("SEEN_COMMIT")).toBe(NEW);
+  expect(value("SEEN_REGISTRATION")).toBe("accepted");
+  expect(value("UPDATING")).toBeUndefined();
+  expect(read("deploy/hd-setup")).toBe("new\n");
+  expect(released()).toEqual([]);
+  // It never reads the head of the branch: it follows the control plane.
+  expect(read("ctl")).toBe("");
+});
+
+test("on a second machine, a commit that is null, deployed, not on the branch, older, or without an approval does not update, and the check says why", () => {
+  const cases: [Record<string, string>, string][] = [
+    [
+      { RELEASE: release({ commit: null }) },
+      "no update: the control plane publishes no release",
+    ],
+    [
+      { HOST_DEPLOYED: NEW },
+      `no update: up to date at ${NEW.slice(0, 12)}, the commit of the control plane`,
+    ],
+    [
+      { OFF_BRANCH: "1" },
+      `no update: ${NEW.slice(0, 12)} is not on origin/main`,
+    ],
+    [
+      { HOST_DEPLOYED: NEWER },
+      `no update: ${NEW.slice(0, 12)} is not newer than the deployed commit ${NEWER.slice(0, 12)}`,
+    ],
+    [
+      { APPROVALS: JSON.stringify([]) },
+      `no update: ${NEW.slice(0, 12)} has no approval in chocolate`,
+    ],
+    [
+      {
+        APPROVALS: JSON.stringify([]),
+        GATE_RUNS: gateRuns([gateRun({ id: 905, status: "waiting" })]),
+      },
+      `no update: ${NEW.slice(0, 12)} has no approval in chocolate. ${NEW.slice(0, 12)} waits for approval: https://github.com/owner/repo/actions/runs/905`,
+    ],
+    // A person approved NEW, but the control plane runs NEWER.
+    [
+      {
+        RELEASE: release({ commit: NEWER }),
+        CANDIDATES: `${NEWER} ${NEW}`,
+      },
+      `no update: ${NEWER.slice(0, 12)} has no approval in chocolate`,
+    ],
+  ];
+  for (const [env, result] of cases) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = hostRun(env);
+    expect([env, r.code]).toEqual([env, 0]);
+    expect([env, value("LAST_RESULT")]).toEqual([env, result]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+  }
+
+  // An approval of NEWER also approves NEW, the commit before it.
+  rmSync(join(dir, "auto-update"), { force: true });
+  hostRun({
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: gateRuns([gateRun({ id: 906, head_sha: NEWER })]),
+  });
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
+});
+
+test("on a second machine, a bad answer of the route is an error result and no update", () => {
+  const bad: Record<string, string>[] = [
+    { RELEASE_DOWN: "1" },
+    { RELEASE: "not json" },
+    { RELEASE: "" },
+    { RELEASE: "[]" },
+    { RELEASE: `${release()} ${release()}` },
+    { RELEASE: release({ commit: "abc123" }) },
+    { RELEASE: release({ commit: NEW.toUpperCase() }) },
+    { RELEASE: release({ commit: `${NEW} x` }) },
+    { RELEASE: release({ commit: 7 }) },
+    { RELEASE: release({ runningTurns: -1 }) },
+    { RELEASE: release({ runningTurns: "2" }) },
+    { RELEASE: release({ runningTurns: 1.5 }) },
+    { RELEASE: release({ runningTurns: null }) },
+    { RELEASE: release({ registration: "yes" }) },
+    { RELEASE: release({ registration: "accepted extra" }) },
+    { RELEASE: release({ registration: 1 }) },
+    { RELEASE: JSON.stringify({ commit: NEW, runningTurns: 0 }) },
+  ];
+  for (const env of bad) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = hostRun(env);
+    expect([env, r.code]).toEqual([env, 1]);
+    expect([env, value("LAST_RESULT")?.slice(0, 6)]).toEqual([env, "error:"]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+  }
+  // A good answer with more fields is accepted: the shape only grows.
+  rmSync(join(dir, "auto-update"), { force: true });
+  expect(
+    hostRun({
+      RELEASE: JSON.stringify({ ...JSON.parse(release()), later: 1 }),
+    }).code,
+  ).toBe(0);
+});
+
+test("on a second machine, a check waits while turns run on the host, forces after 1 hour, and a new target starts a new wait", () => {
+  const busy = { RELEASE: release({ runningTurns: 2 }) };
+  expect(hostRun(busy).code).toBe(0);
+  const since = value("WAIT_SINCE");
+  expect(since).toMatch(/^\d+$/);
+  expect(value("WAIT_TARGET")).toBe(NEW);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 2 turn(s) run on this host.",
+  );
+  expect(read("calls")).toBe("");
+
+  // A later check keeps the wait start.
+  hostRun(busy, "sleep 1");
+  expect(value("WAIT_SINCE")).toBe(since);
+  expect(read("calls")).toBe("");
+
+  // A new target starts a new wait, also after an hour of the old one.
+  const newer = {
+    RELEASE: release({ commit: NEWER, runningTurns: 2 }),
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: gateRuns([gateRun({ id: 907, head_sha: NEWER })]),
+  };
+  hostRun(newer, "aset WAIT_SINCE $(( $(date +%s) - 4000 ))");
+  expect(read("calls")).toBe("");
+  expect(value("WAIT_TARGET")).toBe(NEWER);
+  expect(Number(value("WAIT_SINCE"))).toBeGreaterThan(Date.now() / 1000 - 60);
+
+  // One hour after the wait start of this target, it updates.
+  hostRun(newer, "aset WAIT_SINCE $(( $(date +%s) - 3600 ))");
+  expect(read("calls")).toContain(`update ${NEWER} hd-host`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+  expect(value("WAIT_TARGET")).toBeUndefined();
+});
+
+test("on a second machine that the control plane refuses for its protocol, a check does not wait for idle", () => {
+  const r = hostRun({
+    RELEASE: release({ runningTurns: 3, registration: "refused-protocol" }),
+  });
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    `The control plane refuses the host agent of ${OLD.slice(0, 12)}.`,
+  );
+  expect(r.out).toContain("The update does not wait for idle.");
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+});
+
+test("on a second machine, a failed install or health check rolls back hd-host, writes the failure, and turns auto-update off", () => {
+  const refused = `The control plane refuses the host agent of ${OLD.slice(0, 12)}. This host takes no work until a person installs a working commit: sudo deploy/hd-setup update.`;
+  const cases: {
+    env: Record<string, string>;
+    body?: string;
+    why: string;
+    outcome: string;
+    refused: boolean;
+  }[] = [
+    {
+      env: { FAIL_UPDATE: "1" },
+      why: `the install of ${NEW.slice(0, 12)} failed`,
+      outcome: `It runs ${OLD.slice(0, 12)} again.`,
+      refused: false,
+    },
+    {
+      env: { FAIL_HOST_HEALTH: "1" },
+      why: "the host agent did not run, or the control plane did not accept its connection, after the restart",
+      outcome: `It runs ${OLD.slice(0, 12)} again.`,
+      refused: false,
+    },
+    {
+      env: { FAIL_HOST_HEALTH: "1", FAIL_ROLLBACK: "1" },
+      why: "the host agent did not run",
+      outcome: `The rollback to ${OLD.slice(0, 12)} failed too.`,
+      refused: false,
+    },
+    // Refused before the update.
+    {
+      env: {
+        FAIL_HOST_HEALTH: "1",
+        RELEASE: release({ registration: "refused-protocol" }),
+      },
+      why: "the host agent did not run",
+      outcome: `It runs ${OLD.slice(0, 12)} again.`,
+      refused: true,
+    },
+    // Refused after the rollback.
+    {
+      env: { FAIL_HOST_HEALTH: "1" },
+      body: `rollback_host() { call "rollback-host $1"; printf '%s' '${release({ registration: "refused-protocol" })}' >"$state_dir/release-next"; }`,
+      why: "the host agent did not run",
+      outcome: `It runs ${OLD.slice(0, 12)} again.`,
+      refused: true,
+    },
+  ];
+  for (const c of cases) {
+    for (const f of [
+      "calls",
+      "auto-update",
+      "release-next",
+      "deploy/hd-setup",
+    ]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = hostRun(c.env, c.body);
+    expect(r.code).toBe(1);
+    const calls = read("calls").split("\n");
+    expect(calls).toContain(`rollback-host ${OLD}`);
+    expect(calls).toContain("off keep");
+    expect(calls.some((l) => l.startsWith("rebuild"))).toBe(false);
+    const failed = read("auto-update.failed");
+    expect(failed).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC /);
+    expect(failed).toContain(
+      `The update of hd-host from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)} failed: ${c.why}`,
+    );
+    expect(failed).toContain(c.outcome);
+    expect([c.env, failed.includes(refused)]).toEqual([c.env, c.refused]);
+    expect(value("LAST_RESULT")).toEndWith("Auto-update is off.");
+    expect(value("UPDATING")).toBeUndefined();
+    expect(read("deploy/hd-setup")).toBe("");
+    expect(released()).toEqual([]);
+  }
+});
+
+test("on a second machine, a check after an update that stopped in the middle turns auto-update off", () => {
+  hostRun({}, "update_containers() { exit 9; }");
+  rmSync(join(dir, "calls"), { force: true });
+  const r = hostRun();
+  expect(r.code).toBe(1);
+  expect(read("calls")).toBe("off keep\n");
+  expect(read("auto-update.failed")).toContain(
+    `An update stopped before it ended, for example because of a reboot: hd-host from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}.`,
+  );
+});
+
+test("the host token goes to curl on stdin, never in an argument, the journal, or the status", () => {
+  const TOKEN = "hdh_test-token-not-real";
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(dir, "host-token"), `${TOKEN}\n`);
+  // A fake curl: it records its arguments and its stdin, and answers.
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/usr/bin/env bash
+printf '%s\\n' "$@" >"${dir}/curl-args"
+cat >"${dir}/curl-stdin"
+printf '%s' '${release()}'
+`,
+  );
+  chmodSync(join(bin, "curl"), 0o755);
+  const r = sh(
+    `# Only the real host_release, so every other stub stays.
+eval "$(sed -n '/^host_release() {/,/^}/p' ${lib})"
+${order}
+host_token_file=${dir}/host-token host_ca_file=${dir}/ca.crt
+# in_host runs the command here, and records its arguments as incus would get them.
+in_host() { printf '%s\\n' "$*" >>"$state_dir/in-host"; PATH=${bin}:$PATH "$@"; }
+auto_run_host
+auto_unit_dir=${dir}/units
+auto_status host`,
+    { RELEASE: "" },
+  );
+  expect(r.code).toBe(0);
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
+  expect(read("curl-stdin")).toBe(`Authorization: Bearer ${TOKEN}\n`);
+  const args = read("curl-args").split("\n");
+  expect(args).toEqual(
+    expect.arrayContaining([
+      "--max-time",
+      "30",
+      "--cacert",
+      `${dir}/ca.crt`,
+      "-H",
+      "@-",
+      "https://hd-control.internal:8443/hosts/release",
+    ]),
+  );
+  for (const text of [
+    read("curl-args"),
+    read("in-host"),
+    r.out,
+    read("auto-update"),
+  ]) {
+    expect(text).not.toContain(TOKEN);
+  }
+});
+
+test("auto-update on a second machine checks the route once before any change, and stops if it does not answer", () => {
+  const state = `set ROLE=host\nset CONTROL_ADDRESS=192.168.1.20\nset APPROVERS=${APPROVER_ID}\n`;
+  const on = (
+    env: Record<string, string>,
+    host = "exists() { true; }; in_host() { [[ $1 == test ]]; }",
+  ) => {
+    writeFileSync(join(dir, "setup-state"), state);
+    rmSync(join(dir, "route"), { force: true });
+    return sh(
+      `${host}
+systemctl() { :; }; install() { :; }; main auto-update on --approvers 42`,
+      { ...gateEnv, RELEASE: release(), ...env },
+      true,
+    );
+  };
+  const down = on({ RELEASE_DOWN: "1" });
+  expect(down.code).toBe(1);
+  expect(down.out).toContain(
+    "the control plane at 192.168.1.20 does not serve /hosts/release, or its answer is not in the expected form. Update the control plane first.",
+  );
+  expect(read("route")).toBe("release\n");
+  expect(setting("APPROVERS")).toBe(String(APPROVER_ID));
+  expect(setting("APPROVAL_WORKFLOW_ID")).toBeUndefined();
+  expect(down.out).not.toContain("unit hd-auto-update.timer");
+
+  expect(on({ RELEASE: "{}" }).code).toBe(1);
+
+  const up = on({});
+  expect(up.code).toBe(0);
+  expect(read("route")).toBe("release\n");
+  expect(up.out).toContain("unit hd-auto-update.timer");
+  expect(up.out).toContain(
+    "Auto-update is on. It follows the control plane at 192.168.1.20",
+  );
+  expect(setting("APPROVERS")).toBe("42");
+  expect(setting("APPROVAL_WORKFLOW_ID")).toBe(String(WF_ID));
+
+  // Without hd-host, its token, or the control plane's address, on stops.
+  expect(on({}, "exists() { false; }").out).toContain("hd-host does not exist");
+  expect(on({}, "exists() { true; }; in_host() { false; }").out).toContain(
+    "hd-host has no host token",
+  );
+  writeFileSync(
+    join(dir, "setup-state"),
+    `set ROLE=host\nset APPROVERS=${APPROVER_ID}\n`,
+  );
+  const noAddress = sh(
+    "exists() { true; }; in_host() { true; }; main auto-update on --approvers 42",
+    { ...gateEnv, RELEASE: release() },
+    true,
+  );
+  expect(noAddress.code).toBe(1);
+  expect(noAddress.out).toContain("no CONTROL_ADDRESS");
+});
+
+test("the timer on a second machine runs the host check, with a budget of 10 GitHub API calls each hour", () => {
+  writeFileSync(
+    join(dir, "setup-state"),
+    `set ROLE=host\nset CONTROL_ADDRESS=192.168.1.20\nset APPROVERS=${APPROVER_ID}\nset APPROVAL_WORKFLOW_ID=${WF_ID}\n`,
+  );
+  const now = Math.floor(Date.now() / 1000);
+  writeFileSync(
+    join(dir, "auto-update"),
+    `API_CALLS=${Array.from({ length: 10 }, (_, i) => now - i).join(" ")}\n`,
+  );
+  const r = sh(`${order}\nmain auto-update run`, { RELEASE: release() }, true);
+  expect(r.code).toBe(0);
+  expect(read("route")).toBe("release\n");
+  expect(value("LAST_RESULT")).toBe(
+    "no update: the timer used its 10 GitHub API calls of the last hour. A later check goes on.",
+  );
+  expect(read("api")).toBe("");
+  // On the control plane, 10 calls leave room.
+  writeFileSync(
+    join(dir, "setup-state"),
+    `set ROLE=control\nset APPROVERS=${APPROVER_ID}\nset APPROVAL_WORKFLOW_ID=${WF_ID}\n`,
+  );
+  rmSync(join(dir, "route"), { force: true });
+  sh(`${order}\nmain auto-update run`, {}, true);
+  expect(read("route")).toBe("");
+  expect(read("api")).not.toBe("");
+});
+
+test("status on a second machine shows the control plane, the deployed commit in hd-host, the last answer, and the failure", () => {
+  mkdirSync(join(dir, "units"));
+  writeFileSync(join(dir, "units/hd-auto-update.timer"), "");
+  writeFileSync(
+    join(dir, "auto-update.failed"),
+    "2026-12-23 03:51:31 UTC The update of hd-host failed.\n",
+  );
+  const out = sh(`auto_unit_dir=${dir}/units
+exists() { true; }
+aset SEEN_COMMIT ${NEW}
+aset SEEN_REGISTRATION refused-protocol
+aset APPROVED ${NEW}
+aset LAST_CHECK 1766460000
+aset LAST_RESULT 'failed: it broke'
+aset WAIT_SINCE 1766460000
+auto_status host`).out;
+  expect(out).toContain("on: follows the control plane at 192.168.1.20");
+  expect(out).toContain(`deployed commit in hd-host: ${OLD}`);
+  expect(out).toContain(
+    `last answer of the control plane: commit ${NEW}, registration refused-protocol`,
+  );
+  expect(out).toContain(
+    "approval gate: environment chocolate, approver IDs 509475",
+  );
+  expect(out).toContain(`newest approved commit: ${NEW}`);
+  expect(out).toContain("last check: 2025-12-23");
+  expect(out).toContain("last result: failed: it broke");
+  expect(out).toContain("waiting for idle since");
+  expect(out).toContain(
+    "FAILED: 2026-12-23 03:51:31 UTC The update of hd-host failed.",
+  );
+  expect(out).toContain(
+    "Fix the cause, then turn it on again: sudo deploy/hd-setup auto-update on",
+  );
+  expect(out).not.toContain("follows main");
+});
+
+test("the health check on a second machine needs an active host agent and an accepted connection, still 10 seconds later; the rollback needs only an active agent", () => {
+  // The real host_healthy and rollback_host. wait_for tries 3 times here,
+  // and sleep 10 flips the state to AFTER, as a crash loop would.
+  const run = (fn: string, env: Record<string, string>) =>
+    sh(
+      `eval "$(sed -n '/^host_healthy() {/,/^}/p;/^rollback_host() {/,/^}/p;/^host_accepted() {/,/^}/p' ${lib})"
+wait_for() { local n=$1; shift; for _ in 1 2 3; do "$@" >/dev/null 2>&1 && return 0; done; return 1; }
+sleep() { if [[ $1 == 10 ]]; then touch "$state_dir/slept"; fi; }
+# $1 before the sleep, $2 after it.
+now() { if [[ -f $state_dir/slept ]]; then printf '%s' "\${2:-$1}"; else printf '%s' "$1"; fi; }
+in_host() {
+  if [[ $* == "systemctl is-active --quiet hd-host-agent" ]]; then [[ $(now "$ACTIVE" "\${ACTIVE_AFTER:-}") == 1 ]]; fi
+}
+host_release() { printf '{"commit":null,"runningTurns":0,"registration":"%s"}' "$(now "$REG" "\${REG_AFTER:-}")"; }
+incus() { call "incus $*"; }
+${fn} >/dev/null && echo ok || echo failed`,
+      env,
+    ).out.trim();
+  const ok = { ACTIVE: "1", REG: "accepted" };
+  expect(run("host_healthy", ok)).toBe("ok");
+  expect(run("host_healthy", { ...ok, ACTIVE: "0" })).toBe("failed");
+  expect(run("host_healthy", { ...ok, REG: "none" })).toBe("failed");
+  expect(run("host_healthy", { ...ok, REG: "refused-protocol" })).toBe(
+    "failed",
+  );
+  // Both must still be true 10 seconds later.
+  for (const after of [{ ACTIVE_AFTER: "0" }, { REG_AFTER: "none" }]) {
+    rmSync(join(dir, "slept"), { force: true });
+    expect([after, run("host_healthy", { ...ok, ...after })]).toEqual([
+      after,
+      "failed",
+    ]);
+  }
+  // A connection that is accepted only after the wait does not count.
+  rmSync(join(dir, "slept"), { force: true });
+  expect(
+    run("host_healthy", { ...ok, REG: "none", REG_AFTER: "accepted" }),
+  ).toBe("failed");
+  rmSync(join(dir, "slept"), { force: true });
+
+  // The old host agent can be refused: the rollback needs only an active agent.
+  expect(
+    run(`rollback_host ${OLD}`, { ACTIVE: "1", REG: "refused-protocol" }),
+  ).toBe("ok");
+  expect(read("calls")).toContain(
+    `incus exec --project hd hd-host -- env HD_BRANCH=main HD_ROLLBACK=1 /opt/holographic-donkey/deploy/install.sh host ${OLD}`,
+  );
+  expect(read("calls")).not.toContain("hd-control");
+  expect(read("calls")).not.toContain("HD_RESTORE_DUMP");
+  rmSync(join(dir, "slept"), { force: true });
+  expect(run(`rollback_host ${OLD}`, { ACTIVE: "0", REG: "accepted" })).toBe(
+    "failed",
+  );
 });

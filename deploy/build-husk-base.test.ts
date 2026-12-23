@@ -1,6 +1,15 @@
 // Tests the boot wait and the stop of build-husk-base.sh without Incus (#665):
 // each test sources the file in bash and replaces incus with a stub.
 import { expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const script = join(import.meta.dir, "build-husk-base.sh");
@@ -151,10 +160,31 @@ test("main waits for the boot before the first stop, and has no stop without a t
 });
 
 test("a run of the script runs main", () => {
-  // main reads host-agent.env first, which this machine does not have.
-  const r = Bun.spawnSync(["bash", script], { stdout: "pipe", stderr: "pipe" });
-  expect(r.exitCode).not.toBe(0);
-  expect(r.stderr.toString()).toContain(
-    "/etc/holographic-donkey/host-agent.env",
-  );
+  // A stub incus comes first in PATH, so the test never calls the real one,
+  // also on a machine that has host-agent.env, such as hd-host. The stub logs
+  // each call and fails.
+  const bin = mkdtempSync(join(tmpdir(), "hd-build-husk-base-"));
+  try {
+    const log = join(bin, "calls");
+    writeFileSync(
+      join(bin, "incus"),
+      `#!/bin/sh\necho "incus $*" >> '${log}'\nexit 1\n`,
+    );
+    chmodSync(join(bin, "incus"), 0o755);
+    const r = Bun.spawnSync(["bash", script], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r.exitCode).not.toBe(0);
+    // Without host-agent.env, main stops at its first step. With it, main
+    // goes on, and only the stub incus gets the calls.
+    const calls = existsSync(log) ? readFileSync(log, "utf8") : "";
+    expect(
+      r.stderr.toString().includes("/etc/holographic-donkey/host-agent.env") ||
+        calls.startsWith("incus "),
+    ).toBe(true);
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
 });

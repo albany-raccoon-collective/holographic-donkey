@@ -307,6 +307,7 @@ export async function startServer(
     worktreeExecWaitMs?: number;
     webDistDir?: string;
     autoUpdateStatusFile?: string;
+    releaseFile?: string;
     lifecycle?: Partial<LifecycleSettings>;
     agentLimits?: Partial<AgentLimits>;
     portalDomain?: string;
@@ -347,6 +348,7 @@ export async function startServer(
     buildTimeoutMs: 3_600_000,
     webDistDir: options.webDistDir,
     autoUpdateStatusFile: options.autoUpdateStatusFile,
+    releaseFile: options.releaseFile,
   };
   const github = new FakeGithub(() => clock.t);
   const anthropic = new FakeAnthropic();

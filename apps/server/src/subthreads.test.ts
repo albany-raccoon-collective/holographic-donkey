@@ -591,6 +591,77 @@ test("a delete of a subthread succeeds when the husk is paused, sends no exec jo
   expect(notices[0].message).toContain("the husk is not running");
 });
 
+test("a delete of a subthread whose host never answers the exec job frees the owner's lock after the exec wait, and posts a notice on the owner (#654)", async () => {
+  // The turn jobs wait 10 minutes (the default), the exec job only 300 ms.
+  const { alice, s, host, tool } = await fixture({ worktreeExecWaitMs: 300 });
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  await finish(host, caller.huskId, started.turn.id);
+  // Jobs now wait for completeJobs(), so the host never answers.
+  (
+    host.agent as unknown as { options: { autoComplete?: boolean } }
+  ).options.autoComplete = false;
+
+  const at = performance.now();
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${started.thread.id}`))
+      .status,
+  ).toBe(204);
+  await until(() =>
+    host.agent.runningJobIds.some((id) => id.startsWith("exec:")),
+  );
+  // The owner's lock is free when the exec wait ends, not after 10 minutes.
+  await h.app.services.turns.idle();
+  expect(performance.now() - at).toBeLessThan(3_000);
+  // The first job got no answer, so the remove job was not sent.
+  expect(
+    host.agent.runningJobIds.filter((id) => id.startsWith("exec:")),
+  ).toHaveLength(1);
+  const notices = (await threadOf(alice, s)).notices;
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toMatchObject({ kind: WORKTREE_NOT_REMOVED_KIND });
+  expect(notices[0].message).toContain("the host did not answer");
+});
+
+test("after the delete of a subthread and of its owner, Turns keeps no husk owner entry for them (#654)", async () => {
+  const { alice, s, host, tool } = await fixture();
+  const owners = (
+    h.app.services.turns as unknown as { owners: Map<string, string> }
+  ).owners;
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const sub = started.thread.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  expect(owners.get(sub)).toBe(s);
+  expect(owners.get(s)).toBe(s);
+
+  expect((await alice.client.req("DELETE", `/api/threads/${sub}`)).status).toBe(
+    204,
+  );
+  await h.app.services.turns.idle();
+  expect(owners.has(sub)).toBe(false);
+  expect(owners.get(s)).toBe(s);
+  // A later lock call for the deleted subthread does not add it again.
+  h.app.services.turns.kick(sub);
+  await h.app.services.turns.idle();
+  expect(owners.has(sub)).toBe(false);
+
+  expect((await alice.client.req("DELETE", `/api/threads/${s}`)).status).toBe(
+    204,
+  );
+  await h.app.services.turns.idle();
+  expect(owners.has(s)).toBe(false);
+});
+
 test("a spawn without the backup clears the session of every thread in the husk", async () => {
   const { alice, s, host, tool, jobs } = await fixture();
   const caller = await runningTurn(alice, s);

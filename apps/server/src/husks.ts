@@ -72,19 +72,39 @@ export const lastUsed = (husk: Row) =>
   Math.max(ms(husk.last_work_at), ms(husk.last_interaction_at));
 
 /**
+ * The SQL expression for the husk owner of a `threads` row (#613): the
+ * row's own ID, or the `husk_thread_id` of a subthread. `alias` is the
+ * alias of the `threads` table in the query, if it has one. This is the
+ * one place that writes the rule.
+ */
+export const huskOwnerOf = (alias?: string) => {
+  const p = alias ? `${alias}.` : "";
+  return `coalesce(${p}husk_thread_id, ${p}id)`;
+};
+
+/**
  * SQL that selects the thread that owns the husk of a thread (#613): the
  * thread itself, or the `husk_thread_id` of a subthread. `threadParam` is the
  * query parameter or column that holds the thread ID, such as `$1`.
  */
 export const huskOwnerId = (threadParam: string) =>
-  `SELECT coalesce(o.husk_thread_id, o.id) FROM threads o WHERE o.id = ${threadParam}`;
+  `SELECT ${huskOwnerOf("o")} FROM threads o WHERE o.id = ${threadParam}`;
+
+/** The IDs of the subthreads of a husk owner that are not deleted (#613). */
+export async function subthreadIds(db: Db, ownerId: string): Promise<string[]> {
+  const rows = await db.query<{ id: string }>(
+    "SELECT id FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL",
+    [ownerId],
+  );
+  return rows.map((row) => row.id);
+}
 
 /**
  * A husk with no queued or running turn on any of its threads: the owner,
  * `h.thread_id`, and its subthreads (#613).
  */
 const IDLE = `NOT EXISTS (SELECT 1 FROM turns q JOIN threads qt ON qt.id = q.thread_id
-  WHERE coalesce(qt.husk_thread_id, qt.id) = h.thread_id AND q.status IN ('queued', 'running'))`;
+  WHERE ${huskOwnerOf("qt")} = h.thread_id AND q.status IN ('queued', 'running'))`;
 
 /**
  * SQL that selects the ID of the thread's current husk: the newest husk of
@@ -446,7 +466,7 @@ export class Husks {
     const watched = this.deps.events.watched();
     if (watched.length === 0) return [];
     const rows = await this.deps.db.query<{ owner: string }>(
-      `SELECT DISTINCT coalesce(husk_thread_id, id) AS owner FROM threads
+      `SELECT DISTINCT ${huskOwnerOf()} AS owner FROM threads
        WHERE id = ANY($1::text[])`,
       [watched],
     );

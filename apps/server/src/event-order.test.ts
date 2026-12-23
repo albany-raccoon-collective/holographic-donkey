@@ -617,6 +617,26 @@ test("the end of a turn clears the refusal count of its line (#597)", async () =
     runner: { autoComplete: false },
   });
   const running = await runningTurn(alice, threadId);
+  // The thread's lock stops the pump, so nothing reopens the closed channel
+  // and replays the line. A refused line closes its channel, and another
+  // pump can reopen it at once: the line would be refused a second and a
+  // third time, and then skipped, which clears the count as well.
+  const turns = h.app.services.turns as unknown as {
+    withThread(threadId: string, fn: () => Promise<unknown>): Promise<unknown>;
+    refusals: Map<string, unknown>;
+  };
+  let release!: () => void;
+  let holding!: () => void;
+  const locked = new Promise<void>((resolve) => (holding = resolve));
+  const held = turns.withThread(
+    threadId,
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+        holding();
+      }),
+  );
+  await locked;
   const failures = failLateInserts(() => true);
   const runner = host.runners.get(running.huskId);
   runner?.pushEvent(running.turnId, {
@@ -624,11 +644,7 @@ test("the end of a turn clears the refusal count of its line (#597)", async () =
     subtype: "status",
     status: "late",
   });
-  const refusals = (
-    h.app.services.turns as unknown as {
-      refusals: Map<string, unknown>;
-    }
-  ).refusals;
+  const { refusals } = turns;
   // The server records the refusal only after the rollback, so wait for the
   // map, not only for the failed insert.
   await until(() => failures.count === 1 && refusals.has(running.turnId));
@@ -636,6 +652,9 @@ test("the end of a turn clears the refusal count of its line (#597)", async () =
   // Deleting the thread ends its running turn on the server.
   await h.app.services.turns.deleteThread(threadId);
   expect(refusals.has(running.turnId)).toBe(false);
+  expect(failures.count).toBe(1);
+  release();
+  await held;
 });
 
 test("a turn.dropped past a refused seq resets its count, so the next seq gets its own 3 tries (#597)", async () => {

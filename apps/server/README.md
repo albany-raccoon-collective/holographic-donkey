@@ -279,6 +279,7 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` | See above. An interaction is a message, an open thread stream, the terminal, or a portal. Default 1200. |
 | `HUSK_STOP_AFTER_SECONDS` | A paused husk stops after this long without use. A stop writes a backup on the host. Default 3600. |
 | `HUSK_DELETE_AFTER_SECONDS` | A stopped husk is deleted after this long without use. The host keeps its backup for the thread's next husk. Default 604800 (7 days). |
+| `HUSK_ARCHIVED_DELETE_AFTER_SECONDS` | When the owner thread of a husk and all its subthreads that are not deleted are archived, the husk is deleted this long after its last use and after the last archive, if that is earlier (#667). The host keeps its backup, and a new message spawns a new husk from it. Must not be more than `HUSK_DELETE_AFTER_SECONDS`. Default 3600, or `HUSK_DELETE_AFTER_SECONDS` if that is less. |
 | `HUSK_EVICTION_WINDOW_SECONDS` | When a husk needs room, the server stops or deletes an idle husk, but not one with an interaction in this window. Default 1200. |
 | `HUSK_SWEEP_INTERVAL_SECONDS` | How often the server looks for idle husks. Default 60. |
 | `MAX_CONCURRENT_TURNS` | How many turns a user can have running at one time, as the sender. An admin can set another cap for each user. Default 2. |

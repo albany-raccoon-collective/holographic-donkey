@@ -24,7 +24,12 @@ import {
   notFound,
   type Route,
 } from "../http.ts";
-import { huskOwnerOf, idleDeadlines, lastUsed } from "../husks.ts";
+import {
+  huskArchivedAt,
+  huskOwnerOf,
+  idleDeadlines,
+  lastUsed,
+} from "../husks.ts";
 import type { Services } from "../services.ts";
 import { type MessageFrom, turnViews } from "../turns.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
@@ -74,7 +79,8 @@ export async function threadView(
   );
   const husk = await one(
     db,
-    "SELECT * FROM husks WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
+    `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at
+     FROM husks h WHERE h.thread_id = $1 ORDER BY h.created_at DESC LIMIT 1`,
     [huskThreadId ?? threadId],
   );
   const deadlines = husk ? idleDeadlines(husk, settings) : undefined;

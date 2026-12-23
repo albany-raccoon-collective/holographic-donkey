@@ -129,18 +129,44 @@ const STATE_AFTER = {
 } as const;
 
 /**
+ * SQL for the time a husk was archived (#667): the latest `archived_at` of
+ * the husk's owner and of its subthreads that are not deleted, or null if
+ * one of them is not archived. `ownerParam` is the column or query parameter
+ * that holds the owner's thread ID, such as `h.thread_id`. A query that
+ * reads a husk for `idleDeadlines` selects it as `husk_archived_at`.
+ */
+export const huskArchivedAt = (ownerParam: string) =>
+  `(SELECT CASE WHEN bool_and(a.archived_at IS NOT NULL) THEN max(a.archived_at) END
+    FROM threads a WHERE (a.id = ${ownerParam} OR a.husk_thread_id = ${ownerParam})
+      AND a.deleted_at IS NULL)`;
+
+/**
  * When the sweeper stops and deletes an idle husk, in epoch milliseconds, if
  * nobody uses it first. Each is null while the husk is in another state.
+ * `husk.husk_archived_at` is the `huskArchivedAt` of the husk: an archived husk
+ * is deleted `archivedDeleteAfterMs` after its last use and its archive, if
+ * that is earlier, and it stops no later than that, so the stop writes the
+ * backup first (#667).
  */
 export function idleDeadlines(
   husk: Row,
   settings: LifecycleSettings,
 ): { stopsAt: number | null; deletesAt: number | null } {
   const used = lastUsed(husk);
-  const idle = husk.state === "paused" || husk.state === "stopped";
+  if (husk.state !== "paused" && husk.state !== "stopped") {
+    return { stopsAt: null, deletesAt: null };
+  }
+  let deletesAt = used + settings.deleteAfterMs;
+  if (husk.husk_archived_at != null) {
+    const archived = Math.max(used, ms(husk.husk_archived_at));
+    deletesAt = Math.min(deletesAt, archived + settings.archivedDeleteAfterMs);
+  }
   return {
-    stopsAt: husk.state === "paused" ? used + settings.stopAfterMs : null,
-    deletesAt: idle ? used + settings.deleteAfterMs : null,
+    stopsAt:
+      husk.state === "paused"
+        ? Math.min(used + settings.stopAfterMs, deletesAt)
+        : null,
+    deletesAt,
   };
 }
 
@@ -394,7 +420,8 @@ export class Husks {
       );
     }
     const husks = await this.deps.db.query(
-      `SELECT h.* FROM husks h JOIN threads t ON t.id = h.thread_id
+      `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at
+       FROM husks h JOIN threads t ON t.id = h.thread_id
        WHERE t.deleted_at IS NULL AND h.host_id IS NOT NULL
          AND h.state IN ('running', 'paused', 'stopped') AND ${IDLE}`,
     );
@@ -516,7 +543,8 @@ export class Husks {
     return this.deps.lock(threadId, async () => {
       const husk = await one(
         this.deps.db,
-        `SELECT h.* FROM husks h WHERE h.id = $1 AND h.host_id IS NOT NULL AND ${IDLE}`,
+        `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at
+         FROM husks h WHERE h.id = $1 AND h.host_id IS NOT NULL AND ${IDLE}`,
         [huskId],
       );
       const action = husk && choose(husk, await this.watchedHusks());

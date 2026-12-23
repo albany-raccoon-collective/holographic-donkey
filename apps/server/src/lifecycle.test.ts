@@ -1353,3 +1353,219 @@ test("the sweeper skips a sweep while the previous sweep runs", async () => {
   await until(() => calls === 2);
   husks.close();
 });
+
+// #667: a husk whose threads are all archived is deleted after
+// `archivedDeleteAfterMs`, not `deleteAfterMs`. With these timers, an
+// archived husk stops at 30 s and is deleted at 35 s; any other husk is
+// deleted at 60 s.
+const ARCHIVED: Partial<LifecycleSettings> = {
+  ...SHORT,
+  archivedDeleteAfterMs: 35_000,
+};
+
+/** A thread with one completed turn and a running husk. */
+async function workedThread(
+  alice: ActiveUser,
+  threadId: string,
+  fake: Awaited<ReturnType<typeof host>>,
+) {
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
+  return (await huskOf(threadId)).id;
+}
+
+async function archive(alice: ActiveUser, threadId: string) {
+  const reply = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/archive`,
+    {},
+  );
+  expect(reply.status).toBe(200);
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+
+test("an archived thread's husk stops with a backup, is deleted with the backup kept after archivedDeleteAfterMs, and the thread stays (#667)", async () => {
+  const { alice, newThread } = await setup(ARCHIVED);
+  const fake = await host();
+  const threadId = await newThread();
+  const first = await workedThread(alice, threadId, fake);
+  const start = h.app.services.now().getTime();
+  await archive(alice, threadId);
+  await until(async () => (await huskOf(threadId)).state === "paused");
+  const view = await threadOf(alice, threadId);
+  expect(view.husk.stopsAt).toBe(iso(start + 30_000));
+  expect(view.husk.deletesAt).toBe(iso(start + 35_000));
+
+  h.advance(30_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  expect(fake.agent.backups.has(first)).toBe(true);
+  expect((await threadOf(alice, threadId)).husk.deletesAt).toBe(
+    iso(start + 35_000),
+  );
+  h.advance(4_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(1_000);
+  await sweep();
+  expect(fake.agent.husks.get(first)).toBe("deleted");
+  expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause", "stop", "delete"]);
+  expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
+    { kind: "delete", huskId: first, keepBackup: true },
+  ]);
+  expect(fake.agent.backups.has(first)).toBe(true);
+  // The thread row and its events stay.
+  const after = await threadOf(alice, threadId);
+  expect(after.archivedAt).not.toBeNull();
+  expect(after.husk.state).toBe("deleted");
+  expect(
+    (await turnsOf(alice, threadId)).map((t: { status: string }) => t.status),
+  ).toEqual(["completed"]);
+  const events = await alice.client.req(
+    "GET",
+    `/api/threads/${threadId}/events`,
+  );
+  expect(events.status).toBe(200);
+  expect(events.body.events.length).toBeGreaterThan(0);
+
+  // A new message unarchives the thread and spawns a new husk from the backup.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  expect((await threadOf(alice, threadId)).archivedAt).toBeNull();
+  const { id: second } = await huskOf(threadId);
+  expect(second).not.toBe(first);
+  expect(
+    fake.jobs.find((job) => job.kind === "spawn" && job.huskId === second),
+  ).toMatchObject({ restoreFrom: first });
+});
+
+test("a thread that is not archived keeps the deleteAfterMs deadline (#667)", async () => {
+  const { alice, newThread } = await setup(ARCHIVED);
+  const fake = await host();
+  const threadId = await newThread();
+  const first = await workedThread(alice, threadId, fake);
+  const start = h.app.services.now().getTime();
+  h.advance(2_500);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("paused");
+  expect((await threadOf(alice, threadId)).husk.deletesAt).toBe(
+    iso(start + 60_000),
+  );
+  h.advance(40_000);
+  await sweep();
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(17_500);
+  await sweep();
+  expect(fake.agent.husks.get(first)).toBe("deleted");
+});
+
+test("an archived owner with a subthread that is not archived keeps the deleteAfterMs deadline; a deleted subthread does not count (#667)", async () => {
+  const { alice, newThread } = await setup(ARCHIVED);
+  const fake = await host();
+  const owner = await newThread();
+  const first = await workedThread(alice, owner, fake);
+  const sub = await newThread();
+  const gone = await newThread();
+  // Subthreads of the owner (#613). `gone` is archived and then deleted.
+  await h.db.query(
+    "UPDATE threads SET husk_thread_id = $1 WHERE id = ANY($2::text[])",
+    [owner, [sub, gone]],
+  );
+  const start = h.app.services.now().getTime();
+  await archive(alice, owner);
+  await until(async () => (await huskOf(owner)).state === "paused");
+  expect((await threadOf(alice, owner)).husk.deletesAt).toBe(
+    iso(start + 60_000),
+  );
+  expect((await threadOf(alice, sub)).husk.deletesAt).toBe(iso(start + 60_000));
+  h.advance(30_000);
+  await sweep();
+  expect((await huskOf(owner)).state).toBe("stopped");
+  h.advance(10_000);
+  await sweep();
+  expect((await huskOf(owner)).state).toBe("stopped");
+
+  // With all live threads archived, the shorter deadline counts from the
+  // last archive. A thread that is not deleted but not archived blocks it.
+  await h.db.query("UPDATE threads SET deleted_at = $2 WHERE id = $1", [
+    gone,
+    h.app.services.now(),
+  ]);
+  await archive(alice, sub);
+  expect((await threadOf(alice, owner)).husk.deletesAt).toBe(
+    iso(start + 60_000),
+  );
+  await h.db.query("UPDATE threads SET archived_at = $2 WHERE id = $1", [
+    owner,
+    new Date(start),
+  ]);
+  await h.db.query("UPDATE threads SET archived_at = $2 WHERE id = $1", [
+    sub,
+    new Date(start + 5_000),
+  ]);
+  expect((await threadOf(alice, owner)).husk.deletesAt).toBe(
+    iso(start + 40_000),
+  );
+  await sweep();
+  expect(fake.agent.husks.get(first)).toBe("deleted");
+  expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
+    { kind: "delete", huskId: first, keepBackup: true },
+  ]);
+});
+
+test("an unarchive after the sweep reads the husks and before the lock stops the delete (#667)", async () => {
+  const { alice, newThread } = await setup(ARCHIVED);
+  const fake = await host();
+  const threadId = await newThread();
+  const first = await workedThread(alice, threadId, fake);
+  await archive(alice, threadId);
+  await until(async () => (await huskOf(threadId)).state === "paused");
+  h.advance(30_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(5_000);
+
+  const turns = h.app.services.turns as unknown as {
+    withThread(threadId: string, fn: () => Promise<unknown>): Promise<unknown>;
+  };
+  let release!: () => void;
+  const held = turns.withThread(
+    threadId,
+    () => new Promise<void>((resolve) => (release = resolve)),
+  );
+  // The sweep asks for the lock only after its query found the husk due.
+  const original = turns.withThread.bind(turns);
+  let asked!: () => void;
+  const lockAsked = new Promise<void>((resolve) => (asked = resolve));
+  turns.withThread = (id, fn) => {
+    if (id === threadId) asked();
+    return original(id, fn);
+  };
+  const sweeping = sweep();
+  await lockAsked;
+  turns.withThread = original;
+  // The same update as the unarchive that a new message makes (turns.ts),
+  // through the unarchive route, which queues no turn.
+  const reply = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/unarchive`,
+    {},
+  );
+  expect(reply.status).toBe(200);
+  release();
+  await held;
+  await sweeping;
+  expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause", "stop"]);
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  expect(fake.agent.husks.get(first)).toBe("stopped");
+});

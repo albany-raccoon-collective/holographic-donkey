@@ -116,6 +116,12 @@ export interface LifecycleSettings {
   stopAfterMs: number;
   /** A stopped husk is deleted, with its backup kept, after this long without use. */
   deleteAfterMs: number;
+  /**
+   * A stopped husk whose threads are all archived is deleted, with its
+   * backup kept, after this long without use and after the last archive
+   * (#667). Not more than `deleteAfterMs`.
+   */
+  archivedDeleteAfterMs: number;
   /** Eviction skips a husk with an interaction in this window. */
   evictionWindowMs: number;
   /** How often the sweeper looks for idle husks. */
@@ -129,6 +135,7 @@ export const DEFAULT_LIFECYCLE: LifecycleSettings = {
   pauseAfterInteractionMs: 20 * 60_000,
   stopAfterMs: 60 * 60_000,
   deleteAfterMs: 7 * 24 * 60 * 60_000,
+  archivedDeleteAfterMs: 60 * 60_000,
   evictionWindowMs: 20 * 60_000,
   sweepIntervalMs: 60_000,
   maxConcurrentTurns: 2,
@@ -152,6 +159,16 @@ function lifecycle(env: Record<string, string | undefined>): LifecycleSettings {
   const seconds = (name: string, fallbackMs: number) =>
     positiveInt(env, name, fallbackMs / 1000) * 1000;
   const d = DEFAULT_LIFECYCLE;
+  const deleteAfterMs = seconds("HUSK_DELETE_AFTER_SECONDS", d.deleteAfterMs);
+  const archivedDeleteAfterMs = seconds(
+    "HUSK_ARCHIVED_DELETE_AFTER_SECONDS",
+    Math.min(d.archivedDeleteAfterMs, deleteAfterMs),
+  );
+  if (archivedDeleteAfterMs > deleteAfterMs) {
+    throw new ConfigError(
+      "HUSK_ARCHIVED_DELETE_AFTER_SECONDS must not be more than HUSK_DELETE_AFTER_SECONDS.",
+    );
+  }
   return {
     pauseAfterWorkMs: seconds(
       "HUSK_PAUSE_AFTER_WORK_SECONDS",
@@ -162,7 +179,8 @@ function lifecycle(env: Record<string, string | undefined>): LifecycleSettings {
       d.pauseAfterInteractionMs,
     ),
     stopAfterMs: seconds("HUSK_STOP_AFTER_SECONDS", d.stopAfterMs),
-    deleteAfterMs: seconds("HUSK_DELETE_AFTER_SECONDS", d.deleteAfterMs),
+    deleteAfterMs,
+    archivedDeleteAfterMs,
     evictionWindowMs: seconds(
       "HUSK_EVICTION_WINDOW_SECONDS",
       d.evictionWindowMs,

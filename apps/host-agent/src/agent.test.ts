@@ -1312,6 +1312,34 @@ test("a wake that Incus refuses for its size fails with no-capacity and leaves t
   expect(wire.invalid).toEqual([]);
 });
 
+test("a spawn that Incus refuses for the quota fails with no-capacity, forgets the husk, and sends the capacity (#669)", async () => {
+  let refuse = true;
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (refuse && action === "spawn") {
+        throw new JobFailure("no-capacity", "the project has no disk room");
+      }
+    },
+  });
+  const { cp, wire } = await setup({ driver });
+  const reports = capacityReports(wire);
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result.ok ? undefined : result.error).toStrictEqual({
+    code: "no-capacity",
+    message: "the project has no disk room",
+  });
+  // The husk is not reported failed: the control plane deletes it while
+  // it is creating, and waits for room.
+  expect(cp.stateReports.map((r) => r.state)).toEqual(["creating"]);
+  // The capacity goes also though it did not change.
+  await until(() => capacityReports(wire) > reports);
+  // The host agent forgot the husk, so the same spawn can run again.
+  refuse = false;
+  expect(await cp.sendJob("chocolate", spawn)).toMatchObject({ ok: true });
+  expect(cp.stateReports.at(-1)?.state).toBe("running");
+  expect(wire.invalid).toEqual([]);
+});
+
 /** A spawn job for another husk of the project. */
 const spawnOf = (huskId: string): Job => ({ ...spawn, huskId });
 /** The error code and the start of the message of a failed job, or "ok". */

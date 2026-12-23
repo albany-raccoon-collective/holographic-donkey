@@ -6,6 +6,7 @@ export * from "./env.ts";
 export * from "./fakes.ts";
 export * from "./fixtures.ts";
 export * from "./host-protocol.ts";
+export * from "./host-release.ts";
 export * from "./husk.ts";
 export * from "./json-rpc.ts";
 export * from "./projects.ts";

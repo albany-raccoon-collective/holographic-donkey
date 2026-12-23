@@ -47,6 +47,7 @@
       "directories": [
         "packages/model-proxy",
         "packages/agent-runner",
+        "packages/peer-channel",
         "husk/apiKeyHelper"
       ]
     },

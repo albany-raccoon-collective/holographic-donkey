@@ -1021,6 +1021,95 @@ cmd_update
   expect(current.out).not.toContain("upgrade-control");
 });
 
+test("update on a second machine installs the control plane's commit by default, and the head of the branch with a warning when the route does not answer (#674)", () => {
+  const SHA = "b".repeat(40);
+  const update = (route: string, role = "host", flags = "") => {
+    writeFileSync(
+      join(dir, "setup-state"),
+      `set ROLE=${role}\nset CONTROL_ADDRESS=192.168.1.20\n`,
+    );
+    writeFileSync(
+      join(dir, "auto-update.failed"),
+      "2026-12-23 03:51:31 UTC it broke\n",
+    );
+    rmSync(join(dir, "calls"), { force: true });
+    return bash(`
+. ${hdSetup}
+calls=${dir}/calls state_dir=${dir} state=${dir}/setup-state
+backup_limit_mib='' commit='' branch=main deploy=${dir}/deploy ${flags}
+id() { echo 0; }
+take_lock() { :; }
+repo_settings() { :; }
+rebuild_template() { :; }
+unset_husk_cpu() { :; }
+ensure_base_vm() { :; }
+release_of() { echo 26.04; }
+auto_publish() { echo auto_publish >>"$calls"; }
+push_release() { echo push_release >>"$calls"; }
+host_release() { echo host_release >>"$calls"; ${route}; }
+incus() {
+  echo "incus $*" >>"$calls"
+  if [[ $* == *installed-commit ]]; then echo ${"a".repeat(40)}; fi
+}
+cmd_update
+`);
+  };
+  const calls = () => readFileSync(join(dir, "calls"), "utf8");
+  const installs = () =>
+    calls()
+      .split("\n")
+      .filter((l) => l.includes("install.sh"));
+
+  const answer = `printf '%s' '{"commit":"${SHA}","runningTurns":0,"registration":"accepted"}'`;
+  const r = update(answer);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "The control plane at 192.168.1.20 runs bbbbbbbbbbbb. Install that commit.",
+  );
+  expect(installs()).toEqual([
+    expect.stringMatching(new RegExp(`install\\.sh host ${SHA}$`)),
+  ]);
+  // A successful update clears the failure on a second machine too, and it
+  // has no Admin page and no release to push.
+  expect(existsSync(join(dir, "auto-update.failed"))).toBe(false);
+  expect(calls()).not.toContain("auto_publish");
+  expect(calls()).not.toContain("push_release");
+
+  for (const route of [
+    "return 22",
+    `printf '%s' '{"commit":null,"runningTurns":0,"registration":"none"}'`,
+    `printf '%s' '{"commit":"abc","runningTurns":0,"registration":"none"}'`,
+  ]) {
+    const down = update(route);
+    expect(down.code).toBe(0);
+    expect(down.out).toContain(
+      "Warning: the control plane at 192.168.1.20 does not tell its commit at /hosts/release, so this installs the head of origin/main. Then this host can be newer than the control plane.",
+    );
+    expect(installs()).toEqual([
+      expect.stringMatching(/install\.sh host origin\/main$/),
+    ]);
+  }
+
+  // --commit wins, and the route is not read.
+  const given = update(answer, "host", `commit=${"c".repeat(40)}`);
+  expect(given.code).toBe(0);
+  expect(calls()).not.toContain("host_release");
+  expect(installs()).toEqual([
+    expect.stringMatching(/install\.sh host c{40}$/),
+  ]);
+
+  // The control plane reads no route, installs the branch head, and
+  // publishes its release after install.sh ended.
+  const control = update(answer, "control");
+  expect(control.code).toBe(0);
+  expect(calls()).not.toContain("host_release");
+  const lines = calls().trim().split("\n");
+  expect(lines.at(-1)).toBe("push_release");
+  expect(lines.findIndex((l) => l.includes("install.sh host"))).toBeLessThan(
+    lines.indexOf("push_release"),
+  );
+});
+
 test("ensure_backup_limit stops when hd-host cannot write host-agent.env", () => {
   const r = backupLimit("250");
   expect(r.code).toBe(1);

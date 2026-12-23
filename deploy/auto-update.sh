@@ -33,6 +33,17 @@
 #
 # $state_dir/src is a checkout of the repo on this machine. It finds which
 # commit is newer, and gives the new deploy/ files to the update.
+#
+# On a second machine (ROLE=host, from `hd-setup add-host`), the timer follows
+# the control plane, not the head of the branch (#674, #70). auto_run_host
+# reads GET /hosts/release on the husk listener of the control plane, with the
+# host token. The answer names the commit that the control plane published
+# after its services check (publish_release), the running turns of this host,
+# and the registration of its host agent. The run installs that commit in
+# hd-host only if it is on the branch, newer than the deployed commit, and a
+# person approved it or a commit after it (the same gate). It waits for idle
+# as on the control plane, and on a failure it rolls back hd-host and turns
+# auto-update off.
 
 auto_max_wait=${HD_AUTO_MAX_WAIT:-3600}
 auto_api_budget=30
@@ -44,6 +55,18 @@ auto_off_wait=600
 # The status file in hd-control that GET /api/admin/auto-update reads (#67).
 # /etc/holographic-donkey is root:hd 0750, so hd-server can read it.
 auto_status_file=/etc/holographic-donkey/auto-update.json
+# The release file in hd-control that GET /hosts/release reads (#673): the
+# commit that passed the services check. The server's RELEASE_FILE default.
+auto_release_file=/etc/holographic-donkey/release.json
+# On a second machine: the route, the CA of the control plane, and the host
+# token, in hd-host. The dnsmasq of the bridge maps hd-control.internal to
+# the control plane, as for the host agent.
+host_release_url=https://hd-control.internal:8443/hosts/release
+host_ca_file=/etc/holographic-donkey/control-plane-ca.crt
+host_token_file=/etc/holographic-donkey/host-token
+# The API budget on a second machine, which can share a public IP with the
+# control plane. hd-setup sets auto_api_budget to it for ROLE=host.
+auto_host_api_budget=10
 
 # --- Auto-update state: key=value lines in $state_dir/auto-update -----------
 
@@ -340,6 +363,28 @@ decide_idle() {
   fi
 }
 
+# Checks the answer $1 of GET /hosts/release. Sets rel_commit to the commit,
+# or to nothing for null, rel_running to the count of running turns, and
+# rel_registration to accepted, refused-protocol, or none. Returns 1 if the
+# answer is not one JSON object in that form, so a bad answer never updates.
+parse_release() {
+  local out commit running registration
+  rel_commit='' rel_running='' rel_registration=''
+  out=$(jq -r 'if type == "object" and (.commit == null or (.commit | type) == "string")
+      and (.runningTurns | type) == "number" and (.registration | type) == "string"
+    then "\(.commit // "null")\t\(.runningTurns)\t\(.registration)" else error("bad") end' <<<"$1" 2>/dev/null) ||
+    return 1
+  [[ -n $out && $out != *$'\n'* ]] || return 1
+  IFS=$'\t' read -r commit running registration <<<"$out"
+  if [[ $commit != null ]]; then is_sha "$commit" || return 1; else commit=''; fi
+  is_number "$running" || return 1
+  case $registration in
+  accepted | refused-protocol | none) ;;
+  *) return 1 ;;
+  esac
+  rel_commit=$commit rel_running=$running rel_registration=$registration
+}
+
 # --- Things that touch GitHub, git, and Incus; the tests stub these --------
 
 github_api() {
@@ -402,6 +447,50 @@ running_turns() {
   in_ctl runuser -u postgres -- psql -d hd -Atc "SELECT count(*) FROM turns WHERE status = 'running'"
 }
 
+# The commit that install.sh installed in hd-host.
+host_deployed_commit() {
+  in_host cat /opt/holographic-donkey/installed-commit
+}
+
+# GET /hosts/release from hd-host. The host token goes to curl on stdin, as
+# a header, so it is never in a command argument, in the journal, or in the
+# output. curl -f fails on a status that is not 2xx.
+host_release() {
+  # shellcheck disable=SC2016 # it expands in hd-host
+  in_host sh -c 'printf "Authorization: Bearer %s\n" "$(cat "$1")" |
+    curl -fsS --max-time 30 --cacert "$2" -H @- "$3"' sh "$host_token_file" "$host_ca_file" "$host_release_url"
+}
+
+# True when the route answers, in the expected form, that the host agent of
+# this host has a registered connection.
+host_accepted() {
+  local answer
+  answer=$(host_release) && parse_release "$answer" && [[ $rel_registration == accepted ]]
+}
+
+# True when hd-host-agent runs and the control plane accepts its connection
+# within 60 seconds, and both are still true 10 seconds later.
+host_healthy() {
+  wait_for 30 in_host systemctl is-active --quiet hd-host-agent || return
+  wait_for 60 host_accepted || return
+  sleep 10
+  in_host systemctl is-active --quiet hd-host-agent && host_accepted
+}
+
+# Installs the old commit $1 again in hd-host, with the deploy/ files of this
+# script, and no dump: hd-host has no database. The old host agent can be
+# refused for its protocol version, so only an active hd-host-agent counts.
+rollback_host() {
+  local old=$1
+  step "Roll back hd-host to ${old:0:12}"
+  incus file push --project hd -r "$deploy" "hd-host/opt/holographic-donkey/" >/dev/null || return
+  incus exec --project hd hd-host -- env HD_BRANCH="$branch" HD_ROLLBACK=1 \
+    /opt/holographic-donkey/deploy/install.sh host "$old" || return
+  wait_for 30 in_host systemctl is-active --quiet hd-host-agent || return
+  sleep 10
+  in_host systemctl is-active --quiet hd-host-agent
+}
+
 # True when hd-server answers /api/session with 200 or 401 (no cookie).
 server_answers() {
   local code
@@ -422,10 +511,14 @@ services_healthy() {
 # The functions below return at their first failed command. Callers test
 # them with `if`, and bash ignores errexit inside a tested function.
 
-# Installs the commit $1 in both containers with the deploy/ files in $2.
+# Installs the commit $1 with the deploy/ files in $2, in the containers
+# that the next arguments name. Default: both containers.
 update_containers() {
-  local target=$1 files=$2 name
-  for name in hd-control hd-host; do
+  local target=$1 files=$2 name names
+  shift 2
+  names=("$@")
+  ((${#names[@]})) || names=(hd-control hd-host)
+  for name in "${names[@]}"; do
     step "Update $name"
     incus file push --project hd -r "$files" "$name/opt/holographic-donkey/" >/dev/null || return
     # install.sh restarts the host agent, so it reads the new HD_BASE_VM. A
@@ -464,6 +557,29 @@ rebuild_template() {
     step "Rebuild husk-base: ${auto_rebuild_paths[*]} changed"
     in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
   fi
+}
+
+# Pushes the release file into hd-control: the commit in installed-commit,
+# and the time. GET /hosts/release names this commit to the hosts, so call
+# it only after the services check of that commit passed, never before or
+# after a rollback. A failure does not fail the caller: the hosts then keep
+# the older release, and the next publish fixes it.
+publish_release() {
+  local commit
+  if ! commit=$(deployed_commit) || ! is_sha "$commit"; then
+    say "Warning: cannot read the installed commit in hd-control, so the release for the hosts stays as it was."
+    return 0
+  fi
+  if jq -n --arg commit "$commit" --arg at "$(date -u '+%FT%TZ')" '{commit: $commit, at: $at}' \
+    >"$state_dir/release.json" && push_release "$state_dir/release.json"; then
+    say "Published the release ${commit:0:12} for the hosts."
+    return 0
+  fi
+  say "Warning: cannot write the release to $auto_release_file in hd-control."
+}
+
+push_release() {
+  incus file push --project hd --uid 0 --gid 0 --mode 0644 "$1" "hd-control$auto_release_file" >/dev/null
 }
 
 # --- Shared with hd-setup ---------------------------------------------------
@@ -631,6 +747,8 @@ auto_apply() {
     auto_rollback "$old" "$new" "$why" "$made_dump"
     return 1
   fi
+  # Only now, after the services check: the hosts follow this commit.
+  publish_release
   # The next run uses the deploy/ files of the new commit.
   copy_deploy "$src/deploy" || say "Warning: cannot copy $src/deploy to $state_dir/deploy."
   if ! rebuild_template "$old" "$new"; then
@@ -663,6 +781,179 @@ auto_rollback() {
   auto_fail "The update from ${old:0:12} to ${new:0:12} failed: $why. $outcome"
 }
 
+# --- The run on a second machine (#674) ------------------------------------
+
+# The text for a host agent that the control plane refuses for its protocol
+# version. $1 is the commit of that host agent.
+refused_text() {
+  printf 'The control plane refuses the host agent of %s. This host takes no work until a person installs a working commit: sudo deploy/hd-setup update.' "${1:0:12}"
+}
+
+# One check of the timer on a second machine. It follows the commit that the
+# control plane at $control_address publishes.
+auto_run_host() {
+  if ! update_lock; then
+    say "Another update runs. This check stops."
+    return 0
+  fi
+  local now deployed answer target running since updating refused=''
+  now=$(date +%s)
+  aset LAST_CHECK "$now"
+
+  updating=$(aget UPDATING)
+  if [[ -n $updating ]]; then
+    auto_fail "An update stopped before it ended, for example because of a reboot: $updating. Look at journalctl -u hd-auto-update, and check the install in hd-host by hand."
+    return 1
+  fi
+  if ! deployed=$(host_deployed_commit) || ! is_sha "$deployed"; then
+    auto_result "error: cannot read the deployed commit in hd-host, or it is not a commit ID"
+    return 1
+  fi
+  if [[ -n $(gate_problem) ]] || ! is_number "$approval_workflow_id"; then
+    auto_result "error: the approval gate is not set. Run: sudo deploy/hd-setup auto-update on --approvers <IDs>"
+    return 1
+  fi
+  if ! answer=$(host_release); then
+    auto_result "error: cannot read /hosts/release from the control plane at $control_address"
+    return 1
+  fi
+  if ! parse_release "$answer"; then
+    auto_result "error: the answer of /hosts/release from the control plane at $control_address is not in the expected form"
+    return 1
+  fi
+  aset SEEN_COMMIT "${rel_commit:-null}"
+  aset SEEN_REGISTRATION "$rel_registration"
+  target=$rel_commit running=$rel_running
+  if [[ $rel_registration == refused-protocol ]]; then refused=1; fi
+  if [[ -z $target ]]; then
+    aunset WAIT_SINCE
+    auto_result "no update: the control plane publishes no release"
+    return 0
+  fi
+  say "Deployed in hd-host: ${deployed:0:12}. The control plane runs ${target:0:12}."
+  if [[ $target == "$deployed" ]]; then
+    aunset WAIT_SINCE
+    aunset PENDING
+    aunset PENDING_RUN
+    auto_result "no update: up to date at ${target:0:12}, the commit of the control plane"
+    return 0
+  fi
+  if ! git -C "$src" fetch --quiet origin "$branch"; then
+    auto_result "error: cannot fetch $branch into $src"
+    return 1
+  fi
+  if ! commit_on_branch "$target"; then
+    aunset WAIT_SINCE
+    auto_result "no update: ${target:0:12} is not on origin/$branch"
+    return 0
+  fi
+  if ! commit_is_newer "$deployed" "$target"; then
+    aunset WAIT_SINCE
+    auto_result "no update: ${target:0:12} is not newer than the deployed commit ${deployed:0:12}"
+    return 0
+  fi
+  if ! find_approved "$deployed"; then
+    if [[ -n $auto_api_failed ]]; then
+      api_failed "$auto_api_failed"
+      return
+    fi
+    auto_result "error: $auto_reason"
+    return 1
+  fi
+  if [[ -n $auto_pending ]]; then
+    aset PENDING "$auto_pending"
+    aset PENDING_RUN "$auto_pending_run"
+  else
+    aunset PENDING
+    aunset PENDING_RUN
+  fi
+  # An approval of a commit also approves the commits before it.
+  if [[ -z $auto_approved ]] || ! commit_is_newer "$target" "$auto_approved"; then
+    aunset WAIT_SINCE
+    local why="no update: ${target:0:12} has no approval in $approval_env"
+    if [[ -n $auto_pending ]]; then
+      why+=". ${auto_pending:0:12} waits for approval: https://github.com/$gh_repo/actions/runs/$auto_pending_run"
+    fi
+    auto_result "$why"
+    return 0
+  fi
+  say "${target:0:12} has an approval in $approval_env."
+
+  if [[ -n $refused ]]; then
+    # The control plane gives this host no work, so no turn waits for it.
+    say "$(refused_text "$deployed") The update does not wait for idle."
+  else
+    # A wait start belongs to one target. A new target starts a new wait.
+    if [[ $(aget WAIT_TARGET) != "$target" ]]; then aunset WAIT_SINCE; fi
+    since=$(aget_number WAIT_SINCE)
+    decide_idle "$running" "$since" "$now"
+    case $auto_idle in
+    wait)
+      if [[ -z $since ]]; then
+        since=$now
+        aset WAIT_SINCE "$now"
+        aset WAIT_TARGET "$target"
+      fi
+      auto_result "waiting: $running turn(s) run on this host. The update to ${target:0:12} starts when no turn runs, at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')."
+      return 0
+      ;;
+    force) say "$running turn(s) still run after the maximum wait. The update starts now." ;;
+    go) say "No turn runs on this host." ;;
+    esac
+  fi
+  auto_apply_host "$deployed" "$target" "$refused"
+}
+
+# Updates hd-host from $1 to $2, and rolls back if the install or the health
+# check fails. $3 is not empty if the control plane refused the host agent of
+# $1 before the update.
+auto_apply_host() {
+  local old=$1 new=$2 refused=$3 why=''
+  aunset WAIT_SINCE
+  aunset WAIT_TARGET
+  say "Update hd-host from ${old:0:12} to ${new:0:12}."
+  if ! git -C "$src" checkout --quiet --detach "$new"; then
+    auto_result "error: cannot check out ${new:0:12} in $src"
+    return 1
+  fi
+  aset UPDATING "hd-host from ${old:0:12} to ${new:0:12}"
+  if ! update_containers "$new" "$src/deploy" hd-host; then
+    why="the install of ${new:0:12} failed"
+  elif ! host_healthy; then
+    why="the host agent did not run, or the control plane did not accept its connection, after the restart"
+  fi
+  if [[ -n $why ]]; then
+    auto_rollback_host "$old" "$new" "$why" "$refused"
+    return 1
+  fi
+  copy_deploy "$src/deploy" || say "Warning: cannot copy $src/deploy to $state_dir/deploy."
+  if ! rebuild_template "$old" "$new"; then
+    auto_fail "The update to ${new:0:12} worked, but the rebuild of husk-base failed. Rebuild it by hand: sudo incus exec --project hd hd-host -- runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh"
+    return 1
+  fi
+  aunset UPDATING
+  rm -f "$state_dir/auto-update.failed"
+  auto_result "updated from ${old:0:12} to ${new:0:12}"
+}
+
+# Installs the old commit $1 in hd-host again. Then turns auto-update off.
+auto_rollback_host() {
+  local old=$1 new=$2 why=$3 refused=$4 outcome answer
+  say "The update failed: $why. Roll back hd-host to ${old:0:12}."
+  git -C "$src" checkout --quiet --detach "$old" || say "Warning: cannot check out ${old:0:12} in $src."
+  if rollback_host "$old"; then
+    outcome="It runs ${old:0:12} again."
+  else
+    outcome="The rollback to ${old:0:12} failed too. Look at journalctl -u hd-auto-update."
+  fi
+  if [[ -z $refused ]] && answer=$(host_release) && parse_release "$answer" &&
+    [[ $rel_registration == refused-protocol ]]; then
+    refused=1
+  fi
+  if [[ -n $refused ]]; then outcome+=" $(refused_text "$old")"; fi
+  auto_fail "The update of hd-host from ${old:0:12} to ${new:0:12} failed: $why. $outcome"
+}
+
 # Writes the reason to the file that `hd-setup status` shows, and turns
 # auto-update off, so a broken commit does not try again in a loop.
 auto_fail() {
@@ -675,10 +966,25 @@ auto_fail() {
 # --- On and off ------------------------------------------------------------
 
 auto_update_on() {
-  [[ $(setting ROLE) == control ]] ||
-    die "auto-update runs only on the control plane's machine, because it waits until no turn runs."
+  local role answer
+  role=$(setting ROLE)
+  [[ $role == control || $role == host ]] || die "nothing is installed. Run install or add-host first."
   [[ -n $gh_repo ]] || die "auto-update reads GitHub, but the repo is $repo_url."
+  if [[ $role == host ]]; then
+    # A second machine follows the control plane, so it needs a way to it.
+    [[ -n $control_address ]] ||
+      die "this machine has no CONTROL_ADDRESS in its install state. Run add-host again with --control-address."
+    exists --project hd info hd-host || die "hd-host does not exist. Run add-host again."
+    in_host test -s "$host_token_file" || die "hd-host has no host token in $host_token_file. Run add-host again."
+  fi
   gate_check
+  if [[ $role == host ]]; then
+    # One call before any change, so on does nothing if the control plane is
+    # older than the route.
+    if ! answer=$(host_release) || ! parse_release "$answer"; then
+      die "the control plane at $control_address does not serve /hosts/release, or its answer is not in the expected form. Update the control plane first."
+    fi
+  fi
   save_setting APPROVAL_ENV "$approval_env"
   save_setting APPROVERS "$approvers"
   save_setting APPROVAL_WORKFLOW "$approval_workflow"
@@ -714,7 +1020,11 @@ auto_update_on() {
     rm -f "$state_dir/auto-update.failed"
     change "cleared the failed update"
   fi
-  say "Auto-update is on. It follows $branch of $gh_repo, and deploys a commit only after a person with the GitHub user ID $approvers approves it in the environment $approval_env."
+  if [[ $role == host ]]; then
+    say "Auto-update is on. It follows the control plane at $control_address, and installs its commit in hd-host only after a person with the GitHub user ID $approvers approves it in the environment $approval_env."
+  else
+    say "Auto-update is on. It follows $branch of $gh_repo, and deploys a commit only after a person with the GitHub user ID $approvers approves it in the environment $approval_env."
+  fi
 }
 
 # True while hd-auto-update.service runs a check. A oneshot service is
@@ -816,14 +1126,27 @@ auto_on_exit() {
   auto_publish
 }
 
+# $1 is the role of this machine: control or host.
 auto_status() {
+  local role=${1:-control}
   step "Auto-update"
-  if [[ -f /etc/systemd/system/hd-auto-update.timer ]]; then
-    say "on: follows $branch of ${gh_repo:-$repo_url}"
-  else
+  if [[ ! -f $auto_unit_dir/hd-auto-update.timer ]]; then
     say "off"
+  elif [[ $role == host ]]; then
+    say "on: follows the control plane at ${control_address:-an address that is not set}"
+  else
+    say "on: follows $branch of ${gh_repo:-$repo_url}"
   fi
-  if exists --project hd info hd-control; then say "deployed commit: $(deployed_commit)"; fi
+  if [[ $role == host ]]; then
+    if exists --project hd info hd-host; then say "deployed commit in hd-host: $(host_deployed_commit)"; fi
+    local seen
+    seen=$(aget SEEN_COMMIT)
+    if [[ -n $seen ]]; then
+      say "last answer of the control plane: commit $seen, registration $(aget SEEN_REGISTRATION)"
+    fi
+  elif exists --project hd info hd-control; then
+    say "deployed commit: $(deployed_commit)"
+  fi
   say "approval gate: environment ${approval_env:-not set}, approver IDs ${approvers:-not set}, workflow $approval_workflow (ID ${approval_workflow_id:-not set})"
   local last since updating sha id
   sha=$(aget APPROVED)

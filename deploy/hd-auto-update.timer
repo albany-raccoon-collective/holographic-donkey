@@ -1,4 +1,5 @@
-# On the control plane's machine: checks for a new commit every 5 minutes.
+# On the control plane's machine and on a second machine (add-host): checks
+# for a new commit every 5 minutes.
 # `hd-setup auto-update on` installs it, and `hd-setup auto-update off`
 # removes it.
 [Unit]

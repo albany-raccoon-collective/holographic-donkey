@@ -66,10 +66,14 @@ Commands:
   add-host   Only a host agent on this machine, for a control plane on
              another machine. Give the host token on stdin or at the prompt.
   update     Move to a newer commit on the branch, migrate, and restart.
+             On a second machine, the default is the commit of the control
+             plane.
   auto-update on|off
              Turn on or off the timer that updates to the newest commit on
              the branch that a person approved on GitHub, when its CI
-             passes and no turn runs. Off by default.
+             passes and no turn runs. Off by default. On a second machine
+             (add-host), the timer installs the commit of the control
+             plane, when a person approved it and no turn runs on this host.
   upgrade-control [finish|undo]
              Move hd-control to a new container on Ubuntu 26.04 and
              Postgres 18, with its data. The old one stays, stopped, as
@@ -1925,6 +1929,9 @@ cmd_install() {
   ensure_host_services
   ensure_portals_host
   ensure_template
+  # After ensure_control checked that hd-server answers: the hosts follow
+  # this commit (#674).
+  publish_release
   summary
   local first=0
   [[ $(in_ctl runuser -u postgres -- psql -d hd -Atc "SELECT count(*) FROM users") == 0 ]] && first=1
@@ -1991,8 +1998,19 @@ cmd_update() {
   warn_husk_cpu
   take_lock
   repo_settings
+  local name old new answer
+  # A second machine follows the control plane (#674): by default it
+  # installs the commit that the control plane published.
+  if [[ -z $commit && $role == host ]]; then
+    control_address=$(setting CONTROL_ADDRESS)
+    if answer=$(host_release) && parse_release "$answer" && [[ -n $rel_commit ]]; then
+      commit=$rel_commit
+      say "The control plane at $control_address runs ${commit:0:12}. Install that commit."
+    else
+      say "Warning: the control plane at ${control_address:-its address} does not tell its commit at /hosts/release, so this installs the head of origin/$branch. Then this host can be newer than the control plane."
+    fi
+  fi
   commit=${commit:-origin/$branch}
-  local name old new
   # Before any change, so a bad HD_HUSK_TEMPLATE stops the update with no
   # container updated. install.sh host restarts the host agent, so it reads
   # the new value.
@@ -2018,10 +2036,13 @@ cmd_update() {
   # The auto-update timer runs its own copy of deploy/. Give it these files.
   if [[ -f /etc/systemd/system/hd-auto-update.timer ]]; then copy_deploy "$deploy"; fi
   # A successful manual update counts as a successful update: it clears a
-  # failed auto-update, and the Admin page shows that (#67).
+  # failed auto-update, also on a second machine, and the Admin page shows
+  # that (#67).
+  rm -f "$state_dir/auto-update.failed"
   if [[ $role == control ]]; then
-    rm -f "$state_dir/auto-update.failed"
     auto_publish
+    # install.sh ended, so the new commit runs: the hosts follow it (#674).
+    publish_release
   fi
 }
 
@@ -2031,7 +2052,11 @@ cmd_upgrade_control() {
   take_lock
   case "$1" in
   "") upgrade_control ;;
-  finish) upgrade_finish hd-control upgrade_settings control_works ;;
+  finish)
+    upgrade_finish hd-control upgrade_settings control_works
+    # The new hd-control works: give its hosts the release again (#674).
+    publish_release
+    ;;
   undo) upgrade_undo ;;
   *) usage ;;
   esac
@@ -2054,6 +2079,15 @@ cmd_auto_update() {
   [[ -n $(setting ROLE) ]] || die "nothing is installed. Run install first."
   repo_settings
   gate_settings
+  local role
+  role=$(setting ROLE)
+  # A second machine follows the control plane at CONTROL_ADDRESS (#674),
+  # and makes fewer GitHub API calls, because it can share a public IP with
+  # the control plane.
+  if [[ $role == host ]]; then
+    control_address=$(setting CONTROL_ADDRESS)
+    auto_api_budget=$auto_host_api_budget
+  fi
   # on fetches into $src, which a check of the timer uses too. off takes no
   # lock, because auto_fail calls it while the check holds the lock. It
   # waits for a check that runs, for 10 minutes at most. If the check still
@@ -2078,7 +2112,7 @@ cmd_auto_update() {
     ;;
   run)
     trap "$publish" EXIT
-    auto_run
+    if [[ $role == host ]]; then auto_run_host; else auto_run; fi
     ;;
   *) usage ;;
   esac
@@ -2129,7 +2163,8 @@ cmd_status() {
   fi
   repo_settings
   gate_settings
-  auto_status
+  control_address=$(setting CONTROL_ADDRESS)
+  auto_status "$(setting ROLE)"
 }
 
 cmd_uninstall() {

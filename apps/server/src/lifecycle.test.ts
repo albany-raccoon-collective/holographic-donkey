@@ -1568,3 +1568,26 @@ test("Delete husk gives 502 husk-job-failed when the stop fails, does not delete
   ]);
   expect(fake.agent.husks.get(huskId)).toBe("deleted");
 });
+
+test("Delete husk of a stopped husk whose wake fails with no-capacity gives 502 husk-job-failed, sends no stop or delete, and the husk stays stopped", async () => {
+  const { alice, newThread } = await setup();
+  let failNext: ((job: Job) => JobError | undefined) | undefined;
+  const fake = await host({ fail: (job) => failNext?.(job) });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: huskId } = await huskOf(threadId);
+  await h.app.services.turns.huskState("host-1", {
+    type: "husk.state",
+    huskId,
+    state: "stopped",
+    at: new Date(h.clock.t).toISOString(),
+  });
+  fake.agent.husks.set(huskId, "stopped");
+  failNext = failOnce("no-capacity", (job) => job.kind === "wake");
+  const reply = await deleteHusk(alice, threadId);
+  expect(reply.status).toBe(502);
+  expect(reply.body.error.code).toBe("husk-job-failed");
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "wake"]);
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  expect(fake.agent.husks.get(huskId)).toBe("stopped");
+});

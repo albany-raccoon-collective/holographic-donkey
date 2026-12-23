@@ -7,6 +7,7 @@ import { listProjects } from "./routes/projects.ts";
 import {
   archiveThread,
   cancelTurn,
+  deleteHusk,
   getThread,
   listThreads,
   MESSAGE_FIELDS,
@@ -79,6 +80,7 @@ const audited = (
     | "mcp.message-sent"
     | "mcp.turn-cancelled"
     | "mcp.thread-archived"
+    | "mcp.husk-deleted"
     | "mcp.github-subscribed"
     | "mcp.github-unsubscribed",
   caller: McpCaller,
@@ -433,6 +435,18 @@ export function mcpTools(s: Services): McpTool[] {
           await audited(s, "mcp.thread-archived", caller, thread.id);
         }
         return { thread };
+      },
+    },
+    {
+      name: "delete_husk",
+      description: `Delete the husk (VM) of a thread that you created, to free its disk. The thread stays, with its events, members, and GitHub subscriptions. The husk's work is saved first and the backup stays: the next message to the thread starts a new husk and restores the work. Only the thread's creator can do this: another member gets forbidden, and a user who is not a member gets not-found. A thread with a queued or running turn, also of a subthread in the same husk, gets turn-active: wait for the turn to end, or cancel it. A subthread gets husk-is-shared: delete the husk from the thread that owns it. husk-job-failed means the host did not do it. The result has deleted: false when the thread had no husk to delete, and then nothing changed. ${UNTRUSTED}`,
+      input: z.object({ threadId: THREAD_ID }),
+      scope: "send",
+      handler: async (caller, args) => {
+        const threadId = args.threadId as string;
+        const deleted = await deleteHusk(s, caller.userId, threadId);
+        if (deleted) await audited(s, "mcp.husk-deleted", caller, threadId);
+        return { deleted };
       },
     },
   ];

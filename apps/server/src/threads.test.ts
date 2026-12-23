@@ -1337,6 +1337,11 @@ describe("efforts", () => {
     );
     const runner = [...host.runners.values()][0] as FakeAgentRunner;
     expect(runner.running.has(turnId)).toBe(true);
+    // A pump that the start of the turn kicked can still run. If it read
+    // the turn as started before the update below, it would reopen the
+    // channel with no turn.start, and the cancel would find a running turn
+    // with no resend wait.
+    await h.app.services.turns.idle();
     // As after a server restart before the server stored turn.started: the
     // server resends turn.start for a turn that the runner already runs.
     await h.db.query("UPDATE turns SET started_at = NULL WHERE id = $1", [

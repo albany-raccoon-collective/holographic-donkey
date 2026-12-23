@@ -105,6 +105,11 @@ export class HostHub {
   handlers?: HubHandlers;
   private readonly connections = new Map<string, Connection>();
   /**
+   * The hosts whose last `register` on this process was refused for its
+   * protocol version, with no accepted `register` after it (#673).
+   */
+  private readonly refusedProtocol = new Set<string>();
+  /**
    * The host's last capacity report, less the room reserved for husks: each
    * held reservation, and each other reservation made since that report.
    */
@@ -159,6 +164,12 @@ export class HostHub {
 
   isConnected(hostId: string): boolean {
     return this.connections.get(hostId)?.registered === true;
+  }
+
+  /** The `registration` of `GET /hosts/release` for a host (#673). */
+  registration(hostId: string): "accepted" | "refused-protocol" | "none" {
+    if (this.isConnected(hostId)) return "accepted";
+    return this.refusedProtocol.has(hostId) ? "refused-protocol" : "none";
   }
 
   /**
@@ -513,6 +524,7 @@ export class HostHub {
     const required = this.options.protocolVersion ?? PROTOCOL_VERSION;
     const check = checkProtocolVersion(message.protocolVersion, required);
     if (!check.ok) {
+      this.refusedProtocol.add(connection.hostId);
       this.reject(connection, {
         reason: "incompatible-protocol",
         message: check.message,
@@ -534,6 +546,7 @@ export class HostHub {
     // such as `templates.prune`, goes before `register.accepted`.
     connection.registered = true;
     connection.registeredAt = this.now();
+    this.refusedProtocol.delete(connection.hostId);
     this.send(connection, {
       type: "register.accepted",
       heartbeatIntervalMs: this.heartbeatMs,

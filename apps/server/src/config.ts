@@ -45,6 +45,12 @@ export interface Config {
   webDistDir?: string;
   /** The auto-update status that `hd-setup` pushes into hd-control (#67). */
   autoUpdateStatusFile?: string;
+  /**
+   * The release that deploy publishes after an update passed its services
+   * check, as `{"commit": "<sha>", "at": "<time>"}` (#673).
+   * `GET /hosts/release` reads it.
+   */
+  releaseFile?: string;
   github?: GithubAppConfig;
   lifecycle: LifecycleSettings;
   agentLimits: AgentLimits;
@@ -304,6 +310,7 @@ export async function loadConfig(
     webDistDir: env.WEB_DIST_DIR,
     autoUpdateStatusFile:
       env.AUTO_UPDATE_STATUS_FILE ?? "/etc/holographic-donkey/auto-update.json",
+    releaseFile: env.RELEASE_FILE ?? "/etc/holographic-donkey/release.json",
     github,
     lifecycle: lifecycle(env),
     agentLimits: agentLimits(env),

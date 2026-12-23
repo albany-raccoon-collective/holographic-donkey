@@ -1,7 +1,11 @@
 import type http from "node:http";
 import { join, normalize, sep } from "node:path";
 import { createModelProxy } from "@holographic-donkey/model-proxy";
-import type { Frame, Transport } from "@holographic-donkey/protocol";
+import {
+  type Frame,
+  HOST_RELEASE_ENDPOINT,
+  type Transport,
+} from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import { HuskCallRates } from "./agent-limits.ts";
 import { AuditLog } from "./audit.ts";
@@ -16,6 +20,7 @@ import { type StreamMessage, ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import { GithubEventStore, GithubPoller } from "./github-events.ts";
 import { GithubSubscriptions } from "./github-subscriptions.ts";
+import { HostReleases } from "./host-release.ts";
 import {
   type Auth,
   CSRF_COOKIE,
@@ -713,6 +718,9 @@ export function createApp(deps: AppDeps): App {
       if (url.pathname === "/hosts/connect") {
         route = "/hosts/connect";
         response = await upgradeHost(req, server);
+      } else if (url.pathname === HOST_RELEASE_ENDPOINT.path) {
+        route = HOST_RELEASE_ENDPOINT.path;
+        response = await hostRelease(req);
       } else if (
         url.pathname === "/model-proxy" ||
         url.pathname.startsWith("/model-proxy/")
@@ -747,12 +755,20 @@ export function createApp(deps: AppDeps): App {
     idleTimeout: 0,
   };
 
-  const upgradeHost = async (
+  /**
+   * The host of a request's host token, or the refusal: 403 for a request
+   * from a browser (with `Origin`), 401 for a missing or unknown token.
+   * `/hosts/connect` and `/hosts/release` use it.
+   */
+  const authHost = async (
     req: Request,
-    server: Server<HostData>,
-  ): Promise<Response | undefined> => {
+  ): Promise<{ hostId: string } | { refused: Response }> => {
     if (req.headers.has("origin")) {
-      return new Response("Browsers may not connect here.", { status: 403 });
+      return {
+        refused: new Response("Browsers may not connect here.", {
+          status: 403,
+        }),
+      };
     }
     const token = /^Bearer (\S+)$/.exec(
       req.headers.get("authorization") ?? "",
@@ -764,8 +780,50 @@ export function createApp(deps: AppDeps): App {
           [sha256(token)],
         )
       : undefined;
-    if (!host) return new Response("Unknown host token.", { status: 401 });
-    const ok = server.upgrade(req, { data: { kind: "host", hostId: host.id } });
+    if (!host) {
+      return {
+        refused: new Response("Unknown host token.", { status: 401 }),
+      };
+    }
+    return { hostId: host.id };
+  };
+
+  const hostReleases = new HostReleases({
+    db,
+    hub,
+    log,
+    now: () => now().getTime(),
+    file: config.releaseFile,
+  });
+
+  const hostRelease = async (req: Request): Promise<Response> => {
+    if (req.method !== HOST_RELEASE_ENDPOINT.method) {
+      return new Response("Method not allowed.", {
+        status: 405,
+        headers: { allow: HOST_RELEASE_ENDPOINT.method },
+      });
+    }
+    const auth = await authHost(req);
+    if ("refused" in auth) return auth.refused;
+    try {
+      return Response.json(await hostReleases.forHost(auth.hostId), {
+        headers: { "cache-control": "no-store" },
+      });
+    } catch (error) {
+      log.error("request failed", { route: HOST_RELEASE_ENDPOINT.path, error });
+      return new Response("Something went wrong.", { status: 500 });
+    }
+  };
+
+  const upgradeHost = async (
+    req: Request,
+    server: Server<HostData>,
+  ): Promise<Response | undefined> => {
+    const auth = await authHost(req);
+    if ("refused" in auth) return auth.refused;
+    const ok = server.upgrade(req, {
+      data: { kind: "host", hostId: auth.hostId },
+    });
     return ok
       ? undefined
       : new Response("Expected a WebSocket upgrade.", { status: 400 });

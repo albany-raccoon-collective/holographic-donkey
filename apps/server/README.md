@@ -11,13 +11,25 @@ The browser API is in [API.md](API.md).
 | Listener | Setting | Serves | Who reaches it |
 | --- | --- | --- | --- |
 | Web | `WEB_LISTEN` (default `127.0.0.1:3000`) | The web UI, `/api/*`, and `/mcp` | Browsers and MCP clients, through Caddy |
-| Husk | `HUSK_LISTEN` (default `0.0.0.0:3001`) | `/hosts/connect` and `/model-proxy/*` | Host agents and husks |
+| Husk | `HUSK_LISTEN` (default `0.0.0.0:3001`) | `/hosts/connect`, `GET /hosts/release`, and `/model-proxy/*` | Host agents and husks |
 | Portal | `PORTAL_LISTEN` (default `127.0.0.1:3002`) | Portal pages, by `Host` | Browsers, through Caddy |
 | Internal | `INTERNAL_LISTEN` (default `127.0.0.1:3003`) | `GET /tls-ask?domain=` and `GET /portal-names` | Caddy, and the machine's mDNS service through a proxy device |
 
 Husks run code that agents write.
 Let husks reach only the husk port with a firewall, never the web, portal, or internal port.
 The husk listener has no idle limit (`idleTimeout: 0`), so a model stream that is quiet while the model thinks stays open (#553).
+
+## Host release
+
+`GET /hosts/release` on the husk listener tells a host's auto-update which commit the control plane runs, and how idle the host is (#673, #70).
+It uses the host token, as `/hosts/connect` does: `Authorization: Bearer <host token>`.
+A request with `Origin` gets 403, a missing or unknown token gets 401, and another method gets 405.
+The body is `HostRelease` from `packages/protocol`, with `Cache-Control: no-store`, and it is outside `PROTOCOL_VERSION`.
+`commit` comes from `RELEASE_FILE` (default `/etc/holographic-donkey/release.json`), which deploy writes after an update passed its services check.
+The server reads the file on each request; a missing or bad file gives `commit: null` and a warning, at most one each minute.
+`runningTurns` counts the `running` turns on the husks of the calling host only.
+`registration` is `accepted` while the host has a registered connection, `refused-protocol` when this process last refused its `register` for its version, and `none` otherwise.
+The hub keeps the refusals in memory, so a restart of `hd-server` clears them.
 
 ## Terminal
 

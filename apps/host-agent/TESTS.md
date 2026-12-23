@@ -4,7 +4,7 @@ The real Incus tests of the host agent are opt-in.
 [README.md](README.md#tests) says how to run them.
 Each section below describes one test, in the order they run.
 The tests are in two groups that share no state (#433).
-Group a is Spawn, Workspace of an older base VM, Nested Incus, Memory reclaim, Terminal, and Turn survival.
+Group a is Spawn, Workspace of an older base VM, Nested Incus, Memory reclaim, Terminal, Turn survival, and Turn window.
 Group b is Template build, Stop and restore, Setup secrets, Services, and Running count.
 With two projects, the groups run at the same time, one in each project.
 After each test, an `afterEach` hook deletes the husks and templates that the test made, also when it failed (#462).
@@ -82,6 +82,18 @@ It spawns a husk with a stand-in script for Claude Code, starts a turn, and drop
 While the host connection is down, the turn prints two more events to the runner's disk buffer.
 After the host reconnects, the test opens a new `agent-events` channel with `turn.resume` from sequence number 2 and checks that events 3 and 4 replay in order, that event 5 and `turn.ended` arrive live, and that `turn.ack` removes the stored event files from `/var/lib/hd-runner/events`.
 It then starts a second turn that completes while the host connection is down, and checks that `turn.resume` replays its missed events before `turn.ended` and cleans up after `turn.ack`.
+
+## Turn window
+
+For #508, it spawns a husk and replaces Claude Code with a stand-in that the runner starts.
+The stand-in opens a window in `main` of the shared tmux session, as `managed-claude.md` tells Claude Code to do, and writes the window's process ID.
+In the first turn, the stand-in ends by itself.
+In the second turn, the stand-in and a control process in the turn's cgroup ignore `SIGTERM`, and the turn gets `turn.stop`.
+Only the `cgroup.kill` of the runner ends them.
+The test checks that the first turn is `completed` and the second is `cancelled`.
+It waits until the runner has killed and removed the turn's cgroup, and checks that the control process is gone.
+Then it checks that the processes of both windows still run in `hd-terminal.service`, and that `tmux list-windows` still lists both windows with their process IDs.
+After the test, it removes the stand-in from the runner's env file and restarts the runner.
 
 ## Running count
 

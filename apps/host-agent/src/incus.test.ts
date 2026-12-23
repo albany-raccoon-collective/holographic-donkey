@@ -75,6 +75,8 @@ const restoreId = `${huskId}-restore`;
 const memoryId = `${huskId}-memory`;
 const terminalId = `${huskId}-term`;
 const restartId = `${huskId}-restart`;
+// The turn window test (#508) spawns its own husk.
+const windowId = `${huskId}-window`;
 // The running count test (#408) has a running husk, a husk that only its
 // driver lists as running, a paused husk, and one that it never spawns.
 const limitIds = ["a", "b", "c", "d"].map((n) => `${huskId}-limit-${n}`);
@@ -89,6 +91,7 @@ const testHusks = new Set([
   memoryId,
   terminalId,
   restartId,
+  windowId,
   ...limitIds,
   nestedId,
   workspaceId,
@@ -2525,6 +2528,237 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-incu
 
       await job({ kind: "delete", huskId: restartId });
     } finally {
+      agent.stop();
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  300_000,
+);
+
+test.if(inGroup("a"))(
+  "a window that a turn opens in the shared tmux session keeps running after the turn ends and after turn.stop (#508)",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    const log: string[] = [];
+    const cp = new FakeControlPlane({
+      tokens,
+      heartbeatIntervalMs: 60_000,
+      env: () => ({ ok: true, entries: [], portalUrl: null, threadId: null }),
+    });
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver,
+      log: (line) => log.push(line),
+    });
+    await agent.init();
+    const [toHost, toCp] = createTransportPair();
+    cp.accept(toCp);
+    expect((await agent.connect(toHost)).type).toBe("register.accepted");
+
+    const asRoot = async (command: string) => {
+      const result = await driver.exec(windowId, ["sh", "-c", command], {
+        user: "root",
+      });
+      if (result.exitCode !== 0) {
+        throw new Error(
+          `root ${command} exited ${result.exitCode}: ${result.stderr}`,
+        );
+      }
+      return result.stdout;
+    };
+    const until = async (
+      name: string,
+      check: () => boolean | Promise<boolean>,
+      ms = 30_000,
+    ) => {
+      const deadline = Date.now() + ms;
+      while (!(await check())) {
+        if (Date.now() > deadline) throw new Error(`timed out: ${name}`);
+        await Bun.sleep(100);
+      }
+    };
+    // The process of a window: its command and its cgroup. A process that
+    // is gone or a zombie has no command.
+    const windowProcess = (pid: string) =>
+      asRoot(
+        `printf '%s|' "$(ps -o args= -p ${pid})"; cat /proc/${pid}/cgroup 2>/dev/null || true`,
+      );
+    const ALIVE = "sleep 3600|0::/system.slice/hd-terminal.service\n";
+    const PROBE_PATH = "/usr/local/bin/hd-window-probe";
+    let installed = false;
+
+    try {
+      output(
+        await cp.sendJob("incus-test", {
+          kind: "spawn",
+          huskId: windowId,
+          project: {
+            id: "project-window",
+            repo: REPO,
+            baseBranch: "main",
+            huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
+            githubIdentity: "creator",
+            nestedIncus: false,
+          },
+          template,
+          size: {
+            cpus: 1,
+            memoryMiB: 1024,
+            diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
+          },
+          gpus: 0,
+        }),
+      );
+
+      // The stand-in for Claude Code opens a window in main, as the note in
+      // managed-claude.md tells Claude Code to do, and writes the window's
+      // process ID. In turn-window-stop it then ignores SIGTERM, starts a
+      // control process in the turn's cgroup that also ignores SIGTERM, and
+      // waits for turn.stop. Only the runner's cgroup.kill ends the two.
+      const probe = `#!/bin/sh
+IFS= read -r line
+echo '{"type":"system","subtype":"init","session_id":"s-window","model":"fake"}'
+case "$line" in
+  *turn-window-stop*) name=hd-turn-stop ;;
+  *) name=hd-turn-end ;;
+esac
+tmux -L hd-terminal new-window -d -t main -n "$name" -P -F '#{pane_pid}' 'exec sleep 3600' > "/tmp/$name.pid"
+if [ "$name" = hd-turn-stop ]; then
+  trap '' TERM
+  sleep 3600 </dev/null >/dev/null 2>&1 &
+  echo $! > /tmp/hd-turn-stop.control
+  echo '{"type":"system","subtype":"status","status":"window-open"}'
+  while :; do sleep 1; done
+fi
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-window","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+`;
+      const install = await driver.exec(
+        windowId,
+        [
+          "bash",
+          "-c",
+          `cat > ${PROBE_PATH} && chmod 755 ${PROBE_PATH} && echo HD_CLAUDE_PATH=${PROBE_PATH} >> /etc/holographic-donkey/agent-runner.env && systemctl restart agent-runner.service`,
+        ],
+        { user: "root", stdin: probe },
+      );
+      installed = true;
+      expect(install.exitCode).toBe(0);
+
+      const channel = cp.openStream("incus-test", {
+        kind: "agent-events",
+        huskId: windowId,
+      });
+      const messages: AgentRunnerOutput[] = [];
+      const lines = new LineDecoder();
+      channel.onData = (data) => {
+        for (const line of lines.push(data)) {
+          messages.push(AgentRunnerOutputSchema.parse(JSON.parse(line)));
+        }
+      };
+      const start = (turnId: string) =>
+        channel.write(
+          encodeLine({
+            type: "turn.start",
+            threadId: "thread-window",
+            turnId,
+            senderUserId: "user-1",
+            text: turnId,
+            resumeSessionId: null,
+            model: null,
+            ghToken: null,
+          }),
+        );
+      const ended = (turnId: string) =>
+        messages.find((m) => m.type === "turn.ended" && m.turnId === turnId);
+
+      // 1. A turn opens a window and ends by itself.
+      channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+      start("turn-window-end");
+      await until("turn-window-end ended", () => !!ended("turn-window-end"));
+      expect(ended("turn-window-end")).toMatchObject({
+        outcome: { status: "completed" },
+      });
+      const endPid = (await asRoot("cat /tmp/hd-turn-end.pid")).trim();
+      expect(endPid).toMatch(/^\d+$/);
+      expect(await windowProcess(endPid)).toBe(ALIVE);
+
+      // 2. A turn opens a window, and turn.stop ends the turn.
+      start("turn-window-stop");
+      await until("turn-window-stop opened its window", () =>
+        messages.some(
+          (m) =>
+            m.type === "turn.event" &&
+            m.turnId === "turn-window-stop" &&
+            (m.event as { status?: string }).status === "window-open",
+        ),
+      );
+      const stopPid = (await asRoot("cat /tmp/hd-turn-stop.pid")).trim();
+      expect(stopPid).toMatch(/^\d+$/);
+      expect(await windowProcess(stopPid)).toBe(ALIVE);
+      // The control process is in the turn's own cgroup.
+      const controlPid = (await asRoot("cat /tmp/hd-turn-stop.control")).trim();
+      const turnCgroup = (
+        await asRoot(`cat /proc/${controlPid}/cgroup`)
+      ).trim();
+      expect(turnCgroup).toMatch(
+        /^0::\/system\.slice\/agent-runner\.service\/turn-[0-9a-f-]+$/,
+      );
+      channel.write(
+        encodeLine({
+          type: "turn.stop",
+          turnId: "turn-window-stop",
+          outcome: { status: "cancelled" },
+        }),
+      );
+      await until("turn-window-stop ended", () => !!ended("turn-window-stop"));
+      expect(ended("turn-window-stop")).toMatchObject({
+        outcome: { status: "cancelled" },
+      });
+      // The stand-in and the control ignore SIGTERM, so the turn's cgroup
+      // empties only after cgroup.kill (5 s after the stop). The runner then
+      // removes it.
+      const turnDir = `/sys/fs/cgroup${turnCgroup.slice(3)}`;
+      await until(
+        "the runner killed and removed the turn's cgroup",
+        async () =>
+          (await asRoot(`test -e ${turnDir} && echo yes || true`)).trim() ===
+          "",
+        20_000,
+      );
+      expect(
+        (await asRoot(`ps -o args= -p ${controlPid} || true`)).trim(),
+      ).toBe("");
+
+      // Both windows and their processes still run, in hd-terminal.service.
+      expect(await windowProcess(stopPid)).toBe(ALIVE);
+      expect(await windowProcess(endPid)).toBe(ALIVE);
+      const windows = (
+        await driver.exec(
+          windowId,
+          [
+            "tmux",
+            "-L",
+            "hd-terminal",
+            "list-windows",
+            "-t",
+            "main",
+            "-F",
+            "#{window_name} #{pane_pid}",
+          ],
+          { user: "husk" },
+        )
+      ).stdout;
+      expect(windows).toContain(`hd-turn-end ${endPid}\n`);
+      expect(windows).toContain(`hd-turn-stop ${stopPid}\n`);
+      channel.close();
+    } finally {
+      // Give the runner its own env file back, as before the test.
+      if (installed) {
+        await asRoot(
+          `sed -i '\\|^HD_CLAUDE_PATH=${PROBE_PATH}$|d' /etc/holographic-donkey/agent-runner.env && systemctl restart agent-runner.service`,
+        ).catch((error) => log.push(`restore failed: ${error}`));
+      }
       agent.stop();
       if (log.length > 0) console.error(log.join("\n"));
     }

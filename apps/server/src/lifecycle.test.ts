@@ -103,7 +103,7 @@ async function host(
   options: {
     memoryMiB?: number;
     /** The disk, where each husk that is not deleted uses 20 GiB (#668). Default 1000 GiB free. */
-    diskGiB?: number;
+    diskGiB?: number | (() => number);
     /** When false, jobs wait for `agent.completeJobs()`. Default true. */
     autoComplete?: boolean;
     /** Fails a job, as FakeHostAgent's `fail` does. The job is still recorded. */
@@ -118,6 +118,15 @@ async function host(
   // Set after connect; register asks for capacity before that.
   let husks = new Map<string, HuskState>();
   const states = () => [...husks.values()];
+  const disk = () => {
+    const total =
+      typeof options.diskGiB === "function"
+        ? options.diskGiB()
+        : options.diskGiB;
+    if (total === undefined) return { total: 1000, free: 1000 };
+    const used = 20 * states().filter((state) => state !== "deleted").length;
+    return { total, free: Math.max(0, total - used) };
+  };
   const capacity = (): Capacity => {
     const used = (state: HuskState) =>
       state === "stopped" ? 256 : state === "deleted" ? 0 : 4096;
@@ -130,17 +139,7 @@ async function host(
         total: options.memoryMiB ?? 63_488,
         free: Math.max(0, free),
       },
-      diskGiB:
-        options.diskGiB === undefined
-          ? { total: 1000, free: 1000 }
-          : {
-              total: options.diskGiB,
-              free: Math.max(
-                0,
-                options.diskGiB -
-                  20 * states().filter((state) => state !== "deleted").length,
-              ),
-            },
+      diskGiB: disk(),
       gpus: [],
     };
   };
@@ -1802,4 +1801,249 @@ test("with disk short, eviction skips a paused husk with an interaction in the w
     fake.jobs.filter((job) => job.kind === "stop" || job.kind === "delete"),
   ).toEqual([]);
   expect(fake.agent.husks.get(touchedHusk)).toBe("paused");
+});
+
+// #668 review: the guards of a disk eviction under the lock, its `chain`
+// mark, the need at the `no-capacity` path, and the exact-disk boundary.
+
+/** The private parts of Husks that these tests read and wrap. */
+const husksOf = () =>
+  h.app.services.turns.husks as unknown as {
+    evict: typeof h.app.services.turns.husks.evict;
+    evicting: Map<string, { since: number; chain: boolean }>;
+    capacityReported(hostId: string): void;
+  };
+
+/** Holds the thread's lock until `release()`. Resolves when it holds it. */
+async function holdLock(threadId: string) {
+  const turns = h.app.services.turns as unknown as {
+    withThread(threadId: string, fn: () => Promise<unknown>): Promise<unknown>;
+  };
+  let release!: () => void;
+  let holding!: () => void;
+  const locked = new Promise<void>((resolve) => (holding = resolve));
+  const held = turns.withThread(
+    threadId,
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+        holding();
+      }),
+  );
+  await locked;
+  return async () => {
+    release();
+    await held;
+  };
+}
+
+/** A thread with a stopped husk that has a current backup, out of the window. */
+async function stoppedThreads(
+  alice: ActiveUser,
+  threadIds: string[],
+  fake: Awaited<ReturnType<typeof host>>,
+) {
+  const husks: string[] = [];
+  for (const threadId of threadIds) {
+    husks.push(await workedThread(alice, threadId, fake));
+    h.advance(100);
+  }
+  h.advance(2_500);
+  await sweep();
+  h.advance(30_000);
+  await sweep();
+  for (const huskId of husks) {
+    expect(fake.agent.husks.get(huskId)).toBe("stopped");
+  }
+  h.advance(6_000);
+  return husks;
+}
+
+for (const variant of ["window", "backup"] as const) {
+  test(`a disk eviction does not delete a stopped husk whose ${variant} check fails under the lock, after the query picked it (#668)`, async () => {
+    const { alice, newThread } = await setup();
+    // One husk of 20 GiB leaves 10 GiB free: short of disk.
+    const fake = await host({ diskGiB: 30 });
+    const threadId = await newThread();
+    const huskId = (await stoppedThreads(alice, [threadId], fake))[0] as string;
+    const release = await holdLock(threadId);
+    const before = fake.jobs.length;
+    await husksOf().evict(["host-1"], "other", false, SPAWN_NEED);
+    // The query picked the husk; the delete waits for the lock.
+    expect(husksOf().evicting.get("host-1")?.chain).toBe(true);
+    const now = h.app.services.now();
+    if (variant === "window") {
+      // A use in the window, with a backup as new as it.
+      await h.db.query(
+        "UPDATE husks SET last_interaction_at = $2, backup_at = $2 WHERE id = $1",
+        [huskId, now],
+      );
+    } else {
+      // Out of the window, but the backup is older than the last use.
+      await h.db.query("UPDATE husks SET backup_at = $2 WHERE id = $1", [
+        huskId,
+        new Date(now.getTime() - 24 * 60 * 60_000),
+      ]);
+    }
+    await release();
+    await until(() => husksOf().evicting.size === 0);
+    expect(fake.jobs.slice(before)).toEqual([]);
+    expect(fake.agent.husks.get(huskId)).toBe("stopped");
+  });
+}
+
+test("a disk eviction's mark stays until the capacity report after its delete, and then a later eviction runs (#668)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host({ diskGiB: 50 });
+  const [first, second] = [await newThread(), await newThread()];
+  const firstHusk = await workedThread(alice, first, fake);
+  h.advance(100);
+  const secondHusk = await workedThread(alice, second, fake);
+  h.advance(2_500);
+  await sweep();
+  expect(fake.agent.husks.get(firstHusk)).toBe("paused");
+  h.advance(6_000);
+  // The capacity report of the delete comes after its result: hold the
+  // reports that the server gets once the host deleted the husk.
+  const husks = husksOf();
+  const report = husks.capacityReported.bind(husks);
+  const held: string[] = [];
+  husks.capacityReported = (hostId) => {
+    if (fake.agent.husks.get(firstHusk) === "deleted") held.push(hostId);
+    else report(hostId);
+  };
+  await husks.evict(["host-1"], "other", false, SPAWN_NEED);
+  await until(() => husks.evicting.get("host-1")?.chain === false);
+  expect(kinds(fake.jobs, firstHusk)).toEqual([
+    "spawn",
+    "pause",
+    "stop",
+    "delete",
+  ]);
+  // The report after the stop does not count for the delete.
+  expect(husks.evicting.size).toBe(1);
+  await husks.evict(["host-1"], "other", false, SPAWN_NEED);
+  expect(kinds(fake.jobs, secondHusk)).toEqual(["spawn", "pause"]);
+  husks.capacityReported = report;
+  expect(held.length).toBeGreaterThan(0);
+  for (const hostId of held) report(hostId);
+  expect(husks.evicting.size).toBe(0);
+  // With one husk left, 30 GiB is free: a 40 GiB need is short of disk.
+  await husks.evict(["host-1"], "other", false, {
+    ...SPAWN_NEED,
+    size: { ...SPAWN_NEED.size, diskGiB: 40 },
+  });
+  await until(() => fake.agent.husks.get(secondHusk) === "deleted");
+});
+
+test("a disk eviction whose stop runs past the settle time blocks a second eviction, and after 5 minutes it stops blocking, with a warning (#668)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host({ diskGiB: 50 });
+  const [first, second] = [await newThread(), await newThread()];
+  const firstHusk = await workedThread(alice, first, fake);
+  h.advance(100);
+  const secondHusk = await workedThread(alice, second, fake);
+  h.advance(2_500);
+  await sweep();
+  h.advance(6_000);
+  // The stop does not answer until completeJobs().
+  (
+    fake.agent as unknown as { options: { autoComplete: boolean } }
+  ).options.autoComplete = false;
+  const husks = husksOf();
+  await husks.evict(["host-1"], "other", false, SPAWN_NEED);
+  const running = (huskId: string) =>
+    fake.agent.runningJobIds.some((id) => id.startsWith(`stop:${huskId}:`));
+  await until(() => running(firstHusk));
+  // Past the 60 s settle time: the chain still blocks. The next tries name
+  // `first` as the thread that needs room, so they can only pick `second`.
+  h.advance(61_000);
+  await husks.evict(["host-1"], first, false, SPAWN_NEED);
+  expect(running(secondHusk)).toBe(false);
+  expect(husks.evicting.get("host-1")?.chain).toBe(true);
+  // At 5 minutes, the mark goes, with a warning, and the next eviction runs.
+  h.advance(5 * 60_000 - 61_000);
+  await husks.evict(["host-1"], first, false, SPAWN_NEED);
+  expect(
+    h.lines.some((line) =>
+      line.includes("a disk eviction ran past its time limit"),
+    ),
+  ).toBe(true);
+  await until(() => running(secondHusk));
+  // Both chains end: each stop, then each delete.
+  (
+    fake.agent as unknown as { options: { autoComplete: boolean } }
+  ).options.autoComplete = true;
+  fake.agent.completeJobs();
+  await until(
+    () =>
+      fake.agent.husks.get(firstHusk) === "deleted" &&
+      fake.agent.husks.get(secondHusk) === "deleted",
+  );
+});
+
+test("a spawn refused with no-capacity, while the host's report shows too little disk, evicts in the disk order (#668)", async () => {
+  const { alice, newThread } = await setup();
+  let diskGiB = 1000;
+  let refused = false;
+  const fake = await host({
+    diskGiB: () => diskGiB,
+    fail: (job) => {
+      if (job.kind !== "spawn" || refused || diskGiB !== 60) return undefined;
+      // The quota is smaller than the host said: the host refuses, and its
+      // next report shows it, before the job result.
+      refused = true;
+      diskGiB = 30;
+      (fake.agent as unknown as { sendCapacity(): void }).sendCapacity();
+      return {
+        code: "no-capacity",
+        message: "Reached maximum aggregate value",
+      };
+    },
+  });
+  const [archived, next] = [await newThread(), await newThread()];
+  const archivedHusk = await workedThread(alice, archived, fake);
+  await archive(alice, archived);
+  await until(async () => (await huskOf(archived)).state === "paused");
+  await lockFree(archived);
+  h.advance(6_000);
+  // Room in the report for `next`, until the refusal.
+  diskGiB = 60;
+  await send(alice, next);
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, next))?.status === "completed";
+  });
+  expect(refused).toBe(true);
+  // The first eviction comes from the refusal, and is in the disk order.
+  // A later one from `place` would also delete the husk, so this is the
+  // check of the refusal path.
+  const evictions = h.lines
+    .map((line) => JSON.parse(line))
+    .filter((line) => line.message === "evicting an idle husk to make room");
+  expect(evictions[0]).toMatchObject({ huskId: archivedHusk, disk: true });
+  // The memory order would only stop it.
+  expect(kinds(fake.jobs, archivedHusk)).toEqual([
+    "spawn",
+    "pause",
+    "stop",
+    "delete",
+  ]);
+});
+
+test("with exactly the disk a husk needs free, eviction keeps the memory order and only stops a paused husk (#668)", async () => {
+  const { alice, newThread } = await setup();
+  // One husk of 20 GiB: 20 GiB free, as much as a spawn needs.
+  const fake = await host({ diskGiB: 40 });
+  const threadId = await newThread();
+  const huskId = await workedThread(alice, threadId, fake);
+  h.advance(2_500);
+  await sweep();
+  h.advance(6_000);
+  const husks = husksOf();
+  await husks.evict(["host-1"], "other", false, SPAWN_NEED);
+  expect(husks.evicting.get("host-1")?.chain).toBe(false);
+  await until(() => husks.evicting.size === 0);
+  await lockFree(threadId);
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "pause", "stop"]);
 });

@@ -23,6 +23,12 @@ import type { Need } from "./scheduler.ts";
 export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 /** An eviction that got no `capacity` report in this time stops blocking the next one. */
 const EVICTION_SETTLE_MS = 60 * 1000;
+/**
+ * A disk eviction's stop and delete (`chain`, #668) that runs longer than
+ * this stops blocking the next eviction on its host, so a host that does
+ * not answer does not block evictions for two job timeouts.
+ */
+export const EVICTION_CHAIN_LIMIT_MS = 5 * 60 * 1000;
 
 export type LifecycleAction = "pause" | "stop" | "delete";
 
@@ -106,6 +112,13 @@ export async function subthreadIds(db: Db, ownerId: string): Promise<string[]> {
  */
 const IDLE = `NOT EXISTS (SELECT 1 FROM turns q JOIN threads qt ON qt.id = q.thread_id
   WHERE ${huskOwnerOf("qt")} = h.thread_id AND q.status IN ('queued', 'running'))`;
+
+/**
+ * The guards of both eviction queries for the husk `h`: no interaction
+ * after the eviction window's cutoff (`$2`), not a husk of the thread that
+ * needs the room (`$3`), and no queued or running turn.
+ */
+const EVICTABLE = `h.last_interaction_at <= $2 AND h.thread_id <> $3 AND ${IDLE}`;
 
 /**
  * SQL that selects the ID of the thread's current husk: the newest husk of
@@ -380,6 +393,14 @@ export class Husks {
     const now = this.deps.now().getTime();
     for (const id of hosts) {
       const entry = this.evicting.get(id);
+      if (entry?.chain && now - entry.since >= EVICTION_CHAIN_LIMIT_MS) {
+        this.deps.log.warn("a disk eviction ran past its time limit", {
+          hostId: id,
+          sinceMs: now - entry.since,
+        });
+        this.evicting.delete(id);
+        continue;
+      }
       if (entry && (entry.chain || now - entry.since < EVICTION_SETTLE_MS)) {
         return;
       }
@@ -401,7 +422,7 @@ export class Husks {
         this.deps.db,
         `SELECT h.* FROM husks h
          WHERE h.host_id = ANY($1::text[]) AND h.state IN ('paused', 'stopped')
-           AND h.last_interaction_at <= $2 AND h.thread_id <> $3 AND ${IDLE}
+           AND ${EVICTABLE}
            AND (h.state = 'paused' OR ${CURRENT_BACKUP})
          ORDER BY ${huskArchivedAt("h.thread_id")} IS NULL,
            greatest(h.last_work_at, h.last_interaction_at), h.id
@@ -417,8 +438,7 @@ export class Husks {
         this.deps.db,
         `SELECT h.* FROM husks h
          WHERE h.host_id = ANY($1::text[]) AND h.state = ANY($4::text[])
-           AND h.last_interaction_at <= $2 AND h.thread_id <> $3
-           AND h.thread_id <> ALL($5::text[]) AND ${IDLE}
+           AND ${EVICTABLE} AND h.thread_id <> ALL($5::text[])
          ORDER BY h.state = 'paused' DESC,
            greatest(h.last_work_at, h.last_interaction_at), h.id
          LIMIT 1`,

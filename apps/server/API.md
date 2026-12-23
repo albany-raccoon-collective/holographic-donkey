@@ -734,7 +734,8 @@ On each portal request, the portal session, its web session, the membership, and
 
 ## The husk listener is separate
 
-Husks run code that agents write, so they must reach only the model proxy, never the web API. The server serves these two routes on a second listener, the `HUSK_LISTEN` setting, on its own port. The `WEB_ORIGIN` listener returns 404 for them, and the husk listener returns 404 for everything else. A firewall can then let husks reach only the husk listener's port.
+Husks run code that agents write, so they must reach only the model proxy, never the web API. The server serves these three routes on a second listener, the `HUSK_LISTEN` setting, on its own port. The `WEB_ORIGIN` listener returns 404 for them, and the husk listener returns 404 for everything else. A firewall can then let husks reach only the husk listener's port.
 
 - `/hosts/connect`: host agents connect here over WebSocket with `Authorization: Bearer <host token>`. A request with an `Origin` header is refused.
+- `GET /hosts/release`: a host's auto-update reads the control plane's commit and the host's idle state here, with `Authorization: Bearer <host token>` (#673). The README has the rules.
 - `/model-proxy/*`: the model proxy from `packages/model-proxy`. It authenticates with turn tokens, not sessions.

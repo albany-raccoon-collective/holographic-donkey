@@ -1017,3 +1017,56 @@ test("in a turnIdEnv husk, two threads whose turns wait while a turn without tur
   expect((await turnRow(queued[0] as string))?.husk_id).toBe(a.huskId);
   expect((await turnRow(queued[1] as string))?.husk_id).toBe(a.huskId);
 });
+
+test("Delete husk of a subthread gives husk-is-shared, and of the owner turn-active while the subthread's turn runs; then it deletes the shared husk (#671)", async () => {
+  const { alice, s, host, tool, jobs } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const sub = started.thread.id as string;
+  const subTurn = started.turn.id as string;
+  // From the route and from the tool, also as the subthread's creator.
+  const shared = await alice.client.req(
+    "POST",
+    `/api/threads/${sub}/delete-husk`,
+    {},
+  );
+  expect(shared.status).toBe(409);
+  expect(shared.body.error.code).toBe("husk-is-shared");
+  const sharedTool = await tool(caller.huskId, caller.turnId, "delete_husk", {
+    threadId: sub,
+  });
+  expect(sharedTool.error.code).toBe("husk-is-shared");
+
+  await finish(host, caller.huskId, caller.turnId);
+  await running(subTurn);
+  // The owner has no turn, but the subthread's turn runs in its husk.
+  const busy = await alice.client.req(
+    "POST",
+    `/api/threads/${s}/delete-husk`,
+    {},
+  );
+  expect(busy.status).toBe(409);
+  expect(busy.body.error.code).toBe("turn-active");
+  const lifecycle = () =>
+    jobs
+      .filter((job) => "huskId" in job && job.huskId === caller.huskId)
+      .map((job) => job.kind)
+      .filter((kind) => kind !== "exec");
+  expect(lifecycle()).toEqual(["spawn"]);
+
+  await finish(host, caller.huskId, subTurn);
+  expect(
+    (await alice.client.req("POST", `/api/threads/${s}/delete-husk`, {}))
+      .status,
+  ).toBe(204);
+  expect(lifecycle()).toEqual(["spawn", "stop", "delete"]);
+  expect(jobs.find((job) => job.kind === "delete")).toEqual({
+    kind: "delete",
+    huskId: caller.huskId,
+    keepBackup: true,
+  });
+  expect((await threadOf(alice, sub)).husk.state).toBe("deleted");
+});

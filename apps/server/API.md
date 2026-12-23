@@ -53,13 +53,13 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived`, `husk-is-shared` |
 | 413 | `result-too-large`, for an MCP tool result only |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 429 | `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, `hop-limit`, `husk-call-rate`, `sender-call-rate` |
 | 500 | `internal` |
-| 502 | `backup-delete-failed` |
+| 502 | `backup-delete-failed`, `husk-job-failed` |
 
 ## Shared shapes
 
@@ -255,6 +255,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `send_message` | `send` | `{ threadId, text, turnId, model?, effort? }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/messages` |
 | `cancel_turn` | `send` | `{ threadId, turnId }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/turns/:turnId/cancel` |
 | `archive_thread` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/archive`, also 409 `turn-active` (#545) |
+| `delete_husk` | `send` | `{ threadId }` | `{ deleted: boolean }`, with the rules of `POST /api/threads/:id/delete-husk`: `forbidden`, `turn-active`, `husk-is-shared`, and `husk-job-failed` as there. `deleted` is false when the thread had no husk to delete (#671) |
 | `list_github_subscriptions` | `read` | `{ threadId }` | `{ subscriptions: GithubSubscription[] }`, the same as `GET /api/threads/:id/github-subscriptions` |
 | `subscribe_github` | `send` | `{ threadId, kinds, filter?, includeOutsideAuthors?, expiresInDays? }` | `{ subscription: GithubSubscription }`, with the rules of `POST /api/threads/:id/github-subscriptions` |
 | `unsubscribe_github` | `send` | `{ threadId, subscriptionId }` | `{ subscription: GithubSubscription }`, with the rules of `DELETE /api/threads/:id/github-subscriptions/:subscriptionId` |
@@ -293,6 +294,7 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - Any member can cancel a turn, as in the web UI.
 - The audit log records one row for each call that changes something: `mcp.thread-started`, `mcp.message-sent`, and `mcp.turn-cancelled`, with `{ tokenId, threadId, turnId }`. It never holds the message text. A retry with the same `turnId` writes no row. A repeat `cancel_turn` on a turn that still runs sends the stop again but writes no row. The read tools write no rows.
 - `archive_thread` writes `mcp.thread-archived` with `{ tokenId, threadId }`. A thread that was archived already gets no row.
+- `delete_husk` writes `mcp.husk-deleted` with `{ tokenId, threadId }`. A call with `deleted: false` gets no row.
 - `subscribe_github` writes `mcp.github-subscribed` and `unsubscribe_github` writes `mcp.github-unsubscribed`, with `{ tokenId, threadId, subscriptionId }`.
 - The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 - A husk call (see "Husk calls" below) writes the same rows, with `{ huskId, sourceThreadId, sourceTurnId }` in place of `tokenId`: the calling husk, its thread, and its running turn.
@@ -513,6 +515,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `GET /api/threads/:id` | | `{ thread }` | |
 | `PATCH /api/threads/:id` | `{ title }` | `{ thread }` | Creator only. |
 | `DELETE /api/threads/:id` | | 204 | Creator only. Deletes the husk and fails any running turn. 409 `thread-has-subthreads` while a subthread that is not deleted runs in the thread's husk (#613). For a subthread: fails its running turn, stops it in the owner's husk, and removes its worktree `/workspace/worktrees/<id>` with `git -C /workspace/repo worktree remove --force`, if it is there. If the husk is not running, or the removal fails, the delete still succeeds, and the owner gets a `worktree-not-removed` notice. |
+| `POST /api/threads/:id/delete-husk` | `{}` | 204 | Creator only, as for `DELETE /api/threads/:id`: 404 for a non-member, 403 `forbidden` for a member who is not the creator (#671). Deletes the thread's husk and keeps the thread, its events, members, and GitHub subscriptions, and the husk's backup. It always writes a fresh backup first: a running or paused husk gets `stop`, a stopped husk gets `wake` and then `stop`. Then the husk gets `delete` with `keepBackup`, so the next message spawns a new husk that restores the work. 409 `turn-active` while a turn of any thread of the husk is queued or running; then the husk is not touched. 409 `husk-is-shared` for a subthread, which runs in its owner's husk. 502 `husk-job-failed` if the husk is `creating` or `pending` or has no host, if the host is not connected, or if a job fails; then the husk is not deleted. A thread with no husk, or with a deleted or failed one, gets 204 and nothing changes. |
 | `POST /api/threads/:id/seen` | `{}` | 204 | Any member. The thread page calls it when it opens. It records the time for this user only, so it clears `yourTurn` for this user and for no other member. |
 | `POST /api/threads/:id/archive` | `{}` | `{ thread }` | Any member. Sets `archivedAt` for all members and pauses the running husk at once. 409 `turn-active` if a turn is queued or running, so an archive never stops a turn. An archive of a subthread only hides it. An archive of an owner does not archive its subthreads, and its husk pauses only when no thread of the husk has a queued or running turn. A new message clears `archivedAt`, and the husk wakes as for any message. |
 | `POST /api/threads/:id/unarchive` | `{}` | `{ thread }` | Any member. Clears `archivedAt` for all members. The husk stays paused until the next message. |

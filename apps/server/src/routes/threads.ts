@@ -450,6 +450,47 @@ export async function archiveThread(
   return { thread: view, changed };
 }
 
+/**
+ * The thread's creator deletes its husk and keeps the thread and the
+ * husk's backup (#671): `POST /api/threads/:id/delete-husk` and the MCP tool
+ * `delete_husk`. The same callers as a thread delete: a non-member gets 404,
+ * and a member who is not the creator gets 403. The next message restores
+ * the backup in a new husk. Returns false if the thread had no husk to
+ * delete, which is a success too.
+ */
+export async function deleteHusk(
+  s: Services,
+  userId: string,
+  threadId: string,
+): Promise<boolean> {
+  const thread = await memberThread(s.db, userId, threadId);
+  if (thread.creator_user_id !== userId) {
+    throw new HttpError("forbidden", "Only the thread's creator can do this.");
+  }
+  const id = thread.id as string;
+  const outcome = await s.turns.husks.deleteHusk(id);
+  if (outcome === "turn-active") {
+    throw new HttpError(
+      "turn-active",
+      "A turn is queued or running in this husk. Wait for it to end, or cancel it, then delete the husk.",
+    );
+  }
+  if (outcome === "husk-is-shared") {
+    throw new HttpError(
+      "husk-is-shared",
+      "A subthread runs in the husk of the thread that started it. Delete the husk from that thread.",
+    );
+  }
+  if (outcome === "no-husk") return false;
+  if (outcome !== "deleted") {
+    throw new HttpError(
+      "husk-job-failed",
+      `The host did not delete the husk. ${outcome.error}`,
+    );
+  }
+  return true;
+}
+
 export function threadRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
   const changed = (threadId: string) => publishThread(s, threadId);
@@ -550,6 +591,16 @@ export function threadRoutes(s: Services): Route[] {
         });
         await s.turns.deleteThread(thread.id as string);
         s.events.closeThread(thread.id as string, 4404);
+        return noContent();
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/api/threads/:id/delete-husk",
+      access: ["active"],
+      handler: async (ctx) => {
+        await body(ctx, z.object({}));
+        await deleteHusk(s, user(ctx).id, ctx.params.id as string);
         return noContent();
       },
     },

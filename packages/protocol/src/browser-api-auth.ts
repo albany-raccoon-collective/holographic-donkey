@@ -51,6 +51,7 @@ export const ErrorCodeSchema = z.enum([
   "subscription-limit",
   "github-unavailable",
   "thread-archived",
+  "husk-is-shared",
   "unsupported-media-type",
   "result-too-large",
   "rate-limited",
@@ -62,6 +63,7 @@ export const ErrorCodeSchema = z.enum([
   "sender-call-rate",
   "internal",
   "backup-delete-failed",
+  "husk-job-failed",
 ]);
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 

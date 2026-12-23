@@ -1738,6 +1738,127 @@ describe("delete", () => {
   });
 });
 
+describe("delete husk (#671)", () => {
+  const path = "POST /api/threads/thread-1/delete-husk";
+  const getPath = "GET /api/threads/thread-1";
+  const dialog = (page: Element) => page.querySelector('[role="dialog"]');
+  const huskIn = (state: string) =>
+    thread({ husk: { ...thread().husk, state } as Thread["husk"] });
+  const openDialog = async (page: Element) => {
+    await step(() => button(page, "Delete husk").click());
+    const found = dialog(page);
+    if (!found) throw new Error("no dialog");
+    return found;
+  };
+
+  test("shows Delete husk to the creator only, not on a subthread, and not for a deleted, failed, creating, or missing husk", async () => {
+    for (const state of ["running", "paused", "stopped"]) {
+      const shown = await openThread(huskIn(state));
+      expect(button(shown.page, "Delete husk")).toBeDefined();
+    }
+    const theirs = await openThread(thread({ creatorUserId: mallory.id }));
+    expect(() => button(theirs.page, "Delete husk")).toThrow();
+    const sub = await openThread(
+      thread({
+        parentThreadId: "thread-owner",
+        depth: 1,
+        kind: "subthread",
+        huskThreadId: "thread-owner",
+      }),
+    );
+    expect(() => button(sub.page, "Delete husk")).toThrow();
+    expect(button(sub.page, "Delete thread")).toBeDefined();
+    for (const state of ["deleted", "failed", "pending", "creating"]) {
+      const hidden = await openThread(huskIn(state));
+      expect(() => button(hidden.page, "Delete husk")).toThrow();
+    }
+    const none = await openThread(thread({ husk: null }));
+    expect(() => button(none.page, "Delete husk")).toThrow();
+  });
+
+  test("is off with a tooltip while a turn is running or queued", async () => {
+    const running = turn("turn-run", { status: "running" });
+    for (const t of [
+      thread({ activeTurnId: running.id }),
+      thread({ turnQueued: true }),
+    ]) {
+      const { page } = await openThread(t, [running]);
+      const off = button(page, "Delete husk");
+      expect(off.disabled).toBe(true);
+      expect(off.parentElement?.getAttribute("title")).toContain(
+        "A turn is queued or running in this husk.",
+      );
+    }
+    const { page } = await openThread();
+    const on = button(page, "Delete husk");
+    expect(on.disabled).toBe(false);
+    expect(on.parentElement?.hasAttribute("title")).toBe(false);
+  });
+
+  test("deletes after confirmation, stays on the thread, and shows the deleted husk", async () => {
+    history.replaceState(null, "", "/threads/thread-1");
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    expect(confirm.textContent).toContain("The husk's VM is deleted");
+    expect(confirm.textContent).toContain(
+      "The thread and its saved work stay.",
+    );
+    expect(confirm.textContent).toContain(
+      "The next message starts a new husk and restores the saved work into it.",
+    );
+    expect(net.sent(path)).toHaveLength(0);
+    net.answer(path, { status: 204 });
+    net.answer(getPath, {
+      status: 200,
+      body: { thread: huskIn("deleted") },
+    });
+    await step(() => button(confirm, "Delete husk").click());
+    await settle();
+    expect(net.sent(path)).toEqual([expect.objectContaining({ body: {} })]);
+    expect(net.sent("DELETE /api/threads/thread-1")).toHaveLength(0);
+    expect(dialog(page)).toBeNull();
+    expect(location.pathname).toBe("/threads/thread-1");
+    expect(() => button(page, "Delete husk")).toThrow();
+  });
+
+  test("Cancel closes the dialog and deletes nothing", async () => {
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    await step(() => button(confirm, "Cancel").click());
+    expect(dialog(page)).toBeNull();
+    expect(net.sent(path)).toHaveLength(0);
+  });
+
+  test("shows turn-active in its own words, and the server's message for husk-job-failed", async () => {
+    const { page } = await openThread();
+    const confirm = await openDialog(page);
+    net.answer(path, {
+      status: 409,
+      body: { error: { code: "turn-active", message: "x" } },
+    });
+    await step(() => button(confirm, "Delete husk").click());
+    await settle();
+    expect(confirm.querySelector('[role="alert"]')?.textContent).toBe(
+      "A turn is queued or running in this husk. Wait for it to end, or cancel it, then delete the husk.",
+    );
+    net.answer(path, {
+      status: 502,
+      body: {
+        error: {
+          code: "husk-job-failed",
+          message: "The host did not delete the husk. timeout",
+        },
+      },
+    });
+    await step(() => button(confirm, "Delete husk").click());
+    await settle();
+    expect(confirm.querySelector('[role="alert"]')?.textContent).toBe(
+      "The host did not delete the husk. timeout",
+    );
+    expect(dialog(page)).not.toBeNull();
+  });
+});
+
 describe("rename (#473)", () => {
   const titleInput = (page: Element) =>
     page.querySelector<HTMLInputElement>('input[aria-label="Thread title"]');

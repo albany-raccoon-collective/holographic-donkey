@@ -53,6 +53,7 @@ const STATUS: Record<ErrorCode, number> = {
   "subscription-limit": 409,
   "github-unavailable": 409,
   "thread-archived": 409,
+  "husk-is-shared": 409,
   "unsupported-media-type": 415,
   "result-too-large": 413,
   "rate-limited": 429,
@@ -64,6 +65,7 @@ const STATUS: Record<ErrorCode, number> = {
   "sender-call-rate": 429,
   internal: 500,
   "backup-delete-failed": 502,
+  "husk-job-failed": 502,
 };
 
 export class HttpError extends Error {

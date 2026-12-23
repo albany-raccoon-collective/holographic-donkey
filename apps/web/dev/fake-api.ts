@@ -3020,6 +3020,39 @@ export function createFakeApi({
     broadcast(thread, { type: "thread", thread: threadView(thread) });
     return json(200, { thread: threadView(thread) });
   });
+  // Like the server (#671): the creator deletes the husk and keeps the
+  // thread and the saved work. The next turn starts a new husk.
+  route("POST", "/api/threads/:id/delete-husk", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (thread.creatorUserId !== c.me().user.id) {
+      return fail(403, "forbidden", "Only the thread's creator can do this.");
+    }
+    if (thread.huskThreadId) {
+      return fail(
+        409,
+        "husk-is-shared",
+        "A subthread runs in the husk of the thread that started it. Delete the husk from that thread.",
+      );
+    }
+    const busy = huskThreads(thread).some((t) =>
+      threadTurns(t).some(
+        (x) => x.status === "queued" || x.status === "running",
+      ),
+    );
+    if (busy) {
+      return fail(
+        409,
+        "turn-active",
+        "A turn is queued or running in this husk. Wait for it to end, or cancel it, then delete the husk.",
+      );
+    }
+    if (thread.husk && thread.husk.state !== "deleted") {
+      thread.husk.state = "deleted";
+      broadcast(thread, { type: "thread", thread: threadView(thread) });
+    }
+    return json(204, null);
+  });
   route("POST", "/api/threads/:id/unarchive", active, (c) => {
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();

@@ -102,6 +102,8 @@ const sweep = () => h.app.services.turns.husks.sweep();
 async function host(
   options: {
     memoryMiB?: number;
+    /** The disk, where each husk that is not deleted uses 20 GiB (#668). Default 1000 GiB free. */
+    diskGiB?: number;
     /** When false, jobs wait for `agent.completeJobs()`. Default true. */
     autoComplete?: boolean;
     /** Fails a job, as FakeHostAgent's `fail` does. The job is still recorded. */
@@ -128,7 +130,17 @@ async function host(
         total: options.memoryMiB ?? 63_488,
         free: Math.max(0, free),
       },
-      diskGiB: { total: 1000, free: 1000 },
+      diskGiB:
+        options.diskGiB === undefined
+          ? { total: 1000, free: 1000 }
+          : {
+              total: options.diskGiB,
+              free: Math.max(
+                0,
+                options.diskGiB -
+                  20 * states().filter((state) => state !== "deleted").length,
+              ),
+            },
       gpus: [],
     };
   };
@@ -1610,4 +1622,167 @@ test("an archived husk that a host reports as stopped, with no stop job, keeps t
   h.advance(1_000);
   await sweep();
   expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause", "delete"]);
+});
+
+// #668: a spawn that has no disk room deletes an idle husk, archived first.
+// Each husk uses 20 GiB, so a 50 GiB host has room for two.
+const SPAWN_NEED = {
+  size: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+  gpus: 0,
+};
+
+test("with disk short, eviction stops and then deletes the paused husk of an archived thread before an older stopped husk, and the spawn starts (#668)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host({ diskGiB: 50 });
+  const [active, archived, next] = [
+    await newThread(),
+    await newThread(),
+    await newThread(),
+  ];
+  const activeHusk = await workedThread(alice, active, fake);
+  h.advance(2_500);
+  await sweep();
+  h.advance(30_000);
+  await sweep();
+  expect(fake.agent.husks.get(activeHusk)).toBe("stopped");
+  const archivedHusk = await workedThread(alice, archived, fake);
+  await archive(alice, archived);
+  await until(async () => (await huskOf(archived)).state === "paused");
+  // Out of the eviction window, with no sweep.
+  h.advance(6_000);
+
+  await send(alice, next);
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, next))?.status === "completed";
+  });
+  expect(kinds(fake.jobs, archivedHusk)).toEqual([
+    "spawn",
+    "pause",
+    "stop",
+    "delete",
+  ]);
+  expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
+    { kind: "delete", huskId: archivedHusk, keepBackup: true },
+  ]);
+  expect(fake.agent.backups.has(archivedHusk)).toBe(true);
+  expect(kinds(fake.jobs, activeHusk)).toEqual(["spawn", "pause", "stop"]);
+  expect(fake.agent.husks.get(activeHusk)).toBe("stopped");
+});
+
+test("with disk short, eviction skips a stopped husk with no current backup, and deletes one with a backup (#668)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host({ diskGiB: 50 });
+  const [noBackup, backedUp, next] = [
+    await newThread(),
+    await newThread(),
+    await newThread(),
+  ];
+  // The oldest husk, and archived, but stopped by a host report with no
+  // stop job, as after a host restart: it has no backup.
+  const noBackupHusk = await workedThread(alice, noBackup, fake);
+  await archive(alice, noBackup);
+  await until(async () => (await huskOf(noBackup)).state === "paused");
+  (
+    fake.agent as unknown as {
+      setState(huskId: string, state: string): void;
+    }
+  ).setState(noBackupHusk, "stopped");
+  await until(async () => (await huskOf(noBackup)).state === "stopped");
+  // Alone, the husk is never picked: not in the disk order, and the host
+  // does not fall back to the memory order, which would delete it.
+  h.advance(6_000);
+  const husks = h.app.services.turns.husks as unknown as {
+    evict: typeof h.app.services.turns.husks.evict;
+    evicting: Map<string, unknown>;
+  };
+  await husks.evict(["host-1"], "other", false, {
+    ...SPAWN_NEED,
+    size: { ...SPAWN_NEED.size, diskGiB: 40 },
+  });
+  expect(husks.evicting.size).toBe(0);
+  h.advance(100);
+  const backedUpHusk = await workedThread(alice, backedUp, fake);
+  h.advance(2_500);
+  await sweep();
+  h.advance(30_000);
+  await sweep();
+  expect(fake.agent.husks.get(backedUpHusk)).toBe("stopped");
+  expect(fake.agent.backups.has(backedUpHusk)).toBe(true);
+  h.advance(6_000);
+
+  await send(alice, next);
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, next))?.status === "completed";
+  });
+  expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
+    { kind: "delete", huskId: backedUpHusk, keepBackup: true },
+  ]);
+  expect(fake.agent.husks.get(noBackupHusk)).toBe("stopped");
+  expect(kinds(fake.jobs, noBackupHusk)).toEqual(["spawn", "pause"]);
+});
+
+test("with disk short, eviction skips a paused husk with an interaction in the window and one with a queued turn (#668)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host({ diskGiB: 50 });
+  const [touched, queued] = [await newThread(), await newThread()];
+  const touchedHusk = await workedThread(alice, touched, fake);
+  const queuedHusk = await workedThread(alice, queued, fake);
+  await archive(alice, touched);
+  await archive(alice, queued);
+  // Paused: a stopped husk with a use after its backup is skipped anyway.
+  await until(async () => (await huskOf(touched)).state === "paused");
+  await until(async () => (await huskOf(queued)).state === "paused");
+  h.advance(6_000);
+  // A turn of `queued` queues while its thread's lock is held, so it does
+  // not start.
+  const turns = h.app.services.turns as unknown as {
+    withThread(threadId: string, fn: () => Promise<unknown>): Promise<unknown>;
+  };
+  let release!: () => void;
+  let holding!: () => void;
+  const locked = new Promise<void>((resolve) => (holding = resolve));
+  const held = turns.withThread(
+    queued,
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+        holding();
+      }),
+  );
+  await locked;
+  await send(alice, queued);
+  await until(async () => (await turnsOf(alice, queued)).length === 2);
+  // Past the window for `queued`, which the message touched, so only its
+  // queued turn keeps it.
+  h.advance(6_000);
+  // A terminal or portal use puts `touched` in the eviction window.
+  await h.app.services.turns.husks.touch(touched);
+  const before = fake.jobs.length;
+  await h.app.services.turns.husks.evict(
+    ["host-1"],
+    "other",
+    false,
+    SPAWN_NEED,
+  );
+  // Nothing can go, so the eviction picked no husk: it marks a host only
+  // when it picks one.
+  const husks = h.app.services.turns.husks as unknown as {
+    evicting: Map<string, unknown>;
+  };
+  expect(husks.evicting.size).toBe(0);
+  expect(fake.jobs.slice(before)).toEqual([]);
+  expect(fake.agent.husks.get(touchedHusk)).toBe("paused");
+  expect(fake.agent.husks.get(queuedHusk)).toBe("paused");
+  release();
+  await held;
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, queued))?.status === "completed";
+  });
+  expect(
+    fake.jobs.filter((job) => job.kind === "stop" || job.kind === "delete"),
+  ).toEqual([]);
+  expect(fake.agent.husks.get(touchedHusk)).toBe("paused");
 });

@@ -8,6 +8,7 @@ import { type Db, one, type Row } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { HostHub } from "./hub.ts";
 import type { Logger } from "./log.ts";
+import type { Need } from "./scheduler.ts";
 
 // The husk lifecycle. Each husk has two use times: the last agent work (a
 // turn on its thread ended) and the last interaction (a message, an open
@@ -141,6 +142,20 @@ export const huskArchivedAt = (ownerParam: string) =>
       AND a.deleted_at IS NULL)`;
 
 /**
+ * True if a stop job of the server wrote the husk's backup after its last
+ * use (#667). A husk that a host reported as stopped, as after a restart,
+ * has no such backup, so a delete would lose its work since the last one.
+ */
+export const hasCurrentBackup = (husk: Row) =>
+  husk.backup_host_id != null &&
+  husk.backup_at != null &&
+  ms(husk.backup_at) >= lastUsed(husk);
+
+/** The SQL form of `hasCurrentBackup` for the husk `h`. */
+const CURRENT_BACKUP = `(h.backup_host_id IS NOT NULL
+  AND h.backup_at >= greatest(h.last_work_at, h.last_interaction_at))`;
+
+/**
  * When the sweeper stops and deletes an idle husk, in epoch milliseconds, if
  * nobody uses it first. Each is null while the husk is in another state.
  * `husk.husk_archived_at` is the `huskArchivedAt` of the husk. An archived
@@ -162,11 +177,7 @@ export function idleDeadlines(
   // so a husk that stopped with no stop job, such as after a host restart,
   // keeps its work for `deleteAfterMs`. A paused husk shows the early time:
   // its stop comes first and writes the backup.
-  const backedUp =
-    husk.state === "paused" ||
-    (husk.backup_host_id != null &&
-      husk.backup_at != null &&
-      ms(husk.backup_at) >= used);
+  const backedUp = husk.state === "paused" || hasCurrentBackup(husk);
   if (husk.husk_archived_at != null && backedUp) {
     const archived = Math.max(used, ms(husk.husk_archived_at));
     deletesAt = Math.min(deletesAt, archived + settings.archivedDeleteAfterMs);
@@ -184,8 +195,15 @@ export class Husks {
   /**
    * Hosts with an eviction in flight, or done but not yet shown in a
    * `capacity` report. A turn waits for it, and does not start a second one.
+   * `chain` is true while a disk eviction runs its stop and its delete
+   * (#668): the report after the stop does not end it, because the delete
+   * still comes, and a second eviction would see the husk as stopped with
+   * no current backup yet.
    */
-  private readonly evicting = new Map<string, { since: number }>();
+  private readonly evicting = new Map<
+    string,
+    { since: number; chain: boolean }
+  >();
   /**
    * How many wakes of each husk and key the host refused with `no-capacity`.
    * The job queue and the host keep a job's result by its ID, so the next
@@ -331,7 +349,7 @@ export class Husks {
   /** A host's `capacity` report shows the room an eviction made. */
   capacityReported(hostId: string): void {
     this.reports.set(hostId, (this.reports.get(hostId) ?? 0) + 1);
-    this.evicting.delete(hostId);
+    if (!this.evicting.get(hostId)?.chain) this.evicting.delete(hostId);
   }
 
   /**
@@ -344,67 +362,129 @@ export class Husks {
    * window, and the husks of `forThreadId`. If nothing can go, it does
    * nothing. The eviction runs in the background; the host's next
    * `capacity` report shows the room and starts the waiting turns.
+   *
+   * With `need`, a host whose last capacity report has less free disk than
+   * `need` is short of disk (#668). A stop frees no disk quota, so there it
+   * deletes a paused or stopped husk, with the backup kept: an archived
+   * husk first, then the oldest last use. A paused husk stops first, so the
+   * stop writes the backup. A stopped husk with no current backup is
+   * skipped. The other hosts keep the order above.
    */
   async evict(
     hostIds: string[],
     forThreadId: string,
     awake = false,
+    need?: Need,
   ): Promise<void> {
     const hosts = hostIds.filter((id) => this.deps.hub.isConnected(id));
     const now = this.deps.now().getTime();
     for (const id of hosts) {
       const entry = this.evicting.get(id);
-      if (entry && now - entry.since < EVICTION_SETTLE_MS) return;
+      if (entry && (entry.chain || now - entry.since < EVICTION_SETTLE_MS)) {
+        return;
+      }
       if (entry) this.evicting.delete(id);
     }
     if (hosts.length === 0) return;
-    // An open thread stream keeps a running husk awake, as in the sweep.
-    const watched = awake ? await this.watchedHusks() : [];
-    const husk = await one(
-      this.deps.db,
-      `SELECT h.* FROM husks h
-       WHERE h.host_id = ANY($1::text[]) AND h.state = ANY($4::text[])
-         AND h.last_interaction_at <= $2 AND h.thread_id <> $3
-         AND h.thread_id <> ALL($5::text[]) AND ${IDLE}
-       ORDER BY h.state = 'paused' DESC,
-         greatest(h.last_work_at, h.last_interaction_at), h.id
-       LIMIT 1`,
-      [
-        hosts,
-        this.evictionCutoff(),
-        forThreadId,
-        awake ? ["running"] : ["paused", "stopped"],
-        watched,
-      ],
-    );
+    const diskHosts =
+      awake || !need
+        ? []
+        : hosts.filter((id) => {
+            const capacity = this.deps.hub.capacityOf(id);
+            return capacity && capacity.diskGiB.free < need.size.diskGiB;
+          });
+    const otherHosts = hosts.filter((id) => !diskHosts.includes(id));
+    let husk: Row | undefined;
+    let disk = false;
+    if (diskHosts.length > 0) {
+      husk = await one(
+        this.deps.db,
+        `SELECT h.* FROM husks h
+         WHERE h.host_id = ANY($1::text[]) AND h.state IN ('paused', 'stopped')
+           AND h.last_interaction_at <= $2 AND h.thread_id <> $3 AND ${IDLE}
+           AND (h.state = 'paused' OR ${CURRENT_BACKUP})
+         ORDER BY ${huskArchivedAt("h.thread_id")} IS NULL,
+           greatest(h.last_work_at, h.last_interaction_at), h.id
+         LIMIT 1`,
+        [diskHosts, this.evictionCutoff(), forThreadId],
+      );
+      disk = husk !== undefined;
+    }
+    if (!husk && otherHosts.length > 0) {
+      // An open thread stream keeps a running husk awake, as in the sweep.
+      const watched = awake ? await this.watchedHusks() : [];
+      husk = await one(
+        this.deps.db,
+        `SELECT h.* FROM husks h
+         WHERE h.host_id = ANY($1::text[]) AND h.state = ANY($4::text[])
+           AND h.last_interaction_at <= $2 AND h.thread_id <> $3
+           AND h.thread_id <> ALL($5::text[]) AND ${IDLE}
+         ORDER BY h.state = 'paused' DESC,
+           greatest(h.last_work_at, h.last_interaction_at), h.id
+         LIMIT 1`,
+        [
+          otherHosts,
+          this.evictionCutoff(),
+          forThreadId,
+          awake ? ["running"] : ["paused", "stopped"],
+          watched,
+        ],
+      );
+    }
     if (!husk) return;
-    const hostId = husk.host_id as string;
-    const entry = { since: now };
-    const reportsBefore = this.reports.get(hostId) ?? 0;
+    const picked = husk;
+    const hostId = picked.host_id as string;
+    const entry = { since: now, chain: disk };
+    let reportsBefore = this.reports.get(hostId) ?? 0;
     this.evicting.set(hostId, entry);
     this.deps.log.info("evicting an idle husk to make room", {
-      huskId: husk.id,
+      huskId: picked.id,
       hostId,
-      state: husk.state,
+      state: picked.state,
+      disk,
     });
+    const inWindow = (current: Row) =>
+      ms(current.last_interaction_at) > this.evictionCutoff().getTime();
+    const run = (
+      choose: (current: Row, watched: string[]) => LifecycleAction | undefined,
+    ) => this.act(picked.id as string, picked.thread_id as string, choose);
     void (async () => {
       let done = false;
       try {
-        done = await this.act(
-          husk.id as string,
-          husk.thread_id as string,
-          (current, watchedNow) =>
+        if (disk) {
+          // Stop a paused husk first, so its backup is current, then delete.
+          if (picked.state === "paused") {
+            done = await run((current) =>
+              current.state === "paused" && !inWindow(current)
+                ? "stop"
+                : undefined,
+            );
+          }
+          if (done || picked.state === "stopped") {
+            // The room shows in the report after the delete.
+            reportsBefore = this.reports.get(hostId) ?? 0;
+            done = await run((current) =>
+              current.state === "stopped" &&
+              !inWindow(current) &&
+              hasCurrentBackup(current)
+                ? "delete"
+                : undefined,
+            );
+          }
+        } else {
+          done = await run((current, watchedNow) =>
             (awake
               ? current.state === "running" &&
                 !watchedNow.includes(current.thread_id as string)
-              : current.state !== "running") &&
-            ms(current.last_interaction_at) <= this.evictionCutoff().getTime()
+              : current.state !== "running") && !inWindow(current)
               ? NEXT_ACTION[current.state as string]
               : undefined,
-        );
+          );
+        }
       } catch (error) {
-        this.deps.log.error("eviction failed", { huskId: husk.id, error });
+        this.deps.log.error("eviction failed", { huskId: picked.id, error });
       }
+      entry.chain = false;
       // After a done eviction, wait for the capacity report, unless it came.
       // A failed one blocks nothing; the next sweep starts the turns again.
       const reported = (this.reports.get(hostId) ?? 0) !== reportsBefore;

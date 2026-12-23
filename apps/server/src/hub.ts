@@ -282,6 +282,17 @@ export class HostHub {
     );
   }
 
+  /**
+   * The room that `place` sees on a host: its last capacity report, less
+   * the reservations since then. Undefined for a host that is not connected
+   * and registered, or that sent no report.
+   */
+  capacityOf(hostId: string): Capacity | undefined {
+    const connection = this.connections.get(hostId);
+    if (!connection?.registered || !connection.capacity) return undefined;
+    return this.reserved.get(hostId) ?? connection.capacity;
+  }
+
   /** The hosts that are connected and registered. */
   connectedHostIds(): string[] {
     return [...this.connections.values()]

@@ -117,3 +117,41 @@ test("#371: the husk call limits are server settings with the D3 Q2 start values
     "AGENT_MAX_HOP_COUNT",
   );
 });
+
+test("#667: HUSK_ARCHIVED_DELETE_AFTER_SECONDS sets the delete time of an archived husk, default 1 hour, not more than HUSK_DELETE_AFTER_SECONDS", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+  };
+  expect((await loadConfig(base)).lifecycle.archivedDeleteAfterMs).toBe(
+    3_600_000,
+  );
+  expect(
+    (await loadConfig({ ...base, HUSK_ARCHIVED_DELETE_AFTER_SECONDS: "600" }))
+      .lifecycle.archivedDeleteAfterMs,
+  ).toBe(600_000);
+  // The default follows a shorter HUSK_DELETE_AFTER_SECONDS.
+  expect(
+    (await loadConfig({ ...base, HUSK_DELETE_AFTER_SECONDS: "60" })).lifecycle
+      .archivedDeleteAfterMs,
+  ).toBe(60_000);
+  expect(
+    (
+      await loadConfig({
+        ...base,
+        HUSK_DELETE_AFTER_SECONDS: "600",
+        HUSK_ARCHIVED_DELETE_AFTER_SECONDS: "600",
+      })
+    ).lifecycle.archivedDeleteAfterMs,
+  ).toBe(600_000);
+  await expect(
+    loadConfig({
+      ...base,
+      HUSK_DELETE_AFTER_SECONDS: "600",
+      HUSK_ARCHIVED_DELETE_AFTER_SECONDS: "601",
+    }),
+  ).rejects.toThrow("HUSK_ARCHIVED_DELETE_AFTER_SECONDS");
+  await expect(
+    loadConfig({ ...base, HUSK_ARCHIVED_DELETE_AFTER_SECONDS: "0" }),
+  ).rejects.toThrow(ConfigError);
+});

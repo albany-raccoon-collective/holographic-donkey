@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TimestampSchema } from "./projects.ts";
 
 // The response of `GET /hosts/release` (#672, decision 1B and 2A of #70).
 // A host's auto-update reads it to learn the control plane's commit and its
@@ -43,3 +44,40 @@ export const HostReleaseSchema = z.object({
   registration: z.enum(["accepted", "refused-protocol", "none"]),
 });
 export type HostRelease = z.infer<typeof HostReleaseSchema>;
+
+/** The longest `lastResult` and `failed.reason` of a report, in characters. */
+export const AUTO_UPDATE_REPORT_TEXT_MAX = 1000;
+
+/**
+ * The body of `PUT /hosts/auto-update` on the husk listener (#701, option A
+ * of #691): the auto-update status that the timer of a second machine sends
+ * after each check. The fields are those of `AutoUpdateInfoSchema`, plus
+ * `deployedCommit`.
+ *
+ * - Auth: `Authorization: Bearer <host token>`, as for `GET /hosts/release`.
+ * - The shape is outside `PROTOCOL_VERSION`, as `HostReleaseSchema` is.
+ * - The object is strict, so the server refuses a key that it does not know.
+ *   A field that comes later needs a change of this schema and of the server
+ *   in one pull request.
+ */
+export const HostAutoUpdateReportSchema = z.strictObject({
+  on: z.boolean(),
+  lastCheck: TimestampSchema.nullable(),
+  lastResult: z.string().max(AUTO_UPDATE_REPORT_TEXT_MAX).nullable(),
+  /** The last failed auto-update, until a successful update or `on`. */
+  failed: z
+    .strictObject({
+      at: TimestampSchema.nullable(),
+      reason: z.string().max(AUTO_UPDATE_REPORT_TEXT_MAX),
+    })
+    .nullable(),
+  /**
+   * The commit that `hd-host` runs on the machine: a full lowercase 40-hex
+   * SHA, or null when the timer does not know it.
+   */
+  deployedCommit: z
+    .string()
+    .regex(/^[0-9a-f]{40}$/)
+    .nullable(),
+});
+export type HostAutoUpdateReport = z.infer<typeof HostAutoUpdateReportSchema>;

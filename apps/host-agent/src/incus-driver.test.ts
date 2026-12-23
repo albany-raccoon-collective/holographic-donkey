@@ -564,6 +564,73 @@ esac
   }
 });
 
+test("a spawn becomes no-capacity only when Incus refuses the copy for the project quota (#669)", async () => {
+  const name = vmName("husk-1");
+  const errors: [string, string | undefined][] = [
+    [
+      'Failed checking if instance creation allowed: Reached maximum aggregate value "300GiB" for "limits.disk" in project "p"',
+      "no-capacity",
+    ],
+    ["Failed creating instance from snapshot: disk I/O error", undefined],
+  ];
+  for (const [message, code] of errors) {
+    const path = join(dir, "incus-spawn-quota");
+    writeFileSync(
+      path,
+      `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/instances/tpl-project-1"*) echo '{"name":"tpl-project-1","config":{}}' ;;
+  *" copy "*) echo 'Error: ${message}' >&2; exit 1 ;;
+  *" delete "*) echo 'Error: Failed checking instance exists "local:${name}": Instance not found' >&2; exit 1 ;;
+esac
+`,
+    );
+    chmodSync(path, 0o755);
+    writeFileSync(log, "");
+    const driver = new IncusDriver({ project: "p", incus: path });
+    const error = await driver
+      .spawn("husk-1", "tpl-project-1", size)
+      .catch((e) => e);
+    expect(error.message).toContain(message);
+    const calls = readFileSync(log, "utf8");
+    if (code) {
+      expect(error).toBeInstanceOf(JobFailure);
+      expect(error.code).toBe(code);
+      // A partial copy is deleted, and a missing one is no error.
+      expect(calls).toContain(`delete -f -- ${name}`);
+    } else {
+      expect(error).not.toBeInstanceOf(JobFailure);
+      expect(calls.includes(" delete ")).toBe(false);
+    }
+    // The VM was not started.
+    expect(calls.includes(" start ")).toBe(false);
+  }
+});
+
+test("a spawn refused for the quota fails with the delete error if a partial copy stays", async () => {
+  const path = join(dir, "incus-spawn-partial");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/instances/tpl-project-1"*) echo '{"name":"tpl-project-1","config":{}}' ;;
+  *" copy "*) echo 'Error: Reached maximum aggregate value "300GiB" for "limits.disk" in project "p"' >&2; exit 1 ;;
+  *" delete "*) echo 'Error: device busy' >&2; exit 1 ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  const driver = new IncusDriver({ project: "p", incus: path });
+  const error = await driver
+    .spawn("husk-1", "tpl-project-1", size)
+    .catch((e) => e);
+  // The partial copy still holds quota, so this is not a wait for room.
+  expect(error).not.toBeInstanceOf(JobFailure);
+  expect(error.message).toContain("device busy");
+});
+
 /**
  * A stub incus for a husk whose guest has no DNS for its first `blind` tries.
  * It logs every call, and a `getent` exec fails until it has run `blind` times.

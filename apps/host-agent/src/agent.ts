@@ -743,8 +743,12 @@ export class HostAgent {
     this.checkAwakeRoom();
     this.setState(huskId, "creating");
     let restored = false;
+    let refused = false;
     try {
-      await this.driver.spawn(huskId, job.template, job.size);
+      await this.driver.spawn(huskId, job.template, job.size).catch((error) => {
+        refused = error instanceof JobFailure && error.code === "no-capacity";
+        throw error;
+      });
       await installHuskFiles(this.driver, huskId);
       // The clone token is thrown away after the clone and the restore;
       // later git commands get their own tokens through the credential helper.
@@ -783,6 +787,17 @@ export class HostAgent {
       await this.writeEnv(huskId, await this.huskEnv(huskId));
       this.startRelay(huskId);
     } catch (error) {
+      if (refused) {
+        // Incus refused the copy for the project quota, and the driver
+        // removed a partial copy (#669). The husk was never made, so do not
+        // report it failed: the control plane deletes the husk while it is
+        // creating, evicts, and waits for room. Send a fresh capacity report
+        // all the same, so its view of free disk is right.
+        this.husks.delete(huskId);
+        this.roomChanged(false);
+        void this.sendCapacity(true);
+        throw error;
+      }
       this.setState(huskId, "failed", `spawn failed: ${errorMessage(error)}`);
       this.roomChanged(false);
       throw error;

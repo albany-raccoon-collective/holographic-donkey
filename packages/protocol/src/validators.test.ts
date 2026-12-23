@@ -58,6 +58,7 @@ import {
   GithubTokenRequestSchema,
   GithubTokenResponseSchema,
   generateTurnToken,
+  IdSchema,
   ProjectSchema,
   TurnTokenClaimsSchema,
   TurnTokenResponseSchema,
@@ -699,6 +700,48 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     { type: "token.request", requestId: "r1", request: { kind: "turn" } },
   ],
   [
+    "token.request (turn) naming its turn (#616)",
+    TokenRequestSchema,
+    {
+      type: "token.request",
+      requestId: "r1",
+      huskId: "husk-1",
+      request: { kind: "turn", turnId: "turn-1" },
+    },
+    {
+      type: "token.request",
+      requestId: "r1",
+      huskId: "husk-1",
+      request: { kind: "turn", turnId: "" },
+    },
+  ],
+  [
+    "token.request (github) naming its turn (#616)",
+    TokenRequestSchema,
+    {
+      type: "token.request",
+      requestId: "r2",
+      huskId: "husk-1",
+      request: {
+        kind: "github",
+        repo: "ceceradio/holographic-donkey",
+        permission: "write",
+        turnId: "turn-1",
+      },
+    },
+    {
+      type: "token.request",
+      requestId: "r2",
+      huskId: "husk-1",
+      request: {
+        kind: "github",
+        repo: "ceceradio/holographic-donkey",
+        permission: "write",
+        turnId: "t".repeat(129),
+      },
+    },
+  ],
+  [
     "token.request (github)",
     TokenRequestSchema,
     {
@@ -891,6 +934,27 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
     RelayTokenRequestSchema,
     { kind: "turn" },
     { kind: "turn", huskId: "husk-2" },
+  ],
+  [
+    "relay POST /token body (turn), which names no turn (#616)",
+    RelayTokenRequestSchema,
+    { kind: "turn" },
+    { kind: "turn", turnId: "turn-1" },
+  ],
+  [
+    "relay POST /token body (github), which names no turn (#616)",
+    RelayTokenRequestSchema,
+    {
+      kind: "github",
+      repo: "ceceradio/holographic-donkey",
+      permission: "read",
+    },
+    {
+      kind: "github",
+      repo: "ceceradio/holographic-donkey",
+      permission: "read",
+      turnId: "turn-1",
+    },
   ],
   [
     "relay POST /token body (github)",
@@ -1443,6 +1507,32 @@ test("the relay status follows the token response", () => {
   expect(error("unavailable")).toBe(503);
 });
 
+test("an Id refuses each control character, and takes the IDs in use (#659)", () => {
+  for (const id of [
+    "turn-1",
+    "thread_01J5ABC",
+    "0195f3c2-7b1e-7c3a-9e5d-2f4a6b8c0d1e",
+    "build-job-42",
+    "a b",
+    "t\u00e9",
+    "x".repeat(128),
+  ]) {
+    expect(IdSchema.safeParse(id).success).toBe(true);
+  }
+  const controls = [
+    ...Array.from({ length: 0x20 }, (_, c) => String.fromCharCode(c)),
+    "\u007f",
+  ];
+  for (const c of controls) {
+    for (const id of [c, `turn${c}`, `${c}turn`, `tu${c}rn`]) {
+      expect(IdSchema.safeParse(id).success).toBe(false);
+    }
+  }
+  expect(IdSchema.safeParse("turn-1\r\nx-evil: 1").success).toBe(false);
+  expect(IdSchema.safeParse("").success).toBe(false);
+  expect(IdSchema.safeParse("x".repeat(129)).success).toBe(false);
+});
+
 test("turn tokens are random and opaque", () => {
   const tokens = new Set(Array.from({ length: 100 }, generateTurnToken));
   expect(tokens.size).toBe(100);
@@ -1629,5 +1719,38 @@ test("withAcceptedFields keeps only the optional fields the runner accepts", () 
     TurnStartSchema.omit({ effort: true })
       .strict()
       .safeParse(withAcceptedFields(start, [])).success,
+  ).toBe(true);
+});
+
+test("turnIdEnv is an optional turn.start field, and withAcceptedFields drops it for a runner that does not accept it (#616)", () => {
+  expect(TURN_START_OPTIONAL_FIELDS).toContain("turnIdEnv");
+  const start: TurnStart = {
+    type: "turn.start",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    senderUserId: "user-alice",
+    text: "Fix the login bug",
+    resumeSessionId: null,
+    model: null,
+    effort: "high",
+    ghToken: null,
+    turnIdEnv: true,
+  };
+  expect(TurnStartSchema.safeParse(start).success).toBe(true);
+  expect(
+    TurnStartSchema.safeParse({ ...start, turnIdEnv: false }).success,
+  ).toBe(false);
+  const { turnIdEnv: _, ...withoutTurnIdEnv } = start;
+  expect(TurnStartSchema.safeParse(withoutTurnIdEnv).success).toBe(true);
+  // A runner of #336 that accepts only effort, as the runner of today does.
+  const forOlder = withAcceptedFields(start, ["effort"]);
+  expect(forOlder).toEqual(withoutTurnIdEnv);
+  expect("turnIdEnv" in forOlder).toBe(false);
+  expect(withAcceptedFields(start, ["effort", "turnIdEnv"])).toEqual(start);
+  expect(withAcceptedFields(start, ["turnIdEnv"]).turnIdEnv).toBe(true);
+  // An older runner parses what is left.
+  expect(
+    TurnStartSchema.omit({ turnIdEnv: true }).strict().safeParse(forOlder)
+      .success,
   ).toBe(true);
 });

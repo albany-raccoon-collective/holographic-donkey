@@ -304,6 +304,7 @@ export async function startServer(
     jobTimeoutMs?: number;
     turnStartTimeoutMs?: number;
     runnerAcceptsTimeoutMs?: number;
+    worktreeExecWaitMs?: number;
     webDistDir?: string;
     autoUpdateStatusFile?: string;
     lifecycle?: Partial<LifecycleSettings>;
@@ -364,6 +365,7 @@ export async function startServer(
     jobTimeoutMs: options.jobTimeoutMs,
     turnStartTimeoutMs: options.turnStartTimeoutMs,
     runnerAcceptsTimeoutMs: options.runnerAcceptsTimeoutMs,
+    worktreeExecWaitMs: options.worktreeExecWaitMs,
     mcpTools: options.mcpTools,
     anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
   });

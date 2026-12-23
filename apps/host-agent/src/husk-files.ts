@@ -27,6 +27,8 @@ import { type HuskDriver, outputError } from "./driver.ts";
 export const HUSK_FILES_DIR = "/opt/holographic-donkey";
 /** Where the project's repo is cloned. The agent runner works there. */
 export const REPO_DIR = "/workspace/repo";
+/** Where a subthread makes its git worktree, as `<WORKTREES_DIR>/<thread id>`. */
+export const WORKTREES_DIR = "/workspace/worktrees";
 
 export const HUSK_FILES = {
   relayBridge: `${HUSK_FILES_DIR}/relay-bridge.mjs`,
@@ -98,16 +100,75 @@ done
 echo "$unit did not start within $1 s" >&2
 exit 1`;
 
+// Makes /workspace root's, mode 0755, and checks that the repo and the
+// worktrees directory in it are real directories (#653). systemd follows a
+// symlink in ReadWritePaths=, so if husk could replace /workspace/repo or
+// /workspace/worktrees with a link, the agent runner, which can become uid 0,
+// could write the link's target. Only the owner of /workspace can replace
+// them. The script makes /workspace root's before it checks the two paths,
+// so husk cannot swap a path after its check. It creates a missing worktrees
+// directory as husk's: a base VM older than #649 has none. A symlink or a
+// file at one of the paths fails the step, because only hostile or broken
+// code in the husk puts one there. The arguments are /workspace, the repo,
+// and the worktrees directory.
+export const WORKSPACE_SCRIPT = `set -eu
+ws=$1 repo=$2 worktrees=$3
+real_dir() {
+  if [ -L "$1" ]; then echo "$1 is a symlink" >&2; exit 1; fi
+  if [ ! -d "$1" ]; then echo "$1 is not a directory" >&2; exit 1; fi
+}
+real_dir "$ws"
+chown root:root -- "$ws"
+chmod 755 -- "$ws"
+real_dir "$repo"
+if [ ! -L "$worktrees" ] && [ ! -e "$worktrees" ]; then
+  mkdir -m 755 -- "$worktrees"
+  chown husk:husk -- "$worktrees"
+fi
+real_dir "$worktrees"`;
+
+/** The parent of REPO_DIR and WORKTREES_DIR. It belongs to root (#653). */
+export const WORKSPACE_DIR = "/workspace";
+
 /**
- * Installs the husk scripts and the managed CLAUDE.md, makes git use the
- * credential helper for github.com, and starts husk's systemd user manager
- * for hd-services. Spawn does this, not build-base.sh, so a template from an
- * older base VM gets them too.
+ * Makes `WORKSPACE_DIR` root's and checks REPO_DIR and WORKTREES_DIR with
+ * WORKSPACE_SCRIPT, as root. It fails if one of them is a symlink or not a
+ * directory.
+ */
+export async function secureWorkspace(
+  driver: HuskDriver,
+  huskId: string,
+): Promise<void> {
+  const output = await driver.exec(
+    huskId,
+    [
+      "bash",
+      "-c",
+      WORKSPACE_SCRIPT,
+      "bash",
+      WORKSPACE_DIR,
+      REPO_DIR,
+      WORKTREES_DIR,
+    ],
+    { user: "root", timeoutMs: 30_000 },
+  );
+  if (output.exitCode !== 0) {
+    throw new Error(`securing ${WORKSPACE_DIR} failed: ${outputError(output)}`);
+  }
+}
+
+/**
+ * Secures `/workspace` (secureWorkspace), installs the husk scripts and the
+ * managed CLAUDE.md, makes git use the credential helper for github.com, and
+ * starts husk's systemd user manager for hd-services. Spawn does this, not
+ * build-base.sh, so a template from an older base VM gets them too. Spawn
+ * and the template build run it before the clone and the restore.
  */
 export async function installHuskFiles(
   driver: HuskDriver,
   huskId: string,
 ): Promise<void> {
+  await secureWorkspace(driver, huskId);
   for (const [path, text, mode] of INSTALLED_FILES) {
     await run(
       driver,
@@ -200,6 +261,35 @@ export async function cloneRepo(
   );
   if (output.exitCode !== 0) {
     throw new Error(`cloning ${project.repo} failed: ${outputError(output)}`);
+  }
+}
+
+/**
+ * Sets the husk user's global git `user.name` and `user.email` from the
+ * GitHub login that the husk pushes as. The email is the login's GitHub
+ * noreply address, so no real address goes into a husk. The values are
+ * arguments to git, not shell text.
+ */
+export async function setGitIdentity(
+  driver: HuskDriver,
+  huskId: string,
+  login: string,
+): Promise<void> {
+  const email = `${login}@users.noreply.github.com`;
+  for (const [key, value] of [
+    ["user.name", login],
+    ["user.email", email],
+  ] as const) {
+    const output = await driver.exec(
+      huskId,
+      ["git", "config", "--global", key, value],
+      { user: "husk", timeoutMs: 30_000 },
+    );
+    if (output.exitCode !== 0) {
+      throw new Error(
+        `setting git ${key} to the GitHub identity failed: ${outputError(output)}`,
+      );
+    }
   }
 }
 

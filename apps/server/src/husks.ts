@@ -14,9 +14,10 @@ import type { Logger } from "./log.ts";
 // thread stream, the terminal, or a portal). The sweeper pauses, stops, and
 // deletes idle husks on timers, and eviction stops or deletes idle husks
 // when a spawn or a wake needs room, or pauses one when the host has its
-// planned number of awake husks (#408). Neither touches a husk whose thread has
-// a queued or running turn. Each action runs under the thread's lock, so it
-// never runs at the same time as the thread's turn pump.
+// planned number of awake husks (#408). Neither touches a husk with a queued
+// or running turn on any of its threads: the owner and its subthreads (#613).
+// Each action runs under the owner's lock, so it never runs at the same time
+// as the husk's turn pump.
 
 export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 /** An eviction that got no `capacity` report in this time stops blocking the next one. */
@@ -70,16 +71,48 @@ const ms = (value: unknown) => new Date(value as string).getTime();
 export const lastUsed = (husk: Row) =>
   Math.max(ms(husk.last_work_at), ms(husk.last_interaction_at));
 
-/** A husk with no queued or running turn on its thread. */
-const IDLE = `NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = h.thread_id AND q.status IN ('queued', 'running'))`;
+/**
+ * The SQL expression for the husk owner of a `threads` row (#613): the
+ * row's own ID, or the `husk_thread_id` of a subthread. `alias` is the
+ * alias of the `threads` table in the query, if it has one. This is the
+ * one place that writes the rule.
+ */
+export const huskOwnerOf = (alias?: string) => {
+  const p = alias ? `${alias}.` : "";
+  return `coalesce(${p}husk_thread_id, ${p}id)`;
+};
 
 /**
- * SQL that selects the ID of the thread's current husk: its newest husk that
- * is not deleted or failed. `threadParam` is the query parameter that holds
- * the thread ID, such as `$1`.
+ * SQL that selects the thread that owns the husk of a thread (#613): the
+ * thread itself, or the `husk_thread_id` of a subthread. `threadParam` is the
+ * query parameter or column that holds the thread ID, such as `$1`.
+ */
+export const huskOwnerId = (threadParam: string) =>
+  `SELECT ${huskOwnerOf("o")} FROM threads o WHERE o.id = ${threadParam}`;
+
+/** The IDs of the subthreads of a husk owner that are not deleted (#613). */
+export async function subthreadIds(db: Db, ownerId: string): Promise<string[]> {
+  const rows = await db.query<{ id: string }>(
+    "SELECT id FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL",
+    [ownerId],
+  );
+  return rows.map((row) => row.id);
+}
+
+/**
+ * A husk with no queued or running turn on any of its threads: the owner,
+ * `h.thread_id`, and its subthreads (#613).
+ */
+const IDLE = `NOT EXISTS (SELECT 1 FROM turns q JOIN threads qt ON qt.id = q.thread_id
+  WHERE ${huskOwnerOf("qt")} = h.thread_id AND q.status IN ('queued', 'running'))`;
+
+/**
+ * SQL that selects the ID of the thread's current husk: the newest husk of
+ * the husk's owner (#613) that is not deleted or failed. `threadParam` is the
+ * query parameter or column that holds the thread ID, such as `$1`.
  */
 export const currentHuskId = (threadParam: string) =>
-  `SELECT id FROM husks WHERE thread_id = ${threadParam} AND state NOT IN ('deleted', 'failed') ORDER BY created_at DESC LIMIT 1`;
+  `SELECT id FROM husks WHERE thread_id = (${huskOwnerId(threadParam)}) AND state NOT IN ('deleted', 'failed') ORDER BY created_at DESC LIMIT 1`;
 
 /** The lifecycle action for a husk in each state, if the husk is idle. */
 const NEXT_ACTION: Record<string, LifecycleAction> = {
@@ -183,7 +216,7 @@ export class Husks {
     return this.deps.lock(threadId, async () => {
       const husk = await one(
         this.deps.db,
-        `SELECT h.* FROM husks h JOIN threads t ON t.id = h.thread_id
+        `SELECT h.* FROM husks h JOIN threads t ON t.id = $1
          WHERE h.id = (${currentHuskId("$1")}) AND t.deleted_at IS NULL`,
         [threadId],
       );
@@ -193,7 +226,11 @@ export class Husks {
         hostId: husk.host_id as string,
       };
       if (husk.state === "paused" || husk.state === "stopped") {
-        const outcome = await this.wake(target.huskId, target.hostId, threadId);
+        const outcome = await this.wake(
+          target.huskId,
+          target.hostId,
+          husk.thread_id as string,
+        );
         if (outcome !== "running") return { wake: outcome };
       } else if (husk.state !== "running") {
         return undefined;
@@ -286,6 +323,7 @@ export class Husks {
     }
     if (hosts.length === 0) return;
     // An open thread stream keeps a running husk awake, as in the sweep.
+    const watched = awake ? await this.watchedHusks() : [];
     const husk = await one(
       this.deps.db,
       `SELECT h.* FROM husks h
@@ -300,7 +338,7 @@ export class Husks {
         this.evictionCutoff(),
         forThreadId,
         awake ? ["running"] : ["paused", "stopped"],
-        awake ? this.deps.events.watched() : [],
+        watched,
       ],
     );
     if (!husk) return;
@@ -319,12 +357,10 @@ export class Husks {
         done = await this.act(
           husk.id as string,
           husk.thread_id as string,
-          (current) =>
+          (current, watchedNow) =>
             (awake
               ? current.state === "running" &&
-                !this.deps.events
-                  .watched()
-                  .includes(current.thread_id as string)
+                !watchedNow.includes(current.thread_id as string)
               : current.state !== "running") &&
             ms(current.last_interaction_at) <= this.evictionCutoff().getTime()
               ? NEXT_ACTION[current.state as string]
@@ -349,7 +385,7 @@ export class Husks {
    * before the pause. It does not wake a paused one.
    */
   async sweep(): Promise<void> {
-    const watched = this.deps.events.watched();
+    const watched = await this.watchedHusks();
     if (watched.length > 0) {
       await this.deps.db.query(
         `UPDATE husks SET last_interaction_at = $2
@@ -364,12 +400,13 @@ export class Husks {
     );
     const due = husks.filter(
       (husk) =>
-        this.due(husk) && this.deps.hub.isConnected(husk.host_id as string),
+        this.due(husk, watched) &&
+        this.deps.hub.isConnected(husk.host_id as string),
     );
     await Promise.all(
       due.map((husk) =>
-        this.act(husk.id as string, husk.thread_id as string, (current) =>
-          this.due(current),
+        this.act(husk.id as string, husk.thread_id as string, (current, w) =>
+          this.due(current, w),
         ).catch((error) =>
           this.deps.log.error("husk sweep failed", { huskId: husk.id, error }),
         ),
@@ -399,8 +436,8 @@ export class Husks {
 
   /**
    * Pauses the thread's running husk now, as an archive does (#460), with
-   * the sweeper's checks: never while a turn is queued or running. Returns
-   * true if the host paused it.
+   * the sweeper's checks: never while a turn of any of the husk's threads is
+   * queued or running. Returns true if the host paused it.
    */
   async pause(threadId: string): Promise<boolean> {
     const husk = await one(
@@ -421,8 +458,26 @@ export class Husks {
     clearInterval(this.timer);
   }
 
-  /** The sweeper's action for a husk whose timer ran out, if any. */
-  private due(husk: Row): LifecycleAction | undefined {
+  /**
+   * The owner threads of the husks that an open thread stream keeps awake:
+   * a stream of the owner or of one of its subthreads (#613).
+   */
+  private async watchedHusks(): Promise<string[]> {
+    const watched = this.deps.events.watched();
+    if (watched.length === 0) return [];
+    const rows = await this.deps.db.query<{ owner: string }>(
+      `SELECT DISTINCT ${huskOwnerOf()} AS owner FROM threads
+       WHERE id = ANY($1::text[])`,
+      [watched],
+    );
+    return rows.map((row) => row.owner);
+  }
+
+  /**
+   * The sweeper's action for a husk whose timer ran out, if any. `watched`
+   * is the owners of the husks that an open stream keeps awake.
+   */
+  private due(husk: Row, watched: string[]): LifecycleAction | undefined {
     const s = this.deps.settings;
     const now = this.deps.now().getTime();
     const action = NEXT_ACTION[husk.state as string];
@@ -431,8 +486,7 @@ export class Husks {
       // An open stream keeps the husk running, whatever its interaction
       // time says. A stream-open touch can commit after the sweep's
       // refresh and move that time back (#326).
-      if (this.deps.events.watched().includes(husk.thread_id as string))
-        return undefined;
+      if (watched.includes(husk.thread_id as string)) return undefined;
       return now - ms(husk.last_work_at) >= s.pauseAfterWorkMs &&
         now - ms(husk.last_interaction_at) >= s.pauseAfterInteractionMs
         ? action
@@ -457,7 +511,7 @@ export class Husks {
   private act(
     huskId: string,
     threadId: string,
-    choose: (husk: Row) => LifecycleAction | undefined,
+    choose: (husk: Row, watched: string[]) => LifecycleAction | undefined,
   ): Promise<boolean> {
     return this.deps.lock(threadId, async () => {
       const husk = await one(
@@ -465,7 +519,7 @@ export class Husks {
         `SELECT h.* FROM husks h WHERE h.id = $1 AND h.host_id IS NOT NULL AND ${IDLE}`,
         [huskId],
       );
-      const action = husk && choose(husk);
+      const action = husk && choose(husk, await this.watchedHusks());
       if (!husk || !action) return false;
       const hostId = husk.host_id as string;
       // A lifecycle delete keeps the backup for the thread's next husk.

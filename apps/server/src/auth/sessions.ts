@@ -1,3 +1,4 @@
+import type { SessionStage, User } from "@holographic-donkey/protocol";
 import { randomToken, sha256 } from "../crypto.ts";
 import { type Db, one } from "../db.ts";
 
@@ -5,20 +6,14 @@ import { type Db, one } from "../db.ts";
 // `__Host-hd_session` cookie; Postgres holds only its SHA-256 hash. A
 // session's stage says how far login got (see API.md).
 
-export type Stage = "second-factor" | "enroll" | "active";
+export type Stage = SessionStage;
+export type { User };
 
 export const SESSION_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
 export const SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000;
 export const REAUTH_MS = 10 * 60 * 1000;
 /** last_used_at is written at most this often. */
 const TOUCH_MS = 60 * 1000;
-
-export interface User {
-  id: string;
-  username: string;
-  displayName: string;
-  isAdmin: boolean;
-}
 
 export interface Session {
   /** The public handle, not the secret session ID. */

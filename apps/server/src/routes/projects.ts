@@ -1,9 +1,14 @@
 import {
-  GithubIdentityKindSchema,
-  HuskSizeSchema,
-  RepoSchema,
+  type BranchRules,
+  type BranchRulesResponse,
+  CreateProjectRequestSchema,
+  type CreateProjectResponse,
+  type HuskSize,
+  type ProjectListResponse,
+  type ProjectResponse,
+  type ProjectView,
+  UpdateProjectRequestSchema,
 } from "@holographic-donkey/protocol";
-import { z } from "zod";
 import { one, type Row } from "../db.ts";
 import type {
   BranchProtection,
@@ -30,27 +35,29 @@ const DEFAULT_SIZE = { cpus: 2, memoryMiB: 4096, diskGiB: 20 };
  * leaves room for Claude Code.
  */
 const NESTED_SIZE = { cpus: 4, memoryMiB: 8192, diskGiB: 30 };
-const BRANCH = z.string().min(1).max(255);
 
-export const toProject = (row: Row) => ({
+export const toProject = (row: Row): Omit<ProjectView, "template"> => ({
   id: row.id as string,
   repo: row.repo as string,
   baseBranch: row.base_branch as string,
-  huskSize: row.husk_size,
-  githubIdentity: row.github_identity as "creator" | "bot",
+  huskSize: row.husk_size as HuskSize,
+  githubIdentity: row.github_identity as ProjectView["githubIdentity"],
   nestedIncus: row.nested_incus as boolean,
   ownerUserId: row.owner_user_id as string,
   createdAt: new Date(row.created_at as string).toISOString(),
 });
 
 /** The API's `Project`, with its template. */
-const projectView = async (s: Services, row: Row) => ({
+const projectView = async (s: Services, row: Row): Promise<ProjectView> => ({
   ...toProject(row),
   template: await templateView(s.db, row.id as string),
 });
 
 /** The user's projects, oldest first: `GET /api/projects` and the MCP tool `list_projects`. */
-export async function listProjects(s: Services, userId: string) {
+export async function listProjects(
+  s: Services,
+  userId: string,
+): Promise<ProjectView[]> {
   const rows = await s.db.query(
     "SELECT * FROM projects WHERE owner_user_id = $1 AND deleted_at IS NULL ORDER BY created_at",
     [userId],
@@ -108,7 +115,7 @@ function guard(
  * false if it could read only the rulesets. `unknown` means it could not
  * read the rulesets. Neither means unprotected.
  */
-async function branchRules(s: Services, row: Row) {
+async function branchRules(s: Services, row: Row): Promise<BranchRules> {
   try {
     if (!s.github) throw new Error("No GitHub App is configured.");
     const p = await s.github.branchProtection(
@@ -163,23 +170,16 @@ export function projectRoutes(s: Services): Route[] {
       pattern: "/api/projects",
       access: ["active"],
       handler: async (ctx) =>
-        json({ projects: await listProjects(s, user(ctx).id) }),
+        json({
+          projects: await listProjects(s, user(ctx).id),
+        } satisfies ProjectListResponse),
     },
     {
       method: "POST",
       pattern: "/api/projects",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            repo: RepoSchema,
-            baseBranch: BRANCH.optional(),
-            huskSize: HuskSizeSchema.optional(),
-            githubIdentity: GithubIdentityKindSchema.optional(),
-            nestedIncus: z.boolean().optional(),
-          }),
-        );
+        const input = await body(ctx, CreateProjectRequestSchema);
         const found = await reachable(s, user(ctx).id, input.repo);
         const nested = input.nestedIncus ?? false;
         const row = await one(
@@ -206,7 +206,7 @@ export function projectRoutes(s: Services): Route[] {
           {
             project: await projectView(s, row as Row),
             branchRules: await branchRules(s, row as Row),
-          },
+          } satisfies CreateProjectResponse,
           201,
         );
       },
@@ -221,7 +221,7 @@ export function projectRoutes(s: Services): Route[] {
             s,
             await ownedProject(s, user(ctx).id, ctx.params.id as string),
           ),
-        }),
+        } satisfies ProjectResponse),
     },
     {
       method: "GET",
@@ -233,23 +233,14 @@ export function projectRoutes(s: Services): Route[] {
             s,
             await ownedProject(s, user(ctx).id, ctx.params.id as string),
           ),
-        }),
+        } satisfies BranchRulesResponse),
     },
     {
       method: "PATCH",
       pattern: "/api/projects/:id",
       access: ["active"],
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            repo: RepoSchema.optional(),
-            baseBranch: BRANCH.optional(),
-            huskSize: HuskSizeSchema.optional(),
-            githubIdentity: GithubIdentityKindSchema.optional(),
-            nestedIncus: z.boolean().optional(),
-          }),
-        );
+        const input = await body(ctx, UpdateProjectRequestSchema);
         const row = await ownedProject(
           s,
           user(ctx).id,
@@ -319,7 +310,9 @@ export function projectRoutes(s: Services): Route[] {
         ) {
           await s.templates.rebuild(row.id as string);
         }
-        return json({ project: await projectView(s, updated as Row) });
+        return json({
+          project: await projectView(s, updated as Row),
+        } satisfies ProjectResponse);
       },
     },
     {
@@ -333,7 +326,10 @@ export function projectRoutes(s: Services): Route[] {
           ctx.params.id as string,
         );
         await s.templates.rebuild(row.id as string);
-        return json({ project: await projectView(s, row) }, 202);
+        return json(
+          { project: await projectView(s, row) } satisfies ProjectResponse,
+          202,
+        );
       },
     },
     {

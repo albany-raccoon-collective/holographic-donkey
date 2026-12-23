@@ -1,10 +1,13 @@
 import { type FormEvent, useState } from "react";
 import {
+  type AddPortalRequest,
   api,
   MAX_PORT,
   MAX_PORTALS,
   MIN_PORT,
   type Portal,
+  type PortalListResponse,
+  type PortalResponse,
   type ServicesView,
   type User,
 } from "../api.ts";
@@ -39,14 +42,21 @@ export function PortalsPanel({
   members,
   me,
   services,
+  ownerTitle,
 }: {
   threadId: string;
+  /** The members of `threadId`, for the "added by" names. */
   members: User[];
   me: User;
   services: ServicesView | null;
+  /**
+   * Set when a subthread shows the portals of the thread that owns its husk
+   * (#615): the owner's title. Then `threadId` and `members` are the owner's.
+   */
+  ownerTitle?: string;
 }) {
   const base = `/api/threads/${encodeURIComponent(threadId)}/portals`;
-  const loaded = useLoad(() => api.get<{ portals: Portal[] }>(base), [base]);
+  const loaded = useLoad(() => api.get<PortalListResponse>(base), [base]);
   const [port, setPort] = useState("");
   const action = useAction();
   const portals = loaded.data?.portals ?? [];
@@ -83,7 +93,10 @@ export function PortalsPanel({
   const add = (event: FormEvent) => {
     event.preventDefault();
     change(
-      () => api.post(base, { port: Number(port) }),
+      () =>
+        api.post<PortalResponse>(base, {
+          port: Number(port),
+        } satisfies AddPortalRequest),
       () => setPort(""),
     );
   };
@@ -101,7 +114,10 @@ export function PortalsPanel({
       <summary>Portals ({loaded.data ? portals.length : "…"})</summary>
       <p className="muted small">
         A portal opens a web server that runs in the husk, such as a dev server,
-        in a new tab. Only members of this thread can open it.
+        in a new tab.{" "}
+        {ownerTitle === undefined
+          ? "Only members of this thread can open it."
+          : `This subthread shares the husk of “${ownerTitle}”, so these are the portals of that thread. Only members of that thread can open them.`}
       </p>
       {loaded.data && portals.length === 0 && (
         <p className="muted">No portals yet. Add the port of a server.</p>

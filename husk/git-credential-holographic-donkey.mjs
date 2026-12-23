@@ -10,13 +10,16 @@
 // It asks for a `read` token, and for a `write` token only when a `git push`
 // started it. Git does not tell a helper which command runs, so the helper
 // looks at its parent processes. HD_GIT_PERMISSION forces `read` or `write`.
-// HD_RELAY_SOCKET overrides the relay socket.
+// HD_RELAY_SOCKET overrides the relay socket. When HD_TURN_ID is set, the
+// helper names that turn in the header x-hd-turn-id (#618). Without it, as in
+// the shared terminal, it names no turn.
 
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
 
 const socket =
   process.env.HD_RELAY_SOCKET ?? "/run/holographic-donkey/relay.sock";
+const turnId = process.env.HD_TURN_ID;
 const permission =
   process.env.HD_GIT_PERMISSION ?? (startedByPush() ? "write" : "read");
 
@@ -63,7 +66,11 @@ function askRelay(body) {
         socketPath: socket,
         path: "/token",
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          // RELAY_TURN_ID_HEADER in packages/protocol/src/husk.ts.
+          ...(turnId ? { "x-hd-turn-id": turnId } : {}),
+        },
       },
       (res) => {
         const chunks = [];

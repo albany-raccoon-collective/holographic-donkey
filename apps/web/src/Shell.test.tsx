@@ -40,6 +40,8 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     archivedAt: null,
     parentThreadId: null,
     depth: 0,
+    kind: "thread",
+    huskThreadId: null,
     restoreFailed: null,
     notices: [],
     createdAt: "2026-12-10T00:00:00Z",
@@ -146,6 +148,28 @@ describe("sidebar", () => {
     expect(b?.textContent).toBe("Title bowner/repo· Husk paused");
     expect(a?.getAttribute("aria-current")).toBeNull();
     expect(b?.getAttribute("aria-current")).toBe("page");
+  });
+
+  test("marks a child subthread with Subthread, and a child thread has no mark (#615)", async () => {
+    const page = await open([
+      thread("owner"),
+      thread("child", { parentThreadId: "owner", depth: 1 }),
+      thread("sub", {
+        parentThreadId: "owner",
+        depth: 1,
+        kind: "subthread",
+        huskThreadId: "owner",
+      }),
+    ]);
+    const [owner, child, sub] = page.querySelectorAll(".sidebar-thread");
+    expect(owner?.textContent).toBe("Title ownerowner/repo· No husk yet");
+    expect(child?.textContent).toBe("Title childowner/repo· No husk yet");
+    expect(child?.querySelector(".badge")).toBeNull();
+    // A text mark, so the two kinds differ also without color.
+    expect(sub?.textContent).toBe("Title subSubthreadowner/repo· No husk yet");
+    expect(sub?.querySelector(".badge.subthread")?.textContent).toBe(
+      "Subthread",
+    );
   });
 
   test("gives the full thread title as a tooltip, because a long title is cut with an ellipsis (#481)", async () => {

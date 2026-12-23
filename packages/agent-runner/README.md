@@ -38,7 +38,7 @@ For each new `turn.start`, the runner saves the turn ID to disk, starts `claude 
 The `--model` comes after `HD_CLAUDE_EXTRA_ARGS`, so the turn's model wins, and each turn of a resumed session can use a different model.
 The `--effort` also comes after `HD_CLAUDE_EXTRA_ARGS`, on every turn, because Claude Code does not keep the effort on `--resume` (#225).
 The runner removes `CLAUDE_CODE_EFFORT_LEVEL` from Claude Code's environment, because that variable wins over `--effort`.
-The runner answers each `runner.hello` with `runner.accepts` and `["effort"]`, the optional `turn.start` fields it uses (#336).
+The runner answers each `runner.hello` with `runner.accepts` and `["effort", "turnIdEnv"]`, the optional `turn.start` fields it uses (#336).
 It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as a sequenced `turn.event` (`seq` starting at 1), unchanged.
 The runner writes each `turn.event` to `<stateDir>/events/` (capped at 64 MiB per turn, keeping the newest events) before sending it, and deletes the turn's event files after `turn.ack`.
 The `system/init` event carries the session ID for the next turn's `--resume`.
@@ -57,6 +57,14 @@ A command that Claude Code starts in a window of the shared tmux session (socket
 The Terminal section of the managed `CLAUDE.md` (`husk/managed-claude.md`) tells Claude Code about this session, so the runner adds no system prompt.
 It tells Claude Code to give each command window a unique name, to read the output with `capture-pane -p -S -`, and to close the window with `kill-window` afterwards.
 It also allows long-running processes, such as dev servers, in this session (#214; this replaces #59).
+
+The runner sets `HD_THREAD_ID` to the turn's `threadId` in Claude Code's environment for each turn (#612), so an agent in a shared husk can make its worktree at `/workspace/worktrees/<thread-id>`.
+The runner makes no worktree itself.
+It replaces any `HD_THREAD_ID` in the runner's own environment, and the env file cannot set it, because `HD_*` names are reserved.
+
+The runner sets `HD_TURN_ID` to the turn's `turnId` in Claude Code's environment for each turn (#619), so `apiKeyHelper` can name its turn in the relay header `x-hd-turn-id` (#616).
+It sets it also when `turn.start` has no `turnIdEnv`, and it replaces any `HD_TURN_ID` in the runner's own environment.
+The runner lists `turnIdEnv` in `runner.accepts`, which tells the control plane that the husk can run two turns at the same time (#617).
 
 Claude Code never gets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`; it gets only the turn token from `apiKeyHelper`.
 

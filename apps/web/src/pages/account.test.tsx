@@ -403,3 +403,58 @@ describe("MCP tokens (#510)", () => {
     expect(row(page, "Old notes reader")).toBeDefined();
   });
 });
+
+describe("password length (#625)", () => {
+  const passwordInput = (page: Element, label: string) => {
+    const field = [...page.querySelectorAll("label.field")].find(
+      (l) => l.querySelector(".field-label")?.textContent === label,
+    );
+    const input = field?.querySelector("input");
+    if (!input) throw new Error(`no ${label} input`);
+    return input;
+  };
+  const change = async (next: string) => {
+    const page = await render(<AccountPage onLoggedOut={() => {}} />);
+    await settle();
+    const input = passwordInput(page, "New password");
+    // The browser counts UTF-16 units, so the input must not limit length.
+    expect(input.minLength).toBe(-1);
+    expect(input.maxLength).toBe(-1);
+    await step(() => typeInto(passwordInput(page, "Current password"), "old"));
+    await step(() => typeInto(input, next));
+    await step(() => typeInto(passwordInput(page, "New password again"), next));
+    await step(() => button(page, "Change password").click());
+    await settle();
+    return page;
+  };
+
+  test("a password of 11 emoji shows the length message and sends nothing", async () => {
+    const page = await change("😀".repeat(11));
+    expect(page.textContent).toContain("Use at least 12 characters.");
+    expect(net.sent("PUT /api/me/password")).toEqual([]);
+  });
+
+  test("a password of 128 emoji goes to the server", async () => {
+    net.answer("PUT /api/me/password", { status: 204 });
+    const page = await change("😀".repeat(128));
+    expect(net.sent("PUT /api/me/password")).toHaveLength(1);
+    expect(page.textContent).toContain("Password changed.");
+  });
+
+  test("the server's weak-password message shows as it is", async () => {
+    net.answer("PUT /api/me/password", {
+      status: 400,
+      body: {
+        error: {
+          code: "weak-password",
+          message: "This password is too common. Choose another one.",
+        },
+      },
+    });
+    const page = await change("password1234");
+    expect(page.textContent).toContain(
+      "This password is too common. Choose another one.",
+    );
+    expect(page.textContent).not.toContain("list of common passwords");
+  });
+});

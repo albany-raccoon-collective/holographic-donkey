@@ -4,13 +4,16 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -61,6 +64,9 @@ import {
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
+  WORKSPACE_DIR,
+  WORKSPACE_SCRIPT,
+  WORKTREES_DIR,
 } from "./husk-files.ts";
 import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
@@ -257,8 +263,8 @@ test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
     output: { kind: "spawn", huskId: "husk-1", restored: false },
   });
   // The clone used a token the control plane gave for this husk's repo.
-  const clone = driver.execs.find((e) => e.command.includes(REPO_DIR));
-  expect(clone?.command).toContain(project.repo);
+  const clone = driver.execs.find((e) => e.command.includes(project.repo));
+  expect(clone?.command).toContain(REPO_DIR);
   // It reaches the clone on stdin, never in the command's arguments.
   expect(clone?.options.stdin).toBe(
     `${btoa("x-access-token:ghs_for_husk-1")}\n`,
@@ -356,15 +362,19 @@ function localHusks() {
   git(seed, "push", "-q", origin, "main");
   const repo = (huskId: string) => join(root, huskId, "repo");
   const home = (huskId: string) => join(root, huskId, "home");
+  const worktrees = (huskId: string) => join(root, huskId, "worktrees");
   const map = (huskId: string, arg: string) =>
     arg === REPO_DIR
       ? repo(huskId)
-      : arg === "/home/husk"
-        ? home(huskId)
-        : arg === RESUME_LOG
-          ? join(home(huskId), "resume.log")
-          : arg;
+      : arg === WORKTREES_DIR
+        ? worktrees(huskId)
+        : arg === "/home/husk"
+          ? home(huskId)
+          : arg === RESUME_LOG
+            ? join(home(huskId), "resume.log")
+            : arg;
   const runs: { huskId: string; command: string[] }[] = [];
+  const hooks: { beforeRestore?: (huskId: string) => void } = {};
   // A git that plays a private repo: a fetch without the clone's auth
   // header fails. It logs each fetch's header and arguments.
   const bin = join(root, "bin");
@@ -406,6 +416,7 @@ exec '${Bun.which("git")}' "$@"
           origin,
           repo(huskId),
         );
+        hooks.beforeRestore?.(huskId);
       }
       if (!local) return { exitCode: 0, stdout: "", stderr: "" };
       runs.push({ huskId, command });
@@ -435,10 +446,12 @@ exec '${Bun.which("git")}' "$@"
     root,
     repo,
     home,
+    worktrees,
     git,
     driver,
     runs,
     fetches,
+    hooks,
     backupDir: join(root, "backups"),
   };
 }
@@ -695,6 +708,410 @@ test("a restore fetches a pushed branch that the template clone lacks, with the 
   expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
 });
 
+/**
+ * Leaves work in two worktrees of husk-1 under its worktrees directory:
+ * `aaaa` on branch `sub-a` with an unpushed commit, and `bbbb` detached on
+ * a commit that no branch has. Each has changes, a staged new file, and an
+ * untracked file.
+ */
+function makeWorktreeWork(host: ReturnType<typeof localHusks>) {
+  const repo = host.repo("husk-1");
+  const worktrees = host.worktrees("husk-1");
+  mkdirSync(worktrees, { recursive: true });
+  const a = join(worktrees, "aaaa");
+  const b = join(worktrees, "bbbb");
+  host.git(repo, "worktree", "add", "-q", "-b", "sub-a", a);
+  host.git(repo, "worktree", "add", "-q", "--detach", b);
+  for (const [path, name] of [
+    [a, "a"],
+    [b, "b"],
+  ] as const) {
+    writeFileSync(join(path, `${name}-commit.txt`), `${name} commit\n`);
+    host.git(path, "add", `${name}-commit.txt`);
+    host.git(path, "commit", "-qm", `${name} unpushed`);
+    writeFileSync(join(path, "README"), `base\n${name} changed\n`);
+    writeFileSync(join(path, `${name}-staged.txt`), `${name} staged\n`);
+    host.git(path, "add", `${name}-staged.txt`);
+    writeFileSync(join(path, `${name}-untracked.txt`), `${name} untracked\n`);
+  }
+  return { a, b, bHead: host.git(b, "rev-parse", "HEAD") };
+}
+
+/** The part names in the header of a backup file. */
+function backupPartNames(file: string): string[] {
+  const data = readFileSync(file);
+  const header = JSON.parse(data.subarray(0, data.indexOf(10)).toString());
+  return header.parts.map((part: { name: string }) => part.name);
+}
+
+test("a stop and a restore keep the commits, changes, and untracked files of the repo and of each worktree, and follow no symlink", async () => {
+  const host = await setupLocal();
+  const { cp, wire } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  const { a, bHead } = makeWorktreeWork(host);
+  // A symlink in a worktree is kept only as a link.
+  symlinkSync("/etc", join(a, "escape"));
+  // A worktree outside the worktrees directory is not backed up: not
+  // through a symlink to it there, and not for a plain directory there
+  // with its name.
+  const outside = join(host.root, "elsewhere", "eeee");
+  host.git(host.repo("husk-1"), "worktree", "add", "-q", "-b", "out", outside);
+  writeFileSync(join(outside, "outside-secret.txt"), "outside secret\n");
+  symlinkSync(outside, join(host.worktrees("husk-1"), "cccc"));
+  mkdirSync(join(host.worktrees("husk-1"), "eeee"));
+  // A worktree whose directory became a symlink is not backed up.
+  const swapped = join(host.worktrees("husk-1"), "dddd");
+  host.git(host.repo("husk-1"), "worktree", "add", "-q", "-b", "sw", swapped);
+  rmSync(swapped, { recursive: true, force: true });
+  symlinkSync(outside, swapped);
+
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).toEqual([
+    "git",
+    "changes",
+    "untracked",
+    "session",
+    "orb-backup",
+    "worktrees",
+    "worktree-changes",
+    "worktree-untracked",
+  ]);
+  expect(readFileSync(file).includes("outside secret")).toBe(false);
+
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  const repo = host.repo("husk-2");
+  expect(host.git(repo, "branch", "--show-current")).toBe("feature");
+  expect(host.git(repo, "log", "-1", "--format=%s")).toBe("unpushed");
+  expect(readFileSync(join(repo, "README"), "utf8")).toBe("base\nchanged\n");
+  expect(readFileSync(join(repo, "untracked.txt"), "utf8")).toBe("untracked\n");
+
+  const worktrees = host.worktrees("husk-2");
+  const a2 = join(worktrees, "aaaa");
+  const b2 = join(worktrees, "bbbb");
+  expect(host.git(a2, "branch", "--show-current")).toBe("sub-a");
+  expect(host.git(b2, "branch", "--show-current")).toBe("");
+  expect(host.git(b2, "rev-parse", "HEAD")).toBe(bHead);
+  for (const [path, name] of [
+    [a2, "a"],
+    [b2, "b"],
+  ] as const) {
+    expect(host.git(path, "log", "-1", "--format=%s")).toBe(`${name} unpushed`);
+    expect(readFileSync(join(path, "README"), "utf8")).toBe(
+      `base\n${name} changed\n`,
+    );
+    expect(readFileSync(join(path, `${name}-staged.txt`), "utf8")).toBe(
+      `${name} staged\n`,
+    );
+    expect(readFileSync(join(path, `${name}-untracked.txt`), "utf8")).toBe(
+      `${name} untracked\n`,
+    );
+  }
+  expect(readlinkSync(join(a2, "escape"))).toBe("/etc");
+  expect(existsSync(join(worktrees, "cccc"))).toBe(false);
+  expect(existsSync(join(worktrees, "dddd"))).toBe(false);
+  expect(existsSync(join(worktrees, "eeee"))).toBe(false);
+  // The worktrees are worktrees of the restored repo.
+  expect(host.git(repo, "worktree", "list", "--porcelain")).toContain(
+    `worktree ${a2}\n`,
+  );
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a backup over the limit drops the untracked files of the repo and of every worktree together, and keeps the worktree changes", async () => {
+  const host = await setupLocal({ backupLimitBytes: backupLimitBytes("1") });
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  const { a } = makeWorktreeWork(host);
+  // Each worktree is under the limit alone; with the repo it is over.
+  const half = () =>
+    Buffer.concat(
+      Array.from({ length: 9 }, () =>
+        crypto.getRandomValues(new Uint8Array(64 * 1024)),
+      ),
+    );
+  writeFileSync(join(host.repo("husk-1"), "big-untracked.bin"), half());
+  writeFileSync(join(a, "big-untracked.bin"), half());
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (!stopped.ok || stopped.output.kind !== "stop")
+    throw new Error("stop failed");
+  expect(stopped.output.backup?.dropped).toEqual(["untracked"]);
+  expect(stopped.output.backup?.bytes).toBeLessThanOrEqual(1024 * 1024);
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).toEqual([
+    "git",
+    "changes",
+    "session",
+    "orb-backup",
+    "worktrees",
+    "worktree-changes",
+  ]);
+
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  const a2 = join(host.worktrees("husk-2"), "aaaa");
+  expect(readFileSync(join(a2, "README"), "utf8")).toBe("base\na changed\n");
+  expect(existsSync(join(a2, "a-untracked.txt"))).toBe(false);
+  expect(existsSync(join(host.repo("husk-2"), "untracked.txt"))).toBe(false);
+});
+
+test("a backup from a husk with no worktrees has only the parts of an older host agent, and restores no worktree", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  // An empty worktrees directory is the same as none.
+  mkdirSync(host.worktrees("husk-1"));
+  await stopAndKeepBackup(cp, "husk-1");
+  expect(backupPartNames(backupFile(host.backupDir, "husk-1"))).toEqual([
+    "git",
+    "changes",
+    "untracked",
+    "session",
+    "orb-backup",
+  ]);
+  await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  const repo = host.repo("husk-2");
+  expect(host.git(repo, "log", "-1", "--format=%s")).toBe("unpushed");
+  expect(readFileSync(join(repo, "untracked.txt"), "utf8")).toBe("untracked\n");
+  expect(existsSync(host.worktrees("husk-2"))).toBe(false);
+  expect(host.git(repo, "worktree", "list", "--porcelain")).not.toContain(
+    "worktrees",
+  );
+});
+
+test("a backup file that an older host agent wrote restores", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const head = host.git(host.repo("husk-1"), "rev-parse", "HEAD");
+  // The form of husk/backup.mjs before worktrees: version 1, with the
+  // parts git, changes, untracked, session, and orb-backup only.
+  const changes = Buffer.from(
+    [
+      "diff --git a/README b/README",
+      "--- a/README",
+      "+++ b/README",
+      "@@ -1 +1,2 @@",
+      " base",
+      "+old agent",
+      "",
+    ].join("\n"),
+  );
+  const session = Buffer.concat([
+    Buffer.from(
+      `${JSON.stringify({ path: "s.jsonl", mode: 0o600, bytes: 4 })}\n`,
+    ),
+    Buffer.from("old\n"),
+  ]);
+  const header = `${JSON.stringify({
+    version: 1,
+    branch: "main",
+    head,
+    parts: [
+      { name: "changes", bytes: changes.length },
+      { name: "session", bytes: session.length },
+    ],
+  })}\n`;
+  mkdirSync(host.backupDir, { recursive: true });
+  writeFileSync(
+    backupFile(host.backupDir, "husk-1"),
+    Buffer.concat([Buffer.from(header), changes, session]),
+  );
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  expect(readFileSync(join(host.repo("husk-2"), "README"), "utf8")).toBe(
+    "base\nold agent\n",
+  );
+  expect(
+    readFileSync(
+      join(host.home("husk-2"), ".claude/projects/-workspace-repo/s.jsonl"),
+      "utf8",
+    ),
+  ).toBe("old\n");
+});
+
+test("a restore refuses a worktrees directory that is a symlink, and writes nothing through it", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWorktreeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  // The new husk's worktrees directory is a symlink. The clone step makes
+  // a new husk directory, so put the link in place from the clone's exec.
+  const target = join(host.root, "target");
+  mkdirSync(target);
+  host.hooks.beforeRestore = (huskId) =>
+    symlinkSync(target, host.worktrees(huskId));
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("is not a directory");
+  expect(readdirSync(target)).toEqual([]);
+});
+
+test("a restore refuses a worktree ID that is not one plain name, and makes no directory", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const head = host.git(host.repo("husk-1"), "rev-parse", "HEAD");
+  for (const [n, id] of ["../x", "a/b", ".x"].entries()) {
+    const worktrees = Buffer.from(JSON.stringify([{ id, branch: null, head }]));
+    const header = `${JSON.stringify({
+      version: 1,
+      branch: "main",
+      head,
+      parts: [{ name: "worktrees", bytes: worktrees.length }],
+    })}\n`;
+    const from = `old-${n}`;
+    mkdirSync(host.backupDir, { recursive: true });
+    writeFileSync(
+      backupFile(host.backupDir, from),
+      Buffer.concat([Buffer.from(header), worktrees]),
+    );
+    const huskId = `husk-${n + 2}`;
+    const result = await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId,
+      restoreFrom: from,
+    });
+    if (result.ok) throw new Error(`the spawn with ${id} did not fail`);
+    expect(result.error.code).toBe("restore-failed");
+    expect(result.error.message).toContain("bad worktree");
+    // The clone made only the repo and the home.
+    expect(readdirSync(join(host.root, huskId)).sort()).toEqual([
+      "home",
+      "repo",
+    ]);
+  }
+});
+
+test("a worktree's changes over the limit give worktree-changes -1 and fail the stop", async () => {
+  const limit = backupLimitBytes("1");
+  const host = await setupLocal({ backupLimitBytes: limit });
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const { a } = makeWorktreeWork(host);
+  writeFileSync(join(a, "big.bin"), "");
+  host.git(a, "add", "big.bin");
+  host.git(a, "commit", "-qm", "big");
+  // A tracked change over 1 MiB: its binary diff is larger still.
+  writeFileSync(
+    join(a, "big.bin"),
+    Buffer.concat(
+      Array.from({ length: 17 }, () =>
+        crypto.getRandomValues(new Uint8Array(64 * 1024)),
+      ),
+    ),
+  );
+  // As the host agent runs it.
+  const prepare = Bun.spawnSync([
+    "node",
+    "--input-type=module",
+    "-e",
+    readFileSync(join(HUSK_DIR, "backup.mjs"), "utf8"),
+    "--",
+    "prepare",
+    host.repo("husk-1"),
+    host.home("husk-1"),
+    String(limit),
+    host.worktrees("husk-1"),
+  ]);
+  const output = JSON.parse(prepare.stdout.toString());
+  rmSync(output.dir, { recursive: true, force: true });
+  expect(output.parts["worktree-changes"]).toBe(-1);
+
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (stopped.ok) throw new Error("the stop did not fail");
+  expect(stopped.error.message).toContain(
+    `the worktree-changes part of the backup is larger than ${limit} bytes`,
+  );
+  expect(existsSync(backupFile(host.backupDir, "husk-1"))).toBe(false);
+});
+
+test("a restore refuses a worktree path that exists, also a symlink to an empty directory", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWorktreeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  const target = join(host.root, "target");
+  mkdirSync(target);
+  host.hooks.beforeRestore = (huskId) => {
+    mkdirSync(host.worktrees(huskId));
+    symlinkSync(target, join(host.worktrees(huskId), "aaaa"));
+  };
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("aaaa exists");
+  expect(readdirSync(target)).toEqual([]);
+});
+
+test("a backup does not follow a worktrees directory that is a symlink", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  // git records the real path of a worktree, so the directory becomes a
+  // symlink after the worktree is made there.
+  const linked = join(host.worktrees("husk-1"), "ffff");
+  mkdirSync(host.worktrees("husk-1"));
+  host.git(host.repo("husk-1"), "worktree", "add", "-q", "-b", "f", linked);
+  writeFileSync(join(linked, "linked-secret.txt"), "linked secret\n");
+  const real = join(host.root, "real-worktrees");
+  renameSync(host.worktrees("husk-1"), real);
+  symlinkSync(real, host.worktrees("husk-1"));
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).not.toContain("worktrees");
+  expect(readFileSync(file).includes("linked secret")).toBe(false);
+});
+
 test("a restore that fails gives restore-failed and keeps the backup", async () => {
   const host = await setupLocal();
   const { cp, wire } = host;
@@ -768,6 +1185,61 @@ test("a clone that fails in a spawn with restoreFrom does not give restore-faile
     error: {
       code: "internal",
       message: expect.stringContaining("fatal: clone failed"),
+    },
+  });
+});
+
+test.each([
+  ["bot", "holographic-donkey-chocolate[bot]"],
+  ["creator", "cece"],
+] as const)(
+  "a spawn sets the git author from a %s identity, as arguments",
+  async (kind, login) => {
+    const driver = new FakeDriver();
+    const cp = new FakeControlPlane({
+      tokens: (request) => {
+        const answer = projectTokens(request);
+        return answer.ok && answer.kind === "github"
+          ? { ...answer, identity: { kind, login } }
+          : answer;
+      },
+    });
+    await setup({ driver, cp });
+    expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+    const configs = driver.execs.filter(
+      (e) => e.command[1] === "config" && e.command[3]?.startsWith("user."),
+    );
+    expect(configs.map((e) => e.command)).toEqual([
+      ["git", "config", "--global", "user.name", login],
+      [
+        "git",
+        "config",
+        "--global",
+        "user.email",
+        `${login}@users.noreply.github.com`,
+      ],
+    ]);
+    for (const e of configs) expect(e.options.user).toBe("husk");
+    // It runs after the clone.
+    const all = driver.execs.map((e) => e.command);
+    const cloneAt = all.findIndex((c) => c.includes(project.repo));
+    expect(all.indexOf(configs[0]?.command ?? [])).toBeGreaterThan(cloneAt);
+  },
+);
+
+test("a git config that fails fails the spawn with a clear error", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      command[1] === "config" && command[3] === "user.name"
+        ? { exitCode: 1, stdout: "", stderr: "error: could not lock config" }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp } = await setup({ driver });
+  expect(await cp.sendJob("chocolate", spawn)).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: expect.stringContaining("git user.name"),
     },
   });
 });
@@ -2000,7 +2472,9 @@ test("a base branch that looks like a git option fails the spawn before any clon
   });
   expect(result.ok).toBe(false);
   expect(cp.stateReports.at(-1)?.state).toBe("failed");
-  expect(driver.execs.some((e) => e.command.includes(REPO_DIR))).toBe(false);
+  expect(driver.execs.some((e) => e.command.includes(project.repo))).toBe(
+    false,
+  );
   expect(wire.invalid).toEqual([]);
 });
 
@@ -2074,7 +2548,7 @@ test("spawn and wake write the husk's secrets to its env file, and no value leak
   const driver = new FakeDriver({
     exec: async (_husk, command, options) => {
       if (!command.includes(HUSK_ENV_PATH)) {
-        if (command.includes(REPO_DIR)) order.push("clone");
+        if (command.includes(project.repo)) order.push("clone");
         return { exitCode: 0, stdout: "", stderr: "" };
       }
       order.push("env");
@@ -3591,6 +4065,54 @@ test("terminal output over the credit window arrives in order and complete, and 
   expect(wire.invalid).toEqual([]);
 });
 
+/** `env` without `HD_TURN_ID`, so a test runs a helper as the terminal does. */
+function withoutTurnId(env: NodeJS.ProcessEnv): Record<string, string> {
+  const copy: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (name !== "HD_TURN_ID" && value !== undefined) copy[name] = value;
+  }
+  return copy;
+}
+
+/**
+ * Sends one raw HTTP/1.0 POST over a Unix socket, so a test can send a header
+ * two times, which `fetch` joins into one. Resolves with the status and the
+ * parsed body. HTTP/1.0 keeps the answer from being chunked.
+ */
+function rawPost(
+  socket: string,
+  path: string,
+  headers: [string, string][],
+  body: string,
+): Promise<{
+  status: number;
+  body: { ok: boolean; error?: { message: string } };
+}> {
+  return new Promise((resolve, reject) => {
+    const conn = createConnection({ path: socket });
+    const chunks: Buffer[] = [];
+    conn.on("data", (chunk: Buffer) => chunks.push(chunk));
+    conn.on("error", reject);
+    conn.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      const status = Number(text.split(" ")[1]);
+      resolve({
+        status,
+        body: JSON.parse(text.slice(text.indexOf("\r\n\r\n") + 4)),
+      });
+    });
+    const head = [
+      `POST ${path} HTTP/1.0`,
+      "host: relay",
+      "connection: close",
+      "content-type: application/json",
+      `content-length: ${Buffer.byteLength(body)}`,
+      ...headers.map(([name, value]) => `${name}: ${value}`),
+    ];
+    conn.write(`${head.join("\r\n")}\r\n\r\n${body}`);
+  });
+}
+
 test("the git credential helper gets a read token for the project's repo and is refused for another", async () => {
   const dir = mkdtempSync(join(tmpdir(), "relay-"));
   tempDirs.push(dir);
@@ -3624,7 +4146,7 @@ test("the git credential helper gets a read token for the project's repo and is 
         ),
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env, HD_RELAY_SOCKET: socket },
+        env: { ...withoutTurnId(process.env), HD_RELAY_SOCKET: socket },
       },
     );
     const [stdout, stderr, code] = await Promise.all([
@@ -3660,6 +4182,130 @@ test("the git credential helper gets a read token for the project's repo and is 
   expect(offline.code).toBe(1);
   expect(offline.stderr).toContain("not connected");
   expect(Date.now() - started).toBeLessThan(5000);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("POST /token sends the turn of the x-hd-turn-id header in token.request, the git helper sends HD_TURN_ID, and two headers or a bad value get 400 and reach nothing (#618)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-turn-"));
+  tempDirs.push(dir);
+  const socket = join(dir, "relay.sock");
+  const driver = new FakeDriver({
+    open: (huskId, command) =>
+      command.includes(HUSK_FILES.relayBridge)
+        ? spawnProcess(["node", join(HUSK_DIR, "relay-bridge.mjs"), socket])
+        : new FakeProcess(huskId, command),
+  });
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  const { wire } = await setup({ driver, cp });
+  await cp.sendJob("chocolate", spawn);
+  for (let i = 0; i < 100 && !(await Bun.file(socket).exists()); i++) {
+    await Bun.sleep(20);
+  }
+  const askGit = async (env: Record<string, string>) => {
+    const child = Bun.spawn(
+      ["node", join(HUSK_DIR, "git-credential-holographic-donkey.mjs"), "get"],
+      {
+        stdin: new TextEncoder().encode(
+          `protocol=https\nhost=github.com\npath=${project.repo}.git\n\n`,
+        ),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...withoutTurnId(process.env),
+          HD_RELAY_SOCKET: socket,
+          ...env,
+        },
+      },
+    );
+    const [stdout, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      child.exited,
+    ]);
+    return { stdout, code };
+  };
+
+  // With HD_TURN_ID, the helper names the turn, and the host agent sends it
+  // with the husk's ID.
+  const named = await askGit({ HD_TURN_ID: "turn-7" });
+  expect(named.code).toBe(0);
+  expect(named.stdout).toContain("password=ghs_for_husk-1\n");
+  expect(asked.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    request: {
+      kind: "github",
+      repo: project.repo,
+      permission: "read",
+      turnId: "turn-7",
+    },
+  });
+  // Without it, as in the terminal, or with it empty, the request names no
+  // turn.
+  for (const env of [{}, { HD_TURN_ID: "" }] as Record<string, string>[]) {
+    expect((await askGit(env)).code).toBe(0);
+    expect(asked.at(-1)?.request).toEqual({
+      kind: "github",
+      repo: project.repo,
+      permission: "read",
+    });
+  }
+
+  // A `turn` request with the header.
+  const turn = await rawPost(
+    socket,
+    "/token",
+    [["x-hd-turn-id", "turn-8"]],
+    '{"kind":"turn"}',
+  );
+  expect(turn.status).toBe(200);
+  expect(asked.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    request: { kind: "turn", turnId: "turn-8" },
+  });
+  const count = asked.length;
+
+  // The husk cannot set huskId or turnId in the body.
+  for (const body of [
+    '{"kind":"turn","huskId":"husk-2"}',
+    '{"kind":"turn","turnId":"turn-9"}',
+  ]) {
+    const refused = await rawPost(socket, "/token", [], body);
+    expect([body, refused.status]).toEqual([body, 400]);
+  }
+  // Two headers, or a value that is not an Id, get 400.
+  for (const headers of [
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["x-hd-turn-id", "turn-2"],
+    ],
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["X-HD-Turn-Id", "turn-1"],
+    ],
+    [["x-hd-turn-id", ""]],
+    [["x-hd-turn-id", "x".repeat(300)]],
+  ] as [string, string][][]) {
+    const refused = await rawPost(socket, "/token", headers, '{"kind":"turn"}');
+    expect([headers, refused.status]).toEqual([headers, 400]);
+    expect(refused.body.ok).toBe(false);
+  }
+  const twice = await rawPost(
+    socket,
+    "/token",
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["x-hd-turn-id", "turn-2"],
+    ],
+    '{"kind":"turn"}',
+  );
+  expect(twice.body.error?.message).toContain("more than once");
+  // None of them reached the control plane.
+  expect(asked).toHaveLength(count);
   expect(wire.invalid).toEqual([]);
 });
 
@@ -3753,6 +4399,199 @@ test("keepConnected stops when the control plane rejects the protocol version", 
   await connection.done;
   expect(opens).toBe(1);
   expect(cp.rejections[0]?.requiredProtocolVersion).toBe(99);
+});
+
+const isWorkspaceStep = (command: string[]) => command[2] === WORKSPACE_SCRIPT;
+
+test("spawn and a template build secure /workspace as root first, before the clone", async () => {
+  const { cp, driver } = await setup({ driver: buildDriver() });
+  for (const job of [spawn, build(COMMIT_A)]) {
+    driver.execs.length = 0;
+    expect((await cp.sendJob("chocolate", job)).ok).toBe(true);
+    const first = driver.execs[0];
+    expect(first?.command).toEqual([
+      "bash",
+      "-c",
+      WORKSPACE_SCRIPT,
+      "bash",
+      WORKSPACE_DIR,
+      REPO_DIR,
+      WORKTREES_DIR,
+    ]);
+    expect(first?.options.user).toBe("root");
+    expect(driver.execs.filter((e) => isWorkspaceStep(e.command))).toHaveLength(
+      1,
+    );
+    const clone = driver.execs.findIndex((e) =>
+      e.command.includes(project.repo),
+    );
+    expect(clone).toBeGreaterThan(0);
+  }
+});
+
+test("a failed /workspace step fails the spawn and the template build before the clone", async () => {
+  const driver = new FakeDriver({
+    exec: (_husk, command) =>
+      isWorkspaceStep(command)
+        ? {
+            exitCode: 1,
+            stdout: "",
+            stderr: "/workspace/worktrees is a symlink",
+          }
+        : { exitCode: 0, stdout: "", stderr: "" },
+  });
+  const { cp } = await setup({ driver });
+  const failed = await cp.sendJob("chocolate", spawn);
+  expect(failed.ok).toBe(false);
+  expect(failed.ok ? "" : failed.error.message).toContain(
+    "securing /workspace failed: /workspace/worktrees is a symlink",
+  );
+  const built = await cp.sendJob("chocolate", build(COMMIT_A));
+  expect(built.ok).toBe(false);
+  expect(built.ok ? "" : built.error.message).toContain(
+    "/workspace/worktrees is a symlink",
+  );
+  // Neither job cloned.
+  expect(driver.execs.some((e) => e.command.includes(project.repo))).toBe(
+    false,
+  );
+});
+
+/**
+ * Runs WORKSPACE_SCRIPT on this machine on a scratch /workspace, with a
+ * `chown` that only logs, because the test does not run as root.
+ */
+function runWorkspaceScript(prepare: (ws: string) => void) {
+  const root = mkdtempSync(join(tmpdir(), "host-agent-workspace-"));
+  tempDirs.push(root);
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const chowns = join(root, "chown.log");
+  writeFileSync(
+    join(bin, "chown"),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${chowns}'\n`,
+  );
+  chmodSync(join(bin, "chown"), 0o755);
+  const ws = join(root, "workspace");
+  mkdirSync(ws, { mode: 0o777 });
+  chmodSync(ws, 0o777);
+  prepare(ws);
+  const run = Bun.spawnSync(
+    [
+      "bash",
+      "-c",
+      WORKSPACE_SCRIPT,
+      "bash",
+      ws,
+      join(ws, "repo"),
+      join(ws, "worktrees"),
+    ],
+    { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
+  );
+  return {
+    ws,
+    exitCode: run.exitCode,
+    stderr: run.stderr.toString(),
+    chowns: existsSync(chowns) ? readFileSync(chowns, "utf8") : "",
+  };
+}
+
+test("the /workspace script makes /workspace root's 0755 and creates a missing worktrees directory as husk's", () => {
+  const old = runWorkspaceScript((ws) => mkdirSync(join(ws, "repo")));
+  expect(old.stderr).toBe("");
+  expect(old.exitCode).toBe(0);
+  expect(statSync(old.ws).mode & 0o777).toBe(0o755);
+  expect(statSync(join(old.ws, "worktrees")).isDirectory()).toBe(true);
+  expect(statSync(join(old.ws, "worktrees")).mode & 0o777).toBe(0o755);
+  // /workspace becomes root's before the script looks at the paths in it.
+  expect(old.chowns).toBe(
+    `root:root -- ${old.ws}\nhusk:husk -- ${old.ws}/worktrees\n`,
+  );
+
+  // A new base VM has both, and the script changes only /workspace.
+  const current = runWorkspaceScript((ws) => {
+    mkdirSync(join(ws, "repo"));
+    mkdirSync(join(ws, "worktrees"));
+    writeFileSync(join(ws, "worktrees", "kept"), "kept\n");
+  });
+  expect(current.exitCode).toBe(0);
+  expect(current.chowns).toBe(`root:root -- ${current.ws}\n`);
+  expect(readFileSync(join(current.ws, "worktrees", "kept"), "utf8")).toBe(
+    "kept\n",
+  );
+});
+
+test("the /workspace script fails on a symlink or a file at /workspace, the repo, or the worktrees directory", () => {
+  const target = mkdtempSync(join(tmpdir(), "host-agent-target-"));
+  tempDirs.push(target);
+  const cases: [string, (ws: string) => void, string][] = [
+    [
+      "a link to a directory at the repo",
+      (ws) => {
+        symlinkSync(target, join(ws, "repo"));
+        mkdirSync(join(ws, "worktrees"));
+      },
+      "repo is a symlink",
+    ],
+    [
+      "a link to a directory at the worktrees directory",
+      (ws) => {
+        mkdirSync(join(ws, "repo"));
+        symlinkSync(target, join(ws, "worktrees"));
+      },
+      "worktrees is a symlink",
+    ],
+    [
+      "a dangling link at the worktrees directory",
+      (ws) => {
+        mkdirSync(join(ws, "repo"));
+        symlinkSync(join(target, "missing"), join(ws, "worktrees"));
+      },
+      "worktrees is a symlink",
+    ],
+    [
+      "a file at the worktrees directory",
+      (ws) => {
+        mkdirSync(join(ws, "repo"));
+        writeFileSync(join(ws, "worktrees"), "");
+      },
+      "worktrees is not a directory",
+    ],
+    ["no repo", () => {}, "repo is not a directory"],
+  ];
+  for (const [name, prepare, error] of cases) {
+    const result = runWorkspaceScript(prepare);
+    expect([name, result.exitCode, result.stderr]).toEqual([
+      name,
+      1,
+      `${result.ws}/${error}\n`,
+    ]);
+    // /workspace became root's before the check of the path in it, so husk
+    // could not swap the path after the check. The target is not changed.
+    expect([name, result.chowns]).toEqual([
+      name,
+      `root:root -- ${result.ws}\n`,
+    ]);
+    expect(readdirSync(target)).toEqual([]);
+  }
+
+  // A link at /workspace itself fails before any chown.
+  const root = mkdtempSync(join(tmpdir(), "host-agent-workspace-"));
+  tempDirs.push(root);
+  const link = join(root, "workspace");
+  symlinkSync(target, link);
+  const run = Bun.spawnSync([
+    "bash",
+    "-c",
+    WORKSPACE_SCRIPT,
+    "bash",
+    link,
+    join(link, "repo"),
+    join(link, "worktrees"),
+  ]);
+  expect(run.exitCode).toBe(1);
+  expect(run.stderr.toString()).toBe(`${link} is a symlink\n`);
+  expect(statSync(target).mode & 0o777).not.toBe(0o755);
 });
 
 test("installHuskFiles installs the amp shim in /opt, and /usr/local/bin/amp runs it with node", async () => {
@@ -4088,12 +4927,16 @@ async function mcpSetup(
     };
     return { status: res.status, body: json };
   };
-  const hdMcp = async (args: string[], stdin = "") => {
+  const hdMcp = async (
+    args: string[],
+    stdin = "",
+    env: Record<string, string> = {},
+  ) => {
     const child = Bun.spawn(["node", join(HUSK_DIR, "hd-mcp.mjs"), ...args], {
       stdin: new TextEncoder().encode(stdin),
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, HD_RELAY_SOCKET: socket },
+      env: { ...withoutTurnId(process.env), HD_RELAY_SOCKET: socket, ...env },
     });
     const [stdout, stderr, code] = await Promise.all([
       new Response(child.stdout).text(),
@@ -4327,6 +5170,63 @@ test("a POST /mcp call gets 503 unavailable after the timeout, and a late answer
   const next = await post('{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
   expect(next.status).toBe(200);
   expect(next.body.answer?.id).toBe(2);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("POST /mcp with the x-hd-turn-id header sends that turn with turnIdFrom husk, also when the host agent knows another turn or none, hd-mcp sends HD_TURN_ID, and two headers or a bad value get 400 and reach nothing (#618)", async () => {
+  const { cp, wire, socket, toRunner, hdMcp } = await mcpSetup();
+  const call = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  const sent = () =>
+    cp.mcpRequests.map((r) => [r.huskId, r.turnId, r.turnIdFrom]);
+
+  // No turn runs that the host agent knows, but the husk names one; the
+  // control plane checks it.
+  const named = await hdMcp([], `${call}\n`, { HD_TURN_ID: "turn-5" });
+  expect(named.code).toBe(0);
+  expect(JSON.parse(named.stdout).result).toEqual({
+    tools: [{ name: "get_thread" }],
+  });
+  expect(sent()).toEqual([["husk-1", "turn-5", "husk"]]);
+
+  // With a running turn, the header still wins, and no header gives the
+  // host agent's turn as before.
+  await toRunner(turnStart("turn-1"));
+  expect(
+    (await hdMcp(["call", "get_thread"], "", { HD_TURN_ID: "turn-6" })).code,
+  ).toBe(0);
+  expect((await hdMcp(["call", "get_thread"])).code).toBe(0);
+  // An empty HD_TURN_ID names no turn either.
+  expect(
+    (await hdMcp(["call", "get_thread"], "", { HD_TURN_ID: "" })).code,
+  ).toBe(0);
+  expect(sent().slice(1)).toEqual([
+    ["husk-1", "turn-6", "husk"],
+    ["husk-1", "turn-1", "host"],
+    ["husk-1", "turn-1", "host"],
+  ]);
+  // The husk cannot set huskId in the body.
+  const withHusk = await rawPost(
+    socket,
+    "/mcp",
+    [["x-hd-turn-id", "turn-6"]],
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","huskId":"husk-2"}',
+  );
+  expect(withHusk.status).toBe(400);
+
+  // Two headers, or a value that is not an Id, get 400.
+  for (const headers of [
+    [
+      ["x-hd-turn-id", "turn-1"],
+      ["x-hd-turn-id", "turn-2"],
+    ],
+    [["x-hd-turn-id", ""]],
+    [["x-hd-turn-id", "x".repeat(300)]],
+  ] as [string, string][][]) {
+    const refused = await rawPost(socket, "/mcp", headers, call);
+    expect([headers, refused.status]).toEqual([headers, 400]);
+    expect(refused.body.ok).toBe(false);
+  }
+  expect(cp.mcpRequests).toHaveLength(4);
   expect(wire.invalid).toEqual([]);
 });
 

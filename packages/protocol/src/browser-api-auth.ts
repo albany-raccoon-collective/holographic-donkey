@@ -1,0 +1,560 @@
+import { z } from "zod";
+import { EffortSchema, ModelChoiceSchema } from "./agent-events.ts";
+import { TurnUsageSchema, UsernameSchema, UserSchema } from "./browser-api.ts";
+import { CapacitySchema } from "./host-protocol.ts";
+import { IdSchema, TimestampSchema } from "./projects.ts";
+
+// The browser ↔ control plane API, stage 3 (#627): login, the session,
+// invites, second factors, the account, MCP tokens, admin, and the error
+// body. `apps/server/API.md` describes each shape. As in stages 1 and 2, the
+// response schemas are strict, the server checks its responses against the
+// types at compile time only, and its tests parse them with these schemas.
+// The request schemas are `z.object`, not strict: the server drops a field
+// that it does not know.
+
+// Errors.
+
+/** Each error code of the browser API, and of `/mcp` before the MCP handler. */
+export const ErrorCodeSchema = z.enum([
+  "invalid-request",
+  "weak-password",
+  "invalid-name",
+  "reserved-name",
+  "invalid-value",
+  "invalid-port",
+  "unauthenticated",
+  "invalid-credentials",
+  "origin-mismatch",
+  "host-mismatch",
+  "csrf-invalid",
+  "second-factor-required",
+  "reauth-required",
+  "forbidden",
+  "repo-not-reachable",
+  "not-found",
+  "invite-invalid",
+  "user-not-found",
+  "conflict",
+  "username-taken",
+  "last-second-factor",
+  "github-not-connected",
+  "anthropic-credential-missing",
+  "turn-ended",
+  "project-has-threads",
+  "thread-has-subthreads",
+  "repo-mismatch",
+  "too-many-secrets",
+  "portal-limit",
+  "not-blocked",
+  "turn-active",
+  "sender-at-cap",
+  "subscription-limit",
+  "github-unavailable",
+  "thread-archived",
+  "unsupported-media-type",
+  "result-too-large",
+  "rate-limited",
+  "turn-start-limit",
+  "open-thread-limit",
+  "turn-message-limit",
+  "hop-limit",
+  "husk-call-rate",
+  "sender-call-rate",
+  "internal",
+  "backup-delete-failed",
+]);
+export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
+
+/** One problem with a request body, in a 400 `invalid-request`. */
+export const ErrorIssueSchema = z.strictObject({
+  path: z.array(z.string()),
+  message: z.string(),
+});
+export type ErrorIssue = z.infer<typeof ErrorIssueSchema>;
+
+/** The body of each error response. */
+export const ErrorBodySchema = z.strictObject({
+  error: z.strictObject({
+    code: ErrorCodeSchema,
+    message: z.string(),
+    /** Only for 400 `invalid-request`. */
+    issues: z.array(ErrorIssueSchema).optional(),
+    /** Only for 429 `rate-limited`, the same value as the `Retry-After` header. */
+    retryAfterSeconds: z.int().min(1).optional(),
+  }),
+});
+export type ErrorBody = z.infer<typeof ErrorBodySchema>;
+
+// Passwords.
+
+/**
+ * The password limits (NIST SP 800-63B), in code points after NFC. The
+ * server and the web check the length with `passwordLengthProblem`.
+ */
+export const MIN_PASSWORD_LENGTH = 12;
+export const MAX_PASSWORD_LENGTH = 128;
+
+/**
+ * Why a new password has a length that the server refuses, or undefined. It
+ * counts code points after NFC, not UTF-16 units. The server also refuses
+ * common passwords, which this function does not check.
+ */
+export function passwordLengthProblem(password: string): string | undefined {
+  const length = [...password.normalize("NFC")].length;
+  if (length < MIN_PASSWORD_LENGTH) {
+    return `Use at least ${MIN_PASSWORD_LENGTH} characters.`;
+  }
+  if (length > MAX_PASSWORD_LENGTH) {
+    return `Use at most ${MAX_PASSWORD_LENGTH} characters.`;
+  }
+  return undefined;
+}
+
+// Login and the session.
+
+/** How far login got (see `apps/server/API.md`). */
+export const SessionStageSchema = z.enum(["second-factor", "enroll", "active"]);
+export type SessionStage = z.infer<typeof SessionStageSchema>;
+
+/** `GET /api/auth/csrf`. */
+export const CsrfResponseSchema = z.strictObject({ csrfToken: z.string() });
+export type CsrfResponse = z.infer<typeof CsrfResponseSchema>;
+
+/** `GET /api/session`. */
+export const SessionSchema = z.strictObject({
+  user: UserSchema,
+  stage: SessionStageSchema,
+  csrfToken: z.string(),
+  /** When the session expires, from its idle time and its age. */
+  expiresAt: TimestampSchema,
+  /** When the recent authentication ends, or null. */
+  reauthUntil: TimestampSchema.nullable(),
+});
+export type Session = z.infer<typeof SessionSchema>;
+
+/**
+ * The response to a login step: `POST /api/auth/login`,
+ * `.../second-factor/totp`, `/api/auth/passkey`, and invite accept.
+ */
+export const AuthResultSchema = z.strictObject({
+  user: UserSchema,
+  stage: SessionStageSchema,
+  csrfToken: z.string(),
+});
+export type AuthResult = z.infer<typeof AuthResultSchema>;
+
+/** `POST /api/auth/second-factor/recovery`. */
+export const RecoveryLoginResponseSchema = AuthResultSchema.extend({
+  recoveryCodesLeft: z.int().min(0),
+});
+export type RecoveryLoginResponse = z.infer<typeof RecoveryLoginResponseSchema>;
+
+/**
+ * WebAuthn options from `@simplewebauthn/server`, for `startAuthentication()`
+ * or `startRegistration()`. Protocol checks only `challenge`: the library
+ * gives the rest of the shape.
+ */
+export const WebauthnOptionsSchema = z.looseObject({ challenge: z.string() });
+
+/** `POST /api/auth/passkey/options` and `POST /api/me/passkeys/options`. */
+export const PasskeyOptionsResponseSchema = z.strictObject({
+  options: WebauthnOptionsSchema,
+});
+export type PasskeyOptionsResponse = z.infer<
+  typeof PasskeyOptionsResponseSchema
+>;
+
+/** `POST /api/auth/reauth`. */
+export const ReauthResponseSchema = z.strictObject({
+  reauthUntil: TimestampSchema,
+});
+export type ReauthResponse = z.infer<typeof ReauthResponseSchema>;
+
+/** A password, a TOTP code, or a recovery code that a request checks. */
+const SecretInputSchema = z.string().min(1).max(1024);
+
+/** A WebAuthn response from `@simplewebauthn/browser`. The server checks the rest. */
+export const WebauthnResponseSchema = z.looseObject({
+  id: z.string().max(1024),
+});
+
+/** A body with no fields: `{}`. */
+export const EmptyRequestSchema = z.object({});
+export type EmptyRequest = z.input<typeof EmptyRequestSchema>;
+
+/** `POST /api/auth/login`. */
+export const LoginRequestSchema = z.object({
+  username: z.string().max(64),
+  password: SecretInputSchema,
+});
+export type LoginRequest = z.input<typeof LoginRequestSchema>;
+
+/** `POST /api/auth/second-factor/totp` and `POST /api/me/totp/confirm`. */
+export const TotpCodeRequestSchema = z.object({ code: z.string().max(16) });
+export type TotpCodeRequest = z.input<typeof TotpCodeRequestSchema>;
+
+/** `POST /api/auth/second-factor/recovery`. */
+export const RecoveryCodeRequestSchema = z.object({
+  code: z.string().max(64),
+});
+export type RecoveryCodeRequest = z.input<typeof RecoveryCodeRequestSchema>;
+
+/** `POST /api/auth/passkey`. */
+export const PasskeyLoginRequestSchema = z.object({
+  response: WebauthnResponseSchema,
+});
+export type PasskeyLoginRequest = z.input<typeof PasskeyLoginRequestSchema>;
+
+/** `POST /api/auth/reauth`: exactly one of the three. */
+export const ReauthRequestSchema = z.union([
+  z.strictObject({ password: SecretInputSchema }),
+  z.strictObject({ totpCode: z.string().max(16) }),
+  z.strictObject({ passkey: WebauthnResponseSchema }),
+]);
+export type ReauthRequest = z.input<typeof ReauthRequestSchema>;
+
+// Invites.
+
+/** `GET /api/invites/:token`. */
+export const InviteResponseSchema = z.strictObject({
+  expiresAt: TimestampSchema,
+});
+export type InviteResponse = z.infer<typeof InviteResponseSchema>;
+
+/**
+ * `POST /api/invites/:token/accept`. The server checks `password` with
+ * `passwordLengthProblem` and its list of common passwords, so a bad one
+ * gets 400 `weak-password`, not `invalid-request`.
+ */
+export const AcceptInviteRequestSchema = z.object({
+  username: UsernameSchema,
+  displayName: z.string().trim().min(1).max(64),
+  password: z.string().max(1024),
+});
+export type AcceptInviteRequest = z.input<typeof AcceptInviteRequestSchema>;
+
+// Second factors.
+
+export const PasskeySchema = z.strictObject({
+  id: IdSchema,
+  name: z.string(),
+  createdAt: TimestampSchema,
+  /** Null until the passkey is used. */
+  lastUsedAt: TimestampSchema.nullable(),
+});
+export type Passkey = z.infer<typeof PasskeySchema>;
+
+/** `GET /api/me/second-factors`. */
+export const SecondFactorStatusSchema = z.strictObject({
+  totp: z.boolean(),
+  passkeys: z.array(PasskeySchema),
+  recoveryCodesLeft: z.int().min(0),
+});
+export type SecondFactorStatus = z.infer<typeof SecondFactorStatusSchema>;
+
+/** `POST /api/me/totp/setup`. */
+export const TotpSetupResponseSchema = z.strictObject({
+  secret: z.string(),
+  otpauthUrl: z.string(),
+});
+export type TotpSetupResponse = z.infer<typeof TotpSetupResponseSchema>;
+
+/**
+ * `POST /api/me/totp/confirm`. `recoveryCodes` is only in the response to
+ * the account's first second factor, which also moves the session to
+ * `active` with a new session ID.
+ */
+export const FactorAddedSchema = z.strictObject({
+  recoveryCodes: z.array(z.string()).optional(),
+  stage: SessionStageSchema,
+  csrfToken: z.string(),
+});
+export type FactorAdded = z.infer<typeof FactorAddedSchema>;
+
+/** `POST /api/me/passkeys`. */
+export const PasskeyAddedSchema = FactorAddedSchema.extend({
+  passkey: PasskeySchema,
+});
+export type PasskeyAdded = z.infer<typeof PasskeyAddedSchema>;
+
+/** `POST /api/me/passkeys`. */
+export const AddPasskeyRequestSchema = z.object({
+  response: WebauthnResponseSchema,
+  name: z.string().trim().min(1).max(64),
+});
+export type AddPasskeyRequest = z.input<typeof AddPasskeyRequestSchema>;
+
+/** `POST /api/me/recovery-codes`. */
+export const RecoveryCodesResponseSchema = z.strictObject({
+  recoveryCodes: z.array(z.string()),
+});
+export type RecoveryCodesResponse = z.infer<typeof RecoveryCodesResponseSchema>;
+
+// The account.
+
+/**
+ * `PUT /api/me/password`. The server checks `newPassword` as it checks an
+ * invite password.
+ */
+export const ChangePasswordRequestSchema = z.object({
+  currentPassword: z.string().min(1).max(1024),
+  newPassword: z.string().max(1024),
+});
+export type ChangePasswordRequest = z.input<typeof ChangePasswordRequestSchema>;
+
+/** One of the user's live sessions. `id` is a public handle, not the session ID. */
+export const SessionInfoSchema = z.strictObject({
+  id: IdSchema,
+  current: z.boolean(),
+  stage: SessionStageSchema,
+  createdAt: TimestampSchema,
+  lastUsedAt: TimestampSchema,
+  expiresAt: TimestampSchema,
+  userAgent: z.string(),
+  ip: z.string(),
+});
+export type SessionInfo = z.infer<typeof SessionInfoSchema>;
+
+/** `GET /api/me/sessions`, newest first. */
+export const SessionListResponseSchema = z.strictObject({
+  sessions: z.array(SessionInfoSchema),
+});
+export type SessionListResponse = z.infer<typeof SessionListResponseSchema>;
+
+/** `api-key`: an Anthropic API key. `subscription`: a Claude subscription token. */
+export const AnthropicCredentialKindSchema = z.enum([
+  "api-key",
+  "subscription",
+]);
+export type AnthropicCredentialKind = z.infer<
+  typeof AnthropicCredentialKindSchema
+>;
+
+/** The user's Anthropic credential, without its value. */
+export const AnthropicCredentialSchema = z.strictObject({
+  kind: AnthropicCredentialKindSchema,
+  last4: z.string(),
+  updatedAt: TimestampSchema,
+});
+export type AnthropicCredential = z.infer<typeof AnthropicCredentialSchema>;
+
+/** `GET` and `PUT /api/me/anthropic-credential`. */
+export const AnthropicCredentialResponseSchema = z.strictObject({
+  credential: AnthropicCredentialSchema.nullable(),
+});
+export type AnthropicCredentialResponse = z.infer<
+  typeof AnthropicCredentialResponseSchema
+>;
+
+/** `PUT /api/me/anthropic-credential`. */
+export const PutAnthropicCredentialRequestSchema = z.object({
+  kind: AnthropicCredentialKindSchema,
+  value: z.string().trim().min(8).max(4096),
+});
+export type PutAnthropicCredentialRequest = z.input<
+  typeof PutAnthropicCredentialRequestSchema
+>;
+
+/** `GET /api/me/default-model`. */
+export const DefaultModelResponseSchema = z.strictObject({
+  /** Null: Claude Code's own default. */
+  defaultModel: ModelChoiceSchema.nullable(),
+  /** The model ID of the user's latest turn with a null model, or null. */
+  observedDefaultModel: z.string().nullable(),
+});
+export type DefaultModelResponse = z.infer<typeof DefaultModelResponseSchema>;
+
+/** `PUT /api/me/default-model`. */
+export const PutDefaultModelRequestSchema = z.object({
+  defaultModel: ModelChoiceSchema.nullable(),
+});
+export type PutDefaultModelRequest = z.input<
+  typeof PutDefaultModelRequestSchema
+>;
+
+/** The response to `PUT /api/me/default-model`. */
+export const PutDefaultModelResponseSchema = z.strictObject({
+  defaultModel: ModelChoiceSchema.nullable(),
+});
+export type PutDefaultModelResponse = z.infer<
+  typeof PutDefaultModelResponseSchema
+>;
+
+/** `GET` and `PUT /api/me/default-effort`. Null: Claude Code's own default. */
+export const DefaultEffortResponseSchema = z.strictObject({
+  defaultEffort: EffortSchema.nullable(),
+});
+export type DefaultEffortResponse = z.infer<typeof DefaultEffortResponseSchema>;
+
+/** `PUT /api/me/default-effort`. */
+export const PutDefaultEffortRequestSchema = z.object({
+  defaultEffort: EffortSchema.nullable(),
+});
+export type PutDefaultEffortRequest = z.input<
+  typeof PutDefaultEffortRequestSchema
+>;
+
+/** `GET /api/me/usage`: the usage of the turns that the user sent. */
+export const UsageResponseSchema = z.strictObject({
+  total: TurnUsageSchema,
+  byThread: z.array(
+    z.strictObject({ threadId: IdSchema, usage: TurnUsageSchema }),
+  ),
+});
+export type UsageResponse = z.infer<typeof UsageResponseSchema>;
+
+// Personal MCP tokens (#509).
+
+/** `read`: the read tools. `send`: the read tools and the send tools. */
+export const McpTokenScopeSchema = z.enum(["read", "send"]);
+export type McpTokenScope = z.infer<typeof McpTokenScopeSchema>;
+
+/** The lifetimes that a new MCP token can have, in days. */
+export const MCP_TOKEN_EXPIRY_DAYS = [7, 30, 90] as const;
+export const MCP_TOKEN_DEFAULT_EXPIRY_DAYS = 30;
+
+/** An MCP token as the API shows it: never the value or the hash. */
+export const McpTokenViewSchema = z.strictObject({
+  id: IdSchema,
+  name: z.string(),
+  scope: McpTokenScopeSchema,
+  createdAt: TimestampSchema,
+  expiresAt: TimestampSchema,
+  /** Null until the first use. */
+  lastUsedAt: TimestampSchema.nullable(),
+  expired: z.boolean(),
+});
+export type McpTokenView = z.infer<typeof McpTokenViewSchema>;
+
+/** `GET /api/me/mcp-tokens`, newest first. */
+export const McpTokenListResponseSchema = z.strictObject({
+  tokens: z.array(McpTokenViewSchema),
+});
+export type McpTokenListResponse = z.infer<typeof McpTokenListResponseSchema>;
+
+/** `POST /api/me/mcp-tokens`. */
+export const CreateMcpTokenRequestSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  scope: McpTokenScopeSchema,
+  expiresInDays: z
+    .literal(MCP_TOKEN_EXPIRY_DAYS)
+    .default(MCP_TOKEN_DEFAULT_EXPIRY_DAYS),
+});
+export type CreateMcpTokenRequest = z.input<typeof CreateMcpTokenRequestSchema>;
+
+/** The response to `POST /api/me/mcp-tokens`. `value` is only in this response. */
+export const CreateMcpTokenResponseSchema = z.strictObject({
+  value: z.string(),
+  token: McpTokenViewSchema,
+});
+export type CreateMcpTokenResponse = z.infer<
+  typeof CreateMcpTokenResponseSchema
+>;
+
+// Admin.
+
+/** A user in `GET /api/admin/users`. */
+export const AdminUserSchema = UserSchema.extend({
+  hasSecondFactor: z.boolean(),
+  /** How many turns the user can run at one time. Null: the server default. */
+  maxConcurrentTurns: z.int().min(1).nullable(),
+  createdAt: TimestampSchema,
+});
+export type AdminUser = z.infer<typeof AdminUserSchema>;
+
+/** `GET /api/admin/users`, oldest first. */
+export const AdminUserListResponseSchema = z.strictObject({
+  users: z.array(AdminUserSchema),
+});
+export type AdminUserListResponse = z.infer<typeof AdminUserListResponseSchema>;
+
+/** The highest cap of running turns that an admin can set for a user. */
+export const MAX_CONCURRENT_TURNS_LIMIT = 100;
+
+/** `PUT /api/admin/users/:id/max-concurrent-turns`. Null: the server default. */
+export const SetMaxConcurrentTurnsRequestSchema = z.object({
+  maxConcurrentTurns: z.int().min(1).max(MAX_CONCURRENT_TURNS_LIMIT).nullable(),
+});
+export type SetMaxConcurrentTurnsRequest = z.input<
+  typeof SetMaxConcurrentTurnsRequestSchema
+>;
+
+/** The response to `PUT /api/admin/users/:id/max-concurrent-turns`. */
+export const SetMaxConcurrentTurnsResponseSchema = z.strictObject({
+  maxConcurrentTurns: z.int().min(1).nullable(),
+  defaultMaxConcurrentTurns: z.int().min(1),
+});
+export type SetMaxConcurrentTurnsResponse = z.infer<
+  typeof SetMaxConcurrentTurnsResponseSchema
+>;
+
+/** A host agent in `GET /api/admin/hosts`. */
+export const HostInfoSchema = z.strictObject({
+  id: IdSchema,
+  /** Whether the host agent is connected now, from the live connection. */
+  connected: z.boolean(),
+  connectedSince: TimestampSchema.nullable(),
+  /** The host's last capacity report. Null: it never sent one. */
+  capacity: CapacitySchema.nullable(),
+  /** How many husks are placed on the host and not deleted or failed. */
+  husks: z.int().min(0),
+});
+export type HostInfo = z.infer<typeof HostInfoSchema>;
+
+/** `GET /api/admin/hosts`. */
+export const AdminHostListResponseSchema = z.strictObject({
+  hosts: z.array(HostInfoSchema),
+});
+export type AdminHostListResponse = z.infer<typeof AdminHostListResponseSchema>;
+
+/** The auto-update state that `hd-setup` pushes into hd-control (#67). */
+export const AutoUpdateInfoSchema = z.strictObject({
+  on: z.boolean(),
+  lastCheck: TimestampSchema.nullable(),
+  lastResult: z.string().nullable(),
+  /** The last failed auto-update, until a successful update or `on`. */
+  failed: z
+    .strictObject({ at: TimestampSchema.nullable(), reason: z.string() })
+    .nullable(),
+});
+export type AutoUpdateInfo = z.infer<typeof AutoUpdateInfoSchema>;
+
+/** `GET /api/admin/auto-update`. Null: the server cannot read the state. */
+export const AdminAutoUpdateResponseSchema = z.strictObject({
+  autoUpdate: AutoUpdateInfoSchema.nullable(),
+});
+export type AdminAutoUpdateResponse = z.infer<
+  typeof AdminAutoUpdateResponseSchema
+>;
+
+/** An invite in `GET /api/admin/invites`. */
+export const InviteInfoSchema = z.strictObject({
+  id: IdSchema,
+  createdAt: TimestampSchema,
+  expiresAt: TimestampSchema,
+  usedAt: TimestampSchema.nullable(),
+  usedByUserId: IdSchema.nullable(),
+});
+export type InviteInfo = z.infer<typeof InviteInfoSchema>;
+
+/** `GET /api/admin/invites`, newest first. */
+export const AdminInviteListResponseSchema = z.strictObject({
+  invites: z.array(InviteInfoSchema),
+});
+export type AdminInviteListResponse = z.infer<
+  typeof AdminInviteListResponseSchema
+>;
+
+/** A new invite. `url` holds the token, and is only in this response. */
+export const NewInviteSchema = z.strictObject({
+  id: IdSchema,
+  url: z.string(),
+  expiresAt: TimestampSchema,
+});
+export type NewInvite = z.infer<typeof NewInviteSchema>;
+
+/** `POST /api/admin/invites`. */
+export const CreateInviteResponseSchema = z.strictObject({
+  invite: NewInviteSchema,
+});
+export type CreateInviteResponse = z.infer<typeof CreateInviteResponseSchema>;

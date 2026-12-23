@@ -316,17 +316,35 @@ export class FakeHostAgent {
     for (const jobId of [...this.running.keys()]) void this.finish(jobId);
   }
 
-  /** What `apiKeyHelper` in `huskId` would ask for. */
-  requestTurnToken(huskId: string): Promise<TokenResponse["response"]> {
-    return this.requestToken(huskId, { kind: "turn" });
+  /**
+   * What `apiKeyHelper` in `huskId` would ask for. `turnId` is the turn that
+   * the husk names in the relay header `x-hd-turn-id` (#616); without it, the
+   * request has no `turnId`, as from an older husk.
+   */
+  requestTurnToken(
+    huskId: string,
+    turnId?: string,
+  ): Promise<TokenResponse["response"]> {
+    return this.requestToken(huskId, {
+      kind: "turn",
+      ...(turnId === undefined ? {} : { turnId }),
+    });
   }
 
-  /** What the git credential helper in `huskId` would ask for. */
+  /**
+   * What the git credential helper in `huskId` would ask for. `turnId` is as
+   * in `requestTurnToken`.
+   */
   requestGithubToken(
     huskId: string,
     request: GithubTokenRequest,
+    turnId?: string,
   ): Promise<TokenResponse["response"]> {
-    return this.requestToken(huskId, { kind: "github", ...request });
+    return this.requestToken(huskId, {
+      kind: "github",
+      ...request,
+      ...(turnId === undefined ? {} : { turnId }),
+    });
   }
 
   /**
@@ -346,14 +364,17 @@ export class FakeHostAgent {
   /**
    * Sends `husk.mcp` with one JSON-RPC message from `huskId`, made during
    * turn `turnId`, as the real host agent does for each `POST /mcp`, and
-   * resolves with the answer. The fake sends an unanswered one again after
-   * each `register.accepted`, with the same `requestId` and `turnId`. It
-   * never sends `husk.mcp` on its own.
+   * resolves with the answer. `turnIdFrom` is `host` by default, as for a
+   * call without the relay header `x-hd-turn-id`; pass `husk` for a call
+   * that named its turn (#616). The fake sends an unanswered one again after
+   * each `register.accepted`, with the same `requestId`, `turnId`, and
+   * `turnIdFrom`. It never sends `husk.mcp` on its own.
    */
   callMcp(
     huskId: string,
     turnId: string,
     message: JsonRpcCall,
+    turnIdFrom: HuskMcp["turnIdFrom"] = "host",
   ): Promise<HuskMcpResult["response"]> {
     const requestId = `mcp-${this.nextRequestId++}`;
     const request: HuskMcp = {
@@ -361,6 +382,7 @@ export class FakeHostAgent {
       requestId,
       huskId,
       turnId,
+      turnIdFrom,
       message,
     };
     const response = new Promise<HuskMcpResult["response"]>((resolve) =>

@@ -1,5 +1,22 @@
+import {
+  AcceptInviteRequestSchema,
+  type AuthResult,
+  type CsrfResponse,
+  EmptyRequestSchema,
+  type InviteResponse,
+  LoginRequestSchema,
+  type NewInvite,
+  PasskeyLoginRequestSchema,
+  type PasskeyOptionsResponse,
+  ReauthRequestSchema,
+  type ReauthResponse,
+  RecoveryCodeRequestSchema,
+  type RecoveryLoginResponse,
+  type Session as SessionResponse,
+  TotpCodeRequestSchema,
+  UsernameSchema,
+} from "@holographic-donkey/protocol";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
-import { z } from "zod";
 import {
   hashPassword,
   passwordProblem,
@@ -33,17 +50,14 @@ import {
 } from "../http.ts";
 import type { Services } from "../services.ts";
 
-export const USERNAME = z
-  .string()
-  .regex(/^[a-z0-9][a-z0-9_-]{1,31}$/i, "Use 2 to 32 letters, digits, - or _.")
-  .transform((name) => name.toLowerCase());
+/** The username check of invite accept and `hd-control user`. */
+export const USERNAME = UsernameSchema;
 
-const SECRET_INPUT = z.string().min(1).max(1024);
 export const ALL_STAGES: Stage[] = ["second-factor", "enroll", "active"];
 const INVITE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** The response body after a login step. */
-export function sessionBody(user: User, session: Session) {
+export function sessionBody(user: User, session: Session): AuthResult {
   return { user, stage: session.stage, csrfToken: session.csrfToken };
 }
 
@@ -142,7 +156,7 @@ export function authRoutes(s: Services): Route[] {
         const token =
           existing && existing.length >= 32 ? existing : randomToken(32);
         ctx.cookies.push(hostCookie(CSRF_COOKIE, token));
-        return json({ csrfToken: token });
+        return json({ csrfToken: token } satisfies CsrfResponse);
       },
     },
     {
@@ -164,9 +178,9 @@ export function authRoutes(s: Services): Route[] {
           csrfToken: session.csrfToken,
           expiresAt: expiresAt.toISOString(),
           reauthUntil: s.sessions.hasRecentAuth(session)
-            ? session.reauthUntil?.toISOString()
+            ? (session.reauthUntil?.toISOString() ?? null)
             : null,
-        });
+        } satisfies SessionResponse);
       },
     },
     {
@@ -174,10 +188,7 @@ export function authRoutes(s: Services): Route[] {
       pattern: "/api/auth/login",
       access: "public",
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({ username: z.string().max(64), password: SECRET_INPUT }),
-        );
+        const input = await body(ctx, LoginRequestSchema);
         const name = input.username.toLowerCase();
         const keys = [RateLimiter.account(name), RateLimiter.ip(ctx.ip)];
         let row: Record<string, unknown> | undefined;
@@ -218,10 +229,7 @@ export function authRoutes(s: Services): Route[] {
       access: ["second-factor"],
       handler: async (ctx) => {
         const { user } = (ctx as AuthedCtx).auth;
-        const { code } = await body(
-          ctx,
-          z.object({ code: z.string().max(16) }),
-        );
+        const { code } = await body(ctx, TotpCodeRequestSchema);
         await limited(
           s,
           [secondFactorKey(user.id), RateLimiter.ip(ctx.ip)],
@@ -243,10 +251,7 @@ export function authRoutes(s: Services): Route[] {
       access: ["second-factor"],
       handler: async (ctx) => {
         const { user } = (ctx as AuthedCtx).auth;
-        const { code } = await body(
-          ctx,
-          z.object({ code: z.string().max(64) }),
-        );
+        const { code } = await body(ctx, RecoveryCodeRequestSchema);
         await limited(
           s,
           [secondFactorKey(user.id), RateLimiter.ip(ctx.ip)],
@@ -260,7 +265,10 @@ export function authRoutes(s: Services): Route[] {
         const session = await startSession(s, ctx, user.id, "active", true);
         await loggedIn(ctx, user.id, "recovery-code");
         const { recoveryCodesLeft } = await s.secondFactors.status(user.id);
-        return json({ ...sessionBody(user, session), recoveryCodesLeft });
+        return json({
+          ...sessionBody(user, session),
+          recoveryCodesLeft,
+        } satisfies RecoveryLoginResponse);
       },
     },
     {
@@ -268,7 +276,7 @@ export function authRoutes(s: Services): Route[] {
       pattern: "/api/auth/passkey/options",
       access: "public",
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
+        await body(ctx, EmptyRequestSchema);
         if (ctx.auth?.session.stage === "enroll") {
           throw new HttpError(
             "second-factor-required",
@@ -279,7 +287,11 @@ export function authRoutes(s: Services): Route[] {
           passkeyBinding(ctx),
           ctx.auth?.user.id,
         );
-        return json({ options });
+        // The spread copy has an object type, which the loose protocol
+        // shape takes. An interface type has no index signature.
+        return json({
+          options: { ...options },
+        } satisfies PasskeyOptionsResponse);
       },
     },
     {
@@ -287,10 +299,7 @@ export function authRoutes(s: Services): Route[] {
       pattern: "/api/auth/passkey",
       access: "public",
       handler: async (ctx) => {
-        const { response } = await body(
-          ctx,
-          z.object({ response: z.looseObject({ id: z.string().max(1024) }) }),
-        );
+        const { response } = await body(ctx, PasskeyLoginRequestSchema);
         const binding = passkeyBinding(ctx);
         const keys = [RateLimiter.ip(ctx.ip)];
         if (ctx.auth) keys.push(secondFactorKey(ctx.auth.user.id));
@@ -317,16 +326,7 @@ export function authRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         const { session, user } = (ctx as AuthedCtx).auth;
-        const input = await body(
-          ctx,
-          z.union([
-            z.strictObject({ password: SECRET_INPUT }),
-            z.strictObject({ totpCode: z.string().max(16) }),
-            z.strictObject({
-              passkey: z.looseObject({ id: z.string().max(1024) }),
-            }),
-          ]),
-        );
+        const input = await body(ctx, ReauthRequestSchema);
         await limited(
           s,
           [secondFactorKey(user.id), RateLimiter.ip(ctx.ip)],
@@ -354,7 +354,9 @@ export function authRoutes(s: Services): Route[] {
           secondFactorKey(user.id),
         );
         const until = await s.sessions.markReauth(session.id);
-        return json({ reauthUntil: until.toISOString() });
+        return json({
+          reauthUntil: until.toISOString(),
+        } satisfies ReauthResponse);
       },
     },
     {
@@ -374,7 +376,9 @@ export function authRoutes(s: Services): Route[] {
       access: "public",
       handler: async (ctx) => {
         const invite = await liveInvite(s, ctx.params.token as string);
-        return json({ expiresAt: new Date(invite.expires_at).toISOString() });
+        return json({
+          expiresAt: new Date(invite.expires_at).toISOString(),
+        } satisfies InviteResponse);
       },
     },
     {
@@ -382,14 +386,7 @@ export function authRoutes(s: Services): Route[] {
       pattern: "/api/invites/:token/accept",
       access: "public",
       handler: async (ctx) => {
-        const input = await body(
-          ctx,
-          z.object({
-            username: USERNAME,
-            displayName: z.string().trim().min(1).max(64),
-            password: z.string().max(1024),
-          }),
-        );
+        const input = await body(ctx, AcceptInviteRequestSchema);
         const problem = await passwordProblem(input.password);
         if (problem) throw new HttpError("weak-password", problem);
         const hash = await hashPassword(input.password);
@@ -447,7 +444,7 @@ async function liveInvite(s: Services, token: string) {
 export async function createInvite(
   s: Services,
   createdBy: string,
-): Promise<{ id: string; url: string; expiresAt: string }> {
+): Promise<NewInvite> {
   const token = randomToken(32);
   const id = crypto.randomUUID();
   const expiresAt = new Date(s.now().getTime() + INVITE_TTL_MS);

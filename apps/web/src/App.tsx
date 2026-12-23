@@ -1,5 +1,12 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
-import { ApiError, api, type Session, type Thread, type User } from "./api.ts";
+import {
+  ApiError,
+  api,
+  type Session,
+  type SessionResponse,
+  type Thread,
+  type User,
+} from "./api.ts";
 import { AccountPage } from "./pages/account.tsx";
 import { AdminPage } from "./pages/admin.tsx";
 import {
@@ -50,7 +57,7 @@ export function App() {
   /** Reads the session, which also gives the CSRF token and `reauthUntil`. */
   const refresh = useCallback(async () => {
     try {
-      const result = await api.get<Session>("/api/session");
+      const result = await api.get<SessionResponse>("/api/session");
       setSession({ user: result.user, stage: result.stage });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) setSession(null);

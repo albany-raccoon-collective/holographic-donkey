@@ -51,11 +51,15 @@ To add a tool, add it to `mcpTools` with a name, a description, a Zod input obje
 `callTool` caps each result at 20,000 characters (`MAX_RESULT_CHARS`), for every caller.
 A tool that returns a list uses `fitPage`, so that a page holds as many items as fit.
 The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the same functions as their routes in `routes/threads.ts`, so a turn from a tool is billed to the token's user and gets that user's cap.
+`start_subthread` (#613) is only for husk calls. It makes a subthread, a thread with `threads.husk_thread_id` set to the thread that owns the husk.
+The husk lookups, the idle checks, and the lock of the turn pump (`Turns.withThread`) go to that owner, so the turns of one husk run one at a time.
 [API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
 `husk-mcp.ts` answers `husk.mcp`, the MCP calls of the agent in a husk (#370).
-It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the husk's running turn, with scope `send`.
+It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the turn that the call names, with scope `send` (#617).
 The hub answers `husk.mcp` outside its frame queue, so a slow tool does not hold the host's other frames.
-A call runs only when its `turnId` is the husk's running turn (#592, #371).
+A call runs only when its `turnId` is a running turn of the husk (#592, #371), and runs as that turn's sender (#617).
+A call whose `turnId` the host agent chose runs only while it is the husk's one running turn (#617).
+A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time, one for each thread (#617).
 The server keeps the answer of each `husk.mcp` in memory, by host ID and `requestId`, for 5 minutes after the call ends (#629).
 A frame that the host agent sends again after a reconnect gets the first answer, and does not run or count again.
 Each host has at most 10,000 kept answers; at the limit, its oldest ended answer goes first.
@@ -304,8 +308,8 @@ Each turn gets its own `gh` token (#264), which `turn.start` carries as `ghToken
 A husk keeps the agent runner it was made with, and an older runner refuses a `turn.start` with a field it does not know (#331).
 
 - The server sends `runner.hello` first on each new `agent-events` channel, and a newer runner answers with `runner.accepts` (#336).
-- A `turn.start` with an optional field, today only `effort`, waits for that answer, at most `RUNNER_ACCEPTS_TIMEOUT_MS` (5 s) and at most once for each channel.
-- A `turn.start` with no optional field does not wait.
+- The optional fields are `effort` and `turnIdEnv`.
+- Each `turn.start` has `turnIdEnv` (#617), so each waits for that answer, at most `RUNNER_ACCEPTS_TIMEOUT_MS` (5 s) and at most once for each channel.
 - The server leaves out each field that the runner did not name. If it leaves out `effort`, the turn runs at the default effort, and the thread gets a notice with `kind` `old-runner-effort`, at most once for each turn.
 - A stop during the wait ends the turn on the server, and no `turn.start` goes out, also for a resent `turn.start`.
 

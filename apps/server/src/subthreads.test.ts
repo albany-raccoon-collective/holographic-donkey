@@ -1,0 +1,1019 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  encodeLine,
+  type HuskMcpResult,
+  type Job,
+  LineDecoder,
+} from "@holographic-donkey/protocol";
+import type { LifecycleSettings } from "./config.ts";
+import { sha256 } from "./crypto.ts";
+import { callTool, mcpTools } from "./mcp-tools.ts";
+import {
+  type ActiveUser,
+  activeUser,
+  connectHost,
+  type Harness,
+  startServer,
+  until,
+  WEB_ORIGIN,
+} from "./test/harness.ts";
+import { WORKTREE_NOT_REMOVED_KIND } from "./turns.ts";
+
+// Subthreads (#613, #608 stage 1): `start_subthread` makes a thread that runs
+// in the caller's husk. The turns of one husk run one at a time, unless its
+// runner accepts turnIdEnv (#617).
+
+let h: Harness;
+afterEach(() => h?.close());
+
+const REPO = "scratch-org/scratch-repo";
+
+const SHORT: Partial<LifecycleSettings> = {
+  pauseAfterWorkMs: 1_000,
+  pauseAfterInteractionMs: 2_000,
+  stopAfterMs: 30_000,
+  deleteAfterMs: 60_000,
+  evictionWindowMs: 5_000,
+};
+
+type Exec = Extract<Job, { kind: "exec" }>;
+
+/**
+ * alice owns project P and thread S, shared with bob. Turns run until a
+ * test ends them. `execs` holds each `exec` job; `execAnswer` answers it.
+ * The runner does not accept `turnIdEnv`, so the husk runs one turn at a
+ * time (#613), unless `together` is true (#617).
+ */
+async function fixture(
+  options: Parameters<typeof startServer>[0] = {},
+  together = false,
+) {
+  h = await startServer({ lifecycle: SHORT, ...options });
+  const alice = await activeUser(h, "alice");
+  const bob = await activeUser(h, "bob");
+  for (const user of [alice, bob]) {
+    await user.client.req("PUT", "/api/me/anthropic-credential", {
+      kind: "api-key",
+      value: `sk-ant-api03-test-token-not-real-${user.id.slice(0, 4)}`,
+    });
+  }
+  h.github.reach.set("alice-gh", [
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
+  ]);
+  const connect = await alice.client.req("POST", "/api/github/connect", {});
+  const state = new URL(connect.body.url).searchParams.get("state") as string;
+  await alice.client.req(
+    "GET",
+    `/api/github/callback?code=alice-gh-oauthcode&state=${state}`,
+  );
+  const project = await alice.client.req("POST", "/api/projects", {
+    repo: REPO,
+  });
+  expect(project.status).toBe(201);
+  const p = project.body.project.id as string;
+  const made = await alice.client.req("POST", "/api/threads", {
+    projectId: p,
+    title: "Owner",
+  });
+  const s = made.body.thread.id as string;
+  await alice.client.req("POST", `/api/threads/${s}/members`, {
+    username: "bob",
+  });
+  const execs: Exec[] = [];
+  const fixtureState = {
+    execAnswer: (_job: Exec) => ({ exitCode: 0, stdout: "", stderr: "" }),
+    /** Each agent-events channel, oldest first. */
+    channels: [] as { close: (reason: string) => void }[],
+    /** Called with each job before it runs. */
+    onJob: (_job: Job) => {},
+    /** While true, the runner does not get runner.hello; `releaseHello` sends it. */
+    holdHello: false,
+    releaseHello: () => {},
+  };
+  const jobs: Job[] = [];
+  /** Turn IDs whose `turn.stop` the runner never gets, as a runner that does not answer. */
+  const dropStops = new Set<string>();
+  const host = await connectHost(h, "host-1", {
+    runner: {
+      autoComplete: false,
+      ...(together ? {} : { turnStartFields: ["effort"] }),
+    },
+    host: {
+      onStream: (open, channel) => {
+        if (open.kind !== "agent-events") return channel.close("no");
+        fixtureState.channels.push(channel);
+        host.runnerFor(open.huskId).attach(channel);
+        const inner = channel.onData;
+        const lines = new LineDecoder();
+        channel.onData = (data) => {
+          for (const line of lines.push(data)) {
+            const message = JSON.parse(line);
+            if (message.type === "turn.stop" && dropStops.has(message.turnId))
+              continue;
+            if (message.type === "runner.hello" && fixtureState.holdHello) {
+              fixtureState.releaseHello = () => inner?.(encodeLine(message));
+              continue;
+            }
+            inner?.(encodeLine(message));
+          }
+        };
+      },
+      exec: (job) => {
+        execs.push(job);
+        return fixtureState.execAnswer(job);
+      },
+      fail: (job) => {
+        jobs.push(job);
+        fixtureState.onJob(job);
+        return undefined;
+      },
+    },
+  });
+  let nextId = 1;
+  /** One tool call from the husk, as its running turn: the result or the tool error. */
+  const tool = async (
+    huskId: string,
+    turnId: string,
+    name: string,
+    args: Record<string, unknown>,
+    turnIdFrom: "husk" | "host" = "host",
+    // biome-ignore lint/suspicious/noExplicitAny: a JSON tool result
+  ): Promise<any> => {
+    const response = await host.agent.callMcp(
+      huskId,
+      turnId,
+      {
+        jsonrpc: "2.0",
+        id: nextId++,
+        method: "tools/call",
+        params: { name, arguments: args },
+      },
+      turnIdFrom,
+    );
+    const answer = answerOf(response);
+    return answer.result.isError
+      ? { error: answer.result.structuredContent.error }
+      : answer.result.structuredContent;
+  };
+  return {
+    alice,
+    bob,
+    p,
+    s,
+    host,
+    execs,
+    jobs,
+    fixtureState,
+    dropStops,
+    tool,
+  };
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: a JSON-RPC answer
+const answerOf = (response: HuskMcpResult["response"]): any => {
+  if (!response.ok || !("answer" in response)) {
+    throw new Error(`no answer: ${JSON.stringify(response)}`);
+  }
+  return response.answer;
+};
+
+const turnRow = async (turnId: string) =>
+  (
+    await h.db.query<{
+      status: string;
+      husk_id: string | null;
+      waiting: string | null;
+      thread_id: string;
+    }>("SELECT status, husk_id, waiting, thread_id FROM turns WHERE id = $1", [
+      turnId,
+    ])
+  )[0];
+
+const running = (turnId: string) =>
+  until(async () => (await turnRow(turnId))?.status === "running", 10_000);
+
+/** Sends a message as `user`. Returns its turn ID. */
+async function send(user: ActiveUser, threadId: string, text = "Go") {
+  const turnId = crypto.randomUUID();
+  const sent = await user.client.req(
+    "POST",
+    `/api/threads/${threadId}/messages`,
+    { turnId, text },
+  );
+  expect(sent.status).toBeLessThan(300);
+  return turnId;
+}
+
+/** Sends a message and waits until its turn runs. Returns the turn and its husk. */
+async function runningTurn(user: ActiveUser, threadId: string) {
+  const turnId = await send(user, threadId);
+  await running(turnId);
+  return { turnId, huskId: (await turnRow(turnId))?.husk_id as string };
+}
+
+type Host = Awaited<ReturnType<typeof fixture>>["host"];
+
+/** Ends a running turn in its runner, and waits until the server ends it. */
+async function finish(host: Host, huskId: string, turnId: string) {
+  await until(() => host.runners.get(huskId)?.running.has(turnId) === true);
+  host.runners.get(huskId)?.finishTurns();
+  await until(async () => (await turnRow(turnId))?.status === "completed");
+}
+
+const threadOf = async (user: ActiveUser, threadId: string) =>
+  (await user.client.req("GET", `/api/threads/${threadId}`)).body.thread;
+
+const count = async (sql: string, params: unknown[] = []) =>
+  Number((await h.db.query<{ n: string }>(sql, params))[0]?.n ?? 0);
+
+test("start_subthread makes a subthread in the caller's husk with no new husk; a nested one keeps the owner; start_thread and a person's thread keep kind thread", async () => {
+  const { alice, bob, p, s, host, tool } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    title: "Sub",
+    turnId: crypto.randomUUID(),
+    text: "Make a worktree, then work",
+  });
+  const sub = started.thread;
+  expect(sub).toMatchObject({
+    kind: "subthread",
+    parentThreadId: s,
+    huskThreadId: s,
+    depth: 1,
+    projectId: p,
+    repo: REPO,
+    creatorUserId: alice.id,
+    title: "Sub",
+  });
+  // The parent's members are copied.
+  expect(
+    sub.members.map((m: { username: string }) => m.username).sort(),
+  ).toEqual(["alice", "bob"]);
+  expect((await threadOf(bob, sub.id)).kind).toBe("subthread");
+  // No husk is made for it, and the subthread shows its owner's husk.
+  expect(
+    await count("SELECT count(*) AS n FROM husks WHERE thread_id = $1", [
+      sub.id,
+    ]),
+  ).toBe(0);
+  expect(sub.husk?.state).toBe("running");
+  expect(await count("SELECT count(*) AS n FROM husks")).toBe(1);
+
+  // The subthread's turn runs in the owner's husk after the owner's turn.
+  await finish(host, caller.huskId, caller.turnId);
+  const subTurn = started.turn.id as string;
+  await running(subTurn);
+  expect((await turnRow(subTurn))?.husk_id).toBe(caller.huskId);
+  expect(await count("SELECT count(*) AS n FROM husks")).toBe(1);
+
+  // A subthread of the subthread: the parent is the subthread, the husk is S's.
+  const nested = await tool(caller.huskId, subTurn, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "Deeper",
+  });
+  expect(nested.thread).toMatchObject({
+    kind: "subthread",
+    parentThreadId: sub.id,
+    huskThreadId: s,
+    depth: 2,
+  });
+
+  // start_thread makes a thread with its own husk, and kind thread.
+  const other = await tool(caller.huskId, subTurn, "start_thread", {
+    projectId: p,
+    turnId: crypto.randomUUID(),
+    text: "Own husk",
+  });
+  expect(other.thread).toMatchObject({
+    kind: "thread",
+    huskThreadId: null,
+    parentThreadId: sub.id,
+  });
+  await running(other.turn.id);
+  expect((await turnRow(other.turn.id))?.husk_id).not.toBe(caller.huskId);
+  expect(await threadOf(alice, s)).toMatchObject({
+    kind: "thread",
+    huskThreadId: null,
+    parentThreadId: null,
+  });
+
+  // list_threads and get_thread show the kind and the husk's owner.
+  const listed = await tool(caller.huskId, subTurn, "list_threads", {});
+  expect(
+    listed.threads.find((t: { id: string }) => t.id === sub.id),
+  ).toMatchObject({ kind: "subthread", huskThreadId: s, parentThreadId: s });
+  const got = await tool(caller.huskId, subTurn, "get_thread", {
+    threadId: nested.thread.id,
+  });
+  expect(got.thread).toMatchObject({ kind: "subthread", huskThreadId: s });
+});
+
+test("start_subthread from a turn whose sender is not the owner's creator is refused, and no thread is made", async () => {
+  const { bob, s, tool } = await fixture();
+  const caller = await runningTurn(bob, s);
+  const refused = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "Not mine",
+  });
+  expect(refused.error.code).toBe("forbidden");
+  // A call to /mcp is no husk call: it is refused too.
+  const viaToken = await callTool(
+    mcpTools(h.app.services),
+    { userId: bob.id, scope: "send", tokenId: "test-token-id" },
+    "start_subthread",
+    { turnId: crypto.randomUUID(), text: "No husk" },
+    () => {},
+  );
+  expect(viaToken.structuredContent).toMatchObject({
+    error: { code: "forbidden" },
+  });
+  expect(
+    await count(
+      "SELECT count(*) AS n FROM threads WHERE parent_thread_id = $1",
+      [s],
+    ),
+  ).toBe(0);
+});
+
+test("a subthread counts against the limit of open agent threads", async () => {
+  const { alice, s, tool } = await fixture({
+    agentLimits: { openThreadsPerSender: 1 },
+  });
+  const caller = await runningTurn(alice, s);
+  const start = () =>
+    tool(caller.huskId, caller.turnId, "start_subthread", {
+      turnId: crypto.randomUUID(),
+      text: "go",
+    });
+  expect((await start()).thread.kind).toBe("subthread");
+  expect((await start()).error.code).toBe("open-thread-limit");
+  expect(
+    await count("SELECT count(*) AS n FROM threads WHERE husk_thread_id = $1", [
+      s,
+    ]),
+  ).toBe(1);
+});
+
+test("a turn of one thread in a husk waits with husk while a turn of another runs, and starts when it ends", async () => {
+  const { alice, s, host, tool } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "Wait for the owner",
+  });
+  const subTurn = started.turn.id as string;
+  await until(async () => (await turnRow(subTurn))?.waiting === "husk");
+  expect((await turnRow(subTurn))?.status).toBe("queued");
+  // A second turn of the owner waits for its own thread, not for the husk.
+  const ownerNext = await send(alice, s);
+  await h.app.services.turns.idle();
+  expect(await turnRow(ownerNext)).toMatchObject({
+    status: "queued",
+    waiting: null,
+  });
+
+  // The owner's turn ends: the oldest queued turn of the husk, the
+  // subthread's, starts. The owner's next turn now waits for the husk.
+  await finish(host, caller.huskId, caller.turnId);
+  await running(subTurn);
+  expect((await turnRow(subTurn))?.waiting).toBeNull();
+  await until(async () => (await turnRow(ownerNext))?.waiting === "husk");
+  const view = (
+    await alice.client.req("GET", `/api/threads/${s}/turns`)
+  ).body.turns.find((t: { id: string }) => t.id === ownerNext);
+  expect(view.waiting).toBe("husk");
+  expect(host.runners.get(caller.huskId)?.running.has(ownerNext)).toBe(false);
+
+  await finish(host, caller.huskId, subTurn);
+  await running(ownerNext);
+  expect((await turnRow(ownerNext))?.waiting).toBeNull();
+});
+
+test("the husk does not pause while any of its threads has a queued or running turn, and pauses when all are idle", async () => {
+  const { alice, s, host, tool, jobs } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const subTurn = started.turn.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(subTurn);
+  const sweep = () => h.app.services.turns.husks.sweep();
+  const pauses = () =>
+    jobs.filter((job) => job.kind === "pause" && job.huskId === caller.huskId);
+  // The owner has no turn, but the subthread's turn runs.
+  for (let i = 0; i < 3; i++) {
+    h.advance(100_000);
+    await sweep();
+  }
+  expect(pauses()).toHaveLength(0);
+  await finish(host, caller.huskId, subTurn);
+  h.advance(100_000);
+  await sweep();
+  expect(pauses()).toHaveLength(1);
+});
+
+test("an open stream of a subthread keeps the husk awake", async () => {
+  const { alice, s, host, tool, jobs } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  await finish(host, caller.huskId, started.turn.id);
+  const stream = new WebSocket(
+    `${h.base.replace("http", "ws")}/api/threads/${started.thread.id}/stream`,
+    {
+      headers: {
+        origin: WEB_ORIGIN,
+        cookie: `__Host-hd_session=${alice.client.session}`,
+      },
+    } as never,
+  );
+  await new Promise((resolve) => {
+    stream.onopen = resolve;
+  });
+  await until(() =>
+    h.app.services.events.watched().includes(started.thread.id),
+  );
+  h.advance(100_000);
+  await h.app.services.turns.husks.sweep();
+  expect(jobs.filter((job) => job.kind === "pause")).toHaveLength(0);
+  stream.close();
+  await until(
+    () => !h.app.services.events.watched().includes(started.thread.id),
+  );
+  h.advance(100_000);
+  await h.app.services.turns.husks.sweep();
+  expect(jobs.filter((job) => job.kind === "pause")).toHaveLength(1);
+});
+
+test("a channel reopen lists every running turn of the husk", async () => {
+  const { alice, s, host, tool } = await fixture();
+  const caller = await runningTurn(alice, s);
+  await until(
+    () => host.runners.get(caller.huskId)?.running.has(caller.turnId) === true,
+  );
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const subTurn = started.turn.id as string;
+  // Stage 1 runs one turn at a time. Mark the subthread's turn as running
+  // in the same husk, as stage 2 will, to see the reopen list both.
+  await h.db.query(
+    `UPDATE turns SET status = 'running', husk_id = $2, started_at = now(), waiting = NULL
+     WHERE id = $1`,
+    [subTurn, caller.huskId],
+  );
+  const runner = host.runners.get(caller.huskId);
+  const before = runner?.resumes.length ?? 0;
+  host.agent.disconnect();
+  await until(() => !h.app.services.hub.isConnected("host-1"));
+  await host.connect();
+  await until(() => (runner?.resumes.length ?? 0) > before, 10_000);
+  const listed = runner?.resumes.at(-1)?.turns.map((t) => t.turnId);
+  expect(listed?.sort()).toEqual([caller.turnId, subTurn].sort());
+});
+
+test("a delete of the owner with a subthread gives 409 thread-has-subthreads; after the subthread's delete sends its exec jobs, the owner's delete works", async () => {
+  const { alice, s, host, tool, execs } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const sub = started.thread.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+
+  const refused = await alice.client.req("DELETE", `/api/threads/${s}`);
+  expect(refused.status).toBe(409);
+  expect(refused.body.error.code).toBe("thread-has-subthreads");
+  expect((await threadOf(alice, s)).id).toBe(s);
+
+  // The subthread's delete stops its turn in the shared husk, and removes
+  // its worktree with exec jobs. The husk stays.
+  expect((await alice.client.req("DELETE", `/api/threads/${sub}`)).status).toBe(
+    204,
+  );
+  expect((await turnRow(started.turn.id))?.status).toBe("failed");
+  // The runner got turn.stop, so the turn does not run on in the husk.
+  await until(
+    () =>
+      host.runners.get(caller.huskId)?.running.has(started.turn.id) === false,
+  );
+  await h.app.services.turns.idle();
+  const path = `/workspace/worktrees/${sub}`;
+  expect(execs.map((job) => job.command)).toEqual([
+    ["test", "-e", path],
+    ["git", "-C", "/workspace/repo", "worktree", "remove", "--force", path],
+  ]);
+  expect(execs.every((job) => job.huskId === caller.huskId)).toBe(true);
+  expect(host.agent.husks.get(caller.huskId)).toBe("running");
+  expect((await threadOf(alice, s)).notices).toEqual([]);
+
+  expect((await alice.client.req("DELETE", `/api/threads/${s}`)).status).toBe(
+    204,
+  );
+});
+
+test("a delete of a subthread whose worktree is not there sends no remove; a failed remove posts a notice on the owner", async () => {
+  const { alice, s, host, tool, execs, fixtureState } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const start = () =>
+    tool(caller.huskId, caller.turnId, "start_subthread", {
+      turnId: crypto.randomUUID(),
+      text: "go",
+    });
+  const first = (await start()).thread.id as string;
+  const second = (await start()).thread.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+
+  fixtureState.execAnswer = () => ({ exitCode: 1, stdout: "", stderr: "" });
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${first}`)).status,
+  ).toBe(204);
+  await h.app.services.turns.idle();
+  expect(execs.map((job) => job.command[0])).toEqual(["test"]);
+  expect((await threadOf(alice, s)).notices).toEqual([]);
+
+  fixtureState.execAnswer = (job) =>
+    job.command[0] === "test"
+      ? { exitCode: 0, stdout: "", stderr: "" }
+      : { exitCode: 128, stdout: "", stderr: "fatal: worktree is locked\n" };
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${second}`)).status,
+  ).toBe(204);
+  await h.app.services.turns.idle();
+  const notices = (await threadOf(alice, s)).notices;
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toMatchObject({ kind: WORKTREE_NOT_REMOVED_KIND });
+  expect(notices[0].message).toContain(`/workspace/worktrees/${second}`);
+  expect(notices[0].message).toContain("fatal: worktree is locked");
+});
+
+test("a delete of a subthread succeeds when the husk is paused, sends no exec job, and posts a notice on the owner", async () => {
+  const { alice, s, host, tool, execs, jobs } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  await finish(host, caller.huskId, started.turn.id);
+  h.advance(100_000);
+  await h.app.services.turns.husks.sweep();
+  expect(jobs.filter((job) => job.kind === "pause")).toHaveLength(1);
+  await until(() => host.agent.husks.get(caller.huskId) === "paused");
+
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${started.thread.id}`))
+      .status,
+  ).toBe(204);
+  await h.app.services.turns.idle();
+  expect(execs).toEqual([]);
+  // The delete does not wake the husk.
+  expect(jobs.filter((job) => job.kind === "wake")).toHaveLength(0);
+  const notices = (await threadOf(alice, s)).notices;
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toMatchObject({ kind: WORKTREE_NOT_REMOVED_KIND });
+  expect(notices[0].message).toContain("the husk is not running");
+});
+
+test("a delete of a subthread whose host never answers the exec job frees the owner's lock after the exec wait, and posts a notice on the owner (#654)", async () => {
+  // The turn jobs wait 10 minutes (the default), the exec job only 300 ms.
+  const { alice, s, host, tool } = await fixture({ worktreeExecWaitMs: 300 });
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  await finish(host, caller.huskId, started.turn.id);
+  // Jobs now wait for completeJobs(), so the host never answers.
+  (
+    host.agent as unknown as { options: { autoComplete?: boolean } }
+  ).options.autoComplete = false;
+
+  const at = performance.now();
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${started.thread.id}`))
+      .status,
+  ).toBe(204);
+  await until(() =>
+    host.agent.runningJobIds.some((id) => id.startsWith("exec:")),
+  );
+  // The owner's lock is free when the exec wait ends, not after 10 minutes.
+  await h.app.services.turns.idle();
+  expect(performance.now() - at).toBeLessThan(3_000);
+  // The first job got no answer, so the remove job was not sent.
+  expect(
+    host.agent.runningJobIds.filter((id) => id.startsWith("exec:")),
+  ).toHaveLength(1);
+  const notices = (await threadOf(alice, s)).notices;
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toMatchObject({ kind: WORKTREE_NOT_REMOVED_KIND });
+  expect(notices[0].message).toContain("the host did not answer");
+});
+
+test("after the delete of a subthread and of its owner, Turns keeps no husk owner entry for them (#654)", async () => {
+  const { alice, s, host, tool } = await fixture();
+  const owners = (
+    h.app.services.turns as unknown as { owners: Map<string, string> }
+  ).owners;
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const sub = started.thread.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  expect(owners.get(sub)).toBe(s);
+  expect(owners.get(s)).toBe(s);
+
+  expect((await alice.client.req("DELETE", `/api/threads/${sub}`)).status).toBe(
+    204,
+  );
+  await h.app.services.turns.idle();
+  expect(owners.has(sub)).toBe(false);
+  expect(owners.get(s)).toBe(s);
+  // A later lock call for the deleted subthread does not add it again.
+  h.app.services.turns.kick(sub);
+  await h.app.services.turns.idle();
+  expect(owners.has(sub)).toBe(false);
+
+  expect((await alice.client.req("DELETE", `/api/threads/${s}`)).status).toBe(
+    204,
+  );
+  await h.app.services.turns.idle();
+  expect(owners.has(s)).toBe(false);
+});
+
+test("a spawn without the backup clears the session of every thread in the husk", async () => {
+  const { alice, s, host, tool, jobs } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const sub = started.thread.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  await finish(host, caller.huskId, started.turn.id);
+  await h.db.query(
+    "UPDATE threads SET claude_session_id = 'session-' || id WHERE id = ANY($1::text[])",
+    [[s, sub]],
+  );
+  // The husk is gone with no backup, so the next spawn restores nothing.
+  await h.app.services.turns.huskState("host-1", {
+    type: "husk.state",
+    huskId: caller.huskId,
+    state: "deleted",
+    at: new Date(h.clock.t).toISOString(),
+  });
+  const next = await send(alice, sub);
+  await running(next);
+  const huskId = (await turnRow(next))?.husk_id as string;
+  expect(huskId).not.toBe(caller.huskId);
+  expect(
+    jobs.filter((job) => job.kind === "spawn").map((job) => job.huskId),
+  ).toEqual([caller.huskId, huskId]);
+  const sessions = await h.db.query<{ claude_session_id: string | null }>(
+    "SELECT claude_session_id FROM threads WHERE id = ANY($1::text[])",
+    [[s, sub]],
+  );
+  expect(sessions.map((row) => row.claude_session_id)).toEqual([null, null]);
+  // The new husk belongs to the owner.
+  expect(
+    await count(
+      "SELECT count(*) AS n FROM husks WHERE id = $1 AND thread_id = $2",
+      [huskId, s],
+    ),
+  ).toBe(1);
+});
+
+test("an archive of a subthread only hides it; an archive of the owner keeps its subthreads", async () => {
+  const { alice, s, host, tool, jobs } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const sub = started.thread.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(started.turn.id);
+  await finish(host, caller.huskId, started.turn.id);
+
+  const archived = await alice.client.req(
+    "POST",
+    `/api/threads/${sub}/archive`,
+    {},
+  );
+  expect(archived.status).toBe(200);
+  expect(archived.body.thread.archivedAt).not.toBeNull();
+  await h.app.services.turns.idle();
+  expect(jobs.filter((job) => job.kind === "pause")).toHaveLength(0);
+
+  // The owner's archive pauses the husk, and the subthread stays as it is.
+  await alice.client.req("POST", `/api/threads/${sub}/unarchive`, {});
+  expect(
+    (await alice.client.req("POST", `/api/threads/${s}/archive`, {})).status,
+  ).toBe(200);
+  await until(() => jobs.some((job) => job.kind === "pause"));
+  expect((await threadOf(alice, sub)).archivedAt).toBeNull();
+});
+
+test("a delete of a subthread starts the owner's waiting turn, also when the runner does not answer turn.stop", async () => {
+  const { alice, s, host, tool, dropStops } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const subTurn = started.turn.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await running(subTurn);
+  await until(
+    () => host.runners.get(caller.huskId)?.running.has(subTurn) === true,
+  );
+  const ownerNext = await send(alice, s);
+  await until(async () => (await turnRow(ownerNext))?.waiting === "husk");
+  // The runner never gets the stop, so it sends no turn.ended to kick the pump.
+  dropStops.add(subTurn);
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${started.thread.id}`))
+      .status,
+  ).toBe(204);
+  await running(ownerNext);
+  expect((await turnRow(ownerNext))?.waiting).toBeNull();
+  expect(host.runners.get(caller.huskId)?.running.has(subTurn)).toBe(true);
+});
+
+/** The turn whose token is `token`. */
+const tokenTurn = async (token: string) =>
+  (
+    await h.db.query<{ turn_id: string }>(
+      "SELECT turn_id FROM turn_tokens WHERE token_hash = $1",
+      [sha256(token)],
+    )
+  )[0]?.turn_id;
+
+const noTurn = {
+  ok: false as const,
+  error: expect.objectContaining({ code: "no-active-turn" }),
+};
+
+/**
+ * In a husk whose runner accepts turnIdEnv: alice's turn A of the owner
+ * and bob's turn B of a subthread run at the same time (#617).
+ */
+async function twoSenders() {
+  const f = await fixture({}, true);
+  const { alice, bob, s, tool } = f;
+  const a = await runningTurn(alice, s);
+  const started = await tool(a.huskId, a.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  const sub = started.thread.id as string;
+  const first = started.turn.id as string;
+  // The subthread's turn runs with the owner's turn, not after it.
+  await running(first);
+  const b = await send(bob, sub);
+  // A second turn of one thread still waits for that thread.
+  await h.app.services.turns.idle();
+  expect(await turnRow(b)).toMatchObject({ status: "queued", waiting: null });
+  const cancelled = await alice.client.req(
+    "POST",
+    `/api/threads/${sub}/turns/${first}/cancel`,
+  );
+  expect(cancelled.status).toBeLessThan(300);
+  await running(b);
+  expect((await turnRow(b))?.husk_id).toBe(a.huskId);
+  expect((await turnRow(a.turnId))?.status).toBe("running");
+  return { ...f, a, b, sub, first, huskId: a.huskId };
+}
+
+test("two running turns of two senders in one husk: each named token request gets its turn's token, and each named husk.mcp runs as its turn's sender (#617)", async () => {
+  const { alice, bob, s, host, tool, a, b, huskId } = await twoSenders();
+  const tokenA = await host.agent.requestTurnToken(huskId, a.turnId);
+  const tokenB = await host.agent.requestTurnToken(huskId, b);
+  if (!tokenA.ok || !tokenB.ok) throw new Error("no token");
+  expect(await tokenTurn(tokenA.token)).toBe(a.turnId);
+  expect(await tokenTurn(tokenB.token)).toBe(b);
+
+  // send_message runs as the caller: the new turn's sender is the sender of
+  // the named turn.
+  const fromA = await tool(
+    huskId,
+    a.turnId,
+    "send_message",
+    { threadId: s, turnId: crypto.randomUUID(), text: "from A" },
+    "husk",
+  );
+  const fromB = await tool(
+    huskId,
+    b,
+    "send_message",
+    { threadId: s, turnId: crypto.randomUUID(), text: "from B" },
+    "husk",
+  );
+  expect(fromA.turn.senderUserId).toBe(alice.id);
+  expect(fromB.turn.senderUserId).toBe(bob.id);
+
+  // A github request is served for a named running turn, and with no name.
+  for (const turnId of [a.turnId, b, undefined]) {
+    const git = await host.agent.requestGithubToken(
+      huskId,
+      { repo: REPO, permission: "read" },
+      turnId,
+    );
+    expect(git.ok).toBe(true);
+  }
+});
+
+test("with two running turns, a turn token request or a husk.mcp that names no turn gets no-active-turn; with one, it works as before (#617)", async () => {
+  const { alice, host, a, b, sub, huskId } = await twoSenders();
+  expect(await host.agent.requestTurnToken(huskId)).toEqual(noTurn);
+  const ping = { jsonrpc: "2.0" as const, id: 1, method: "tools/list" };
+  // turnIdFrom host: the host agent chose the turn, and the husk named none.
+  expect(await host.agent.callMcp(huskId, a.turnId, ping)).toEqual(noTurn);
+  expect(await host.agent.callMcp(huskId, b, ping)).toEqual(noTurn);
+
+  const cancelled = await alice.client.req(
+    "POST",
+    `/api/threads/${sub}/turns/${b}/cancel`,
+  );
+  expect(cancelled.status).toBeLessThan(300);
+  await until(async () => (await turnRow(b))?.status === "cancelled");
+  const token = await host.agent.requestTurnToken(huskId);
+  if (!token.ok) throw new Error("no token");
+  expect(await tokenTurn(token.token)).toBe(a.turnId);
+  const listed = await host.agent.callMcp(huskId, a.turnId, ping);
+  expect(listed.ok).toBe(true);
+  expect(await host.agent.callMcp(huskId, b, ping)).toEqual(noTurn);
+});
+
+test("a call that names a turn of another husk, or a turn that is not running, gets no-active-turn (#617)", async () => {
+  const { p, host, tool, a, first, huskId } = await twoSenders();
+  const other = await tool(
+    huskId,
+    a.turnId,
+    "start_thread",
+    { projectId: p, turnId: crypto.randomUUID(), text: "Own husk" },
+    "husk",
+  );
+  const otherTurn = other.turn.id as string;
+  await running(otherTurn);
+  const otherHusk = (await turnRow(otherTurn))?.husk_id as string;
+  expect(otherHusk).not.toBe(huskId);
+  // `first` was cancelled: it ran in this husk, but runs no more.
+  for (const turnId of [otherTurn, first, crypto.randomUUID()]) {
+    expect(await host.agent.requestTurnToken(huskId, turnId)).toEqual(noTurn);
+    expect(
+      await host.agent.requestGithubToken(
+        huskId,
+        { repo: REPO, permission: "read" },
+        turnId,
+      ),
+    ).toEqual(noTurn);
+    expect(
+      await host.agent.callMcp(
+        huskId,
+        turnId,
+        { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        "husk",
+      ),
+    ).toEqual(noTurn);
+  }
+  // The other husk's own turn is served there.
+  const own = await host.agent.requestTurnToken(otherHusk, otherTurn);
+  expect(own.ok).toBe(true);
+});
+
+test("a turn that started without turnIdEnv, after a late runner report, runs alone in its husk (#617)", async () => {
+  const f = await fixture({ runnerAcceptsTimeoutMs: 300 }, true);
+  const { alice, s, host, tool, fixtureState } = f;
+  fixtureState.holdHello = true;
+  const a = await runningTurn(alice, s);
+  // The report comes after the wait, so turn.start has no turnIdEnv.
+  await until(() => host.runners.get(a.huskId)?.running.has(a.turnId) === true);
+  expect(host.runners.get(a.huskId)?.refusedStarts).toEqual([]);
+  fixtureState.holdHello = false;
+  fixtureState.releaseHello();
+  await until(() => (host.runners.get(a.huskId)?.hellos ?? 0) === 1);
+  const started = await tool(a.huskId, a.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  const subTurn = started.turn.id as string;
+  await until(async () => (await turnRow(subTurn))?.waiting === "husk");
+  await h.app.services.turns.idle();
+  expect((await turnRow(subTurn))?.status).toBe("queued");
+
+  // A's end lets the subthread's turn start, now with turnIdEnv.
+  await finish(host, a.huskId, a.turnId);
+  await running(subTurn);
+  await until(() => host.runners.get(a.huskId)?.running.has(subTurn) === true);
+  await h.app.services.turns.idle();
+  const envs = await h.db.query<{ id: string; turn_id_env: boolean }>(
+    "SELECT id, turn_id_env FROM turns WHERE id = ANY($1::text[])",
+    [[a.turnId, subTurn]],
+  );
+  expect(Object.fromEntries(envs.map((r) => [r.id, r.turn_id_env]))).toEqual({
+    [a.turnId]: false,
+    [subTurn]: true,
+  });
+});
+
+test("while a new husk clones, a github request that names a turn gets no-active-turn; the clone, which names none, gets its token (#617)", async () => {
+  const { alice, s, host, fixtureState } = await fixture({}, true);
+  const answers: Promise<unknown>[] = [];
+  fixtureState.onJob = (job) => {
+    if (job.kind !== "spawn") return;
+    for (const turnId of [crypto.randomUUID(), undefined]) {
+      answers.push(
+        host.agent.requestGithubToken(
+          job.huskId,
+          { repo: REPO, permission: "read" },
+          turnId,
+        ),
+      );
+    }
+  };
+  const a = await runningTurn(alice, s);
+  expect(answers).toHaveLength(2);
+  const [named, unnamed] = await Promise.all(answers);
+  expect(named).toEqual(noTurn);
+  expect(unnamed).toMatchObject({ ok: true, kind: "github" });
+  expect(a.huskId).toBeTruthy();
+});
+
+test("after a channel reopen, a turn of another thread waits with husk until the runner reports turnIdEnv, then runs beside the running turn (#617)", async () => {
+  const { alice, s, host, tool, fixtureState } = await fixture({}, true);
+  const a = await runningTurn(alice, s);
+  await until(async () => {
+    const row = await h.db.query<{ turn_id_env: boolean; started: boolean }>(
+      "SELECT turn_id_env, started_at IS NOT NULL AS started FROM turns WHERE id = $1",
+      [a.turnId],
+    );
+    return row[0]?.turn_id_env === true && row[0]?.started === true;
+  });
+  fixtureState.holdHello = true;
+  fixtureState.channels[0]?.close("gone");
+  await until(() => fixtureState.channels.length === 2, 10_000);
+  const started = await tool(a.huskId, a.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  const subTurn = started.turn.id as string;
+  // The new channel's runner has not reported, so the husk runs one turn.
+  await until(async () => (await turnRow(subTurn))?.waiting === "husk");
+  fixtureState.holdHello = false;
+  fixtureState.releaseHello();
+  await running(subTurn);
+  expect((await turnRow(a.turnId))?.status).toBe("running");
+  expect(host.runners.get(a.huskId)?.running.has(a.turnId)).toBe(true);
+}, 20_000);
+
+test("in a turnIdEnv husk, two threads whose turns wait while a turn without turnIdEnv runs alone both run when it ends (#617)", async () => {
+  const { alice, s, host, tool, fixtureState } = await fixture(
+    { runnerAcceptsTimeoutMs: 300 },
+    true,
+  );
+  fixtureState.holdHello = true;
+  const a = await runningTurn(alice, s);
+  // The report comes after the wait, so A has no turnIdEnv and runs alone.
+  await until(() => host.runners.get(a.huskId)?.running.has(a.turnId) === true);
+  fixtureState.holdHello = false;
+  fixtureState.releaseHello();
+  await until(() => (host.runners.get(a.huskId)?.hellos ?? 0) === 1);
+  const queued: string[] = [];
+  for (const text of ["B", "C"]) {
+    const started = await tool(a.huskId, a.turnId, "start_subthread", {
+      turnId: crypto.randomUUID(),
+      text,
+    });
+    queued.push(started.turn.id as string);
+  }
+  for (const turnId of queued) {
+    await until(async () => (await turnRow(turnId))?.waiting === "husk");
+  }
+  await finish(host, a.huskId, a.turnId);
+  for (const turnId of queued) await running(turnId);
+  expect((await turnRow(queued[0] as string))?.husk_id).toBe(a.huskId);
+  expect((await turnRow(queued[1] as string))?.husk_id).toBe(a.huskId);
+});

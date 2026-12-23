@@ -24,7 +24,7 @@ import {
   notFound,
   type Route,
 } from "../http.ts";
-import { idleDeadlines, lastUsed } from "../husks.ts";
+import { huskOwnerOf, idleDeadlines, lastUsed } from "../husks.ts";
 import type { Services } from "../services.ts";
 import { type MessageFrom, turnViews } from "../turns.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
@@ -55,12 +55,18 @@ export async function threadView(
   threadId: string,
   settings: LifecycleSettings,
 ): Promise<Thread | undefined> {
+  // A subthread shows the husk and the restore block of its owner (#613).
   const row = await one(
     db,
-    `SELECT t.*, p.repo FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = $1`,
+    `SELECT t.*, p.repo, o.restore_failed_at AS husk_restore_failed_at,
+       o.restore_failed_message AS husk_restore_failed_message
+     FROM threads t JOIN projects p ON p.id = t.project_id
+     JOIN threads o ON o.id = ${huskOwnerOf("t")}
+     WHERE t.id = $1`,
     [threadId],
   );
   if (!row) return undefined;
+  const huskThreadId = (row.husk_thread_id as string | null) ?? null;
   const members = await db.query(
     `SELECT u.* FROM thread_members m JOIN users u ON u.id = m.user_id
      WHERE m.thread_id = $1 ORDER BY m.added_at, u.username`,
@@ -69,7 +75,7 @@ export async function threadView(
   const husk = await one(
     db,
     "SELECT * FROM husks WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
-    [threadId],
+    [huskThreadId ?? threadId],
   );
   const deadlines = husk ? idleDeadlines(husk, settings) : undefined;
   const iso = (ms: number | null | undefined) =>
@@ -101,6 +107,9 @@ export async function threadView(
     parentThreadId: (row.parent_thread_id as string | null) ?? null,
     /** The distance to the farthest ancestor (#371): 0 for a thread that a person started. No cap. */
     depth: Number(row.depth ?? 0),
+    /** A subthread runs in the husk of `huskThreadId` (#613). */
+    kind: huskThreadId ? "subthread" : "thread",
+    huskThreadId,
     members: members.map(toUser),
     husk: husk
       ? {
@@ -116,10 +125,10 @@ export async function threadView(
     archivedAt: row.archived_at
       ? new Date(row.archived_at as string).toISOString()
       : null,
-    restoreFailed: row.restore_failed_at
+    restoreFailed: row.husk_restore_failed_at
       ? {
-          message: row.restore_failed_message as string,
-          at: new Date(row.restore_failed_at as string).toISOString(),
+          message: row.husk_restore_failed_message as string,
+          at: new Date(row.husk_restore_failed_at as string).toISOString(),
         }
       : null,
     notices: notices.map((notice) => ({
@@ -299,6 +308,49 @@ export async function startThread(
 }
 
 /**
+ * A subthread of the calling thread with its first message: the MCP tool
+ * `start_subthread` (#613). It runs in the caller's husk, and uses the
+ * project of that husk's owner. The caller's thread is its parent. Only the
+ * creator of the husk's owner may call it (#608 decision 2A); then the
+ * subthread's creator is that user, and it gets the parent's members. The
+ * same turn ID again gives the same thread and turn, and `created` is false.
+ */
+export async function startSubthread(
+  s: Services,
+  userId: string,
+  input: { title?: string } & MessageInput,
+  from: MessageFrom,
+) {
+  const parent = await one(
+    s.db,
+    `SELECT o.id AS owner_id, o.project_id, o.creator_user_id
+     FROM threads t JOIN threads o ON o.id = ${huskOwnerOf("t")}
+     WHERE t.id = $1 AND t.deleted_at IS NULL AND o.deleted_at IS NULL`,
+    [from.threadId],
+  );
+  if (!parent) throw notFound();
+  if (parent.creator_user_id !== userId) {
+    throw new HttpError(
+      "forbidden",
+      "Only the creator of the thread that owns this husk can start a subthread in it. Use start_thread to start a thread with its own husk.",
+    );
+  }
+  const { model, effort } = await messageChoices(s, userId, input);
+  const { threadId, turn, created } = await s.turns.start(
+    parent.project_id as string,
+    userId,
+    input.title ?? "New subthread",
+    input.turnId,
+    input.text,
+    model,
+    effort,
+    { threadId: from.threadId, turnId: from.turnId },
+    parent.owner_id as string,
+  );
+  return { thread: await foundView(s, threadId), turn, created };
+}
+
+/**
  * A member's message: `POST /api/threads/:id/messages` and the MCP tool
  * `send_message`. `created` is false for the same turn ID again. `from` is
  * the thread and turn of a husk call (#370), the message's source.
@@ -379,13 +431,17 @@ export async function archiveThread(
       "A turn is queued or running. Wait for it to end, or cancel it, then archive the thread.",
     );
   }
+  // An archive of a subthread only hides it: the husk is its owner's (#613).
+  // The pause of the owner's husk waits until all its threads are idle.
+  const view = await publishThread(s, id);
+  if (view?.kind === "subthread") return { thread: view, changed };
   // The pause runs in the background: a slow host does not hold the reply.
   void s.turns.husks
     .pause(id)
     .catch((error) =>
       s.log.error("archive pause failed", { threadId: id, error }),
     );
-  return { thread: await publishThread(s, id), changed };
+  return { thread: view, changed };
 }
 
 export function threadRoutes(s: Services): Route[] {
@@ -460,6 +516,21 @@ export function threadRoutes(s: Services): Route[] {
         );
         creatorOnly(thread, user(ctx).id);
         await s.db.transaction(async (tx) => {
+          // A start of a subthread takes this row with FOR KEY SHARE, so
+          // this sees each subthread that commits first (#613).
+          await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
+            thread.id,
+          ]);
+          const subthreads = await tx.query(
+            "SELECT 1 FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL LIMIT 1",
+            [thread.id],
+          );
+          if (subthreads.length > 0) {
+            throw new HttpError(
+              "thread-has-subthreads",
+              "Subthreads run in this thread's husk. Delete them first.",
+            );
+          }
           await tx.query("UPDATE threads SET deleted_at = $2 WHERE id = $1", [
             thread.id,
             s.now(),

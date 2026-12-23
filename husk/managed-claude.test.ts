@@ -56,3 +56,24 @@ test("the hd section names only tools of the control plane, and the ones that st
   );
   expect(section).toContain("hd-mcp call <tool>");
 });
+
+test("the Shared husk section gives the worktree command and the rules for a subthread", () => {
+  const section = managedClaudeMd
+    .split(/^## Shared husk\n/m)[1]
+    ?.split(/^## /m)[0];
+  expect(section).toBeDefined();
+  expect(section).toContain(
+    "run `git -C /workspace/repo worktree add /workspace/worktrees/$HD_THREAD_ID -b <branch>`, and work only there.",
+  );
+  expect(section).toContain(
+    "A subthread runs in the same VM, as the same user, and starts in `/workspace/repo`.",
+  );
+  expect(section).toContain(
+    "Start tmux window names with the first 8 characters of `$HD_THREAD_ID`",
+  );
+  expect(section).toContain(
+    "Services and ports are shared by every thread in the husk.",
+  );
+  expect(managedClaudeMd).toContain("## Claude Code subagents\n");
+  expect(managedClaudeMd).toContain("`isolation: worktree`");
+});

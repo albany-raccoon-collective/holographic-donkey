@@ -1,21 +1,65 @@
 import {
-  type Capacity,
+  type AddPortalRequest,
+  type AdminUser,
+  type AnthropicCredential,
+  type AuthResult,
+  type BranchBypass,
+  type BranchRules,
+  type BranchRulesResponse,
+  type CreateProjectRequest,
+  type CreateProjectResponse,
   type Effort,
   ENV_VALUE_MAX_BYTES,
+  type ErrorBody,
+  type ErrorCode,
+  type FactorAdded,
+  type GithubConnectionResponse,
+  type GithubConnectRequest,
+  type GithubConnectResponse,
+  type GithubEventKind,
+  type GithubReposResponse,
+  type GithubSubscription,
+  type GithubSubscriptionFilter,
+  type GithubSubscriptionListResponse,
+  type HostInfo,
   type HuskSize,
   type HuskView,
   type HuskViewState,
+  type InviteInfo,
+  MAX_PORT,
+  MAX_PORTALS,
+  type McpTokenView,
+  MIN_PORT,
   type ModelChoice,
+  type Passkey,
+  type Portal,
+  type PortalListResponse,
+  type PortalResponse,
+  type ProjectListResponse,
+  type ProjectResponse,
+  type ProjectView,
+  type AutoUpdateInfo as ProtocolAutoUpdateInfo,
+  type Session as ProtocolSession,
   type StreamFrame as ProtocolStreamFrame,
   type Thread as ProtocolThread,
   type TurnSource as ProtocolTurnSource,
   type TurnWaiting as ProtocolTurnWaiting,
+  type PutSecretRequest,
   RESERVED_ENV_NAME_PREFIXES,
   RESERVED_ENV_NAMES,
+  type GithubRepo as Repo,
+  type SecondFactorStatus,
+  type SecretListItem,
+  type SecretListResponse,
+  type SecretResponse,
   type ServicesView,
+  type SessionInfo,
+  type SessionStage,
+  type TemplateView,
   type ThreadNotice,
   type Turn,
   type TurnUsage,
+  type UpdateProjectRequest,
   type User,
 } from "@holographic-donkey/protocol";
 import type {
@@ -30,52 +74,26 @@ import type {
 // never puts a token in browser storage: the session lives in the server's
 // HttpOnly `__Host-hd_session` cookie.
 
-export type Stage = "second-factor" | "enroll" | "active";
-export type { User };
-export type Session = { user: User; stage: Stage };
-export type AuthResult = Session & { csrfToken: string };
+export type Stage = SessionStage;
+export type { AuthResult, User };
+/** `GET /api/session`. */
+export type SessionResponse = ProtocolSession;
+/** Who is logged in, and how far login got. */
+export type Session = Pick<ProtocolSession, "user" | "stage">;
 
 export type { Effort, HuskSize, ModelChoice };
-export type Project = {
-  id: string;
-  repo: string;
-  baseBranch: string;
-  huskSize: HuskSize;
-  githubIdentity: "creator" | "bot";
-  /** The template installs Incus, so husks can launch VMs (#422). */
-  nestedIncus: boolean;
-  ownerUserId: string;
-  createdAt: string;
-  /** The project's newest setup template build. Null until the first build starts. */
-  template: Template | null;
-};
-/**
- * Whether GitHub blocks force-push and deletion on a project's base branch
- * for everyone (#43, #295). `unknown`: the server could not read the
- * branch's rules.
- */
-export type BranchRules =
-  | {
-      status: "read";
-      forcePushBlocked: boolean;
-      deletionBlocked: boolean;
-      /** The rules that block force-push but that some actors can bypass. */
-      forcePushBypass: BranchBypass[];
-      deletionBypass: BranchBypass[];
-      /**
-       * False if the server could not read classic protection or a
-       * ruleset's bypass list, so the result is from the rulesets only.
-       */
-      fullCheck: boolean;
-    }
-  | { status: "unknown" };
-/** `ruleset`: a ruleset with a bypass list. `classic`: classic protection that does not apply to admins. */
-export type BranchBypass = "ruleset" | "classic";
-export type Template = {
-  state: "building" | "ready" | "failed";
-  commit: string | null;
-  builtAt: string | null;
-  reason: string | null;
+/** The API's `Project`, with its newest setup template build. */
+export type Project = ProjectView;
+export type Template = TemplateView;
+export type {
+  BranchBypass,
+  BranchRules,
+  BranchRulesResponse,
+  CreateProjectRequest,
+  CreateProjectResponse,
+  ProjectListResponse,
+  ProjectResponse,
+  UpdateProjectRequest,
 };
 /**
  * A protocol type as the web reads it from the server: each enum, such as a
@@ -102,140 +120,52 @@ export type Husk = Open<HuskView>;
 export type Thread = Open<ProtocolThread>;
 /** `status` stays strict: the web drops a turn with a status it does not know. */
 export type ApiTurn = Open<Omit<Turn, "status">> & { status: Turn["status"] };
-/** The most portals in one thread (#78 D7). */
-export const MAX_PORTALS = 16;
-/** The lowest and highest port that a portal can use. */
-export const MIN_PORT = 1;
-export const MAX_PORT = 65535;
-export type GithubEventKind =
-  | "issue.opened"
-  | "issue.closed"
-  | "issue.comment"
-  | "pr.opened"
-  | "pr.closed"
-  | "pr.merged"
-  | "pr.review"
-  | "pr.review_comment"
-  | "ci.completed";
-export type GithubSubscriptionFilter =
-  | { type: "repo" }
-  | { type: "number"; number: number }
-  | { type: "branch"; branch: string };
-/** A thread's subscription to GitHub events of its project repo (#579). */
-export type GithubSubscription = {
-  id: string;
-  threadId: string;
-  /** The sender of each event message. */
-  subscriberUserId: string;
-  repo: string;
-  kinds: GithubEventKind[];
-  filter: GithubSubscriptionFilter;
-  includeOutsideAuthors: boolean;
-  createdAt: string;
-  expiresAt: string;
-  endedAt: string | null;
-  endReason:
-    | "unsubscribed"
-    | "expired"
-    | "closed"
-    | "archived"
-    | "deleted"
-    | "left"
-    | null;
+export type {
+  AddPortalRequest,
+  GithubEventKind,
+  GithubSubscription,
+  GithubSubscriptionFilter,
+  GithubSubscriptionListResponse,
+  Passkey,
+  Portal,
+  PortalListResponse,
+  PortalResponse,
+  SessionInfo,
 };
-/** A port of the thread's husk that members open at `url` (#78 D7). */
-export type Portal = {
-  port: number;
-  url: string;
-  /** The title of the service on the port, from the untrusted husk (#161). */
-  title: string | null;
-  /** The ID of the user who added the portal, or null if a service did. */
-  createdBy: string | null;
-  createdAt: string;
-};
-export type Passkey = {
-  id: string;
-  name: string;
-  createdAt: string;
-  lastUsedAt: string;
-};
-export type SecondFactors = {
-  totp: boolean;
-  passkeys: Passkey[];
-  recoveryCodesLeft: number;
-};
+// The portal limits (#78 D7) come from protocol.
+export { MAX_PORT, MAX_PORTALS, MIN_PORT };
+export type SecondFactors = SecondFactorStatus;
 /** The response to adding a TOTP app or a passkey. */
-export type FactorAdded = {
-  recoveryCodes?: string[];
-  stage: Stage;
-  csrfToken: string;
-};
-export type SessionInfo = {
-  id: string;
-  current: boolean;
-  stage: Stage;
-  createdAt: string;
-  lastUsedAt: string;
-  expiresAt: string;
-  userAgent: string;
-  ip: string;
-};
-export type McpToken = {
-  id: string;
-  name: string;
-  scope: "read" | "send";
-  createdAt: string;
-  expiresAt: string;
-  lastUsedAt: string | null;
-  expired: boolean;
-};
-export type AnthropicCredential = {
-  kind: "api-key" | "subscription";
-  last4: string;
-  updatedAt: string;
-};
+export type { FactorAdded };
+export type McpToken = McpTokenView;
+export type { AnthropicCredential };
 /**
- * A personal or project secret. The API never sends its value. `reserved` is
- * true for a name that became reserved after the server stored the secret;
- * the server never sends such a secret to a husk.
+ * A personal or project secret in a list. The API never sends its value.
+ * `reserved` is true for a name that became reserved after the server stored
+ * the secret; the server never sends such a secret to a husk.
  */
-export type SecretInfo = { name: string; updatedAt: string; reserved: boolean };
-export type AdminUser = User & {
-  hasSecondFactor: boolean;
-  /** How many turns the user can run at one time. Null: the server default. */
-  maxConcurrentTurns: number | null;
-  createdAt: string;
-};
-/** A host agent, as `GET /api/admin/hosts` returns it. */
-export type HostInfo = {
-  id: string;
-  /** Whether the host agent is connected now, from the live connection. */
-  connected: boolean;
-  connectedSince: string | null;
-  /** The host's last capacity report. Null: it never sent one. */
-  capacity: Capacity | null;
-  /** How many husks are placed on the host and not deleted or failed. */
-  husks: number;
+export type SecretInfo = SecretListItem;
+export type {
+  AdminUser,
+  HostInfo,
+  InviteInfo,
+  PutSecretRequest,
+  SecretListResponse,
+  SecretResponse,
 };
 /**
  * The auto-update state that `hd-setup` pushes into hd-control, as
  * `GET /api/admin/auto-update` returns it. Null: the server cannot read it.
  */
-export type AutoUpdateInfo = {
-  on: boolean;
-  lastCheck: string | null;
-  lastResult: string | null;
-  /** The last failed auto-update, until a successful update or `on`. */
-  failed: { at: string | null; reason: string } | null;
-} | null;
-export type InviteInfo = {
-  id: string;
-  createdAt: string;
-  expiresAt: string;
-  usedAt: string | null;
-  usedByUserId: string | null;
+export type AutoUpdateInfo = ProtocolAutoUpdateInfo | null;
+export type { Repo };
+/** `GET /api/github/connection`. */
+export type GithubConnection = GithubConnectionResponse;
+export type {
+  GithubConnectRequest,
+  GithubConnectResponse,
+  GithubReposResponse,
 };
-export type Repo = { repo: string; private: boolean; defaultBranch: string };
 export type PasskeyRequestOptions = PublicKeyCredentialRequestOptionsJSON;
 export type PasskeyCreationOptions = PublicKeyCredentialCreationOptionsJSON;
 
@@ -335,13 +265,17 @@ export class Api {
       if (error.code === "unauthenticated") this.onUnauthenticated?.();
       throw error;
     }
-    if (isRecord(data) && typeof data.csrfToken === "string") {
-      this.csrfToken = data.csrfToken;
+    // The session, a login step, and an added second factor give a new CSRF
+    // token. The session and a reauth give `reauthUntil`.
+    const fields: Partial<Pick<ProtocolSession, "csrfToken" | "reauthUntil">> =
+      isRecord(data) ? data : {};
+    if (typeof fields.csrfToken === "string") {
+      this.csrfToken = fields.csrfToken;
     }
-    if (isRecord(data) && "reauthUntil" in data) {
+    if ("reauthUntil" in fields) {
       this.reauthUntil =
-        typeof data.reauthUntil === "string"
-          ? Date.parse(data.reauthUntil)
+        typeof fields.reauthUntil === "string"
+          ? Date.parse(fields.reauthUntil)
           : null;
     }
     return data as T;
@@ -371,7 +305,10 @@ export class Api {
 }
 
 function toApiError(response: Response, data: unknown): ApiError {
-  const error = isRecord(data) && isRecord(data.error) ? data.error : {};
+  // A proxy, or a newer server, can send another body, so each field is
+  // checked.
+  const error: Partial<Record<keyof ErrorBody["error"], unknown>> =
+    isRecord(data) && isRecord(data.error) ? data.error : {};
   const header = Number(response.headers.get("Retry-After"));
   const retryAfter =
     typeof error.retryAfterSeconds === "number"
@@ -400,10 +337,8 @@ export const api = new Api();
 const orList = (items: readonly string[]) =>
   new Intl.ListFormat("en-US", { type: "disjunction" }).format(items);
 
-const errorTexts: Record<string, string> = {
+const errorTexts: Partial<Record<ErrorCode, string>> = {
   "invalid-credentials": "The username, password, or code is not correct.",
-  "weak-password":
-    "That password is on the list of common passwords. Choose another one.",
   "username-taken": "That username is taken.",
   "invite-invalid":
     "This invite link does not work. It was used, it expired, or an admin deleted it.",
@@ -430,6 +365,8 @@ const errorTexts: Record<string, string> = {
   "invalid-port": `A port is a whole number from ${MIN_PORT} to ${MAX_PORT}.`,
   "portal-limit": `This thread has ${MAX_PORTALS} portals, the maximum. Delete one first.`,
   "project-has-threads": "Delete the threads of this project first.",
+  "thread-has-subthreads":
+    "Subthreads share the husk of this thread. Delete the subthreads first, then delete this thread.",
   "reauth-required": "You must confirm your identity to do this.",
   "user-not-found": "No user has that username.",
   "not-found": "It does not exist, or you do not have access to it.",
@@ -449,6 +386,22 @@ export function totpErrorText(error: unknown): string {
   return errorText(error);
 }
 
+/**
+ * A message for a failed passkey registration. The server refuses a passkey
+ * with `invalid-credentials`, the same code as a wrong password.
+ */
+export function passkeyErrorText(error: unknown): string {
+  if (error instanceof ApiError && error.code === "invalid-credentials") {
+    return "The passkey was not accepted. Try again, or use another passkey.";
+  }
+  return errorText(error);
+}
+
+/** Whether `errorTexts` has a text for a code from the server. */
+function hasErrorText(code: string | null): code is ErrorCode {
+  return code !== null && Object.hasOwn(errorTexts, code);
+}
+
 /** A message for the user about a failed request. */
 export function errorText(error: unknown): string {
   if (error instanceof ApiError) {
@@ -457,7 +410,9 @@ export function errorText(error: unknown): string {
         ? "Too many attempts. Wait, then try again."
         : `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`;
     }
-    return (error.code && errorTexts[error.code]) ?? error.message;
+    return (
+      (hasErrorText(error.code) && errorTexts[error.code]) || error.message
+    );
   }
   if (error instanceof Error) return error.message;
   return String(error);

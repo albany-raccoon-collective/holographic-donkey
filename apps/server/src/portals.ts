@@ -1,7 +1,13 @@
 import http from "node:http";
 import { Duplex } from "node:stream";
 import {
+  AddPortalRequestSchema,
+  MAX_PORTALS,
   PORTAL_URL_PORT,
+  type Portal,
+  type PortalListResponse,
+  PortalPortSchema,
+  type PortalResponse,
   type PortalUrlPattern,
   PortalUrlPatternSchema,
   type ServiceState,
@@ -25,6 +31,7 @@ import {
 } from "./http.ts";
 import { type HostHub, MAX_PORTAL_CHANNELS, PortalBusyError } from "./hub.ts";
 import type { HuskServices } from "./husk-services.ts";
+import { currentHuskId } from "./husks.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { memberThread } from "./routes/threads.ts";
@@ -41,8 +48,7 @@ import type { StartOutcome, Turns } from "./turns.ts";
 // port, so one channel carries many requests.
 
 export const PORTAL_COOKIE = "__Host-hd_portal";
-/** The most portals in one thread. */
-export const MAX_PORTALS = 16;
+
 const CODE_TTL_SECONDS = 60;
 /** An idle keep-alive channel closes after this time. */
 const IDLE_CHANNEL_MS = 30_000;
@@ -376,7 +382,7 @@ export class Portals {
    * A member's portals, in port order: `GET /api/threads/:id/portals` and
    * the MCP tool `list_portals`.
    */
-  async list(userId: string, threadId: string) {
+  async list(userId: string, threadId: string): Promise<Portal[]> {
     const thread = await memberThread(this.deps.db, userId, threadId);
     const rows = await this.deps.db.query(
       "SELECT * FROM portals WHERE thread_id = $1 ORDER BY port",
@@ -398,25 +404,26 @@ export class Portals {
         handler: async (ctx) =>
           json({
             portals: await this.list(userOf(ctx), ctx.params.id as string),
-          }),
+          } satisfies PortalListResponse),
       },
       {
         method: "POST",
         pattern: "/api/threads/:id/portals",
         access: ["active"],
         handler: async (ctx) => {
-          const { port } = await body(ctx, z.object({ port: z.unknown() }));
-          if (
-            typeof port !== "number" ||
-            !Number.isInteger(port) ||
-            port < 1 ||
-            port > 65535
-          ) {
+          // The port is checked here, so that a bad one gets invalid-port.
+          const input = await body(
+            ctx,
+            AddPortalRequestSchema.extend({ port: z.unknown() }),
+          );
+          const checked = PortalPortSchema.safeParse(input.port);
+          if (!checked.success) {
             throw new HttpError(
               "invalid-port",
               "The port must be a whole number from 1 to 65535.",
             );
           }
+          const port = checked.data;
           const thread = await memberThread(
             db,
             userOf(ctx),
@@ -452,7 +459,10 @@ export class Portals {
             );
             return { row: inserted as Row, created: true };
           });
-          return json({ portal: this.view(row) }, created ? 201 : 200);
+          return json(
+            { portal: this.view(row) } satisfies PortalResponse,
+            created ? 201 : 200,
+          );
         },
       },
       {
@@ -607,7 +617,7 @@ export class Portals {
     }
   }
 
-  private view(row: Row) {
+  private view(row: Row): Portal {
     const port = Number(row.port);
     return {
       port,
@@ -856,9 +866,8 @@ export class Portals {
     const husks = this.deps.turns.husks;
     const husk = await one(
       this.deps.db,
-      `SELECT id, host_id, state FROM husks
-       WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed')
-       ORDER BY created_at DESC LIMIT 1`,
+      // A subthread's portal uses its owner's husk (#613).
+      `SELECT id, host_id, state FROM husks WHERE id = (${currentHuskId("$1")})`,
       [threadId],
     );
     if (husk?.state === "running" && husk.host_id) {

@@ -1,3 +1,4 @@
+import type { ErrorBody, ErrorCode } from "@holographic-donkey/protocol";
 import type { z } from "zod";
 import type { Session, Stage, User } from "./auth/sessions.ts";
 
@@ -15,53 +16,6 @@ export const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };
-
-export type ErrorCode =
-  | "invalid-request"
-  | "weak-password"
-  | "invalid-name"
-  | "reserved-name"
-  | "invalid-value"
-  | "invalid-port"
-  | "unauthenticated"
-  | "invalid-credentials"
-  | "origin-mismatch"
-  | "host-mismatch"
-  | "csrf-invalid"
-  | "second-factor-required"
-  | "reauth-required"
-  | "forbidden"
-  | "repo-not-reachable"
-  | "not-found"
-  | "invite-invalid"
-  | "user-not-found"
-  | "conflict"
-  | "username-taken"
-  | "last-second-factor"
-  | "github-not-connected"
-  | "anthropic-credential-missing"
-  | "turn-ended"
-  | "project-has-threads"
-  | "repo-mismatch"
-  | "too-many-secrets"
-  | "portal-limit"
-  | "not-blocked"
-  | "turn-active"
-  | "sender-at-cap"
-  | "subscription-limit"
-  | "github-unavailable"
-  | "thread-archived"
-  | "unsupported-media-type"
-  | "result-too-large"
-  | "rate-limited"
-  | "turn-start-limit"
-  | "open-thread-limit"
-  | "turn-message-limit"
-  | "hop-limit"
-  | "husk-call-rate"
-  | "sender-call-rate"
-  | "internal"
-  | "backup-delete-failed";
 
 const STATUS: Record<ErrorCode, number> = {
   "invalid-request": 400,
@@ -89,6 +43,7 @@ const STATUS: Record<ErrorCode, number> = {
   "anthropic-credential-missing": 409,
   "turn-ended": 409,
   "project-has-threads": 409,
+  "thread-has-subthreads": 409,
   "repo-mismatch": 409,
   "too-many-secrets": 409,
   "portal-limit": 409,
@@ -115,7 +70,7 @@ export class HttpError extends Error {
   constructor(
     readonly code: ErrorCode,
     message: string,
-    readonly extra: Record<string, unknown> = {},
+    readonly extra: Omit<ErrorBody["error"], "code" | "message"> = {},
     readonly headers: Record<string, string> = {},
   ) {
     super(message);
@@ -127,7 +82,9 @@ export class HttpError extends Error {
 
   toResponse(): Response {
     return Response.json(
-      { error: { code: this.code, message: this.message, ...this.extra } },
+      {
+        error: { code: this.code, message: this.message, ...this.extra },
+      } satisfies ErrorBody,
       { status: this.status, headers: this.headers },
     );
   }

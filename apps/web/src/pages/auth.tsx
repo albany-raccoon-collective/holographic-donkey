@@ -1,3 +1,12 @@
+import type {
+  AcceptInviteRequest,
+  InviteResponse,
+  LoginRequest,
+  PasskeyLoginRequest,
+  RecoveryCodeRequest,
+  RecoveryLoginResponse,
+  TotpCodeRequest,
+} from "@holographic-donkey/protocol";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { type FormEvent, type ReactNode, useState } from "react";
 import {
@@ -7,6 +16,11 @@ import {
   type Session,
   totpErrorText,
 } from "../api.ts";
+import {
+  PASSWORD_MAX,
+  PASSWORD_MIN,
+  passwordLengthProblem,
+} from "../limits.ts";
 import { navigate } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 import {
@@ -37,8 +51,8 @@ function AuthCard({
 
 async function passkeyLogin(): Promise<AuthResult> {
   return api.post<AuthResult>("/api/auth/passkey", {
-    response: await passkeyAssertion(),
-  });
+    response: { ...(await passkeyAssertion()) },
+  } satisfies PasskeyLoginRequest);
 }
 
 export function LoginPage({ onSession }: { onSession: OnSession }) {
@@ -49,7 +63,10 @@ export function LoginPage({ onSession }: { onSession: OnSession }) {
     event.preventDefault();
     action.run(async () => {
       onSession(
-        await api.post<AuthResult>("/api/auth/login", { username, password }),
+        await api.post<AuthResult>("/api/auth/login", {
+          username,
+          password,
+        } satisfies LoginRequest),
       );
     });
   };
@@ -117,13 +134,14 @@ export function SecondFactorPage({
           onSession(
             await api.post<AuthResult>("/api/auth/second-factor/totp", {
               code: code.trim(),
-            }),
+            } satisfies TotpCodeRequest),
           );
           return;
         }
-        const result = await api.post<
-          AuthResult & { recoveryCodesLeft: number }
-        >("/api/auth/second-factor/recovery", { code: code.trim() });
+        const result = await api.post<RecoveryLoginResponse>(
+          "/api/auth/second-factor/recovery",
+          { code: code.trim() } satisfies RecoveryCodeRequest,
+        );
         setCodesLeft(result.recoveryCodesLeft);
         // Let the user read how many codes are left before going on.
         setTimeout(() => onSession(result), 2500);
@@ -253,10 +271,7 @@ export function InvitePage({
   onSession: OnSession;
 }) {
   const invite = useLoad(
-    () =>
-      api.get<{ expiresAt: string }>(
-        `/api/invites/${encodeURIComponent(token)}`,
-      ),
+    () => api.get<InviteResponse>(`/api/invites/${encodeURIComponent(token)}`),
     [token],
   );
   const [form, setForm] = useState({
@@ -274,6 +289,11 @@ export function InvitePage({
       action.setError("The two passwords are different.");
       return;
     }
+    const lengthProblem = passwordLengthProblem(form.password);
+    if (lengthProblem) {
+      action.setError(lengthProblem);
+      return;
+    }
     action.run(async () => {
       const result = await api.post<AuthResult>(
         `/api/invites/${encodeURIComponent(token)}/accept`,
@@ -281,7 +301,7 @@ export function InvitePage({
           username: form.username.trim().toLowerCase(),
           displayName: form.displayName.trim(),
           password: form.password,
-        },
+        } satisfies AcceptInviteRequest,
       );
       // Take the token out of the address bar and the history.
       navigate("/", true);
@@ -321,13 +341,14 @@ export function InvitePage({
             onChange={(event) => set("displayName")(event.target.value)}
           />
         </Field>
-        <Field label="Password" hint="12 to 128 characters. Any characters.">
+        <Field
+          label="Password"
+          hint={`${PASSWORD_MIN} to ${PASSWORD_MAX} characters. Any characters.`}
+        >
           <input
             type="password"
             autoComplete="new-password"
             required
-            minLength={12}
-            maxLength={128}
             value={form.password}
             onChange={(event) => set("password")(event.target.value)}
           />

@@ -47,7 +47,13 @@ import {
 } from "./github.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
-import { currentHuskId, Husks, runJob } from "./husks.ts";
+import {
+  currentHuskId,
+  Husks,
+  huskOwnerOf,
+  runJob,
+  subthreadIds,
+} from "./husks.ts";
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import type { Templates } from "./templates.ts";
@@ -95,6 +101,35 @@ export const restoreFailedReason = (message: string) =>
 /** The longest `restore-failed` message the server stores and shows. */
 export const RESTORE_MESSAGE_MAX = 500;
 
+/** The checkout of the project's repo in a husk. */
+export const REPO_DIR = "/workspace/repo";
+
+/** The folder of the subthreads' worktrees in a husk (#608 decision 6C). */
+export const WORKTREES_DIR = "/workspace/worktrees";
+
+/** The command that removes a deleted subthread's worktree (#613). */
+export const WORKTREE_REMOVE_COMMAND = (path: string) => [
+  "git",
+  "-C",
+  REPO_DIR,
+  "worktree",
+  "remove",
+  "--force",
+  path,
+];
+
+/** How long each worktree `exec` job may run in the husk. */
+const WORKTREE_EXEC_TIMEOUT_MS = 60_000;
+
+/**
+ * How long the server waits for the answer of each worktree `exec` job
+ * (#654). The owner's lock is held while it waits, so this is short.
+ */
+export const WORKTREE_EXEC_WAIT_MS = WORKTREE_EXEC_TIMEOUT_MS + 15_000;
+
+/** The `thread_notices.kind` when a deleted subthread's worktree stays (#613). */
+export const WORKTREE_NOT_REMOVED_KIND = "worktree-not-removed";
+
 /** What `startFresh` did. */
 export type StartFreshOutcome = "done" | "not-blocked" | "delete-failed";
 
@@ -118,7 +153,10 @@ type HuskOutcome =
   | { failed: string };
 
 /** What `startHusk` did. */
-export type StartOutcome = "running" | TurnWaiting | { error: string };
+export type StartOutcome =
+  | "running"
+  | Exclude<TurnWaiting, "husk">
+  | { error: string };
 
 /** A stored turn event and its `seq`. */
 type StoredEvent = { seq: number; event: AgentEvent };
@@ -151,6 +189,8 @@ export interface TurnsDeps {
   turnStartTimeoutMs?: number;
   /** How long a channel waits for `runner.accepts`. Default `RUNNER_ACCEPTS_TIMEOUT_MS`. */
   runnerAcceptsTimeoutMs?: number;
+  /** How long the server waits for each worktree `exec` job. Default `WORKTREE_EXEC_WAIT_MS` (#654). */
+  worktreeExecWaitMs?: number;
   now: () => Date;
 }
 
@@ -353,7 +393,15 @@ async function insertTurn(
 export class Turns {
   readonly husks: Husks;
   private readonly channels = new Map<string, AgentChannel>();
+  /** One lock for each husk owner: the owner and its subthreads share it (#613). */
   private readonly locks = new Map<string, Promise<void>>();
+  /**
+   * The husk owner of each thread that is not deleted (#613). It never
+   * changes, so it is kept until the thread's delete (#654).
+   */
+  private readonly owners = new Map<string, string>();
+  /** Lock calls that wait for their thread's owner, for `idle`. */
+  private readonly resolving = new Set<Promise<void>>();
   /**
    * The store and publish of each thread's turn events run one at a time
    * (#568), so readers see and get them in `seq` order. Not `locks`: a pump
@@ -404,7 +452,7 @@ export class Turns {
       lock: (threadId, fn) => this.withThread(threadId, fn),
       huskState: (hostId, report) => this.huskState(hostId, report),
       onRoom: () => this.kickWaiting(),
-      onThreadChanged: (threadId) => this.onThreadChanged?.(threadId),
+      onThreadChanged: (threadId) => this.huskChanged(threadId),
     });
     this.caps = new SenderCaps({
       db: deps.db,
@@ -522,7 +570,9 @@ export class Turns {
    * key: the same turn ID again returns the same thread and turn and makes
    * nothing, also for two calls at the same time. `created` is false then.
    * `from` marks an agent message, and makes its thread the new thread's
-   * parent (#370).
+   * parent (#370). With `huskThreadId`, the new thread is a subthread
+   * (#613): it runs in the husk of that thread, which must not be deleted,
+   * and it gets the members of its parent, the thread of `from`.
    */
   async start(
     projectId: string,
@@ -533,6 +583,7 @@ export class Turns {
     model: ModelChoice | null,
     effort: Effort | null,
     from?: MessageFrom,
+    huskThreadId?: string,
   ) {
     const db = this.deps.db;
     const used = new Error("turn ID in use");
@@ -549,6 +600,20 @@ export class Turns {
             from.threadId,
           ]);
         }
+        // The race (#613, #608 decision 4A): a delete of the owner and this
+        // start run at the same time. The delete locks the owner row with
+        // FOR UPDATE, finds no subthread, and sets deleted_at. Without this
+        // check, the start then commits a subthread on a deleted owner, and
+        // nothing can delete the owner's husk for it. FOR KEY SHARE waits
+        // for the delete's commit, and then reads the new deleted_at.
+        if (huskThreadId) {
+          const owner = await one(
+            tx,
+            "SELECT deleted_at FROM threads WHERE id = $1 FOR KEY SHARE",
+            [huskThreadId],
+          );
+          if (!owner || owner.deleted_at) throw notFound();
+        }
         // The limits of a husk call (#371), before this thread exists, so
         // that the counts do not hold it.
         const hopCount =
@@ -562,9 +627,9 @@ export class Turns {
           ));
         // depth: the parent's depth plus 1, or 0 (#371). No cap.
         await tx.query(
-          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth)
+          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth, husk_thread_id)
            VALUES ($1, $2, $3, $4, $5, $5, $6, $7,
-             coalesce((SELECT p.depth + 1 FROM threads p WHERE p.id = $6), 0))`,
+             coalesce((SELECT p.depth + 1 FROM threads p WHERE p.id = $6), 0), $8)`,
           [
             threadId,
             projectId,
@@ -573,12 +638,22 @@ export class Turns {
             this.deps.now(),
             from?.threadId ?? null,
             from?.turnId ?? null,
+            huskThreadId ?? null,
           ],
         );
         await tx.query(
           "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
           [threadId, creatorUserId],
         );
+        // A subthread gets its parent's members (#608 decision 2A).
+        if (huskThreadId && from) {
+          await tx.query(
+            `INSERT INTO thread_members (thread_id, user_id)
+             SELECT $1, user_id FROM thread_members WHERE thread_id = $2
+             ON CONFLICT DO NOTHING`,
+            [threadId, from.threadId],
+          );
+        }
         // A second call with this turn ID waits here for the first to end.
         // Then it rolls back its thread.
         const inserted = await insertTurn(tx, {
@@ -795,21 +870,20 @@ export class Turns {
     };
   }
 
-  /** Deletes a thread's husk and ends its turns. */
+  /**
+   * Deletes a thread's husk and ends its turns. A subthread has no husk of
+   * its own (#613): its running turn stops in the owner's husk, and its
+   * worktree is removed from that husk.
+   */
   async deleteThread(threadId: string): Promise<void> {
-    const queued = await this.storeEvents(threadId, async (tx, insert) => {
-      const rows = await tx.query<{ id: string }>(
-        `UPDATE turns SET status = 'cancelled', ended_at = $2
-         WHERE thread_id = $1 AND status = 'queued' RETURNING id`,
-        [threadId, this.deps.now()],
-      );
-      const stored = [];
-      for (const { id } of rows) {
-        stored.push(await this.storeEnded(insert, id, { status: "cancelled" }));
-      }
-      return stored;
-    });
-    for (const ended of queued) await this.publishEnded(threadId, ended);
+    const ownerId = await this.huskOwner(threadId);
+    // The thread is deleted, so `huskOwner` keeps no new entry for it.
+    this.owners.delete(threadId);
+    if (ownerId !== threadId) {
+      await this.deleteSubthread(ownerId, threadId);
+      return;
+    }
+    await this.cancelQueued(threadId);
     // The running turn ends now, even if its host is away.
     const running = await this.deps.db.query<{ id: string }>(
       "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running'",
@@ -858,6 +932,138 @@ export class Turns {
     }
   }
 
+  /** Cancels the queued turns of a deleted thread, and publishes their ends. */
+  private async cancelQueued(threadId: string): Promise<void> {
+    const queued = await this.storeEvents(threadId, async (tx, insert) => {
+      const rows = await tx.query<{ id: string }>(
+        `UPDATE turns SET status = 'cancelled', ended_at = $2
+         WHERE thread_id = $1 AND status = 'queued' RETURNING id`,
+        [threadId, this.deps.now()],
+      );
+      const stored = [];
+      for (const { id } of rows) {
+        stored.push(await this.storeEnded(insert, id, { status: "cancelled" }));
+      }
+      return stored;
+    });
+    for (const ended of queued) await this.publishEnded(threadId, ended);
+  }
+
+  /**
+   * Ends the turns of a deleted subthread (#613). Its running turn gets
+   * `turn.stop` in the owner's husk, and the next turn of the husk starts.
+   * Then the server removes the subthread's worktree in the background.
+   */
+  private async deleteSubthread(
+    ownerId: string,
+    threadId: string,
+  ): Promise<void> {
+    await this.cancelQueued(threadId);
+    const running = await this.deps.db.query<{ id: string; husk_id: string }>(
+      "SELECT id, husk_id FROM turns WHERE thread_id = $1 AND status = 'running'",
+      [threadId],
+    );
+    const outcome = {
+      status: "failed" as const,
+      reason: THREAD_DELETED_REASON,
+    };
+    for (const turn of running) {
+      this.unsent.delete(turn.id);
+      // The turn ends now, even if the runner does not hear the stop.
+      this.write(turn.husk_id, { type: "turn.stop", turnId: turn.id, outcome });
+      await this.end(threadId, turn.id, outcome);
+    }
+    this.kick(ownerId);
+    void this.removeWorktree(ownerId, threadId).catch((error) =>
+      this.deps.log.error("subthread worktree removal failed", {
+        threadId,
+        error,
+      }),
+    );
+  }
+
+  /**
+   * Removes the worktree of a deleted subthread from its owner's husk
+   * (#613, #608 decision 6C), under the owner's lock, so the husk does not
+   * pause during it. A missing worktree needs nothing. If the husk is not
+   * running, or a job fails, the server posts a notice on the owner.
+   */
+  private removeWorktree(ownerId: string, threadId: string): Promise<void> {
+    const path = `${WORKTREES_DIR}/${threadId}`;
+    return this.withThread(ownerId, async () => {
+      const husk = await one(
+        this.deps.db,
+        `SELECT id, host_id, state FROM husks WHERE id = (${currentHuskId("$1")})`,
+        [ownerId],
+      );
+      let problem: string | undefined;
+      if (
+        husk?.state !== "running" ||
+        !husk.host_id ||
+        !this.deps.hub.isConnected(husk.host_id as string)
+      ) {
+        problem = "the husk is not running";
+      } else {
+        const exec = async (command: string[]) => {
+          const result = await runJob(
+            this.deps.hub,
+            this.deps.worktreeExecWaitMs ?? WORKTREE_EXEC_WAIT_MS,
+            husk.host_id as string,
+            `exec:${husk.id}:${crypto.randomUUID()}`,
+            {
+              kind: "exec",
+              huskId: husk.id as string,
+              command,
+              timeoutMs: WORKTREE_EXEC_TIMEOUT_MS,
+            },
+          );
+          if (result === "timeout")
+            return { failed: "the host did not answer" };
+          if (!result.ok) return { failed: result.error.message };
+          if (result.output.kind !== "exec")
+            return { failed: "no exec output" };
+          return {
+            exitCode: result.output.exitCode,
+            stderr: result.output.stderr,
+          };
+        };
+        // `test -e` exits 1 when the path is not there.
+        const found = await exec(["test", "-e", path]);
+        if ("failed" in found) {
+          problem = found.failed;
+        } else if (found.exitCode === 0) {
+          const removed = await exec(WORKTREE_REMOVE_COMMAND(path));
+          if ("failed" in removed) problem = removed.failed;
+          else if (removed.exitCode !== 0) {
+            problem =
+              removed.stderr.trim().slice(0, 300) ||
+              `exit code ${removed.exitCode}`;
+          }
+        } else if (found.exitCode !== 1) {
+          problem = `exit code ${found.exitCode}`;
+        }
+      }
+      if (!problem) return;
+      // The host's text can hold a value (#299).
+      problem = (await this.secretMask(ownerId)).text(problem);
+      this.deps.log.warn("subthread worktree not removed", {
+        ownerId,
+        threadId,
+        problem,
+      });
+      await this.deps.db.query(
+        "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+        [
+          ownerId,
+          `The worktree ${path} of the deleted subthread ${threadId} was not removed (${problem}). Remove it in the husk with: git -C ${REPO_DIR} worktree remove --force ${path}`,
+          WORKTREE_NOT_REMOVED_KIND,
+          this.deps.now(),
+        ],
+      );
+      this.onThreadChanged?.(ownerId);
+    });
+  }
+
   /**
    * Records a husk's state. A deleted husk fails its running turn. A report
    * from a host that does not own the husk changes nothing.
@@ -888,6 +1094,7 @@ export class Turns {
       ],
     );
     if (!row) return;
+    // The husk's owner (#613). A running turn can be a subthread's.
     const threadId = row.thread_id as string;
     if (GIT_TOKEN_END_STATES.has(report.state)) {
       await this.revokeGitTokens(report.huskId);
@@ -914,15 +1121,18 @@ export class Turns {
         this.channels.get(report.huskId)?.channel.close(`husk ${report.state}`);
         this.channels.delete(report.huskId);
       }
-      const running = await this.deps.db.query<{ id: string }>(
-        "SELECT id FROM turns WHERE husk_id = $1 AND status = 'running'",
+      const running = await this.deps.db.query<{
+        id: string;
+        thread_id: string;
+      }>(
+        "SELECT id, thread_id FROM turns WHERE husk_id = $1 AND status = 'running'",
         [report.huskId],
       );
-      for (const { id } of running) {
-        await this.end(threadId, id, { status: "failed", reason });
+      for (const turn of running) {
+        await this.end(turn.thread_id, turn.id, { status: "failed", reason });
       }
     }
-    this.onThreadChanged?.(threadId);
+    this.huskChanged(threadId);
     this.kick(threadId);
     // A husk that paused, stopped, failed, or went away may free room.
     if (report.state !== "running" && report.state !== "creating") {
@@ -996,15 +1206,22 @@ export class Turns {
       });
       return refuse("no-active-turn", "This host has no such husk.");
     }
+    // A request that names its turn (#616, #617) is served only while that
+    // turn runs in this husk. One that names no turn is the fallback rule.
+    const named = request.request.turnId;
     if (request.request.kind === "turn") {
-      const row = await one(
-        this.deps.db,
-        `SELECT tt.turn_id, tt.token_sealed, tt.expires_at
-         FROM turn_tokens tt JOIN turns t ON t.id = tt.turn_id
+      // The husk's running turns, or only the named one. With no name, the
+      // token is served only while exactly one turn runs in the husk, so a
+      // turn never gets the token of another turn that runs at the same time.
+      const rows = await this.deps.db.query(
+        `SELECT t.id AS turn_id, tt.token_sealed, tt.expires_at
+         FROM turns t LEFT JOIN turn_tokens tt ON tt.turn_id = t.id
+           AND tt.revoked_at IS NULL AND tt.expires_at > $3
          WHERE t.husk_id = $1 AND t.status = 'running'
-           AND tt.revoked_at IS NULL AND tt.expires_at > $2`,
-        [request.huskId, this.deps.now()],
+           AND ($2::text IS NULL OR t.id = $2)`,
+        [request.huskId, named ?? null, this.deps.now()],
       );
+      const row = rows.length === 1 ? rows[0] : undefined;
       if (!row?.token_sealed) {
         return refuse("no-active-turn", "No turn is running in this husk.");
       }
@@ -1023,20 +1240,26 @@ export class Turns {
     // One exception: a spawn clones the repo before its turn runs. So a
     // creating husk whose thread has a queued turn gets a read token, and the
     // repo check below keeps it to the project's repo.
+    // A github request that names no turn is served while any turn of the
+    // husk runs, because every thread in a husk has one creator (#608 2A).
     const running = await one(
       this.deps.db,
-      "SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'",
-      [request.huskId],
+      `SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'
+         AND ($2::text IS NULL OR id = $2)`,
+      [request.huskId, named ?? null],
     );
     // A husk that a portal starts has no turn, so it clones the same way.
+    // The clone names no turn.
     const cloning =
       !running &&
+      named === undefined &&
       permission === "read" &&
       husk.state === "creating" &&
       (this.portalStarts.has(husk.thread_id as string) ||
         (await one(
           this.deps.db,
-          "SELECT 1 FROM turns WHERE thread_id = $1 AND status = 'queued'",
+          `SELECT 1 FROM turns t JOIN threads th ON th.id = t.thread_id
+           WHERE ${huskOwnerOf("th")} = $1 AND t.status = 'queued'`,
           [husk.thread_id],
         )));
     if (!running && !cloning) {
@@ -1316,24 +1539,78 @@ export class Turns {
 
   /** Waits until every queued pump of every thread has run. For tests. */
   async idle(): Promise<void> {
+    const pending = () => [...this.locks.values(), ...this.resolving];
     let before: Promise<void>[];
     do {
-      before = [...this.locks.values()];
+      before = pending();
       await Promise.all(before);
       await Promise.all([...this.channels.values()].map((c) => c.queue));
-    } while ([...this.locks.values()].some((lock) => !before.includes(lock)));
+    } while (pending().some((lock) => !before.includes(lock)));
   }
 
-  /** Runs `pump` for a thread after any pump already running for it. */
+  /**
+   * Runs `pump` for the husk of a thread after any pump already running for
+   * it. The pump handles the turns of every thread in the husk (#613).
+   */
   kick(threadId: string): void {
     void this.withThread(threadId, () => this.pump(threadId)).catch((error) =>
       this.deps.log.error("thread pump failed", { threadId, error }),
     );
   }
 
-  /** Runs `fn` after every pump and husk action already queued for the thread. */
+  /**
+   * The thread that owns the husk of `threadId` (#613): the thread itself,
+   * or the owner of a subthread. A thread that does not exist is its own.
+   */
+  private async huskOwner(threadId: string): Promise<string> {
+    const known = this.owners.get(threadId);
+    if (known !== undefined) return known;
+    const row = await one<{ owner: string; deleted: boolean }>(
+      this.deps.db,
+      `SELECT ${huskOwnerOf()} AS owner, deleted_at IS NOT NULL AS deleted
+       FROM threads WHERE id = $1`,
+      [threadId],
+    );
+    if (!row) return threadId;
+    // A deleted thread's entry is not kept, so `owners` does not grow (#654).
+    if (!row.deleted) this.owners.set(threadId, row.owner);
+    return row.owner;
+  }
+
+  /**
+   * Runs `fn` after every pump and husk action already queued for the
+   * thread's husk. A subthread takes the lock of its husk's owner (#613), so
+   * the turns, the lifecycle actions, and the terminal of one husk never run
+   * at the same time.
+   */
   private withThread<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
-    return withKeyLock(this.locks, threadId, fn);
+    const owner = this.owners.get(threadId);
+    if (owner !== undefined) return withKeyLock(this.locks, owner, fn);
+    const result = this.huskOwner(threadId).then((id) =>
+      withKeyLock(this.locks, id, fn),
+    );
+    const tracked = result.then(
+      () => {},
+      () => {},
+    );
+    this.resolving.add(tracked);
+    void tracked.then(() => this.resolving.delete(tracked));
+    return result;
+  }
+
+  /**
+   * Tells the pages of the owner and of each of its subthreads that the
+   * husk changed (#613): a subthread shows its owner's husk.
+   */
+  private huskChanged(ownerId: string): void {
+    this.onThreadChanged?.(ownerId);
+    void subthreadIds(this.deps.db, ownerId)
+      .then((ids) => {
+        for (const id of ids) this.onThreadChanged?.(id);
+      })
+      .catch((error) =>
+        this.deps.log.error("subthread views not sent", { ownerId, error }),
+      );
   }
 
   /**
@@ -1343,6 +1620,8 @@ export class Turns {
    * stopped husk is not this method's job: `husks.ensureAwake` wakes it.
    */
   async startHusk(threadId: string, userId: string): Promise<StartOutcome> {
+    // A subthread's portal starts its owner's husk (#613).
+    threadId = await this.huskOwner(threadId);
     return this.withThread(threadId, async () => {
       const thread = await one(
         this.deps.db,
@@ -1392,60 +1671,63 @@ export class Turns {
     this.kickQueued("cap", sender);
   }
 
+  /**
+   * Starts the next turn of the husk of `threadId`, or reopens the channel of
+   * its running turn, for a husk whose runner does not accept `turnIdEnv`.
+   * The husk's threads are its owner and the owner's subthreads (#613). One turn of them runs at a time: the others wait with
+   * `husk`. The next turn is the first of all their queued turns, in the
+   * order of one thread's queue: send now first, then the oldest.
+   *
+   * A husk whose runner accepts `turnIdEnv` runs turns of its threads at the
+   * same time (#617), at most one for each thread: the next turn is then
+   * the first queued turn of a thread with no running turn. After it
+   * starts, the pump runs again for the next thread.
+   */
   private async pump(threadId: string): Promise<void> {
-    const thread = await one(
-      this.deps.db,
-      `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity, p.installation_id, p.nested_incus
-       FROM threads t JOIN projects p ON p.id = t.project_id
-       WHERE t.id = $1 AND t.deleted_at IS NULL`,
-      [threadId],
-    );
-    if (!thread) return;
-    const running = await one(
-      this.deps.db,
+    const ownerId = await this.huskOwner(threadId);
+    const owner = await this.pumpThread(ownerId);
+    if (!owner) return;
+    const running = await this.deps.db.query(
       `SELECT t.*, m.text, h.host_id, h.state AS husk_state FROM turns t
-       JOIN messages m ON m.turn_id = t.id LEFT JOIN husks h ON h.id = t.husk_id
-       WHERE t.thread_id = $1 AND t.status = 'running'`,
-      [threadId],
+       JOIN messages m ON m.turn_id = t.id JOIN threads th ON th.id = t.thread_id
+       LEFT JOIN husks h ON h.id = t.husk_id
+       WHERE ${huskOwnerOf("th")} = $1 AND t.status = 'running'
+       ORDER BY t.queued_at, t.id`,
+      [ownerId],
     );
-    if (running) {
-      // A turn whose channel closed: reopen it with `turn.resume` so the
-      // runner replays events after `last_event_seq`. Resend `turn.start`
-      // only if the server never stored `turn.started` yet.
-      const huskId = running.husk_id as string;
-      const hostId = running.host_id as string;
-      if (
-        !this.channels.has(huskId) &&
-        running.husk_state === "running" &&
-        this.deps.hub.isConnected(hostId)
-      ) {
-        if (running.started_at) {
-          this.openChannel(hostId, huskId, threadId, [
-            {
-              turnId: running.id as string,
-              afterSeq: Number(running.last_event_seq ?? 0),
-            },
-          ]);
-        } else {
-          await this.sendStart(hostId, huskId, thread, running);
-        }
+    const busy = running.map((turn) => turn.thread_id as string);
+    let together = false;
+    if (running.length > 0) {
+      // The reopen first: its check of the channel comes with no await after
+      // the read of the running turns, so it never acts on an old read.
+      await this.reopen(running);
+      together = this.runsTogether(running);
+      if (!together) {
+        await this.markHuskWaiting(ownerId, busy);
+        return;
       }
-      return;
     }
+    await this.markHuskWaiting(ownerId, []);
     const next = await one(
       this.deps.db,
       `SELECT t.*, m.text FROM turns t JOIN messages m ON m.turn_id = t.id
-       WHERE t.thread_id = $1 AND t.status = 'queued'
+       JOIN threads th ON th.id = t.thread_id
+       WHERE ${huskOwnerOf("th")} = $1 AND th.deleted_at IS NULL
+         AND t.status = 'queued' AND t.thread_id <> ALL($2::text[])
        ORDER BY t.sent_now_at DESC NULLS LAST, t.queued_at, t.id LIMIT 1`,
-      [threadId],
+      [ownerId, busy],
     );
     if (!next) return;
-    // A blocked thread sends no spawn: its turns fail until Start fresh.
-    if (thread.restore_failed_at) {
+    const nextThreadId = next.thread_id as string;
+    const thread =
+      nextThreadId === ownerId ? owner : await this.pumpThread(nextThreadId);
+    if (!thread) return;
+    // A blocked husk sends no spawn: its turns fail until Start fresh.
+    if (owner.restore_failed_at) {
       await this.failQueued(
-        threadId,
+        nextThreadId,
         next.id as string,
-        restoreFailedReason(thread.restore_failed_message as string),
+        restoreFailedReason(owner.restore_failed_message as string),
       );
       return;
     }
@@ -1454,25 +1736,150 @@ export class Turns {
     if (!(await this.caps.take(next))) return;
     // startTurn gives the slot back when it commits the turn as running.
     const slot = { held: true };
+    let started: string | undefined;
     try {
-      await this.startTurn(thread, next, slot);
+      started = await this.startTurn(owner, thread, next, slot, together);
     } finally {
       if (slot.held) this.caps.release(sender);
     }
     // The slot is free again if the turn failed or waits for room.
     await this.caps.kickSender(sender);
+    // The turn runs now, so the runner accepts turnIdEnv: the next thread's
+    // turn can start at the same time.
+    if (started && this.acceptsTurnIdEnv(started)) {
+      this.kick(ownerId);
+    }
   }
 
-  /** Puts the thread's husk on a host and starts the turn in it. */
+  /**
+   * True when the husk of the running turns can run more turns at the same
+   * time (#617): the turns all run in one running husk, each got its
+   * `turn.start` with `turnIdEnv`, and the runner on the open channel
+   * accepted `turnIdEnv`. A runner that has not reported yet counts as one
+   * that does not accept it. Its report kicks the husk. A turn that started
+   * without `turnIdEnv`, such as after a late report, names no turn in its
+   * calls, so no other turn runs beside it.
+   */
+  private runsTogether(running: Row[]): boolean {
+    const huskId = (running[0] as Row).husk_id as string;
+    if (
+      running.some(
+        (turn) =>
+          turn.husk_id !== huskId ||
+          turn.husk_state !== "running" ||
+          turn.turn_id_env !== true,
+      )
+    ) {
+      return false;
+    }
+    return this.acceptsTurnIdEnv(huskId);
+  }
+
+  /** True when the open channel of the husk has a runner that accepted `turnIdEnv`. */
+  private acceptsTurnIdEnv(huskId: string): boolean {
+    const entry = this.channels.get(huskId);
+    return (
+      !!entry && !entry.channel.closed && !!entry.accepts?.includes("turnIdEnv")
+    );
+  }
+
+  /** A thread that is not deleted, with its project, for the pump. */
+  private pumpThread(threadId: string): Promise<Row | undefined> {
+    return one(
+      this.deps.db,
+      `SELECT t.*, p.repo, p.base_branch, p.husk_size, p.github_identity, p.installation_id, p.nested_incus
+       FROM threads t JOIN projects p ON p.id = t.project_id
+       WHERE t.id = $1 AND t.deleted_at IS NULL`,
+      [threadId],
+    );
+  }
+
+  /**
+   * Reopens the closed channel of a husk with running turns, with
+   * `turn.resume` for every running turn of the husk (#613), so the runner
+   * replays events after each `last_event_seq`. Then it resends `turn.start`
+   * for each turn whose `turn.started` the server never stored.
+   */
+  private async reopen(running: Row[]): Promise<void> {
+    const first = running[0] as Row;
+    const huskId = first.husk_id as string;
+    const hostId = first.host_id as string;
+    if (
+      this.channels.has(huskId) ||
+      first.husk_state !== "running" ||
+      !this.deps.hub.isConnected(hostId)
+    ) {
+      return;
+    }
+    const inHusk = running.filter((turn) => turn.husk_id === huskId);
+    const unstarted = inHusk.filter((turn) => !turn.started_at);
+    if (unstarted.length === 0) {
+      this.openChannel(
+        hostId,
+        huskId,
+        first.thread_id as string,
+        inHusk.map((turn) => ({
+          turnId: turn.id as string,
+          afterSeq: Number(turn.last_event_seq ?? 0),
+        })),
+      );
+      return;
+    }
+    // sendStart opens the channel with every running turn of the husk, with
+    // no await between the open and the wait for `runner.accepts`, so a stop
+    // during that wait ends the turn here.
+    for (const turn of unstarted) {
+      await this.sendStart(hostId, huskId, turn.thread_id as string, turn);
+    }
+  }
+
+  /**
+   * Sets `waiting` to `husk` on each queued turn of the husk's threads while
+   * a turn of another of its threads runs, and clears it on the others
+   * (#613). `busy` holds the threads with a running turn.
+   */
+  private async markHuskWaiting(
+    ownerId: string,
+    busy: string[],
+  ): Promise<void> {
+    const group = `FROM threads th WHERE th.id = q.thread_id
+      AND ${huskOwnerOf("th")} = $1 AND q.status = 'queued'`;
+    const changed = await this.deps.db.query<{ id: string }>(
+      `UPDATE turns q SET waiting = NULL ${group} AND q.waiting = 'husk'
+         AND (cardinality($2::text[]) = 0 OR q.thread_id = ANY($2::text[]))
+       RETURNING q.id`,
+      [ownerId, busy],
+    );
+    if (busy.length > 0) {
+      changed.push(
+        ...(await this.deps.db.query<{ id: string }>(
+          `UPDATE turns q SET waiting = 'husk' ${group}
+             AND q.waiting IS DISTINCT FROM 'husk' AND q.thread_id <> ALL($2::text[])
+           RETURNING q.id`,
+          [ownerId, busy],
+        )),
+      );
+    }
+    for (const { id } of changed) await this.publishTurn(id);
+  }
+
+  /**
+   * Puts the husk of `owner` on a host and starts the turn of `thread` in
+   * it. `thread` is the owner, or one of its subthreads (#613). With
+   * `together`, other turns of the husk run (#617). Returns the husk's ID
+   * when the turn started.
+   */
   private async startTurn(
+    owner: Row,
     thread: Row,
     next: Row,
     slot: { held: boolean },
-  ): Promise<void> {
+    together: boolean,
+  ): Promise<string | undefined> {
     const threadId = thread.id as string;
     const turnId = next.id as string;
     const roomKicks = this.roomKicks;
-    const husk = await this.ensureHusk(thread, turnId);
+    const husk = await this.ensureHusk(owner, turnId);
     if ("waiting" in husk) {
       await this.setWaiting(turnId, husk.waiting);
       // Room that came back before the turn was marked as waiting for it,
@@ -1522,14 +1929,18 @@ export class Turns {
         return;
       }
       slot.held = false;
+      // The turns of the husk's other threads now wait for it (#613), unless
+      // the husk runs turns at the same time (#617).
+      if (!together) await this.markHuskWaiting(owner.id as string, [threadId]);
       await this.mintGhToken(thread, turnId);
-      await this.sendStart(husk.hostId, husk.id, thread, next, true);
+      await this.sendStart(husk.hostId, husk.id, threadId, next, true);
     } finally {
       this.unsent.delete(turnId);
     }
     await this.husks.worked(threadId);
     await this.publishTurn(turnId);
     this.onThreadChanged?.(threadId);
+    return husk.id;
   }
 
   /** Fails a queued turn, and kicks the thread for its next turn. */
@@ -1561,8 +1972,14 @@ export class Turns {
    * Start fresh on a thread that a failed restore blocks. Deletes each
    * backup of the thread on its host, then clears the Claude Code session
    * and the block, and posts a notice. If a delete fails, the block stays.
+   * A subthread's husk is its owner's (#613): Start fresh from either one
+   * clears the owner's block, and the session of every thread in the husk.
    */
-  startFresh(threadId: string, username: string): Promise<StartFreshOutcome> {
+  async startFresh(
+    threadId: string,
+    username: string,
+  ): Promise<StartFreshOutcome> {
+    threadId = await this.huskOwner(threadId);
     return this.withThread(threadId, async () => {
       const thread = await one(
         this.deps.db,
@@ -1609,6 +2026,10 @@ export class Turns {
           [threadId],
         );
         await tx.query(
+          "UPDATE threads SET claude_session_id = NULL WHERE husk_thread_id = $1",
+          [threadId],
+        );
+        await tx.query(
           "INSERT INTO thread_notices (thread_id, message, created_at) VALUES ($1, $2, $3)",
           [
             threadId,
@@ -1617,7 +2038,7 @@ export class Turns {
           ],
         );
       });
-      this.onThreadChanged?.(threadId);
+      this.huskChanged(threadId);
       return "done";
     });
   }
@@ -1705,7 +2126,7 @@ export class Turns {
          VALUES ($1, $2, $3, 'creating', $4, $4)`,
         [huskId, threadId, hostId, this.deps.now()],
       );
-      this.onThreadChanged?.(threadId);
+      this.huskChanged(threadId);
     }
     const restoreFrom =
       previous && previous.backup_host_id === hostId
@@ -1741,7 +2162,7 @@ export class Turns {
         [huskId],
       );
       this.deps.hub.unplace(hostId, huskId);
-      this.onThreadChanged?.(threadId);
+      this.huskChanged(threadId);
       return fail(choice.failed);
     }
     // A capacity report during the spawn can come before Incus copies the
@@ -1775,7 +2196,7 @@ export class Turns {
       // The host sends no capacity report for it, so give back its room.
       await this.deps.db.query("DELETE FROM husks WHERE id = $1", [huskId]);
       this.deps.hub.unplace(hostId, huskId);
-      this.onThreadChanged?.(threadId);
+      this.huskChanged(threadId);
       await this.deps.templates.missing(choice.templateId);
       return { waiting: "template" };
     }
@@ -1789,7 +2210,7 @@ export class Turns {
           [huskId],
         );
         this.deps.hub.unplace(hostId, huskId);
-        this.onThreadChanged?.(threadId);
+        this.huskChanged(threadId);
         await this.husks.evict(
           [hostId],
           threadId,
@@ -1847,7 +2268,7 @@ export class Turns {
             huskId,
           });
           thread.restore_retried_at = first.restore_retried_at;
-          this.onThreadChanged?.(threadId);
+          this.huskChanged(threadId);
           return this.ensureHusk(thread, key);
         }
         await this.deps.db.query(
@@ -1856,10 +2277,10 @@ export class Turns {
            WHERE id = $1`,
           [threadId, message, this.deps.now()],
         );
-        this.onThreadChanged?.(threadId);
+        this.huskChanged(threadId);
         return fail(restoreFailedReason(message));
       }
-      this.onThreadChanged?.(threadId);
+      this.huskChanged(threadId);
       return fail(`The husk did not start: ${errorText}`);
     }
     if (thread.restore_retried_at) {
@@ -1888,8 +2309,9 @@ export class Turns {
       ]);
       // Without the backup, the new husk has no Claude Code session files.
       if (!restored) {
+        // Every thread in the husk loses its session files (#613).
         await this.deps.db.query(
-          "UPDATE threads SET claude_session_id = NULL WHERE id = $1",
+          "UPDATE threads SET claude_session_id = NULL WHERE id = $1 OR husk_thread_id = $1",
           [threadId],
         );
         thread.claude_session_id = null;
@@ -1906,7 +2328,7 @@ export class Turns {
        WHERE id = $1 AND state NOT IN ('deleted', $2) RETURNING thread_id`,
       [huskId, state, this.deps.now()],
     );
-    if (row) this.onThreadChanged?.(row.thread_id as string);
+    if (row) this.huskChanged(row.thread_id as string);
   }
 
   private openChannel(
@@ -2003,45 +2425,47 @@ export class Turns {
    * A `turn.start` with an optional field, such as `effort`, waits for the
    * runner's `runner.accepts` and leaves out each field the runner does not
    * accept. During that wait the turn is in `unsent` too, also for a resend,
-   * and the turn's status is read again after it. A `turn.start` with no
-   * optional field does not wait: the check, the channel open, and the
-   * write have no await between them.
+   * and the turn's status is read again after it. Each `turn.start` has
+   * `turnIdEnv: true` (#617), so each waits for the report, at most once for
+   * each channel.
    */
   private async sendStart(
     hostId: string,
     huskId: string,
-    thread: Row,
+    threadId: string,
     turn: Row,
     first = false,
   ): Promise<void> {
-    const threadId = thread.id as string;
     const turnId = turn.id as string;
+    // The session now, not when the pump read the thread: a spawn without
+    // the backup clears the session of each thread in the husk (#613).
     const row = await one(
       this.deps.db,
-      `SELECT t.status, t.last_event_seq, tt.gh_token_sealed FROM turns t
-       JOIN turn_tokens tt ON tt.turn_id = t.id WHERE t.id = $1`,
+      `SELECT t.status, t.last_event_seq, tt.gh_token_sealed, th.claude_session_id
+       FROM turns t JOIN turn_tokens tt ON tt.turn_id = t.id
+       JOIN threads th ON th.id = t.thread_id WHERE t.id = $1`,
       [turnId],
     );
     // The turn ended while the server waited, such as for GitHub.
     if (row?.status !== "running") return;
+    // A new channel resumes every other running turn of the husk (#613).
+    const others = this.channels.has(huskId)
+      ? []
+      : await this.deps.db.query<{ id: string; last_event_seq: unknown }>(
+          `SELECT id, last_event_seq FROM turns
+           WHERE husk_id = $1 AND status = 'running' AND id <> $2
+           ORDER BY queued_at, id`,
+          [huskId, turnId],
+        );
     const ghToken = row.gh_token_sealed
       ? await this.deps.box.open(
           row.gh_token_sealed as string,
           ghContext(turnId),
         )
       : null;
-    // A stop came while the server waited.
-    if (first && !this.unsent.has(turnId)) return;
-    if (!this.channels.has(huskId)) {
-      this.openChannel(
-        hostId,
-        huskId,
-        threadId,
-        first ? [] : [{ turnId, afterSeq: Number(row.last_event_seq ?? 0) }],
-      );
-    }
-    const effort = turnEffort(turn);
     // The source thread of an agent message, for its header line (#370).
+    // Before the channel open: from the open to the `unsent` mark of a
+    // resent turn.start, nothing waits, so a stop between them is not lost.
     const source = await one<{ thread_id: string; title: string | null }>(
       this.deps.db,
       `SELECT m.source_thread_id AS thread_id, s.title FROM messages m
@@ -2049,6 +2473,20 @@ export class Turns {
        WHERE m.turn_id = $1 AND m.source = 'agent'`,
       [turnId],
     );
+    // A stop came while the server waited.
+    if (first && !this.unsent.has(turnId)) return;
+    if (!this.channels.has(huskId)) {
+      this.openChannel(hostId, huskId, threadId, [
+        ...others.map((other) => ({
+          turnId: other.id,
+          afterSeq: Number(other.last_event_seq ?? 0),
+        })),
+        ...(first
+          ? []
+          : [{ turnId, afterSeq: Number(row.last_event_seq ?? 0) }]),
+      ]);
+    }
+    const effort = turnEffort(turn);
     const start: TurnStart = {
       type: "turn.start",
       threadId,
@@ -2058,11 +2496,13 @@ export class Turns {
         turn.text as string,
         source && { threadId: source.thread_id, title: source.title },
       ),
-      resumeSessionId: (thread.claude_session_id as string | null) ?? null,
+      resumeSessionId: (row.claude_session_id as string | null) ?? null,
       model: turnModel(turn),
       // No effort is no key: an older runner refuses any unknown key.
       ...(effort === null ? {} : { effort }),
       ghToken,
+      // The runner sets HD_TURN_ID, so the husk names its turn (#617).
+      turnIdEnv: true,
     };
     let message = start;
     const needsReport = TURN_START_OPTIONAL_FIELDS.some(
@@ -2091,6 +2531,14 @@ export class Turns {
     if ((first || needsReport) && !this.unsent.delete(turnId)) return;
     const sent = this.write(huskId, message);
     if (!sent) return;
+    if (message.turnIdEnv === true) {
+      // After the write: until this update, the pump does not run another
+      // turn beside this one (#617).
+      await this.deps.db.query(
+        "UPDATE turns SET turn_id_env = true WHERE id = $1 AND NOT turn_id_env",
+        [turnId],
+      );
+    }
     clearTimeout(this.startTimers.get(turnId));
     const timer = setTimeout(() => {
       this.startTimers.delete(turnId);
@@ -2172,6 +2620,8 @@ export class Turns {
       // Kept for the life of the channel. A late report counts for the next turn.start.
       entry.accepts = event.turnStartFields;
       entry.reported();
+      // The husk can now run the turns of its other threads (#617).
+      if (entry.accepts.includes("turnIdEnv")) this.kick(entry.threadId);
       return;
     }
     // A husk may only speak for turns that run on it.

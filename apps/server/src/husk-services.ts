@@ -5,7 +5,7 @@ import type {
 } from "@holographic-donkey/protocol";
 import { type Db, one } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
-import { currentHuskId } from "./husks.ts";
+import { currentHuskId, subthreadIds } from "./husks.ts";
 
 // Husk services health (#79, #152). The host agent forwards each husk's
 // `hd-services watch` report. The server keeps the latest report per husk in
@@ -65,10 +65,7 @@ export class HuskServices {
       updatedAt: this.deps.now().toISOString(),
     };
     this.latestByHusk.set(huskId, { threadId: husk.thread_id, view });
-    this.deps.events.publish(husk.thread_id, {
-      type: "services",
-      services: view,
-    });
+    await this.publish(husk.thread_id, view);
     await this.onReport?.(husk.thread_id, message.services);
   }
 
@@ -99,9 +96,22 @@ export class HuskServices {
     const entry = this.latestByHusk.get(huskId);
     if (!entry) return;
     this.latestByHusk.delete(huskId);
-    this.deps.events.publish(entry.threadId, {
-      type: "services",
-      services: null,
-    });
+    // The owner's page gets it at once; a failed read loses only the
+    // subthreads' copies, and their next page load reads the view again.
+    void this.publish(entry.threadId, null).catch(() => undefined);
+  }
+
+  /**
+   * Sends the services view to the pages of the husk's owner and of each of
+   * its subthreads (#613): a subthread uses its owner's services.
+   */
+  private async publish(
+    ownerId: string,
+    services: ServicesView | null,
+  ): Promise<void> {
+    this.deps.events.publish(ownerId, { type: "services", services });
+    for (const id of await subthreadIds(this.deps.db, ownerId)) {
+      this.deps.events.publish(id, { type: "services", services });
+    }
   }
 }

@@ -3,6 +3,7 @@ import { api, type Thread, type User } from "./api.ts";
 import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
+import { isSubthread, SubthreadBadge } from "./thread/ThreadFamily.tsx";
 import { ErrorText, useLoad } from "./ui.tsx";
 
 /**
@@ -232,6 +233,7 @@ function ThreadLink({
         <strong className="sidebar-title" title={thread.title}>
           {thread.title}
         </strong>
+        {isSubthread(thread) && <SubthreadBadge />}
         {shared && <span className="badge shared">Shared</span>}
       </span>
       <span className="sidebar-meta muted">

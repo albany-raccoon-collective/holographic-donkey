@@ -7,6 +7,8 @@ import {
   SecretMask,
   type SecretMaskEntry,
   TEMPLATES_PRUNE_MAX_PROJECTS,
+  type TemplateState,
+  type TemplateView,
   type TokenRequest,
   type TokenResponse,
 } from "@holographic-donkey/protocol";
@@ -27,8 +29,6 @@ const EXPIRE_INTERVAL_MS = 60 * 1000;
 
 /** Only projects with a thread used in this time are polled. */
 export const POLL_USED_WITHIN_MS = 7 * 24 * 60 * 60 * 1000;
-
-export type TemplateState = "building" | "ready" | "failed";
 
 /**
  * The template a spawn copies, or "wait" while the project's first build on
@@ -77,7 +77,10 @@ const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
 /** The API's `Project.template`: the project's newest build on any host. */
-export async function templateView(db: Db, projectId: string) {
+export async function templateView(
+  db: Db,
+  projectId: string,
+): Promise<TemplateView | null> {
   const row = await one(
     db,
     `SELECT state, base_commit, built_at, reason FROM templates

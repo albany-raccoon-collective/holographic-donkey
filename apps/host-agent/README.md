@@ -20,6 +20,15 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 `run` refuses a URL that is not `wss://`, and never logs the token.
 `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice.
 
+## Git author
+
+- In a `spawn`, after the clone, the host agent sets the husk user's global git `user.name` and `user.email` (#650).
+  `user.name` is the `identity.login` of the `github` `read` token answer, the account that the husk pushes as.
+  `user.email` is `<login>@users.noreply.github.com`, so no real email address goes into a husk.
+  The values go to `git config --global` as arguments, without a shell.
+  If the step fails, the spawn fails with the git error.
+  The config stays as it was at the spawn, and husks that exist now get it at their next spawn.
+
 ## Stop, backup, restore, and resume
 
 - `pause`: first, the host agent gives the guest's file cache back to the host (#156).
@@ -40,13 +49,18 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 - The backup is one file per husk in `<state dir>/backups/`, mode 0600, named from a SHA-256 of the husk ID.
   Each stop replaces it.
   `husk/backup.mjs` collects the parts in the husk as `husk`: a `git bundle` of the commits that no remote branch has (`HEAD --branches --not --remotes`), the checked-out branch and commit, a binary diff of the uncommitted changes (staged and not staged), a binary diff of the untracked files that git does not ignore, the regular files in `/home/husk/.claude/projects/-workspace-repo/`, and the regular files in `.amp/in/orb-backup/`.
+  It also backs up each git worktree of the repo at `/workspace/worktrees/<id>`, where a subthread works (#614): its branch and commit in the part `worktrees`, its uncommitted changes in `worktree-changes`, and its untracked files in `worktree-untracked`.
+  The bundle also has the HEAD of each worktree (`worktrees/<name>/HEAD`), so a detached worktree keeps its commits.
+  A backup from a husk without worktrees has none of these parts, so it has the same form as a backup from an older host agent, and a newer host agent restores both.
   The host agent reads each part as `husk`, and stops at one byte over the size that the husk gave.
 - The limit is `HD_BACKUP_LIMIT_MIB` MiB (default 100), which `run` passes as `backupLimitBytes`.
+  It is one limit for the whole husk: the repo and every worktree.
   `run` does not start if the value is not a whole number from 1 to 1024.
   The upper bound is 1024 because `husk/backup.mjs` refuses a restore input over 1 GiB, and the host agent and the husk both read the whole file into memory.
   `hd-setup install --backup-limit-mib <n>` sets the value; see [deploy/README.md](../../deploy/README.md#backup-size-limit).
 - Each kept backup uses host disk up to the limit.
   Over the limit, the host agent drops `untracked`, then `orb-backup`, and lists them in `dropped`.
+  `untracked` in `dropped` means the untracked files of the repo and of every worktree.
   It never drops the git parts or the session; if they alone are over the limit, the stop fails and the VM keeps running with its full memory.
   The control plane tries the stop again at each pass of its sweeper.
   To fix it, raise the limit.
@@ -56,6 +70,7 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
   With no backup file, it reports `restored: false`.
   If the restore step fails, the spawn fails with `restore-failed`, and the host agent keeps the backup file, so the control plane can try again with a new husk.
   Other spawn failures, such as a failed clone, keep their own codes.
+  The restore adds each worktree with `git worktree add` at `/workspace/worktrees/<id>`, then applies its diffs there.
 - `delete` removes the husk's backup unless `keepBackup` is true.
   Without `keepBackup`, it succeeds also for a husk that does not exist, and removes the backup.
   With `keepBackup`, such a husk fails with `husk-not-found`.
@@ -74,6 +89,9 @@ A symlink in the repo goes into the diff only as a link, and git does not read t
 At restore, git refuses to apply a diff through a symlink or out of the repo.
 The session and `orb-backup` files go into a new directory, which then replaces the target.
 The script refuses a bad path, such as one with `..`, and a directory on the way that is a symlink.
+The script backs up a worktree only if `/workspace/worktrees` and the worktree's directory are real directories, and git records the worktree at that path.
+A symlink there to a worktree, or to a directory outside, is not followed.
+At restore, the script refuses a `/workspace/worktrees` that is a symlink, and a worktree path that exists, so `git worktree add` never writes through a symlink.
 
 Build the base VM with [`husk/build-base.sh`](../../husk/build-base.sh).
 
@@ -197,17 +215,22 @@ If a build made the template from another base VM than the current one, such as 
 Agreed on #25:
 
 - The token relay is HTTP on `/run/holographic-donkey/relay.sock`, owned by `husk`, mode 0600.
-  `POST /token` takes the `request` field of `TokenRequestSchema` without a `huskId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
+  `POST /token` takes `RelayTokenRequestSchema`, so the body cannot name `huskId` or `turnId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
   The host agent runs `husk/relay-bridge.mjs` in each running husk as root, so it adds the husk's ID itself.
+- Both `POST /token` and `POST /mcp` take the optional header `x-hd-turn-id`, `RELAY_TURN_ID_HEADER` (#616, #618).
+  The bridge sends each value of the header to the host agent as Node got it, in `turnIdHeader`, and the host agent checks them with `parseRelayTurnIdHeader`.
+  Two or more headers, or a value that is not an `Id`, get 400, and nothing goes to the control plane.
+  The host agent puts the value in `turnId` of `token.request`, or in `turnId` of `husk.mcp` with `turnIdFrom: "husk"`, and the control plane checks that the turn runs in that husk.
+  With no header, a `token.request` has no `turnId`, and `husk.mcp` gets the running turn below with `turnIdFrom: "host"`.
 - The same socket serves `POST /mcp` (#369): one JSON-RPC message, `RelayMcpRequestSchema`.
   The bridge answers a body over 1 MiB with 413 and passes the body to the host agent as text.
   The host agent answers 400 for a body that is not one JSON-RPC message, or that names `huskId` or `turnId`.
-  It sends `husk.mcp` with the husk's ID, the running turn's ID, and the checked body unchanged, not the parsed object (#585 review).
+  It sends `husk.mcp` with the husk's ID, the turn's ID, and the checked body unchanged, not the parsed object (#585 review).
   It answers with the `response` of `husk.mcp.result` and the status of `relayMcpStatus`: 200 also for a notification's `accepted` and for a tool error or a JSON-RPC error.
   The running turn comes from the `agent-events` channel: a `turn.start` or the turn in a `turn.resume` from the control plane sets it, and that turn's `turn.ended` from the runner, an empty `turn.resume`, a stop, or a delete clears it.
   The host agent only reads the `agent-events` lines that it relays; it does not change, hold back, or reorder a byte (decision on #369).
-  Only lines from the control plane set the turn, so the turn ID never comes from the husk (#592).
-  When no turn runs, the host agent sends no `husk.mcp` and answers 403 `no-active-turn` itself (#592).
+  Only lines from the control plane set the running turn (#592); a husk names its turn only in the header (decision 3A on #608).
+  When the call has no header and no turn runs, the host agent sends no `husk.mcp` and answers 403 `no-active-turn` itself (#592).
   Without a connection, the call waits and is sent again after the next `register.accepted`, with its first `turnId`.
   After `MCP_TIMEOUT_MS` (60 s) with no answer, it answers 503 `unavailable`, and drops a late answer.
 - The agent runner listens on `/run/holographic-donkey/agent-runner.sock`, which systemd creates for it (`agent-runner.socket`), owned by `hd-runner`, mode 0600.
@@ -215,6 +238,8 @@ Agreed on #25:
   The host agent connects to it as root, one connection per `agent-events` channel, and passes bytes through unchanged.
   It takes the runner's output only as fast as the control plane grants credit.
 - The repo is cloned to `/workspace/repo`, owned by `husk`.
+  `/workspace` itself is `root:root 755`, so `husk` cannot replace `/workspace/repo` or `/workspace/worktrees` with a symlink that the runner's `ReadWritePaths=` would follow (#653).
+  At spawn and at template build, before the clone, the host agent makes `/workspace` root's again, creates a missing `/workspace/worktrees` as `husk`'s, and fails the job if one of the three paths is a symlink or not a directory.
   `exec` jobs run there as `husk`.
 - The husk's secrets (#80) are in `/home/husk/.env` (`HUSK_ENV_PATH`), owned by `husk`, mode 0600, in the `formatEnvFile()` format.
   The host agent gets them with `env.request` and writes the file as `husk`, with the text on stdin and a rename from a temporary file in the same directory.

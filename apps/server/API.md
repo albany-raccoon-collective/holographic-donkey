@@ -53,7 +53,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived` |
 | 413 | `result-too-large`, for an MCP tool result only |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
@@ -91,7 +91,7 @@ type Turn = {
   effort: Effort | null; // the effort the sender chose; null is Claude Code's own default. A husk with an older runner runs the turn at the default effort and adds an "old-runner-effort" notice, once for each turn.
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null; // set when status is "failed"
-  waiting: "cap" | "room" | "template" | null; // why a queued turn waits; null when it is not queued
+  waiting: "cap" | "room" | "template" | "husk" | null; // why a queued turn waits; null when it is not queued
   createdAt: string; startedAt: string | null; endedAt: string | null;
   usage: Usage; // billed to senderUserId
 };
@@ -100,7 +100,9 @@ type Thread = {
   creatorUserId: string; members: User[];
   parentThreadId: string | null; // the thread whose agent started this thread in a husk call (#370); null for a thread that a person started. For display and cleanup only: nothing goes from a parent to its children.
   depth: number; // the distance to the farthest ancestor (#371): 0 for a thread that a person started, else the parent's depth plus 1 when a husk call starts it. Depth has no cap.
-  husk: {
+  kind: "thread" | "subthread"; // a thread has its own husk; a subthread runs in the husk of huskThreadId (#613)
+  huskThreadId: string | null; // for a subthread, the thread that owns its husk, also for a subthread of a subthread; null for a thread
+  husk: { // for a subthread, the husk of huskThreadId
     state: "creating" | "running" | "paused" | "stopped" | "deleted" | "failed";
     lastUsedAt: string; // the later of the last agent work and the last interaction
     stopsAt: string | null; // when a paused husk stops, if nobody uses it first
@@ -110,8 +112,8 @@ type Thread = {
   activeTurnId: string | null; // the running turn
   turnQueued: boolean; // true if a turn is queued; the sidebar shows the thread under "Active" while activeTurnId is set or this is true (#460)
   archivedAt: string | null; // when a member archived the thread; null if it is not archived (#460)
-  restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread; message is the host's error, at most 500 characters
-  notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111), "turn-events-dropped" (#305), "old-runner-effort" (#331), or null
+  restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread, or for a subthread, its husk's owner; message is the host's error, at most 500 characters
+  notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111), "turn-events-dropped" (#305), "old-runner-effort" (#331), "worktree-not-removed" (#613), or null
   createdAt: string; updatedAt: string;
 };
 ```
@@ -124,6 +126,8 @@ type Thread = {
 - `cap`: the sender already has their cap of running turns, on any thread. The turn holds no host room. It starts when one of the sender's turns ends.
 - `room`: no host has room. It starts when room comes back.
 - `template`: the project's setup template builds.
+- `husk`: a turn of another thread in the same husk runs, for a husk whose runner does not accept `turnIdEnv` (#613). The turns of one husk run one at a time. When that turn ends, the first queued turn of the husk's threads starts: a send-now turn first, then the oldest.
+  A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time, and its turns do not wait with `husk` (#617).
 
 Usernames match `^[a-z0-9][a-z0-9_-]{1,31}$`, compared in lowercase.
 
@@ -246,7 +250,8 @@ A `send` token gets the `read` tools and the `send` tools.
 | `get_thread` | `read` | `{ threadId }` | `{ thread: Thread, turns: Turn[] }`: the `Thread` of `GET /api/threads/:id`, and from `GET /api/threads/:id/turns` the queued and running turns and the last ended turn, oldest first. |
 | `read_events` | `read` | `{ threadId, afterSeq?: number, limit?: number, view?: "full" \| "text" }` | `{ events, nextAfterSeq, more }`: the events of `GET /api/threads/:id/events`, oldest first. `afterSeq` defaults to 0 and `limit` to 500, at most 1000. Call again with `afterSeq: nextAfterSeq` while `more` is true. |
 | `list_portals` | `read` | `{ threadId }` | `{ portals: Portal[] }`, the same as `GET /api/threads/:id/portals` |
-| `start_thread` | `send` | `{ projectId, title?, text, turnId, model?, effort? }` | `{ thread: Thread, turn: Turn }`: a new thread in a project that the token's user owns, with the user as creator and member, and its first message as a queued turn. The thread, the membership, and the turn are made in one transaction. |
+| `start_thread` | `send` | `{ projectId, title?, text, turnId, model?, effort? }` | `{ thread: Thread, turn: Turn }`: a new thread in a project that the token's user owns, with the user as creator and member, and its first message as a queued turn. The thread, the membership, and the turn are made in one transaction. The thread has `kind: "thread"`, and its own husk. |
+| `start_subthread` | `send` | `{ title?, text, turnId, model?, effort? }` | `{ thread: Thread, turn: Turn }`: only for a husk call. A new subthread of the calling thread, with its first message as a queued turn. See "Subthreads" below. |
 | `send_message` | `send` | `{ threadId, text, turnId, model?, effort? }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/messages` |
 | `cancel_turn` | `send` | `{ threadId, turnId }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/turns/:turnId/cancel` |
 | `archive_thread` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/archive`, also 409 `turn-active` (#545) |
@@ -258,6 +263,9 @@ A `send` token gets the `read` tools and the `send` tools.
 type ThreadItem = {
   id: string;
   title: string;
+  kind: "thread" | "subthread"; // Thread.kind
+  huskThreadId: string | null; // Thread.huskThreadId
+  parentThreadId: string | null; // Thread.parentThreadId
   projectId: string;
   repo: string;
   activeTurnId: string | null;
@@ -318,8 +326,11 @@ An unexpected failure gets `internal`.
 **Husk calls** (#370). The agent in a husk calls the same tools through its token relay, not over the network.
 The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and the server answers with one `husk.mcp.result` for the same `requestId` (packages/protocol, #368).
 
-- The server runs each message with the same JSON-RPC handler and tools as `/mcp`, in both eras, as the sender of the husk's running turn, with scope `send` (#367 D2 D, #367 U2). The tools then allow what that user can do in the web UI, in every project, also projects of other owners. A start still needs the project owner, as `POST /api/threads` does.
-- `no-active-turn`: the husk has no running turn, the call's `turnId` (#592) is not the husk's running turn, or the husk is not on the calling host. This is for every message, also `initialize`, `tools/list`, and notifications.
+- The server runs each message with the same JSON-RPC handler and tools as `/mcp`, in both eras, as the sender of the turn that the call names, with scope `send` (#367 D2 D, #367 U2, #617). The tools then allow what that user can do in the web UI, in every project, also projects of other owners. A start still needs the project owner, as `POST /api/threads` does.
+- `no-active-turn`: the husk has no running turn, the call's `turnId` (#592) is not a running turn of the husk, or the husk is not on the calling host. This is for every message, also `initialize`, `tools/list`, and notifications.
+- The call runs as the sender of the turn that it names (#617). The husk names its turn in the relay header `x-hd-turn-id`, and then `turnIdFrom` is `husk` (#616).
+- A call whose `turnId` the host agent chose (`turnIdFrom: "host"`) gets `no-active-turn` while two or more turns run in the husk (#617).
+- The check binds a call to the husk, not to a process in it. So a turn in a husk can name another running turn of the same husk. That turn's sender can be a different user, because a subthread gets its parent's members (#608 decision 3A).
 - A call of an ended turn gets `no-active-turn` while a later turn runs in the husk, also when the host agent sends it again after a reconnect (#371).
 - The server checks the turn when the message comes. A call that runs when its turn ends still finishes. The next call gets `no-active-turn`.
 - A tool error, and a JSON-RPC error, is in the answer, not a relay error. `unavailable` says only that the call did not run.
@@ -329,6 +340,42 @@ The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and
 - The text that the harness gets for an agent message starts with one header line: `[Message from the agent of thread <id> (title "<title>"). To reply, call the send_message tool with threadId <id>.]`. The title is the source thread's title when the server sends `turn.start`, in JSON quotes, with control characters and line breaks as spaces. The server reads the title again each time it sends `turn.start` for the turn, such as after a reconnect. The stored message text, which `Turn.text` shows, has no header. A message from a person has no header.
 - The header line gives the source thread's title to the agent of the target thread, so members of the target thread who cannot open the source thread can learn the title through that agent (#367 D5 A).
 - The husk listener has no `/mcp`. Husks reach the tools only through the relay.
+
+**Husk tokens** (#617). The host agent sends each token request of a husk's helpers as `token.request`, with the husk's ID and, when the husk named one, the turn's ID (#616).
+
+- A request that names a turn gets an answer only while that turn is running in the calling husk. Else it gets `no-active-turn`.
+- A `turn` request that names no turn gets the token of the husk's running turn only while exactly one turn runs in the husk. With none, or two or more, it gets `no-active-turn`.
+- A `github` request that names no turn, such as `git push` from the terminal, gets a token while any turn of the husk runs, because every thread in a husk has one creator (#608 decision 2A). The clone of a new husk names no turn and needs no running turn.
+- As for husk calls, a turn can name another running turn of the same husk.
+
+**Subthreads** (#613, #608 stage 1).
+`start_subthread` makes a subthread that runs in the husk of the calling thread.
+It makes no husk, and the scheduler reserves no host room for it.
+
+- Only a husk call can use it, during a running turn.
+  A call to `/mcp` gets `forbidden`.
+- The turn's sender must be the creator of the thread that owns the husk (#608 decision 2A).
+  Else the call gets `forbidden`, and no thread is made.
+- The subthread uses the project, the repo, and the husk of the husk's owner.
+  Its creator is the turn's sender.
+  It gets the calling thread's members.
+- `parentThreadId` is the calling thread, and `depth` is the parent's depth plus 1, as for `start_thread`.
+  `huskThreadId` is the thread that owns the husk, also when the caller is a subthread.
+- It counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`.
+  It is open while its husk is not stopped or deleted.
+- Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads.
+  A turn waits with `waiting: "husk"` while a turn of another thread of the husk runs.
+- A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time (#617), one turn at a time for each thread.
+  The server then sends `turnIdEnv: true` in `turn.start`, and the runner sets `HD_TURN_ID` for the turn.
+  The husk runs a turn beside other turns only while each of its running turns got `turnIdEnv`.
+  A husk whose runner does not accept it runs one turn at a time, as above.
+- A subthread starts in `/workspace/repo`.
+  The start message tells it what to do, such as to make its own worktree at `/workspace/worktrees/<subthread ID>`.
+- It uses the owner's terminal, portals, and services.
+  The husk pauses or stops for idle time only when none of its threads has a queued or running turn, and an open stream, terminal, or portal of any of its threads keeps it awake.
+- The saved work of the husk is kept with the owner.
+  A spawn that does not restore it clears the Claude Code session of every thread in the husk.
+  Start fresh on the owner or on a subthread clears the owner's block and the session of every thread in the husk.
 
 **Husk call limits** (#371, #367 D3 Q2).
 Each limit is a server setting ([README](README.md#settings)).
@@ -465,9 +512,9 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `POST /api/threads` | `{ projectId, title? }` | 201 `{ thread }` | The user must own the project. The husk starts with the first message. |
 | `GET /api/threads/:id` | | `{ thread }` | |
 | `PATCH /api/threads/:id` | `{ title }` | `{ thread }` | Creator only. |
-| `DELETE /api/threads/:id` | | 204 | Creator only. Deletes the husk and fails any running turn. |
+| `DELETE /api/threads/:id` | | 204 | Creator only. Deletes the husk and fails any running turn. 409 `thread-has-subthreads` while a subthread that is not deleted runs in the thread's husk (#613). For a subthread: fails its running turn, stops it in the owner's husk, and removes its worktree `/workspace/worktrees/<id>` with `git -C /workspace/repo worktree remove --force`, if it is there. If the husk is not running, or the removal fails, the delete still succeeds, and the owner gets a `worktree-not-removed` notice. |
 | `POST /api/threads/:id/seen` | `{}` | 204 | Any member. The thread page calls it when it opens. It records the time for this user only, so it clears `yourTurn` for this user and for no other member. |
-| `POST /api/threads/:id/archive` | `{}` | `{ thread }` | Any member. Sets `archivedAt` for all members and pauses the running husk at once. 409 `turn-active` if a turn is queued or running, so an archive never stops a turn. A new message clears `archivedAt`, and the husk wakes as for any message. |
+| `POST /api/threads/:id/archive` | `{}` | `{ thread }` | Any member. Sets `archivedAt` for all members and pauses the running husk at once. 409 `turn-active` if a turn is queued or running, so an archive never stops a turn. An archive of a subthread only hides it. An archive of an owner does not archive its subthreads, and its husk pauses only when no thread of the husk has a queued or running turn. A new message clears `archivedAt`, and the husk wakes as for any message. |
 | `POST /api/threads/:id/unarchive` | `{}` | `{ thread }` | Any member. Clears `archivedAt` for all members. The husk stays paused until the next message. |
 | `POST /api/threads/:id/members` | `{ username }` | 201 `{ thread }` | Creator only. 404 `user-not-found`. |
 | `DELETE /api/threads/:id/members/:userId` | | 204 | Creator, or the member themselves. The creator cannot be removed. |

@@ -140,8 +140,11 @@ function initial(): StreamState {
  * enum or string literal of the schema, such as a model, a husk state, or a
  * source kind, accepts any string. The UI shows a fallback text for a value
  * that it does not know. It checks every other field that the schema has.
- * Object and array checks, such as `.max()` on an array, are not kept, so use
- * it only for schemas that have none, as the thread and turn schemas.
+ * Object and array checks, such as `.max()` on an array or `.refine()` on an
+ * object, are not kept. The thread schema has refines since #611 (a subthread
+ * has a `huskThreadId` and a `parentThreadId`, and a thread has no
+ * `huskThreadId`), and the loose parser drops them, so the UI must not trust
+ * that rule. The turn schema has no such checks.
  */
 export function loose<T extends z.ZodType>(
   schema: T,

@@ -1,3 +1,20 @@
+import {
+  type AnthropicCredentialResponse,
+  type ChangePasswordRequest,
+  type CreateMcpTokenRequest,
+  type CreateMcpTokenResponse,
+  type DefaultEffortResponse,
+  type DefaultModelResponse,
+  MCP_TOKEN_DEFAULT_EXPIRY_DAYS,
+  MCP_TOKEN_EXPIRY_DAYS,
+  type McpTokenListResponse,
+  type PutAnthropicCredentialRequest,
+  type PutDefaultEffortRequest,
+  type PutDefaultModelRequest,
+  type PutDefaultModelResponse,
+  type SessionListResponse,
+  type UsageResponse,
+} from "@holographic-donkey/protocol";
 import { type FormEvent, useState } from "react";
 import {
   type AnthropicCredential,
@@ -5,10 +22,14 @@ import {
   type Effort,
   type McpToken,
   type ModelChoice,
-  type SessionInfo,
   type Thread,
   type Usage,
 } from "../api.ts";
+import {
+  PASSWORD_MAX,
+  PASSWORD_MIN,
+  passwordLengthProblem,
+} from "../limits.ts";
 import {
   EffortSelect,
   ErrorText,
@@ -56,10 +77,7 @@ export function AccountPage({ onLoggedOut }: { onLoggedOut: () => void }) {
 
 function CredentialPanel() {
   const current = useLoad(
-    () =>
-      api.get<{ credential: AnthropicCredential | null }>(
-        "/api/me/anthropic-credential",
-      ),
+    () => api.get<AnthropicCredentialResponse>("/api/me/anthropic-credential"),
     [],
   );
   const [kind, setKind] = useState<AnthropicCredential["kind"]>("api-key");
@@ -71,7 +89,10 @@ function CredentialPanel() {
     event.preventDefault();
     action.run(async () => {
       await api.sensitive(() =>
-        api.put("/api/me/anthropic-credential", { kind, value: value.trim() }),
+        api.put<AnthropicCredentialResponse>("/api/me/anthropic-credential", {
+          kind,
+          value: value.trim(),
+        } satisfies PutAnthropicCredentialRequest),
       );
       // The value is never shown again, so drop it from the page too.
       setValue("");
@@ -146,17 +167,15 @@ function CredentialPanel() {
 
 function DefaultModelPanel() {
   const current = useLoad(
-    () =>
-      api.get<{
-        defaultModel: ModelChoice | null;
-        observedDefaultModel: string | null;
-      }>("/api/me/default-model"),
+    () => api.get<DefaultModelResponse>("/api/me/default-model"),
     [],
   );
   const action = useAction();
   const change = (defaultModel: ModelChoice | null) =>
     action.run(async () => {
-      await api.put("/api/me/default-model", { defaultModel });
+      await api.put<PutDefaultModelResponse>("/api/me/default-model", {
+        defaultModel,
+      } satisfies PutDefaultModelRequest);
       current.reload();
     });
   return (
@@ -183,13 +202,15 @@ function DefaultModelPanel() {
 
 function DefaultEffortPanel() {
   const current = useLoad(
-    () => api.get<{ defaultEffort: Effort | null }>("/api/me/default-effort"),
+    () => api.get<DefaultEffortResponse>("/api/me/default-effort"),
     [],
   );
   const action = useAction();
   const change = (defaultEffort: Effort | null) =>
     action.run(async () => {
-      await api.put("/api/me/default-effort", { defaultEffort });
+      await api.put<DefaultEffortResponse>("/api/me/default-effort", {
+        defaultEffort,
+      } satisfies PutDefaultEffortRequest);
       current.reload();
     });
   return (
@@ -225,10 +246,7 @@ function UsagePanel() {
   const usage = useLoad(
     () =>
       Promise.all([
-        api.get<{
-          total: Usage;
-          byThread: { threadId: string; usage: Usage }[];
-        }>("/api/me/usage"),
+        api.get<UsageResponse>("/api/me/usage"),
         api.get<{ threads: Thread[] }>("/api/threads"),
       ]),
     [],
@@ -271,7 +289,7 @@ function UsagePanel() {
 
 function SessionsPanel({ onLoggedOut }: { onLoggedOut: () => void }) {
   const list = useLoad(
-    () => api.get<{ sessions: SessionInfo[] }>("/api/me/sessions"),
+    () => api.get<SessionListResponse>("/api/me/sessions"),
     [],
   );
   const action = useAction();
@@ -326,15 +344,18 @@ const MCP_SCOPES: Record<McpToken["scope"], string> = {
  * Personal MCP tokens (#510). The server returns a token's value only in the
  * create response, so the value lives only in this panel's state.
  */
+/** The lifetimes that the server takes for a new token. */
+type ExpiryDays = (typeof MCP_TOKEN_EXPIRY_DAYS)[number];
+
 function McpTokensPanel() {
   const list = useLoad(
-    () => api.get<{ tokens: McpToken[] }>("/api/me/mcp-tokens"),
+    () => api.get<McpTokenListResponse>("/api/me/mcp-tokens"),
     [],
   );
   const [form, setForm] = useState({
     name: "",
     scope: "read" as McpToken["scope"],
-    expiresInDays: 30,
+    expiresInDays: MCP_TOKEN_DEFAULT_EXPIRY_DAYS as ExpiryDays,
   });
   const [created, setCreated] = useState<string | null>(null);
   const [copied, setCopied] = useState<"value" | "read" | "command" | null>(
@@ -346,10 +367,10 @@ function McpTokensPanel() {
     event.preventDefault();
     action.run(async () => {
       const { value } = await api.sensitive(() =>
-        api.post<{ value: string; token: McpToken }>("/api/me/mcp-tokens", {
+        api.post<CreateMcpTokenResponse>("/api/me/mcp-tokens", {
           ...form,
           name: form.name.trim(),
-        }),
+        } satisfies CreateMcpTokenRequest),
       );
       setCreated(value);
       setCopied(null);
@@ -489,12 +510,17 @@ function McpTokensPanel() {
           <select
             value={form.expiresInDays}
             onChange={(event) =>
-              setForm({ ...form, expiresInDays: Number(event.target.value) })
+              setForm({
+                ...form,
+                expiresInDays: Number(event.target.value) as ExpiryDays,
+              })
             }
           >
-            <option value={7}>7 days</option>
-            <option value={30}>30 days</option>
-            <option value={90}>90 days</option>
+            {MCP_TOKEN_EXPIRY_DAYS.map((days) => (
+              <option key={days} value={days}>
+                {days} days
+              </option>
+            ))}
           </select>
         </Field>
         <button type="submit" className="primary" disabled={action.busy}>
@@ -536,11 +562,16 @@ function PasswordPanel() {
       action.setError("The two new passwords are different.");
       return;
     }
+    const lengthProblem = passwordLengthProblem(form.next);
+    if (lengthProblem) {
+      action.setError(lengthProblem);
+      return;
+    }
     action.run(async () => {
       await api.put("/api/me/password", {
         currentPassword: form.current,
         newPassword: form.next,
-      });
+      } satisfies ChangePasswordRequest);
       setForm({ current: "", next: "", confirm: "" });
       setDone(true);
     });
@@ -560,13 +591,14 @@ function PasswordPanel() {
             }
           />
         </Field>
-        <Field label="New password" hint="12 to 128 characters.">
+        <Field
+          label="New password"
+          hint={`${PASSWORD_MIN} to ${PASSWORD_MAX} characters.`}
+        >
           <input
             type="password"
             autoComplete="new-password"
             required
-            minLength={12}
-            maxLength={128}
             value={form.next}
             onChange={(event) => setForm({ ...form, next: event.target.value })}
           />

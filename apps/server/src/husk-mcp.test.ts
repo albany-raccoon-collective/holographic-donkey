@@ -653,6 +653,7 @@ test("HuskMcpCalls refuses a husk of another host by itself, and keeps only the 
     requestId: "r1",
     huskId,
     turnId,
+    turnIdFrom: "host" as const,
     message: { jsonrpc: "2.0" as const, id: 7, method: "tools/call" },
   };
   expect(await calls.answer("host-2", request)).toEqual(NO_TURN);
@@ -712,6 +713,7 @@ test("#629: HuskMcpCalls keeps each answer by host ID and requestId, a resend wa
     requestId,
     huskId,
     turnId,
+    turnIdFrom: "host",
     message: { jsonrpc: "2.0", id, method: "tools/call" },
   });
   const textOf = async (answer: Promise<HuskMcpResult["response"]>) =>
@@ -790,6 +792,7 @@ test("#629: a thrown run is kept: its resend does not run again and gets unavail
     requestId: "r1",
     huskId,
     turnId,
+    turnIdFrom: "host",
     message: { jsonrpc: "2.0", id: 7, method: "tools/call" },
   };
   await expect(calls.answer("host-1", frame)).rejects.toThrow("went away");
@@ -852,6 +855,7 @@ test("#629: at the limit of a host, its oldest ended entry goes first, and other
     requestId,
     huskId,
     turnId,
+    turnIdFrom: "host",
     message: { jsonrpc: "2.0", id: requestId, method: "tools/call" },
   });
   const textOf = async (hostId: string, requestId: string) =>
@@ -903,6 +907,7 @@ test("#629: at the limit of a host whose entries all run, a new call runs withou
     requestId,
     huskId,
     turnId,
+    turnIdFrom: "host",
     message: { jsonrpc: "2.0", id: requestId, method: "tools/call" },
   });
   const textOf = async (answer: Promise<HuskMcpResult["response"]>) =>
@@ -971,6 +976,7 @@ const toolFrame = (
   requestId,
   huskId,
   turnId: turnOf(huskId),
+  turnIdFrom: "host",
   message: {
     jsonrpc: "2.0",
     id: requestId,

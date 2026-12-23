@@ -75,6 +75,8 @@ export interface AppDeps {
   turnStartTimeoutMs?: number;
   /** How long a channel waits for the runner's `runner.accepts`. */
   runnerAcceptsTimeoutMs?: number;
+  /** How long the server waits for each worktree `exec` job (#654). */
+  worktreeExecWaitMs?: number;
   /** The MCP tools. Default: `mcpTools`. Tests add tools here. */
   mcpTools?: (s: Services) => McpTool[];
 }
@@ -212,6 +214,7 @@ export function createApp(deps: AppDeps): App {
     jobTimeoutMs: deps.jobTimeoutMs,
     turnStartTimeoutMs: deps.turnStartTimeoutMs,
     runnerAcceptsTimeoutMs: deps.runnerAcceptsTimeoutMs,
+    worktreeExecWaitMs: deps.worktreeExecWaitMs,
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);

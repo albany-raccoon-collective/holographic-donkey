@@ -82,6 +82,8 @@ const windowId = `${huskId}-window`;
 const limitIds = ["a", "b", "c", "d"].map((n) => `${huskId}-limit-${n}`);
 // The nested Incus test (#417) spawns a husk with Incus in it.
 const nestedId = `${huskId}-nested`;
+// The /workspace test (#653) makes a husk with no spawn job.
+const workspaceId = `${huskId}-workspace`;
 const testHusks = new Set([
   huskId,
   stopId,
@@ -92,6 +94,7 @@ const testHusks = new Set([
   windowId,
   ...limitIds,
   nestedId,
+  workspaceId,
 ]);
 
 const driver = new IncusDriver({ project, base: template });
@@ -271,6 +274,34 @@ test.if(inGroup("a"))(
       // The env file belongs to husk, mode 0600, and hd-runner cannot read it.
       const root = (command: string[]) =>
         driver.exec(huskId, command, { user: "root" });
+      // /workspace is root's, so husk cannot replace the repo or the
+      // worktrees directory with a symlink (#653).
+      expect(
+        (
+          await root([
+            "stat",
+            "-c",
+            "%U:%G %a %F",
+            "/workspace",
+            "/workspace/repo",
+            "/workspace/worktrees",
+          ])
+        ).stdout,
+      ).toBe(
+        "root:root 755 directory\nhusk:husk 755 directory\nhusk:husk 755 directory\n",
+      );
+      for (const command of [
+        "mv /workspace/repo /workspace/x",
+        "rm -rf /workspace/worktrees",
+        "ln -s /etc /workspace/y",
+      ]) {
+        const refused = await exec(["sh", "-c", command]);
+        expect([command, refused.exitCode]).toEqual([command, 1]);
+        expect(refused.stderr).toContain("Permission denied");
+      }
+      expect(
+        (await root(["ls", "-A", "/workspace"])).stdout.split("\n").sort(),
+      ).toEqual(["", "repo", "worktrees"]);
       expect(
         (await root(["stat", "-c", "%U:%G %a", HUSK_ENV_PATH])).stdout,
       ).toBe("husk:husk 600\n");
@@ -624,6 +655,82 @@ test.if(inGroup("a"))(
     for (const { value } of SECRETS) {
       expect(log.join("\n").includes(value)).toBe(false);
     }
+  },
+  300_000,
+);
+
+test.if(inGroup("a"))(
+  "a real husk of an older base VM gets a root-owned /workspace, and a symlink in it fails the step",
+  async () => {
+    const size = {
+      cpus: 1,
+      memoryMiB: 1024,
+      diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
+    };
+    const run = async (user: "root" | "husk", script: string) => {
+      const out = await driver.exec(workspaceId, ["bash", "-c", script], {
+        user,
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    const failure = () =>
+      installHuskFiles(driver, workspaceId).then(
+        () => "no error",
+        (error: Error) => error.message,
+      );
+    await driver.spawn(workspaceId, template, size);
+    // The base VM from this build-base.sh has the new layout.
+    expect(
+      await run(
+        "root",
+        "stat -c '%U:%G %a %F' /workspace /workspace/repo /workspace/worktrees",
+      ),
+    ).toBe(
+      "root:root 755 directory\nhusk:husk 755 directory\nhusk:husk 755 directory\n",
+    );
+    // A base VM older than #649 and #653: /workspace is husk's, with no
+    // worktrees directory.
+    await run(
+      "root",
+      "chown husk:husk /workspace && rmdir /workspace/worktrees",
+    );
+    await installHuskFiles(driver, workspaceId);
+    expect(
+      await run(
+        "root",
+        "stat -c '%U:%G %a %F' /workspace /workspace/repo /workspace/worktrees",
+      ),
+    ).toBe(
+      "root:root 755 directory\nhusk:husk 755 directory\nhusk:husk 755 directory\n",
+    );
+
+    // Hostile code as husk in a husk whose /workspace is husk's replaces a
+    // path with a link to /etc. The step fails, and /etc is not changed.
+    const etc = await run("root", "stat -c '%U:%G %a' /etc");
+    for (const [plant, error] of [
+      [
+        "rmdir /workspace/worktrees && ln -s /etc /workspace/worktrees",
+        "/workspace/worktrees is a symlink",
+      ],
+      [
+        "mv /workspace/repo /workspace/repo.old && ln -s /etc /workspace/repo",
+        "/workspace/repo is a symlink",
+      ],
+    ] as const) {
+      await run(
+        "root",
+        "chown husk:husk /workspace && rm -rf /workspace/worktrees /workspace/repo.old && if [ -L /workspace/repo ]; then rm /workspace/repo; fi && mkdir -p /workspace/repo /workspace/worktrees && chown husk:husk /workspace/repo /workspace/worktrees",
+      );
+      await run("husk", plant);
+      expect(await failure()).toContain(error);
+      expect(await run("root", "stat -c '%U:%G %a' /etc")).toBe(etc);
+      // The step made /workspace root's before it found the link.
+      expect(await run("root", "stat -c '%U:%G %a' /workspace")).toBe(
+        "root:root 755\n",
+      );
+    }
+    await driver.remove(workspaceId);
   },
   300_000,
 );
@@ -1060,7 +1167,11 @@ ln -s /etc escape
 printf '#!/bin/sh\\necho resume ran as $(id -un)\\nsleep 60\\n' > .agents/resume
 chmod 755 .agents/resume
 mkdir -p ~/.claude/projects/-workspace-repo
-echo '{"turn":1}' > ~/.claude/projects/-workspace-repo/session.jsonl`,
+echo '{"turn":1}' > ~/.claude/projects/-workspace-repo/session.jsonl
+git worktree add -qb hd-sub-test /workspace/worktrees/wt1
+cd /workspace/worktrees/wt1
+echo sub > sub.txt; git add sub.txt; git commit -qm sub-unpushed
+echo sub-untracked > sub-untracked.txt`,
       );
 
       const before = await memoryUsageMiB();
@@ -1145,6 +1256,17 @@ test -e .amp/in/orb-backup/shadow && echo shadow || echo no-shadow`,
       expect(state).toBe(
         'hd-backup-test\nunpushed\nchanged\nuntracked\norb\n{"turn":1}\n/etc\nno-shadow\n',
       );
+      // The worktree comes back in the root-owned /workspace (#653).
+      expect(
+        await sh(
+          restoreId,
+          `cd /workspace/worktrees/wt1
+git branch --show-current
+git log -1 --format=%s
+cat sub-untracked.txt
+stat -c '%U:%G %a' /workspace`,
+        ),
+      ).toBe("hd-sub-test\nsub-unpushed\nsub-untracked\nroot:root 755\n");
       // The resume script came back with the repo, and ran after the spawn.
       expect(
         (await driver.exec(restoreId, ["cat", RESUME_LOG], { user: "root" }))
@@ -1477,7 +1599,7 @@ test.if(inGroup("a"))(
   -p AmbientCapabilities='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p CapabilityBoundingSet='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \\
-  -p ReadWritePaths='/workspace/repo /home/husk /tmp' -p PrivateDevices=yes \\
+  -p ReadWritePaths='/workspace/repo -/workspace/worktrees /home/husk /tmp' -p PrivateDevices=yes \\
   -p ReadOnlyPaths='/sys/kernel /sys/devices /sys/module /sys/power /sys/firmware /sys/block /sys/bus /sys/class /sys/dev /sys/fs' \\
   -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \\
   -p WorkingDirectory=/workspace/repo \\
@@ -1881,7 +2003,7 @@ test.if(inGroup("b"))(
   -p AmbientCapabilities='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p CapabilityBoundingSet='CAP_SETUID CAP_SETGID CAP_SETPCAP' \\
   -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \\
-  -p ReadWritePaths='/workspace/repo /home/husk /tmp' -p PrivateDevices=yes \\
+  -p ReadWritePaths='/workspace/repo -/workspace/worktrees /home/husk /tmp' -p PrivateDevices=yes \\
   -p ReadOnlyPaths='/sys/kernel /sys/devices /sys/module /sys/power /sys/firmware /sys/block /sys/bus /sys/class /sys/dev /sys/fs' \\
   -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \\
   -p WorkingDirectory=/workspace/repo \\

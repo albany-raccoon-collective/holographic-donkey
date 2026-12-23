@@ -347,6 +347,40 @@ export function harnessText(
   return `[Message from the agent of thread ${source.threadId} (title ${title}). To reply, call the send_message tool with threadId ${source.threadId}.]\n${text}`;
 }
 
+/** The line before each earlier message that did not reach the runner (#670). */
+export const EARLIER_MESSAGE_LINE = "An earlier message did not reach you:";
+/** The line before the message of the turn that starts (#670). */
+export const LATEST_MESSAGE_LINE = "The latest message:";
+
+/** The most earlier texts that a prompt repeats (#670). */
+export const EARLIER_MESSAGES_MAX = 5;
+
+/**
+ * The prompt of a turn that follows turns which failed before their husk
+ * started (#670). Each earlier text comes first, oldest first, after a line
+ * that says it did not reach the agent. The stored text of each turn does
+ * not change. With no earlier text, the prompt is `latest`. `omitted` is how
+ * many older texts the prompt leaves out: one line before the others says so.
+ */
+export function withEarlierMessages(
+  earlier: string[],
+  latest: string,
+  omitted = 0,
+): string {
+  if (earlier.length === 0 && omitted === 0) return latest;
+  return [
+    ...(omitted > 0
+      ? [
+          omitted === 1
+            ? "1 earlier message did not reach you and is not repeated here."
+            : `${omitted} earlier messages did not reach you and are not repeated here.`,
+        ]
+      : []),
+    ...earlier.map((text) => `${EARLIER_MESSAGE_LINE}\n${text}`),
+    `${LATEST_MESSAGE_LINE}\n${latest}`,
+  ].join("\n\n");
+}
+
 /**
  * Inserts the message and its queued turn, if no message has the turn ID.
  * Returns whether it inserted them.
@@ -2476,6 +2510,31 @@ export class Turns {
        WHERE m.turn_id = $1 AND m.source = 'agent'`,
       [turnId],
     );
+    // Turns of this thread that failed before their husk started, since the
+    // last turn that got a husk: the agent never saw their text (#670). The
+    // turn's own text follows them. The rows hold only turns older than
+    // this one, so a resend of `turn.start` builds the same prompt.
+    const lost = await this.deps.db.query<{
+      text: string;
+      thread_id: string | null;
+      title: string | null;
+      total: string | number;
+    }>(
+      `SELECT m.text, m.source_thread_id AS thread_id, s.title,
+         count(*) OVER () AS total
+       FROM turns f JOIN messages m ON m.turn_id = f.id
+       LEFT JOIN threads s ON s.id = m.source_thread_id AND m.source = 'agent'
+       WHERE f.thread_id = $1 AND f.status = 'failed' AND f.husk_id IS NULL
+         AND (f.queued_at, f.id) < (SELECT queued_at, id FROM turns WHERE id = $2)
+         AND NOT EXISTS (
+           SELECT 1 FROM turns r WHERE r.thread_id = $1 AND r.id <> $2
+             AND r.husk_id IS NOT NULL AND (r.queued_at, r.id) > (f.queued_at, f.id))
+       ORDER BY f.queued_at DESC, f.id DESC LIMIT ${EARLIER_MESSAGES_MAX}`,
+      [threadId, turnId],
+    );
+    // The newest texts only, oldest first. `total` counts all lost turns.
+    lost.reverse();
+    const omitted = Number(lost[0]?.total ?? 0) - lost.length;
     // A stop came while the server waited.
     if (first && !this.unsent.has(turnId)) return;
     if (!this.channels.has(huskId)) {
@@ -2495,9 +2554,20 @@ export class Turns {
       threadId,
       turnId,
       senderUserId: turn.sender_user_id as string,
-      text: harnessText(
-        turn.text as string,
-        source && { threadId: source.thread_id, title: source.title },
+      text: withEarlierMessages(
+        lost.map((old) =>
+          harnessText(
+            old.text,
+            old.thread_id
+              ? { threadId: old.thread_id, title: old.title }
+              : undefined,
+          ),
+        ),
+        harnessText(
+          turn.text as string,
+          source && { threadId: source.thread_id, title: source.title },
+        ),
+        omitted,
       ),
       resumeSessionId: (row.claude_session_id as string | null) ?? null,
       model: turnModel(turn),

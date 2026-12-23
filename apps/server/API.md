@@ -122,6 +122,16 @@ type Thread = {
 
 **Failed restore.** A new husk restores the saved work of the thread's earlier husk. If the restore fails, the server tries one more time with a new husk, only on the host that has the saved work; the turn waits for room there if needed. If that fails too, `restoreFailed` is set and the turn fails. While it is set, each new turn fails at once with the same reason and starts no husk. Start fresh clears it.
 
+**Turns that fail before the husk starts (#670).**
+The agent never sees the text of a turn that fails with no husk, such as with "The husk did not start".
+The next turn of the thread sends that text first in its prompt, after the line "An earlier message did not reach you:".
+Then it sends its own text after the line "The latest message:".
+Several such turns are sent oldest first, at most the 5 newest.
+If more were lost, one line before them says how many: "N earlier messages did not reach you and are not repeated here."
+The prompt of a turn does not include a turn that reached the runner, even if it failed.
+It does not include a cancelled turn.
+The stored text of each turn does not change.
+
 **Waiting turns.** A queued turn has `waiting`:
 - `cap`: the sender already has their cap of running turns, on any thread. The turn holds no host room. It starts when one of the sender's turns ends.
 - `room`: no host has room. It starts when room comes back.

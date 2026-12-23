@@ -115,6 +115,8 @@ async function host(
   const jobs: Job[] = [];
   /** The resumeSessionId of each turn.start, in order. */
   const resumed: (string | null)[] = [];
+  /** The text of each turn.start, by turn ID (#670). */
+  const prompts = new Map<string, string>();
   // Set after connect; register asks for capacity before that.
   let husks = new Map<string, HuskState>();
   const states = () => [...husks.values()];
@@ -148,6 +150,7 @@ async function host(
       autoComplete: false,
       events: (start) => {
         resumed.push(start.resumeSessionId);
+        prompts.set(start.turnId, start.text);
         return [
           {
             type: "system",
@@ -175,7 +178,7 @@ async function host(
   const finish = () => {
     for (const runner of connected.runners.values()) runner.finishTurns();
   };
-  return { ...connected, jobs, resumed, finish };
+  return { ...connected, jobs, resumed, prompts, finish };
 }
 
 const kinds = (jobs: Job[], huskId: string) =>
@@ -2284,4 +2287,228 @@ test("Delete husk of a stopped husk whose wake fails with no-capacity gives 502 
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "wake"]);
   expect((await huskOf(threadId)).state).toBe("stopped");
   expect(fake.agent.husks.get(huskId)).toBe("stopped");
+});
+
+// #670: a turn that fails before its husk starts never reached the agent, so
+// the next turns send its text first, in the prompt only.
+const NO_START = "Incus exec fault";
+const sendText = (user: ActiveUser, threadId: string, text: string) => {
+  const turnId = crypto.randomUUID();
+  return user.client
+    .req("POST", `/api/threads/${threadId}/messages`, { turnId, text })
+    .then(() => turnId);
+};
+const turnStatus = async (user: ActiveUser, threadId: string, turnId: string) =>
+  (await turnsOf(user, threadId)).find((t: { id: string }) => t.id === turnId)
+    ?.status;
+const EARLIER = "An earlier message did not reach you:";
+const LATEST = "The latest message:";
+
+test("a turn that fails at spawn is sent first in the next turn's prompt, and each stored text stays the same (#670)", async () => {
+  const { alice, newThread } = await setup();
+  let spawns = 0;
+  const fake = await host({
+    autoComplete: true,
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns === 1
+        ? { code: "internal", message: NO_START }
+        : undefined,
+  });
+  const threadId = await newThread();
+  const first = await sendText(alice, threadId, "Do the task");
+  await until(
+    async () => (await turnStatus(alice, threadId, first)) === "failed",
+  );
+  expect(fake.prompts.has(first)).toBe(false);
+  const second = await sendText(
+    alice,
+    threadId,
+    "Do the task of the first message",
+  );
+  await until(
+    async () => (await turnStatus(alice, threadId, second)) === "running",
+  );
+  await until(() => fake.prompts.has(second));
+  expect(fake.prompts.get(second)).toBe(
+    `${EARLIER}\nDo the task\n\n${LATEST}\nDo the task of the first message`,
+  );
+  // The stored texts do not change.
+  const stored = await h.db.query<{ turn_id: string; text: string }>(
+    "SELECT turn_id, text FROM messages WHERE thread_id = $1",
+    [threadId],
+  );
+  expect(Object.fromEntries(stored.map((r) => [r.turn_id, r.text]))).toEqual({
+    [first]: "Do the task",
+    [second]: "Do the task of the first message",
+  });
+  // The second turn reached the runner: the third sends only its own text.
+  await until(async () => {
+    fake.finish();
+    return (await turnStatus(alice, threadId, second)) === "completed";
+  });
+  const third = await sendText(alice, threadId, "Next");
+  await until(() => fake.prompts.has(third));
+  expect(fake.prompts.get(third)).toBe("Next");
+});
+
+test("a turn that reached the runner and then failed is not sent again (#670)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  const first = await sendText(alice, threadId, "Lost in the run");
+  await until(
+    async () => (await turnStatus(alice, threadId, first)) === "running",
+  );
+  await until(() => fake.prompts.has(first));
+  await h.app.services.turns.failForCredential(first, "The credential broke.");
+  await until(
+    async () => (await turnStatus(alice, threadId, first)) === "failed",
+  );
+  const second = await sendText(alice, threadId, "Go on");
+  await until(() => fake.prompts.has(second));
+  expect(fake.prompts.get(second)).toBe("Go on");
+});
+
+test("two turns that fail at spawn are sent oldest first in the next prompt (#670)", async () => {
+  const { alice, newThread } = await setup();
+  let spawns = 0;
+  const fake = await host({
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns <= 2
+        ? { code: "internal", message: NO_START }
+        : undefined,
+  });
+  const threadId = await newThread();
+  const a = await sendText(alice, threadId, "Part one");
+  await until(async () => (await turnStatus(alice, threadId, a)) === "failed");
+  h.advance(10);
+  const b = await sendText(alice, threadId, "Part two");
+  await until(async () => (await turnStatus(alice, threadId, b)) === "failed");
+  h.advance(10);
+  const c = await sendText(alice, threadId, "Part three");
+  await until(() => fake.prompts.has(c));
+  expect(fake.prompts.get(c)).toBe(
+    `${EARLIER}\nPart one\n\n${EARLIER}\nPart two\n\n${LATEST}\nPart three`,
+  );
+});
+
+test("a failed turn that is newer than the starting turn (a later queued_at) is not in its prompt (#670)", async () => {
+  const { alice, newThread } = await setup();
+  let spawns = 0;
+  const fake = await host({
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns <= 2
+        ? { code: "internal", message: NO_START }
+        : undefined,
+  });
+  const threadId = await newThread();
+  const older = await sendText(alice, threadId, "Older lost");
+  await until(
+    async () => (await turnStatus(alice, threadId, older)) === "failed",
+  );
+  h.advance(10);
+  const newer = await sendText(alice, threadId, "Newer lost");
+  await until(
+    async () => (await turnStatus(alice, threadId, newer)) === "failed",
+  );
+  // As after a send-now: this turn is newer than the turn that starts next.
+  await h.db.query(
+    "UPDATE turns SET queued_at = queued_at + interval '1 day' WHERE id = $1",
+    [newer],
+  );
+  h.advance(10);
+  const b = await sendText(alice, threadId, "B");
+  await until(() => fake.prompts.has(b));
+  expect(fake.prompts.get(b)).toBe(`${EARLIER}\nOlder lost\n\n${LATEST}\nB`);
+});
+
+test("a cancelled turn with no husk is not in the next prompt (#670)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  const running = await sendText(alice, threadId, "Running");
+  await until(() => fake.prompts.has(running));
+  h.advance(10);
+  // Queued behind the running turn, then cancelled with no husk.
+  const queued = await sendText(alice, threadId, "Cancelled");
+  await until(
+    async () => (await turnStatus(alice, threadId, queued)) === "queued",
+  );
+  const cancel = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/turns/${queued}/cancel`,
+    {},
+  );
+  expect(cancel.status).toBe(202);
+  expect(await turnStatus(alice, threadId, queued)).toBe("cancelled");
+  await until(async () => {
+    fake.finish();
+    return (await turnStatus(alice, threadId, running)) === "completed";
+  });
+  h.advance(10);
+  const next = await sendText(alice, threadId, "Next");
+  await until(() => fake.prompts.has(next));
+  expect(fake.prompts.get(next)).toBe("Next");
+});
+
+for (const lostCount of [6, 7]) {
+  test(`with ${lostCount} lost texts the prompt has the 5 newest, oldest first, after one line for the rest (#670)`, async () => {
+    const { alice, newThread } = await setup();
+    let spawns = 0;
+    const fake = await host({
+      fail: (job) =>
+        job.kind === "spawn" && ++spawns <= lostCount
+          ? { code: "internal", message: NO_START }
+          : undefined,
+    });
+    const threadId = await newThread();
+    for (let i = 1; i <= lostCount; i++) {
+      const id = await sendText(alice, threadId, `Lost ${i}`);
+      await until(
+        async () => (await turnStatus(alice, threadId, id)) === "failed",
+      );
+      h.advance(10);
+    }
+    const last = await sendText(alice, threadId, "Last");
+    await until(() => fake.prompts.has(last));
+    const omitted = lostCount - 5;
+    const note =
+      omitted === 1
+        ? "1 earlier message did not reach you and is not repeated here."
+        : `${omitted} earlier messages did not reach you and are not repeated here.`;
+    const kept = [];
+    for (let i = omitted + 1; i <= lostCount; i++) {
+      kept.push(`${EARLIER}\nLost ${i}`);
+    }
+    expect(fake.prompts.get(last)).toBe(
+      [note, ...kept, `${LATEST}\nLast`].join("\n\n"),
+    );
+  });
+}
+
+test("exactly 5 lost texts are all sent, with no line about omitted ones (#670)", async () => {
+  const { alice, newThread } = await setup();
+  let spawns = 0;
+  const fake = await host({
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns <= 5
+        ? { code: "internal", message: NO_START }
+        : undefined,
+  });
+  const threadId = await newThread();
+  for (let i = 1; i <= 5; i++) {
+    const id = await sendText(alice, threadId, `Lost ${i}`);
+    await until(
+      async () => (await turnStatus(alice, threadId, id)) === "failed",
+    );
+    h.advance(10);
+  }
+  const last = await sendText(alice, threadId, "Last");
+  await until(() => fake.prompts.has(last));
+  expect(fake.prompts.get(last)).toBe(
+    [
+      ...[1, 2, 3, 4, 5].map((i) => `${EARLIER}\nLost ${i}`),
+      `${LATEST}\nLast`,
+    ].join("\n\n"),
+  );
 });

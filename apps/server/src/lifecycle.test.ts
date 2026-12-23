@@ -2391,3 +2391,124 @@ test("two turns that fail at spawn are sent oldest first in the next prompt (#67
     `${EARLIER}\nPart one\n\n${EARLIER}\nPart two\n\n${LATEST}\nPart three`,
   );
 });
+
+test("a failed turn that is newer than the starting turn (a later queued_at) is not in its prompt (#670)", async () => {
+  const { alice, newThread } = await setup();
+  let spawns = 0;
+  const fake = await host({
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns <= 2
+        ? { code: "internal", message: NO_START }
+        : undefined,
+  });
+  const threadId = await newThread();
+  const older = await sendText(alice, threadId, "Older lost");
+  await until(
+    async () => (await turnStatus(alice, threadId, older)) === "failed",
+  );
+  h.advance(10);
+  const newer = await sendText(alice, threadId, "Newer lost");
+  await until(
+    async () => (await turnStatus(alice, threadId, newer)) === "failed",
+  );
+  // As after a send-now: this turn is newer than the turn that starts next.
+  await h.db.query(
+    "UPDATE turns SET queued_at = queued_at + interval '1 day' WHERE id = $1",
+    [newer],
+  );
+  h.advance(10);
+  const b = await sendText(alice, threadId, "B");
+  await until(() => fake.prompts.has(b));
+  expect(fake.prompts.get(b)).toBe(`${EARLIER}\nOlder lost\n\n${LATEST}\nB`);
+});
+
+test("a cancelled turn with no husk is not in the next prompt (#670)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  const running = await sendText(alice, threadId, "Running");
+  await until(() => fake.prompts.has(running));
+  h.advance(10);
+  // Queued behind the running turn, then cancelled with no husk.
+  const queued = await sendText(alice, threadId, "Cancelled");
+  await until(
+    async () => (await turnStatus(alice, threadId, queued)) === "queued",
+  );
+  const cancel = await alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/turns/${queued}/cancel`,
+    {},
+  );
+  expect(cancel.status).toBe(202);
+  expect(await turnStatus(alice, threadId, queued)).toBe("cancelled");
+  await until(async () => {
+    fake.finish();
+    return (await turnStatus(alice, threadId, running)) === "completed";
+  });
+  h.advance(10);
+  const next = await sendText(alice, threadId, "Next");
+  await until(() => fake.prompts.has(next));
+  expect(fake.prompts.get(next)).toBe("Next");
+});
+
+for (const lostCount of [6, 7]) {
+  test(`with ${lostCount} lost texts the prompt has the 5 newest, oldest first, after one line for the rest (#670)`, async () => {
+    const { alice, newThread } = await setup();
+    let spawns = 0;
+    const fake = await host({
+      fail: (job) =>
+        job.kind === "spawn" && ++spawns <= lostCount
+          ? { code: "internal", message: NO_START }
+          : undefined,
+    });
+    const threadId = await newThread();
+    for (let i = 1; i <= lostCount; i++) {
+      const id = await sendText(alice, threadId, `Lost ${i}`);
+      await until(
+        async () => (await turnStatus(alice, threadId, id)) === "failed",
+      );
+      h.advance(10);
+    }
+    const last = await sendText(alice, threadId, "Last");
+    await until(() => fake.prompts.has(last));
+    const omitted = lostCount - 5;
+    const note =
+      omitted === 1
+        ? "1 earlier message did not reach you and is not repeated here."
+        : `${omitted} earlier messages did not reach you and are not repeated here.`;
+    const kept = [];
+    for (let i = omitted + 1; i <= lostCount; i++) {
+      kept.push(`${EARLIER}\nLost ${i}`);
+    }
+    expect(fake.prompts.get(last)).toBe(
+      [note, ...kept, `${LATEST}\nLast`].join("\n\n"),
+    );
+  });
+}
+
+test("exactly 5 lost texts are all sent, with no line about omitted ones (#670)", async () => {
+  const { alice, newThread } = await setup();
+  let spawns = 0;
+  const fake = await host({
+    fail: (job) =>
+      job.kind === "spawn" && ++spawns <= 5
+        ? { code: "internal", message: NO_START }
+        : undefined,
+  });
+  const threadId = await newThread();
+  for (let i = 1; i <= 5; i++) {
+    const id = await sendText(alice, threadId, `Lost ${i}`);
+    await until(
+      async () => (await turnStatus(alice, threadId, id)) === "failed",
+    );
+    h.advance(10);
+  }
+  const last = await sendText(alice, threadId, "Last");
+  await until(() => fake.prompts.has(last));
+  expect(fake.prompts.get(last)).toBe(
+    [
+      ...[1, 2, 3, 4, 5].map((i) => `${EARLIER}\nLost ${i}`),
+      `${LATEST}\nLast`,
+    ].join("\n\n"),
+  );
+});

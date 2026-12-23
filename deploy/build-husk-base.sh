@@ -10,46 +10,103 @@
 # with TLS, and Caddy's certificate comes from its own CA. Last, it replaces
 # the old template. While it runs, the new VM uses one husk slot: 2 CPU,
 # 2 GiB, and 10 GiB of disk in the project husks.
+#
+# deploy/build-husk-base.test.ts sources this file to test stop_next with a
+# fake incus. Only a run of the file runs main.
 set -euo pipefail
 
-set -a
-# shellcheck source=/dev/null
-. /etc/holographic-donkey/host-agent.env
-set +a
-export INCUS_CONF=/etc/holographic-donkey/incus
-export INCUS_PROJECT=$HD_INCUS_PROJECT
-ca=/etc/holographic-donkey/control-plane-ca.crt
-template=$HD_HUSK_TEMPLATE
-next=$template-next
-project=(--project "$HD_INCUS_PROJECT")
-# The host name suffix of the portals, such as .local, from host-agent.env.
-# husk/build-base.sh gives it to Vite in the husk (#78, D9). hd-setup sets it.
-export HD_PORTAL_HOST_SUFFIX=${HD_PORTAL_HOST_SUFFIX:-}
+# How long the guest boot may take before the stop (#665).
+BOOT_WAIT_S=300
+# How long a graceful stop may take before the stop is forced (#665).
+STOP_TIMEOUT_S=120
+# How long the sync before a forced stop may take.
+SYNC_TIMEOUT_S=30
 
-if incus "${project[@]}" info -- "$next" >/dev/null 2>&1; then
-  echo "Deleting $next from a build that did not finish"
-  incus "${project[@]}" delete --force -- "$next"
+# Waits for the boot of VM $1 to end. An ACPI power-button press that comes
+# before systemd-logind watches the button is lost, and the guest then never
+# stops (#665). `is-system-running` exits with a code that is not zero for
+# `degraded`, and `timeout` exits with 124. The stop has a forced fallback,
+# so a boot that does not end only writes a log line.
+wait_for_boot() {
+  local vm=$1 state code=0
+  state=$(incus "${project[@]}" exec "$vm" -- \
+    timeout "$BOOT_WAIT_S" systemctl is-system-running --wait) || code=$?
+  case $state in
+    running | degraded) return 0 ;;
+  esac
+  if ((code == 124)); then
+    echo "The boot of $vm did not end in $BOOT_WAIT_S s. Stopping it all the same."
+  else
+    echo "The boot of $vm ended as '$state' (exit code $code). Stopping it all the same."
+  fi
+}
+
+# Stops VM $1: first gracefully, then forced, as the host agent does (#317).
+# A forced stop can lose writes that are only in the guest's page cache, such
+# as the CA certificate, so a sync comes first.
+stop_next() {
+  local vm=$1
+  if incus "${project[@]}" stop --timeout "$STOP_TIMEOUT_S" -- "$vm"; then
+    return 0
+  fi
+  # The guest can stop just after the time-out.
+  if [[ $(incus "${project[@]}" list --format csv --columns s -- "^$vm\$") == STOPPED ]]; then
+    echo "The graceful stop of $vm failed, but $vm is stopped."
+    return 0
+  fi
+  echo "The graceful stop of $vm failed. Syncing its disks, then forcing the stop."
+  if ! incus "${project[@]}" exec "$vm" -- timeout "$SYNC_TIMEOUT_S" sync; then
+    echo "The sync in $vm failed. Forcing the stop all the same."
+  fi
+  incus "${project[@]}" stop --force -- "$vm"
+  echo "Forced the stop of $vm."
+}
+
+main() {
+  set -a
+  # shellcheck source=/dev/null
+  . /etc/holographic-donkey/host-agent.env
+  set +a
+  export INCUS_CONF=/etc/holographic-donkey/incus
+  export INCUS_PROJECT=$HD_INCUS_PROJECT
+  local ca=/etc/holographic-donkey/control-plane-ca.crt
+  local template=$HD_HUSK_TEMPLATE
+  local next=$template-next
+  project=(--project "$HD_INCUS_PROJECT")
+  # The host name suffix of the portals, such as .local, from host-agent.env.
+  # husk/build-base.sh gives it to Vite in the husk (#78, D9). hd-setup sets it.
+  export HD_PORTAL_HOST_SUFFIX=${HD_PORTAL_HOST_SUFFIX:-}
+
+  if incus "${project[@]}" info -- "$next" >/dev/null 2>&1; then
+    echo "Deleting $next from a build that did not finish"
+    incus "${project[@]}" delete --force -- "$next"
+  fi
+  /opt/holographic-donkey/app/husk/build-base.sh "$next"
+
+  incus "${project[@]}" start -- "$next"
+  for _ in $(seq 1200); do
+    incus "${project[@]}" exec "$next" -- true 2>/dev/null && break
+    sleep 0.1
+  done
+  # The runner passes its environment to Claude Code, so Claude Code trusts
+  # this CA too.
+  incus "${project[@]}" file push --uid 0 --gid 0 --mode 0644 \
+    "$ca" "$next/etc/holographic-donkey/control-plane-ca.crt"
+  incus "${project[@]}" exec "$next" -- sh -euc '
+    mkdir -p /etc/systemd/system/agent-runner.service.d
+    printf "[Service]\nEnvironment=NODE_EXTRA_CA_CERTS=/etc/holographic-donkey/control-plane-ca.crt\n" \
+      > /etc/systemd/system/agent-runner.service.d/control-plane-ca.conf
+  '
+  wait_for_boot "$next"
+  stop_next "$next"
+
+  if incus "${project[@]}" info -- "$template" >/dev/null 2>&1; then
+    incus "${project[@]}" delete -- "$template"
+  fi
+  incus "${project[@]}" move -- "$next" "$template"
+  echo "Built $template in $HD_INCUS_PROJECT"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
 fi
-/opt/holographic-donkey/app/husk/build-base.sh "$next"
-
-incus "${project[@]}" start -- "$next"
-for _ in $(seq 1200); do
-  incus "${project[@]}" exec "$next" -- true 2>/dev/null && break
-  sleep 0.1
-done
-# The runner passes its environment to Claude Code, so Claude Code trusts
-# this CA too.
-incus "${project[@]}" file push --uid 0 --gid 0 --mode 0644 \
-  "$ca" "$next/etc/holographic-donkey/control-plane-ca.crt"
-incus "${project[@]}" exec "$next" -- sh -euc '
-  mkdir -p /etc/systemd/system/agent-runner.service.d
-  printf "[Service]\nEnvironment=NODE_EXTRA_CA_CERTS=/etc/holographic-donkey/control-plane-ca.crt\n" \
-    > /etc/systemd/system/agent-runner.service.d/control-plane-ca.conf
-'
-incus "${project[@]}" stop -- "$next"
-
-if incus "${project[@]}" info -- "$template" >/dev/null 2>&1; then
-  incus "${project[@]}" delete -- "$template"
-fi
-incus "${project[@]}" move -- "$next" "$template"
-echo "Built $template in $HD_INCUS_PROJECT"

@@ -37,9 +37,11 @@ export type TurnUsage = z.infer<typeof TurnUsageSchema>;
 
 /**
  * Who wrote a turn's text (#579, #370). `person` is the sender. `github` is
- * the server, from GitHub events of the sender's subscription. The object is
+ * the server, from GitHub events of the sender's subscription. `agent` is
  * the agent of another thread's turn, in a husk call as that turn's sender.
- * The reader can be outside the source thread.
+ * The reader can be outside the source thread. `peer` is a Claude Code
+ * session outside HD, with its peer token, and the sender is the peer's
+ * owner (#675). `inReplyTo` is the `to-peer` message that it answers.
  */
 export const TurnSourceSchema = z.union([
   z.literal("person"),
@@ -48,6 +50,11 @@ export const TurnSourceSchema = z.union([
     kind: z.literal("agent"),
     threadId: IdSchema,
     turnId: IdSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("peer"),
+    peerId: IdSchema,
+    inReplyTo: IdSchema.nullable(),
   }),
 ]);
 export type TurnSource = z.infer<typeof TurnSourceSchema>;

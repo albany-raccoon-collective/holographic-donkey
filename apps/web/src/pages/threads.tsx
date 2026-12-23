@@ -11,6 +11,7 @@ import {
   type ApiTurn,
   api,
   type Effort,
+  errorText,
   type Husk,
   type ModelChoice,
   type Project,
@@ -240,6 +241,7 @@ export function ThreadView({
   const [terminalShown, setTerminalShown] = useState(false);
   const { following, jumpToLatest, scrollRef } = useFollowLatest(terminalShown);
   const [deleteShown, setDeleteShown] = useState(false);
+  const [deleteHuskShown, setDeleteHuskShown] = useState(false);
   // A thread loaded again after Start fresh. `streamThreadBefore` is the
   // stream's thread at the reload, so a later `thread` frame wins.
   const [reloaded, setReloaded] = useState<{
@@ -408,6 +410,15 @@ export function ThreadView({
         >
           {thread.archivedAt ? "Unarchive" : "Archive"}
         </button>
+        {thread.creatorUserId === me.id &&
+          !isSubthread(thread) &&
+          husk &&
+          HUSK_DELETABLE.has(husk.state) && (
+            <DeleteHuskButton
+              busy={thread.activeTurnId !== null || thread.turnQueued}
+              onClick={() => setDeleteHuskShown(true)}
+            />
+          )}
         {thread.creatorUserId === me.id && (
           <button
             type="button"
@@ -418,6 +429,13 @@ export function ThreadView({
           </button>
         )}
       </header>
+      {deleteHuskShown && (
+        <DeleteHuskDialog
+          threadId={thread.id}
+          onClose={() => setDeleteHuskShown(false)}
+          onDeleted={reload}
+        />
+      )}
       {deleteShown && (
         <DeleteThreadDialog
           threadId={thread.id}
@@ -719,6 +737,108 @@ function HuskNote({
       "The husk is stopped, and the programs that ran in it ended. A message starts it again in about 10 seconds.";
   }
   return text ? <p className="husk-note muted small">{text}</p> : null;
+}
+
+/** The husk states that Delete husk acts on, as the server does. */
+const HUSK_DELETABLE: ReadonlySet<string> = new Set([
+  "running",
+  "paused",
+  "stopped",
+]);
+
+const TURN_ACTIVE_TEXT =
+  "A turn is queued or running in this husk. Wait for it to end, or cancel it, then delete the husk.";
+
+/**
+ * Opens the Delete husk dialog (#671). While a turn is queued or running it
+ * is off, and the span around it shows why, because a disabled button gets
+ * no pointer events in some browsers.
+ */
+function DeleteHuskButton({
+  busy,
+  onClick,
+}: {
+  busy: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <span title={busy ? TURN_ACTIVE_TEXT : undefined}>
+      <button
+        type="button"
+        className="danger small"
+        disabled={busy}
+        onClick={onClick}
+      >
+        Delete husk
+      </button>
+    </span>
+  );
+}
+
+/**
+ * Asks the creator to confirm, then deletes the thread's husk and keeps the
+ * thread and the husk's saved work (#671).
+ */
+function DeleteHuskDialog({
+  threadId,
+  onClose,
+  onDeleted,
+}: {
+  threadId: string;
+  onClose: () => void;
+  onDeleted: () => Promise<void>;
+}) {
+  const action = useAction();
+  const remove = () =>
+    action.run(
+      async () => {
+        await api.post(
+          `/api/threads/${encodeURIComponent(threadId)}/delete-husk`,
+          {},
+        );
+        onClose();
+        await onDeleted();
+      },
+      (cause) =>
+        cause instanceof ApiError && cause.code === "turn-active"
+          ? TURN_ACTIVE_TEXT
+          : errorText(cause),
+    );
+  return (
+    <div className="overlay">
+      <div
+        className="dialog panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-husk-title"
+      >
+        <h2 id="delete-husk-title">Delete this husk?</h2>
+        <p>
+          The husk's VM is deleted, so it frees its disk. The thread and its
+          saved work stay.
+        </p>
+        <p>
+          The next message starts a new husk and restores the saved work into
+          it.
+        </p>
+        <ErrorText error={action.error} />
+        <div className="row">
+          <span className="grow" />
+          <button type="button" disabled={action.busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={action.busy}
+            onClick={remove}
+          >
+            Delete husk
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /** Asks the creator to confirm, deletes the thread, then opens the list. */

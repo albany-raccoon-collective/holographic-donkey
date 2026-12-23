@@ -43,6 +43,17 @@ export interface HusksDeps {
   onThreadChanged(threadId: string): void;
 }
 
+/**
+ * What `deleteHusk` did: `deleted`, `no-husk` (nothing to delete, a
+ * success), a refusal, or the failed host job.
+ */
+export type DeleteHuskOutcome =
+  | "deleted"
+  | "no-husk"
+  | "turn-active"
+  | "husk-is-shared"
+  | { error: string };
+
 /** What a wake did: the husk runs, it waits for room, or it failed. */
 export type WakeOutcome = "running" | "no-room" | "timeout" | { error: string };
 
@@ -454,6 +465,69 @@ export class Husks {
     );
   }
 
+  /**
+   * Deletes the thread's husk and keeps its backup, so the next message
+   * restores the work in a new husk (#671): `POST
+   * /api/threads/:id/delete-husk` and the MCP tool `delete_husk`. It always
+   * writes a fresh backup first: a running or paused husk gets `stop`, and a
+   * stopped husk gets `wake` and then `stop`, because a husk that stopped
+   * without a stop job, as after a host restart, has no current backup. Then
+   * it gets `delete` with `keepBackup`. All of it runs under the thread's
+   * lock, with the sweeper's check: never while a turn of any of the husk's
+   * threads is queued or running. A subthread shares its owner's husk
+   * (#613), so it gets `husk-is-shared`. A thread with no husk, or with a
+   * deleted or failed one, gets `no-husk` and nothing changes.
+   */
+  async deleteHusk(threadId: string): Promise<DeleteHuskOutcome> {
+    const thread = await one(
+      this.deps.db,
+      "SELECT husk_thread_id FROM threads WHERE id = $1",
+      [threadId],
+    );
+    if (thread?.husk_thread_id) return "husk-is-shared";
+    return this.deps.lock(threadId, async () => {
+      const husk = await one(
+        this.deps.db,
+        `SELECT h.*, ${IDLE} AS idle FROM husks h WHERE h.id = (${currentHuskId("$1")})`,
+        [threadId],
+      );
+      if (!husk) return "no-husk";
+      if (!husk.idle) return "turn-active";
+      const huskId = husk.id as string;
+      const hostId = husk.host_id as string | null;
+      const state = husk.state as string;
+      if (!hostId || !["running", "paused", "stopped"].includes(state)) {
+        return { error: `The husk is ${state}. Try again later.` };
+      }
+      if (!this.deps.hub.isConnected(hostId)) {
+        return { error: "The husk's host is not connected. Try again later." };
+      }
+      if (state === "stopped") {
+        const woke = await this.wake(huskId, hostId, threadId);
+        if (woke === "no-room") {
+          return {
+            error:
+              "The host has no room to start the husk and write its backup. Try again later.",
+          };
+        }
+        if (woke !== "running") {
+          return {
+            error: `The husk did not start to write its backup: ${woke === "timeout" ? "timeout" : woke.error}`,
+          };
+        }
+      }
+      const stopped = await this.run(huskId, hostId, "stop");
+      if (stopped !== true) {
+        return { error: `The husk did not stop: ${stopped.error}` };
+      }
+      const deleted = await this.run(huskId, hostId, "delete");
+      if (deleted !== true) {
+        return { error: `The husk did not delete: ${deleted.error}` };
+      }
+      return "deleted";
+    });
+  }
+
   close(): void {
     clearInterval(this.timer);
   }
@@ -521,40 +595,52 @@ export class Husks {
       );
       const action = husk && choose(husk, await this.watchedHusks());
       if (!husk || !action) return false;
-      const hostId = husk.host_id as string;
-      // A lifecycle delete keeps the backup for the thread's next husk.
-      const job: Job =
-        action === "delete"
-          ? { kind: "delete", huskId, keepBackup: true }
-          : { kind: action, huskId };
-      const result = await runJob(
-        this.deps.hub,
-        this.deps.jobTimeoutMs,
-        hostId,
-        `${action}:${huskId}:${crypto.randomUUID()}`,
-        job,
-      );
-      if (result === "timeout" || !result.ok) {
-        this.deps.log.warn("husk lifecycle job failed", {
-          huskId,
-          action,
-          error: result === "timeout" ? "timeout" : result.error.message,
-        });
-        return false;
-      }
-      if (result.output.kind === "stop" && result.output.backup) {
-        await this.deps.db.query(
-          "UPDATE husks SET backup_host_id = $2 WHERE id = $1",
-          [huskId, hostId],
-        );
-      }
-      await this.deps.huskState(hostId, {
-        type: "husk.state",
-        huskId,
-        state: STATE_AFTER[action],
-        at: this.deps.now().toISOString(),
-      });
-      return true;
+      return (await this.run(huskId, husk.host_id as string, action)) === true;
     });
+  }
+
+  /**
+   * Sends one lifecycle job and records its result. Call it under the
+   * thread's lock. Returns true if the host did it, or the error.
+   */
+  private async run(
+    huskId: string,
+    hostId: string,
+    action: LifecycleAction,
+  ): Promise<true | { error: string }> {
+    // A lifecycle delete keeps the backup for the thread's next husk.
+    const job: Job =
+      action === "delete"
+        ? { kind: "delete", huskId, keepBackup: true }
+        : { kind: action, huskId };
+    const result = await runJob(
+      this.deps.hub,
+      this.deps.jobTimeoutMs,
+      hostId,
+      `${action}:${huskId}:${crypto.randomUUID()}`,
+      job,
+    );
+    if (result === "timeout" || !result.ok) {
+      const error = result === "timeout" ? "timeout" : result.error.message;
+      this.deps.log.warn("husk lifecycle job failed", {
+        huskId,
+        action,
+        error,
+      });
+      return { error };
+    }
+    if (result.output.kind === "stop" && result.output.backup) {
+      await this.deps.db.query(
+        "UPDATE husks SET backup_host_id = $2 WHERE id = $1",
+        [huskId, hostId],
+      );
+    }
+    await this.deps.huskState(hostId, {
+      type: "husk.state",
+      huskId,
+      state: STATE_AFTER[action],
+      at: this.deps.now().toISOString(),
+    });
+    return true;
   }
 }

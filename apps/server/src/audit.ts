@@ -15,6 +15,7 @@ export type AuditAction =
   | "mcp.message-sent"
   | "mcp.turn-cancelled"
   | "mcp.thread-archived"
+  | "mcp.husk-deleted"
   | "mcp.github-subscribed"
   | "mcp.github-unsubscribed"
   | "password.changed"

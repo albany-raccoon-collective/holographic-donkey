@@ -1353,3 +1353,218 @@ test("the sweeper skips a sweep while the previous sweep runs", async () => {
   await until(() => calls === 2);
   husks.close();
 });
+
+// Delete husk (#671): the creator deletes the thread's husk and keeps the
+// thread and the backup. It always writes a fresh backup first.
+
+const deleteHusk = (
+  user: ActiveUser,
+  threadId: string,
+  options: { csrf?: null } = {},
+) =>
+  user.client.req("POST", `/api/threads/${threadId}/delete-husk`, {}, options);
+
+test("Delete husk of a running husk sends stop then delete with keepBackup, keeps the thread, and the next message restores the work", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  const bob = await activeUser(h, "bob");
+  await alice.client.req("POST", `/api/threads/${threadId}/members`, {
+    username: "bob",
+  });
+  await pausedThread(alice, threadId, fake);
+  const { id: first } = await huskOf(threadId);
+  const eventCount = async () =>
+    Number(
+      (
+        await h.db.query<{ n: string }>(
+          "SELECT count(*) AS n FROM turn_events WHERE thread_id = $1",
+          [threadId],
+        )
+      )[0]?.n,
+    );
+  const eventsBefore = await eventCount();
+  expect(eventsBefore).toBeGreaterThan(0);
+
+  const reply = await deleteHusk(alice, threadId);
+  expect(reply.status).toBe(204);
+  expect(kinds(fake.jobs, first)).toEqual(["spawn", "stop", "delete"]);
+  expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
+    { kind: "delete", huskId: first, keepBackup: true },
+  ]);
+  expect(fake.agent.husks.get(first)).toBe("deleted");
+  expect(fake.agent.backups.has(first)).toBe(true);
+  const thread = await threadOf(alice, threadId);
+  expect(thread.husk.state).toBe("deleted");
+  expect(thread.members.map((m: { id: string }) => m.id).sort()).toEqual(
+    [alice.id, bob.id].sort(),
+  );
+  expect(await eventCount()).toBe(eventsBefore);
+  const [row] = await h.db.query(
+    "SELECT backup_host_id FROM husks WHERE id = $1",
+    [first],
+  );
+  expect(row?.backup_host_id).toBe("host-1");
+
+  // A second Delete husk has nothing to delete: 204, and no job.
+  const jobs = fake.jobs.length;
+  expect((await deleteHusk(alice, threadId)).status).toBe(204);
+  expect(fake.jobs.length).toBe(jobs);
+
+  // The next message makes a new husk, restored from the backup.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  const { id: second } = await huskOf(threadId);
+  expect(second).not.toBe(first);
+  expect(
+    fake.jobs.find((job) => job.kind === "spawn" && job.huskId === second),
+  ).toMatchObject({ restoreFrom: first });
+  expect((await threadOf(alice, threadId)).husk.restored).toBe(true);
+  await until(() => fake.resumed.length === 2);
+  expect(fake.resumed).toEqual([null, "session-abc"]);
+});
+
+test("Delete husk of a paused husk sends stop then delete; of a stopped husk, wake, stop, then delete", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const paused = await newThread();
+  await pausedThread(alice, paused, fake);
+  h.advance(2_500);
+  await sweep();
+  const { id: pausedHusk, state } = await huskOf(paused);
+  expect(state).toBe("paused");
+  expect((await deleteHusk(alice, paused)).status).toBe(204);
+  expect(kinds(fake.jobs, pausedHusk)).toEqual([
+    "spawn",
+    "pause",
+    "stop",
+    "delete",
+  ]);
+  expect(fake.agent.backups.has(pausedHusk)).toBe(true);
+
+  const stopped = await newThread();
+  await pausedThread(alice, stopped, fake);
+  const { id: stoppedHusk } = await huskOf(stopped);
+  // A husk that the host reports as stopped, as after a host restart, got
+  // no stop job, so it has no backup on the server.
+  await h.app.services.turns.huskState("host-1", {
+    type: "husk.state",
+    huskId: stoppedHusk,
+    state: "stopped",
+    at: new Date(h.clock.t).toISOString(),
+  });
+  fake.agent.husks.set(stoppedHusk, "stopped");
+  expect((await huskOf(stopped)).state).toBe("stopped");
+  expect((await deleteHusk(alice, stopped)).status).toBe(204);
+  expect(kinds(fake.jobs, stoppedHusk)).toEqual([
+    "spawn",
+    "wake",
+    "stop",
+    "delete",
+  ]);
+  expect(fake.agent.husks.get(stoppedHusk)).toBe("deleted");
+  expect(fake.agent.backups.has(stoppedHusk)).toBe(true);
+  const [row] = await h.db.query(
+    "SELECT backup_host_id FROM husks WHERE id = $1",
+    [stoppedHusk],
+  );
+  expect(row?.backup_host_id).toBe("host-1");
+});
+
+test("Delete husk with a queued or running turn gives 409 turn-active and sends no job", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  const { id: huskId } = await huskOf(threadId);
+  const running = await deleteHusk(alice, threadId);
+  expect(running.status).toBe(409);
+  expect(running.body.error.code).toBe("turn-active");
+  // A second turn waits behind the first: still refused.
+  await send(alice, threadId);
+  expect((await lastTurn(alice, threadId)).status).toBe("queued");
+  const queued = await deleteHusk(alice, threadId);
+  expect(queued.body.error.code).toBe("turn-active");
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
+  expect((await huskOf(threadId)).state).toBe("running");
+});
+
+test("Delete husk is for the creator only: 404 for a non-member, 403 for a member or an admin who is not the creator, and 403 with no CSRF token", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: huskId } = await huskOf(threadId);
+  const bob = await activeUser(h, "bob");
+  const dave = await activeUser(h, "dave", { admin: true });
+  const carol = await activeUser(h, "carol", { admin: true });
+  for (const username of ["bob", "dave"]) {
+    await alice.client.req("POST", `/api/threads/${threadId}/members`, {
+      username,
+    });
+  }
+  const outsider = await deleteHusk(carol, threadId);
+  expect(outsider.status).toBe(404);
+  for (const member of [bob, dave]) {
+    const refused = await deleteHusk(member, threadId);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error.code).toBe("forbidden");
+  }
+  const noCsrf = await deleteHusk(alice, threadId, { csrf: null });
+  expect(noCsrf.body.error.code).toBe("csrf-invalid");
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
+  expect((await huskOf(threadId)).state).toBe("running");
+});
+
+test("Delete husk of a thread with no husk gives 204 and sends no job", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  expect((await deleteHusk(alice, threadId)).status).toBe(204);
+  expect(fake.jobs).toEqual([]);
+});
+
+test("Delete husk gives 502 husk-job-failed when the stop fails, does not delete the husk, and a retry works", async () => {
+  const { alice, newThread } = await setup();
+  let failNext: ((job: Job) => JobError | undefined) | undefined;
+  const fake = await host({ fail: (job) => failNext?.(job) });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: huskId } = await huskOf(threadId);
+  failNext = failOnce("internal", (job) => job.kind === "stop");
+  const reply = await deleteHusk(alice, threadId);
+  expect(reply.status).toBe(502);
+  expect(reply.body.error.code).toBe("husk-job-failed");
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "stop"]);
+  expect((await huskOf(threadId)).state).toBe("running");
+
+  // A failed wake of a stopped husk deletes nothing either.
+  failNext = failOnce("internal", (job) => job.kind === "wake");
+  await h.app.services.turns.huskState("host-1", {
+    type: "husk.state",
+    huskId,
+    state: "stopped",
+    at: new Date(h.clock.t).toISOString(),
+  });
+  fake.agent.husks.set(huskId, "stopped");
+  const woke = await deleteHusk(alice, threadId);
+  expect(woke.status).toBe(502);
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "stop", "wake"]);
+  expect((await huskOf(threadId)).state).toBe("stopped");
+
+  expect((await deleteHusk(alice, threadId)).status).toBe(204);
+  expect(kinds(fake.jobs, huskId)).toEqual([
+    "spawn",
+    "stop",
+    "wake",
+    "wake",
+    "stop",
+    "delete",
+  ]);
+  expect(fake.agent.husks.get(huskId)).toBe("deleted");
+});

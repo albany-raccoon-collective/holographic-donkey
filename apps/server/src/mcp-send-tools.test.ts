@@ -33,6 +33,7 @@ const SEND_TOOLS = [
   "send_message",
   "cancel_turn",
   "archive_thread",
+  "delete_husk",
 ];
 
 /** A token of the user, and an SDK client on /mcp with it. */
@@ -673,6 +674,62 @@ describe("archive_thread", () => {
   });
 });
 
+describe("delete_husk", () => {
+  test("only the creator deletes the husk, not while a turn runs; the thread and the backup stay, and the result matches the route", async () => {
+    const { alice, bob, shared, host } = await fixture({
+      autoComplete: false,
+    });
+    const asAlice = await mcp(alice);
+    const turnId = crypto.randomUUID();
+    await asAlice.call("send_message", { threadId: shared, text: "1", turnId });
+    await until(
+      async () => (await turnsOf(alice, shared))[0]?.status === "running",
+    );
+    const [huskId] = [...host.agent.husks.keys()] as string[];
+    const busy = await asAlice.call("delete_husk", { threadId: shared });
+    expect(busy.error.code).toBe("turn-active");
+    expect(host.agent.husks.get(huskId as string)).toBe("running");
+
+    const runner = host.runnerFor(huskId as string);
+    await until(() => runner.running.has(turnId));
+    runner.finishTurns();
+    await until(
+      async () => (await turnsOf(alice, shared))[0]?.status === "completed",
+    );
+
+    // A member who is not the creator gets forbidden, a non-member not-found.
+    const asBob = await mcp(bob);
+    const forbidden = await asBob.call("delete_husk", { threadId: shared });
+    expect(forbidden.error.code).toBe("forbidden");
+    const carol = await mcp(await activeUser(h, "carol"));
+    const hidden = await carol.call("delete_husk", { threadId: shared });
+    expect(hidden.error.code).toBe("not-found");
+    expect(host.agent.husks.get(huskId as string)).toBe("running");
+
+    const deleted = await asAlice.call("delete_husk", { threadId: shared });
+    expect(deleted).toEqual({ deleted: true });
+    expect(host.agent.husks.get(huskId as string)).toBe("deleted");
+    expect(host.agent.backups.has(huskId as string)).toBe(true);
+    const view = (await asAlice.call("get_thread", { threadId: shared }))
+      .thread;
+    expect(view.husk.state).toBe("deleted");
+    expect(view.members).toHaveLength(2);
+    // Nothing more to delete: success, deleted false, and no second row.
+    const again = await asAlice.call("delete_husk", { threadId: shared });
+    expect(again).toEqual({ deleted: false });
+
+    expect(
+      (await auditRows()).filter((r) => r.action === "mcp.husk-deleted"),
+    ).toEqual([
+      {
+        action: "mcp.husk-deleted",
+        actor: alice.id,
+        details: { tokenId: asAlice.tokenId, threadId: shared },
+      },
+    ]);
+  });
+});
+
 test("a read token does not see or call the send tools, and the calls change nothing", async () => {
   const { alice, projectId, shared } = await fixture({ autoComplete: false });
   // A ready template: the spawn needs no build, so the pump that the send
@@ -693,7 +750,7 @@ test("a read token does not see or call the send tools, and the calls change not
     expect(sendListed.find((t) => t.name === name)?.description).toContain(
       name === "cancel_turn"
         ? "get_thread or read_events"
-        : name === "archive_thread"
+        : name === "archive_thread" || name === "delete_husk"
           ? "turn-active"
           : "make a new UUID for each message",
     );
@@ -713,6 +770,7 @@ test("a read token does not see or call the send tools, and the calls change not
     ],
     ["cancel_turn", { threadId: shared, turnId: queued }],
     ["archive_thread", { threadId: shared }],
+    ["delete_husk", { threadId: shared }],
   ] as const) {
     const got = await call(name, args);
     expect(got.error.code).toBe("forbidden");

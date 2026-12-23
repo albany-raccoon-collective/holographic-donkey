@@ -1403,6 +1403,17 @@ async function archive(alice: ActiveUser, threadId: string) {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
+/** Waits until the work queued on the thread's lock, such as a pause, ends. */
+const lockFree = (threadId: string) =>
+  (
+    h.app.services.turns as unknown as {
+      withThread(
+        threadId: string,
+        fn: () => Promise<unknown>,
+      ): Promise<unknown>;
+    }
+  ).withThread(threadId, async () => {});
+
 test("an archived thread's husk stops with a backup, is deleted with the backup kept after archivedDeleteAfterMs, and the thread stays (#667)", async () => {
   const { alice, newThread } = await setup(ARCHIVED);
   const fake = await host();
@@ -1601,6 +1612,9 @@ test("an archived husk that a host reports as stopped, with no stop job, keeps t
   const start = h.app.services.now().getTime();
   await archive(alice, threadId);
   await until(async () => (await huskOf(threadId)).state === "paused");
+  // The archive's pause runs under the lock. Wait for its end, so it does
+  // not record `paused` after the host report below.
+  await lockFree(threadId);
   // The host reports the VM as stopped, as its reconcile after a restart
   // does. No stop job ran, so no backup was written.
   (
@@ -1683,6 +1697,9 @@ test("with disk short, eviction skips a stopped husk with no current backup, and
   const noBackupHusk = await workedThread(alice, noBackup, fake);
   await archive(alice, noBackup);
   await until(async () => (await huskOf(noBackup)).state === "paused");
+  // The archive's pause runs under the lock. Wait for its end, so it does
+  // not record `paused` after the host report below.
+  await lockFree(noBackup);
   (
     fake.agent as unknown as {
       setState(huskId: string, state: string): void;

@@ -27,10 +27,14 @@ export class FakeFetch {
     const body =
       typeof init.body === "string" ? JSON.parse(init.body) : undefined;
     this.calls.push({ method, path, body });
+    // An answer for the path with its query, such as
+    // `GET /api/threads?deleted=true`, comes first, then one for the path.
+    const exact = `${method} ${path}`;
     const route = `${method} ${path.split("?")[0]}`;
     const answer = route.endsWith("/api/auth/csrf")
       ? { status: 200, body: { csrfToken: "test-csrf" } }
-      : (this.answers.get(route)?.shift() ?? { status: 404, body: {} });
+      : (this.answers.get(exact)?.shift() ??
+        this.answers.get(route)?.shift() ?? { status: 404, body: {} });
     if (answer instanceof Error) throw answer;
     return new Response(
       answer.status === 204 ? null : JSON.stringify(answer.body ?? {}),

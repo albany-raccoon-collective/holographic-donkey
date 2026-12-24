@@ -458,3 +458,87 @@ describe("password length (#625)", () => {
     expect(page.textContent).not.toContain("list of common passwords");
   });
 });
+
+describe("usage (#717)", () => {
+  const tokens = (input: number, output: number) => ({
+    inputTokens: input,
+    outputTokens: output,
+    cacheCreationInputTokens: 0,
+    cacheReadInputTokens: 0,
+  });
+  const HOSTILE = '<img src=x onerror="alert(1)"> javascript:alert(1)';
+
+  async function openUsage() {
+    net.answer("GET /api/me/usage", {
+      status: 200,
+      body: {
+        total: tokens(10, 4),
+        byThread: [
+          {
+            threadId: "thread-open",
+            title: "Open thread",
+            state: "open",
+            usage: tokens(1, 1),
+          },
+          {
+            threadId: "thread-archived",
+            title: "Archived thread",
+            state: "archived",
+            usage: tokens(2, 1),
+          },
+          {
+            threadId: "thread/deleted",
+            title: HOSTILE,
+            state: "deleted",
+            usage: tokens(3, 1),
+          },
+          {
+            threadId: "thread-left",
+            title: "Left thread",
+            state: "left",
+            usage: tokens(4, 1),
+          },
+        ],
+      },
+    });
+    const page = await render(<AccountPage onLoggedOut={() => {}} />);
+    await settle();
+    const panel = [...page.querySelectorAll("section.panel")].find(
+      (s) => s.querySelector("h2")?.textContent === "Your usage",
+    );
+    if (!panel) throw new Error("no usage panel");
+    return { page, panel };
+  }
+
+  test("each row shows the thread's title from the usage, its mark, and a link", async () => {
+    const { panel } = await openUsage();
+    const rows = [...panel.querySelectorAll("tbody tr")].map((row) => {
+      const cell = row.querySelector("td");
+      return [
+        cell?.querySelector("a")?.getAttribute("href") ?? null,
+        cell?.querySelector(".badge")?.textContent ?? null,
+        cell?.textContent,
+      ];
+    });
+    expect(rows).toEqual([
+      ["/threads/thread-open", null, "Open thread"],
+      ["/threads/thread-archived", "Archived", "Archived threadArchived"],
+      ["/threads/thread%2Fdeleted", "Deleted", `${HOSTILE}Deleted`],
+      // The server gives 404 to a user who left, so that row has no link.
+      [null, "Left", "Left threadLeft"],
+      [null, null, "Total"],
+    ]);
+    // The usage names every thread, so the panel asks for no thread list.
+    expect(net.calls.some((c) => c.path.startsWith("/api/threads"))).toBe(
+      false,
+    );
+  });
+
+  test("a hostile title shows as text", async () => {
+    const { panel } = await openUsage();
+    expect(panel.querySelectorAll("img, script, iframe")).toHaveLength(0);
+    for (const link of panel.querySelectorAll("[href]"))
+      expect(link.getAttribute("href")?.startsWith("/threads/")).toBe(true);
+    expect(panel.textContent).not.toContain("A thread you left");
+  });
+});

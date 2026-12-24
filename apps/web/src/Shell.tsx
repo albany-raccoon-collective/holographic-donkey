@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { api, type Thread, type User } from "./api.ts";
 import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
@@ -10,7 +10,7 @@ import { ErrorText, useLoad } from "./ui.tsx";
  * The page with the sidebar: the user's threads in groups, and the other
  * screens at the bottom (#451). At phone width, a menu button opens it.
  * `children` gets `reload`, which loads the threads again, and the threads,
- * or undefined while they load.
+ * or undefined while they load. The threads are not the deleted ones.
  */
 export function Shell({
   user,
@@ -31,6 +31,22 @@ export function Shell({
   const [menuOpen, setMenuOpen] = useState(false);
   const close = () => setMenuOpen(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
+  // The Deleted section loads its threads only while it is open (#717), and
+  // again on each new path, as the other groups do.
+  const deletedOpen = !collapsed[DELETED];
+  const deleted = useLoad(
+    () =>
+      deletedOpen
+        ? api.get<{ threads: Thread[] }>("/api/threads?deleted=true")
+        : Promise.resolve(undefined),
+    [deletedOpen, path],
+  );
+  const reloadThreads = threads.reload;
+  const reloadDeleted = deleted.reload;
+  const reload = useCallback(() => {
+    reloadThreads();
+    reloadDeleted();
+  }, [reloadThreads, reloadDeleted]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -167,6 +183,43 @@ export function Shell({
           {threads.data && all.length === 0 && (
             <p className="muted small sidebar-empty">No threads yet.</p>
           )}
+          <section aria-label={DELETED} className="sidebar-deleted">
+            <h2 className="sidebar-label">
+              <button
+                type="button"
+                className="sidebar-group"
+                aria-expanded={deletedOpen}
+                aria-controls={groupId(DELETED)}
+                onClick={() => toggle(DELETED)}
+              >
+                <span className="sidebar-group-name">{DELETED}</span>
+                {deletedOpen && deleted.data && (
+                  <span className="sidebar-count">
+                    {deleted.data.threads.length}
+                  </span>
+                )}
+              </button>
+            </h2>
+            <div id={groupId(DELETED)} hidden={!deletedOpen}>
+              <ErrorText error={deletedOpen ? deleted.error : null} />
+              {deletedOpen && deleted.data?.threads.length === 0 && (
+                <p className="muted small sidebar-empty">No deleted threads.</p>
+              )}
+              <ul>
+                {deletedOpen &&
+                  deleted.data?.threads.map((thread) => (
+                    <li key={thread.id}>
+                      <ThreadLink
+                        thread={thread}
+                        me={user}
+                        path={path}
+                        onNavigate={close}
+                      />
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          </section>
         </nav>
         <nav className="sidebar-foot" aria-label="Pages">
           {navLink("/projects", "Projects")}
@@ -181,16 +234,19 @@ export function Shell({
           </div>
         </nav>
       </aside>
-      <main className="page">
-        {children(threads.reload, threads.data?.threads)}
-      </main>
+      <main className="page">{children(reload, threads.data?.threads)}</main>
     </div>
   );
 }
 
 /** The stored map of group name to true when the group is collapsed (#609). */
 export const COLLAPSED_PREF = "sidebar.collapsed";
-const DEFAULT_COLLAPSED: Record<string, boolean> = { Archived: true };
+/** The sidebar section of the deleted threads (#717). */
+const DELETED = "Deleted";
+const DEFAULT_COLLAPSED: Record<string, boolean> = {
+  Archived: true,
+  [DELETED]: true,
+};
 
 const isCollapsedMap = (value: unknown): value is Record<string, boolean> =>
   typeof value === "object" &&
@@ -238,7 +294,9 @@ function ThreadLink({
       </span>
       <span className="sidebar-meta muted">
         <span className="sidebar-repo">{thread.repo}</span>
-        <span>· {huskLabel(thread.husk, false)}</span>
+        <span>
+          · {thread.deletedAt ? "Deleted" : huskLabel(thread.husk, false)}
+        </span>
       </span>
     </Link>
   );

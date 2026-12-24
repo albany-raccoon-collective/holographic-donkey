@@ -5,6 +5,7 @@ import {
   type ThreadVisibility,
 } from "@holographic-donkey/protocol";
 import type { StreamMessage } from "./events.ts";
+import { mcpTools } from "./mcp-tools.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -698,6 +699,77 @@ describe("a public-read-write thread", () => {
   });
 });
 
+describe("a join that races a visibility change", () => {
+  // PGlite has one connection, so no second transaction can hold the thread
+  // row while the writes wait. The server-postgres check runs this test.
+  test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
+    "a message and a subscription that wait for the change's row lock see public-read, on Postgres",
+    async () => {
+      const { alice, carol, threadId } = await fixture();
+      await setVisibility(alice, threadId, "public-read-write");
+      // A change to public-read that holds the thread row, not yet
+      // committed. The checks before the lock still see public-read-write.
+      let commit = () => {};
+      const committed = new Promise<void>((resolve) => {
+        commit = resolve;
+      });
+      let holding = () => {};
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      const changer = h.db.transaction(async (tx) => {
+        await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
+          threadId,
+        ]);
+        await tx.query(
+          "UPDATE threads SET visibility = 'public-read' WHERE id = $1",
+          [threadId],
+        );
+        holding();
+        await committed;
+      });
+      await held;
+      const t = `/api/threads/${threadId}`;
+      const writes = [
+        carol.client.req("POST", `${t}/messages`, {
+          turnId: crypto.randomUUID(),
+          text: "Late",
+        }),
+        carol.client.req("POST", `${t}/github-subscriptions`, {
+          kinds: ["ci.completed"],
+          filter: { type: "repo" },
+        }),
+      ];
+      await until(
+        async () =>
+          (
+            await h.db.query(
+              `SELECT 1 FROM pg_stat_activity
+               WHERE application_name = current_setting('application_name')
+                 AND wait_event_type = 'Lock'
+                 AND query LIKE 'SELECT %deleted_at FROM threads WHERE id = $1 FOR UPDATE'`,
+            )
+          ).length === writes.length,
+      );
+      commit();
+      await changer;
+      const replies = await Promise.all(writes);
+      expect(replies.map((r) => [r.status, r.body.error?.code])).toEqual(
+        writes.map(() => [403, "forbidden"]),
+      );
+      expect(await membersOf(threadId)).not.toContain(carol.id);
+      expect(
+        await h.db.query("SELECT 1 FROM turns WHERE thread_id = $1", [
+          threadId,
+        ]),
+      ).toHaveLength(1);
+      expect(await h.db.query("SELECT 1 FROM github_subscriptions")).toEqual(
+        [],
+      );
+    },
+  );
+});
+
 describe("a deleted public thread", () => {
   test("is readable only by its members at the delete", async () => {
     const { alice, carol, threadId } = await fixture();
@@ -857,6 +929,23 @@ describe("set_thread_visibility", () => {
         },
       },
     ]);
+    // An agent in a husk never changes a visibility.
+    const tool = mcpTools(h.app.services).find(
+      (t) => t.name === "set_thread_visibility",
+    );
+    const husk = tool?.handler(
+      {
+        userId: alice.id,
+        scope: "send",
+        husk: { huskId: "husk-1", threadId, turnId: "turn-1" },
+      },
+      { threadId, visibility: "public-read-write" },
+    );
+    await expect(husk).rejects.toMatchObject({ code: "forbidden" });
+    expect(
+      (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread
+        .visibility,
+    ).toBe("public-read");
     // A read token does not see it.
     const readValue = await mcpToken(alice, "read");
     const refused = await call(readValue, "set_thread_visibility", {

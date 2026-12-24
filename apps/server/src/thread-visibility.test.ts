@@ -1055,6 +1055,13 @@ describe("real thread streams (#752 review)", () => {
     // A member's stream on the subthread sees its publishes.
     const aliceSub = await openStream(alice, subthreadId);
 
+    // The fixture's turn shows as running, so carol's turn stays queued, and
+    // no turn start or end publishes the thread: only the publish of her
+    // queued turn can give her member true.
+    await h.db.query(
+      "UPDATE turns SET status = 'running', ended_at = NULL WHERE thread_id = $1",
+      [threadId],
+    );
     // carol sends, and so becomes a member: her stream gets member true.
     const sent = await carol.client.req(
       "POST",
@@ -1065,9 +1072,7 @@ describe("real thread streams (#752 review)", () => {
     await until(() =>
       carolStream.threads().some(([member]) => member === true),
     );
-    await until(
-      async () => (await lastTurn(alice, threadId))?.status === "completed",
-    );
+    expect((await lastTurn(alice, threadId))?.status).toBe("queued");
 
     expect((await setVisibility(alice, threadId, "private")).status).toBe(200);
     expect(await daveOwner.closed).toBe(4403);

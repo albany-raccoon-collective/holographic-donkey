@@ -380,6 +380,22 @@ If the head moved after the review, ask the reviewer for a new review first. Aft
 - If `archive_thread` gets the `turn-active` error (a tool result with `isError: true`), the thread has a queued or running turn. Keep it in the state file, set `archivePending` to true, and call `archive_thread` again on the next wake (step 1 of "Wake and poll").
 - When `archive_thread` succeeds, remove the thread from the state file. Tell the user which threads you archived.
 - Do not send a finished thread more messages: a new message wakes its husk.
+  To give new work, follow the rule below.
+
+**Rule: start a new thread for each new task. Never give a finished thread a new task.**
+
+- A new author, reviewer, or investigator task gets a new thread.
+  Name it for the task, for example `#702 author`, `#712 review`, or `#716 investigation`.
+- A follow-up for the same task stays in that task's thread: review fixes, a re-review of a new head, or a merge of the base branch.
+- The reasons:
+  1. The title, the history, and the context of a reused thread do not match the new work.
+     This misleads the user and the agent.
+  2. On the HD path, the server deletes the husk of an archived thread after 1 hour, and keeps a backup.
+     A new message restores that backup at its saved head commit.
+     If a squash merge deleted the branch, that commit is not in the repo.
+     Then the turn fails before the husk starts ("commit ... is not in the repo").
+     This happened on holographic-donkey on 2026-12-24 (holographic-donkey issue #716).
+  3. Reuse does not save disk, because the server deletes the husk of an archived thread after 1 hour.
 
 ### Free the disk of a husk (HD path)
 
@@ -409,3 +425,6 @@ Handle each error (a tool result with `isError: true`) as follows:
 - A user decision given only in this thread is lost to every other thread. Put it on the issue.
 - A decision brief without the options not chosen, and the reason against each, does not give the user enough facts to decide.
 - On the HD path, a thread's report stays in its events until you read it. If you skip step 1 of "Wake and poll", an author can wait for days.
+- A new task in a finished thread misleads the user and the agent.
+  On the HD path, the turn can also fail before the husk starts, because the saved head commit is not in the repo.
+  Start a new thread (section 7).

@@ -167,6 +167,13 @@ export const ThreadSchema = z
     /** When a member archived the thread, or null (#460). */
     archivedAt: TimestampSchema.nullable(),
     /**
+     * When the creator deleted the thread, or null (#717). Only its members at
+     * the time of the delete can read a deleted thread, and it is read-only.
+     * Optional only until the server sends it (#720); a client reads a
+     * missing value as null.
+     */
+    deletedAt: TimestampSchema.nullable().optional(),
+    /**
      * Set while a failed restore blocks the thread (#132). `message` is the
      * host's error, at most 500 characters. Start fresh clears it.
      */
@@ -289,6 +296,49 @@ export const SendMessageRequestSchema = z.object({
   effort: EffortSchema.nullable().optional(),
 });
 export type SendMessageRequest = z.input<typeof SendMessageRequestSchema>;
+
+/**
+ * A boolean in a query string: `true` or `false`, and false when absent. Any
+ * other text is an error, so that a typo does not show the wrong list.
+ */
+const QueryBooleanSchema = z
+  .enum(["true", "false"])
+  .transform((value) => value === "true")
+  .default(false);
+
+/**
+ * The query of `GET /api/threads` (#717), from `Object.fromEntries` of the
+ * URL's search params. `deleted=true` lists only the deleted threads that the
+ * user was a member of at the delete. The default lists no deleted thread.
+ */
+export const ListThreadsQuerySchema = z.object({
+  deleted: QueryBooleanSchema,
+});
+export type ListThreadsQuery = z.output<typeof ListThreadsQuerySchema>;
+
+/**
+ * The input of the MCP tool `list_threads`. `archived: true` lists only the
+ * archived threads, and the default only the threads that are not archived.
+ * `deleted: true` lists only the deleted threads, archived or not, and
+ * `archived` then has no effect. The default lists no deleted thread (#717).
+ */
+export const ListThreadsToolInputSchema = z.object({
+  archived: z.boolean().default(false),
+  deleted: z.boolean().default(false),
+  offset: z.int().min(0).default(0),
+});
+export type ListThreadsToolInput = z.input<typeof ListThreadsToolInputSchema>;
+
+/**
+ * `POST /api/threads/:id/undelete` (#717): an empty body. Only the creator
+ * can undelete. The thread comes back with no husk, and its next message
+ * starts a fresh husk from the default branch.
+ */
+export const UndeleteThreadRequestSchema = z.object({});
+export type UndeleteThreadRequest = z.input<typeof UndeleteThreadRequestSchema>;
+
+/** The status of a successful undelete. The response has no body. */
+export const UNDELETE_THREAD_STATUS = 204;
 
 /** `POST /api/threads/:id/turns/:turnId/send-now` (#474). */
 export const SendNowRequestSchema = z.object({

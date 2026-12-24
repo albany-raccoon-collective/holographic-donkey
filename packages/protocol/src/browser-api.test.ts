@@ -1,6 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { type Thread, ThreadSchema, TurnWaitingSchema } from "./browser-api.ts";
-import { ErrorCodeSchema } from "./browser-api-auth.ts";
+import {
+  ListThreadsQuerySchema,
+  ListThreadsToolInputSchema,
+  type Thread,
+  ThreadSchema,
+  TurnWaitingSchema,
+  UNDELETE_THREAD_STATUS,
+  UndeleteThreadRequestSchema,
+} from "./browser-api.ts";
+import {
+  ErrorCodeSchema,
+  UsageResponseSchema,
+  UsageThreadStateSchema,
+} from "./browser-api-auth.ts";
 
 const thread: Thread = {
   id: "thread-1",
@@ -109,4 +121,86 @@ test("thread-has-subthreads is an error code", () => {
   expect(ErrorCodeSchema.parse("thread-has-subthreads")).toBe(
     "thread-has-subthreads",
   );
+});
+
+describe("deleted threads (#717)", () => {
+  test("a thread view has deletedAt, a timestamp or null", () => {
+    expect(Object.keys(ThreadSchema.shape)).toContain("deletedAt");
+    const deleted = { ...thread, deletedAt: "2026-12-24T00:00:00.000Z" };
+    expect(ThreadSchema.parse(deleted)).toEqual(deleted);
+    const live = { ...thread, deletedAt: null };
+    expect(ThreadSchema.parse(live)).toEqual(live);
+    expect(
+      ThreadSchema.safeParse({ ...thread, deletedAt: "yesterday" }).success,
+    ).toBe(false);
+  });
+
+  test("GET /api/threads lists no deleted thread by default", () => {
+    expect(ListThreadsQuerySchema.parse({})).toEqual({ deleted: false });
+    expect(ListThreadsQuerySchema.parse({ deleted: "false" })).toEqual({
+      deleted: false,
+    });
+    expect(ListThreadsQuerySchema.parse({ deleted: "true" })).toEqual({
+      deleted: true,
+    });
+  });
+
+  test("GET /api/threads refuses a deleted value that is not true or false", () => {
+    for (const deleted of ["1", "yes", "TRUE", ""]) {
+      expect(ListThreadsQuerySchema.safeParse({ deleted }).success).toBe(false);
+    }
+  });
+
+  test("list_threads lists no deleted thread by default", () => {
+    expect(ListThreadsToolInputSchema.parse({})).toEqual({
+      archived: false,
+      deleted: false,
+      offset: 0,
+    });
+    expect(ListThreadsToolInputSchema.parse({ deleted: true })).toEqual({
+      archived: false,
+      deleted: true,
+      offset: 0,
+    });
+    expect(
+      ListThreadsToolInputSchema.safeParse({ deleted: "true" }).success,
+    ).toBe(false);
+  });
+
+  test("an undelete has an empty body and answers 204", () => {
+    expect(UndeleteThreadRequestSchema.parse({})).toEqual({});
+    expect(UNDELETE_THREAD_STATUS).toBe(204);
+  });
+
+  test("thread-deleted is an error code", () => {
+    expect(ErrorCodeSchema.parse("thread-deleted")).toBe("thread-deleted");
+  });
+
+  test("a usage row names its thread and its state", () => {
+    expect(UsageThreadStateSchema.options).toEqual([
+      "open",
+      "archived",
+      "deleted",
+      "left",
+    ]);
+    const usage = {
+      inputTokens: 1,
+      outputTokens: 2,
+      cacheCreationInputTokens: 3,
+      cacheReadInputTokens: 4,
+    };
+    const body = {
+      total: usage,
+      byThread: [
+        { threadId: "thread-1", title: "A thread", state: "deleted", usage },
+      ],
+    };
+    expect(UsageResponseSchema.parse(body)).toEqual(body);
+    expect(
+      UsageResponseSchema.safeParse({
+        total: usage,
+        byThread: [{ threadId: "thread-1", title: "A", state: "gone", usage }],
+      }).success,
+    ).toBe(false);
+  });
 });

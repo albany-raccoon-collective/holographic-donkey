@@ -1,5 +1,7 @@
 import {
   type AgentEvent,
+  CreatePeerRequestSchema,
+  CreatePeerTokenRequestSchema,
   type Effort,
   EffortSchema,
   EnvNameSchema,
@@ -8,10 +10,13 @@ import {
   isReservedEnvName,
   type ModelChoice,
   ModelChoiceSchema,
+  type PeerMessageView,
+  type PeerView,
   recordedAgentEvents,
   type ServicesReport,
   servicesReportExamples,
   streamJsonExamples,
+  UpdatePeerRequestSchema,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import {
@@ -577,6 +582,91 @@ export function createFakeApi({
   ]) {
     mcpTokens.set(token.id, { ...token, userId: "user-alice" });
   }
+  /**
+   * Peers (#709), by ID. The token is the live one, or null. A deleted peer
+   * is dropped, and its messages expire.
+   */
+  type FakePeer = Omit<PeerView, "token"> & {
+    ownerUserId: string;
+    token: { expiresAt: number; lastUsedAt: number | null } | null;
+  };
+  const peers = new Map<string, FakePeer>();
+  /** Peer messages, newest last. The fake keeps no text. */
+  const peerMessages: PeerMessageView[] = [];
+  peers.set("peer-1", {
+    id: "peer-1",
+    ownerUserId: "user-alice",
+    name: "chocolate-deploy",
+    description: "The deploy agent on chocolate. It runs hd-agent update.",
+    mode: "reply-only",
+    allowedSenderUserIds: ["user-alice"],
+    threadIds: ["thread-1", "thread-14"],
+    createdAt: iso(Date.now() - 5 * DAY),
+    token: {
+      expiresAt: Date.now() + 25 * DAY,
+      lastUsedAt: Date.now() - 60 * 1000,
+    },
+  });
+  const peerMessage = (
+    id: string,
+    direction: PeerMessageView["direction"],
+    threadId: string,
+    turnId: string | null,
+    state: PeerMessageView["state"],
+    at: number,
+    inReplyTo: string | null = null,
+    hopCount = 1,
+  ) =>
+    peerMessages.push({
+      id,
+      peerId: "peer-1",
+      direction,
+      threadId,
+      turnId,
+      inReplyTo,
+      hopCount,
+      state,
+      createdAt: iso(at),
+      expiresAt: iso(at + DAY),
+    });
+  peerMessage(
+    "pmsg-1",
+    "to-peer",
+    "thread-1",
+    "turn-1",
+    "expired",
+    Date.now() - 3 * DAY,
+    null,
+    1,
+  );
+  peerMessage(
+    "pmsg-2",
+    "from-peer",
+    "thread-14",
+    "turn-14",
+    "acked",
+    Date.now() - DAY / 8,
+  );
+  peerMessage(
+    "pmsg-3",
+    "to-peer",
+    "thread-14",
+    null,
+    "delivered",
+    Date.now() - DAY / 9,
+    "pmsg-2",
+    2,
+  );
+  peerMessage(
+    "pmsg-4",
+    "to-peer",
+    "thread-14",
+    null,
+    "queued",
+    Date.now() - DAY / 10,
+    "pmsg-2",
+    2,
+  );
   projects.set("proj-1", {
     id: "proj-1",
     repo: "ceceradio/holographic-donkey",
@@ -1146,6 +1236,26 @@ export function createFakeApi({
     },
   );
   withScript("thread-13", ["turn-13"]);
+  // The peer chocolate-deploy (#709) sent a message to a linked thread, so
+  // the turn has a peer source, and its sender is the peer's owner.
+  seedThread("thread-14", "Run the husk smoke test", DAY / 8, {
+    state: "paused",
+    lastUsedAt: Date.now() - DAY / 8,
+    restored: null,
+  });
+  seedTurn(
+    "turn-14",
+    "user-alice",
+    "The husk image 2026.12.24 is on chocolate. Run the husk smoke test and reply with the result.",
+    "completed",
+    success,
+    {
+      threadId: "thread-14",
+      at: Date.now() - DAY / 8,
+      source: { kind: "peer", peerId: "peer-1", inReplyTo: null },
+    },
+  );
+  withScript("thread-14", ["turn-14"]);
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -2129,6 +2239,167 @@ export function createFakeApi({
     },
     { reauth: true },
   );
+  const peerView = (peer: FakePeer): PeerView => {
+    const { ownerUserId: _, token, ...rest } = peer;
+    return {
+      ...rest,
+      token: token && {
+        expiresAt: iso(token.expiresAt),
+        lastUsedAt: token.lastUsedAt === null ? null : iso(token.lastUsedAt),
+        expired: token.expiresAt <= Date.now(),
+      },
+    };
+  };
+  const ownPeer = (c: Ctx) => {
+    const peer = peers.get(c.params[0] ?? "");
+    return peer?.ownerUserId === c.me().user.id ? peer : null;
+  };
+  /** The list rules of `POST` and `PATCH /api/peers`, or an error. */
+  const peerListProblem = (
+    c: Ctx,
+    lists: { allowedSenderUserIds?: string[]; threadIds?: string[] },
+  ) => {
+    if (lists.allowedSenderUserIds?.some((id) => !users.has(id))) {
+      return fail(404, "user-not-found", "No such user.");
+    }
+    if (lists.threadIds?.some((id) => !memberThread(c, id))) {
+      return notFound();
+    }
+    return null;
+  };
+  const nameTaken = (c: Ctx, name: string, except?: string) =>
+    [...peers.values()].some(
+      (p) =>
+        p.ownerUserId === c.me().user.id && p.name === name && p.id !== except,
+    );
+  route("GET", "/api/peers", active, (c) =>
+    json(200, {
+      peers: [...peers.values()]
+        .filter((p) => p.ownerUserId === c.me().user.id)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map(peerView),
+    }),
+  );
+  route(
+    "POST",
+    "/api/peers",
+    active,
+    (c) => {
+      const parsed = CreatePeerRequestSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "Invalid peer request.");
+      }
+      const body = parsed.data;
+      const problem = peerListProblem(c, body);
+      if (problem) return problem;
+      if (nameTaken(c, body.name)) {
+        return fail(409, "conflict", "A peer has that name.");
+      }
+      const peer: FakePeer = {
+        id: newId("peer"),
+        ownerUserId: c.me().user.id,
+        name: body.name,
+        description: body.description,
+        mode: body.mode,
+        allowedSenderUserIds: [
+          ...new Set(body.allowedSenderUserIds ?? [c.me().user.id]),
+        ],
+        threadIds: [...new Set(body.threadIds)],
+        createdAt: iso(),
+        token: null,
+      };
+      peers.set(peer.id, peer);
+      return json(201, { peer: peerView(peer) });
+    },
+    { reauth: true },
+  );
+  route(
+    "PATCH",
+    "/api/peers/:id",
+    active,
+    (c) => {
+      const peer = ownPeer(c);
+      if (!peer) return notFound();
+      const parsed = UpdatePeerRequestSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "Invalid peer request.");
+      }
+      const body = parsed.data;
+      const problem = peerListProblem(c, body);
+      if (problem) return problem;
+      if (body.name !== undefined && nameTaken(c, body.name, peer.id)) {
+        return fail(409, "conflict", "A peer has that name.");
+      }
+      if (body.name !== undefined) peer.name = body.name;
+      if (body.description !== undefined) peer.description = body.description;
+      if (body.mode !== undefined) peer.mode = body.mode;
+      if (body.allowedSenderUserIds !== undefined) {
+        peer.allowedSenderUserIds = [...new Set(body.allowedSenderUserIds)];
+      }
+      if (body.threadIds !== undefined) {
+        peer.threadIds = [...new Set(body.threadIds)];
+      }
+      return json(200, { peer: peerView(peer) });
+    },
+    { reauth: true },
+  );
+  route(
+    "DELETE",
+    "/api/peers/:id",
+    active,
+    (c) => {
+      const peer = ownPeer(c);
+      if (!peer) return notFound();
+      peers.delete(peer.id);
+      for (const message of peerMessages) {
+        if (
+          message.peerId === peer.id &&
+          (message.state === "queued" || message.state === "delivered")
+        ) {
+          message.state = "expired";
+        }
+      }
+      return json(204, null);
+    },
+    { reauth: true },
+  );
+  route(
+    "POST",
+    "/api/peers/:id/token",
+    active,
+    (c) => {
+      const peer = ownPeer(c);
+      if (!peer) return notFound();
+      const parsed = CreatePeerTokenRequestSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "Invalid token request.");
+      }
+      peer.token = {
+        expiresAt: Date.now() + parsed.data.expiresInDays * DAY,
+        lastUsedAt: null,
+      };
+      const view = peerView(peer).token;
+      return json(201, { value: `hd_peer_${randomToken()}`, token: view });
+    },
+    { reauth: true },
+  );
+  route("GET", "/api/peers/:id/messages", active, (c) => {
+    const peer = ownPeer(c);
+    if (!peer) return notFound();
+    const now = Date.now();
+    return json(200, {
+      messages: peerMessages
+        .filter((m) => m.peerId === peer.id)
+        .map((m) =>
+          (m.state === "queued" || m.state === "delivered") &&
+          Date.parse(m.expiresAt) <= now
+            ? { ...m, state: "expired" as const }
+            : m,
+        )
+        .reverse()
+        .slice(0, 200),
+    });
+  });
   route("GET", "/api/me/anthropic-credential", active, (c) =>
     json(200, { credential: credentials.get(c.me().user.id) ?? null }),
   );

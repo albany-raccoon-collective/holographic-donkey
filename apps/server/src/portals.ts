@@ -34,7 +34,7 @@ import type { HuskServices } from "./husk-services.ts";
 import { currentHuskId } from "./husks.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
-import { memberThread } from "./routes/threads.ts";
+import { memberThread, threadDeleted } from "./thread-access.ts";
 import type { StartOutcome, Turns } from "./turns.ts";
 
 // Portals (#78, #158): a member opens a web server in the thread's husk at
@@ -383,7 +383,7 @@ export class Portals {
    * the MCP tool `list_portals`.
    */
   async list(userId: string, threadId: string): Promise<Portal[]> {
-    const thread = await memberThread(this.deps.db, userId, threadId);
+    const thread = await memberThread(this.deps.db, userId, threadId, "read");
     const rows = await this.deps.db.query(
       "SELECT * FROM portals WHERE thread_id = $1 ORDER BY port",
       [thread.id],
@@ -431,9 +431,13 @@ export class Portals {
           );
           const { row, created } = await db.transaction(async (tx) => {
             // One registration of a thread at a time, so the limit holds.
-            await tx.query("SELECT id FROM threads WHERE id = $1 FOR UPDATE", [
-              thread.id,
-            ]);
+            const locked = await one(
+              tx,
+              "SELECT deleted_at FROM threads WHERE id = $1 FOR UPDATE",
+              [thread.id],
+            );
+            // A delete takes the same row lock (#717).
+            if (locked?.deleted_at) throw threadDeleted();
             const found = await one(
               tx,
               "SELECT * FROM portals WHERE thread_id = $1 AND port = $2",

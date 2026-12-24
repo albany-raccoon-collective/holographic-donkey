@@ -57,6 +57,7 @@ import {
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import type { Templates } from "./templates.ts";
+import { threadDeleted } from "./thread-access.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
 // run one at a time. Running a turn checks the sender's cap, puts the
@@ -512,10 +513,15 @@ export class Turns {
     from?: MessageFrom,
   ) {
     const created = await this.deps.db.transaction(async (tx) => {
-      // An archive takes the same row lock, so it sees this turn (#460).
-      await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
-        threadId,
-      ]);
+      // An archive takes the same row lock, so it sees this turn (#460). A
+      // delete takes it too, so no turn goes in after the delete (#717).
+      const locked = await one(
+        tx,
+        "SELECT deleted_at FROM threads WHERE id = $1 FOR UPDATE",
+        [threadId],
+      );
+      if (!locked) throw notFound();
+      if (locked.deleted_at) throw threadDeleted();
       // The limits of a husk call (#371), after the thread lock.
       const hopCount =
         from &&
@@ -964,6 +970,92 @@ export class Turns {
           this.deps.log.error("husk delete failed", { huskId: husk.id, error }),
         );
     }
+  }
+
+  /**
+   * Undeletes a thread (#717). The delete removed the husk and its backup,
+   * so the thread comes back with no husk and no Claude Code session: its
+   * next message starts a fresh husk from the default branch. A subthread
+   * whose owner is deleted stays deleted. Runs under the husk's lock, so no
+   * turn starts in an old husk while this runs.
+   */
+  async undeleteThread(
+    threadId: string,
+    username: string,
+  ): Promise<"done" | "not-deleted" | "owner-deleted"> {
+    return this.withThread(threadId, async () => {
+      const outcome = await this.deps.db.transaction(async (tx) => {
+        const row = await one(
+          tx,
+          "SELECT husk_thread_id FROM threads WHERE id = $1",
+          [threadId],
+        );
+        // The owner row first, as a subthread start takes it (#613). A
+        // delete of the owner waits for this, and then sees this subthread.
+        if (row?.husk_thread_id) {
+          const owner = await one(
+            tx,
+            "SELECT deleted_at FROM threads WHERE id = $1 FOR KEY SHARE",
+            [row.husk_thread_id],
+          );
+          if (!owner || owner.deleted_at) return "owner-deleted" as const;
+        }
+        const locked = await one(
+          tx,
+          "SELECT deleted_at FROM threads WHERE id = $1 FOR UPDATE",
+          [threadId],
+        );
+        if (!locked?.deleted_at) return "not-deleted" as const;
+        await tx.query(
+          `UPDATE threads SET deleted_at = NULL, claude_session_id = NULL,
+             restore_retried_at = NULL, restore_failed_message = NULL,
+             restore_failed_at = NULL
+           WHERE id = $1`,
+          [threadId],
+        );
+        // The delete sent the delete jobs without keepBackup, so no backup
+        // is left to restore, also if a host did not answer yet.
+        await tx.query(
+          "UPDATE husks SET backup_host_id = NULL WHERE thread_id = $1",
+          [threadId],
+        );
+        await tx.query(
+          "INSERT INTO thread_notices (thread_id, message, created_at) VALUES ($1, $2, $3)",
+          [
+            threadId,
+            `${username} undeleted the thread. The delete removed its husk and the saved work, so the next turn starts a new husk from the default branch and a new Claude Code session.`,
+            this.deps.now(),
+          ],
+        );
+        return "done" as const;
+      });
+      if (outcome !== "done") return outcome;
+      // A husk whose delete job has not ended yet is gone for the server
+      // now, so the next turn does not wake it.
+      const live = await this.deps.db.query<{
+        id: string;
+        host_id: string | null;
+      }>(
+        "SELECT id, host_id FROM husks WHERE thread_id = $1 AND state NOT IN ('deleted', 'failed')",
+        [threadId],
+      );
+      for (const husk of live) {
+        if (husk.host_id) {
+          await this.huskState(husk.host_id, {
+            type: "husk.state",
+            huskId: husk.id,
+            state: "deleted",
+            at: this.deps.now().toISOString(),
+          });
+        } else {
+          await this.deps.db.query(
+            "UPDATE husks SET state = 'deleted', updated_at = $2 WHERE id = $1",
+            [husk.id, this.deps.now()],
+          );
+        }
+      }
+      return outcome;
+    });
   }
 
   /** Cancels the queued turns of a deleted thread, and publishes their ends. */

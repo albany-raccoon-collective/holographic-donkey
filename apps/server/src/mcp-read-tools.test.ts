@@ -189,6 +189,7 @@ describe("each tool gives its web route's data", () => {
       turnQueued: t.turnQueued,
       yourTurn: t.yourTurn,
       archivedAt: t.archivedAt,
+      deletedAt: t.deletedAt,
       huskState: (t.husk as { state: string } | null)?.state ?? null,
       updatedAt: t.updatedAt,
     });

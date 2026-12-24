@@ -510,7 +510,14 @@ export function createApp(deps: AppDeps): App {
       return new HttpError("unauthenticated", "Log in first.").toResponse();
     }
     try {
-      await memberThread(db, auth.user.id, threadId);
+      // The page of a deleted thread still shows its history; its terminal
+      // is a write, so it gets thread-deleted (#717).
+      await memberThread(
+        db,
+        auth.user.id,
+        threadId,
+        kind === "thread" ? "read" : "write",
+      );
     } catch (error) {
       if (error instanceof HttpError) return error.toResponse();
       throw error;

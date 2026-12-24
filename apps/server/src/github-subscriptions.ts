@@ -11,6 +11,7 @@ import type { GithubEventKind, WatchedRepo } from "./github-events.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
+import { memberThread, threadDeleted } from "./thread-access.ts";
 import type { Turns } from "./turns.ts";
 
 // GitHub subscriptions of threads (#579). A thread member subscribes a
@@ -233,18 +234,6 @@ function ciResult(event: EventRow): string | undefined {
   return parts.slice(1).find((part) => CI_RESULTS.has(part));
 }
 
-/** The thread if the user is a member; otherwise 404, as `memberThread` does. */
-async function memberThread(db: Db, userId: string, threadId: string) {
-  const row = await one(
-    db,
-    `SELECT t.* FROM threads t JOIN thread_members m ON m.thread_id = t.id
-     WHERE t.id = $1 AND m.user_id = $2 AND t.deleted_at IS NULL`,
-    [threadId, userId],
-  );
-  if (!row) throw notFound();
-  return row;
-}
-
 /** A random boundary value: 128 bits as hex. */
 export function randomBoundary(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
@@ -389,7 +378,8 @@ export class GithubSubscriptions {
         "SELECT archived_at, deleted_at FROM threads WHERE id = $1 FOR UPDATE",
         [threadId],
       );
-      if (!locked || locked.deleted_at) throw notFound();
+      if (!locked) throw notFound();
+      if (locked.deleted_at) throw threadDeleted();
       // Again with the lock: a member removed at the same time gets no
       // subscription.
       const member = await one(
@@ -489,7 +479,7 @@ export class GithubSubscriptions {
 
   /** A member's view of the thread's active subscriptions, oldest first. */
   async list(userId: string, threadId: string): Promise<GithubSubscription[]> {
-    await memberThread(this.deps.db, userId, threadId);
+    await memberThread(this.deps.db, userId, threadId, "read");
     await this.endExpired();
     const rows = await this.deps.db.query(
       `SELECT * FROM github_subscriptions WHERE thread_id = $1 AND ended_at IS NULL

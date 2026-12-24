@@ -406,6 +406,8 @@ describe("API shapes, stage 3 (#627)", () => {
     expect(usage.byThread).toEqual([
       {
         threadId,
+        title: "New thread",
+        state: "open",
         usage: {
           inputTokens: 7,
           outputTokens: 11,

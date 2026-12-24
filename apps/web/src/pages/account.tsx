@@ -14,6 +14,7 @@ import {
   type PutDefaultModelResponse,
   type SessionListResponse,
   type UsageResponse,
+  type UsageThreadState,
 } from "@holographic-donkey/protocol";
 import { type FormEvent, useState } from "react";
 import {
@@ -22,7 +23,6 @@ import {
   type Effort,
   type McpToken,
   type ModelChoice,
-  type Thread,
   type Usage,
 } from "../api.ts";
 import {
@@ -30,6 +30,7 @@ import {
   PASSWORD_MIN,
   passwordLengthProblem,
 } from "../limits.ts";
+import { Link } from "../router.tsx";
 import {
   EffortSelect,
   ErrorText,
@@ -242,20 +243,18 @@ function totalTokens(usage: Usage) {
   );
 }
 
+/** The mark of a usage row's thread (#717). An open thread has none. */
+const usageStateLabels: Partial<Record<UsageThreadState, string>> = {
+  archived: "Archived",
+  deleted: "Deleted",
+  left: "Left",
+};
+
 function UsagePanel() {
-  const usage = useLoad(
-    () =>
-      Promise.all([
-        api.get<UsageResponse>("/api/me/usage"),
-        api.get<{ threads: Thread[] }>("/api/threads"),
-      ]),
-    [],
-  );
+  const usage = useLoad(() => api.get<UsageResponse>("/api/me/usage"), []);
   if (usage.error) return <ErrorText error={usage.error} />;
   if (!usage.data) return null;
-  const [mine, { threads }] = usage.data;
-  const title = (id: string) =>
-    threads.find((thread) => thread.id === id)?.title ?? "A thread you left";
+  const mine = usage.data;
   return (
     <section className="panel">
       <h2>Your usage</h2>
@@ -271,7 +270,21 @@ function UsagePanel() {
         <tbody>
           {mine.byThread.map((row) => (
             <tr key={row.threadId}>
-              <td>{title(row.threadId)}</td>
+              <td>
+                {/* A thread that the user left gets 404, so it has no link. The title is text. */}
+                {row.state === "left" ? (
+                  row.title
+                ) : (
+                  <Link to={`/threads/${encodeURIComponent(row.threadId)}`}>
+                    {row.title}
+                  </Link>
+                )}
+                {usageStateLabels[row.state] && (
+                  <span className={`badge usage-${row.state}`}>
+                    {usageStateLabels[row.state]}
+                  </span>
+                )}
+              </td>
               <td className="num">{formatTokens(totalTokens(row.usage))}</td>
               <td className="num">{formatTokens(row.usage.outputTokens)}</td>
             </tr>

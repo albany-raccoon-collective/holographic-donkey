@@ -26,6 +26,8 @@ export type StreamState = {
   connected: boolean;
   /** Set when the server closed the stream for good. */
   closedReason: string | null;
+  /** The close code when the server closed the stream for good, such as 4404. */
+  closedCode: number | null;
 };
 
 /** Tries before giving up on a socket that never opens, such as one the server refused. */
@@ -105,7 +107,11 @@ export function useThreadStream(
           closeReasons[event.code] ??
           (failedOpens >= MAX_FAILED_OPENS ? NEVER_OPENED : undefined);
         if (reason) {
-          setState((s) => ({ ...s, closedReason: reason }));
+          setState((s) => ({
+            ...s,
+            closedReason: reason,
+            closedCode: event.code,
+          }));
           return;
         }
         retry = setTimeout(connect, delay);
@@ -131,6 +137,7 @@ function initial(): StreamState {
     services: null,
     connected: false,
     closedReason: null,
+    closedCode: null,
   };
 }
 

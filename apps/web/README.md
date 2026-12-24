@@ -80,6 +80,12 @@ The fake counts the depth of each thread from its parents, so both started threa
 The agent of "Codeword notes" also started the subthread "Review the parser split", which shares its husk, so the subthread has the "Subthread" mark, its page says "Shares the husk of Codeword notes", and its portals are those of "Codeword notes" (#615).
 The turns of one husk run one at a time, so a message on the subthread while a turn of "Codeword notes" runs waits for the husk.
 A delete of "Codeword notes" gets 409 `thread-has-subthreads` until the subthread is deleted.
+Alice deleted "Draft the release notes", which she shared with Bob, 2 days ago (#717).
+It is in the sidebar's Deleted section, which starts collapsed and loads its threads only when it opens.
+Its page shows the history read-only, with no composer and no husk actions, and only Alice sees Undelete.
+Like the server, the fake keeps a deleted thread, and each write to it gets 409 `thread-deleted`.
+A deleted subthread cannot be undeleted, so the fake answers its Undelete with the server's message.
+Alice left "Bob's old spike" after she sent a turn there, so her Usage panel names it with the mark "Left" and no link.
 
 `bun run build` writes the production files to `dist/`.
 
@@ -87,7 +93,7 @@ A delete of "Codeword notes" gets 409 `thread-has-subthreads` until the subthrea
 
 | Path | Holds |
 | --- | --- |
-| `src/Shell.tsx` | The sidebar: the threads in the groups Your turn, Active, Inactive, and Archived (#460), the other pages, and the menu button at phone width (#451) |
+| `src/Shell.tsx` | The sidebar: the threads in the groups Your turn, Active, Inactive, and Archived (#460), the Deleted section (#717), the other pages, and the menu button at phone width (#451) |
 | `src/api.ts` | The API client: the CSRF token in memory, the reauthentication prompt and retry, and error texts |
 | `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
 | `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |

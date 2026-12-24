@@ -2378,6 +2378,215 @@ describe("failed restore", () => {
   });
 });
 
+describe("deleted thread (#717)", () => {
+  const DELETED_AT = "2026-12-12T09:30:00Z";
+  const deleted = (change: Partial<Thread> = {}) =>
+    thread({ deletedAt: DELETED_AT, husk: null, ...change });
+  const buttons = (page: Element) =>
+    [...page.querySelectorAll("button")].map((b) => b.textContent?.trim());
+  const banner = (page: Element) => page.querySelector(".deleted-banner");
+  const history = [
+    started("turn-1"),
+    claude("turn-1", assistant([{ type: "text", text: "Old answer" }])),
+  ];
+
+  test("shows the history read-only, with the Deleted banner, no composer, and no husk actions", async () => {
+    const { page, socket } = await openThread(
+      deleted(),
+      [
+        turn("turn-1", { text: "Old question" }),
+        turn("turn-2", { status: "queued", text: "Queued question" }),
+      ],
+      alice,
+    );
+    for (const frame of history) await step(() => socket.send(frame));
+    expect(page.textContent).toContain("Old question");
+    expect(page.textContent).toContain("Old answer");
+    expect(banner(page)?.textContent).toContain(
+      `Deleted ${new Date(DELETED_AT).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}`,
+    );
+    expect(page.querySelector(".thread-head")?.textContent).toContain(
+      "owner/repo · Thread deleted",
+    );
+    expect(page.querySelector("[aria-label=Message]")).toBeNull();
+    expect(page.querySelector("[aria-label='Username to add']")).toBeNull();
+    expect(page.querySelector("[role=tablist]")).toBeNull();
+    const shown = buttons(page);
+    for (const absent of [
+      "Archive",
+      "Unarchive",
+      "Delete thread",
+      "Delete husk",
+      "Rename",
+      "Terminal",
+      "Cancel",
+      "Send now",
+      "Remove",
+      "Leave",
+      "Share",
+    ])
+      expect(shown).not.toContain(absent);
+    // The creator can undelete.
+    expect(shown).toContain("Undelete");
+    // The delete removed the husk and ended the subscriptions, so the page
+    // asks for no portals and no subscriptions.
+    expect(
+      net.calls.filter(
+        (c) =>
+          c.path.endsWith("/portals") ||
+          c.path.endsWith("/github-subscriptions"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  test("a member who is not the creator gets no Undelete and cannot leave", async () => {
+    // An archived, paused thread: no note says that a message unarchives it
+    // or wakes the husk.
+    const { page } = await openThread(
+      deleted({
+        archivedAt: "2026-12-11T00:00:00Z",
+        husk: { ...thread().husk, state: "paused" } as Thread["husk"],
+      }),
+      [],
+      mallory,
+    );
+    expect(page.textContent).not.toContain("archived for all members");
+    expect(page.textContent).not.toContain("A message wakes it");
+    expect(banner(page)?.textContent).toContain("Only its creator");
+    expect(buttons(page)).not.toContain("Undelete");
+    expect(buttons(page)).not.toContain("Leave");
+    expect(page.textContent).toContain("This thread has no messages.");
+  });
+
+  test("Undelete posts undelete, loads the thread again, and brings back the composer", async () => {
+    let changed = 0;
+    const { page } = await openThread(
+      deleted(),
+      [],
+      alice,
+      [],
+      () => changed++,
+    );
+    net.answer("POST /api/threads/thread-1/undelete", { status: 204 });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread({ husk: null }) },
+    });
+    net.answer("GET /api/threads/thread-1/portals", {
+      status: 200,
+      body: { portals: [] },
+    });
+    net.answer("GET /api/threads/thread-1/github-subscriptions", {
+      status: 200,
+      body: { subscriptions: [] },
+    });
+    await step(() => button(page, "Undelete").click());
+    await settle();
+    expect(net.sent("POST /api/threads/thread-1/undelete")).toEqual([
+      {
+        method: "POST",
+        path: "/api/threads/thread-1/undelete",
+        body: {},
+      },
+    ]);
+    expect(banner(page)).toBeNull();
+    expect(page.querySelector("[aria-label=Message]")).not.toBeNull();
+    expect(buttons(page)).toContain("Delete thread");
+    expect(buttons(page)).toContain("Terminal");
+    // The sidebar loads again, so the thread leaves the Deleted section.
+    expect(changed).toBe(1);
+  });
+
+  test.each([
+    "The project is deleted.",
+    "Undelete the subthread's owner thread first",
+    hostile("undelete message"),
+  ])(
+    "a refused undelete shows the server's message as text: %s",
+    async (message) => {
+      const { page } = await openThread(deleted());
+      net.answer("POST /api/threads/thread-1/undelete", {
+        status: 409,
+        body: { error: { code: "thread-deleted", message } },
+      });
+      await step(() => button(page, "Undelete").click());
+      await settle();
+      expect(page.querySelector("[role=alert]")?.textContent).toBe(message);
+      expect(banner(page)).not.toBeNull();
+      expectNoInjectedMarkup(page);
+    },
+  );
+
+  test("a running turn and a queued turn that does not wait show no Send now and no Cancel turn", async () => {
+    const { page, socket } = await openThread(
+      deleted({ activeTurnId: "turn-1" }),
+      [
+        turn("turn-1", { status: "running", text: "Running question" }),
+        turn("turn-2", { status: "queued", waiting: null, text: "Next one" }),
+      ],
+    );
+    await step(() => socket.send(started("turn-1")));
+    expect(page.textContent).toContain("Next one");
+    expect(buttons(page)).not.toContain("Send now");
+    expect(buttons(page)).not.toContain("Cancel turn");
+    expect(buttons(page)).not.toContain("Cancel");
+  });
+
+  test("a 4404 close of the stream loads the thread again, and the page becomes read-only", async () => {
+    const { page, socket } = await openThread(thread());
+    expect(page.querySelector("[aria-label=Message]")).not.toBeNull();
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: deleted() },
+    });
+    await step(() => socket.serverClose(4404));
+    await settle();
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(1);
+    expect(page.textContent).toContain("This thread was deleted.");
+    expect(banner(page)).not.toBeNull();
+    expect(page.querySelector("[aria-label=Message]")).toBeNull();
+    expect(buttons(page)).not.toContain("Delete thread");
+  });
+
+  test.each([
+    ["Delete thread", "delete-thread-title"],
+    ["Delete husk", "delete-husk-title"],
+  ])(
+    "an open %s dialog closes when the thread becomes deleted",
+    async (label, titleId) => {
+      const { page, socket } = await openThread(thread());
+      await step(() => button(page, label).click());
+      expect(page.querySelector(`#${titleId}`)).not.toBeNull();
+      // The thread frame keeps the husk, so only the guard closes the dialog.
+      await step(() =>
+        socket.send({
+          type: "thread",
+          thread: thread({ deletedAt: DELETED_AT }),
+        }),
+      );
+      expect(page.querySelector(`#${titleId}`)).toBeNull();
+    },
+  );
+
+  test("a delete while the page is open makes it read-only, and closes the terminal", async () => {
+    let changed = 0;
+    const { page, socket } = await openThread(
+      thread(),
+      [],
+      alice,
+      [],
+      () => changed++,
+    );
+    await step(() => button(page, "Terminal").click());
+    expect(page.querySelector(".show-terminal")).not.toBeNull();
+    await step(() => socket.send({ type: "thread", thread: deleted() }));
+    expect(page.querySelector(".show-terminal")).toBeNull();
+    expect(page.querySelector("[aria-label=Message]")).toBeNull();
+    expect(banner(page)).not.toBeNull();
+    expect(changed).toBe(1);
+  });
+});
+
 describe("input limits (#625)", () => {
   test("the new thread title stops at the server's 200 characters", async () => {
     net.answer("GET /api/projects", {

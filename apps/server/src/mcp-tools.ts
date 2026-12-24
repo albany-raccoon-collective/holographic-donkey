@@ -342,7 +342,7 @@ export function mcpTools(s: Services): McpTool[] {
     {
       name: "list_github_subscriptions",
       description:
-        "List the active GitHub subscriptions of a thread that you are a member of, oldest first.",
+        "List the active GitHub subscriptions of a thread that you are a member of, or of a public thread, oldest first.",
       input: z.object({ threadId: THREAD_ID }),
       scope: "read",
       handler: async (caller, args) => ({
@@ -354,7 +354,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "subscribe_github",
-      description: `Subscribe a thread that you are a member of to GitHub events of its project's repo. Returns the subscription. At most 20 active subscriptions on a thread and 50 for you. ${GITHUB_RULES}`,
+      description: `Subscribe a thread that you are a member of, or a public-read-write thread, which makes you a member, to GitHub events of its project's repo. Returns the subscription. At most 20 active subscriptions on a thread and 50 for you. ${GITHUB_RULES}`,
       input: SUBSCRIBE_INPUT,
       scope: "send",
       handler: async (caller, args) => {
@@ -378,7 +378,7 @@ export function mcpTools(s: Services): McpTool[] {
     {
       name: "unsubscribe_github",
       description:
-        "End a GitHub subscription of a thread that you are a member of. Its waiting events are not sent. Returns the ended subscription.",
+        "End a GitHub subscription of a thread that you are a member of, or of a public-read-write thread. Its waiting events are not sent. Returns the ended subscription.",
       input: z.object({
         threadId: THREAD_ID,
         subscriptionId: z.string().min(1).max(200),
@@ -471,7 +471,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "set_thread_visibility",
-      description: `Change the visibility of a thread that you created: private (only its members), public-read (each user of this HD can read its history, including tool output), or public-read-write (each user can also send to it and use its terminal and portals, and so its husk, which holds your secrets and the project's secrets). The change applies to the thread's subthreads. Only the thread's creator can do this: another user gets forbidden. A deleted thread gets thread-deleted, and a subthread gets conflict: change its owner thread. An agent in a husk cannot call this: use an MCP token. Returns the thread. ${UNTRUSTED}`,
+      description: `Change the visibility of a thread that you created: private (only its members) or public-read (each user of this HD can read its history, including tool output). This tool cannot set public-read-write (each user can also send to it and use its terminal and portals, and so its husk, which holds your secrets and the project's secrets): it gets forbidden, and the creator sets it in the web UI, which asks to confirm it is you. The change applies to the thread's subthreads. Only the thread's creator can do this: another user gets forbidden. A deleted thread gets thread-deleted, and a subthread gets conflict: change its owner thread. An agent in a husk cannot call this: use an MCP token. Returns the thread. ${UNTRUSTED}`,
       input: z.object({
         threadId: THREAD_ID,
         ...SetThreadVisibilityRequestSchema.shape,
@@ -490,6 +490,14 @@ export function mcpTools(s: Services): McpTool[] {
           threadId: string;
           visibility: "private" | "public-read" | "public-read-write";
         };
+        // An MCP token has no reauth, so it never opens the husk to all
+        // users (#744): the PATCH route with reauth does that.
+        if (visibility === "public-read-write") {
+          throw new HttpError(
+            "forbidden",
+            "Set public-read-write in the web UI.",
+          );
+        }
         const thread = await setThreadVisibility(
           s,
           caller.userId,
@@ -502,7 +510,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "cancel_turn",
-      description: `Cancel a turn in a thread that you are a member of. A queued turn ends at once; a running turn stops soon after. Read its end with get_thread or read_events. A turn that already ended gets turn-ended. ${UNTRUSTED}`,
+      description: `Cancel a turn in a thread that you are a member of, or in a public-read-write thread. A queued turn ends at once; a running turn stops soon after. Read its end with get_thread or read_events. A turn that already ended gets turn-ended. ${UNTRUSTED}`,
       input: z.object({
         threadId: THREAD_ID,
         turnId: z.string().min(1).max(200),
@@ -533,7 +541,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "archive_thread",
-      description: `Archive a thread that you are a member of, for all its members, and pause its husk. A thread with a queued or running turn gets turn-active: wait for the turn to end, or cancel it, then archive. A new message unarchives the thread. ${UNTRUSTED}`,
+      description: `Archive a thread that you are a member of, or a public-read-write thread, for all its members, and pause its husk. A thread with a queued or running turn gets turn-active: wait for the turn to end, or cancel it, then archive. A new message unarchives the thread. ${UNTRUSTED}`,
       input: z.object({ threadId: THREAD_ID }),
       scope: "send",
       handler: async (caller, args) => {
@@ -562,7 +570,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "retry_restore",
-      description: `Retry the failed restore of a thread that you are a member of (#739). Use it when get_thread shows restoreFailed and the cause is fixed: each new message to a blocked thread fails at once. It clears restoreFailed and keeps the saved work and the Claude Code session, and posts a notice. The result is the thread. The next message starts a new husk that restores the saved work again; if that restore fails too, the thread is blocked again. A thread that is not blocked gets not-blocked. ${UNTRUSTED}`,
+      description: `Retry the failed restore of a thread that you are a member of, or of a public-read-write thread (#739). Use it when get_thread shows restoreFailed and the cause is fixed: each new message to a blocked thread fails at once. It clears restoreFailed and keeps the saved work and the Claude Code session, and posts a notice. The result is the thread. The next message starts a new husk that restores the saved work again; if that restore fails too, the thread is blocked again. A thread that is not blocked gets not-blocked. ${UNTRUSTED}`,
       input: z.object({ threadId: THREAD_ID }),
       scope: "send",
       handler: async (caller, args) => {

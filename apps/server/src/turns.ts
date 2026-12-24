@@ -61,6 +61,7 @@ import {
   joinThread,
   newThreadVisibility,
   threadDeleted,
+  usableThread,
 } from "./thread-access.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
@@ -618,7 +619,6 @@ export class Turns {
     effort: Effort | null,
     from?: MessageFrom,
   ) {
-    let joined = false;
     const created = await this.deps.db.transaction(async (tx) => {
       // An archive takes the same row lock, so it sees this turn (#460). A
       // delete takes it too, so no turn goes in after the delete (#717).
@@ -629,10 +629,9 @@ export class Turns {
       );
       if (!locked) throw notFound();
       if (locked.deleted_at) throw threadDeleted();
-      // A sender to a public-read-write thread becomes a member now (#718),
-      // so billing, the cap, "your turn", and notices stay member rules. A
-      // visibility change takes the same row lock, so this sees its commit.
-      joined = await joinThread(tx, senderUserId, threadId);
+      // The access check again under the lock (#718): a visibility change
+      // takes the same row lock, so this sees its commit.
+      await usableThread(tx, senderUserId, threadId);
       // The limits of a husk call (#371), after the thread lock.
       const hopCount =
         from &&
@@ -654,6 +653,10 @@ export class Turns {
         hopCount,
       });
       if (inserted) {
+        // A sender to a public-read-write thread becomes a member with the
+        // turn (#718), so billing, the cap, "your turn", and notices stay
+        // member rules. `queued` then publishes the thread with the member.
+        await joinThread(tx, senderUserId, threadId);
         // A new message unarchives the thread.
         await tx.query(
           "UPDATE threads SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL",
@@ -665,7 +668,6 @@ export class Turns {
     return {
       turn: await this.queued(threadId, senderUserId, turnId, created),
       created,
-      joined,
     };
   }
 

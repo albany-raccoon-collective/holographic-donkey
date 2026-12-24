@@ -433,7 +433,9 @@ export async function sendMessage(
 ) {
   const { row: thread } = await usableThread(s.db, userId, threadId);
   const { model, effort } = await messageChoices(s, userId, input);
-  const sent = await s.turns.send(
+  // A sender who joins is in the thread view that `turns.send` publishes
+  // for the new turn.
+  return s.turns.send(
     thread.id as string,
     userId,
     input.turnId,
@@ -442,9 +444,6 @@ export async function sendMessage(
     effort,
     from && { threadId: from.threadId, turnId: from.turnId },
   );
-  // The open pages see the new member.
-  if (sent.joined) await publishThread(s, thread.id as string);
-  return { turn: sent.turn, created: sent.created };
 }
 
 /**

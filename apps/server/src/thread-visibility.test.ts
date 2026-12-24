@@ -939,13 +939,35 @@ describe("set_thread_visibility", () => {
         scope: "send",
         husk: { huskId: "husk-1", threadId, turnId: "turn-1" },
       },
-      { threadId, visibility: "public-read-write" },
+      { threadId, visibility: "private" },
     );
     await expect(husk).rejects.toMatchObject({ code: "forbidden" });
     expect(
       (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread
         .visibility,
     ).toBe("public-read");
+    // An MCP token has no reauth, so it never sets public-read-write.
+    const open = await call(aliceValue, "set_thread_visibility", {
+      threadId,
+      visibility: "public-read-write",
+    });
+    expect([open.isError, open.structuredContent.error]).toEqual([
+      true,
+      { code: "forbidden", message: "Set public-read-write in the web UI." },
+    ]);
+    expect(
+      (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread
+        .visibility,
+    ).toBe("public-read");
+    expect(
+      await h.db.query(
+        "SELECT 1 FROM audit_log WHERE action = 'thread.visibility-changed'",
+      ),
+    ).toHaveLength(1);
+    // The web UI route, with reauth, sets it.
+    expect(
+      (await setVisibility(alice, threadId, "public-read-write")).status,
+    ).toBe(200);
     // A read token does not see it.
     const readValue = await mcpToken(alice, "read");
     const refused = await call(readValue, "set_thread_visibility", {
@@ -953,6 +975,142 @@ describe("set_thread_visibility", () => {
       visibility: "private",
     });
     expect(refused.isError).toBe(true);
+  });
+});
+
+/** A thread stream through `app.ts`, as the browser opens it. */
+async function openStream(user: ActiveUser, threadId: string) {
+  const ws = new WebSocket(
+    `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+    {
+      headers: {
+        origin: WEB_ORIGIN,
+        cookie: `__Host-hd_session=${user.client.session}`,
+      },
+    } as never,
+  );
+  const frames: StreamMessage[] = [];
+  ws.onmessage = (m) => frames.push(JSON.parse(String(m.data)));
+  let code: number | undefined;
+  const closed = new Promise<number>((resolve) => {
+    ws.onclose = (event) => {
+      code = event.code;
+      resolve(event.code);
+    };
+  });
+  // The replay ends with the services frame.
+  await until(() => frames.some((f) => f.type === "services"));
+  /** The `thread` frames, as [member, visibility]. */
+  const threads = () =>
+    frames.flatMap((f) =>
+      f.type === "thread" ? [[f.thread.member, f.thread.visibility]] : [],
+    );
+  return { ws, frames, threads, closed, code: () => code };
+}
+
+/** Adds a subthread of `ownerId` with alice as its only member. */
+async function subthreadOf(
+  ownerId: string,
+  projectId: string,
+  aliceId: string,
+) {
+  const id = crypto.randomUUID();
+  await h.db.query(
+    `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, depth, husk_thread_id)
+     VALUES ($1, $2, $3, 'Sub', now(), now(), $4, 1, $4)`,
+    [id, projectId, aliceId, ownerId],
+  );
+  await h.db.query(
+    "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
+    [id, aliceId],
+  );
+  return id;
+}
+
+describe("real thread streams (#752 review)", () => {
+  test("a non-member's stream keeps no husk awake, a sender's stream gets member true and stays open after a change to private, and other non-members' sockets on the owner and the subthread close with 4403", async () => {
+    const { alice, carol, dave, projectId, threadId } = await fixture();
+    expect(
+      (await setVisibility(alice, threadId, "public-read-write")).status,
+    ).toBe(200);
+    const subthreadId = await subthreadOf(threadId, projectId, alice.id);
+    const touched = async () =>
+      (
+        await h.db.query<{ last_interaction_at: string }>(
+          "SELECT last_interaction_at FROM husks WHERE thread_id = $1",
+          [threadId],
+        )
+      )[0]?.last_interaction_at;
+    h.advance(60_000);
+    const before = await touched();
+    expect(before).toBeDefined();
+
+    const carolStream = await openStream(carol, threadId);
+    const daveOwner = await openStream(dave, threadId);
+    const daveSub = await openStream(dave, subthreadId);
+    // Non-member streams do not keep the husk awake or touch it.
+    expect(h.app.services.events.watched()).toEqual([]);
+    expect(await touched()).toEqual(before);
+
+    // A member's stream on the subthread sees its publishes.
+    const aliceSub = await openStream(alice, subthreadId);
+
+    // carol sends, and so becomes a member: her stream gets member true.
+    const sent = await carol.client.req(
+      "POST",
+      `/api/threads/${threadId}/messages`,
+      { turnId: crypto.randomUUID(), text: "Carol here" },
+    );
+    expect(sent.status).toBe(202);
+    await until(() =>
+      carolStream.threads().some(([member]) => member === true),
+    );
+    await until(
+      async () => (await lastTurn(alice, threadId))?.status === "completed",
+    );
+
+    expect((await setVisibility(alice, threadId, "private")).status).toBe(200);
+    expect(await daveOwner.closed).toBe(4403);
+    expect(await daveSub.closed).toBe(4403);
+    // The owner's publish comes after its closes: carol gets it, open.
+    await until(() =>
+      carolStream.threads().some(([, visibility]) => visibility === "private"),
+    );
+    expect(carolStream.code()).toBeUndefined();
+    expect(carolStream.ws.readyState).toBe(WebSocket.OPEN);
+    // The subthread's members get its new view.
+    await until(() =>
+      aliceSub.threads().some(([, visibility]) => visibility === "private"),
+    );
+    expect(aliceSub.code()).toBeUndefined();
+    carolStream.ws.close();
+    aliceSub.ws.close();
+  });
+
+  test("a subscriber who joins by a GitHub subscription gets member true on the stream, and the stream stays open after a change to private", async () => {
+    const { alice, carol, dave, threadId } = await fixture();
+    await setVisibility(alice, threadId, "public-read-write");
+    const carolStream = await openStream(carol, threadId);
+    const daveStream = await openStream(dave, threadId);
+    const reply = await carol.client.req(
+      "POST",
+      `/api/threads/${threadId}/github-subscriptions`,
+      { kinds: ["ci.completed"], filter: { type: "repo" } },
+    );
+    expect(reply.status).toBe(201);
+    await until(() =>
+      carolStream.threads().some(([member]) => member === true),
+    );
+    // dave's view of the same publish says member false.
+    await until(() => daveStream.threads().length > 0);
+    expect(daveStream.threads().map(([member]) => member)).toEqual([false]);
+    await setVisibility(alice, threadId, "private");
+    expect(await daveStream.closed).toBe(4403);
+    await until(() =>
+      carolStream.threads().some(([, visibility]) => visibility === "private"),
+    );
+    expect(carolStream.code()).toBeUndefined();
+    carolStream.ws.close();
   });
 });
 

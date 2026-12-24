@@ -632,7 +632,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 - A new thread takes the install default (`GET /api/admin/thread-visibility`) at creation, from `POST /api/threads` and `start_thread`. Each thread made before #744 is `private`.
 - An admin gets no extra access.
 - The thread stream of a user who is not a member does not count as an interaction with the husk, and does not keep it awake.
-- After a change, the server closes with 4403 each socket of a user who is not a member that the new level does not allow: all of them for `private`, and the terminals for `public-read`. A portal session checks the level on each request.
+- After a change, the server closes with 4403 each socket of a user who is not a member that the new level does not allow: all of them for `private`, and the terminals and open portal WebSockets for `public-read`. A portal session checks the level on each HTTP request, and the server ends each open portal WebSocket that the new level does not allow (#753).
 - Peer channels (#706) keep the member rules: `peer_send`, `peer_reply`, and a peer's `threadIds` need a member.
 
 **Deleted threads (#717).** A delete hides a thread, and keeps its rows.
@@ -810,6 +810,7 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 | `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk stops, is deleted, or fails (`null`). |
 
 The browser sends nothing on the socket. To reconnect, open a new socket with the last `seq` it saw. Close codes: 4401 the session ended, 4403 the user is no longer a member or the thread is no longer public to the user (#718), 4404 the thread was deleted.
+The server checks the access again after the socket opens, so a loss of access during the upgrade closes the socket with 4403 (#753).
 A reader that sees an event of a thread also sees every earlier event of the thread, in `GET /events`, `read_events`, the replay, and the live `agent-event` frames, which come in `seq` order (#568).
 
 ## Thread terminal (WebSocket)
@@ -838,7 +839,7 @@ A reader that sees an event of a thread also sees every earlier event of the thr
 | --- | --- |
 | 1008 | The browser sent a frame that the server does not accept, or too much input waits. |
 | 4401 | The session ended. |
-| 4403 | The user is no longer a member. |
+| 4403 | The user is no longer a member, or the thread no longer lets the user write. The server checks again after the socket opens, so a loss of access during the upgrade gets 4403 too (#753). |
 | 4404 | The thread was deleted. |
 | 4409 | The husk cannot start or wake, such as after a failed restore. The reason says why. |
 | 4410 | The terminal channel closed. The reason comes from the host, such as "The husk paused.", "The husk stopped.", or "The husk was deleted." Open a new socket to reconnect. |
@@ -875,7 +876,9 @@ type Portal = {
 2. `authorize` needs an `active` session. Without one, it redirects to `<WEB_ORIGIN>/?next=<the authorize path and query>`. For a user who is not a member, or a portal that is not registered, it returns 404 `not-found`. Otherwise it makes a one-time code (32 random bytes, kept hashed in Redis for 60 seconds, bound to the user, the session, and the portal host), and redirects to `https://<portal host>/__hd/auth?code=<code>&path=<path>`.
 3. `/__hd/auth` deletes the code as it reads it, and sets `__Host-hd_portal` (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`). It redirects to `path`. A `path` that does not start with one `/`, such as `//evil.example` or `https://evil.example`, becomes `/`.
 
-On each portal request, the portal session, its web session, the membership, and the portal must still be valid. Logout, a session revoke, a member removal, a portal delete, and a thread delete take effect on the next request. The server removes `__Host-hd_portal` from the `Cookie` header and from the husk's `Set-Cookie` headers, so the husk never sees it. Paths that start with `/__hd/` never go to the husk. A request with `Sec-Fetch-Site: same-site` gets 403: only another portal sends it.
+On each portal request, the portal session, its web session, the membership, and the portal must still be valid. Logout, a session revoke, a member removal, a portal delete, and a thread delete take effect on the next request.
+An open portal WebSocket ends when its user loses write access to the thread: a member removal, a change to `private` or to `public-read` for a user who is not a member, a thread delete, a logout, or a session revoke (#753). The portal relays raw bytes, so the server ends the connection with no close frame.
+The server removes `__Host-hd_portal` from the `Cookie` header and from the husk's `Set-Cookie` headers, so the husk never sees it. Paths that start with `/__hd/` never go to the husk. A request with `Sec-Fetch-Site: same-site` gets 403: only another portal sends it.
 
 **Husk state.** A request to a running husk counts as an interaction, as a message does. A page load (`Sec-Fetch-Dest: document`, or no `Sec-Fetch-Dest`) wakes a paused or stopped husk. For a thread with no husk, a page load starts one and shows a "Starting a husk now…" page that loads again every 2 seconds. The start counts against the cap of the member who loaded the page; at the cap, while no host has room, or while the setup template builds, the page says why it waits. A WebSocket upgrade or another subresource request never starts or wakes a husk: it gets 503. If nothing in the husk answers on the port, the page is a 502. If the husk's latest services report has a service on that port, the page shows the service's name, state, and message in place of the plain 502. For a `starting` service, the page is a 503 that loads again every 2 seconds.
 

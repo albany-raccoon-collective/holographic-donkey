@@ -1177,3 +1177,193 @@ test("a throw while a portal socket takes its channel closes the channel, logs i
     hub.openPortal = openPortal;
   }
 });
+
+/** The client side of a portal WebSocket, after its 101. */
+async function openSocket(host: string, cookie: string) {
+  const ws = upgrade(host, cookie);
+  const closed = new Promise<void>((resolve) => ws.socket.on("close", resolve));
+  await until(() => ws.text().includes("\r\n\r\n"));
+  expect(ws.text()).toStartWith("HTTP/1.1 101");
+  ws.socket.write("ping");
+  await until(() => ws.text().endsWith("echo:ping"));
+  return { ...ws, closed, isClosed: () => ws.socket.destroyed };
+}
+
+/** A user who is not a member of alice's thread, with an Anthropic key. */
+async function outsider(name: string) {
+  const user = await activeUser(h, name);
+  await user.client.req("PUT", "/api/me/anthropic-credential", {
+    kind: "api-key",
+    value: "sk-ant-api03-test-token-not-real",
+  });
+  return user;
+}
+
+/** A thread with a running husk and a portal on port 3000. */
+async function publicPortal(visibility: string) {
+  const env = await setup();
+  const threadId = await env.newThread();
+  await runningHusk(env.alice, threadId);
+  await register(env.alice, threadId, 3000);
+  const setVisibility = (value: string) =>
+    env.alice.client.req("PATCH", `/api/threads/${threadId}/visibility`, {
+      visibility: value,
+    });
+  expect((await setVisibility(visibility)).status).toBe(200);
+  return { ...env, threadId, host: hostOf(threadId, 3000), setVisibility };
+}
+
+/** The user sends to the thread, and so becomes a member (#718). */
+async function join(user: ActiveUser, threadId: string) {
+  const sent = await user.client.req(
+    "POST",
+    `/api/threads/${threadId}/messages`,
+    { turnId: crypto.randomUUID(), text: "Hi" },
+  );
+  expect(sent.status).toBe(202);
+}
+
+test("an open portal WebSocket closes when its user loses write access: a member removal, a change to public-read, a change to private, a logout, and a thread delete (#753)", async () => {
+  const { alice, threadId, host, setVisibility } =
+    await publicPortal("public-read-write");
+  const eve = await outsider("eve");
+  const frank = await outsider("frank");
+  await join(eve, threadId);
+  const eveWs = await openSocket(host, await login(eve, host));
+  const frankWs = await openSocket(host, await login(frank, host));
+  // public-read closes the non-member's socket, not the member's.
+  expect((await setVisibility("public-read")).status).toBe(200);
+  await frankWs.closed;
+  expect(eveWs.isClosed()).toBe(false);
+  await alice.client.req(
+    "DELETE",
+    `/api/threads/${threadId}/members/${eve.id}`,
+  );
+  await eveWs.closed;
+
+  expect((await setVisibility("public-read-write")).status).toBe(200);
+  const frankAgain = await openSocket(host, await login(frank, host));
+  expect((await setVisibility("private")).status).toBe(200);
+  await frankAgain.closed;
+
+  const aliceCookie = await login(alice, host);
+  const first = await openSocket(host, aliceCookie);
+  await alice.client.req("POST", "/api/auth/logout", {});
+  await first.closed;
+});
+
+test("a thread delete closes an open portal WebSocket (#753)", async () => {
+  const { alice, threadId, host } = await publicPortal("private");
+  const ws = await openSocket(host, await login(alice, host));
+  expect(
+    (await alice.client.req("DELETE", `/api/threads/${threadId}`)).status,
+  ).toBe(204);
+  await ws.closed;
+});
+
+test("a non-member who sends after the open keeps the portal WebSocket on a change to public-read (#753)", async () => {
+  const { threadId, host, setVisibility } =
+    await publicPortal("public-read-write");
+  const eve = await outsider("eve");
+  const ws = await openSocket(host, await login(eve, host));
+  // eve's thread stream gets the same publishes as the portal socket.
+  const stream = new WebSocket(
+    `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+    {
+      headers: {
+        origin: WEB_ORIGIN,
+        cookie: `__Host-hd_session=${eve.client.session}`,
+      },
+    } as never,
+  );
+  let member = false;
+  stream.onmessage = (m) => {
+    const frame = JSON.parse(String(m.data));
+    if (frame.type === "thread" && frame.thread.member) member = true;
+  };
+  await join(eve, threadId);
+  // The publish of the send gives the socket member true.
+  await until(() => member);
+  stream.close();
+  expect((await setVisibility("public-read")).status).toBe(200);
+  ws.socket.write("again");
+  await until(() => ws.text().endsWith("echo:again"));
+  expect(ws.isClosed()).toBe(false);
+  ws.socket.destroy();
+});
+
+test("a loss of access between the upgrade's check and the subscribe refuses the portal WebSocket; a member removed there on a public-read-write thread is a non-member (#753)", async () => {
+  const { alice, threadId, host, setVisibility, portalOpens } =
+    await publicPortal("public-read-write");
+  const eve = await outsider("eve");
+  const cookie = await login(eve, host);
+  const inTheGap = (change: () => Promise<unknown>) => {
+    h.socketHooks.afterCheck = async (kind, _threadId, userId) => {
+      if (kind !== "portal" || userId !== eve.id) return;
+      h.socketHooks.afterCheck = undefined;
+      await change();
+    };
+  };
+  const refused = async () => {
+    const ws = upgrade(host, cookie);
+    await until(() => ws.text().includes("\r\n\r\n"));
+    expect(ws.text()).toStartWith("HTTP/1.1 401");
+    ws.socket.destroy();
+  };
+  const opens = portalOpens.length;
+  inTheGap(() => setVisibility("private"));
+  await refused();
+  expect(portalOpens.length).toBe(opens);
+
+  expect((await setVisibility("public-read-write")).status).toBe(200);
+  await join(eve, threadId);
+  expect((await setVisibility("private")).status).toBe(200);
+  inTheGap(() =>
+    alice.client.req("DELETE", `/api/threads/${threadId}/members/${eve.id}`),
+  );
+  await refused();
+  expect(portalOpens.length).toBe(opens);
+
+  expect((await setVisibility("public-read-write")).status).toBe(200);
+  await join(eve, threadId);
+  // The turn of the send ends first, so no later publish of it can give the
+  // socket its member value: only the second check gives it.
+  await until(async () =>
+    (
+      await alice.client.req("GET", `/api/threads/${threadId}/turns`)
+    ).body.turns.every((t: { status: string }) => t.status === "completed"),
+  );
+  inTheGap(() =>
+    alice.client.req("DELETE", `/api/threads/${threadId}/members/${eve.id}`),
+  );
+  const ws = await openSocket(host, cookie);
+  expect((await setVisibility("public-read")).status).toBe(200);
+  await ws.closed;
+});
+
+test("a portal WebSocket that closes while its husk check runs opens no channel (#753)", async () => {
+  const { alice, host, seen, portalOpens } = await publicPortal("private");
+  const cookie = await login(alice, host);
+  let server: net.Socket | undefined;
+  h.app.portal.once("connection", (socket: net.Socket) => {
+    server = socket;
+  });
+  const opens = portalOpens.length;
+  const ws = upgrade(host, cookie);
+  h.socketHooks.afterCheck = async (kind) => {
+    if (kind !== "portal") return;
+    h.socketHooks.afterCheck = undefined;
+    // As the subscriber's close does when access goes while `ready` runs.
+    server?.destroy();
+  };
+  await until(() => h.socketHooks.afterCheck === undefined);
+  // Later requests have the same checks, so they end after the closed
+  // socket's upgrade gave up. They share one keep-alive channel: only they
+  // open a channel.
+  for (const path of ["/a", "/b"]) {
+    expect((await portal(path, { host, cookie })).status).toBe(200);
+  }
+  expect(portalOpens.length).toBe(opens + 1);
+  expect(seen.some((s) => s.url === "/live")).toBe(false);
+  ws.socket.destroy();
+});

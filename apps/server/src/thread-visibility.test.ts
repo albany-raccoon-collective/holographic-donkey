@@ -1202,3 +1202,78 @@ describe("the thread stream", () => {
     off();
   });
 });
+
+describe("the upgrade gap (#753)", () => {
+  /**
+   * Runs `change` once, in the gap between the upgrade's access check of
+   * the user's next thread stream and its subscribe.
+   */
+  function inTheGap(userId: string, change: () => Promise<unknown>) {
+    h.socketHooks.afterCheck = async (kind, _threadId, checked) => {
+      if (kind !== "thread" || checked !== userId) return;
+      h.socketHooks.afterCheck = undefined;
+      await change();
+    };
+  }
+
+  /** A thread stream, with no wait for its replay. */
+  function rawStream(user: ActiveUser, threadId: string) {
+    const ws = new WebSocket(
+      `${h.base.replace("http", "ws")}/api/threads/${threadId}/stream`,
+      {
+        headers: {
+          origin: WEB_ORIGIN,
+          cookie: `__Host-hd_session=${user.client.session}`,
+        },
+      } as never,
+    );
+    const frames: StreamMessage[] = [];
+    ws.onmessage = (m) => frames.push(JSON.parse(String(m.data)));
+    const closed = new Promise<number>((resolve) => {
+      ws.onclose = (event) => resolve(event.code);
+    });
+    return { frames, closed };
+  }
+
+  test("a change to private or a member removal in the gap closes the stream with 4403, before any event", async () => {
+    const { alice, bob, carol, threadId } = await fixture();
+    expect((await setVisibility(alice, threadId, "public-read")).status).toBe(
+      200,
+    );
+    inTheGap(carol.id, () => setVisibility(alice, threadId, "private"));
+    const carolStream = rawStream(carol, threadId);
+    expect(await carolStream.closed).toBe(4403);
+    expect(carolStream.frames).toEqual([]);
+
+    inTheGap(bob.id, () =>
+      alice.client.req("DELETE", `/api/threads/${threadId}/members/${bob.id}`),
+    );
+    const bobStream = rawStream(bob, threadId);
+    expect(await bobStream.closed).toBe(4403);
+    expect(bobStream.frames).toEqual([]);
+  });
+
+  test("a member removed in the gap of a public-read thread reads as a non-member: no husk touch, and a change to private closes the stream", async () => {
+    const { alice, bob, threadId } = await fixture();
+    expect((await setVisibility(alice, threadId, "public-read")).status).toBe(
+      200,
+    );
+    const touched = async () =>
+      (
+        await h.db.query<{ last_interaction_at: string }>(
+          "SELECT last_interaction_at FROM husks WHERE thread_id = $1",
+          [threadId],
+        )
+      )[0]?.last_interaction_at;
+    h.advance(60_000);
+    const before = await touched();
+    inTheGap(bob.id, () =>
+      alice.client.req("DELETE", `/api/threads/${threadId}/members/${bob.id}`),
+    );
+    const bobStream = await openStream(bob, threadId);
+    expect(h.app.services.events.watched()).toEqual([]);
+    expect(await touched()).toEqual(before);
+    expect((await setVisibility(alice, threadId, "private")).status).toBe(200);
+    expect(await bobStream.closed).toBe(4403);
+  });
+});

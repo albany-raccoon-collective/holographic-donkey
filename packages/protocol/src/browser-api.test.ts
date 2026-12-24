@@ -29,6 +29,7 @@ const thread: Thread = {
   activeTurnId: null,
   turnQueued: false,
   archivedAt: null,
+  deletedAt: null,
   restoreFailed: null,
   notices: [],
   createdAt: "2026-12-22T00:00:00.000Z",
@@ -133,6 +134,8 @@ describe("deleted threads (#717)", () => {
     expect(
       ThreadSchema.safeParse({ ...thread, deletedAt: "yesterday" }).success,
     ).toBe(false);
+    const { deletedAt: _, ...noDeletedAt } = thread;
+    expect(ThreadSchema.safeParse(noDeletedAt).success).toBe(false);
   });
 
   test("GET /api/threads lists no deleted thread by default", () => {
@@ -192,7 +195,12 @@ describe("deleted threads (#717)", () => {
     const body = {
       total: usage,
       byThread: [
-        { threadId: "thread-1", title: "A thread", state: "deleted", usage },
+        {
+          threadId: "thread-1",
+          title: "A thread",
+          state: "deleted" as const,
+          usage,
+        },
       ],
     };
     expect(UsageResponseSchema.parse(body)).toEqual(body);

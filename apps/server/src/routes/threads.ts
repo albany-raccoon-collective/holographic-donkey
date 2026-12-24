@@ -131,6 +131,9 @@ export async function threadView(
     archivedAt: row.archived_at
       ? new Date(row.archived_at as string).toISOString()
       : null,
+    deletedAt: row.deleted_at
+      ? new Date(row.deleted_at as string).toISOString()
+      : null,
     restoreFailed: row.husk_restore_failed_at
       ? {
           message: row.husk_restore_failed_message as string,

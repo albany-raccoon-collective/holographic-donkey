@@ -169,10 +169,8 @@ export const ThreadSchema = z
     /**
      * When the creator deleted the thread, or null (#717). Only its members at
      * the time of the delete can read a deleted thread, and it is read-only.
-     * Optional only until the server sends it (#720); a client reads a
-     * missing value as null.
      */
-    deletedAt: TimestampSchema.nullable().optional(),
+    deletedAt: TimestampSchema.nullable(),
     /**
      * Set while a failed restore blocks the thread (#132). `message` is the
      * host's error, at most 500 characters. Start fresh clears it.

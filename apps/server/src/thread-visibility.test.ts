@@ -1108,7 +1108,9 @@ describe("real thread streams (#752 review)", () => {
     );
     // dave's view of the same publish says member false.
     await until(() => daveStream.threads().length > 0);
-    expect(daveStream.threads().map(([member]) => member)).toEqual([false]);
+    expect(new Set(daveStream.threads().map(([member]) => member))).toEqual(
+      new Set([false]),
+    );
     await setVisibility(alice, threadId, "private");
     expect(await daveStream.closed).toBe(4403);
     await until(() =>
@@ -1161,8 +1163,12 @@ describe("the thread stream", () => {
       list
         ?.filter((m) => m.type === "thread")
         .map((m) => (m.type === "thread" ? m.thread.member : undefined));
-    expect(member(got.alice)).toEqual([true]);
-    expect(member(got.carol)).toEqual([false]);
+    // A late publish of the fixture's turn can add a frame: each frame has
+    // the subscriber's own value.
+    expect(member(got.alice)?.length).toBeGreaterThan(0);
+    expect(new Set(member(got.alice))).toEqual(new Set([true]));
+    expect(member(got.carol)?.length).toBeGreaterThan(0);
+    expect(new Set(member(got.carol))).toEqual(new Set([false]));
 
     // public-read closes the terminal of a non-member, not the stream.
     await setVisibility(alice, threadId, "public-read");

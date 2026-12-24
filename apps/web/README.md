@@ -37,6 +37,7 @@ The fake's one connected host, `chocolate`, has no free CPU, so that turn waits 
 The Admin page lists it next to `vanilla`, a host that is not connected (#60).
 The Admin page also shows a failed auto-update (#67).
 Set `AUTO_UPDATE=on` to see auto-update on with no failure, or `AUTO_UPDATE=unknown` for a server that cannot read the status.
+The hosts `strawberry` and `mint` are there only for the auto-update of each host (#703): `chocolate` has a new report, `vanilla` has none, `strawberry` has a report that is 2 hours old, and `mint` has a failure with HTML in its text, which shows as text.
 A failed restore blocks "Port the parser to Rust" (#132), so each new message fails at once.
 Its first Start fresh gets 502 `backup-delete-failed`, as if the backup's host is offline.
 The next one works, clears the block, and posts a notice in the thread.

@@ -86,3 +86,162 @@ test("the Auto-update panel shows unknown, not an error, when the server cannot 
   expect(page.querySelector('[role="alert"]')).toBeNull();
   expect(page.querySelector(".error")).toBeNull();
 });
+
+// Renders the Admin page with these hosts, and returns the page and the row
+// of each host in the host auto-update table.
+async function hostsPage(hosts: unknown[]) {
+  net.answer("GET /api/admin/users", { status: 200, body: { users: [] } });
+  net.answer("GET /api/admin/invites", { status: 200, body: { invites: [] } });
+  net.answer("GET /api/admin/hosts", { status: 200, body: { hosts } });
+  net.answer("GET /api/admin/auto-update", {
+    status: 200,
+    body: { autoUpdate: null },
+  });
+  const page = await render(<AdminPage currentUserId="u1" />);
+  await settle();
+  const row = (id: string) => {
+    const found = page.querySelector(
+      `table.host-auto-update tr[data-host="${id}"]`,
+    );
+    if (!found) throw new Error(`no auto-update row for ${id}`);
+    return found;
+  };
+  return { page, row };
+}
+
+const sha = "3118a3d0494e5f1c2b7a9d8e6f0c4b2a1d3e5f7a";
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+const MIN = 60 * 1000;
+const formatted = (iso: string) =>
+  new Date(iso).toLocaleString("en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+
+function host(id: string, autoUpdate: unknown, connected = true) {
+  return {
+    id,
+    connected,
+    connectedSince: connected ? ago(60 * MIN) : null,
+    capacity: null,
+    husks: 0,
+    autoUpdate,
+  };
+}
+
+function report(overrides: Record<string, unknown> = {}) {
+  return {
+    on: true,
+    lastCheck: ago(2 * MIN),
+    lastResult: "no update: up to date at 3118a3d0494e",
+    failed: null,
+    deployedCommit: sha,
+    ...overrides,
+  };
+}
+
+test("a host row shows on/off, the last check, the last result, the short commit, and the registration (#703)", async () => {
+  const lastCheck = ago(2 * MIN);
+  const { page, row } = await hostsPage([
+    host("chocolate", {
+      report: report({ lastCheck }),
+      receivedAt: ago(2 * MIN),
+    }),
+    host(
+      "mint",
+      { report: report({ on: false }), receivedAt: ago(MIN) },
+      false,
+    ),
+  ]);
+  const chocolate = row("chocolate");
+  expect(chocolate.textContent).toContain("Connected");
+  expect(chocolate.textContent).toContain("On");
+  expect(chocolate.textContent).toContain(formatted(lastCheck));
+  expect(chocolate.textContent).toContain(
+    "no update: up to date at 3118a3d0494e",
+  );
+  expect(chocolate.textContent).toContain("3118a3d0494e");
+  expect(chocolate.textContent).not.toContain(sha);
+  expect(chocolate.textContent).not.toContain("No report since");
+  const mint = row("mint");
+  expect(mint.textContent).toContain("Disconnected");
+  expect(mint.textContent).toContain("Off");
+  // Nothing failed, so the page has no warning.
+  expect(page.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("a report older than 15 minutes shows no report since its time (#703)", async () => {
+  const old = ago(16 * MIN);
+  const fresh = ago(14 * MIN);
+  const { page, row } = await hostsPage([
+    host("strawberry", { report: report(), receivedAt: old }),
+    host("chocolate", { report: report(), receivedAt: fresh }),
+  ]);
+  expect(row("strawberry").querySelector("[data-stale]")?.textContent).toBe(
+    `No report since ${formatted(old)}`,
+  );
+  expect(row("chocolate").querySelector("[data-stale]")).toBeNull();
+  expect(row("chocolate").textContent).not.toContain("No report since");
+  // An old report is not a failure.
+  expect(page.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("a failed host report shows a warning at the top of the page and the reason in its row (#703)", async () => {
+  const at = ago(4 * MIN);
+  const reason = "The update from aaaaaaaaaaaa to bbbbbbbbbbbb failed.";
+  const { page, row } = await hostsPage([
+    host("chocolate", { report: report(), receivedAt: ago(MIN) }),
+    host("mint", {
+      report: report({ on: false, failed: { at, reason } }),
+      receivedAt: ago(MIN),
+    }),
+  ]);
+  const alerts = page.querySelectorAll('[role="alert"]');
+  expect(alerts).toHaveLength(1);
+  const alert = alerts[0];
+  expect(alert?.textContent).toContain("mint");
+  expect(alert?.textContent).toContain(formatted(at));
+  expect(alert?.textContent).toContain(reason);
+  // The warning comes before the Hosts panel, at the top of the page.
+  const hostsHeading = [...page.querySelectorAll("h2")].find(
+    (h) => h.textContent === "Hosts",
+  );
+  expect(
+    alert && hostsHeading ? alert.compareDocumentPosition(hostsHeading) & 4 : 0,
+  ).toBe(4);
+  expect(row("mint").querySelector("[data-failed]")?.textContent).toContain(
+    reason,
+  );
+  expect(row("chocolate").querySelector("[data-failed]")).toBeNull();
+});
+
+test("a host with autoUpdate null, or with no field, shows no report yet (#703)", async () => {
+  const { autoUpdate: _, ...noField } = host("vanilla", null, false);
+  const { page, row } = await hostsPage([host("chocolate", null), noField]);
+  for (const id of ["chocolate", "vanilla"]) {
+    expect(row(id).textContent).toContain("No report yet");
+    expect(row(id).textContent).not.toContain("No report since");
+  }
+  expect(page.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("report text from a host renders as text, never as HTML (#703)", async () => {
+  const reason = '<img src=x onerror="alert(1)"> hd-host does not start.';
+  const lastResult = "failed: <b>bold</b> <script>bad()</script>";
+  const { page, row } = await hostsPage([
+    host("mint", {
+      report: report({
+        on: false,
+        lastResult,
+        failed: { at: null, reason },
+      }),
+      receivedAt: ago(MIN),
+    }),
+  ]);
+  expect(page.querySelector("img")).toBeNull();
+  expect(page.querySelector("script")).toBeNull();
+  expect(page.querySelector("td b")).toBeNull();
+  expect(row("mint").textContent).toContain(lastResult);
+  expect(row("mint").textContent).toContain(reason);
+  expect(page.querySelector('[role="alert"]')?.textContent).toContain(reason);
+});

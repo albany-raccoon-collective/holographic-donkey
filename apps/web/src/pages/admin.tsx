@@ -52,6 +52,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
       <h1>Admin</h1>
       <ErrorText error={data.error ?? action.error} />
       {data.data && <AutoUpdatePanel state={data.data[3].autoUpdate} />}
+      <HostFailureWarnings hosts={hosts} />
       <section className="panel">
         <h2>Invite links</h2>
         <p className="muted">
@@ -209,6 +210,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
             No hosts yet. Add one with <code>hd host add</code>.
           </p>
         )}
+        {hosts.length > 0 && <HostAutoUpdateTable hosts={hosts} />}
       </section>
       <section className="panel">
         <h2>Users</h2>
@@ -320,6 +322,142 @@ function AutoUpdatePanel({ state }: { state: AutoUpdateInfo }) {
         </>
       )}
     </section>
+  );
+}
+
+/**
+ * A report older than this shows as "no report since <time>" (3a on #691):
+ * 3 checks of the timer, which sends a report every 5 minutes.
+ */
+export const HOST_REPORT_STALE_MS = 15 * 60 * 1000;
+
+/** The first 12 characters of a commit, as hd-setup shows it. */
+const shortCommit = (sha: string) => sha.slice(0, 12);
+
+/**
+ * A warning for each host whose last auto-update report has a failure (4a on
+ * #691), as the control plane's failure shows in the Auto-update panel. All
+ * report text is the host's text, so it renders as text, never as HTML.
+ */
+function HostFailureWarnings({ hosts }: { hosts: HostInfo[] }) {
+  const failed = hosts.flatMap((host) => {
+    const failure = host.autoUpdate?.report.failed;
+    return failure ? [{ id: host.id, failure }] : [];
+  });
+  if (failed.length === 0) return null;
+  return (
+    <section className="panel">
+      <h2>Host auto-update</h2>
+      {failed.map(({ id, failure }) => (
+        <p key={id} className="error report-text" role="alert">
+          The last auto-update of host <code>{id}</code> failed
+          {failure.at && <> on {formatTime(failure.at)}</>}: {failure.reason}
+        </p>
+      ))}
+      <p className="muted small">
+        Fix the cause, then turn auto-update on again on that machine:{" "}
+        <code>sudo deploy/hd-setup auto-update on</code>
+      </p>
+    </section>
+  );
+}
+
+/**
+ * The last auto-update report of each host (#703, option A of #691), from
+ * `PUT /hosts/auto-update`. The server keeps only the last report.
+ */
+function HostAutoUpdateTable({ hosts }: { hosts: HostInfo[] }) {
+  const now = Date.now();
+  return (
+    <>
+      <h3 className="host-auto-update-title">Auto-update of each host</h3>
+      <p className="muted small">
+        The auto-update timer of each second machine sends a report after each
+        check, every 5 minutes. A report older than 15 minutes shows as no
+        report.
+      </p>
+      <table className="host-auto-update">
+        <thead>
+          <tr>
+            <th>Host</th>
+            <th>Registration</th>
+            <th>Auto-update</th>
+            <th>Last check</th>
+            <th>Last result</th>
+            <th>Deployed commit</th>
+          </tr>
+        </thead>
+        <tbody>
+          {hosts.map((host) => (
+            <HostAutoUpdateRow key={host.id} host={host} now={now} />
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+function HostAutoUpdateRow({ host, now }: { host: HostInfo; now: number }) {
+  const autoUpdate = host.autoUpdate ?? null;
+  const registration = (
+    <td>
+      {host.connected ? (
+        <span className="badge running">Connected</span>
+      ) : (
+        <span className="badge">Disconnected</span>
+      )}
+    </td>
+  );
+  if (autoUpdate === null) {
+    return (
+      <tr data-host={host.id}>
+        <td className="mono">{host.id}</td>
+        {registration}
+        <td colSpan={4} className="muted">
+          No report yet
+        </td>
+      </tr>
+    );
+  }
+  const { report, receivedAt } = autoUpdate;
+  const stale = now - Date.parse(receivedAt) > HOST_REPORT_STALE_MS;
+  return (
+    <tr data-host={host.id}>
+      <td className="mono">{host.id}</td>
+      {registration}
+      <td>
+        {report.on ? (
+          <span className="badge running">On</span>
+        ) : (
+          <span className="badge">Off</span>
+        )}
+        {stale && (
+          <div className="error small" data-stale="">
+            No report since {formatTime(receivedAt)}
+          </div>
+        )}
+      </td>
+      <td>{formatTime(report.lastCheck)}</td>
+      <td className="report-text">
+        {report.lastResult ?? <span className="muted">None</span>}
+        {report.failed && (
+          <div className="error small" data-failed="">
+            Failed
+            {report.failed.at && <> on {formatTime(report.failed.at)}</>}:{" "}
+            {report.failed.reason}
+          </div>
+        )}
+      </td>
+      <td className="mono">
+        {report.deployedCommit ? (
+          <span title={report.deployedCommit}>
+            {shortCommit(report.deployedCommit)}
+          </span>
+        ) : (
+          <span className="muted">Unknown</span>
+        )}
+      </td>
+    </tr>
   );
 }
 

@@ -4,6 +4,7 @@ import { createModelProxy } from "@holographic-donkey/model-proxy";
 import {
   type Frame,
   HOST_RELEASE_ENDPOINT,
+  HostAutoUpdateReportSchema,
   type Transport,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
@@ -20,6 +21,12 @@ import { type StreamMessage, ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import { GithubEventStore, GithubPoller } from "./github-events.ts";
 import { GithubSubscriptions } from "./github-subscriptions.ts";
+import {
+  HOST_AUTO_UPDATE_ENDPOINT,
+  HOST_AUTO_UPDATE_MAX_BODY_BYTES,
+  HostAutoUpdates,
+  limitedText,
+} from "./host-auto-update.ts";
 import { HostReleases } from "./host-release.ts";
 import {
   type Auth,
@@ -744,6 +751,9 @@ export function createApp(deps: AppDeps): App {
       } else if (url.pathname === HOST_RELEASE_ENDPOINT.path) {
         route = HOST_RELEASE_ENDPOINT.path;
         response = await hostRelease(req);
+      } else if (url.pathname === HOST_AUTO_UPDATE_ENDPOINT.path) {
+        route = HOST_AUTO_UPDATE_ENDPOINT.path;
+        response = await hostAutoUpdate(req);
       } else if (
         url.pathname === "/model-proxy" ||
         url.pathname.startsWith("/model-proxy/")
@@ -781,7 +791,7 @@ export function createApp(deps: AppDeps): App {
   /**
    * The host of a request's host token, or the refusal: 403 for a request
    * from a browser (with `Origin`), 401 for a missing or unknown token.
-   * `/hosts/connect` and `/hosts/release` use it.
+   * `/hosts/connect`, `/hosts/release`, and `/hosts/auto-update` use it.
    */
   const authHost = async (
     req: Request,
@@ -834,6 +844,51 @@ export function createApp(deps: AppDeps): App {
       });
     } catch (error) {
       log.error("request failed", { route: HOST_RELEASE_ENDPOINT.path, error });
+      return new Response("Something went wrong.", { status: 500 });
+    }
+  };
+
+  const hostAutoUpdates = new HostAutoUpdates({ db, now });
+
+  /**
+   * `PUT /hosts/auto-update` (#702): a host replaces its own auto-update
+   * report. The host comes from the token, never from the body.
+   */
+  const hostAutoUpdate = async (req: Request): Promise<Response> => {
+    if (req.method !== HOST_AUTO_UPDATE_ENDPOINT.method) {
+      return new Response("Method not allowed.", {
+        status: 405,
+        headers: { allow: HOST_AUTO_UPDATE_ENDPOINT.method },
+      });
+    }
+    const auth = await authHost(req);
+    if ("refused" in auth) return auth.refused;
+    try {
+      const text = await limitedText(req, HOST_AUTO_UPDATE_MAX_BODY_BYTES);
+      if (text === null) {
+        return new Response("The body is larger than 8 KiB.", {
+          status: 413,
+        });
+      }
+      let value: unknown;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        return new Response("The body is not JSON.", { status: 400 });
+      }
+      const report = HostAutoUpdateReportSchema.safeParse(value);
+      if (!report.success) {
+        return new Response("The body is not an auto-update report.", {
+          status: 400,
+        });
+      }
+      await hostAutoUpdates.put(auth.hostId, report.data);
+      return new Response(null, { status: 204 });
+    } catch (error) {
+      log.error("request failed", {
+        route: HOST_AUTO_UPDATE_ENDPOINT.path,
+        error,
+      });
       return new Response("Something went wrong.", { status: 500 });
     }
   };

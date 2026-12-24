@@ -15,9 +15,11 @@ import {
   LoginPage,
   SecondFactorPage,
 } from "./pages/auth.tsx";
+import { PeersPage } from "./pages/peers.tsx";
 import { GithubPage, ProjectsPage } from "./pages/projects.tsx";
 import { ReauthDialog, SecurityPage } from "./pages/security.tsx";
 import { NewThreadPage, ThreadPage } from "./pages/threads.tsx";
+import { forgetPeerNames } from "./peerNames.ts";
 import { Link, navigate, useLocation } from "./router.tsx";
 import { Shell } from "./Shell.tsx";
 import { ErrorText } from "./ui.tsx";
@@ -67,6 +69,7 @@ export function App() {
 
   const loggedOut = useCallback(() => {
     api.forgetSession();
+    forgetPeerNames();
     setSession(null);
   }, []);
 
@@ -203,6 +206,8 @@ function ActivePage({
       return <SecurityPage />;
     case "/settings/github":
       return <GithubPage />;
+    case "/settings/peers":
+      return <PeersPage me={user} threads={threads} />;
     case "/admin":
       if (user.isAdmin) return <AdminPage currentUserId={user.id} />;
   }

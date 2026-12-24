@@ -319,6 +319,30 @@ describe("ThreadTimeline", () => {
       return { user, agent };
     };
 
+    test("labels a message from a peer apart from a person's message (#709)", () => {
+      const markup = renderToStaticMarkup(
+        <ThreadTimeline
+          timeline={buildTimeline([started("turn-1"), started("turn-2")])}
+          userName={userName}
+          messageText={(turnId) => messages[turnId]}
+          source={(turnId) =>
+            turnId === "turn-1"
+              ? { kind: "peer", peerId: "peer-1", inReplyTo: null }
+              : "person"
+          }
+        />,
+      );
+      const [peer = "", person = ""] = markup
+        .split('<div class="turn-group"')
+        .slice(1)
+        .map((turn) => parts(turn).user);
+      expect(peer).toContain(
+        'aria-label="Message from a peer outside HD, sent as Bob"',
+      );
+      expect(peer).toContain("From a peer (outside HD)");
+      expect(person).toContain('aria-label="Message from Bob"');
+    });
+
     test("shows the reply as its own message, with the model, the payer, and the usage (#477)", () => {
       const markup = renderToStaticMarkup(
         <ThreadTimeline

@@ -4,7 +4,12 @@ import type { ModelChoice, ThreadNotice, TurnSource, Usage } from "../api.ts";
 import { Link } from "../router.tsx";
 import { formatTime, formatTokens, modelLabel } from "../ui.tsx";
 import { Markdown } from "./Markdown.tsx";
-import { isAgentSource, type MemberThread, SourceMark } from "./SourceMark.tsx";
+import {
+  isAgentSource,
+  isPeerSource,
+  type MemberThread,
+  SourceMark,
+} from "./SourceMark.tsx";
 import type {
   PartialBlock,
   Timeline,
@@ -191,7 +196,9 @@ function TurnView({
             ? `Message from GitHub, sent as ${sender}`
             : isAgentSource(source)
               ? `Message from another thread, sent as ${sender}`
-              : `Message from ${sender}`
+              : isPeerSource(source)
+                ? `Message from a peer outside HD, sent as ${sender}`
+                : `Message from ${sender}`
         }
       >
         <header className="turn-header">

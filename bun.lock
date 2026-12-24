@@ -19,6 +19,7 @@
     },
     "apps/server": {
       "name": "@holographic-donkey/server",
+      "version": "0.1.0",
       "dependencies": {
         "@holographic-donkey/model-proxy": "workspace:*",
         "@holographic-donkey/protocol": "workspace:*",
@@ -68,6 +69,18 @@
         "@holographic-donkey/protocol": "workspace:*",
       },
     },
+    "packages/peer-channel": {
+      "name": "@holographic-donkey/peer-channel",
+      "version": "0.1.0",
+      "bin": {
+        "hd-peer": "src/main.ts",
+      },
+      "dependencies": {
+        "@modelcontextprotocol/client": "2.6.0",
+        "@modelcontextprotocol/server": "2.6.0",
+        "zod": "^4.6.7",
+      },
+    },
     "packages/protocol": {
       "name": "@holographic-donkey/protocol",
       "dependencies": {
@@ -109,6 +122,8 @@
     "@holographic-donkey/host-agent": ["@holographic-donkey/host-agent@workspace:apps/host-agent"],
 
     "@holographic-donkey/model-proxy": ["@holographic-donkey/model-proxy@workspace:packages/model-proxy"],
+
+    "@holographic-donkey/peer-channel": ["@holographic-donkey/peer-channel@workspace:packages/peer-channel"],
 
     "@holographic-donkey/protocol": ["@holographic-donkey/protocol@workspace:packages/protocol"],
 

@@ -753,19 +753,19 @@ describe("fake API deleted threads (#717)", () => {
   test("lists a deleted thread only with deleted=true, for each member", async () => {
     const { api } = setup();
     await logIn(api);
-    expect(await ids(api)).not.toContain("thread-14");
-    expect(await ids(api, "?deleted=false")).not.toContain("thread-14");
-    expect(await ids(api, "?deleted=true")).toEqual(["thread-14"]);
+    expect(await ids(api)).not.toContain("thread-16");
+    expect(await ids(api, "?deleted=false")).not.toContain("thread-16");
+    expect(await ids(api, "?deleted=true")).toEqual(["thread-16"]);
     expect(await refusal(ids(api, "?deleted=yes"))).toMatchObject({
       status: 400,
       code: "invalid-request",
     });
     const bob = setup().api;
     await logIn(bob, "bob");
-    expect(await ids(bob, "?deleted=true")).toEqual(["thread-14"]);
+    expect(await ids(bob, "?deleted=true")).toEqual(["thread-16"]);
     // Its members can read it.
     const { thread } = await bob.get<{ thread: Listed }>(
-      "/api/threads/thread-14",
+      "/api/threads/thread-16",
     );
     expect(thread.deletedAt).not.toBeNull();
   });
@@ -774,29 +774,29 @@ describe("fake API deleted threads (#717)", () => {
     const { api } = setup();
     await logIn(api);
     for (const request of [
-      api.post("/api/threads/thread-14/messages", {
+      api.post("/api/threads/thread-16/messages", {
         turnId: crypto.randomUUID(),
         text: "hello",
       }),
-      api.post("/api/threads/thread-14/archive", {}),
-      api.patch("/api/threads/thread-14", { title: "New" }),
-      api.delete("/api/threads/thread-14"),
-      api.post("/api/threads/thread-14/portals", { port: 5173 }),
+      api.post("/api/threads/thread-16/archive", {}),
+      api.patch("/api/threads/thread-16", { title: "New" }),
+      api.delete("/api/threads/thread-16"),
+      api.post("/api/threads/thread-16/portals", { port: 5173 }),
     ])
       expect(await refusal(request)).toMatchObject({
         status: 409,
         code: "thread-deleted",
       });
-    await api.post("/api/threads/thread-14/seen", {});
+    await api.post("/api/threads/thread-16/seen", {});
     // A member cannot leave a deleted thread.
     const bob = setup().api;
     await logIn(bob, "bob");
     expect(
-      await refusal(bob.delete("/api/threads/thread-14/members/user-bob")),
+      await refusal(bob.delete("/api/threads/thread-16/members/user-bob")),
     ).toMatchObject({ status: 409, code: "thread-deleted" });
     // Only the creator can undelete.
     expect(
-      await refusal(bob.post("/api/threads/thread-14/undelete", {})),
+      await refusal(bob.post("/api/threads/thread-16/undelete", {})),
     ).toMatchObject({ status: 403, code: "forbidden" });
   });
 
@@ -850,11 +850,11 @@ describe("fake API deleted threads (#717)", () => {
     );
     expect(rows.get("thread-1")).toEqual(["Codeword notes", "open"]);
     expect(rows.get("thread-5")).toEqual(["Speed up the tests", "archived"]);
-    expect(rows.get("thread-14")).toEqual([
+    expect(rows.get("thread-16")).toEqual([
       "Draft the release notes",
       "deleted",
     ]);
-    expect(rows.get("thread-15")).toEqual(["Bob's old spike", "left"]);
+    expect(rows.get("thread-17")).toEqual(["Bob's old spike", "left"]);
   });
 
   test("the usage state comes in the order of API.md: left, else deleted, archived, or open", async () => {
@@ -867,12 +867,12 @@ describe("fake API deleted threads (#717)", () => {
     // same fake.
     const bob = setup({ fake }).api;
     await logIn(bob, "bob");
-    await bob.delete("/api/threads/thread-15");
+    await bob.delete("/api/threads/thread-17");
     const usage = UsageResponseSchema.parse(await api.get("/api/me/usage"));
     const state = (id: string) =>
       usage.byThread.find((row) => row.threadId === id)?.state;
     expect(state("thread-5")).toBe("deleted");
-    expect(state("thread-15")).toBe("left");
+    expect(state("thread-17")).toBe("left");
   });
 });
 

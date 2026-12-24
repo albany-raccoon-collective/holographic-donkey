@@ -58,6 +58,9 @@ Bob and Carol have no default model, so the model menu starts at "Claude Code de
 Bob's model menus show "Claude Code default (Sonnet)", as if his last turn with Claude Code's default ran Sonnet; Alice's show "Claude Code default" alone until she sends a turn with it (#386).
 On the Account page, Alice has two MCP tokens (#510): "Work laptop" is live, and "Old notes reader" expired 3 days ago, so it shows "Expired" and has no Revoke.
 Bob and Carol have no MCP tokens.
+On the Peers page (#709), Alice has the peer "chocolate-deploy" in mode Reply only, with a live token, linked to "Codeword notes" and "Run the husk smoke test", and four messages in its log.
+"Run the husk smoke test" has one turn from that peer, so it has the mark "From peer chocolate-deploy (outside HD)".
+Bob and Carol have no peers.
 Alice's default effort is High, and Bob and Carol have none, so their effort menu starts at "Claude Code default" (#225).
 
 The Services panel (#79) shows the husk's services report from the stream.
@@ -98,6 +101,8 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 | `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
 | `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
+| `src/pages/peers.tsx` | Settings › Peers (#709): each peer's mode, linked threads, allowed senders, token, and message log |
+| `src/peerNames.ts` | The names of the reader's own peers, for the "From peer" mark, from one `GET /api/peers` |
 | `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372); the "Subthread" mark of a subthread, and its "Shares the husk of" line (#615) |
 | `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |

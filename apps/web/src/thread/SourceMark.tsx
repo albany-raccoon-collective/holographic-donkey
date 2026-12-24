@@ -1,4 +1,5 @@
 import type { Thread, TurnSource } from "../api.ts";
+import { usePeerName } from "../peerNames.ts";
 import { Link } from "../router.tsx";
 
 /**
@@ -24,6 +25,15 @@ export function isAgentSource(
   );
 }
 
+/** True for a message from a Claude Code session outside HD (#675, #709). */
+export function isPeerSource(
+  source: TurnSource | undefined,
+): source is { kind: "peer"; peerId: string; inReplyTo: string | null } {
+  return (
+    typeof source === "object" && source !== null && source.kind === "peer"
+  );
+}
+
 /**
  * True for a source that this page does not know, such as one from a newer
  * server (#38). Its message shows a fallback mark.
@@ -33,7 +43,8 @@ export function isUnknownSource(source: TurnSource | undefined): boolean {
     source !== undefined &&
     source !== "person" &&
     source !== "github" &&
-    !isAgentSource(source)
+    !isAgentSource(source) &&
+    !isPeerSource(source)
   );
 }
 
@@ -41,8 +52,10 @@ export function isUnknownSource(source: TurnSource | undefined): boolean {
  * The mark on a message that a person did not write (#580, #372). A message
  * from GitHub names its subscriber, who is the sender and pays for the turn.
  * A message from the agent of another thread links to that thread, with its
- * title, only if the reader is a member of it. A person's message has no
- * mark. Every message view uses this one component.
+ * title, only if the reader is a member of it. A message from a peer names
+ * the peer only to its owner, and has its own style, so that it never looks
+ * like a person's message (#709). A person's message has no mark. Every
+ * message view uses this one component.
  */
 export function SourceMark({
   source,
@@ -55,6 +68,18 @@ export function SourceMark({
   subscriber: string;
   memberThread?: MemberThread;
 }) {
+  const peerName = usePeerName(isPeerSource(source) ? source.peerId : null);
+  if (isPeerSource(source)) {
+    return (
+      <span className="source-mark small">
+        <span className="source-badge peer">
+          {peerName === undefined
+            ? "From a peer (outside HD)"
+            : `From peer ${peerName} (outside HD)`}
+        </span>
+      </span>
+    );
+  }
   if (isAgentSource(source)) {
     const from = memberThread?.(source.threadId);
     return (

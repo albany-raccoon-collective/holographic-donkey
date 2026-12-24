@@ -522,6 +522,17 @@ export const HostInfoSchema = z.strictObject({
   /** Whether the host agent is connected now, from the live connection. */
   connected: z.boolean(),
   connectedSince: TimestampSchema.nullable(),
+  /**
+   * The registration state of the host, from the live hub, as in
+   * `GET /hosts/release` (#733). The server holds it in memory only, so a
+   * server restart loses it.
+   * `accepted`: the host has a registered connection now.
+   * `refused-protocol`: the host has no registered connection now, and the
+   * server refused its last register for an incompatible protocol version.
+   * `none`: no register since the server started, or no refusal after the
+   * last accepted connection.
+   */
+  registration: z.enum(["accepted", "refused-protocol", "none"]),
   /** The host's last capacity report. Null: it never sent one. */
   capacity: CapacitySchema.nullable(),
   /** How many husks are placed on the host and not deleted or failed. */

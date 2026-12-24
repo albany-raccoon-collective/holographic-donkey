@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { FakeHostAgent, PROTOCOL_VERSION } from "@holographic-donkey/protocol";
 import {
   activeUser,
   addHost,
   connectHost,
   type Harness,
+  hostSocket,
   reauth,
   startServer,
   until,
@@ -19,6 +21,7 @@ type HostView = {
   id: string;
   connected: boolean;
   connectedSince: string | null;
+  registration: string;
   capacity: { cpus: { total: number; free: number } } | null;
   husks: number;
   autoUpdate: unknown;
@@ -78,6 +81,7 @@ test("an admin sees each host, whether it is connected now, and its last capacit
       id: "host-idle",
       connected: false,
       connectedSince: null,
+      registration: "none",
       capacity: null,
       husks: 0,
       autoUpdate: null,
@@ -86,6 +90,7 @@ test("an admin sees each host, whether it is connected now, and its last capacit
       id: "host-live",
       connected: true,
       connectedSince: registeredAt,
+      registration: "accepted",
       capacity: expect.objectContaining({ cpus: { total: 8, free: 5 } }),
       husks: 1,
       autoUpdate: null,
@@ -99,7 +104,46 @@ test("an admin sees each host, whether it is connected now, and its last capacit
   expect(live).toMatchObject({
     connected: false,
     connectedSince: null,
+    registration: "none",
     capacity: { cpus: { total: 8, free: 5 } },
+  });
+});
+
+test("registration is none, refused-protocol, or accepted, from the hub (#733)", async () => {
+  const admin = await activeUser(h, "admin", { admin: true });
+  await reauth(h, admin);
+  await addHost(h, "host-new");
+  const old = await connectHost(h, "host-old", {
+    host: { protocolVersion: PROTOCOL_VERSION - 1 },
+  });
+  expect(old.reply).toMatchObject({
+    type: "register.rejected",
+    reason: "incompatible-protocol",
+  });
+  await connectHost(h, "host-live");
+  const registrations = async () => {
+    const reply = await admin.client.req("GET", "/api/admin/hosts");
+    expect(reply.status).toBe(200);
+    return Object.fromEntries(
+      (reply.body.hosts as HostView[]).map((host) => [
+        host.id,
+        { connected: host.connected, registration: host.registration },
+      ]),
+    );
+  };
+  expect(await registrations()).toEqual({
+    "host-live": { connected: true, registration: "accepted" },
+    "host-new": { connected: false, registration: "none" },
+    "host-old": { connected: false, registration: "refused-protocol" },
+  });
+
+  // The refused host updates and registers: it is accepted.
+  const updated = new FakeHostAgent({ hostId: "host-old" });
+  const reply = await updated.connect(await hostSocket(h, old.token));
+  expect(reply.type).toBe("register.accepted");
+  expect((await registrations())["host-old"]).toEqual({
+    connected: true,
+    registration: "accepted",
   });
 });
 

@@ -2659,12 +2659,14 @@ export function createFakeApi({
   // auto-update reports (#703) show each case: `chocolate` is up to date,
   // `vanilla` never sent one, `strawberry` sent its last one 2 hours ago, and
   // `mint` failed, with HTML in its text to show that the page shows it as
-  // text.
+  // text. The control plane refuses `strawberry` for its protocol version
+  // (#733), and has had no register from `vanilla` since it started.
   const fakeHosts = [
     {
       id: "chocolate",
       connected: true,
       connectedSince: iso(Date.now() - 2 * DAY),
+      registration: "accepted",
       capacity: {
         cpus: { total: 16, free: 0 },
         memoryMiB: { total: 63488, free: 2048 },
@@ -2687,6 +2689,7 @@ export function createFakeApi({
       id: "vanilla",
       connected: false,
       connectedSince: null,
+      registration: "none",
       capacity: null,
       husks: 0,
       autoUpdate: null,
@@ -2695,6 +2698,7 @@ export function createFakeApi({
       id: "strawberry",
       connected: false,
       connectedSince: null,
+      registration: "refused-protocol",
       capacity: null,
       husks: 0,
       autoUpdate: {
@@ -2712,6 +2716,7 @@ export function createFakeApi({
       id: "mint",
       connected: true,
       connectedSince: iso(Date.now() - 4 * HOUR),
+      registration: "accepted",
       capacity: {
         cpus: { total: 8, free: 8 },
         memoryMiB: { total: 32768, free: 30720 },

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { EffortSchema, ModelChoiceSchema } from "./agent-events.ts";
 import { TurnUsageSchema, UsernameSchema, UserSchema } from "./browser-api.ts";
 import { CapacitySchema } from "./host-protocol.ts";
+import { HostAutoUpdateReportSchema } from "./host-release.ts";
 import { IdSchema, TimestampSchema } from "./projects.ts";
 
 // The browser ↔ control plane API, stage 3 (#627): login, the session,
@@ -525,6 +526,18 @@ export const HostInfoSchema = z.strictObject({
   capacity: CapacitySchema.nullable(),
   /** How many husks are placed on the host and not deleted or failed. */
   husks: z.int().min(0),
+  /**
+   * The last auto-update report of the host (#701). Null or absent: the
+   * server has no report for the host. The web UI shows a report older than
+   * 15 minutes as "no report since <time>", from `receivedAt`.
+   */
+  autoUpdate: z
+    .strictObject({
+      report: HostAutoUpdateReportSchema,
+      receivedAt: TimestampSchema,
+    })
+    .nullable()
+    .optional(),
 });
 export type HostInfo = z.infer<typeof HostInfoSchema>;
 

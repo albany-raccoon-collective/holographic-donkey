@@ -540,7 +540,7 @@ const LINKED = (thread: string) => `EXISTS (
 /**
  * `list_peers`: the peers that the caller may send to now. For a husk call
  * that is a peer that is not `off` and that has the calling thread as a
- * linked thread, or that sent to the calling thread in the last 24 h, or
+ * linked thread while the turn's sender is the owner, or that sent to the calling thread in the last 24 h, or
  * that is `open` to the turn's sender. For an MCP token, the threads are
  * those that the user is a member of.
  */
@@ -560,11 +560,11 @@ export async function peersFor(s: Services, caller: McpCaller) {
      WHERE p.deleted_at IS NULL AND p.mode <> 'off' AND (
        (p.mode = 'open' AND EXISTS (
          SELECT 1 FROM peer_senders ps WHERE ps.peer_id = p.id AND ps.user_id = $2))
-       OR EXISTS (
+       OR (p.owner_user_id = $2 AND EXISTS (
          SELECT 1 FROM peer_threads pt
          JOIN thread_members om ON om.thread_id = pt.thread_id AND om.user_id = p.owner_user_id
          JOIN threads lt ON lt.id = pt.thread_id AND lt.deleted_at IS NULL
-         WHERE pt.peer_id = p.id AND pt.thread_id IN (${threads}))
+         WHERE pt.peer_id = p.id AND pt.thread_id IN (${threads})))
        OR EXISTS (
          SELECT 1 FROM peer_messages pm WHERE pm.peer_id = p.id
            AND pm.direction = 'from-peer' AND pm.expires_at > $1
@@ -605,7 +605,8 @@ const notAllowed = (why: string) =>
  * `send_to_peer`: a `to-peer` message from the calling thread, queued for
  * the peer's `peer_receive`. The checks (#706):
  * - `off`: `peer-not-allowed`, always.
- * - A linked thread may send, with or without `inReplyTo`.
+ * - On a linked thread, the owner (a turn that the owner sent, or the
+ *   owner's own token) may send, with or without `inReplyTo` (#724).
  * - Else a valid reply may send: `inReplyTo` names a `from-peer` message of
  *   this peer to this thread, at most 24 h old, with fewer than 3 replies.
  * - Else, in `open` mode, the turn's sender (or the token's user) may send
@@ -657,8 +658,14 @@ export async function sendToPeer(
   const now = s.now();
   const fromThread = threadId;
   const made = await s.db.transaction(async (tx) => {
-    // The peer row first, then the sender's row in checkAgentSend. A
-    // delete, a mode change, and the reply count wait for this lock.
+    // The lock order is thread row, then peer row, then sender row (in
+    // checkAgentSend), as in `deliver` (#724). The insert below takes
+    // FOR KEY SHARE on the thread row through its foreign key, so the
+    // thread row comes first here too. A delete, a mode change, and the
+    // reply count wait for the peer lock.
+    await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR KEY SHARE", [
+      fromThread,
+    ]);
     const peer = await one(
       tx,
       `SELECT p.*, ${LINKED("$2")} AS linked FROM peers p
@@ -701,7 +708,11 @@ export async function sendToPeer(
         );
       }
     }
-    const linked = peer.linked === true;
+    // On a link, only the owner (a turn that the owner sent, or the owner's
+    // own token) may send first. Other members follow the reply-only rules
+    // (#724 decision).
+    const linked =
+      peer.linked === true && speaker.userId === peer.owner_user_id;
     const reply =
       target !== undefined &&
       new Date(target.expires_at as string) > now &&
@@ -719,8 +730,8 @@ export async function sendToPeer(
       throw notAllowed(
         !target
           ? peer.mode === "open"
-            ? "you are not one of its allowed senders, and this thread is not linked to it. To answer a message from it, give inReplyTo."
-            : "it is reply-only, and this thread is not linked to it. Give inReplyTo: a message that it sent to this thread."
+            ? "you are not one of its allowed senders, and only its owner may send first from a linked thread. To answer a message from it, give inReplyTo."
+            : "it is reply-only, and only its owner may send first from a linked thread. Give inReplyTo: a message that it sent to this thread."
           : new Date(target.expires_at as string) <= now
             ? "the message of inReplyTo is more than 24 hours old."
             : `the message of inReplyTo has ${MAX_REPLIES} replies already.`,
@@ -801,7 +812,10 @@ export interface ReceivedMessage {
   };
 }
 
-/** The peer's `to-peer` messages that are queued or delivered, oldest first. */
+/**
+ * The peer's `to-peer` messages that are queued or delivered, oldest first:
+ * at most one more than `RECEIVE_MAX`, so that the page knows `more`.
+ */
 async function inbox(s: Services, peerId: string): Promise<ReceivedMessage[]> {
   const now = s.now();
   await expireOld(s.db, peerId, now);
@@ -815,7 +829,7 @@ async function inbox(s: Services, peerId: string): Promise<ReceivedMessage[]> {
      JOIN users u ON u.id = m.sender_user_id
      WHERE m.peer_id = $1 AND m.direction = 'to-peer'
        AND m.state IN ('queued', 'delivered') AND m.expires_at > $2
-     ORDER BY m.created_at, m.id LIMIT ${RECEIVE_MAX}`,
+     ORDER BY m.created_at, m.id LIMIT ${RECEIVE_MAX + 1}`,
     [peerId, now],
   );
   return rows.map((row) => ({
@@ -903,7 +917,8 @@ export async function ack(
 /**
  * A `from-peer` message to a thread, and its turn (#706). The turn's sender
  * is the owner, who must be a member of the thread, else `not-found`. Its
- * source is the peer. Its hop count is `hopCount`; over the limit, the call
+ * source is the peer. Its hop count is `hopCount`, or for `peer_send` the
+ * count of the thread's newest `to-peer` message plus 1; over the limit, the call
  * gets `hop-limit` and nothing is stored. With `linkedOnly`, the thread must
  * be one of the peer's linked threads. The same `messageId` again returns
  * the first message and its turn. Writes `mcp.peer-message-received`.
@@ -916,7 +931,8 @@ async function deliver(
     text: string;
     messageId: string;
     inReplyTo: string | null;
-    hopCount: number;
+    /** Undefined: the thread's newest `to-peer` message plus 1, or 1. */
+    hopCount?: number;
     linkedOnly: boolean;
   },
 ) {
@@ -962,11 +978,25 @@ async function deliver(
           "peer_send goes only to the linked threads of the peer, which its owner sets.",
         );
       }
+      // peer_send (#724 decision): the newest `to-peer` message of this
+      // peer from the thread, plus 1, or 1 with none, so that maxHopCount
+      // also stops a loop on a linked thread. Equal times: the higher count.
+      const newest =
+        m.hopCount === undefined
+          ? await one(
+              tx,
+              `SELECT hop_count FROM peer_messages
+               WHERE peer_id = $1 AND thread_id = $2 AND direction = 'to-peer'
+               ORDER BY created_at DESC, hop_count DESC LIMIT 1`,
+              [caller.peerId, m.threadId],
+            )
+          : undefined;
+      const hopCount = m.hopCount ?? Number(newest?.hop_count ?? 0) + 1;
       const max = s.config.agentLimits.maxHopCount;
-      if (m.hopCount > max) {
+      if (hopCount > max) {
         throw new HttpError(
           "hop-limit",
-          `This message would have hop count ${m.hopCount}, over the hop count limit of ${max}. A peer message has the count of the message that it answers plus 1.`,
+          `This message would have hop count ${hopCount}, over the hop count limit of ${max}. A peer message has the count of the message that it answers, or of the thread's newest message to the peer, plus 1.`,
         );
       }
       const turnId = crypto.randomUUID();
@@ -982,7 +1012,7 @@ async function deliver(
           turnId,
           caller.ownerUserId,
           m.inReplyTo,
-          m.hopCount,
+          hopCount,
           m.text,
           now,
           new Date(now.getTime() + PEER_MESSAGE_TTL_MS),
@@ -999,7 +1029,7 @@ async function deliver(
           messageId: m.messageId,
           inReplyTo: m.inReplyTo,
         },
-        hopCount: m.hopCount,
+        hopCount,
       };
     },
   );
@@ -1056,7 +1086,10 @@ export async function reply(
   });
 }
 
-/** `peer_send`: a message to a linked thread of the peer, with hop count 1. */
+/**
+ * `peer_send`: a message to a linked thread of the peer. Its hop count is
+ * the thread's newest `to-peer` message of this peer plus 1, or 1.
+ */
 export const send = (
   s: Services,
   caller: PeerCaller,
@@ -1067,6 +1100,5 @@ export const send = (
     text: input.text,
     messageId: input.messageId,
     inReplyTo: null,
-    hopCount: 1,
     linkedOnly: true,
   });

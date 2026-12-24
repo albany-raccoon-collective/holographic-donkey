@@ -844,7 +844,9 @@ const MIGRATIONS: string[] = [
   // token) and its sender, and `from-peer` to a thread, with the turn that it
   // made. A message expires 24 h after it is made. A peer message's turn has
   // source 'peer', with the peer, the peer message, and the `to-peer` message
-  // that it answers.
+  // that it answers. source_peer_id is null after a delete of the peer row
+  // (only through a delete of its owner's user row); source_peer_ref keeps
+  // the peer's ID, with no foreign key, for the turn's source (#724).
   `
   CREATE TABLE peers (
     id text PRIMARY KEY,
@@ -897,7 +899,8 @@ const MIGRATIONS: string[] = [
   CREATE INDEX peer_messages_peer ON peer_messages(peer_id, created_at);
   CREATE INDEX peer_messages_reply ON peer_messages(in_reply_to) WHERE in_reply_to IS NOT NULL;
   CREATE INDEX peer_messages_turn ON peer_messages(turn_id) WHERE turn_id IS NOT NULL;
-  ALTER TABLE messages ADD COLUMN source_peer_id text REFERENCES peers(id);
+  ALTER TABLE messages ADD COLUMN source_peer_id text REFERENCES peers(id) ON DELETE SET NULL;
+  ALTER TABLE messages ADD COLUMN source_peer_ref text;
   ALTER TABLE messages ADD COLUMN source_peer_message_id text;
   ALTER TABLE messages ADD COLUMN peer_in_reply_to text;
   `,

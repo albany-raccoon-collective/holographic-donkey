@@ -25,8 +25,11 @@ export interface AgentSend {
  * SHARE`), and the GitHub messages lock their thread, so the order is
  * always thread row, then sender row. A message whose turn ID exists already is a retry: it
  * gets no check, and makes nothing. A `peer` send (#706) is a `to-peer`
- * message: its caller locks the peer row first, finds its retries itself,
- * and passes no turn ID. The `to-peer` messages of a turn count against
+ * message: its caller locks the sending thread row (`FOR KEY SHARE`), then
+ * the peer row (`FOR UPDATE`), and finds its retries itself. A peer message
+ * to a thread (`deliver` in peers.ts) locks the thread row, then the peer
+ * row. So the order is always thread row, then peer row, then sender row
+ * (#724). The `to-peer` messages of a turn count against
  * `messagesPerTurn` with its other messages.
  */
 export async function checkAgentSend(

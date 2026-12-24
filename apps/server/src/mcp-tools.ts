@@ -543,8 +543,9 @@ export function peerTools(s: Services): PeerTool[] {
       handler: (caller, args) =>
         peers.receive(s, caller, args.waitSeconds as number, (messages) => {
           let kept: peers.ReceivedMessage[] = [];
+          // The inbox reads one more than the most, to know `more`.
           const page = fitPage(
-            messages,
+            messages.slice(0, peers.RECEIVE_MAX),
             (items) => {
               kept = items;
               return { messages: items, more: items.length < messages.length };

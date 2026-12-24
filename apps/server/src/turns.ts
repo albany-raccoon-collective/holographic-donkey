@@ -259,7 +259,7 @@ export async function turnViews(
 ): Promise<TurnView[]> {
   const rows = await db.query(
     `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
-       m.source_peer_id, m.peer_in_reply_to,
+       m.source_peer_ref, m.peer_in_reply_to,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
        coalesce(sum(u.output_tokens), 0)::bigint AS output_tokens,
        coalesce(sum(u.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
@@ -268,7 +268,7 @@ export async function turnViews(
      LEFT JOIN usage u ON u.turn_id = t.id
      WHERE ${where}
      GROUP BY t.id, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
-       m.source_peer_id, m.peer_in_reply_to
+       m.source_peer_ref, m.peer_in_reply_to
      ORDER BY t.queued_at, t.id`,
     params,
   );
@@ -341,7 +341,8 @@ export const turnSource = (row: Row): TurnSource => {
     case "peer":
       return {
         kind: "peer",
-        peerId: row.source_peer_id as string,
+        // The ID stays after a delete of the peer row (#724).
+        peerId: row.source_peer_ref as string,
         inReplyTo: (row.peer_in_reply_to as string | null) ?? null,
       };
     case "github":
@@ -406,9 +407,9 @@ const headerSource = (row: Row): HeaderSource | undefined => {
       title: (row.title as string | null) ?? null,
     };
   }
-  if (row.source === "peer" && row.source_peer_id) {
+  if (row.source === "peer" && row.source_peer_ref) {
     return {
-      peerId: row.source_peer_id as string,
+      peerId: row.source_peer_ref as string,
       name: (row.peer_name as string | null) ?? "",
       owner: (row.peer_owner as string | null) ?? "",
       messageId: row.source_peer_message_id as string,
@@ -419,7 +420,7 @@ const headerSource = (row: Row): HeaderSource | undefined => {
 };
 
 /** The columns and joins of `headerSource`, for a message `m`. */
-const HEADER_COLUMNS = `m.source, m.source_thread_id, s.title, m.source_peer_id,
+const HEADER_COLUMNS = `m.source, m.source_thread_id, s.title, m.source_peer_ref,
   m.source_peer_message_id, m.peer_in_reply_to, hp.name AS peer_name,
   hu.username AS peer_owner`;
 const HEADER_JOINS = `LEFT JOIN threads s ON s.id = m.source_thread_id AND m.source = 'agent'
@@ -484,8 +485,8 @@ async function insertTurn(
 ): Promise<boolean> {
   const inserted = await tx.query(
     `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source, source_thread_id, source_turn_id, hop_count,
-       source_peer_id, source_peer_message_id, peer_in_reply_to)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
+       source_peer_id, source_peer_ref, source_peer_message_id, peer_in_reply_to)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
     [
       t.turnId,
       t.threadId,

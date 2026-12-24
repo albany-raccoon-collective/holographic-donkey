@@ -374,6 +374,29 @@ describe("the peer routes", () => {
       mode: "off",
     });
     expect(late.body.error.code).toBe("reauth-required");
+    // A token rotate and a delete need a recent authentication too.
+    const lateToken = await alice.client.req(
+      "POST",
+      `/api/peers/${peer.id}/token`,
+      {},
+    );
+    expect(lateToken.status).toBe(403);
+    expect(lateToken.body.error.code).toBe("reauth-required");
+    const lateDelete = await alice.client.req(
+      "DELETE",
+      `/api/peers/${peer.id}`,
+    );
+    expect(lateDelete.status).toBe(403);
+    expect(lateDelete.body.error.code).toBe("reauth-required");
+    // Nothing changed: the peer is there, and has its first token only.
+    expect(
+      (await alice.client.req("GET", "/api/peers")).body.peers,
+    ).toHaveLength(1);
+    expect(
+      await h.db.query("SELECT 1 FROM peer_tokens WHERE peer_id = $1", [
+        peer.id,
+      ]),
+    ).toHaveLength(1);
 
     expect(await auditRows()).toEqual([
       {
@@ -579,7 +602,7 @@ describe("send_to_peer and the peer modes", () => {
   });
 
   test("reply-only: a linked thread may send first with no inReplyTo, and a thread that is not linked may not", async () => {
-    const { alice, bob, t, u } = await fixture();
+    const { alice, t, u } = await fixture();
     const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });
     const linkedTurn = await personTurn(alice, t);
     const sent = await sendToPeer(alice.id, t, linkedTurn, peer.id);
@@ -609,22 +632,71 @@ describe("send_to_peer and the peer modes", () => {
     expect(
       (await huskTool(alice.id, u, otherTurn, "list_peers", {})).peers,
     ).toEqual([]);
-    // A linked thread that the owner left is not linked any more.
+  });
+
+  test("on a link, only the owner may send first: a turn of the owner and the owner's token may, and another member's turn and token follow the reply-only rules", async () => {
+    const { alice, bob, t } = await fixture();
+    const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });
     await alice.client.req("POST", `/api/threads/${t}/members`, {
       username: "bob",
     });
-    const bobTurn = await personTurn(bob, t);
+    // The owner's turn, and the owner's own token.
+    const aliceTurn = await personTurn(alice, t);
     expect(
-      (await sendToPeer(bob.id, t, bobTurn, peer.id)).error,
+      (await sendToPeer(alice.id, t, aliceTurn, peer.id)).error,
     ).toBeUndefined();
-    await h.db.query(
-      "DELETE FROM thread_members WHERE thread_id = $1 AND user_id = $2",
-      [t, alice.id],
-    );
-    expect((await sendToPeer(bob.id, t, bobTurn, peer.id)).error.code).toBe(
-      "peer-not-allowed",
-    );
+    const aliceToken = await mcpClient((await userToken(alice)).value);
+    expect(
+      (
+        await aliceToken.call("send_to_peer", {
+          peerId: peer.id,
+          threadId: t,
+          text: "From the owner's token",
+          messageId: crypto.randomUUID(),
+        })
+      ).error,
+    ).toBeUndefined();
+
+    // Another member of the linked thread: a turn and a token.
+    const bobTurn = await personTurn(bob, t);
+    const byTurn = await sendToPeer(bob.id, t, bobTurn, peer.id);
+    expect(byTurn.error.code).toBe("peer-not-allowed");
+    expect(byTurn.error.message).toContain("only its owner may send first");
+    expect(
+      (await huskTool(bob.id, t, bobTurn, "list_peers", {})).peers,
+    ).toEqual([]);
+    const bobToken = await mcpClient((await userToken(bob)).value);
+    expect(
+      (
+        await bobToken.call("send_to_peer", {
+          peerId: peer.id,
+          threadId: t,
+          text: "From bob's token",
+          messageId: crypto.randomUUID(),
+        })
+      ).error.code,
+    ).toBe("peer-not-allowed");
     expect((await peerMessageRows()).length).toBe(2);
+
+    // bob may answer a message that the peer sent to the thread.
+    const { call } = await mcpClient(peer.value);
+    const fromPeer = await call("peer_send", {
+      threadId: t,
+      text: "Status?",
+      messageId: crypto.randomUUID(),
+    });
+    expect(
+      (
+        await sendToPeer(bob.id, t, bobTurn, peer.id, {
+          inReplyTo: fromPeer.message.id,
+        })
+      ).error,
+    ).toBeUndefined();
+    expect(
+      (await huskTool(bob.id, t, bobTurn, "list_peers", {})).peers.map(
+        (x: { id: string }) => x.id,
+      ),
+    ).toEqual([peer.id]);
   });
 
   test("reply-only: a send with no inReplyTo, with an inReplyTo to another thread, or to a message over 24 h old fails; a correct reply works, at most 3 times", async () => {
@@ -1140,5 +1212,207 @@ describe("the peer tools", () => {
       expect(logs).not.toContain(secret);
     }
     expect(logs).toContain("peer_receive");
+  });
+});
+
+describe("the fixes of the #724 review", () => {
+  test("peer_receive returns the oldest messages first, at most 20, under the 20,000-character cap, with more", async () => {
+    const { alice, t } = await fixture();
+    const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });
+    // The owner's own token sends from the linked thread, with no limit of
+    // messages for each turn. The clock moves 1 ms between the messages.
+    const caller: McpCaller = { userId: alice.id, scope: "send", tokenId: "t" };
+    const sent: string[] = [];
+    for (let i = 0; i < 27; i++) {
+      h.advance(1);
+      const result = await callTool(
+        mcpTools(h.app.services),
+        caller,
+        "send_to_peer",
+        {
+          peerId: peer.id,
+          threadId: t,
+          // Messages 0 and 1 are large: they cannot be on one page with 18 more.
+          text: i < 2 ? `${i}:${"x".repeat(9_000)}` : `${i}: small`,
+          messageId: crypto.randomUUID(),
+        },
+        () => {},
+      );
+      const content = result.structuredContent as { message: { id: string } };
+      sent.push(content.message.id);
+    }
+    const { call } = await mcpClient(peer.value);
+    const pages: { ids: string[]; more: boolean; size: number }[] = [];
+    for (;;) {
+      const page = await call("peer_receive", { waitSeconds: 0 });
+      const ids = page.messages.map((m: { id: string }) => m.id);
+      pages.push({ ids, more: page.more, size: JSON.stringify(page).length });
+      if (ids.length === 0) break;
+      expect(page.cut).toBeUndefined();
+      expect(await call("peer_ack", { messageIds: ids })).toEqual({
+        acked: [...ids].sort(),
+      });
+    }
+    // Oldest first, with no gap and no repeat, over the pages.
+    expect(pages.flatMap((page) => page.ids)).toEqual(sent);
+    for (const page of pages) expect(page.size).toBeLessThanOrEqual(20_000);
+    // The first page holds the two large messages, and less than 20.
+    const [first, second, third] = pages;
+    expect(first?.ids.slice(0, 2)).toEqual(sent.slice(0, 2));
+    expect(first?.ids.length).toBeLessThan(20);
+    expect(first?.more).toBe(true);
+    // The second page is 20 small messages, and more are queued.
+    expect(second?.ids.length).toBe(20);
+    expect(second?.more).toBe(true);
+    // The rest, with no more.
+    expect(third?.ids.length).toBe(27 - (first?.ids.length ?? 0) - 20);
+    expect(third?.more).toBe(false);
+  });
+
+  test("peer_reply to a message over 24 h old gets peer-not-allowed and makes nothing", async () => {
+    const { alice, t } = await fixture();
+    const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });
+    const { call } = await mcpClient(peer.value);
+    const turnId = await personTurn(alice, t);
+    const sent = await sendToPeer(alice.id, t, turnId, peer.id);
+    h.advance(DAY_MS + 1000);
+    const late = await call("peer_reply", {
+      inReplyTo: sent.message.id,
+      text: "Too late",
+      messageId: crypto.randomUUID(),
+    });
+    expect(late.error.code).toBe("peer-not-allowed");
+    expect(late.error.message).toContain("24 hours");
+    expect((await peerMessageRows()).map((m) => m.direction)).toEqual([
+      "to-peer",
+    ]);
+    expect((await turnsOf(alice, t)).length).toBe(1);
+  });
+
+  test("a delete of the owner's user row deletes the peer, its token, and its queued messages; a peer row delete keeps the source of its turns", async () => {
+    const { alice, u } = await fixture();
+    const carol = await activeUser(h, "carol");
+    await alice.client.req("POST", `/api/threads/${u}/members`, {
+      username: "carol",
+    });
+    const peer = await makePeer(carol, {
+      mode: "open",
+      allowedSenderUserIds: [alice.id],
+      threadIds: [u],
+    });
+    const turnId = await personTurn(alice, u);
+    expect((await sendToPeer(alice.id, u, turnId, peer.id)).message.state).toBe(
+      "queued",
+    );
+    await mcpClient(peer.value);
+
+    await h.db.query("DELETE FROM users WHERE id = $1", [carol.id]);
+    await expect(mcpClient(peer.value)).rejects.toThrow();
+    expect(await h.db.query("SELECT 1 FROM peers")).toEqual([]);
+    expect(await h.db.query("SELECT 1 FROM peer_tokens")).toEqual([]);
+    expect(await peerMessageRows()).toEqual([]);
+
+    // A peer turn's message keeps its source when the peer row goes:
+    // source_peer_id is set to null, and the source keeps the peer's ID.
+    const other = await makePeer(alice, {
+      name: "other",
+      mode: "reply-only",
+      threadIds: [u],
+    });
+    const { call } = await mcpClient(other.value);
+    const made = await call("peer_send", {
+      threadId: u,
+      text: "Hello",
+      messageId: crypto.randomUUID(),
+    });
+    expect(made.error).toBeUndefined();
+    await h.db.query("DELETE FROM peers WHERE id = $1", [other.id]);
+    const [message] = await h.db.query<{ source_peer_id: string | null }>(
+      "SELECT source_peer_id FROM messages WHERE turn_id = $1",
+      [made.turnId],
+    );
+    expect(message?.source_peer_id).toBeNull();
+    const turn = (await turnsOf(alice, u)).find((x) => x.id === made.turnId);
+    expect(turn?.source).toEqual({
+      kind: "peer",
+      peerId: other.id,
+      inReplyTo: null,
+    });
+  });
+
+  test("peer_send has the hop count of the thread's newest to-peer message plus 1, so a loop on a linked thread stops at maxHopCount", async () => {
+    const { alice, t } = await fixture({ agentLimits: { maxHopCount: 4 } });
+    const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });
+    const { call } = await mcpClient(peer.value);
+    let turnId = await personTurn(alice, t);
+    const hops: number[] = [];
+    let stopped: unknown;
+    for (let i = 0; i < 10 && !stopped; i++) {
+      const sent = await sendToPeer(alice.id, t, turnId, peer.id);
+      if (sent.error) {
+        stopped = sent.error.code;
+        break;
+      }
+      hops.push(sent.message.hopCount);
+      const back = await call("peer_send", {
+        threadId: t,
+        text: `Again ${MARK}`,
+        messageId: crypto.randomUUID(),
+      });
+      if (back.error) {
+        stopped = back.error.code;
+        break;
+      }
+      hops.push(back.message.hopCount);
+      turnId = back.turnId;
+    }
+    expect(stopped).toBe("hop-limit");
+    expect(hops).toEqual([1, 2, 3, 4]);
+    expect((await turnsOf(alice, t)).map((x) => x.hopCount)).toEqual([0, 2, 4]);
+    // peer_send over the limit itself is refused, and makes nothing.
+    await h.db.query(
+      "UPDATE peer_messages SET hop_count = 4 WHERE direction = 'to-peer' AND hop_count = 3",
+    );
+    const over = await call("peer_send", {
+      threadId: t,
+      text: "Over",
+      messageId: crypto.randomUUID(),
+    });
+    expect(over.error.code).toBe("hop-limit");
+    expect((await turnsOf(alice, t)).length).toBe(3);
+  });
+
+  // On Postgres (the server-postgres check) the calls run on separate
+  // connections; PGlite has one connection, so it runs them in turn.
+  test("send_to_peer and peer_send to one thread at the same time do not deadlock", async () => {
+    const { alice, t } = await fixture();
+    const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });
+    const { call } = await mcpClient(peer.value);
+    const errors: unknown[] = [];
+    for (let round = 0; round < 8; round++) {
+      const turnId = await personTurn(alice, t);
+      const results = await Promise.all([
+        sendToPeer(alice.id, t, turnId, peer.id),
+        sendToPeer(alice.id, t, turnId, peer.id),
+        call("peer_send", {
+          threadId: t,
+          text: "Busy",
+          messageId: crypto.randomUUID(),
+        }),
+        call("peer_send", {
+          threadId: t,
+          text: "Busy",
+          messageId: crypto.randomUUID(),
+        }),
+      ]);
+      for (const result of results) {
+        if (result.error) errors.push(result.error);
+      }
+    }
+    expect(errors).toEqual([]);
+    const rows = await peerMessageRows();
+    expect(rows.filter((m) => m.direction === "to-peer").length).toBe(16);
+    expect(rows.filter((m) => m.direction === "from-peer").length).toBe(16);
+    expect(h.lines.join("\n")).not.toContain("deadlock");
   });
 });

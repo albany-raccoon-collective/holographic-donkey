@@ -257,10 +257,11 @@ Only the owner sees and changes a peer: a peer of another user gets 404 `not-fou
 - The owner must be a member of each linked thread when it sets `threadIds` (#706). A linked thread counts as linked only while the owner is still a member of it and it is not deleted.
 - The audit log records `peer.created`, `peer.updated` (with the names of the changed fields), `peer.mode-changed` (with the old and the new mode), `peer.token-created`, and `peer.deleted`, with the peer's ID. It never holds a token value.
 - A user is never deleted today. A delete of a user row deletes that user's peers, tokens, and messages (`ON DELETE CASCADE`).
+- A delete of a peer row sets `messages.source_peer_id` to null (`ON DELETE SET NULL`). The turn's source still has the peer's ID, from `messages.source_peer_ref`, for display (#724).
 
 **Modes.** The owner sets who may send to the peer (#675, Q2):
 - `off` (the default): no thread may send. `send_to_peer` gets 403 `peer-not-allowed`, and makes no row. The peer may still `peer_send` to its linked threads.
-- `reply-only`: a linked thread may send, with or without `inReplyTo`. Another thread may send only with `inReplyTo`: a `from-peer` message of this peer to this thread, at most 24 h old, with fewer than 3 replies.
+- `reply-only`: on a linked thread, the owner may send first, with or without `inReplyTo`: a turn whose sender is the owner, or the owner's own MCP token (#724). Other members of a linked thread, and other threads, may send only with `inReplyTo`: a `from-peer` message of this peer to this thread, at most 24 h old, with fewer than 3 replies.
 - `open`: as `reply-only`, and also a turn whose sender (or the token's user) is in `allowedSenderUserIds`.
 - In every mode, an `inReplyTo` that is not a `from-peer` message of this peer to the sending thread gets `peer-not-allowed`.
 - A privileged peer, such as the deploy agent, is never `open` (#675).
@@ -403,7 +404,7 @@ type PeerItem = {
 
 - A husk call sends from its own thread, and `threadId` must be left out or be that thread. An MCP token sends from `threadId`, or else from the thread of `inReplyTo`; with neither, `invalid-request`.
 - The sender must be a member of the sending thread, else `not-found`. A missing or deleted peer gets `not-found`. The modes above give `peer-not-allowed`.
-- `list_peers` shows a peer that is not `off` when the sending thread is linked to it, or when it sent a message to that thread in the last 24 h, or when it is `open` and the sender is in `allowedSenderUserIds`. For an MCP token, the sending threads are the threads that the user is a member of.
+- `list_peers` shows a peer that is not `off` when the sending thread is linked to it and the sender is the owner, or when it sent a message to that thread in the last 24 h, or when it is `open` and the sender is in `allowedSenderUserIds`. For an MCP token, the sending threads are the threads that the user is a member of.
 - `text` has 1 to 10,000 characters, and at most 16,000 as JSON, so that each message fits one `peer_receive` result.
 - `messageId` is a UUID that the client makes. The same `messageId` again from the same sender, thread, and peer returns the first message and makes nothing. Another use of it gets `conflict`.
 - A husk call gets the limits of `send_message`: the hop count is the turn's count plus 1 (`hop-limit` over `AGENT_MAX_HOP_COUNT`), and each `to-peer` message counts against `AGENT_MESSAGES_PER_TURN` with the turn's other messages. A message of an MCP token has hop count 0 and `turnId` null, as a message from a person.
@@ -413,10 +414,10 @@ type PeerItem = {
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `peer_receive` | `{ waitSeconds?: number }` | `{ messages: ReceivedMessage[], more }`: the `to-peer` messages that are queued or delivered and not expired, oldest first, at most 20, as many as fit the result cap. With none, the call waits until one comes, or `waitSeconds` (0 to 25, default 25) pass. The returned messages become `delivered`. A message comes again until the peer acks it. |
+| `peer_receive` | `{ waitSeconds?: number }` | `{ messages: ReceivedMessage[], more }`: the `to-peer` messages that are queued or delivered and not expired, oldest first, at most 20, as many as fit the result cap. `more` is true when more messages wait. With none, the call waits until one comes, or `waitSeconds` (0 to 25, default 25) pass. The returned messages become `delivered`. A message comes again until the peer acks it. |
 | `peer_ack` | `{ messageIds }` | `{ acked: string[] }`: 1 to 100 IDs. The peer's queued and delivered messages among them become `acked`. Other IDs are left out of `acked`. |
 | `peer_reply` | `{ inReplyTo, text, messageId }` | `{ message: PeerMessageView, turnId }`: a `from-peer` message to the thread of the `to-peer` message `inReplyTo`, at most 24 h old (else `peer-not-allowed`). Its hop count is that message's count plus 1. |
-| `peer_send` | `{ threadId, text, messageId }` | `{ message: PeerMessageView, turnId }`: a `from-peer` message to a linked thread of the peer, with hop count 1. A thread that is not linked gets `peer-not-allowed`. |
+| `peer_send` | `{ threadId, text, messageId }` | `{ message: PeerMessageView, turnId }`: a `from-peer` message to a linked thread of the peer. Its hop count is the hop count of the thread's newest `to-peer` message of this peer plus 1, or 1 with none (#724), so `AGENT_MAX_HOP_COUNT` also stops a loop on a link. A thread that is not linked gets `peer-not-allowed`. |
 
 ```ts
 type ReceivedMessage = {

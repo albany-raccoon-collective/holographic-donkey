@@ -73,6 +73,8 @@ export interface AgentLimits {
   huskCallsPerMinute: number;
   /** The `tools/call` messages of one sender's husks in one minute. */
   senderCallsPerMinute: number;
+  /** The `tools/call` messages of one peer token in one minute (#706). */
+  peerCallsPerMinute: number;
 }
 
 export const DEFAULT_AGENT_LIMITS: AgentLimits = {
@@ -82,6 +84,7 @@ export const DEFAULT_AGENT_LIMITS: AgentLimits = {
   maxHopCount: 20,
   huskCallsPerMinute: 60,
   senderCallsPerMinute: 120,
+  peerCallsPerMinute: 60,
 };
 
 function agentLimits(env: Record<string, string | undefined>): AgentLimits {
@@ -108,6 +111,11 @@ function agentLimits(env: Record<string, string | undefined>): AgentLimits {
       env,
       "SENDER_HUSK_CALLS_PER_MINUTE",
       d.senderCallsPerMinute,
+    ),
+    peerCallsPerMinute: positiveInt(
+      env,
+      "PEER_CALLS_PER_MINUTE",
+      d.peerCallsPerMinute,
     ),
   };
 }

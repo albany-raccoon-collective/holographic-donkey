@@ -31,6 +31,7 @@ export const ErrorCodeSchema = z.enum([
   "second-factor-required",
   "reauth-required",
   "forbidden",
+  "peer-not-allowed",
   "repo-not-reachable",
   "not-found",
   "invite-invalid",

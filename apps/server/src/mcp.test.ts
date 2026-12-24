@@ -191,6 +191,7 @@ describe("the MCP protocol", () => {
       [
         "get_thread",
         "list_github_subscriptions",
+        "list_peers",
         "list_portals",
         "list_projects",
         "list_threads",

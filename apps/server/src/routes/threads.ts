@@ -131,6 +131,9 @@ export async function threadView(
     archivedAt: row.archived_at
       ? new Date(row.archived_at as string).toISOString()
       : null,
+    deletedAt: row.deleted_at
+      ? new Date(row.deleted_at as string).toISOString()
+      : null,
     restoreFailed: row.husk_restore_failed_at
       ? {
           message: row.husk_restore_failed_message as string,
@@ -240,10 +243,10 @@ type MessageInput = SendMessageRequest;
  * turn uses the sender's defaults. Fails if the user has no Anthropic
  * credential.
  */
-async function messageChoices(
+export async function messageChoices(
   s: Services,
   userId: string,
-  input: MessageInput,
+  input: Pick<MessageInput, "model" | "effort">,
 ) {
   const model =
     input.model === undefined ? await defaultModel(s.db, userId) : input.model;

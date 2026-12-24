@@ -8,7 +8,7 @@ import {
   type Transport,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
-import { HuskCallRates } from "./agent-limits.ts";
+import { HuskCallRates, PeerCallRates } from "./agent-limits.ts";
 import { AuditLog } from "./audit.ts";
 import { McpTokens } from "./auth/mcp-tokens.ts";
 import { RateLimitedError, RateLimiter } from "./auth/rate-limit.ts";
@@ -44,14 +44,16 @@ import { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { createMcpEndpoint } from "./mcp.ts";
-import { type McpTool, mcpTools } from "./mcp-tools.ts";
+import { type McpTool, mcpTools, peerTools } from "./mcp-tools.ts";
 import { PgModelProxyStore } from "./model-proxy-store.ts";
+import { PeerInbox, resolvePeerToken } from "./peers.ts";
 import { Portals } from "./portals.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
 import { githubSubscriptionRoutes } from "./routes/github-subscriptions.ts";
 import { meRoutes } from "./routes/me.ts";
+import { peerRoutes } from "./routes/peers.ts";
 import { projectRoutes } from "./routes/projects.ts";
 import { secretRoutes } from "./routes/secrets.ts";
 import {
@@ -160,6 +162,9 @@ export interface App {
   internal: { fetch(req: Request): Promise<Response> };
   close(): void;
 }
+
+/** The idle limit of a `/mcp` request, over the longest `peer_receive` wait. */
+export const MCP_IDLE_SECONDS = 60;
 
 export function createApp(deps: AppDeps): App {
   const now = deps.now ?? (() => new Date());
@@ -285,6 +290,7 @@ export function createApp(deps: AppDeps): App {
     templates,
     huskServices,
     portals,
+    peerInbox: new PeerInbox(),
   };
   sessions.onRevoke = (ids) => events.closeSessions(ids, 4401);
   hub.handlers = {
@@ -333,6 +339,12 @@ export function createApp(deps: AppDeps): App {
     webOrigin: config.webOrigin,
     mcpTokens: services.mcpTokens,
     tools: (deps.mcpTools ?? mcpTools)(services),
+    peerTools: peerTools(services),
+    resolvePeer: (value) => resolvePeerToken(db, value, now()),
+    peerRates: new PeerCallRates(
+      () => config.agentLimits,
+      () => now().getTime(),
+    ),
     log,
   });
   // Husk calls (#370): the same handler and tools as /mcp.
@@ -357,6 +369,7 @@ export function createApp(deps: AppDeps): App {
     ...secretRoutes(services),
     ...threadRoutes(services),
     ...githubSubscriptionRoutes(services),
+    ...peerRoutes(services),
     ...portals.routes(),
   );
 
@@ -574,6 +587,9 @@ export function createApp(deps: AppDeps): App {
       let response: Response | undefined;
       if (url.pathname === "/mcp") {
         route = "/mcp";
+        // `peer_receive` holds a request for up to 25 s (#706), longer than
+        // Bun's 10 s idle limit.
+        server?.timeout?.(req, MCP_IDLE_SECONDS);
         try {
           let served: Response;
           ({ response: served, tool } = await mcp.serve(req));

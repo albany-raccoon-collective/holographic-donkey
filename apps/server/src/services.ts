@@ -14,6 +14,7 @@ import type { HostHub } from "./hub.ts";
 import type { HuskServices } from "./husk-services.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
+import type { PeerInbox } from "./peers.ts";
 import type { Portals } from "./portals.ts";
 import type { Secrets } from "./secrets.ts";
 import type { Templates } from "./templates.ts";
@@ -47,5 +48,7 @@ export interface Services {
   githubPoller: GithubPoller;
   /** Thread subscriptions to GitHub events, and their messages (#579). */
   githubSubscriptions: GithubSubscriptions;
+  /** The waits of `peer_receive` (#706). */
+  peerInbox: PeerInbox;
   now: () => Date;
 }

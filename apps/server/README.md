@@ -87,6 +87,12 @@ The server keeps the answer of each `husk.mcp` in memory, by host ID and `reques
 A frame that the host agent sends again after a reconnect gets the first answer, and does not run or count again.
 Each host has at most 10,000 kept answers; at the limit, its oldest ended answer goes first.
 `agent-limits.ts` has the husk call limits (#371): the start and send limits run in the transaction that inserts the message, under the sender's row lock, and the call rates count in memory.
+`peers.ts` has HD peers (#706): Claude Code sessions outside HD, with a peer token (`hd_peer_`), and their messages.
+A peer token on `/mcp` is a peer caller: `mcp.ts` gives it only `peerTools` of `mcp-tools.ts`, and never gives the peer tools to a user.
+The thread tools `list_peers` and `send_to_peer` are in `mcpTools`, and check the peer's mode, the linked threads, and the husk call limits.
+A peer message becomes a turn of the peer's owner, with the source `peer` and a header line (`harnessText` in `turns.ts`).
+`peer_receive` waits in memory (`PeerInbox`) for a new message of its peer, so it works only with one server process.
+`routes/peers.ts` has the owner's routes.
 
 To add the endpoint to Claude Code, follow [Use from Claude Code](#use-from-claude-code).
 
@@ -313,6 +319,7 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `AGENT_MAX_HOP_COUNT` | The highest hop count of a message from a husk call (#371). Default 20. |
 | `HUSK_CALLS_PER_MINUTE` | The `tools/call` messages of one husk in any 60 seconds (#371). Default 60. |
 | `SENDER_HUSK_CALLS_PER_MINUTE` | The `tools/call` messages of the husks of one sender in any 60 seconds (#371). Default 120. |
+| `PEER_CALLS_PER_MINUTE` | The `tools/call` messages of one peer token on `/mcp` in any 60 seconds (#706). A call over it gets `rate-limited`. Default 60. |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY_FILE` | The GitHub App. Set its callback URL to `<WEB_ORIGIN>/api/github/callback`. |
 
 ## gh tokens for turns

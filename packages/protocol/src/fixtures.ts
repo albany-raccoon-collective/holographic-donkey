@@ -1,4 +1,6 @@
 import type { AgentEvent } from "./agent-events.ts";
+import type { TurnSource } from "./browser-api.ts";
+import type { PeerMessageView, PeerView } from "./browser-api-peers.ts";
 import type { ServicesReport } from "./host-protocol.ts";
 
 // Claude Code 2.1.337 stream-json events from the spike #3 results comment
@@ -491,3 +493,71 @@ export const servicesReportExamples = {
   /** The repo declares no services. */
   none: { configError: null, services: [] },
 } satisfies Record<string, ServicesReport>;
+
+// HD peers (#675, #705): the deploy agent on chocolate, as in the design. The
+// server, web UI, and hd-peer tracks use them as test data. No example has a
+// token value: only the token creation response has one.
+
+const PEER_AT = "2026-12-23T10:00:00.000Z";
+
+export const peerExamples = {
+  /** The deploy agent: `reply-only`, linked to the orchestrator thread, with a token. */
+  deployAgent: {
+    id: "peer-1",
+    name: "chocolate-deploy",
+    description:
+      "The deploy agent on chocolate. It updates HD and manages husks.",
+    mode: "reply-only",
+    allowedSenderUserIds: ["user-cece"],
+    threadIds: ["thread-orchestrator"],
+    createdAt: PEER_AT,
+    token: {
+      expiresAt: "2027-01-22T10:00:00.000Z",
+      lastUsedAt: "2026-12-23T10:05:00.000Z",
+      expired: false,
+    },
+  } satisfies PeerView,
+  /** A new peer: `off`, with no linked thread and no token yet. */
+  newPeer: {
+    id: "peer-2",
+    name: "laptop_session",
+    description: "",
+    mode: "off",
+    allowedSenderUserIds: ["user-cece"],
+    threadIds: [],
+    createdAt: PEER_AT,
+    token: null,
+  } satisfies PeerView,
+  /** The deploy agent writes to a thread first: a turn with hop count 1. */
+  fromPeer: {
+    id: "pmsg-1",
+    peerId: "peer-1",
+    direction: "from-peer",
+    threadId: "thread-smoke",
+    turnId: "turn-from-peer",
+    inReplyTo: null,
+    hopCount: 1,
+    state: "acked",
+    createdAt: "2026-12-23T10:05:00.000Z",
+    expiresAt: "2026-12-24T10:05:00.000Z",
+  } satisfies PeerMessageView,
+  /** The thread replies with `send_to_peer`: hop count 2, not yet delivered. */
+  toPeer: {
+    id: "pmsg-2",
+    peerId: "peer-1",
+    direction: "to-peer",
+    threadId: "thread-smoke",
+    turnId: "turn-reply",
+    inReplyTo: "pmsg-1",
+    hopCount: 2,
+    state: "queued",
+    createdAt: "2026-12-23T10:06:00.000Z",
+    expiresAt: "2026-12-24T10:06:00.000Z",
+  } satisfies PeerMessageView,
+  /** The source of the turn that `fromPeer` made. */
+  fromPeerSource: {
+    kind: "peer",
+    peerId: "peer-1",
+    inReplyTo: null,
+  } satisfies TurnSource,
+};

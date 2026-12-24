@@ -65,6 +65,8 @@ export type TerminalData = {
   threadId: string;
   userId: string;
   sessionId: string;
+  /** True if the user is a member of the thread at the open (#718). */
+  member: boolean;
   ip: string;
   size: Size;
   terminal?: Terminal;
@@ -166,10 +168,11 @@ export class Terminal {
   }
 
   start(): void {
-    const { threadId, userId, sessionId } = this.ws.data;
+    const { threadId, userId, sessionId, member } = this.ws.data;
     this.unsubscribe = this.deps.events.subscribe(threadId, {
       userId,
       sessionId,
+      member,
       close: (code, reason) => this.close(code, reason),
     });
     this.recordedOpen = this.recordOpen().catch((error) =>

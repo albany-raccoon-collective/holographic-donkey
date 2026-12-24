@@ -2,15 +2,19 @@ import {
   type AdminAutoUpdateResponse,
   type AdminHostListResponse,
   type AdminInviteListResponse,
+  type AdminThreadVisibilityResponse,
   type AdminUserListResponse,
   type AutoUpdateInfo,
   type Capacity,
   type CreateInviteResponse,
   EmptyRequestSchema,
+  SetAdminThreadVisibilityRequestSchema,
   SetMaxConcurrentTurnsRequestSchema,
   type SetMaxConcurrentTurnsResponse,
+  type ThreadVisibility,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
+import { one } from "../db.ts";
 import { autoUpdateInfo } from "../host-auto-update.ts";
 import {
   type AuthedCtx,
@@ -173,6 +177,55 @@ export function adminRoutes(s: Services): Route[] {
             };
           }),
         } satisfies AdminHostListResponse);
+      },
+    },
+    {
+      ...admin,
+      method: "GET",
+      pattern: "/api/admin/thread-visibility",
+      handler: async () => {
+        const row = await one(
+          s.db,
+          "SELECT default_thread_visibility FROM install_settings",
+        );
+        return json({
+          defaultVisibility: (row?.default_thread_visibility ??
+            "private") as ThreadVisibility,
+        } satisfies AdminThreadVisibilityResponse);
+      },
+    },
+    {
+      // The visibility of the threads made after this (#718). Existing
+      // threads keep theirs.
+      ...admin,
+      method: "PUT",
+      pattern: "/api/admin/thread-visibility",
+      handler: async (ctx) => {
+        const { defaultVisibility } = await body(
+          ctx,
+          SetAdminThreadVisibilityRequestSchema,
+        );
+        const before = await s.db.transaction(async (tx) => {
+          const row = await one(
+            tx,
+            "SELECT default_thread_visibility FROM install_settings FOR UPDATE",
+          );
+          await tx.query(
+            `INSERT INTO install_settings (id, default_thread_visibility) VALUES (true, $1)
+             ON CONFLICT (id) DO UPDATE SET default_thread_visibility = $1`,
+            [defaultVisibility],
+          );
+          return (row?.default_thread_visibility ?? "private") as string;
+        });
+        await s.audit.record({
+          action: "settings.thread-visibility-changed",
+          actorUserId: actor(ctx),
+          ip: ctx.ip,
+          details: { from: before, to: defaultVisibility },
+        });
+        return json({
+          defaultVisibility,
+        } satisfies AdminThreadVisibilityResponse);
       },
     },
     {

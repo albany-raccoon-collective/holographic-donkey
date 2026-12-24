@@ -599,6 +599,7 @@ describe("undelete", () => {
     const seen: { type: string; thread?: { deletedAt: string | null } }[] = [];
     const unsubscribe = h.app.services.events.subscribe(threadId, {
       userId: bob.id,
+      member: true,
       sessionId: "test-session",
       send: (message) => seen.push(message as (typeof seen)[number]),
       close: () => {},

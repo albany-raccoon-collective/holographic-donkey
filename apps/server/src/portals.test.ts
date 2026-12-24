@@ -471,6 +471,44 @@ test("a code works one time, for 60 seconds, for its host and its session only, 
   expect(out.headers.get("location")).toStartWith(`${WEB_ORIGIN}/?next=`);
 });
 
+test("thread visibility (#718): a private thread is 404, public-read is 403, and public-read-write opens the portal until the thread is not public-read-write", async () => {
+  const { alice, newThread, seen } = await setup();
+  const eve = await activeUser(h, "eve");
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const visibility = (value: string) =>
+    alice.client.req("PATCH", `/api/threads/${threadId}/visibility`, {
+      visibility: value,
+    });
+  expect((await authorize(eve, host)).status).toBe(404);
+  expect((await visibility("public-read")).status).toBe(200);
+  expect((await authorize(eve, host)).status).toBe(403);
+  expect(
+    (await eve.client.req("GET", `/api/threads/${threadId}/portals`)).status,
+  ).toBe(200);
+  expect((await visibility("public-read-write")).status).toBe(200);
+  const cookie = await login(eve, host);
+  expect((await portal("/", { host, cookie })).status).toBe(200);
+  // The portal session checks the visibility on each request.
+  expect((await visibility("public-read")).status).toBe(200);
+  const before = seen.length;
+  expect((await portal("/", { host, cookie })).status).toBe(302);
+  expect(seen.length).toBe(before);
+  expect((await visibility("public-read-write")).status).toBe(200);
+  expect((await portal("/", { host, cookie })).status).toBe(200);
+  expect((await visibility("private")).status).toBe(200);
+  expect((await portal("/", { host, cookie })).status).toBe(302);
+  // A code that authorize gave while the thread was public-read-write does
+  // not work after the change.
+  expect((await visibility("public-read-write")).status).toBe(200);
+  const next = (await authorize(eve, host)).next as URL;
+  expect((await visibility("private")).status).toBe(200);
+  const late = await portal(`${next.pathname}${next.search}`, { host });
+  expect(late.headers["set-cookie"]).toBeUndefined();
+});
+
 test("a user who is not a member gets 404, and a removed member or ended session loses the portal on the next request", async () => {
   const { alice, newThread, seen } = await setup();
   const bob = await activeUser(h, "bob");

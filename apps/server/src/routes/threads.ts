@@ -9,8 +9,10 @@ import {
   type SendMessageRequest,
   SendMessageRequestSchema,
   SendNowRequestSchema,
+  SetThreadVisibilityRequestSchema,
   type Thread,
   ThreadTitleSchema,
+  type ThreadVisibility,
   UNDELETE_THREAD_STATUS,
   UndeleteThreadRequestSchema,
 } from "@holographic-donkey/protocol";
@@ -38,7 +40,12 @@ import type { Services } from "../services.ts";
 
 export { memberThread } from "../thread-access.ts";
 
-import { memberThread, threadDeleted } from "../thread-access.ts";
+import {
+  newThreadVisibility,
+  threadDeleted,
+  usableThread,
+  visibilityOf,
+} from "../thread-access.ts";
 import { type MessageFrom, turnViews } from "../turns.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
 import { ownedProject } from "./projects.ts";
@@ -46,16 +53,22 @@ import { ownedProject } from "./projects.ts";
 /**
  * The API's `Thread` shape. `stopsAt` and `deletesAt` say when the sweeper
  * acts if nobody uses the husk before then; they are null while it runs.
+ * `member` is for the user `viewerId` (#718). A view for all the subscribers
+ * of a thread has `viewerId` null: `ThreadEvents.publish` then sets `member`
+ * for each subscriber.
  */
 export async function threadView(
   db: Db,
   threadId: string,
   settings: LifecycleSettings,
+  viewerId: string | null,
 ): Promise<Thread | undefined> {
-  // A subthread shows the husk and the restore block of its owner (#613).
+  // A subthread shows the husk, the restore block, and the visibility of
+  // its owner (#613, #718).
   const row = await one(
     db,
-    `SELECT t.*, p.repo, o.restore_failed_at AS husk_restore_failed_at,
+    `SELECT t.*, p.repo, o.visibility AS owner_visibility,
+       o.restore_failed_at AS husk_restore_failed_at,
        o.restore_failed_message AS husk_restore_failed_message
      FROM threads t JOIN projects p ON p.id = t.project_id
      JOIN threads o ON o.id = ${huskOwnerOf("t")}
@@ -126,9 +139,8 @@ export async function threadView(
     deletedAt: row.deleted_at
       ? new Date(row.deleted_at as string).toISOString()
       : null,
-    // A placeholder until #744 adds the column and the rules (#743).
-    visibility: "private",
-    member: true,
+    visibility: row.owner_visibility as ThreadVisibility,
+    member: members.some((member) => member.id === viewerId),
     restoreFailed: row.husk_restore_failed_at
       ? {
           message: row.husk_restore_failed_message as string,
@@ -160,11 +172,27 @@ export async function storedEvents(
   return rows.map((row) => ({ seq: Number(row.seq), event: row.event }));
 }
 
-/** The `Thread` view, or 404. */
-async function foundView(s: Services, threadId: string) {
-  const thread = await threadView(s.db, threadId, s.config.lifecycle);
+/** The `Thread` view for the user `viewerId`, or 404. */
+async function foundView(s: Services, threadId: string, viewerId: string) {
+  const thread = await threadView(s.db, threadId, s.config.lifecycle, viewerId);
   if (!thread) throw notFound();
   return thread;
+}
+
+/** Which threads `listThreads` lists (#717, #718). */
+export interface ListThreadsFilter {
+  /** Only the deleted threads of which the user was a member at the delete. */
+  deleted?: boolean;
+  /** Only the public threads that the user is not a member of. */
+  public?: boolean;
+}
+
+/** The error of `deleted` and `public` together (#718). */
+export function deletedAndPublic(): HttpError {
+  return new HttpError(
+    "invalid-request",
+    "deleted and public cannot both be true: a deleted thread is never in the public list.",
+  );
 }
 
 /**
@@ -172,51 +200,74 @@ async function foundView(s: Services, threadId: string) {
  * `GET /api/threads` and the MCP tool `list_threads`. "Your turn" is true if
  * no turn is queued or running and the newest turn ended after the user last
  * opened the thread page. With `deleted`, only the deleted threads of which
- * the user was a member at the delete; else no deleted thread (#717).
+ * the user was a member at the delete; else no deleted thread (#717). With
+ * `public`, only the public threads that are not deleted and that the user
+ * is not a member of, with `yourTurn` false (#718). `deleted` and `public`
+ * together give 400 `invalid-request`.
  */
 export async function listThreads(
   s: Services,
   userId: string,
-  deleted = false,
+  filter: ListThreadsFilter = {},
 ) {
-  const rows = await s.db.query<{ id: string; your_turn: boolean }>(
-    `SELECT t.id, coalesce(
-       NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
-                   AND q.status IN ('queued', 'running'))
-       AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
-           > coalesce(m.last_seen_at, '-infinity'),
-       false) AS your_turn
-     FROM threads t JOIN thread_members m ON m.thread_id = t.id
-     WHERE m.user_id = $1 AND (t.deleted_at IS NOT NULL) = $2
-     ORDER BY t.created_at DESC, t.id`,
-    [userId, deleted],
-  );
+  const deleted = filter.deleted ?? false;
+  if (deleted && filter.public) throw deletedAndPublic();
+  const rows = filter.public
+    ? await s.db.query<{ id: string; your_turn: boolean }>(
+        `SELECT t.id, false AS your_turn FROM threads t
+         WHERE t.deleted_at IS NULL AND ${visibilityOf("t")} <> 'private'
+           AND NOT EXISTS (SELECT 1 FROM thread_members m
+                           WHERE m.thread_id = t.id AND m.user_id = $1)
+         ORDER BY t.created_at DESC, t.id`,
+        [userId],
+      )
+    : await s.db.query<{ id: string; your_turn: boolean }>(
+        `SELECT t.id, coalesce(
+           NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
+                       AND q.status IN ('queued', 'running'))
+           AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
+               > coalesce(m.last_seen_at, '-infinity'),
+           false) AS your_turn
+         FROM threads t JOIN thread_members m ON m.thread_id = t.id
+         WHERE m.user_id = $1 AND (t.deleted_at IS NOT NULL) = $2
+         ORDER BY t.created_at DESC, t.id`,
+        [userId, deleted],
+      );
   const threads = [];
   for (const row of rows) {
-    threads.push({ ...(await foundView(s, row.id)), yourTurn: row.your_turn });
+    threads.push({
+      ...(await foundView(s, row.id, userId)),
+      yourTurn: row.your_turn,
+    });
   }
   return threads;
 }
 
-/** A member's thread: `GET /api/threads/:id` and the MCP tool `get_thread`. */
+/**
+ * A thread that the user can read (#718): `GET /api/threads/:id` and the MCP
+ * tool `get_thread`.
+ */
 export async function getThread(s: Services, userId: string, threadId: string) {
-  const thread = await memberThread(s.db, userId, threadId, "read");
-  return foundView(s, thread.id as string);
+  const { row } = await usableThread(s.db, userId, threadId, "read");
+  return foundView(s, row.id as string, userId);
 }
 
-/** A member's turns, oldest first: `GET /api/threads/:id/turns` and `get_thread`. */
+/**
+ * The turns of a thread that the user can read, oldest first: `GET
+ * /api/threads/:id/turns` and `get_thread`.
+ */
 export async function threadTurns(
   s: Services,
   userId: string,
   threadId: string,
 ) {
-  const thread = await memberThread(s.db, userId, threadId, "read");
-  return turnViews(s.db, "t.thread_id = $1", [thread.id]);
+  const { row } = await usableThread(s.db, userId, threadId, "read");
+  return turnViews(s.db, "t.thread_id = $1", [row.id]);
 }
 
 /**
- * A member's stored events after `afterSeq`, oldest first:
- * `GET /api/threads/:id/events` and the MCP tool `read_events`.
+ * The stored events after `afterSeq` of a thread that the user can read,
+ * oldest first: `GET /api/threads/:id/events` and the MCP tool `read_events`.
  */
 export async function readEvents(
   s: Services,
@@ -225,7 +276,7 @@ export async function readEvents(
   afterSeq: number,
   limit: number,
 ) {
-  const thread = await memberThread(s.db, userId, threadId, "read");
+  const { row: thread } = await usableThread(s.db, userId, threadId, "read");
   const events = await storedEvents(s.db, thread.id as string, afterSeq, limit);
   return { events, nextAfterSeq: events.at(-1)?.seq ?? afterSeq };
 }
@@ -285,8 +336,8 @@ export async function createThread(
     );
     if (!locked || locked.deleted_at) throw notFound();
     await tx.query(
-      `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $5)`,
+      `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, visibility)
+       VALUES ($1, $2, $3, $4, $5, $5, ${newThreadVisibility("NULL::text")})`,
       [id, project.id, userId, input.title ?? "New thread", s.now()],
     );
     await tx.query(
@@ -294,7 +345,7 @@ export async function createThread(
       [id, userId],
     );
   });
-  return foundView(s, id);
+  return foundView(s, id, userId);
 }
 
 /**
@@ -321,7 +372,7 @@ export async function startThread(
     effort,
     from && { threadId: from.threadId, turnId: from.turnId },
   );
-  return { thread: await foundView(s, threadId), turn, created };
+  return { thread: await foundView(s, threadId, userId), turn, created };
 }
 
 /**
@@ -364,13 +415,14 @@ export async function startSubthread(
     { threadId: from.threadId, turnId: from.turnId },
     parent.owner_id as string,
   );
-  return { thread: await foundView(s, threadId), turn, created };
+  return { thread: await foundView(s, threadId, userId), turn, created };
 }
 
 /**
- * A member's message: `POST /api/threads/:id/messages` and the MCP tool
- * `send_message`. `created` is false for the same turn ID again. `from` is
- * the thread and turn of a husk call (#370), the message's source.
+ * A message of a member, or of any user to a `public-read-write` thread, who
+ * then becomes a member (#718): `POST /api/threads/:id/messages` and the MCP
+ * tool `send_message`. `created` is false for the same turn ID again. `from`
+ * is the thread and turn of a husk call (#370), the message's source.
  */
 export async function sendMessage(
   s: Services,
@@ -379,8 +431,10 @@ export async function sendMessage(
   input: MessageInput,
   from?: MessageFrom,
 ) {
-  const thread = await memberThread(s.db, userId, threadId);
+  const { row: thread } = await usableThread(s.db, userId, threadId);
   const { model, effort } = await messageChoices(s, userId, input);
+  // A sender who joins is in the thread view that `turns.send` publishes
+  // for the new turn.
   return s.turns.send(
     thread.id as string,
     userId,
@@ -393,8 +447,8 @@ export async function sendMessage(
 }
 
 /**
- * A member cancels a turn: `POST /api/threads/:id/turns/:turnId/cancel` and
- * the MCP tool `cancel_turn`.
+ * A user who can write the thread cancels a turn: `POST
+ * /api/threads/:id/turns/:turnId/cancel` and the MCP tool `cancel_turn`.
  */
 export async function cancelTurn(
   s: Services,
@@ -402,15 +456,26 @@ export async function cancelTurn(
   threadId: string,
   turnId: string,
 ) {
-  const thread = await memberThread(s.db, userId, threadId);
+  const { row: thread } = await usableThread(s.db, userId, threadId);
   return s.turns.cancel(thread.id as string, turnId);
 }
 
-/** Sends the thread's new view to its open pages, and returns the view. */
-async function publishThread(s: Services, threadId: string) {
-  const thread = await threadView(s.db, threadId, s.config.lifecycle);
-  if (thread) s.events.publish(threadId, { type: "thread", thread });
-  return thread;
+/**
+ * Sends the thread's new view to its open pages, with `member` for each
+ * subscriber, and returns the view for the user `viewerId`.
+ */
+async function publishThread(
+  s: Services,
+  threadId: string,
+  viewerId: string | null = null,
+) {
+  const thread = await threadView(s.db, threadId, s.config.lifecycle, null);
+  if (!thread) return undefined;
+  s.events.publish(threadId, { type: "thread", thread });
+  return {
+    ...thread,
+    member: thread.members.some((member) => member.id === viewerId),
+  };
 }
 
 /**
@@ -425,7 +490,7 @@ export async function archiveThread(
   userId: string,
   threadId: string,
 ) {
-  const id = (await memberThread(s.db, userId, threadId)).id as string;
+  const id = (await usableThread(s.db, userId, threadId)).row.id as string;
   const changed = await s.db.transaction(async (tx) => {
     const locked = await one(
       tx,
@@ -456,7 +521,7 @@ export async function archiveThread(
   }
   // An archive of a subthread only hides it: the husk is its owner's (#613).
   // The pause of the owner's husk waits until all its threads are idle.
-  const view = await publishThread(s, id);
+  const view = await publishThread(s, id, userId);
   if (view?.kind === "subthread") return { thread: view, changed };
   // The pause runs in the background: a slow host does not hold the reply.
   void s.turns.husks
@@ -480,7 +545,7 @@ export async function deleteHusk(
   userId: string,
   threadId: string,
 ): Promise<boolean> {
-  const thread = await memberThread(s.db, userId, threadId);
+  const { row: thread } = await usableThread(s.db, userId, threadId);
   if (thread.creator_user_id !== userId) {
     throw new HttpError("forbidden", "Only the thread's creator can do this.");
   }
@@ -520,7 +585,7 @@ export async function retryRestore(
   userId: string,
   threadId: string,
 ): Promise<void> {
-  const thread = await memberThread(s.db, userId, threadId);
+  const { row: thread } = await usableThread(s.db, userId, threadId);
   const user = await one(s.db, "SELECT username FROM users WHERE id = $1", [
     userId,
   ]);
@@ -550,7 +615,7 @@ export async function undeleteThread(
   username: string,
   threadId: string,
 ): Promise<void> {
-  const thread = await memberThread(s.db, userId, threadId, "read");
+  const { row: thread } = await usableThread(s.db, userId, threadId, "read");
   if (thread.creator_user_id !== userId) {
     throw new HttpError("forbidden", "Only the thread's creator can do this.");
   }
@@ -571,9 +636,75 @@ export async function undeleteThread(
   if (outcome === "done") await publishThread(s, id);
 }
 
+/**
+ * The creator changes a thread's visibility (#718): `PATCH
+ * /api/threads/:id/visibility` and the MCP tool `set_thread_visibility`. A
+ * user who cannot read the thread gets 404, a user who is not the creator
+ * 403 `forbidden` (or the 403 of a read-only thread first), a deleted
+ * thread 409 `thread-deleted`, and a subthread 409 `conflict`: it takes its
+ * owner's visibility. The change applies to the owner's subthreads. Records
+ * `thread.visibility-changed` with `details`, also with no change. Then
+ * closes the sockets of non-members that the new visibility does not allow.
+ */
+export async function setThreadVisibility(
+  s: Services,
+  userId: string,
+  threadId: string,
+  visibility: ThreadVisibility,
+  audit: { ip?: string; details?: Record<string, string> },
+) {
+  const { row: thread } = await usableThread(s.db, userId, threadId);
+  if (thread.creator_user_id !== userId) {
+    throw new HttpError("forbidden", "Only the thread's creator can do this.");
+  }
+  if (thread.husk_thread_id) {
+    throw new HttpError(
+      "conflict",
+      "A subthread takes the visibility of the thread that owns its husk. Change it on that thread.",
+    );
+  }
+  const id = thread.id as string;
+  const { previous, subthreads } = await s.db.transaction(async (tx) => {
+    // A message takes the row lock of its thread, so a sender who joins a
+    // public-read-write thread sees this change at its commit. The owner
+    // first, then its subthreads, in ID order.
+    const locked = await one(
+      tx,
+      "SELECT deleted_at, visibility FROM threads WHERE id = $1 FOR UPDATE",
+      [id],
+    );
+    if (!locked) throw notFound();
+    if (locked.deleted_at) throw threadDeleted();
+    const subthreads = (
+      await tx.query<{ id: string }>(
+        "SELECT id FROM threads WHERE husk_thread_id = $1 ORDER BY id FOR UPDATE",
+        [id],
+      )
+    ).map((row) => row.id);
+    await tx.query(
+      "UPDATE threads SET visibility = $2 WHERE id = $1 OR husk_thread_id = $1",
+      [id, visibility],
+    );
+    return { previous: locked.visibility as ThreadVisibility, subthreads };
+  });
+  await s.audit.record({
+    action: "thread.visibility-changed",
+    actorUserId: userId,
+    ip: audit.ip,
+    details: { ...audit.details, threadId: id, from: previous, to: visibility },
+  });
+  for (const subthreadId of subthreads) {
+    s.events.closeNonMembers(subthreadId, visibility);
+    await publishThread(s, subthreadId);
+  }
+  s.events.closeNonMembers(id, visibility);
+  return publishThread(s, id, userId);
+}
+
 export function threadRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
-  const changed = (threadId: string) => publishThread(s, threadId);
+  const changed = (threadId: string, viewerId: string) =>
+    publishThread(s, threadId, viewerId);
   const creatorOnly = (thread: Row, userId: string) => {
     if (thread.creator_user_id !== userId) {
       throw new HttpError(
@@ -595,11 +726,11 @@ export function threadRoutes(s: Services): Route[] {
         if (!query.success) {
           throw new HttpError(
             "invalid-request",
-            "deleted must be true or false.",
+            "deleted and public must each be true or false.",
           );
         }
         return json({
-          threads: await listThreads(s, user(ctx).id, query.data.deleted),
+          threads: await listThreads(s, user(ctx).id, query.data),
         });
       },
     },
@@ -630,17 +761,35 @@ export function threadRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         const input = await body(ctx, RenameThreadRequestSchema);
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
+        const thread = (
+          await usableThread(s.db, user(ctx).id, ctx.params.id as string)
+        ).row;
         creatorOnly(thread, user(ctx).id);
         await s.db.query(
           "UPDATE threads SET title = $2, updated_at = $3 WHERE id = $1",
           [thread.id, input.title, s.now()],
         );
-        return json({ thread: await changed(thread.id as string) });
+        return json({
+          thread: await changed(thread.id as string, user(ctx).id),
+        });
+      },
+    },
+    {
+      method: "PATCH",
+      pattern: "/api/threads/:id/visibility",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        const input = await body(ctx, SetThreadVisibilityRequestSchema);
+        return json({
+          thread: await setThreadVisibility(
+            s,
+            user(ctx).id,
+            ctx.params.id as string,
+            input.visibility,
+            { ip: ctx.ip },
+          ),
+        });
       },
     },
     {
@@ -648,11 +797,9 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id",
       access: ["active"],
       handler: async (ctx) => {
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
+        const thread = (
+          await usableThread(s.db, user(ctx).id, ctx.params.id as string)
+        ).row;
         creatorOnly(thread, user(ctx).id);
         const commit = () =>
           s.db.transaction(async (tx) => {
@@ -728,16 +875,16 @@ export function threadRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         await body(ctx, z.object({}));
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
+        const thread = (
+          await usableThread(s.db, user(ctx).id, ctx.params.id as string)
+        ).row;
         await s.db.query(
           "UPDATE threads SET archived_at = NULL WHERE id = $1",
           [thread.id],
         );
-        return json({ thread: await changed(thread.id as string) });
+        return json({
+          thread: await changed(thread.id as string, user(ctx).id),
+        });
       },
     },
     {
@@ -750,12 +897,9 @@ export function threadRoutes(s: Services): Route[] {
         await body(ctx, z.object({}));
         const me = user(ctx);
         // Only this user's own mark, so a deleted thread takes it too (#717).
-        const thread = await memberThread(
-          s.db,
-          me.id,
-          ctx.params.id as string,
-          "read",
-        );
+        const thread = (
+          await usableThread(s.db, me.id, ctx.params.id as string, "read")
+        ).row;
         await s.db.query(
           "UPDATE thread_members SET last_seen_at = $3 WHERE thread_id = $1 AND user_id = $2",
           [thread.id, me.id, s.now()],
@@ -770,7 +914,9 @@ export function threadRoutes(s: Services): Route[] {
       handler: async (ctx) => {
         const { username } = await body(ctx, AddMemberRequestSchema);
         const me = user(ctx);
-        const thread = await memberThread(s.db, me.id, ctx.params.id as string);
+        const thread = (
+          await usableThread(s.db, me.id, ctx.params.id as string)
+        ).row;
         creatorOnly(thread, me.id);
         const added = await one<{ id: string }>(
           s.db,
@@ -800,7 +946,10 @@ export function threadRoutes(s: Services): Route[] {
           ip: ctx.ip,
           details: { threadId: thread.id as string },
         });
-        return json({ thread: await changed(thread.id as string) }, 201);
+        return json(
+          { thread: await changed(thread.id as string, user(ctx).id) },
+          201,
+        );
       },
     },
     {
@@ -809,7 +958,9 @@ export function threadRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         const me = user(ctx);
-        const thread = await memberThread(s.db, me.id, ctx.params.id as string);
+        const thread = (
+          await usableThread(s.db, me.id, ctx.params.id as string)
+        ).row;
         const target = ctx.params.userId as string;
         if (target !== me.id) creatorOnly(thread, me.id);
         if (target === thread.creator_user_id) {
@@ -840,7 +991,7 @@ export function threadRoutes(s: Services): Route[] {
           details: { threadId: thread.id as string },
         });
         s.events.closeMember(thread.id as string, target, 4403);
-        await changed(thread.id as string);
+        await changed(thread.id as string, user(ctx).id);
         return noContent();
       },
     },
@@ -890,11 +1041,9 @@ export function threadRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         const input = await body(ctx, SendNowRequestSchema);
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
+        const thread = (
+          await usableThread(s.db, user(ctx).id, ctx.params.id as string)
+        ).row;
         const turn = await s.turns.sendNow(
           thread.id as string,
           ctx.params.turnId as string,
@@ -910,7 +1059,9 @@ export function threadRoutes(s: Services): Route[] {
       handler: async (ctx) => {
         await body(ctx, z.object({}));
         const me = user(ctx);
-        const thread = await memberThread(s.db, me.id, ctx.params.id as string);
+        const thread = (
+          await usableThread(s.db, me.id, ctx.params.id as string)
+        ).row;
         const outcome = await s.turns.startFresh(
           thread.id as string,
           me.username,
@@ -953,12 +1104,14 @@ export function threadRoutes(s: Services): Route[] {
           .safeParse(Object.fromEntries(ctx.url.searchParams));
         if (!query.success) {
           // A non-member gets 404 first, as for a missing thread.
-          await memberThread(
-            s.db,
-            user(ctx).id,
-            ctx.params.id as string,
-            "read",
-          );
+          (
+            await usableThread(
+              s.db,
+              user(ctx).id,
+              ctx.params.id as string,
+              "read",
+            )
+          ).row;
           throw new HttpError(
             "invalid-request",
             "afterSeq or limit is not valid.",
@@ -982,12 +1135,14 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/services",
       access: ["active"],
       handler: async (ctx) => {
-        const thread = await memberThread(
-          s.db,
-          user(ctx).id,
-          ctx.params.id as string,
-          "read",
-        );
+        const thread = (
+          await usableThread(
+            s.db,
+            user(ctx).id,
+            ctx.params.id as string,
+            "read",
+          )
+        ).row;
         return json({
           services: await s.huskServices.forThread(thread.id as string),
         });

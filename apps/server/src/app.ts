@@ -56,16 +56,12 @@ import { meRoutes } from "./routes/me.ts";
 import { peerRoutes } from "./routes/peers.ts";
 import { projectRoutes } from "./routes/projects.ts";
 import { secretRoutes } from "./routes/secrets.ts";
-import {
-  memberThread,
-  storedEvents,
-  threadRoutes,
-  threadView,
-} from "./routes/threads.ts";
+import { storedEvents, threadRoutes, threadView } from "./routes/threads.ts";
 import { Secrets } from "./secrets.ts";
 import type { Services } from "./services.ts";
 import { Templates } from "./templates.ts";
 import { parseSize, type TerminalData, Terminals } from "./terminals.ts";
+import { usableThread } from "./thread-access.ts";
 import { Turns } from "./turns.ts";
 
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -100,6 +96,8 @@ type ThreadStreamData = {
   threadId: string;
   userId: string;
   sessionId: string;
+  /** True if the user is a member of the thread at the open (#718). */
+  member: boolean;
   afterSeq: number;
   unsubscribe?: () => void;
 };
@@ -308,7 +306,7 @@ export function createApp(deps: AppDeps): App {
     disconnected: () => {},
   };
   turns.onThreadChanged = (threadId) => {
-    void threadView(db, threadId, config.lifecycle)
+    void threadView(db, threadId, config.lifecycle, null)
       .then((thread) => {
         if (thread) events.publish(threadId, { type: "thread", thread });
       })
@@ -529,15 +527,18 @@ export function createApp(deps: AppDeps): App {
     if (auth?.session.stage !== "active") {
       return new HttpError("unauthenticated", "Log in first.").toResponse();
     }
+    let member: boolean;
     try {
       // The page of a deleted thread still shows its history; its terminal
-      // is a write, so it gets thread-deleted (#717).
-      await memberThread(
+      // is a write, so it gets thread-deleted (#717). A public thread opens
+      // its stream to each user, and its terminal only when it is
+      // public-read-write (#718).
+      ({ member } = await usableThread(
         db,
         auth.user.id,
         threadId,
         kind === "thread" ? "read" : "write",
-      );
+      ));
     } catch (error) {
       if (error instanceof HttpError) return error.toResponse();
       throw error;
@@ -546,6 +547,7 @@ export function createApp(deps: AppDeps): App {
       threadId,
       userId: auth.user.id,
       sessionId: auth.session.id,
+      member,
     };
     let data: StreamData;
     if (kind === "terminal") {
@@ -679,6 +681,7 @@ export function createApp(deps: AppDeps): App {
         data.unsubscribe = events.subscribe(threadId, {
           userId: data.userId,
           sessionId: data.sessionId,
+          member: data.member,
           send: (message) => {
             if (replaying) buffered.push(message);
             else forward(message);
@@ -688,8 +691,9 @@ export function createApp(deps: AppDeps): App {
         try {
           // An open thread page is an interaction; the sweeper renews it. The
           // subscribe comes before the first await, so a sweep during this
-          // touch sees the stream, and a close during it unsubscribes.
-          await turns.husks.touch(threadId);
+          // touch sees the stream, and a close during it unsubscribes. A
+          // non-member only reads, so the page is no interaction (#718).
+          if (data.member) await turns.husks.touch(threadId);
           for (;;) {
             const page = await storedEvents(db, threadId, seq, 1000);
             for (const item of page) {
@@ -733,6 +737,7 @@ export function createApp(deps: AppDeps): App {
           return;
         }
         ws.data.unsubscribe?.();
+        if (!ws.data.member) return;
         void turns.husks
           .touch(ws.data.threadId)
           .catch((error) => log.error("husk touch failed", { error }));

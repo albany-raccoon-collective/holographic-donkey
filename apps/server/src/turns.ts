@@ -57,7 +57,12 @@ import {
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import type { Templates } from "./templates.ts";
-import { threadDeleted } from "./thread-access.ts";
+import {
+  joinThread,
+  newThreadVisibility,
+  threadDeleted,
+  usableThread,
+} from "./thread-access.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
 // run one at a time. Running a turn checks the sender's cap, puts the
@@ -624,6 +629,9 @@ export class Turns {
       );
       if (!locked) throw notFound();
       if (locked.deleted_at) throw threadDeleted();
+      // The access check again under the lock (#718): a visibility change
+      // takes the same row lock, so this sees its commit.
+      await usableThread(tx, senderUserId, threadId);
       // The limits of a husk call (#371), after the thread lock.
       const hopCount =
         from &&
@@ -645,6 +653,10 @@ export class Turns {
         hopCount,
       });
       if (inserted) {
+        // A sender to a public-read-write thread becomes a member with the
+        // turn (#718), so billing, the cap, "your turn", and notices stay
+        // member rules. `queued` then publishes the thread with the member.
+        await joinThread(tx, senderUserId, threadId);
         // A new message unarchives the thread.
         await tx.query(
           "UPDATE threads SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL",
@@ -841,9 +853,10 @@ export class Turns {
           ));
         // depth: the parent's depth plus 1, or 0 (#371). No cap.
         await tx.query(
-          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth, husk_thread_id)
+          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth, husk_thread_id, visibility)
            VALUES ($1, $2, $3, $4, $5, $5, $6, $7,
-             coalesce((SELECT p.depth + 1 FROM threads p WHERE p.id = $6), 0), $8)`,
+             coalesce((SELECT p.depth + 1 FROM threads p WHERE p.id = $6), 0), $8,
+             ${newThreadVisibility("$8::text")})`,
           [
             threadId,
             projectId,

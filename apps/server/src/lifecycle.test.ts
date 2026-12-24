@@ -257,6 +257,7 @@ test("an idle husk pauses on its timers, an open stream keeps it running, and a 
     if (text.includes("WHERE h.id = $1 AND h.host_id IS NOT NULL")) {
       unsubscribe = h.app.services.events.subscribe(threadId, {
         userId: alice.id,
+        member: true,
         sessionId: alice.client.session as string,
         send: () => {},
         close: () => {},

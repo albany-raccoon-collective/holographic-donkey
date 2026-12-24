@@ -22,6 +22,8 @@
 // restore <repo> <home> <worktrees>
 //   Reads a line with the clone's Basic auth value (or an empty line), then
 //   a backup file, from stdin, and restores the backup.
+//   If the repo does not have the head or a worktree head, it fetches every
+//   branch of origin, then the missing commit by its SHA.
 //
 // On an error, prints {"error": "..."} and exits with code 1.
 //
@@ -700,6 +702,15 @@ async function restore(repo, home, worktreesDir) {
         .ok;
     for (const commit of [head, ...worktrees.map((w) => w.head)]) {
       if (!exists(commit)) fetchOrigin();
+      // A commit that was pushed is not in the bundle. After a squash merge
+      // deletes its branch, no branch has it, but the remote can still
+      // serve it by its SHA, as GitHub does for a pull request head.
+      if (!exists(commit)) {
+        git(repo, ["fetch", "--quiet", "origin", commit], {
+          allowFail: true,
+          env: fetchEnv,
+        });
+      }
       if (!exists(commit))
         throw new Error(`commit ${commit} is not in the repo`);
     }

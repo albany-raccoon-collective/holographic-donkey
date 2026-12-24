@@ -391,6 +391,7 @@ describe("writes to a deleted thread", () => {
       ["POST", `${t}/turns/${turnId}/cancel`, {}],
       ["POST", `${t}/turns/${turnId}/send-now`, { runningTurnId: null }],
       ["POST", `${t}/start-fresh`, {}],
+      ["POST", `${t}/retry-restore`, {}],
       ["PATCH", t, { title: "New title" }],
       ["DELETE", t],
       ["POST", `${t}/archive`, {}],
@@ -432,6 +433,7 @@ describe("writes to a deleted thread", () => {
       ["cancel_turn", { threadId, turnId }],
       ["archive_thread", { threadId }],
       ["delete_husk", { threadId }],
+      ["retry_restore", { threadId }],
       [
         "subscribe_github",
         { threadId, kinds: ["ci.completed"], filter: { type: "repo" } },

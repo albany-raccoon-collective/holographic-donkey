@@ -1070,3 +1070,37 @@ test("Delete husk of a subthread gives husk-is-shared, and of the owner turn-act
   });
   expect((await threadOf(alice, sub)).husk.state).toBe("deleted");
 });
+
+test("Retry restore on a subthread clears the block of the husk's owner, and posts the notice there (#739)", async () => {
+  const { alice, bob, s, host, tool } = await fixture();
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  const sub = started.thread.id as string;
+  await finish(host, caller.huskId, caller.turnId);
+  await finish(host, caller.huskId, started.turn.id as string);
+  await h.db.query(
+    "UPDATE threads SET restore_failed_at = now(), restore_failed_message = 'broken' WHERE id = $1",
+    [s],
+  );
+  expect((await threadOf(alice, s)).restoreFailed).not.toBeNull();
+  const reply = await bob.client.req(
+    "POST",
+    `/api/threads/${sub}/retry-restore`,
+    {},
+  );
+  expect(reply.status).toBe(204);
+  const owner = await threadOf(alice, s);
+  expect(owner.restoreFailed).toBeNull();
+  expect(owner.notices.map((n: { message: string }) => n.message)).toEqual([
+    "bob retried the restore.",
+  ]);
+  const again = await bob.client.req(
+    "POST",
+    `/api/threads/${sub}/retry-restore`,
+    {},
+  );
+  expect(again.body.error.code).toBe("not-blocked");
+});

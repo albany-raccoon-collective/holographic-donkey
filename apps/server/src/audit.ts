@@ -16,6 +16,7 @@ export type AuditAction =
   | "mcp.turn-cancelled"
   | "mcp.thread-archived"
   | "mcp.husk-deleted"
+  | "mcp.restore-retried"
   | "mcp.github-subscribed"
   | "mcp.github-unsubscribed"
   | "mcp.peer-message-sent"

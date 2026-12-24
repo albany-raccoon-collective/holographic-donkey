@@ -7,6 +7,7 @@ import type {
   JobError,
 } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
+import { callTool, mcpTools } from "./mcp-tools.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -1107,7 +1108,10 @@ async function blockedThread(
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "failed",
   );
-  return { alice, fake, threadId, first };
+  const fixRestore = () => {
+    restoreBroken = false;
+  };
+  return { alice, fake, threadId, first, fixRestore };
 }
 
 test("a failed restore spawns one more time with a new husk, then blocks the thread, and the next turn fails with no spawn", async () => {
@@ -1250,6 +1254,203 @@ test("Start fresh keeps the block and returns 502 when the backup delete fails",
   );
   expect(retry.status).toBe(204);
   expect(fake.agent.backups.has(first)).toBe(false);
+});
+
+const retryRestore = (user: ActiveUser, threadId: string, options = {}) =>
+  user.client.req(
+    "POST",
+    `/api/threads/${threadId}/retry-restore`,
+    {},
+    options,
+  );
+
+test("Retry restore by any member clears the block, keeps the backup and the session, and the next turn restores the backup (#739)", async () => {
+  const { alice, fake, threadId, first, fixRestore } = await blockedThread();
+  const bob = await activeUser(h, "bob");
+  const carol = await activeUser(h, "carol");
+  await alice.client.req("POST", `/api/threads/${threadId}/members`, {
+    username: "bob",
+  });
+  const [before] = await h.db.query(
+    "SELECT claude_session_id FROM threads WHERE id = $1",
+    [threadId],
+  );
+  expect(before?.claude_session_id).toBe("session-abc");
+
+  // Not a member: 404, as on other thread routes. No CSRF token: 403.
+  expect((await retryRestore(carol, threadId)).status).toBe(404);
+  expect(
+    (await retryRestore(bob, threadId, { csrf: null })).body.error.code,
+  ).toBe("csrf-invalid");
+  expect((await threadOf(alice, threadId)).restoreFailed).not.toBeNull();
+
+  h.advance(1_000);
+  const deletes = fake.jobs.filter((job) => job.kind === "delete").length;
+  expect((await retryRestore(bob, threadId)).status).toBe(204);
+  // No delete job: the backup stays, and so does the session.
+  expect(fake.jobs.filter((job) => job.kind === "delete")).toHaveLength(
+    deletes,
+  );
+  expect(fake.agent.backups.has(first)).toBe(true);
+  const thread = await threadOf(alice, threadId);
+  expect(thread.restoreFailed).toBeNull();
+  expect(thread.notices).toEqual([
+    {
+      message: "bob retried the restore.",
+      kind: null,
+      at: new Date(h.clock.t).toISOString(),
+    },
+  ]);
+  const [row] = await h.db.query(
+    "SELECT claude_session_id, restore_retried_at FROM threads WHERE id = $1",
+    [threadId],
+  );
+  expect(row).toEqual({
+    claude_session_id: "session-abc",
+    restore_retried_at: null,
+  });
+
+  const second = await retryRestore(alice, threadId);
+  expect(second.status).toBe(409);
+  expect(second.body.error.code).toBe("not-blocked");
+
+  // The cause is fixed: the next turn restores the backup and resumes.
+  fixRestore();
+  const spawns = fake.jobs.filter((job) => job.kind === "spawn").length;
+  const starts = fake.resumed.length;
+  await send(alice, threadId);
+  // The turn.start comes on the host socket after the turn shows running.
+  await until(() => fake.resumed.length === starts + 1);
+  const spawned = fake.jobs.filter((job) => job.kind === "spawn");
+  expect(spawned).toHaveLength(spawns + 1);
+  expect(spawned.at(-1)).toMatchObject({ restoreFrom: first });
+  expect(fake.resumed.at(-1)).toBe("session-abc");
+  const restored = await threadOf(alice, threadId);
+  expect(restored.restoreFailed).toBeNull();
+  expect(restored.husk.restored).toBe(true);
+});
+
+test("Retry restore when the restore fails again blocks the thread again (#739)", async () => {
+  const { alice, fake, threadId, first } = await blockedThread();
+  const spawns = fake.jobs.filter((job) => job.kind === "spawn").length;
+  expect((await retryRestore(alice, threadId)).status).toBe(204);
+  h.advance(1_000);
+  await send(alice, threadId);
+  await until(async () => {
+    const turns = await turnsOf(alice, threadId);
+    return turns.length === 3 && turns[2].status === "failed";
+  });
+  // The restore and its one retry, both from the kept backup.
+  const spawned = fake.jobs.filter((job) => job.kind === "spawn").slice(spawns);
+  expect(spawned).toHaveLength(2);
+  for (const spawn of spawned) {
+    expect(spawn).toMatchObject({ restoreFrom: first });
+  }
+  expect((await lastTurn(alice, threadId)).reason).toBe(
+    restoreFailedReason(STORED_ERROR),
+  );
+  expect((await threadOf(alice, threadId)).restoreFailed).toEqual({
+    message: STORED_ERROR,
+    at: new Date(h.clock.t).toISOString(),
+  });
+  expect(fake.agent.backups.has(first)).toBe(true);
+
+  // The thread is blocked again: a retry works again.
+  expect((await retryRestore(alice, threadId)).status).toBe(204);
+});
+
+test("a Retry restore and a Start fresh, or two retries, at the same time give one result (#739)", async () => {
+  const { alice, fake, threadId, first } = await blockedThread();
+  const notices = async () =>
+    (await threadOf(alice, threadId)).notices.map(
+      (n: { message: string }) => n.message,
+    );
+
+  const [a, b] = await Promise.all([
+    retryRestore(alice, threadId),
+    retryRestore(alice, threadId),
+  ]);
+  expect([a.status, b.status].sort()).toEqual([204, 409]);
+  expect([a, b].find((r) => r.status === 409)?.body.error.code).toBe(
+    "not-blocked",
+  );
+  expect(await notices()).toEqual(["alice retried the restore."]);
+
+  // Block it again. Start fresh holds the lock while the host deletes the
+  // backup; a retry in that time waits for it, then finds no block.
+  await h.db.query(
+    "UPDATE threads SET restore_failed_at = $2, restore_failed_message = 'x' WHERE id = $1",
+    [threadId, new Date(h.clock.t)],
+  );
+  // The fake's jobs then wait for completeJobs().
+  const agent = fake.agent as unknown as {
+    options: { autoComplete?: boolean };
+    running: Map<string, unknown>;
+  };
+  agent.options.autoComplete = false;
+  const fresh = alice.client.req(
+    "POST",
+    `/api/threads/${threadId}/start-fresh`,
+    {},
+  );
+  await until(() => agent.running.size > 0);
+  let retried = false;
+  const retry = retryRestore(alice, threadId).then((reply) => {
+    retried = true;
+    return reply;
+  });
+  // Time for the retry to run, if no lock held it.
+  for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 5));
+  expect(retried).toBe(false);
+  agent.options.autoComplete = true;
+  fake.agent.completeJobs();
+  expect((await fresh).status).toBe(204);
+  const loser = await retry;
+  expect(loser.status).toBe(409);
+  expect(loser.body.error.code).toBe("not-blocked");
+  expect((await threadOf(alice, threadId)).restoreFailed).toBeNull();
+  expect(fake.agent.backups.has(first)).toBe(false);
+  expect(await notices()).toEqual([
+    "alice retried the restore.",
+    expect.stringContaining("alice chose Start fresh"),
+  ]);
+});
+
+test("the retry_restore tool has the rules of the route, and writes an audit row (#739)", async () => {
+  const { alice, threadId } = await blockedThread();
+  const carol = await activeUser(h, "carol");
+  const tool = (userId: string, args: unknown) =>
+    callTool(
+      mcpTools(h.app.services),
+      { userId, scope: "send", tokenId: "test-token-id" },
+      "retry_restore",
+      args,
+      () => {},
+    );
+  expect((await tool(carol.id, { threadId })).structuredContent).toMatchObject({
+    error: { code: "not-found" },
+  });
+  const done = await tool(alice.id, { threadId });
+  expect(done.isError).toBeFalsy();
+  expect(done.structuredContent).toMatchObject({
+    thread: { id: threadId, restoreFailed: null },
+  });
+  expect((await tool(alice.id, { threadId })).structuredContent).toMatchObject({
+    error: { code: "not-blocked" },
+  });
+  const audit = await h.db.query(
+    "SELECT action, details FROM audit_log WHERE action = 'mcp.restore-retried'",
+  );
+  expect(audit).toEqual([
+    {
+      action: "mcp.restore-retried",
+      details: { tokenId: "test-token-id", threadId },
+    },
+  ]);
+  const notices = (await threadOf(alice, threadId)).notices;
+  expect(notices.map((n: { message: string }) => n.message)).toEqual([
+    "alice retried the restore.",
+  ]);
 });
 
 /**

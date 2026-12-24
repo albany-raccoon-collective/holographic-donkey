@@ -5,6 +5,7 @@ import {
   type HuskViewState,
   ListThreadsQuerySchema,
   RenameThreadRequestSchema,
+  RetryRestoreRequestSchema,
   type SendMessageRequest,
   SendMessageRequestSchema,
   SendNowRequestSchema,
@@ -497,6 +498,35 @@ export async function deleteHusk(
 }
 
 /**
+ * Any member retries a failed restore (#739): `POST
+ * /api/threads/:id/retry-restore` and the MCP tool `retry_restore`. The
+ * callers and errors of Start fresh: a non-member gets 404, a deleted thread
+ * 409 `thread-deleted`, and a thread with no failed restore 409
+ * `not-blocked`. It keeps the backup and the Claude Code session.
+ */
+export async function retryRestore(
+  s: Services,
+  userId: string,
+  threadId: string,
+): Promise<void> {
+  const thread = await memberThread(s.db, userId, threadId);
+  const user = await one(s.db, "SELECT username FROM users WHERE id = $1", [
+    userId,
+  ]);
+  const outcome = await s.turns.retryRestore(
+    thread.id as string,
+    user?.username as string,
+  );
+  if (outcome === "deleted") throw threadDeleted();
+  if (outcome === "not-blocked") {
+    throw new HttpError(
+      "not-blocked",
+      "This thread has no failed restore to retry.",
+    );
+  }
+}
+
+/**
  * The creator undeletes a deleted thread (#717): `POST
  * /api/threads/:id/undelete`. A non-member gets 404, and a member who is not
  * the creator gets 403. The thread comes back with no husk; its next message
@@ -886,6 +916,16 @@ export function threadRoutes(s: Services): Route[] {
             "The host did not delete the saved work. Nothing changed. Try again later.",
           );
         }
+        return noContent();
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/api/threads/:id/retry-restore",
+      access: ["active"],
+      handler: async (ctx) => {
+        await body(ctx, RetryRestoreRequestSchema);
+        await retryRestore(s, user(ctx).id, ctx.params.id as string);
         return noContent();
       },
     },

@@ -121,7 +121,7 @@ type Thread = {
 
 **Husk lifecycle.** A running husk pauses when its thread had no agent work for 5 minutes and no interaction for 20 minutes. A message, an open thread stream, the terminal, and a portal are interactions. An open stream keeps a running husk running, but does not wake a paused one; a message wakes it. A husk stops after 1 hour without use, and is deleted after 7 days without use. A husk can also be deleted earlier, when it is archived (#667). A husk is archived when the thread that owns it and all its subthreads that are not deleted are archived. Then the husk is deleted 1 hour after its last use and the last archive, if that is earlier than the 7-day deadline. This applies only when a stop wrote a backup of the husk after its last use. The server keeps a backup on the host and gives it to the thread's next husk. A husk with a queued or running turn is never paused, stopped, or deleted. To make room for a new husk, the server can stop or delete another user's idle husk, but not one with an interaction in the last 20 minutes. When a host has too little disk for a new husk, the server deletes an idle husk there, and does not only stop it (#668). A stop frees no disk. It deletes an archived husk first, then the husk with the oldest use. It skips a stopped husk with no backup after its last use. The server settings change these times.
 
-**Failed restore.** A new husk restores the saved work of the thread's earlier husk. If the restore fails, the server tries one more time with a new husk, only on the host that has the saved work; the turn waits for room there if needed. If that fails too, `restoreFailed` is set and the turn fails. While it is set, each new turn fails at once with the same reason and starts no husk. Start fresh clears it.
+**Failed restore.** A new husk restores the saved work of the thread's earlier husk. If the restore fails, the server tries one more time with a new husk, only on the host that has the saved work; the turn waits for room there if needed. If that fails too, `restoreFailed` is set and the turn fails. While it is set, each new turn fails at once with the same reason and starts no husk. Start fresh clears it, and deletes the saved work. Retry restore (#739) clears it and keeps the saved work and the Claude Code session: the next turn restores the saved work again, with the same one more try, and a failure blocks the thread again.
 
 **Turns that fail before the husk starts (#670).**
 The agent never sees the text of a turn that fails with no husk, such as with "The husk did not start".
@@ -303,6 +303,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `cancel_turn` | `send` | `{ threadId, turnId }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/turns/:turnId/cancel` |
 | `archive_thread` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/archive`, also 409 `turn-active` (#545) |
 | `delete_husk` | `send` | `{ threadId }` | `{ deleted: boolean }`, with the rules of `POST /api/threads/:id/delete-husk`: `forbidden`, `turn-active`, `husk-is-shared`, and `husk-job-failed` as there. `deleted` is false when the thread had no husk to delete (#671) |
+| `retry_restore` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/retry-restore`: `not-blocked` as there (#739) |
 | `list_github_subscriptions` | `read` | `{ threadId }` | `{ subscriptions: GithubSubscription[] }`, the same as `GET /api/threads/:id/github-subscriptions` |
 | `subscribe_github` | `send` | `{ threadId, kinds, filter?, includeOutsideAuthors?, expiresInDays? }` | `{ subscription: GithubSubscription }`, with the rules of `POST /api/threads/:id/github-subscriptions` |
 | `unsubscribe_github` | `send` | `{ threadId, subscriptionId }` | `{ subscription: GithubSubscription }`, with the rules of `DELETE /api/threads/:id/github-subscriptions/:subscriptionId` |
@@ -346,6 +347,7 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - The audit log records one row for each call that changes something: `mcp.thread-started`, `mcp.message-sent`, and `mcp.turn-cancelled`, with `{ tokenId, threadId, turnId }`. It never holds the message text. A retry with the same `turnId` writes no row. A repeat `cancel_turn` on a turn that still runs sends the stop again but writes no row. The read tools write no rows.
 - `archive_thread` writes `mcp.thread-archived` with `{ tokenId, threadId }`. A thread that was archived already gets no row.
 - `delete_husk` writes `mcp.husk-deleted` with `{ tokenId, threadId }`. A call with `deleted: false` gets no row.
+- `retry_restore` writes `mcp.restore-retried` with `{ tokenId, threadId }`. A refused call gets no row.
 - `subscribe_github` writes `mcp.github-subscribed` and `unsubscribe_github` writes `mcp.github-unsubscribed`, with `{ tokenId, threadId, subscriptionId }`.
 - The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 - A husk call (see "Husk calls" below) writes the same rows, with `{ huskId, sourceThreadId, sourceTurnId }` in place of `tokenId`: the calling husk, its thread, and its running turn.
@@ -477,6 +479,7 @@ It makes no husk, and the scheduler reserves no host room for it.
 - The saved work of the husk is kept with the owner.
   A spawn that does not restore it clears the Claude Code session of every thread in the husk.
   Start fresh on the owner or on a subthread clears the owner's block and the session of every thread in the husk.
+  Retry restore on the owner or on a subthread clears the owner's block and keeps the sessions (#739).
 
 **Husk call limits** (#371, #367 D3 Q2).
 Each limit is a server setting ([README](README.md#settings)).
@@ -614,8 +617,8 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 - A user who is not a member gets 404 `not-found`, as for a missing thread.
 - An admin gets no extra access.
 - `POST /api/threads/:id/seen` works on a deleted thread too, because it changes only the caller's own mark.
-- Every other route that changes the thread gets 409 `thread-deleted` for a member: messages, cancel, send-now, start-fresh, rename, delete, archive, unarchive, members, delete-husk, portals, portal login, GitHub subscribe and unsubscribe, and the terminal.
-- The MCP tools `send_message`, `cancel_turn`, `archive_thread`, `delete_husk`, `subscribe_github`, and `unsubscribe_github` get `thread-deleted` too.
+- Every other route that changes the thread gets 409 `thread-deleted` for a member: messages, cancel, send-now, start-fresh, retry-restore, rename, delete, archive, unarchive, members, delete-husk, portals, portal login, GitHub subscribe and unsubscribe, and the terminal.
+- The MCP tools `send_message`, `cancel_turn`, `archive_thread`, `delete_husk`, `retry_restore`, `subscribe_github`, and `unsubscribe_github` get `thread-deleted` too.
 - A write that waits for the thread's row lock while a delete commits also gets 409 `thread-deleted`.
 - `GET /api/threads` and `list_threads` list deleted threads only with `deleted=true` (`deleted: true` for the tool), never by default.
 - With `deleted=true`, the list has only deleted threads, archived or not, and no thread that is not deleted (#720).
@@ -640,6 +643,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `POST /api/threads/:id/turns/:turnId/cancel` | `{}` | 202 `{ turn }` | 409 `turn-ended`. A queued turn is cancelled at once; a running turn ends when the runner confirms. |
 | `POST /api/threads/:id/turns/:turnId/send-now` | `{ runningTurnId }` | 202 `{ turn }` | Any member (#474). For a queued turn: the turn starts next, before the other queued turns of the thread. `runningTurnId` is the running turn that the browser shows, or null. The server cancels the running turn, as cancel does, only if its ID is `runningTurnId`; otherwise it cancels nothing. It does not make a wait on `cap`, `room`, or `template` shorter. The turn keeps its model and effort. A turn that already runs is returned with no change. 409 `sender-at-cap` if the turn's sender has the maximum number of running turns, not counting the turn to cancel; then nothing changes. 409 `turn-ended`. |
 | `POST /api/threads/:id/start-fresh` | `{}` | 204 | Any member. 409 `not-blocked` if `restoreFailed` is null. Deletes the saved work of the thread's earlier husks on their hosts, then clears `restoreFailed` and the Claude Code session, and adds a notice. 502 `backup-delete-failed` if a host does not confirm a delete; the thread then stays blocked. |
+| `POST /api/threads/:id/retry-restore` | `{}` | 204 | Any member (#739). 409 `not-blocked` if `restoreFailed` is null. Clears `restoreFailed` and adds a notice ("<user> retried the restore."). Keeps the saved work and the Claude Code session. The next turn spawns a husk that restores the saved work again; if that fails, the thread is blocked again. It runs under the lock of Start fresh, so a retry and a Start fresh at the same time give one 204 and one 409 `not-blocked`. A subthread clears the block of its husk's owner. |
 | `GET /api/threads/:id/events?afterSeq=0&limit=500` | | `{ events: { seq, event: AgentEvent }[], nextAfterSeq }` | Stored agent events, oldest first. `limit` is at most 1000. |
 | `GET /api/threads/:id/services` | | `{ services: ServicesView \| null }` | The latest services report of the thread's newest husk. `null` means no report yet. See [Husk services](#husk-services). |
 

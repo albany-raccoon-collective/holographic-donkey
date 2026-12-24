@@ -984,8 +984,9 @@ function DeleteThreadDialog({
 }
 
 /**
- * A failed restore blocks the thread (#132). Start fresh deletes the saved
- * work of the last husk, after a confirm dialog.
+ * A failed restore blocks the thread (#132). Retry restore (#740) clears the
+ * block and keeps the saved work, so it asks for no confirmation. Start fresh
+ * deletes the saved work of the last husk, after a confirm dialog.
  */
 function RestoreFailedBanner({
   threadId,
@@ -998,6 +999,15 @@ function RestoreFailedBanner({
 }) {
   const [confirming, setConfirming] = useState(false);
   const action = useAction();
+  const retry = useAction();
+  const retryRestore = () =>
+    retry.run(async () => {
+      await api.post(
+        `/api/threads/${encodeURIComponent(threadId)}/retry-restore`,
+        {},
+      );
+      await onStartedFresh();
+    }, retryErrorText);
   const startFresh = () =>
     action.run(async () => {
       await api.post(
@@ -1016,19 +1026,32 @@ function RestoreFailedBanner({
         <p className="restore-error">{message}</p>
         <div className="row">
           <span className="grow muted small">
-            A thread member can start fresh without the saved work.
+            A thread member can choose: Retry restore tries the saved work
+            again; Start fresh deletes it.
           </span>
+          <button
+            type="button"
+            disabled={retry.busy}
+            onClick={() => {
+              action.setError(null);
+              retryRestore();
+            }}
+          >
+            Retry restore
+          </button>
           <button
             type="button"
             className="danger"
             onClick={() => {
               action.setError(null);
+              retry.setError(null);
               setConfirming(true);
             }}
           >
             Start fresh
           </button>
         </div>
+        <ErrorText error={retry.error} />
         {!confirming && <ErrorText error={action.error} />}
       </div>
       {confirming && (
@@ -1073,6 +1096,17 @@ function RestoreFailedBanner({
       )}
     </>
   );
+}
+
+/**
+ * The server's text for Retry restore (#739): `not-blocked` says that there
+ * is nothing to retry, which the shared text of Start fresh does not say.
+ */
+function retryErrorText(error: unknown): string {
+  return error instanceof ApiError &&
+    (error.code === "not-blocked" || error.code === "thread-deleted")
+    ? error.message
+    : errorText(error);
 }
 
 async function cancel(threadId: string, turnId: string) {

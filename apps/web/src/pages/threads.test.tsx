@@ -2261,6 +2261,91 @@ describe("failed restore", () => {
     button(page, "Start fresh");
   });
 
+  const retry = "POST /api/threads/thread-1/retry-restore";
+
+  test("Retry restore is next to Start fresh, with help text", async () => {
+    const { page } = await openThread(blocked);
+    const banner = page.querySelector(".husk-callout.failed");
+    if (!banner) throw new Error("no banner");
+    button(banner, "Retry restore");
+    button(banner, "Start fresh");
+    expect(banner.textContent).toContain(
+      "Retry restore tries the saved work again; Start fresh deletes it.",
+    );
+    const plain = await openThread();
+    expect(plain.page.textContent).not.toContain("Retry restore");
+  });
+
+  test("Retry restore calls the API with no dialog, then loads the thread", async () => {
+    const { page } = await openThread(blocked);
+    const notice = "alice retried the restore.";
+    net.answer(retry, { status: 204 });
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: {
+        thread: thread({
+          notices: [
+            { message: notice, kind: null, at: "2026-12-11T00:00:00Z" },
+          ],
+        }),
+      },
+    });
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      if (String(input).endsWith("/retry-restore")) await gate;
+      return net.fetch(input, init);
+    }) as typeof fetch;
+    await step(() => button(page, "Retry restore").click());
+    expect(dialog(page)).toBeNull();
+    await step(() => button(page, "Retry restore").click());
+    release();
+    await settle();
+    expect(net.sent(retry)).toHaveLength(1);
+    expect(net.sent(startFresh)).toHaveLength(0);
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(1);
+    expect(page.querySelector(".husk-callout.failed")).toBeNull();
+    expect(page.querySelector(".thread-notice")?.textContent).toContain(notice);
+  });
+
+  test("Retry restore shows the server's not-blocked text", async () => {
+    const { page } = await openThread(blocked);
+    net.answer(retry, {
+      status: 409,
+      body: {
+        error: {
+          code: "not-blocked",
+          message: hostile("no failed restore to retry"),
+        },
+      },
+    });
+    await step(() => button(page, "Retry restore").click());
+    await settle();
+    const banner = page.querySelector(".husk-callout.failed");
+    expect(banner?.textContent).toContain(
+      hostile("no failed restore to retry"),
+    );
+    expect(banner?.textContent).not.toContain("nothing to start fresh from");
+    expectNoInjectedMarkup(page);
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(0);
+    expect(button(page, "Retry restore").disabled).toBe(false);
+  });
+
+  test("a deleted thread shows no Retry restore", async () => {
+    const { page } = await openThread(
+      thread({
+        deletedAt: "2026-12-12T00:00:00Z",
+        husk: null,
+        restoreFailed: blocked.restoreFailed,
+      }),
+    );
+    expect(page.textContent).toContain("Deleted");
+    expect(page.textContent).not.toContain("Retry restore");
+    expect(page.textContent).not.toContain("Start fresh");
+  });
+
   test("shows the message of a started turn above its reply", async () => {
     // One turn comes from the page load, the other from a `turn` frame.
     const { page, socket } = await openThread(thread(), [

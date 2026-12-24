@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { EffortSchema, ModelChoiceSchema } from "./agent-events.ts";
-import { TurnUsageSchema, UsernameSchema, UserSchema } from "./browser-api.ts";
+import {
+  ThreadVisibilitySchema,
+  TurnUsageSchema,
+  UsernameSchema,
+  UserSchema,
+} from "./browser-api.ts";
 import { CapacitySchema } from "./host-protocol.ts";
 import { HostAutoUpdateReportSchema } from "./host-release.ts";
 import { IdSchema, TimestampSchema } from "./projects.ts";
@@ -565,6 +570,29 @@ export const AdminAutoUpdateResponseSchema = z.strictObject({
 });
 export type AdminAutoUpdateResponse = z.infer<
   typeof AdminAutoUpdateResponseSchema
+>;
+
+/**
+ * `GET /api/admin/thread-visibility` (#718): the visibility that a new thread
+ * takes at creation. It starts at `private`. A change applies to new threads
+ * only: existing threads keep their visibility.
+ */
+export const AdminThreadVisibilityResponseSchema = z.strictObject({
+  defaultVisibility: ThreadVisibilitySchema,
+});
+export type AdminThreadVisibilityResponse = z.infer<
+  typeof AdminThreadVisibilityResponseSchema
+>;
+
+/**
+ * `PUT /api/admin/thread-visibility` (#718): admin only, with reauth. The
+ * response is `AdminThreadVisibilityResponse`.
+ */
+export const SetAdminThreadVisibilityRequestSchema = z.object({
+  defaultVisibility: ThreadVisibilitySchema,
+});
+export type SetAdminThreadVisibilityRequest = z.input<
+  typeof SetAdminThreadVisibilityRequestSchema
 >;
 
 /** An invite in `GET /api/admin/invites`. */

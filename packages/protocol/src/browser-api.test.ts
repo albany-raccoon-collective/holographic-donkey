@@ -2,14 +2,19 @@ import { describe, expect, test } from "bun:test";
 import {
   ListThreadsQuerySchema,
   ListThreadsToolInputSchema,
+  SetThreadVisibilityRequestSchema,
   type Thread,
   ThreadSchema,
+  type ThreadVisibility,
+  ThreadVisibilitySchema,
   TurnWaitingSchema,
   UNDELETE_THREAD_STATUS,
   UndeleteThreadRequestSchema,
 } from "./browser-api.ts";
 import {
+  AdminThreadVisibilityResponseSchema,
   ErrorCodeSchema,
+  SetAdminThreadVisibilityRequestSchema,
   UsageResponseSchema,
   UsageThreadStateSchema,
 } from "./browser-api-auth.ts";
@@ -30,6 +35,8 @@ const thread: Thread = {
   turnQueued: false,
   archivedAt: null,
   deletedAt: null,
+  visibility: "private",
+  member: true,
   restoreFailed: null,
   notices: [],
   createdAt: "2026-12-22T00:00:00.000Z",
@@ -139,12 +146,17 @@ describe("deleted threads (#717)", () => {
   });
 
   test("GET /api/threads lists no deleted thread by default", () => {
-    expect(ListThreadsQuerySchema.parse({})).toEqual({ deleted: false });
+    expect(ListThreadsQuerySchema.parse({})).toEqual({
+      deleted: false,
+      public: false,
+    });
     expect(ListThreadsQuerySchema.parse({ deleted: "false" })).toEqual({
       deleted: false,
+      public: false,
     });
     expect(ListThreadsQuerySchema.parse({ deleted: "true" })).toEqual({
       deleted: true,
+      public: false,
     });
   });
 
@@ -158,11 +170,13 @@ describe("deleted threads (#717)", () => {
     expect(ListThreadsToolInputSchema.parse({})).toEqual({
       archived: false,
       deleted: false,
+      public: false,
       offset: 0,
     });
     expect(ListThreadsToolInputSchema.parse({ deleted: true })).toEqual({
       archived: false,
       deleted: true,
+      public: false,
       offset: 0,
     });
     expect(
@@ -209,6 +223,114 @@ describe("deleted threads (#717)", () => {
         total: usage,
         byThread: [{ threadId: "thread-1", title: "A", state: "gone", usage }],
       }).success,
+    ).toBe(false);
+  });
+});
+
+describe("thread visibility (#718)", () => {
+  const levels: ThreadVisibility[] = [
+    "private",
+    "public-read",
+    "public-read-write",
+  ];
+
+  test("a visibility is one of the three levels", () => {
+    expect(ThreadVisibilitySchema.options).toEqual(levels);
+    for (const level of levels) {
+      expect(ThreadVisibilitySchema.parse(level)).toBe(level);
+    }
+    for (const bad of ["public", "Private", "read", "", null]) {
+      expect(ThreadVisibilitySchema.safeParse(bad).success).toBe(false);
+    }
+  });
+
+  test("a thread view always has visibility and member", () => {
+    for (const visibility of levels) {
+      const view = { ...thread, visibility };
+      expect(ThreadSchema.parse(view)).toEqual(view);
+    }
+    const reader: Thread = {
+      ...thread,
+      visibility: "public-read",
+      member: false,
+    };
+    expect(ThreadSchema.parse(reader)).toEqual(reader);
+    const { visibility: _v, ...noVisibility } = thread;
+    expect(ThreadSchema.safeParse(noVisibility).success).toBe(false);
+    const { member: _m, ...noMember } = thread;
+    expect(ThreadSchema.safeParse(noMember).success).toBe(false);
+    expect(
+      ThreadSchema.safeParse({ ...thread, visibility: "public" }).success,
+    ).toBe(false);
+    expect(ThreadSchema.safeParse({ ...thread, member: "true" }).success).toBe(
+      false,
+    );
+  });
+
+  test("PATCH /api/threads/:id/visibility takes one level", () => {
+    for (const visibility of levels) {
+      expect(SetThreadVisibilityRequestSchema.parse({ visibility })).toEqual({
+        visibility,
+      });
+    }
+    expect(SetThreadVisibilityRequestSchema.safeParse({}).success).toBe(false);
+    expect(
+      SetThreadVisibilityRequestSchema.safeParse({ visibility: "public" })
+        .success,
+    ).toBe(false);
+  });
+
+  test("the admin default takes one level, in GET and PUT", () => {
+    for (const defaultVisibility of levels) {
+      expect(
+        SetAdminThreadVisibilityRequestSchema.parse({ defaultVisibility }),
+      ).toEqual({ defaultVisibility });
+      expect(
+        AdminThreadVisibilityResponseSchema.parse({ defaultVisibility }),
+      ).toEqual({ defaultVisibility });
+    }
+    expect(SetAdminThreadVisibilityRequestSchema.safeParse({}).success).toBe(
+      false,
+    );
+    expect(
+      SetAdminThreadVisibilityRequestSchema.safeParse({
+        defaultVisibility: "open",
+      }).success,
+    ).toBe(false);
+    expect(
+      AdminThreadVisibilityResponseSchema.safeParse({
+        defaultVisibility: "private",
+        extra: 1,
+      }).success,
+    ).toBe(false);
+  });
+
+  test("GET /api/threads lists public threads only with public=true", () => {
+    expect(ListThreadsQuerySchema.parse({}).public).toBe(false);
+    expect(ListThreadsQuerySchema.parse({ public: "false" }).public).toBe(
+      false,
+    );
+    expect(ListThreadsQuerySchema.parse({ public: "true" })).toEqual({
+      deleted: false,
+      public: true,
+    });
+    for (const value of ["1", "yes", "TRUE", ""]) {
+      expect(ListThreadsQuerySchema.safeParse({ public: value }).success).toBe(
+        false,
+      );
+    }
+  });
+
+  test("list_threads lists public threads only with public: true", () => {
+    expect(ListThreadsToolInputSchema.parse({}).public).toBe(false);
+    expect(ListThreadsToolInputSchema.parse({ public: true })).toEqual({
+      archived: false,
+      deleted: false,
+      public: true,
+      offset: 0,
+    });
+    expect(
+      ListThreadsToolInputSchema.safeParse({ public: "true" }).success,
     ).toBe(false);
   });
 });

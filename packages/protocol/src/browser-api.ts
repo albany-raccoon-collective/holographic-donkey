@@ -180,7 +180,8 @@ export const ThreadSchema = z
     deletedAt: TimestampSchema.nullable(),
     /**
      * Set while a failed restore blocks the thread (#132). `message` is the
-     * host's error, at most 500 characters. Start fresh clears it.
+     * host's error, at most 500 characters. Start fresh clears it, and so
+     * does Retry restore (#738).
      */
     restoreFailed: z
       .strictObject({ message: z.string(), at: TimestampSchema })
@@ -344,6 +345,16 @@ export type UndeleteThreadRequest = z.input<typeof UndeleteThreadRequestSchema>;
 
 /** The status of a successful undelete. The response has no body. */
 export const UNDELETE_THREAD_STATUS = 204;
+
+/**
+ * `POST /api/threads/:id/retry-restore` (#738): an empty body. Any member can
+ * retry. The server answers 409 `not-blocked` if `restoreFailed` is null.
+ * Otherwise it clears `restoreFailed` and keeps the backup. The next message
+ * spawns a husk that restores the backup again. If that restore fails, the
+ * thread is blocked again. The response is a 204 with no body.
+ */
+export const RetryRestoreRequestSchema = z.object({});
+export type RetryRestoreRequest = z.input<typeof RetryRestoreRequestSchema>;
 
 /** `POST /api/threads/:id/turns/:turnId/send-now` (#474). */
 export const SendNowRequestSchema = z.object({

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   ListThreadsQuerySchema,
   ListThreadsToolInputSchema,
+  RetryRestoreRequestSchema,
   type Thread,
   ThreadSchema,
   TurnWaitingSchema,
@@ -173,6 +174,10 @@ describe("deleted threads (#717)", () => {
   test("an undelete has an empty body and answers 204", () => {
     expect(UndeleteThreadRequestSchema.parse({})).toEqual({});
     expect(UNDELETE_THREAD_STATUS).toBe(204);
+  });
+
+  test("a retry restore has an empty body", () => {
+    expect(RetryRestoreRequestSchema.parse({})).toEqual({});
   });
 
   test("thread-deleted is an error code", () => {

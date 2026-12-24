@@ -877,7 +877,7 @@ describe("subscribe checks", () => {
     }
   });
 
-  test("a subscribe to an archived thread gets thread-archived, and to a deleted thread not-found", async () => {
+  test("a subscribe to an archived thread gets thread-archived, and to a deleted thread thread-deleted", async () => {
     const { alice, projectId, shared } = await fixture();
     await alice.client.req("POST", `/api/threads/${shared}/archive`, {});
     const archived = await subscribe(alice, shared);
@@ -886,8 +886,8 @@ describe("subscribe checks", () => {
     const gone = await newThread(alice, projectId);
     await alice.client.req("DELETE", `/api/threads/${gone}`);
     const deleted = await subscribe(alice, gone);
-    expect(deleted.status).toBe(404);
-    expect(deleted.body.error.code).toBe("not-found");
+    expect(deleted.status).toBe(409);
+    expect(deleted.body.error.code).toBe("thread-deleted");
     expect(await h.db.query("SELECT 1 FROM github_subscriptions")).toEqual([]);
   });
 });

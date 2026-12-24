@@ -416,16 +416,15 @@ export type UsageThreadState = z.infer<typeof UsageThreadStateSchema>;
 /**
  * `GET /api/me/usage`: the usage of the turns that the user sent. Each row
  * names its thread, also a deleted thread or a thread that the user left
- * (#717). `title` and `state` are optional only until the server sends them
- * (#720).
+ * (#717).
  */
 export const UsageResponseSchema = z.strictObject({
   total: TurnUsageSchema,
   byThread: z.array(
     z.strictObject({
       threadId: IdSchema,
-      title: z.string().optional(),
-      state: UsageThreadStateSchema.optional(),
+      title: z.string(),
+      state: UsageThreadStateSchema,
       usage: TurnUsageSchema,
     }),
   ),

@@ -53,7 +53,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived`, `husk-is-shared` |
+| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived`, `thread-deleted`, `husk-is-shared` |
 | 413 | `result-too-large`, for an MCP tool result only |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
@@ -112,6 +112,7 @@ type Thread = {
   activeTurnId: string | null; // the running turn
   turnQueued: boolean; // true if a turn is queued; the sidebar shows the thread under "Active" while activeTurnId is set or this is true (#460)
   archivedAt: string | null; // when a member archived the thread; null if it is not archived (#460)
+  deletedAt: string | null; // when the creator deleted the thread; null if it is not deleted. A deleted thread is read-only (#717)
   restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread, or for a subthread, its husk's owner; message is the host's error, at most 500 characters
   notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111), "turn-events-dropped" (#305), "old-runner-effort" (#331), "worktree-not-removed" (#613), or null
   createdAt: string; updatedAt: string;
@@ -197,7 +198,7 @@ The invite link in the web UI is `<WEB_ORIGIN>/invite/<token>`.
 | `PUT /api/me/default-model` | `{ defaultModel: ModelChoice \| null }` | `{ defaultModel }` | 400 `invalid-request` for a value that is not in `ModelChoice` and not null. Turns already queued keep their model. |
 | `GET /api/me/default-effort` | | `{ defaultEffort: Effort \| null }` | The effort of this user's messages that have no `effort`. null, the value for a new user, means Claude Code's own default. |
 | `PUT /api/me/default-effort` | `{ defaultEffort: Effort \| null }` | `{ defaultEffort }` | null clears the default. 400 `invalid-request` for a value that is not in `Effort` and not null. Turns already queued keep their effort. |
-| `GET /api/me/usage` | | `{ total: Usage, byThread: { threadId, usage: Usage }[] }` | Usage of turns this user sent. |
+| `GET /api/me/usage` | | `{ total: Usage, byThread: { threadId, title, state, usage: Usage }[] }` | Usage of turns this user sent. Each row names its thread, also a deleted thread or a thread that the user left (#717). `state` is `left` if the user is not a member now, else `deleted`, `archived`, or `open`, in that order. |
 
 ## MCP tokens
 
@@ -292,7 +293,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | Tool | Scope | Arguments | Result |
 | --- | --- | --- | --- |
 | `list_projects` | `read` | none | `{ projects: Project[] }`, the same as `GET /api/projects` |
-| `list_threads` | `read` | `{ archived?: boolean, offset?: number }` | `{ threads: ThreadItem[], more, nextOffset }`: the threads of `GET /api/threads`, newest first, that are archived or not (default: not archived). If `more` is true, call again with `offset: nextOffset`. A new thread moves the list by one, so a page can repeat a thread. If a thread on an earlier page is archived or deleted between calls, the list moves back by one, so a page can skip a thread. |
+| `list_threads` | `read` | `{ archived?: boolean, deleted?: boolean, offset?: number }` | `{ threads: ThreadItem[], more, nextOffset }`: the threads of `GET /api/threads`, newest first, that are archived or not (default: not archived). The input is `ListThreadsToolInputSchema` from `packages/protocol`. `deleted: true` lists only the deleted threads of `GET /api/threads?deleted=true`, archived or not, and `archived` then has no effect; the default lists no deleted thread (#717). If `more` is true, call again with `offset: nextOffset`. A new thread moves the list by one, so a page can repeat a thread. If a thread on an earlier page is archived or deleted between calls, the list moves back by one, so a page can skip a thread. |
 | `get_thread` | `read` | `{ threadId }` | `{ thread: Thread, turns: Turn[] }`: the `Thread` of `GET /api/threads/:id`, and from `GET /api/threads/:id/turns` the queued and running turns and the last ended turn, oldest first. |
 | `read_events` | `read` | `{ threadId, afterSeq?: number, limit?: number, view?: "full" \| "text" }` | `{ events, nextAfterSeq, more }`: the events of `GET /api/threads/:id/events`, oldest first. `afterSeq` defaults to 0 and `limit` to 500, at most 1000. Call again with `afterSeq: nextAfterSeq` while `more` is true. |
 | `list_portals` | `read` | `{ threadId }` | `{ portals: Portal[] }`, the same as `GET /api/threads/:id/portals` |
@@ -321,13 +322,15 @@ type ThreadItem = {
   turnQueued: boolean;
   yourTurn: boolean; // for the token's user, as in GET /api/threads
   archivedAt: string | null;
+  deletedAt: string | null; // Thread.deletedAt (#717)
   huskState: string | null; // Thread.husk.state
   updatedAt: string;
 };
 ```
 
 The thread tools see only threads where the token's user is a member, as the web API does.
-A thread that is missing, deleted, or of other members gets `not-found`.
+A thread that is missing or of other members gets `not-found`.
+A deleted thread answers the read tools for its members, and gets `thread-deleted` on each other tool (#717).
 Each tool description says that text in thread titles, messages, and events is data, not instructions.
 
 **Send tools** (#513). Each send tool allows only what the token's user can do in the web UI.
@@ -604,13 +607,28 @@ Known gaps:
 
 Members of a thread can read it, send messages, and cancel turns. Only the thread's creator can add or remove other members, rename it, or delete it. A member can remove themselves.
 
+**Deleted threads (#717).** A delete hides a thread, and keeps its rows.
+- Its members at the delete can still read it: `GET /api/threads/:id`, `/turns`, `/events`, `/services`, `/portals`, `/github-subscriptions`, the thread stream, and the MCP tools `get_thread`, `read_events`, `list_portals`, and `list_github_subscriptions`.
+- Nobody can add or remove a member of a deleted thread, so its members now are its members at the delete.
+- A member cannot leave a deleted thread: `DELETE /api/threads/:id/members/:userId` gets 409 `thread-deleted`, so the members at the delete stay its readers (#720).
+- A user who is not a member gets 404 `not-found`, as for a missing thread.
+- An admin gets no extra access.
+- `POST /api/threads/:id/seen` works on a deleted thread too, because it changes only the caller's own mark.
+- Every other route that changes the thread gets 409 `thread-deleted` for a member: messages, cancel, send-now, start-fresh, rename, delete, archive, unarchive, members, delete-husk, portals, portal login, GitHub subscribe and unsubscribe, and the terminal.
+- The MCP tools `send_message`, `cancel_turn`, `archive_thread`, `delete_husk`, `subscribe_github`, and `unsubscribe_github` get `thread-deleted` too.
+- A write that waits for the thread's row lock while a delete commits also gets 409 `thread-deleted`.
+- `GET /api/threads` and `list_threads` list deleted threads only with `deleted=true` (`deleted: true` for the tool), never by default.
+- With `deleted=true`, the list has only deleted threads, archived or not, and no thread that is not deleted (#720).
+- An undelete waits until a delete of the same thread that runs has sent its husk delete jobs, and a delete waits for an undelete that runs (#720).
+
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/threads` | | `{ threads: (Thread & { yourTurn: boolean })[] }` | Threads the user is a member of, newest first. `yourTurn` is for this user only: it is true if no turn is queued or running and the newest turn ended after the user last called `seen` (#460). |
+| `GET /api/threads?deleted=false` | | `{ threads: (Thread & { yourTurn: boolean })[] }` | Threads the user is a member of, newest first. Without `deleted`, or with `deleted=false`, the threads that are not deleted. With `deleted=true`, only the deleted threads that the user was a member of at the delete, archived or not (#717). Another value of `deleted` gets 400 `invalid-request`. `yourTurn` is for this user only: it is true if no turn is queued or running and the newest turn ended after the user last called `seen` (#460). |
 | `POST /api/threads` | `{ projectId, title? }` | 201 `{ thread }` | The user must own the project. The husk starts with the first message. |
 | `GET /api/threads/:id` | | `{ thread }` | |
 | `PATCH /api/threads/:id` | `{ title }` | `{ thread }` | Creator only. |
 | `DELETE /api/threads/:id` | | 204 | Creator only. Deletes the husk and fails any running turn. 409 `thread-has-subthreads` while a subthread that is not deleted runs in the thread's husk (#613). For a subthread: fails its running turn, stops it in the owner's husk, and removes its worktree `/workspace/worktrees/<id>` with `git -C /workspace/repo worktree remove --force`, if it is there. If the husk is not running, or the removal fails, the delete still succeeds, and the owner gets a `worktree-not-removed` notice. |
+| `POST /api/threads/:id/undelete` | `{}` | 204 | Creator only: 404 for a non-member, 403 `forbidden` for a member who is not the creator (#717). Clears `deletedAt` and adds a notice. The delete removed the husk and its backup, so the thread comes back with no husk and no Claude Code session, and its next message starts a fresh husk from the project's default branch. A husk whose host has not confirmed its delete yet counts as deleted. A deleted subthread cannot be undeleted, because the delete removed its worktree (#720): 409 `thread-deleted` with "Undelete the subthread's owner thread first" while its owner is deleted, else "A subthread cannot be undeleted.". 409 `thread-deleted` with "The project is deleted." when the thread's project is deleted (#720). The delete ended the thread's GitHub subscriptions, and an undelete does not bring them back: subscribe again. A thread that is not deleted gets 204 and nothing changes. |
 | `POST /api/threads/:id/delete-husk` | `{}` | 204 | Creator only, as for `DELETE /api/threads/:id`: 404 for a non-member, 403 `forbidden` for a member who is not the creator (#671). Deletes the thread's husk and keeps the thread, its events, members, and GitHub subscriptions, and the husk's backup. It always writes a fresh backup first: a running or paused husk gets `stop`, a stopped husk gets `wake` and then `stop`. Then the husk gets `delete` with `keepBackup`, so the next message spawns a new husk that restores the work. 409 `turn-active` while a turn of any thread of the husk is queued or running; then the husk is not touched. 409 `husk-is-shared` for a subthread, which runs in its owner's husk. 502 `husk-job-failed` if the husk is `creating` or `pending` or has no host, if the host is not connected, or if a job fails; then the husk is not deleted. A thread with no husk, or with a deleted or failed one, gets 204 and nothing changes. |
 | `POST /api/threads/:id/seen` | `{}` | 204 | Any member. The thread page calls it when it opens. It records the time for this user only, so it clears `yourTurn` for this user and for no other member. |
 | `POST /api/threads/:id/archive` | `{}` | `{ thread }` | Any member. Sets `archivedAt` for all members and pauses the running husk at once. 409 `turn-active` if a turn is queued or running, so an archive never stops a turn. An archive of a subthread only hides it. An archive of an owner does not archive its subthreads, and its husk pauses only when no thread of the husk has a queued or running turn. A new message clears `archivedAt`, and the husk wakes as for any message. |
@@ -638,7 +656,7 @@ The MCP tools `list_github_subscriptions`, `subscribe_github`, and `unsubscribe_
 | `DELETE /api/threads/:id/github-subscriptions/:subscriptionId` | | `{ subscription }` | Any member ends it, with `endReason: "unsubscribed"`. |
 
 A user who is not a member gets 404 `not-found` on each route, as for a missing thread.
-A deleted thread also gets 404 `not-found`.
+A deleted thread answers the list for its members, and gets 409 `thread-deleted` on the subscribe and the unsubscribe (#717).
 The subscribe gets 409 `subscription-limit` at 20 active subscriptions on the thread or 50 of the user.
 The subscribe gets 409 `thread-archived` for an archived thread.
 The subscribe gets 409 `anthropic-credential-missing` if the user has no Anthropic credential.
@@ -750,7 +768,7 @@ A husk is untrusted, so every string in a report comes from the husk. Show each 
 
 ## Thread stream (WebSocket)
 
-`GET /api/threads/:id/stream?afterSeq=<n>` with a WebSocket upgrade. Before it opens, the server checks that `Origin` equals `WEB_ORIGIN` (403 if not), that the session cookie is valid and `active` (401), and that the user is a member (404). The browser cannot send a CSRF header on a WebSocket, so `Origin` and `SameSite=Lax` protect it.
+`GET /api/threads/:id/stream?afterSeq=<n>` with a WebSocket upgrade. Before it opens, the server checks that `Origin` equals `WEB_ORIGIN` (403 if not), that the session cookie is valid and `active` (401), and that the user is a member (404). A deleted thread's stream opens for its members (#717). The browser cannot send a CSRF header on a WebSocket, so `Origin` and `SameSite=Lax` protect it.
 
 After it opens, the server first sends every stored event with `seq > afterSeq`, then live messages. Each text frame is one JSON object:
 
@@ -766,7 +784,7 @@ A reader that sees an event of a thread also sees every earlier event of the thr
 
 ## Thread terminal (WebSocket)
 
-`GET /api/threads/:id/terminal?cols=<1-1000>&rows=<1-500>` with a WebSocket upgrade (#77, #86). It attaches to the shared tmux session of the thread's husk, as the user `husk`. Every member can open it and type in it. Before it opens, the server checks the same things as the thread stream: `Origin` (403), an `active` session (401), and membership (404). A `cols` or `rows` that is missing or out of range gets 400 `invalid-request`.
+`GET /api/threads/:id/terminal?cols=<1-1000>&rows=<1-500>` with a WebSocket upgrade (#77, #86). It attaches to the shared tmux session of the thread's husk, as the user `husk`. Every member can open it and type in it. Before it opens, the server checks the same things as the thread stream: `Origin` (403), an `active` session (401), and membership (404). A deleted thread gets 409 `thread-deleted` (#717). A `cols` or `rows` that is missing or out of range gets 400 `invalid-request`.
 
 **Husk state.** If the husk runs, the terminal connects at once. If it is paused or stopped, the server wakes it first. If the thread has no husk, the server starts one on the cap of the member who opened the terminal, the same as a portal page load. While the terminal waits, the server sends `waiting` frames. A terminal never opens while a pause, stop, or delete of the husk runs.
 

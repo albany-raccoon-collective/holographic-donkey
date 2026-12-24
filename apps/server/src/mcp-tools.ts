@@ -1,4 +1,7 @@
-import type { AgentEvent } from "@holographic-donkey/protocol";
+import {
+  type AgentEvent,
+  ListThreadsToolInputSchema,
+} from "@holographic-donkey/protocol";
 import { z } from "zod";
 import type { McpScope } from "./auth/mcp-tokens.ts";
 import { SUBSCRIBE_FIELDS } from "./github-subscriptions.ts";
@@ -209,19 +212,15 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "list_threads",
-      description: `List the threads you are a member of, newest first, with each thread's ID, title, kind (thread, or subthread in the husk of huskThreadId), parent, project, repo, running turn, husk state, and "your turn". Default: threads that are not archived. If more is true, call again with offset: nextOffset. A thread that is archived between pages can move, so list again to see it. ${UNTRUSTED}`,
-      input: z.object({
-        archived: z.boolean().default(false),
-        offset: z.int().min(0).default(0),
-      }),
+      description: `List the threads you are a member of, newest first, with each thread's ID, title, kind (thread, or subthread in the husk of huskThreadId), parent, project, repo, running turn, husk state, and "your turn". Default: threads that are not archived and not deleted. archived: true lists only the archived threads. deleted: true lists only the deleted threads that you were a member of at the delete, archived or not; archived then has no effect. A deleted thread is read-only. If more is true, call again with offset: nextOffset. A thread that is archived between pages can move, so list again to see it. ${UNTRUSTED}`,
+      input: ListThreadsToolInputSchema,
       scope: "read",
       handler: async (caller, args) => {
-        const { archived, offset } = args as {
-          archived: boolean;
-          offset: number;
-        };
-        const threads = (await listThreads(s, caller.userId))
-          .filter((t) => (t.archivedAt !== null) === archived)
+        const { archived, deleted, offset } = args as z.output<
+          typeof ListThreadsToolInputSchema
+        >;
+        const threads = (await listThreads(s, caller.userId, deleted))
+          .filter((t) => deleted || (t.archivedAt !== null) === archived)
           .map((t) => ({
             id: t.id,
             title: t.title,
@@ -234,6 +233,7 @@ export function mcpTools(s: Services): McpTool[] {
             turnQueued: t.turnQueued,
             yourTurn: t.yourTurn,
             archivedAt: t.archivedAt,
+            deletedAt: t.deletedAt,
             huskState: t.husk?.state ?? null,
             updatedAt: t.updatedAt,
           }));
@@ -251,7 +251,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "get_thread",
-      description: `Read a thread's status: the thread, with its husk state, members, and notices, and its queued and running turns and its last ended turn. The thread's kind is thread, or subthread: a subthread runs in the husk of huskThreadId. A queued turn's waiting says why it waits: cap, room, template, or husk (a turn of another thread in the same husk runs). ${UNTRUSTED}`,
+      description: `Read a thread's status: the thread, with its husk state, members, and notices, and its queued and running turns and its last ended turn. The thread's kind is thread, or subthread: a subthread runs in the husk of huskThreadId. A queued turn's waiting says why it waits: cap, room, template, or husk (a turn of another thread in the same husk runs). A deleted thread has deletedAt set and is read-only. ${UNTRUSTED}`,
       input: z.object({ threadId: THREAD_ID }),
       scope: "read",
       handler: async (caller, args) => {

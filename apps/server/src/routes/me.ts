@@ -25,6 +25,7 @@ import {
   type TotpSetupResponse,
   type TurnUsage,
   type UsageResponse,
+  type UsageThreadState,
 } from "@holographic-donkey/protocol";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
 import { mcpTokenView } from "../auth/mcp-tokens.ts";
@@ -531,19 +532,31 @@ export function meRoutes(s: Services): Route[] {
           user.id,
         ]);
         const byThread = await s.db.query<Record<string, unknown>>(
-          `SELECT t.thread_id,
+          `SELECT t.thread_id, th.title,
+             CASE WHEN m.user_id IS NULL THEN 'left'
+                  WHEN th.deleted_at IS NOT NULL THEN 'deleted'
+                  WHEN th.archived_at IS NOT NULL THEN 'archived'
+                  ELSE 'open' END AS state,
              sum(u.input_tokens)::bigint AS input_tokens,
              sum(u.output_tokens)::bigint AS output_tokens,
              sum(u.cache_creation_input_tokens)::bigint AS cache_creation_input_tokens,
              sum(u.cache_read_input_tokens)::bigint AS cache_read_input_tokens
            FROM usage u JOIN turns t ON t.id = u.turn_id
-           WHERE u.user_id = $1 GROUP BY t.thread_id ORDER BY t.thread_id`,
+           JOIN threads th ON th.id = t.thread_id
+           LEFT JOIN thread_members m ON m.thread_id = th.id AND m.user_id = u.user_id
+           WHERE u.user_id = $1
+           GROUP BY t.thread_id, th.title, th.deleted_at, th.archived_at, m.user_id
+           ORDER BY t.thread_id`,
           [user.id],
         );
+        // Each row names its thread, also one that is deleted or that the
+        // user left (#717): the user paid for its turns.
         return json({
           total: toUsage(total),
           byThread: byThread.map((row) => ({
             threadId: row.thread_id as string,
+            title: row.title as string,
+            state: row.state as UsageThreadState,
             usage: toUsage(row),
           })),
         } satisfies UsageResponse);

@@ -775,7 +775,7 @@ test("after a portal delete or a thread delete, a portal request does not reach 
   expect(
     (await portal("/", { host: second, cookie: secondCookie })).status,
   ).toBe(302);
-  expect((await authorize(alice, second)).status).toBe(404);
+  expect((await authorize(alice, second)).status).toBe(409);
   expect(seen.length).toBe(afterSecond);
 });
 

@@ -791,9 +791,15 @@ const result = (
   ...(isError && { isError }),
 });
 
-/** The one tool error shape: the web API's error body, with `isError`. */
+/**
+ * The one tool error shape: the web API's error body, with `isError`.
+ * The extra fields of the error, such as `retryAfterSeconds`, stay in it.
+ */
 export const toolError = (error: HttpError): ToolResult =>
-  result({ error: { code: error.code, message: error.message } }, true);
+  result(
+    { error: { code: error.code, message: error.message, ...error.extra } },
+    true,
+  );
 
 /**
  * Runs a tool for a caller. An unknown tool, a tool outside the caller's

@@ -370,6 +370,7 @@ Any other result over the cap comes back with its longest text fields cut in the
 
 **Tool errors.** A tool error is a tool result with `isError: true`, not a JSON-RPC error.
 Its `structuredContent`, and its text content as JSON, is `{ error: { code, message } }`, with the codes of the web API.
+A tool error has the extra fields of the web API error too, such as `retryAfterSeconds` on `rate-limited`.
 A call to an unknown tool gets `not-found`.
 A call with a `read` token to a `send` tool gets `forbidden`, and the tool does not run.
 Wrong arguments get `invalid-request`.

@@ -53,6 +53,7 @@ const STATUS: Record<ErrorCode, number> = {
   "subscription-limit": 409,
   "github-unavailable": 409,
   "thread-archived": 409,
+  "thread-deleted": 409,
   "husk-is-shared": 409,
   "unsupported-media-type": 415,
   "result-too-large": 413,

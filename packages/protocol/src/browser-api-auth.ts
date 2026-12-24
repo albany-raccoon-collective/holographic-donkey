@@ -52,6 +52,8 @@ export const ErrorCodeSchema = z.enum([
   "subscription-limit",
   "github-unavailable",
   "thread-archived",
+  /** 409: a write to a deleted thread (#717). */
+  "thread-deleted",
   "husk-is-shared",
   "unsupported-media-type",
   "result-too-large",
@@ -397,11 +399,34 @@ export type PutDefaultEffortRequest = z.input<
   typeof PutDefaultEffortRequestSchema
 >;
 
-/** `GET /api/me/usage`: the usage of the turns that the user sent. */
+/**
+ * The state of a thread in `GET /api/me/usage`, for the user who asks (#717):
+ * `left` if the user is not a member now, else `deleted`, `archived`, or
+ * `open`, in that order.
+ */
+export const UsageThreadStateSchema = z.enum([
+  "open",
+  "archived",
+  "deleted",
+  "left",
+]);
+export type UsageThreadState = z.infer<typeof UsageThreadStateSchema>;
+
+/**
+ * `GET /api/me/usage`: the usage of the turns that the user sent. Each row
+ * names its thread, also a deleted thread or a thread that the user left
+ * (#717). `title` and `state` are optional only until the server sends them
+ * (#720).
+ */
 export const UsageResponseSchema = z.strictObject({
   total: TurnUsageSchema,
   byThread: z.array(
-    z.strictObject({ threadId: IdSchema, usage: TurnUsageSchema }),
+    z.strictObject({
+      threadId: IdSchema,
+      title: z.string().optional(),
+      state: UsageThreadStateSchema.optional(),
+      usage: TurnUsageSchema,
+    }),
   ),
 });
 export type UsageResponse = z.infer<typeof UsageResponseSchema>;

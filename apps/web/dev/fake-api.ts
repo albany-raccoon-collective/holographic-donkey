@@ -3537,6 +3537,24 @@ export function createFakeApi({
     touch(thread);
     return json(204, null);
   });
+  route("POST", "/api/threads/:id/retry-restore", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (!thread.restoreFailed) {
+      return fail(
+        409,
+        "not-blocked",
+        "This thread has no failed restore to retry.",
+      );
+    }
+    thread.restoreFailed = null;
+    thread.notices = [
+      ...(thread.notices ?? []),
+      { message: `${c.me().user.username} retried the restore.`, at: iso() },
+    ];
+    touch(thread);
+    return json(204, null);
+  });
   route("GET", "/api/threads/:id/events", active, (c) => {
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();

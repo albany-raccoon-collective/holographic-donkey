@@ -34,7 +34,7 @@ import type { HuskServices } from "./husk-services.ts";
 import { currentHuskId } from "./husks.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
-import { memberThread, threadDeleted } from "./thread-access.ts";
+import { canWriteSql, threadDeleted, usableThread } from "./thread-access.ts";
 import type { StartOutcome, Turns } from "./turns.ts";
 
 // Portals (#78, #158): a member opens a web server in the thread's husk at
@@ -379,11 +379,17 @@ export class Portals {
   }
 
   /**
-   * A member's portals, in port order: `GET /api/threads/:id/portals` and
-   * the MCP tool `list_portals`.
+   * The portals of a thread that the user can read, in port order: `GET
+   * /api/threads/:id/portals` and the MCP tool `list_portals`. To open one,
+   * the user must be able to write the thread (#718).
    */
   async list(userId: string, threadId: string): Promise<Portal[]> {
-    const thread = await memberThread(this.deps.db, userId, threadId, "read");
+    const { row: thread } = await usableThread(
+      this.deps.db,
+      userId,
+      threadId,
+      "read",
+    );
     const rows = await this.deps.db.query(
       "SELECT * FROM portals WHERE thread_id = $1 ORDER BY port",
       [thread.id],
@@ -424,7 +430,7 @@ export class Portals {
             );
           }
           const port = checked.data;
-          const thread = await memberThread(
+          const { row: thread } = await usableThread(
             db,
             userOf(ctx),
             ctx.params.id as string,
@@ -474,7 +480,7 @@ export class Portals {
         pattern: "/api/threads/:id/portals/:port",
         access: ["active"],
         handler: async (ctx) => {
-          const thread = await memberThread(
+          const { row: thread } = await usableThread(
             db,
             userOf(ctx),
             ctx.params.id as string,
@@ -508,7 +514,8 @@ export class Portals {
             );
           }
           if (!target) throw notFound();
-          await memberThread(db, ctx.auth.user.id, target.threadId);
+          // Opening a portal is a write (#718).
+          await usableThread(db, ctx.auth.user.id, target.threadId);
           if (!(await this.registered(target))) throw notFound();
           const code = randomToken(32);
           await this.deps.kv.set(
@@ -654,7 +661,9 @@ export class Portals {
 
   /**
    * The user of the request's portal session, if the portal session, its web
-   * session, the thread membership, and the portal are all still valid.
+   * session, the user's write access to the thread (a member, or any user
+   * of a `public-read-write` thread, #718), and the portal are all still
+   * valid.
    */
   private async user(
     req: http.IncomingMessage,
@@ -668,10 +677,9 @@ export class Portals {
       `SELECT s.user_id FROM portal_sessions ps
        JOIN sessions s ON s.id = ps.session_id
        JOIN threads t ON t.id = ps.thread_id
-       JOIN thread_members m ON m.thread_id = t.id AND m.user_id = s.user_id
        JOIN portals p ON p.thread_id = ps.thread_id AND p.port = ps.port
        WHERE ${live} AND ps.token_hash = $3 AND ps.thread_id = $4 AND ps.port = $5
-         AND t.deleted_at IS NULL`,
+         AND t.deleted_at IS NULL AND ${canWriteSql("t", "s.user_id")}`,
       [...params, sha256(token), target.threadId, target.port],
     );
     return row?.user_id as string | undefined;
@@ -821,10 +829,10 @@ export class Portals {
     const allowed = await one(
       this.deps.db,
       `SELECT 1 FROM sessions s
-       JOIN thread_members m ON m.user_id = s.user_id AND m.thread_id = $4
-       JOIN threads t ON t.id = m.thread_id
+       JOIN threads t ON t.id = $4
        JOIN portals p ON p.thread_id = t.id AND p.port = $5
-       WHERE ${live} AND s.id = $3 AND s.user_id = $6 AND t.deleted_at IS NULL`,
+       WHERE ${live} AND s.id = $3 AND s.user_id = $6 AND t.deleted_at IS NULL
+         AND ${canWriteSql("t", "s.user_id")}`,
       [
         ...params,
         record.sessionId,

@@ -1,6 +1,7 @@
 import {
   type AgentEvent,
   ListThreadsToolInputSchema,
+  SetThreadVisibilityRequestSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import type { McpScope } from "./auth/mcp-tokens.ts";
@@ -18,6 +19,7 @@ import {
   readEvents,
   retryRestore,
   sendMessage,
+  setThreadVisibility,
   startSubthread,
   startThread,
   TITLE,
@@ -214,14 +216,19 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "list_threads",
-      description: `List the threads you are a member of, newest first, with each thread's ID, title, kind (thread, or subthread in the husk of huskThreadId), parent, project, repo, running turn, husk state, and "your turn". Default: threads that are not archived and not deleted. archived: true lists only the archived threads. deleted: true lists only the deleted threads that you were a member of at the delete, archived or not; archived then has no effect. A deleted thread is read-only. If more is true, call again with offset: nextOffset. A thread that is archived between pages can move, so list again to see it. ${UNTRUSTED}`,
+      description: `List the threads you are a member of, newest first, with each thread's ID, title, kind (thread, or subthread in the husk of huskThreadId), parent, project, repo, running turn, husk state, visibility, member, and "your turn". Default: threads that are not archived and not deleted. archived: true lists only the archived threads. deleted: true lists only the deleted threads that you were a member of at the delete, archived or not; archived then has no effect. A deleted thread is read-only. public: true lists only the public threads that you are not a member of (visibility public-read or public-read-write, member false): you can read them, and you can send to a public-read-write thread, which makes you a member. deleted and public together give invalid-request. If more is true, call again with offset: nextOffset. A thread that is archived between pages can move, so list again to see it. ${UNTRUSTED}`,
       input: ListThreadsToolInputSchema,
       scope: "read",
       handler: async (caller, args) => {
-        const { archived, deleted, offset } = args as z.output<
-          typeof ListThreadsToolInputSchema
-        >;
-        const threads = (await listThreads(s, caller.userId, deleted))
+        const {
+          archived,
+          deleted,
+          public: publicOnly,
+          offset,
+        } = args as z.output<typeof ListThreadsToolInputSchema>;
+        const threads = (
+          await listThreads(s, caller.userId, { deleted, public: publicOnly })
+        )
           .filter((t) => deleted || (t.archivedAt !== null) === archived)
           .map((t) => ({
             id: t.id,
@@ -236,6 +243,8 @@ export function mcpTools(s: Services): McpTool[] {
             yourTurn: t.yourTurn,
             archivedAt: t.archivedAt,
             deletedAt: t.deletedAt,
+            visibility: t.visibility,
+            member: t.member,
             huskState: t.husk?.state ?? null,
             updatedAt: t.updatedAt,
           }));
@@ -253,7 +262,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "get_thread",
-      description: `Read a thread's status: the thread, with its husk state, members, and notices, and its queued and running turns and its last ended turn. The thread's kind is thread, or subthread: a subthread runs in the husk of huskThreadId. A queued turn's waiting says why it waits: cap, room, template, or husk (a turn of another thread in the same husk runs). A deleted thread has deletedAt set and is read-only. ${UNTRUSTED}`,
+      description: `Read the status of a thread that you are a member of, or of a public thread: the thread, with its husk state, members, visibility, member (false if you only read a public thread), and notices, and its queued and running turns and its last ended turn. The thread's kind is thread, or subthread: a subthread runs in the husk of huskThreadId. A queued turn's waiting says why it waits: cap, room, template, or husk (a turn of another thread in the same husk runs). A deleted thread has deletedAt set and is read-only. ${UNTRUSTED}`,
       input: z.object({ threadId: THREAD_ID }),
       scope: "read",
       handler: async (caller, args) => {
@@ -278,7 +287,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "read_events",
-      description: `Read a thread's stored turn events after the sequence number afterSeq, oldest first. Call again with afterSeq: nextAfterSeq while more is true. view "text" keeps only the turn starts, the assistant text, the tool names, and the turn ends. ${UNTRUSTED}`,
+      description: `Read the stored turn events of a thread that you are a member of, or of a public thread, after the sequence number afterSeq, oldest first. Call again with afterSeq: nextAfterSeq while more is true. view "text" keeps only the turn starts, the assistant text, the tool names, and the turn ends. ${UNTRUSTED}`,
       input: z.object({
         threadId: THREAD_ID,
         afterSeq: z.int().min(0).default(0),
@@ -442,7 +451,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "send_message",
-      description: `Send a message to a thread that you are a member of. Returns its turn, which waits in the queue until the thread's earlier turns end. ${SEND_RULES} ${UNTRUSTED}`,
+      description: `Send a message to a thread that you are a member of, or to a public-read-write thread, which makes you a member. A public-read thread that you are not a member of gets forbidden. Returns its turn, which waits in the queue until the thread's earlier turns end. ${SEND_RULES} ${UNTRUSTED}`,
       input: SEND_INPUT,
       scope: "send",
       handler: async (caller, args) => {
@@ -458,6 +467,37 @@ export function mcpTools(s: Services): McpTool[] {
           await audited(s, "mcp.message-sent", caller, turn.threadId, turn.id);
         }
         return { turn };
+      },
+    },
+    {
+      name: "set_thread_visibility",
+      description: `Change the visibility of a thread that you created: private (only its members), public-read (each user of this HD can read its history, including tool output), or public-read-write (each user can also send to it and use its terminal and portals, and so its husk, which holds your secrets and the project's secrets). The change applies to the thread's subthreads. Only the thread's creator can do this: another user gets forbidden. A deleted thread gets thread-deleted, and a subthread gets conflict: change its owner thread. An agent in a husk cannot call this: use an MCP token. Returns the thread. ${UNTRUSTED}`,
+      input: z.object({
+        threadId: THREAD_ID,
+        ...SetThreadVisibilityRequestSchema.shape,
+      }),
+      scope: "send",
+      handler: async (caller, args) => {
+        // An agent in a husk reads text from repos and tools; it never
+        // makes a thread public (#744).
+        if (caller.husk) {
+          throw new HttpError(
+            "forbidden",
+            "An agent in a husk cannot change a thread's visibility. Its creator changes it in the web UI or with an MCP token.",
+          );
+        }
+        const { threadId, visibility } = args as {
+          threadId: string;
+          visibility: "private" | "public-read" | "public-read-write";
+        };
+        const thread = await setThreadVisibility(
+          s,
+          caller.userId,
+          threadId,
+          visibility,
+          { details: { tokenId: caller.tokenId } },
+        );
+        return { thread };
       },
     },
     {

@@ -38,6 +38,8 @@ export type AuditAction =
   | "invite.accepted"
   | "thread.member-added"
   | "thread.member-removed"
+  | "thread.visibility-changed"
+  | "settings.thread-visibility-changed"
   | "admin.created"
   | "user.cap-changed"
   | "host.added"

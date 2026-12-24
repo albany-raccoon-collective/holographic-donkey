@@ -11,7 +11,7 @@ import type { GithubEventKind, WatchedRepo } from "./github-events.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
-import { memberThread, threadDeleted } from "./thread-access.ts";
+import { joinThread, threadDeleted, usableThread } from "./thread-access.ts";
 import type { Turns } from "./turns.ts";
 
 // GitHub subscriptions of threads (#579). A thread member subscribes a
@@ -339,13 +339,17 @@ export class GithubSubscriptions {
 
   constructor(private readonly deps: GithubSubscriptionsDeps) {}
 
-  /** A member subscribes the thread. Fails at a limit. */
+  /**
+   * A member subscribes the thread. Fails at a limit. A user who subscribes
+   * a `public-read-write` thread becomes a member, because each event
+   * message is sent as that user (#718).
+   */
   async subscribe(
     userId: string,
     threadId: string,
     input: SubscribeInput,
   ): Promise<GithubSubscription> {
-    const thread = await memberThread(this.deps.db, userId, threadId);
+    const { row: thread } = await usableThread(this.deps.db, userId, threadId);
     const db = this.deps.db;
     const credential = await db.query(
       "SELECT 1 FROM anthropic_credentials WHERE user_id = $1",
@@ -370,6 +374,7 @@ export class GithubSubscriptions {
     }
     const now = this.deps.now();
     const id = crypto.randomUUID();
+    let joined = false;
     await db.transaction(async (tx) => {
       // The thread and user locks make the limit checks hold for two calls
       // at the same time.
@@ -381,13 +386,8 @@ export class GithubSubscriptions {
       if (!locked) throw notFound();
       if (locked.deleted_at) throw threadDeleted();
       // Again with the lock: a member removed at the same time gets no
-      // subscription.
-      const member = await one(
-        tx,
-        "SELECT 1 FROM thread_members WHERE thread_id = $1 AND user_id = $2",
-        [threadId, userId],
-      );
-      if (!member) throw notFound();
+      // subscription. A visibility change takes the same lock (#718).
+      joined = await joinThread(tx, userId, threadId);
       // A subscription would start again if a person unarchives the thread.
       if (locked.archived_at) {
         throw new HttpError(
@@ -446,16 +446,18 @@ export class GithubSubscriptions {
         ],
       );
     });
+    // The open pages see the new member.
+    if (joined) this.deps.turns.onThreadChanged?.(threadId);
     return this.view(id);
   }
 
-  /** A member ends a subscription of the thread. */
+  /** A user who can write the thread ends a subscription of it (#718). */
   async unsubscribe(
     userId: string,
     threadId: string,
     subscriptionId: string,
   ): Promise<GithubSubscription> {
-    await memberThread(this.deps.db, userId, threadId);
+    await usableThread(this.deps.db, userId, threadId);
     const rows = await this.deps.db.query(
       `UPDATE github_subscriptions SET ended_at = $3, end_reason = 'unsubscribed'
        WHERE id = $1 AND thread_id = $2 AND ended_at IS NULL RETURNING id`,
@@ -477,9 +479,9 @@ export class GithubSubscriptions {
     return this.view(subscriptionId);
   }
 
-  /** A member's view of the thread's active subscriptions, oldest first. */
+  /** The active subscriptions of a thread that the user can read, oldest first. */
   async list(userId: string, threadId: string): Promise<GithubSubscription[]> {
-    await memberThread(this.deps.db, userId, threadId, "read");
+    await usableThread(this.deps.db, userId, threadId, "read");
     await this.endExpired();
     const rows = await this.deps.db.query(
       `SELECT * FROM github_subscriptions WHERE thread_id = $1 AND ended_at IS NULL

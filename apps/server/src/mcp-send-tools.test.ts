@@ -35,6 +35,7 @@ const SEND_TOOLS = [
   "archive_thread",
   "delete_husk",
   "retry_restore",
+  "set_thread_visibility",
 ];
 
 /** A token of the user, and an SDK client on /mcp with it. */

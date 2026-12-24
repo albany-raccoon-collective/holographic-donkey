@@ -1,4 +1,8 @@
-import type { ServicesView, StreamFrame } from "@holographic-donkey/protocol";
+import type {
+  ServicesView,
+  StreamFrame,
+  ThreadVisibility,
+} from "@holographic-donkey/protocol";
 
 /** The API's `ServicesView` shape (see API.md): a husk's latest services report. */
 export type { ServicesView };
@@ -10,6 +14,12 @@ export type StreamMessage = StreamFrame;
 export interface Subscriber {
   userId: string;
   sessionId: string;
+  /**
+   * True while the user is a member of the thread (#718). False for a user
+   * who reads a public thread. Each `thread` message updates it from the
+   * thread's members.
+   */
+  member: boolean;
   /**
    * Gets thread updates. A terminal socket has none: it only closes on a
    * lost access, and it does not keep the husk running.
@@ -35,16 +45,52 @@ export class ThreadEvents {
     };
   }
 
-  /** The threads that have at least one open stream. Only members open one. */
+  /**
+   * The threads that have at least one open stream of a member. The stream
+   * of a user who only reads a public thread does not keep its husk awake
+   * (#718).
+   */
   watched(): string[] {
     return [...this.subscribers]
-      .filter(([, set]) => [...set].some((subscriber) => subscriber.send))
+      .filter(([, set]) =>
+        [...set].some((subscriber) => subscriber.send && subscriber.member),
+      )
       .map(([threadId]) => threadId);
   }
 
+  /**
+   * Sends the message to each subscriber of the thread. A `thread` message
+   * gets `member` for each subscriber, from the thread's members (#718).
+   */
   publish(threadId: string, message: StreamMessage): void {
     for (const subscriber of this.subscribers.get(threadId) ?? []) {
-      subscriber.send?.(message);
+      if (message.type === "thread") {
+        const member = message.thread.members.some(
+          (user) => user.id === subscriber.userId,
+        );
+        subscriber.member = member;
+        subscriber.send?.({
+          ...message,
+          thread: { ...message.thread, member },
+        });
+      } else {
+        subscriber.send?.(message);
+      }
+    }
+  }
+
+  /**
+   * After a visibility change (#718), closes with 4403 the sockets that the
+   * new visibility does not allow to a non-member: all of them for
+   * `private`, and the terminals (sockets with no `send`) for `public-read`.
+   */
+  closeNonMembers(threadId: string, visibility: ThreadVisibility): void {
+    if (visibility === "public-read-write") return;
+    for (const subscriber of [...(this.subscribers.get(threadId) ?? [])]) {
+      if (subscriber.member) continue;
+      if (visibility === "private" || !subscriber.send) {
+        subscriber.close(4403, "not a member");
+      }
     }
   }
 

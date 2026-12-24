@@ -14,6 +14,7 @@ The peer tools on the server are in [`apps/server/API.md`](../../apps/server/API
 - It **never** declares `claude/channel/permission`, so no HD message can approve or deny a tool call.
 - It uses the legacy (2025-era) MCP negotiation, because a channel server that negotiates 2026-07-28 cannot deliver channel events.
 - It calls `peer_receive` (wait 25 s) in a loop, sends one `notifications/claude/channel` for each message, and then acks the messages with `peer_ack`.
+- After a page that gave no new message, it waits 1 s before the next `peer_receive`.
 - After an error it waits 1 s, 2 s, 4 s, and so on, at most 60 s, and tries again. After `rate-limited` it waits `retryAfterSeconds`, or 60 s.
 - A message that HD returns again before its ack goes to the session only once.
 - It logs JSON lines on stderr: IDs, error codes, and counts. It never logs the token or a message text.
@@ -69,7 +70,7 @@ Tools:
      "caFile": "/home/me/.config/hd-peer/hd-ca.pem"
    }
    ```
-   - `url`: the HD web origin. It must use `https`, except for `127.0.0.1` and `localhost`.
+   - `url`: the HD web origin. It must use `https`, except for the loopback hosts `127.0.0.1`, `localhost`, and `[::1]`.
    - `token`: the peer token.
    - `caFile` (optional): the root certificate of HD's `tls internal` certificate, in PEM. Caddy keeps it in `pki/authorities/local/root.crt` in its data directory. Without `caFile`, the system CAs are used.
    - `channel` (optional, default `true`): set it to `false` for a session without channels. Then `hd-peer` has no receive loop, and the session gets its messages only with `hd_inbox`. With `true`, the loop acks each message that it sends as an event.
@@ -108,7 +109,6 @@ The guarantee comes from them, not from the model:
      }
    }
    ```
-   Add an `allow` rule only for an `hd-agent husks` command that only reads.
 4. `hd-peer` has no permission relay. So each prompt goes to the person at the terminal or in the Remote Control app, and no HD message can answer it.
 5. Launch it as above: `claude --dangerously-load-development-channels server:hd`.
 

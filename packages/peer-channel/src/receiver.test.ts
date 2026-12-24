@@ -5,6 +5,7 @@ import {
   backoffMs,
   Claims,
   handle,
+  IDLE_WAIT_MS,
   MAX_BACKOFF_MS,
   runReceiver,
 } from "./receiver.ts";
@@ -88,11 +89,22 @@ test("rate-limited waits retryAfterSeconds, or 60 s without it", async () => {
     [
       new HdToolError("rate-limited", "slow down", 7),
       new HdToolError("rate-limited", "slow down"),
+      new HdToolError("rate-limited", "slow down", 3600),
       page(["a"]),
     ],
     1,
   );
-  expect(res.sleeps).toEqual([7000, MAX_BACKOFF_MS]);
+  expect(res.sleeps).toEqual([7000, MAX_BACKOFF_MS, 60_000]);
+});
+
+test("waits 1 s after a page that gave no new message", async () => {
+  const res = await runSteps(
+    [page(["a"]), page(["a"]), page([]), page([], ["bad"]), page(["a", "b"])],
+    2,
+  );
+  expect(res.delivered).toEqual(["a", "b"]);
+  expect(res.sleeps).toEqual([IDLE_WAIT_MS, IDLE_WAIT_MS, IDLE_WAIT_MS]);
+  expect(IDLE_WAIT_MS).toBe(1000);
 });
 
 test("a message is delivered once, also when HD returns it again before the ack", async () => {

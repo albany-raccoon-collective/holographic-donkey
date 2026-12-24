@@ -71,6 +71,7 @@
     },
     "packages/peer-channel": {
       "name": "@holographic-donkey/peer-channel",
+      "version": "0.1.0",
       "bin": {
         "hd-peer": "src/main.ts",
       },

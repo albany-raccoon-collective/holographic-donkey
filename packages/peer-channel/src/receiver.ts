@@ -4,6 +4,12 @@ import { channelEvent, type ReceivedMessage } from "./meta.ts";
 
 /** The `waitSeconds` of each `peer_receive`: the longest that HD allows. */
 export const WAIT_SECONDS = 25;
+/**
+ * The wait after a page that gave no new message, such as a page with only
+ * messages that HD returned again, so that the loop never calls HD at once
+ * again with no progress.
+ */
+export const IDLE_WAIT_MS = 1000;
 /** The longest wait after an error. */
 export const MAX_BACKOFF_MS = 60_000;
 
@@ -62,19 +68,22 @@ export const abortableSleep = (ms: number, signal: AbortSignal) =>
  * Gives each new message to `give`, then acks the messages that it gave,
  * the messages that it gave before, and the messages with a wrong shape.
  * A message whose `give` fails is not acked, so HD returns it again.
+ * Returns the number of new messages that it gave.
  */
 export async function handle(
   deps: Pick<ReceiverDeps, "hd" | "claims" | "log">,
   messages: ReceivedMessage[],
   dropped: string[],
   give: (message: ReceivedMessage) => Promise<void>,
-): Promise<void> {
+): Promise<number> {
   const done: string[] = [];
+  let given = 0;
   let failure: unknown;
   for (const message of messages) {
     if (deps.claims.claim(message.id)) {
       try {
         await give(message);
+        given++;
       } catch (error) {
         deps.claims.release(message.id);
         failure = error;
@@ -89,11 +98,13 @@ export async function handle(
   }
   if (done.length > 0) await deps.hd.ack(done);
   if (failure !== undefined) throw failure;
+  return given;
 }
 
 /**
  * The loop: `peer_receive`, one channel notification for each message, and
- * one `peer_ack`. After an error it waits (`backoffMs`, or the
+ * one `peer_ack`. After a page with no new message it waits
+ * `IDLE_WAIT_MS`. After an error it waits (`backoffMs`, or the
  * `retryAfterSeconds` of `rate-limited`) and tries again. It ends when the
  * signal aborts.
  */
@@ -106,11 +117,12 @@ export async function runReceiver(
     try {
       const { messages, dropped } = await deps.hd.receive(WAIT_SECONDS);
       if (signal.aborted) return;
-      await handle(deps, messages, dropped, async (message) => {
+      const given = await handle(deps, messages, dropped, async (message) => {
         await deps.deliver(channelEvent(message));
         deps.log.info("delivered", { messageId: message.id });
       });
       failures = 0;
+      if (given === 0) await deps.sleep(IDLE_WAIT_MS, signal);
     } catch (error) {
       if (signal.aborted) return;
       const wait =

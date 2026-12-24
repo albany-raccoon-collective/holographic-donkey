@@ -4,8 +4,10 @@ import {
   type HostAutoUpdateReport,
 } from "@holographic-donkey/protocol";
 import {
+  autoUpdateInfo,
   HOST_AUTO_UPDATE_ENDPOINT,
   HOST_AUTO_UPDATE_MAX_BODY_BYTES,
+  limitedText,
 } from "./host-auto-update.ts";
 import {
   activeUser,
@@ -91,6 +93,111 @@ test("a missing token, an unknown token, and a request from a browser are refuse
     ),
   ).toBe(true);
   expect(h.lines.join("\n")).not.toContain(a);
+});
+
+test("a body over 8 KiB with no token or a bad token gets 401, not 413, and stores no row (#702)", async () => {
+  const a = await addHost(h, "host-a");
+  const big = JSON.stringify({
+    ...REPORT,
+    lastResult: "x".repeat(HOST_AUTO_UPDATE_MAX_BODY_BYTES),
+  });
+  expect(big.length).toBeGreaterThan(HOST_AUTO_UPDATE_MAX_BODY_BYTES);
+  for (const headers of [{}, bearer(`${a}x`)]) {
+    const reply = await put(headers, big);
+    expect(reply.status).toBe(401);
+    expect(await reply.text()).toBe("Unknown host token.");
+  }
+  expect(await rows()).toEqual([]);
+});
+
+test("limitedText gives null for a Content-Length over 8 KiB with a small body (#702)", async () => {
+  const req = new Request("http://127.0.0.1/hosts/auto-update", {
+    method: "PUT",
+    headers: { "content-length": String(HOST_AUTO_UPDATE_MAX_BODY_BYTES + 1) },
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("{}"));
+        controller.close();
+      },
+    }),
+  });
+  expect(req.headers.get("content-length")).toBe(
+    String(HOST_AUTO_UPDATE_MAX_BODY_BYTES + 1),
+  );
+  expect(await limitedText(req, HOST_AUTO_UPDATE_MAX_BODY_BYTES)).toBeNull();
+  // The same small body with no Content-Length is read.
+  const small = new Request("http://127.0.0.1/hosts/auto-update", {
+    method: "PUT",
+    body: "{}",
+  });
+  expect(await limitedText(small, HOST_AUTO_UPDATE_MAX_BODY_BYTES)).toBe("{}");
+});
+
+test("a bad body gets 400 with plain text and no Zod issues (#702)", async () => {
+  const a = await addHost(h, "host-a");
+  for (const body of [
+    "not json",
+    JSON.stringify({ ...REPORT, extra: 1 }),
+    JSON.stringify({ ...REPORT, deployedCommit: "0963b9d" }),
+  ]) {
+    const reply = await put(bearer(a), body);
+    expect(reply.status).toBe(400);
+    expect(reply.headers.get("content-type")).toStartWith("text/plain");
+    const text = await reply.text();
+    expect(() => JSON.parse(text)).toThrow();
+    expect(text).not.toContain("issues");
+    expect(text).not.toContain("deployedCommit");
+  }
+});
+
+test("autoUpdateInfo never throws: a stored row that does not parse gives null and one warning with the host ID only (#702)", () => {
+  const warnings: [string, unknown][] = [];
+  const log = {
+    warn: (message: string, fields?: unknown) =>
+      warnings.push([message, fields]),
+  };
+  const at = new Date("2026-12-23T10:00:05Z");
+  expect(autoUpdateInfo("host-a", null, null, log)).toBeNull();
+  expect(autoUpdateInfo("host-a", REPORT, at, log)).toEqual({
+    report: REPORT,
+    receivedAt: at.toISOString(),
+  });
+  expect(warnings).toEqual([]);
+  for (const report of [
+    "{not json",
+    JSON.stringify({ ...REPORT, extra: 1 }),
+    { on: "yes" },
+  ]) {
+    warnings.length = 0;
+    expect(() => autoUpdateInfo("host-a", report, at, log)).not.toThrow();
+    expect(autoUpdateInfo("host-b", report, at, log)).toBeNull();
+    expect(warnings.at(-1)).toEqual([
+      "stored auto-update report does not parse",
+      { hostId: "host-b" },
+    ]);
+  }
+});
+
+test("GET /api/admin/hosts gives null and logs one warning for a stored report that is not JSON (#702)", async () => {
+  const hosts = await adminHosts();
+  await addHost(h, "host-a");
+  await h.db.query(
+    `INSERT INTO host_auto_updates (host_id, report, received_at)
+     VALUES ('host-a', '"{not json"'::jsonb, now())`,
+  );
+  const before = h.lines.length;
+  const list = await hosts();
+  expect(list.map((host) => [host.id, host.autoUpdate])).toEqual([
+    ["host-a", null],
+  ]);
+  const warned = h.lines
+    .slice(before)
+    .filter((line) =>
+      line.includes("stored auto-update report does not parse"),
+    );
+  expect(warned).toHaveLength(1);
+  expect(warned[0]).toContain('"hostId":"host-a"');
+  expect(warned[0]).not.toContain("not json");
 });
 
 test("a bad body gets 400, and a body over 8 KiB gets 413 (#702)", async () => {

@@ -4,6 +4,7 @@ import {
   type HostInfo,
 } from "@holographic-donkey/protocol";
 import type { Db } from "./db.ts";
+import type { Logger } from "./log.ts";
 
 /** The path and method of the auto-update report of a host (#702). */
 export const HOST_AUTO_UPDATE_ENDPOINT = {
@@ -62,20 +63,28 @@ export class HostAutoUpdates {
 }
 
 /**
- * `HostInfo.autoUpdate` from the `report` and `received_at` columns of a
- * `host_auto_updates` row, or null for no row or a row that does not parse.
+ * `HostInfo.autoUpdate` from the `report` and `received_at` columns of the
+ * `host_auto_updates` row of `hostId`, or null for no row. It never throws: a
+ * row that does not parse gives null and one warning with the host ID only.
  */
 export function autoUpdateInfo(
+  hostId: string,
   report: unknown,
   receivedAt: unknown,
+  log: Pick<Logger, "warn">,
 ): NonNullable<HostInfo["autoUpdate"]> | null {
-  if (report == null || receivedAt == null) return null;
-  const parsed = HostAutoUpdateReportSchema.safeParse(
-    typeof report === "string" ? JSON.parse(report) : report,
-  );
-  if (!parsed.success) return null;
-  return {
-    report: parsed.data,
-    receivedAt: new Date(receivedAt as string | Date).toISOString(),
-  };
+  if (report == null && receivedAt == null) return null;
+  try {
+    const parsed = HostAutoUpdateReportSchema.safeParse(
+      typeof report === "string" ? JSON.parse(report) : report,
+    );
+    const at = new Date(receivedAt as string | Date);
+    if (parsed.success && !Number.isNaN(at.getTime())) {
+      return { report: parsed.data, receivedAt: at.toISOString() };
+    }
+  } catch {
+    // Not JSON: the same as a report that does not parse.
+  }
+  log.warn("stored auto-update report does not parse", { hostId });
+  return null;
 }

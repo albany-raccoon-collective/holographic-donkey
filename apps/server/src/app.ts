@@ -855,16 +855,9 @@ export function createApp(deps: AppDeps): App {
       }
       const report = HostAutoUpdateReportSchema.safeParse(value);
       if (!report.success) {
-        return Response.json(
-          {
-            error: "invalid-request",
-            issues: report.error.issues.map((issue) => ({
-              path: issue.path.map(String),
-              message: issue.message,
-            })),
-          },
-          { status: 400 },
-        );
+        return new Response("The body is not an auto-update report.", {
+          status: 400,
+        });
       }
       await hostAutoUpdates.put(auth.hostId, report.data);
       return new Response(null, { status: 204 });

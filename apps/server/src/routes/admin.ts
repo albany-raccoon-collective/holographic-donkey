@@ -163,8 +163,10 @@ export function adminRoutes(s: Services): Route[] {
               husks: Number(row.husks),
               // Set on every host: null with no report (#702).
               autoUpdate: autoUpdateInfo(
+                id,
                 row.auto_update_report,
                 row.auto_update_received_at,
+                s.log,
               ),
             };
           }),

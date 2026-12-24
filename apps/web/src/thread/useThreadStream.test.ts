@@ -30,6 +30,7 @@ const thread: Thread = {
   activeTurnId: null,
   turnQueued: true,
   archivedAt: null,
+  deletedAt: null,
   restoreFailed: null,
   notices: [{ message: "Note", kind: null, at }],
   createdAt: at,

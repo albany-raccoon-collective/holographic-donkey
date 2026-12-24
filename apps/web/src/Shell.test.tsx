@@ -38,6 +38,7 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     activeTurnId: null,
     turnQueued: false,
     archivedAt: null,
+    deletedAt: null,
     parentThreadId: null,
     depth: 0,
     kind: "thread",

@@ -18,6 +18,7 @@ import {
 } from "../config.ts";
 import { randomToken, SecretBox, sha256 } from "../crypto.ts";
 import { createTestDb, type Db, prepareTestDb } from "../db.ts";
+import type { SocketHooks } from "../events.ts";
 import {
   type BranchProtection,
   type GithubApp,
@@ -267,6 +268,8 @@ export class FakeAnthropic {
 
 export interface Harness {
   app: App;
+  /** The app's socket hooks. A test sets `afterCheck` to make the gap of #753. */
+  socketHooks: SocketHooks;
   db: Db;
   clock: { t: number };
   /** Every log line the server wrote. */
@@ -355,7 +358,9 @@ export async function startServer(
   const box =
     kept?.box ??
     (await SecretBox.fromKey(crypto.getRandomValues(new Uint8Array(32))));
+  const socketHooks: SocketHooks = {};
   const app = createApp({
+    socketHooks,
     config,
     db,
     kv,
@@ -390,6 +395,7 @@ export async function startServer(
   };
   return {
     app,
+    socketHooks,
     db,
     clock,
     lines,

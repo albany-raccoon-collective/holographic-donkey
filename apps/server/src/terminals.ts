@@ -7,10 +7,12 @@ import type { ServerWebSocket } from "bun";
 import { z } from "zod";
 import type { AuditLog } from "./audit.ts";
 import { type Db, one } from "./db.ts";
-import type { ThreadEvents } from "./events.ts";
+import type { Subscriber, ThreadEvents } from "./events.ts";
+import { HttpError } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import { currentHuskId, JOB_TIMEOUT_MS } from "./husks.ts";
 import type { Logger } from "./log.ts";
+import { usableThread } from "./thread-access.ts";
 import type { Turns } from "./turns.ts";
 
 // The thread terminal (#77, #86): a browser WebSocket to the shared tmux
@@ -169,19 +171,47 @@ export class Terminal {
 
   start(): void {
     const { threadId, userId, sessionId, member } = this.ws.data;
-    this.unsubscribe = this.deps.events.subscribe(threadId, {
+    const subscriber: Subscriber = {
       userId,
       sessionId,
       member,
       close: (code, reason) => this.close(code, reason),
-    });
+    };
+    this.unsubscribe = this.deps.events.subscribe(threadId, subscriber);
     this.recordedOpen = this.recordOpen().catch((error) =>
       this.deps.log.error("terminal audit failed", { threadId, error }),
     );
-    void this.connect().catch((error) => {
-      this.deps.log.error("terminal open failed", { threadId, error });
-      this.close(1011, "The server could not open the terminal.");
-    });
+    void this.checkAgain(subscriber)
+      // A refused check closed the socket, so `connect` does nothing.
+      .then(() => this.connect())
+      .catch((error) => {
+        this.deps.log.error("terminal open failed", { threadId, error });
+        this.close(1011, "The server could not open the terminal.");
+      });
+  }
+
+  /**
+   * Checks the write access again after the subscribe: a visibility change
+   * or a member removal between the upgrade's check and the subscribe closed
+   * no socket (#753). If it refuses, the socket closes with 4403.
+   */
+  private async checkAgain(subscriber: Subscriber): Promise<void> {
+    const { threadId, userId } = this.ws.data;
+    try {
+      const { member } = await usableThread(
+        this.deps.db,
+        userId,
+        threadId,
+        "write",
+      );
+      subscriber.member = member;
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      // A thread deleted in the gap closes as `closeThread` does.
+      if (error.code === "thread-deleted") {
+        this.close(4404, "thread deleted");
+      } else this.close(4403, "not a member");
+    }
   }
 
   /** A text frame from the browser: only a resize. */

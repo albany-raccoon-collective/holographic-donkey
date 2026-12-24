@@ -622,3 +622,72 @@ test("no terminal opens while a pause runs for the husk; it opens after a wake",
   ]);
   expect(term.texts).toEqual([{ type: "ready" }]);
 });
+
+/**
+ * Runs `change` once, in the gap between the upgrade's access check of the
+ * user's next terminal and its subscribe (#753).
+ */
+function inTheGap(userId: string, change: () => Promise<unknown>) {
+  h.socketHooks.afterCheck = async (kind, _threadId, checked) => {
+    if (kind !== "terminal" || checked !== userId) return;
+    h.socketHooks.afterCheck = undefined;
+    await change();
+  };
+}
+
+const setVisibility = (
+  user: ActiveUser,
+  threadId: string,
+  visibility: string,
+) =>
+  user.client.req("PATCH", `/api/threads/${threadId}/visibility`, {
+    visibility,
+  });
+
+test("a change to private or a member removal between the upgrade's check and the subscribe closes the terminal with 4403 (#753)", async () => {
+  const { alice, bob, threadId, terminals } = await setup();
+  await runTurn(alice, threadId);
+  const eve = await activeUser(h, "eve");
+  expect(
+    (await setVisibility(alice, threadId, "public-read-write")).status,
+  ).toBe(200);
+  inTheGap(eve.id, () => setVisibility(alice, threadId, "private"));
+  const eveTerm = openTerminal(eve, threadId);
+  expect((await eveTerm.closed).code).toBe(4403);
+
+  inTheGap(bob.id, () =>
+    alice.client.req("DELETE", `/api/threads/${threadId}/members/${bob.id}`),
+  );
+  const bobTerm = openTerminal(bob, threadId);
+  expect((await bobTerm.closed).code).toBe(4403);
+  // Neither socket opened a channel to the husk.
+  expect(terminals).toHaveLength(0);
+});
+
+test("a member removed in the gap of a public-read-write thread keeps the terminal as a non-member, and a change to public-read closes it (#753)", async () => {
+  const { alice, bob, threadId } = await setup();
+  await runTurn(alice, threadId);
+  expect(
+    (await setVisibility(alice, threadId, "public-read-write")).status,
+  ).toBe(200);
+  inTheGap(bob.id, () =>
+    alice.client.req("DELETE", `/api/threads/${threadId}/members/${bob.id}`),
+  );
+  const bobTerm = openTerminal(bob, threadId);
+  await bobTerm.ready();
+  expect((await setVisibility(alice, threadId, "public-read")).status).toBe(
+    200,
+  );
+  expect((await bobTerm.closed).code).toBe(4403);
+});
+
+test("a thread delete between the upgrade's check and the subscribe closes the terminal with 4404 (#753)", async () => {
+  const { alice, bob, threadId, terminals } = await setup();
+  await runTurn(alice, threadId);
+  inTheGap(bob.id, () =>
+    alice.client.req("DELETE", `/api/threads/${threadId}`),
+  );
+  const bobTerm = openTerminal(bob, threadId);
+  expect((await bobTerm.closed).code).toBe(4404);
+  expect(terminals).toHaveLength(0);
+});

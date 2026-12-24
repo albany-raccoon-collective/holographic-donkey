@@ -21,11 +21,27 @@ export interface Subscriber {
    */
   member: boolean;
   /**
-   * Gets thread updates. A terminal socket has none: it only closes on a
-   * lost access, and it does not keep the husk running.
+   * Gets thread updates. A terminal or portal socket has none: it only
+   * closes on a lost access, and it does not keep the husk running.
    */
   send?(message: StreamMessage): void;
   close(code: number, reason: string): void;
+}
+
+/** What kind of socket subscribes: a thread stream, a terminal, or a portal. */
+export type SocketKind = "thread" | "terminal" | "portal";
+
+/** Test hooks of the sockets that subscribe to `ThreadEvents` (#753). */
+export interface SocketHooks {
+  /**
+   * Runs after the access check of a socket and before its subscribe. A test
+   * changes the access here, to make the gap that the second check covers.
+   */
+  afterCheck?(
+    kind: SocketKind,
+    threadId: string,
+    userId: string,
+  ): Promise<void>;
 }
 
 /**
@@ -82,7 +98,8 @@ export class ThreadEvents {
   /**
    * After a visibility change (#718), closes with 4403 the sockets that the
    * new visibility does not allow to a non-member: all of them for
-   * `private`, and the terminals (sockets with no `send`) for `public-read`.
+   * `private`, and the terminals and portals (sockets with no `send`) for
+   * `public-read`.
    */
   closeNonMembers(threadId: string, visibility: ThreadVisibility): void {
     if (visibility === "public-read-write") return;

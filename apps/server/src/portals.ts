@@ -19,6 +19,7 @@ import { SESSION_IDLE_MS } from "./auth/sessions.ts";
 import type { Config } from "./config.ts";
 import { randomToken, sha256 } from "./crypto.ts";
 import { type Db, one, type Row } from "./db.ts";
+import type { SocketHooks, Subscriber, ThreadEvents } from "./events.ts";
 import {
   body,
   HttpError,
@@ -93,6 +94,9 @@ export interface PortalsDeps {
   hub: HostHub;
   turns: Turns;
   huskServices: HuskServices;
+  /** Closes the open portal WebSockets of a user who loses access (#753). */
+  events: ThreadEvents;
+  socketHooks?: SocketHooks;
   now: () => Date;
 }
 
@@ -295,6 +299,14 @@ class ChannelSocket extends Duplex {
   unref() {
     return this;
   }
+}
+
+/** The user of a valid portal session (see `Portals.user`). */
+interface PortalUser {
+  userId: string;
+  /** The web session of the portal session. */
+  sessionId: string;
+  member: boolean;
 }
 
 export class Portals {
@@ -668,13 +680,16 @@ export class Portals {
   private async user(
     req: http.IncomingMessage,
     target: PortalTarget,
-  ): Promise<string | undefined> {
+  ): Promise<PortalUser | undefined> {
     const token = parseCookies(req.headers.cookie ?? null)[PORTAL_COOKIE];
     if (!token) return undefined;
     const [live, params] = this.liveSession(this.deps.now());
     const row = await one(
       this.deps.db,
-      `SELECT s.user_id FROM portal_sessions ps
+      `SELECT s.user_id, s.id AS session_id,
+         EXISTS (SELECT 1 FROM thread_members m
+                 WHERE m.thread_id = t.id AND m.user_id = s.user_id) AS is_member
+       FROM portal_sessions ps
        JOIN sessions s ON s.id = ps.session_id
        JOIN threads t ON t.id = ps.thread_id
        JOIN portals p ON p.thread_id = ps.thread_id AND p.port = ps.port
@@ -682,7 +697,13 @@ export class Portals {
          AND t.deleted_at IS NULL AND ${canWriteSql("t", "s.user_id")}`,
       [...params, sha256(token), target.threadId, target.port],
     );
-    return row?.user_id as string | undefined;
+    return (
+      row && {
+        userId: row.user_id as string,
+        sessionId: row.session_id as string,
+        member: row.is_member === true,
+      }
+    );
   }
 
   /** The checks every portal request and upgrade passes first. */
@@ -729,7 +750,7 @@ export class Portals {
       });
       return;
     }
-    const userId = await this.user(req, target);
+    const userId = (await this.user(req, target))?.userId;
     if (!userId) {
       res.writeHead(302, {
         location: `${this.deps.config.webOrigin}/api/portals/authorize?host=${encodeURIComponent(target.host)}&path=${encodeURIComponent(req.url as string)}`,
@@ -1064,10 +1085,36 @@ export class Portals {
     if (RESERVED.test(pathname)) {
       return refuse(404, "Paths that start with /__hd/ belong to the portal.");
     }
-    const userId = await this.user(req, target);
-    if (!userId) return refuse(401, "Load the portal page first to log in.");
-    const husk = await this.ready(target, userId, false);
+    const login = () => refuse(401, "Load the portal page first to log in.");
+    const user = await this.user(req, target);
+    if (!user) return login();
+    await this.deps.socketHooks?.afterCheck?.(
+      "portal",
+      target.threadId,
+      user.userId,
+    );
+    // The socket closes when the user loses write access, as a terminal does
+    // (#753). It relays raw bytes, so it ends with no close frame.
+    const subscriber: Subscriber = {
+      userId: user.userId,
+      sessionId: user.sessionId,
+      member: user.member,
+      close: () => socket.destroy(),
+    };
+    const unsubscribe = this.deps.events.subscribe(target.threadId, subscriber);
+    socket.on("close", unsubscribe);
+    // A socket that closed in the gap already had its close event.
+    if (socket.destroyed) {
+      unsubscribe();
+      return;
+    }
+    // A loss of access between the check and the subscribe closed no socket.
+    const again = await this.user(req, target);
+    if (!again) return login();
+    subscriber.member = again.member;
+    const husk = await this.ready(target, user.userId, false);
     if ("status" in husk) return refuse(husk.status, husk.text);
+    if (socket.destroyed) return;
     const channel = this.connect(husk.hostId, husk.huskId, target.port);
     const headers = this.forwardHeaders(req, target);
     headers.connection = "Upgrade";

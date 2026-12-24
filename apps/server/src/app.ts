@@ -17,7 +17,12 @@ import { Sessions } from "./auth/sessions.ts";
 import type { Config } from "./config.ts";
 import { type SecretBox, safeEqual, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
-import { type StreamMessage, ThreadEvents } from "./events.ts";
+import {
+  type SocketHooks,
+  type StreamMessage,
+  type Subscriber,
+  ThreadEvents,
+} from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import { GithubEventStore, GithubPoller } from "./github-events.ts";
 import { GithubSubscriptions } from "./github-subscriptions.ts";
@@ -89,6 +94,8 @@ export interface AppDeps {
   worktreeExecWaitMs?: number;
   /** The MCP tools. Default: `mcpTools`. Tests add tools here. */
   mcpTools?: (s: Services) => McpTool[];
+  /** Test hooks of the thread stream, terminal, and portal sockets. */
+  socketHooks?: SocketHooks;
 }
 
 type ThreadStreamData = {
@@ -243,6 +250,8 @@ export function createApp(deps: AppDeps): App {
     hub,
     turns,
     huskServices,
+    events,
+    socketHooks: deps.socketHooks,
     now,
   });
   secrets.portalPattern = (threadId) => portals.urlPattern(threadId);
@@ -543,6 +552,7 @@ export function createApp(deps: AppDeps): App {
       if (error instanceof HttpError) return error.toResponse();
       throw error;
     }
+    await deps.socketHooks?.afterCheck?.(kind, threadId, auth.user.id);
     const common = {
       threadId,
       userId: auth.user.id,
@@ -678,7 +688,7 @@ export function createApp(deps: AppDeps): App {
           if (message.type === "agent-event" && message.seq <= seq) return;
           ws.send(JSON.stringify(message));
         };
-        data.unsubscribe = events.subscribe(threadId, {
+        const subscriber: Subscriber = {
           userId: data.userId,
           sessionId: data.sessionId,
           member: data.member,
@@ -687,12 +697,32 @@ export function createApp(deps: AppDeps): App {
             else forward(message);
           },
           close: (code, reason) => ws.close(code, reason),
-        });
+        };
+        data.unsubscribe = events.subscribe(threadId, subscriber);
         try {
+          // A visibility change or a member removal between the upgrade's
+          // check and the subscribe closed no socket, so check again (#753).
+          try {
+            ({ member: subscriber.member } = await usableThread(
+              db,
+              data.userId,
+              threadId,
+              "read",
+            ));
+            data.member = subscriber.member;
+          } catch (error) {
+            if (!(error instanceof HttpError)) throw error;
+            // The close handler unsubscribes, and touches no husk for a user
+            // who lost access.
+            data.member = false;
+            ws.close(4403, "not a member");
+            return;
+          }
           // An open thread page is an interaction; the sweeper renews it. The
           // subscribe comes before the first await, so a sweep during this
           // touch sees the stream, and a close during it unsubscribes. A
-          // non-member only reads, so the page is no interaction (#718).
+          // non-member only reads, so the page is no interaction (#718). The
+          // member value is the one of the second check.
           if (data.member) await turns.husks.touch(threadId);
           for (;;) {
             const page = await storedEvents(db, threadId, seq, 1000);

@@ -16,6 +16,7 @@ import {
   listThreads,
   MESSAGE_FIELDS,
   readEvents,
+  retryRestore,
   sendMessage,
   startSubthread,
   startThread,
@@ -132,6 +133,7 @@ const audited = (
     | "mcp.turn-cancelled"
     | "mcp.thread-archived"
     | "mcp.husk-deleted"
+    | "mcp.restore-retried"
     | "mcp.github-subscribed"
     | "mcp.github-unsubscribed",
   caller: McpCaller,
@@ -516,6 +518,18 @@ export function mcpTools(s: Services): McpTool[] {
         const deleted = await deleteHusk(s, caller.userId, threadId);
         if (deleted) await audited(s, "mcp.husk-deleted", caller, threadId);
         return { deleted };
+      },
+    },
+    {
+      name: "retry_restore",
+      description: `Retry the failed restore of a thread that you are a member of (#739). Use it when get_thread shows restoreFailed and the cause is fixed: each new message to a blocked thread fails at once. It clears restoreFailed and keeps the saved work and the Claude Code session, and posts a notice. The result is the thread. The next message starts a new husk that restores the saved work again; if that restore fails too, the thread is blocked again. A thread that is not blocked gets not-blocked. ${UNTRUSTED}`,
+      input: z.object({ threadId: THREAD_ID }),
+      scope: "send",
+      handler: async (caller, args) => {
+        const threadId = args.threadId as string;
+        await retryRestore(s, caller.userId, threadId);
+        await audited(s, "mcp.restore-retried", caller, threadId);
+        return { thread: await getThread(s, caller.userId, threadId) };
       },
     },
   ];

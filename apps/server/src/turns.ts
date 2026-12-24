@@ -134,6 +134,9 @@ export const WORKTREE_NOT_REMOVED_KIND = "worktree-not-removed";
 /** What `startFresh` did. */
 export type StartFreshOutcome = "done" | "not-blocked" | "delete-failed";
 
+/** What `retryRestore` did (#739). */
+export type RetryRestoreOutcome = "done" | "not-blocked" | "deleted";
+
 /** What `undeleteThread` did (#717, #720). */
 export type UndeleteOutcome =
   | "done"
@@ -2352,6 +2355,47 @@ export class Turns {
             `${username} chose Start fresh. The saved work of the last husk is deleted. The next turn starts a new husk and a new Claude Code session.`,
             this.deps.now(),
           ],
+        );
+      });
+      this.huskChanged(threadId);
+      return "done";
+    });
+  }
+
+  /**
+   * Retry restore on a thread that a failed restore blocks (#739). Clears
+   * the block and posts a notice, and keeps the backup and the Claude Code
+   * session, so the next turn spawns a husk that restores the backup again.
+   * If that restore fails too, the spawn blocks the thread again, as before.
+   * It takes the lock of Start fresh, so a retry and a Start fresh, or two
+   * retries, give one result. As for Start fresh, a subthread clears the
+   * block of its husk's owner (#613).
+   */
+  async retryRestore(
+    threadId: string,
+    username: string,
+  ): Promise<RetryRestoreOutcome> {
+    threadId = await this.huskOwner(threadId);
+    return this.withThread(threadId, async () => {
+      const thread = await one(
+        this.deps.db,
+        "SELECT restore_failed_at, deleted_at FROM threads WHERE id = $1",
+        [threadId],
+      );
+      if (thread?.deleted_at) return "deleted";
+      if (!thread?.restore_failed_at) return "not-blocked";
+      await this.deps.db.transaction(async (tx) => {
+        // restore_retried_at is NULL, so the spawn tries again one more
+        // time on the backup's host if the first restore fails.
+        await tx.query(
+          `UPDATE threads SET restore_retried_at = NULL,
+             restore_failed_message = NULL, restore_failed_at = NULL
+           WHERE id = $1`,
+          [threadId],
+        );
+        await tx.query(
+          "INSERT INTO thread_notices (thread_id, message, created_at) VALUES ($1, $2, $3)",
+          [threadId, `${username} retried the restore.`, this.deps.now()],
         );
       });
       this.huskChanged(threadId);

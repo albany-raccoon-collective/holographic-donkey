@@ -122,6 +122,7 @@ export function PeersPage({
               me={me}
               people={[...people.values()]}
               choices={choices}
+              threadsLoaded={threads !== undefined}
               threadOf={threadOf}
               userName={userName}
               onChange={changed}
@@ -441,6 +442,7 @@ function PeerCard({
   me,
   people,
   choices,
+  threadsLoaded,
   threadOf,
   userName,
   onChange,
@@ -449,6 +451,8 @@ function PeerCard({
   me: User;
   people: User[];
   choices: Thread[];
+  /** False while the thread list is not loaded, or its load failed. */
+  threadsLoaded: boolean;
   threadOf: ThreadOf;
   userName: UserName;
   onChange: () => void;
@@ -461,7 +465,9 @@ function PeerCard({
   const path = `/api/peers/${encodeURIComponent(peer.id)}`;
   // A linked thread that is not a choice now: deleted, or the owner left it.
   // The server refuses it in a PATCH, so the Edit form drops it (#709).
-  const isChoice = (id: string) => choices.some((thread) => thread.id === id);
+  // With no thread list, nothing is known to be gone, so all IDs stay.
+  const isChoice = (id: string) =>
+    !threadsLoaded || choices.some((thread) => thread.id === id);
   const unavailable = peer.threadIds.filter((id) => !isChoice(id)).length;
 
   const save = (event: FormEvent) => {

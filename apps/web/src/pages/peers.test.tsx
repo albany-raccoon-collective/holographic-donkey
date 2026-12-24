@@ -369,6 +369,40 @@ describe("Peers page (#709)", () => {
     ]);
   });
 
+  test("Edit says when 1 linked thread is no longer available", async () => {
+    const page = await openPage({
+      ...deploy,
+      threadIds: ["thread-1", "thread-3"],
+    });
+    await step(() => button(card(page, "chocolate-deploy"), "Edit").click());
+    expect(card(page, "chocolate-deploy").textContent).toContain(
+      "1 linked thread is no longer available and will be removed when you save.",
+    );
+  });
+
+  test("with no thread list, Edit keeps the linked threads and shows no notice", async () => {
+    await reauthenticated();
+    net.answer("GET /api/peers", listOf(deploy));
+    const page = await render(<PeersPage me={alice} threads={undefined} />);
+    await settle();
+    await step(() => button(card(page, "chocolate-deploy"), "Edit").click());
+    const peer = card(page, "chocolate-deploy");
+    expect(peer.textContent).not.toContain("no longer available");
+    await step(() => typeInto(field(peer, "Description"), "The deploy agent."));
+    await step(() => check(peer, "Open").click());
+    net.answer("PATCH /api/peers/peer-1", {
+      status: 200,
+      body: { peer: { ...deploy, mode: "open" } },
+    });
+    net.answer("GET /api/peers", listOf({ ...deploy, mode: "open" }));
+    await step(() => button(peer, "Save").click());
+    await settle();
+    // The links do not change, so the body has no threadIds.
+    expect(net.sent("PATCH /api/peers/peer-1").map((c) => c.body)).toEqual([
+      { mode: "open" },
+    ]);
+  });
+
   test("the owner edits the linked threads and the allowed senders", async () => {
     await reauthenticated();
     const page = await openPage(deploy);

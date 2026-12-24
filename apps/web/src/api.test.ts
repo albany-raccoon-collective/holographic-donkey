@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { UsageResponseSchema } from "@holographic-donkey/protocol";
+import {
+  AdminHostListResponseSchema,
+  UsageResponseSchema,
+} from "@holographic-donkey/protocol";
 import {
   createFakeApi,
   FAKE_PASSWORD,
@@ -453,6 +456,24 @@ describe("web UI source", () => {
       await rm(outdir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe("fake API hosts (#733)", () => {
+  test("the hosts match the contract, and one host is refused for its protocol version", async () => {
+    const { api } = setup();
+    await logIn(api, "alice");
+    const { hosts } = AdminHostListResponseSchema.parse(
+      await api.get("/api/admin/hosts"),
+    );
+    expect(
+      Object.fromEntries(hosts.map((host) => [host.id, host.registration])),
+    ).toEqual({
+      chocolate: "accepted",
+      vanilla: "none",
+      strawberry: "refused-protocol",
+      mint: "accepted",
+    });
+  });
 });
 
 describe("fake API lifecycle", () => {

@@ -754,6 +754,11 @@ tr.total td {
   color: var(--accent);
 }
 
+.badge.refused {
+  background: #fff5f5;
+  color: var(--bad);
+}
+
 .cards {
   list-style: none;
   padding: 0;

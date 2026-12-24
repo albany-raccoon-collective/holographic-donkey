@@ -71,7 +71,7 @@ The project caps are 12 CPU, 24 GiB memory, and 40 GiB disk in total. Delete you
 | `apps/web` | Web UI track |
 | `apps/host-agent` | Host track |
 | `packages/protocol` | Contracts track (orchestrator) |
-| `packages/model-proxy`, `packages/agent-runner` | Agent track |
+| `packages/model-proxy`, `packages/agent-runner`, `packages/peer-channel` | Agent track |
 | `husk` | Host track, except `apiKeyHelper` (agent track) |
 | `spikes` | Each spike issue owns its own folder |
 | `docs` | Each design issue owns its own document. `docs/README.md` is the tooling track's |

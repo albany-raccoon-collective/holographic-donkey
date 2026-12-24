@@ -584,6 +584,29 @@ describe("the peer token on /mcp", () => {
 });
 
 describe("send_to_peer and the peer modes", () => {
+  test("send_to_peer from a deleted thread gets thread-deleted for a member, and not-found for a non-member (#720)", async () => {
+    const { alice, bob, t } = await fixture();
+    const peer = await makePeer(alice, { mode: "open", threadIds: [t] });
+    expect((await alice.client.req("DELETE", `/api/threads/${t}`)).status).toBe(
+      204,
+    );
+    const args = {
+      peerId: peer.id,
+      threadId: t,
+      text: "From a deleted thread",
+      messageId: crypto.randomUUID(),
+    };
+    const aliceToken = await mcpClient((await userToken(alice)).value);
+    expect((await aliceToken.call("send_to_peer", args)).error.code).toBe(
+      "thread-deleted",
+    );
+    const bobToken = await mcpClient((await userToken(bob)).value);
+    expect((await bobToken.call("send_to_peer", args)).error.code).toBe(
+      "not-found",
+    );
+    expect(await peerMessageRows()).toEqual([]);
+  });
+
   test("off: send_to_peer fails with peer-not-allowed and makes no row, also from a linked thread", async () => {
     const { alice, t } = await fixture();
     const peer = await makePeer(alice, { mode: "off", threadIds: [t] });

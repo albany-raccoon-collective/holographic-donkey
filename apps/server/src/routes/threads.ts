@@ -515,11 +515,17 @@ export async function undeleteThread(
   }
   const id = thread.id as string;
   const outcome = await s.turns.undeleteThread(id, username);
-  if (outcome === "owner-deleted") {
+  if (outcome === "subthread-owner-deleted") {
     throw new HttpError(
       "thread-deleted",
-      "This subthread runs in the husk of a deleted thread. Undelete that thread first.",
+      "Undelete the subthread's owner thread first",
     );
+  }
+  if (outcome === "subthread") {
+    throw new HttpError("thread-deleted", "A subthread cannot be undeleted.");
+  }
+  if (outcome === "project-deleted") {
+    throw new HttpError("thread-deleted", "The project is deleted.");
   }
   if (outcome === "done") await publishThread(s, id);
 }
@@ -607,34 +613,35 @@ export function threadRoutes(s: Services): Route[] {
           ctx.params.id as string,
         );
         creatorOnly(thread, user(ctx).id);
-        await s.db.transaction(async (tx) => {
-          // A start of a subthread takes this row with FOR KEY SHARE, so
-          // this sees each subthread that commits first (#613).
-          await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
-            thread.id,
-          ]);
-          const subthreads = await tx.query(
-            "SELECT 1 FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL LIMIT 1",
-            [thread.id],
-          );
-          if (subthreads.length > 0) {
-            throw new HttpError(
-              "thread-has-subthreads",
-              "Subthreads run in this thread's husk. Delete them first.",
+        const commit = () =>
+          s.db.transaction(async (tx) => {
+            // A start of a subthread takes this row with FOR KEY SHARE, so
+            // this sees each subthread that commits first (#613).
+            await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
+              thread.id,
+            ]);
+            const subthreads = await tx.query(
+              "SELECT 1 FROM threads WHERE husk_thread_id = $1 AND deleted_at IS NULL LIMIT 1",
+              [thread.id],
             );
-          }
-          await tx.query("UPDATE threads SET deleted_at = $2 WHERE id = $1", [
-            thread.id,
-            s.now(),
-          ]);
-          await GithubSubscriptions.endForThread(
-            tx,
-            thread.id as string,
-            "deleted",
-            s.now(),
-          );
-        });
-        await s.turns.deleteThread(thread.id as string);
+            if (subthreads.length > 0) {
+              throw new HttpError(
+                "thread-has-subthreads",
+                "Subthreads run in this thread's husk. Delete them first.",
+              );
+            }
+            await tx.query("UPDATE threads SET deleted_at = $2 WHERE id = $1", [
+              thread.id,
+              s.now(),
+            ]);
+            await GithubSubscriptions.endForThread(
+              tx,
+              thread.id as string,
+              "deleted",
+              s.now(),
+            );
+          });
+        await s.turns.deleteThread(thread.id as string, commit);
         s.events.closeThread(thread.id as string, 4404);
         return noContent();
       },

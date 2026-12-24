@@ -300,8 +300,20 @@ describe("reads of a deleted thread", () => {
     const { alice, bob, carol, projectId, threadId } = await deletedFixture();
     const live = await alice.client.req("POST", "/api/threads", { projectId });
     const liveId = live.body.thread.id as string;
-    expect(await listIds(alice)).toEqual([liveId]);
-    expect(await listIds(alice, "?deleted=false")).toEqual([liveId]);
+    // A live archived thread is never in the deleted list, and an archived
+    // deleted thread is in it.
+    const archived = await alice.client.req("POST", "/api/threads", {
+      projectId,
+    });
+    const archivedId = archived.body.thread.id as string;
+    await alice.client.req("POST", `/api/threads/${archivedId}/archive`, {});
+    await h.db.query("UPDATE threads SET archived_at = now() WHERE id = $1", [
+      threadId,
+    ]);
+    // Both threads have the same created_at, so their order is by ID.
+    const both = [archivedId, liveId].sort();
+    expect((await listIds(alice)).sort()).toEqual(both);
+    expect((await listIds(alice, "?deleted=false")).sort()).toEqual(both);
     expect(await listIds(alice, "?deleted=true")).toEqual([threadId]);
     expect(await listIds(bob)).toEqual([]);
     expect(await listIds(bob, "?deleted=true")).toEqual([threadId]);
@@ -315,7 +327,13 @@ describe("reads of a deleted thread", () => {
     const { alice, bob, carol, projectId, threadId } = await deletedFixture();
     const live = await alice.client.req("POST", "/api/threads", { projectId });
     const liveId = live.body.thread.id as string;
-    // An archived deleted thread is in the deleted list too.
+    const archived = await alice.client.req("POST", "/api/threads", {
+      projectId,
+    });
+    const archivedId = archived.body.thread.id as string;
+    await alice.client.req("POST", `/api/threads/${archivedId}/archive`, {});
+    // An archived deleted thread is in the deleted list too, and a live
+    // archived thread is not.
     await h.db.query("UPDATE threads SET archived_at = now() WHERE id = $1", [
       threadId,
     ]);
@@ -326,9 +344,10 @@ describe("reads of a deleted thread", () => {
           .threads as { id: string }[]
       ).map((t) => t.id);
     expect(await ids({})).toEqual([liveId]);
-    expect(await ids({ archived: true })).toEqual([]);
+    expect(await ids({ archived: true })).toEqual([archivedId]);
     expect(await ids({ deleted: true })).toEqual([threadId]);
     expect(await ids({ deleted: true, archived: false })).toEqual([threadId]);
+    expect(await ids({ deleted: true, archived: true })).toEqual([threadId]);
     const listed = await call(aliceValue, "list_threads", { deleted: true });
     const [stored] = await h.db.query<{ deleted_at: string }>(
       "SELECT deleted_at FROM threads WHERE id = $1",
@@ -670,7 +689,7 @@ describe("undelete", () => {
     expect(resumed.at(-1)).toBeNull();
   });
 
-  test("a subthread whose owner is deleted stays deleted", async () => {
+  test("a subthread cannot be undeleted, also after its owner is undeleted", async () => {
     const { alice, projectId, threadId } = await deletedFixture();
     const sub = await alice.client.req("POST", "/api/threads", { projectId });
     const subId = sub.body.thread.id as string;
@@ -678,26 +697,112 @@ describe("undelete", () => {
       "UPDATE threads SET husk_thread_id = $2, deleted_at = now() WHERE id = $1",
       [subId, threadId],
     );
-    const reply = await alice.client.req(
-      "POST",
-      `/api/threads/${subId}/undelete`,
-      {},
-    );
-    expect([reply.status, reply.body.error.code]).toEqual([
+    const undelete = (id: string) =>
+      alice.client.req("POST", `/api/threads/${id}/undelete`, {});
+    const whileOwnerDeleted = await undelete(subId);
+    expect([
+      whileOwnerDeleted.status,
+      whileOwnerDeleted.body.error.code,
+      whileOwnerDeleted.body.error.message,
+    ]).toEqual([
       409,
       "thread-deleted",
+      "Undelete the subthread's owner thread first",
     ]);
-    // Undelete the owner first, then the subthread.
-    expect(
-      (await alice.client.req("POST", `/api/threads/${threadId}/undelete`, {}))
-        .status,
-    ).toBe(204);
-    expect(
-      (await alice.client.req("POST", `/api/threads/${subId}/undelete`, {}))
-        .status,
-    ).toBe(204);
+    expect((await undelete(threadId)).status).toBe(204);
+    const afterOwner = await undelete(subId);
+    expect([
+      afterOwner.status,
+      afterOwner.body.error.code,
+      afterOwner.body.error.message,
+    ]).toEqual([409, "thread-deleted", "A subthread cannot be undeleted."]);
     expect(
       (await alice.client.req("GET", `/api/threads/${subId}`)).body.thread
+        .deletedAt,
+    ).not.toBeNull();
+  });
+
+  test("a thread of a deleted project cannot be undeleted", async () => {
+    const { alice, projectId, threadId } = await deletedFixture();
+    expect(
+      (await alice.client.req("DELETE", `/api/projects/${projectId}`)).status,
+    ).toBe(204);
+    const reply = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/undelete`,
+      {},
+    );
+    expect([
+      reply.status,
+      reply.body.error.code,
+      reply.body.error.message,
+    ]).toEqual([409, "thread-deleted", "The project is deleted."]);
+    expect(await listIds(alice)).toEqual([]);
+    expect(
+      (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread
+        .deletedAt,
+    ).not.toBeNull();
+  });
+
+  test("an undelete in the gap between the delete's commit and its delete jobs waits, and the husk still gets its delete job", async () => {
+    const { alice, threadId, jobs } = await deletedFixture({ remove: false });
+    const [old] = await h.db.query<{ id: string }>(
+      "SELECT id FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    // Hold the delete after its commit, before it picks the husks to delete.
+    const turns = h.app.services.turns as unknown as {
+      revokeGitTokens: (huskId: string) => Promise<void>;
+      undeleteThread: (threadId: string, username: string) => Promise<unknown>;
+    };
+    const revoke = turns.revokeGitTokens.bind(turns);
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached = () => {};
+    const inGap = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    turns.revokeGitTokens = async (huskId) => {
+      reached();
+      await released;
+      return revoke(huskId);
+    };
+    const deleting = alice.client.req("DELETE", `/api/threads/${threadId}`);
+    await inGap;
+    const undelete = turns.undeleteThread.bind(turns);
+    let entered = () => {};
+    const inUndelete = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    turns.undeleteThread = (id, username) => {
+      entered();
+      return undelete(id, username);
+    };
+    let undeleted = false;
+    const undeleting = alice.client
+      .req("POST", `/api/threads/${threadId}/undelete`, {})
+      .then((reply) => {
+        undeleted = true;
+        return reply;
+      });
+    // The undelete read the thread as deleted, and waits for the delete.
+    // Without the wait, it ends in this window and marks the husk deleted.
+    await inUndelete;
+    await Promise.race([undeleting, Bun.sleep(200)]);
+    expect(undeleted).toBe(false);
+    release();
+    expect((await deleting).status).toBe(204);
+    expect((await undeleting).status).toBe(204);
+    turns.revokeGitTokens = revoke;
+    turns.undeleteThread = undelete;
+    // The delete job goes out in the background; without the wait, none comes.
+    await until(() =>
+      jobs.some((job) => job.kind === "delete" && job.huskId === old?.id),
+    );
+    expect(
+      (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread
         .deletedAt,
     ).toBeNull();
   });

@@ -272,6 +272,14 @@ export async function createThread(
   const project = await ownedProject(s, userId, input.projectId);
   const id = crypto.randomUUID();
   await s.db.transaction(async (tx) => {
+    // FOR SHARE waits for a project delete that runs, and then sees its
+    // deleted_at (#735).
+    const locked = await one(
+      tx,
+      "SELECT deleted_at FROM projects WHERE id = $1 FOR SHARE",
+      [project.id],
+    );
+    if (!locked || locked.deleted_at) throw notFound();
     await tx.query(
       `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $5)`,

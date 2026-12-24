@@ -342,21 +342,35 @@ export function projectRoutes(s: Services): Route[] {
           user(ctx).id,
           ctx.params.id as string,
         );
-        const threads = await s.db.query(
-          "SELECT 1 FROM threads WHERE project_id = $1 AND deleted_at IS NULL LIMIT 1",
-          [row.id],
-        );
-        if (threads.length > 0) {
-          throw new HttpError(
-            "project-has-threads",
-            "Delete the project's threads first.",
+        await s.db.transaction(async (tx) => {
+          // The race (#735): a thread create or an undelete in this project
+          // at the same time. Each of them takes the project row FOR SHARE,
+          // which conflicts with FOR UPDATE, and refuses a deleted project.
+          // So one side waits for the other's commit, and then the check
+          // below sees the new thread, or the other side sees deleted_at.
+          // Lock order: the thread rows first, then the project row. This
+          // delete locks no thread row, so it cannot deadlock with them.
+          const locked = await tx.query(
+            "SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            [row.id],
           );
-        }
-        // Kept for the usage history of its old threads.
-        await s.db.query("UPDATE projects SET deleted_at = $2 WHERE id = $1", [
-          row.id,
-          s.now(),
-        ]);
+          if (locked.length === 0) throw notFound();
+          const threads = await tx.query(
+            "SELECT 1 FROM threads WHERE project_id = $1 AND deleted_at IS NULL LIMIT 1",
+            [row.id],
+          );
+          if (threads.length > 0) {
+            throw new HttpError(
+              "project-has-threads",
+              "Delete the project's threads first.",
+            );
+          }
+          // Kept for the usage history of its old threads.
+          await tx.query("UPDATE projects SET deleted_at = $2 WHERE id = $1", [
+            row.id,
+            s.now(),
+          ]);
+        });
         s.templates.projectDeleted(row.id as string);
         return noContent();
       },

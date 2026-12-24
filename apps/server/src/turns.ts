@@ -815,6 +815,16 @@ export class Turns {
           );
           if (!owner || owner.deleted_at) throw notFound();
         }
+        // The race with a project delete (#735): FOR SHARE conflicts with
+        // its FOR UPDATE, so this waits for its commit and then sees
+        // deleted_at, or the delete sees this thread. After the thread
+        // rows: the lock order is the thread rows, then the project row.
+        const project = await one(
+          tx,
+          "SELECT deleted_at FROM projects WHERE id = $1 FOR SHARE",
+          [projectId],
+        );
+        if (!project || project.deleted_at) throw notFound();
         // The limits of a husk call (#371), before this thread exists, so
         // that the counts do not hold it.
         const hopCount =
@@ -1187,10 +1197,13 @@ export class Turns {
             : ("subthread" as const);
         }
         // The project row too, so a thread does not come back into a
-        // deleted project (#720).
+        // deleted project (#720). FOR SHARE conflicts with the FOR UPDATE of
+        // a project delete (#735), so one waits for the other's commit, and
+        // then sees its result. Lock order: the thread row, then the project
+        // row. The project delete locks no thread row.
         const project = await one(
           tx,
-          "SELECT deleted_at FROM projects WHERE id = $1 FOR KEY SHARE",
+          "SELECT deleted_at FROM projects WHERE id = $1 FOR SHARE",
           [locked.project_id],
         );
         if (!project || project.deleted_at) {

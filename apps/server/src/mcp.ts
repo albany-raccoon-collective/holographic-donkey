@@ -2,6 +2,7 @@ import {
   type JsonRpcCall,
   type JsonRpcResponse,
   JsonRpcResponseSchema,
+  PEER_TOKEN_PREFIX,
 } from "@holographic-donkey/protocol";
 import {
   createMcpHandler,
@@ -10,14 +11,19 @@ import {
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
+import type { PeerCallRates } from "./agent-limits.ts";
 import type { McpTokens } from "./auth/mcp-tokens.ts";
 import { HttpError } from "./http.ts";
 import type { Logger } from "./log.ts";
 import {
+  callPeerTool,
   callTool,
   type McpCaller,
   type McpTool,
+  type PeerCaller,
+  type PeerTool,
   toolAllowed,
+  toolError,
 } from "./mcp-tools.ts";
 
 // The MCP endpoint at `/mcp` on the web listener (#511): Streamable HTTP with
@@ -27,7 +33,8 @@ import {
 
 /** What one request carries from `serve` to its tools, through `authInfo`. */
 interface RequestState {
-  caller: McpCaller;
+  /** A user (an MCP token or a husk call), or a peer token's peer (#706). */
+  caller: McpCaller | PeerCaller;
   /** The called tool's name, for the request log. */
   tool?: string;
 }
@@ -115,9 +122,31 @@ export function createMcpEndpoint(deps: {
   webOrigin: string;
   mcpTokens: McpTokens;
   tools: McpTool[];
+  /** The tools of a peer token (#706). */
+  peerTools: PeerTool[];
+  /** The peer caller of a Bearer value with the peer token prefix. */
+  resolvePeer: (value: string | undefined) => Promise<PeerCaller | undefined>;
+  /** The rate limit of each peer token. */
+  peerRates: PeerCallRates;
   log: Logger;
 }) {
-  const { webOrigin, mcpTokens, tools, log } = deps;
+  const {
+    webOrigin,
+    mcpTokens,
+    tools,
+    peerTools,
+    resolvePeer,
+    peerRates,
+    log,
+  } = deps;
+  const tool = (t: McpTool | PeerTool) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: z.toJSONSchema(t.input) as {
+      type: "object";
+      [key: string]: unknown;
+    },
+  });
   const webHost = new URL(webOrigin).host;
 
   const handler = createMcpHandler(({ authInfo }) => {
@@ -126,29 +155,40 @@ export function createMcpEndpoint(deps: {
       { name: "holographic-donkey", version: pkg.version },
       { capabilities: { tools: {} } },
     );
-    // Only the tools of the caller's scope (#511, Q3).
-    server.setRequestHandler("tools/list", () => ({
-      tools: tools
-        .filter((tool) => toolAllowed(tool, state.caller.scope))
-        .map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: z.toJSONSchema(tool.input) as {
-            type: "object";
-            [key: string]: unknown;
-          },
-        })),
-    }));
+    // Only the tools of the caller's scope (#511, Q3). A peer caller gets
+    // only the peer tools, and a user never gets them (#706).
+    server.setRequestHandler("tools/list", () => {
+      const caller = state.caller;
+      return {
+        tools:
+          caller.scope === "peer"
+            ? peerTools.map(tool)
+            : tools.filter((t) => toolAllowed(t, caller.scope)).map(tool),
+      };
+    });
     server.setRequestHandler("tools/call", async (request) => {
-      state.tool = request.params.name;
-      return callTool(
-        tools,
-        state.caller,
-        request.params.name,
-        request.params.arguments,
-        (error) =>
-          log.error("mcp tool failed", { tool: request.params.name, error }),
-      );
+      const name = request.params.name;
+      state.tool = name;
+      const caller = state.caller;
+      const onError = (error: unknown) =>
+        log.error("mcp tool failed", { tool: name, error });
+      if (caller.scope === "peer") {
+        const refused = peerRates.take(caller.tokenId);
+        if (refused) return toolError(refused);
+        return callPeerTool(
+          peerTools,
+          caller,
+          name,
+          request.params.arguments,
+          onError,
+        );
+      }
+      if (peerTools.some((t) => t.name === name)) {
+        return toolError(
+          new HttpError("forbidden", "Only a peer token can call this tool."),
+        );
+      }
+      return callTool(tools, caller, name, request.params.arguments, onError);
     });
     return server;
   });
@@ -176,7 +216,23 @@ export function createMcpEndpoint(deps: {
         };
       }
       const value = BEARER.exec(req.headers.get("authorization") ?? "")?.[1];
-      const found = await mcpTokens.resolve(value);
+      const peer = value?.startsWith(PEER_TOKEN_PREFIX)
+        ? await resolvePeer(value)
+        : undefined;
+      const found = peer ? undefined : await mcpTokens.resolve(value);
+      if (peer) {
+        const state: RequestState = { caller: peer };
+        const response = await handler.fetch(req, {
+          authInfo: {
+            // The token ID, not the value, so that no SDK code holds the value.
+            token: peer.tokenId,
+            clientId: peer.tokenId,
+            scopes: ["peer"],
+            extra: { state },
+          },
+        });
+        return { response, tool: state.tool };
+      }
       if (!found) {
         return {
           response: new HttpError(

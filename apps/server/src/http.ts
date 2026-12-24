@@ -32,6 +32,7 @@ const STATUS: Record<ErrorCode, number> = {
   "second-factor-required": 403,
   "reauth-required": 403,
   forbidden: 403,
+  "peer-not-allowed": 403,
   "repo-not-reachable": 403,
   "not-found": 404,
   "invite-invalid": 404,

@@ -95,6 +95,7 @@ test("#371: the husk call limits are server settings with the D3 Q2 start values
     maxHopCount: 20,
     huskCallsPerMinute: 60,
     senderCallsPerMinute: 120,
+    peerCallsPerMinute: 60,
   });
   const set = await loadConfig({
     ...base,
@@ -104,6 +105,7 @@ test("#371: the husk call limits are server settings with the D3 Q2 start values
     AGENT_MAX_HOP_COUNT: "4",
     HUSK_CALLS_PER_MINUTE: "5",
     SENDER_HUSK_CALLS_PER_MINUTE: "6",
+    PEER_CALLS_PER_MINUTE: "7",
   });
   expect(set.agentLimits).toEqual({
     startsPerTurn: 1,
@@ -112,6 +114,7 @@ test("#371: the husk call limits are server settings with the D3 Q2 start values
     maxHopCount: 4,
     huskCallsPerMinute: 5,
     senderCallsPerMinute: 6,
+    peerCallsPerMinute: 7,
   });
   expect(loadConfig({ ...base, AGENT_MAX_HOP_COUNT: "0" })).rejects.toThrow(
     "AGENT_MAX_HOP_COUNT",

@@ -1330,3 +1330,17 @@ button.link:hover:not(:disabled) {
 .source-mark a {
   overflow-wrap: anywhere;
 }
+
+/* The auto-update report of each host (#703) */
+
+.report-text {
+  overflow-wrap: anywhere;
+}
+
+.host-auto-update .error.small {
+  margin: 4px 0 0;
+}
+
+.page h3.host-auto-update-title {
+  margin: 24px 0 4px;
+}

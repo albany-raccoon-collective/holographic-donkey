@@ -213,6 +213,7 @@ type Route = {
 };
 
 const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
 /** The server's `failed` reason for a turn on a blocked thread (#132). */
 const restoreFailedReason = (message: string) =>
   `The husk could not restore the thread's saved work (${message}). A thread member can choose Start fresh to continue without it.`;
@@ -2330,7 +2331,11 @@ export function createFakeApi({
     admin,
   );
   // The hosts: one connected but full, so a turn that waits for room keeps
-  // waiting, and one that is disconnected and never sent a report.
+  // waiting, and one that is disconnected and never sent a report. Their
+  // auto-update reports (#703) show each case: `chocolate` is up to date,
+  // `vanilla` never sent one, `strawberry` sent its last one 2 hours ago, and
+  // `mint` failed, with HTML in its text to show that the page shows it as
+  // text.
   const fakeHosts = [
     {
       id: "chocolate",
@@ -2343,6 +2348,16 @@ export function createFakeApi({
         gpus: [{ id: "0000:06:00.0", model: "RTX 4090", free: false }],
       },
       husks: 7,
+      autoUpdate: {
+        report: {
+          on: true,
+          lastCheck: iso(Date.now() - 2 * MIN),
+          lastResult: "no update: up to date at 3118a3d0494e",
+          failed: null,
+          deployedCommit: "3118a3d0494e5f1c2b7a9d8e6f0c4b2a1d3e5f7a",
+        },
+        receivedAt: iso(Date.now() - 2 * MIN),
+      },
     },
     {
       id: "vanilla",
@@ -2350,6 +2365,51 @@ export function createFakeApi({
       connectedSince: null,
       capacity: null,
       husks: 0,
+      autoUpdate: null,
+    },
+    {
+      id: "strawberry",
+      connected: false,
+      connectedSince: null,
+      capacity: null,
+      husks: 0,
+      autoUpdate: {
+        report: {
+          on: true,
+          lastCheck: iso(Date.now() - 2 * HOUR),
+          lastResult: "updated: 0b9c1d2e3f4a to 3118a3d0494e",
+          failed: null,
+          deployedCommit: "3118a3d0494e5f1c2b7a9d8e6f0c4b2a1d3e5f7a",
+        },
+        receivedAt: iso(Date.now() - 2 * HOUR),
+      },
+    },
+    {
+      id: "mint",
+      connected: true,
+      connectedSince: iso(Date.now() - 4 * HOUR),
+      capacity: {
+        cpus: { total: 8, free: 8 },
+        memoryMiB: { total: 32768, free: 30720 },
+        diskGiB: { total: 250, free: 201 },
+        gpus: [],
+      },
+      husks: 0,
+      autoUpdate: {
+        report: {
+          on: false,
+          lastCheck: iso(Date.now() - 4 * MIN),
+          lastResult:
+            "failed: The update from 3118a3d0494e to d9350acf1b2e failed: <b>hd-host</b> does not start. It runs 3118a3d0494e again. Auto-update is off.",
+          failed: {
+            at: iso(Date.now() - 4 * MIN),
+            reason:
+              'The update from 3118a3d0494e to d9350acf1b2e failed: <img src=x onerror="alert(1)"> hd-host does not start. It runs 3118a3d0494e again.',
+          },
+          deployedCommit: "3118a3d0494e5f1c2b7a9d8e6f0c4b2a1d3e5f7a",
+        },
+        receivedAt: iso(Date.now() - 4 * MIN),
+      },
     },
   ];
   route(

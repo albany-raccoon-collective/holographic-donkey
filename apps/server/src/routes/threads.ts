@@ -240,10 +240,10 @@ type MessageInput = SendMessageRequest;
  * turn uses the sender's defaults. Fails if the user has no Anthropic
  * credential.
  */
-async function messageChoices(
+export async function messageChoices(
   s: Services,
   userId: string,
-  input: MessageInput,
+  input: Pick<MessageInput, "model" | "effort">,
 ) {
   const model =
     input.model === undefined ? await defaultModel(s.db, userId) : input.model;

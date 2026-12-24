@@ -24,14 +24,17 @@ export interface AgentSend {
  * target thread (`FOR UPDATE`), `start` locks the parent thread (`FOR KEY
  * SHARE`), and the GitHub messages lock their thread, so the order is
  * always thread row, then sender row. A message whose turn ID exists already is a retry: it
- * gets no check, and makes nothing.
+ * gets no check, and makes nothing. A `peer` send (#706) is a `to-peer`
+ * message: its caller locks the peer row first, finds its retries itself,
+ * and passes no turn ID. The `to-peer` messages of a turn count against
+ * `messagesPerTurn` with its other messages.
  */
 export async function checkAgentSend(
   tx: Db,
   limits: AgentLimits,
   from: AgentSend,
   messageTurnId: string,
-  kind: "start" | "send",
+  kind: "start" | "send" | "peer",
 ): Promise<number> {
   await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [
     from.senderUserId,
@@ -42,10 +45,12 @@ export async function checkAgentSend(
     [from.turnId],
   );
   const hop = (source?.hop_count ?? 0) + 1;
-  const retry = await tx.query("SELECT 1 FROM messages WHERE turn_id = $1", [
-    messageTurnId,
-  ]);
-  if (retry.length > 0) return hop;
+  if (kind !== "peer") {
+    const retry = await tx.query("SELECT 1 FROM messages WHERE turn_id = $1", [
+      messageTurnId,
+    ]);
+    if (retry.length > 0) return hop;
+  }
   if (hop > limits.maxHopCount) {
     throw new HttpError(
       "hop-limit",
@@ -54,7 +59,9 @@ export async function checkAgentSend(
   }
   const sent = await countOf(
     tx,
-    "SELECT count(*) AS n FROM messages WHERE source_turn_id = $1",
+    `SELECT (SELECT count(*) FROM messages WHERE source_turn_id = $1)
+       + (SELECT count(*) FROM peer_messages
+          WHERE turn_id = $1 AND direction = 'to-peer') AS n`,
     [from.turnId],
   );
   if (sent >= limits.messagesPerTurn) {
@@ -63,7 +70,7 @@ export async function checkAgentSend(
       `This turn has sent ${sent} messages, the limit of agent messages in one turn (${limits.messagesPerTurn}). Starts count as messages.`,
     );
   }
-  if (kind === "send") return hop;
+  if (kind !== "start") return hop;
   const started = await countOf(
     tx,
     "SELECT count(*) AS n FROM threads WHERE parent_turn_id = $1",
@@ -148,6 +155,42 @@ export class HuskCallRates {
     }
     keep(this.husks, huskId, husk);
     keep(this.senders, senderUserId, sender);
+    return refused;
+  }
+}
+
+/**
+ * The rate limit of each peer token (#706): at most `peerCallsPerMinute`
+ * `tools/call` messages in any 60 seconds. A refused call does not count.
+ */
+export class PeerCallRates {
+  private readonly tokens = new Map<string, number[]>();
+
+  constructor(
+    private readonly limits: () => AgentLimits,
+    private readonly now: () => number,
+  ) {}
+
+  /** Counts one call, or returns the `rate-limited` error. */
+  take(tokenId: string): HttpError | undefined {
+    const limit = this.limits().peerCallsPerMinute;
+    const now = this.now();
+    const times = recent(this.tokens, tokenId, now);
+    let refused: HttpError | undefined;
+    if (times.length >= limit) {
+      const wait = Math.max(
+        1,
+        Math.ceil(((times[0] ?? now) + WINDOW_MS - now) / 1000),
+      );
+      refused = new HttpError(
+        "rate-limited",
+        `This peer token made ${times.length} tool calls in the last minute, the limit (${limit} a minute). Wait, then call again.`,
+        { retryAfterSeconds: wait },
+      );
+    } else {
+      times.push(now);
+    }
+    keep(this.tokens, tokenId, times);
     return refused;
   }
 }

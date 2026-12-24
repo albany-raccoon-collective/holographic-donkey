@@ -11,7 +11,7 @@ The browser API is in [API.md](API.md).
 | Listener | Setting | Serves | Who reaches it |
 | --- | --- | --- | --- |
 | Web | `WEB_LISTEN` (default `127.0.0.1:3000`) | The web UI, `/api/*`, and `/mcp` | Browsers and MCP clients, through Caddy |
-| Husk | `HUSK_LISTEN` (default `0.0.0.0:3001`) | `/hosts/connect`, `GET /hosts/release`, and `/model-proxy/*` | Host agents and husks |
+| Husk | `HUSK_LISTEN` (default `0.0.0.0:3001`) | `/hosts/connect`, `GET /hosts/release`, `PUT /hosts/auto-update`, and `/model-proxy/*` | Host agents and husks |
 | Portal | `PORTAL_LISTEN` (default `127.0.0.1:3002`) | Portal pages, by `Host` | Browsers, through Caddy |
 | Internal | `INTERNAL_LISTEN` (default `127.0.0.1:3003`) | `GET /tls-ask?domain=` and `GET /portal-names` | Caddy, and the machine's mDNS service through a proxy device |
 
@@ -31,6 +31,16 @@ The server reads the file on each request; a missing or bad file gives `commit: 
 `registration` is `accepted` while the host has a registered connection.
 Else it is `refused-protocol` if the hub recorded an `incompatible-protocol` rejection for this host after its last accepted connection, and `none` if not.
 The hub keeps the refusals in memory, so a restart of `hd-server` clears them.
+
+## Host auto-update report
+
+`PUT /hosts/auto-update` on the husk listener takes the auto-update report of a second machine (#702, option A of #691).
+It uses the host token and the same refusals as `GET /hosts/release`: 403 with `Origin`, 401 for a missing or unknown token, and 405 for another method.
+The body is `HostAutoUpdateReportSchema` from `packages/protocol`; a body that is not JSON or does not parse gets 400, and a body over 8 KiB gets 413.
+The host comes from the token, never from the body, so a host writes only its own row.
+The table `host_auto_updates` keeps one row for each host: the last report and `received_at`, the server's time when it got the report.
+A new report replaces the row, and a good report gets 204.
+`GET /api/admin/hosts` gives the row in `autoUpdate` of each host, or null when the host has no report.
 
 ## Terminal
 

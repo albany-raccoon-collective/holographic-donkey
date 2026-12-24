@@ -11,6 +11,7 @@ import {
   type SetMaxConcurrentTurnsResponse,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
+import { autoUpdateInfo } from "../host-auto-update.ts";
 import {
   type AuthedCtx,
   body,
@@ -146,9 +147,9 @@ export function adminRoutes(s: Services): Route[] {
         // The connection state comes from the hub, not from last_seen_at,
         // which only a register writes (#60).
         const rows = await s.db.query<Record<string, unknown>>(
-          `SELECT h.id, h.capacity,
+          `SELECT h.id, h.capacity, a.report AS auto_update_report, a.received_at AS auto_update_received_at,
              (SELECT count(*) FROM husks k WHERE k.host_id = h.id AND k.state NOT IN ('deleted', 'failed'))::int AS husks
-           FROM hosts h ORDER BY h.id`,
+           FROM hosts h LEFT JOIN host_auto_updates a ON a.host_id = h.id ORDER BY h.id`,
         );
         return json({
           hosts: rows.map((row) => {
@@ -160,6 +161,11 @@ export function adminRoutes(s: Services): Route[] {
               connectedSince: since?.toISOString() ?? null,
               capacity: (row.capacity as Capacity | null) ?? null,
               husks: Number(row.husks),
+              // Set on every host: null with no report (#702).
+              autoUpdate: autoUpdateInfo(
+                row.auto_update_report,
+                row.auto_update_received_at,
+              ),
             };
           }),
         } satisfies AdminHostListResponse);

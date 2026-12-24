@@ -444,6 +444,7 @@ exec '${Bun.which("git")}' "$@"
   });
   return {
     root,
+    origin,
     repo,
     home,
     worktrees,
@@ -706,6 +707,150 @@ test("a restore fetches a pushed branch that the template clone lacks, with the 
     .slice(restoreExec)
     .find((e) => e.command.includes("restore"));
   expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
+});
+
+/**
+ * Pushes a new commit on `branch` from `path` in husk-1, as a thread does
+ * before its pull request, so the backup has no bundle for it. Then, as a
+ * squash merge does, deletes the branch on origin. If `keepPullRef`, origin
+ * keeps the commit as refs/pull/1/head, as GitHub does; if not, origin
+ * deletes the commit. Origin serves any commit that it has by its SHA, as
+ * GitHub does. Returns the commit.
+ */
+function pushThenDeleteBranch(
+  host: ReturnType<typeof localHusks>,
+  path: string,
+  branch: string,
+  keepPullRef: boolean,
+): string {
+  writeFileSync(join(path, `${branch}.txt`), `${branch}\n`);
+  host.git(path, "add", `${branch}.txt`);
+  host.git(path, "commit", "-qm", `${branch} pushed`);
+  const commit = host.git(path, "rev-parse", "HEAD");
+  host.git(path, "push", "-q", "origin", branch);
+  host.git(
+    path,
+    "fetch",
+    "-q",
+    "origin",
+    `${branch}:refs/remotes/origin/${branch}`,
+  );
+  const { origin } = host;
+  host.git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+  if (keepPullRef) host.git(origin, "update-ref", "refs/pull/1/head", commit);
+  host.git(origin, "update-ref", "-d", `refs/heads/${branch}`);
+  if (!keepPullRef) {
+    host.git(origin, "reflog", "expire", "--expire=now", "--all");
+    host.git(origin, "gc", "-q", "--prune=now");
+    expect(() =>
+      host.git(origin, "cat-file", "-e", `${commit}^{commit}`),
+    ).toThrow();
+  }
+  return commit;
+}
+
+test("a restore fetches by its SHA a pushed head whose branch was deleted, and restores the changes", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  const repo1 = host.repo("husk-1");
+  host.git(repo1, "checkout", "-qb", "feature");
+  const head = pushThenDeleteBranch(host, repo1, "feature", true);
+  writeFileSync(join(repo1, "README"), "base\nchanged\n");
+  writeFileSync(join(repo1, "untracked.txt"), "untracked\n");
+  await stopAndKeepBackup(cp, "husk-1");
+  // The bundle leaves out a pushed commit.
+  expect(backupPartNames(backupFile(host.backupDir, "husk-1"))).not.toContain(
+    "git",
+  );
+
+  const restoreExec = driver.execs.length;
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  const repo2 = host.repo("husk-2");
+  expect(host.git(repo2, "rev-parse", "HEAD")).toBe(head);
+  expect(host.git(repo2, "branch", "--show-current")).toBe("feature");
+  expect(readFileSync(join(repo2, "README"), "utf8")).toBe("base\nchanged\n");
+  expect(readFileSync(join(repo2, "untracked.txt"), "utf8")).toBe(
+    "untracked\n",
+  );
+  // Both fetches had the clone's token as a header, not in their arguments.
+  const header = `Authorization: Basic ${btoa("x-access-token:ghs_for_husk-2")}`;
+  expect(readFileSync(host.fetches, "utf8")).toBe(
+    `${header}|fetch --quiet origin +refs/heads/*:refs/remotes/origin/*\n` +
+      `${header}|fetch --quiet origin ${head}\n`,
+  );
+  const restore = driver.execs
+    .slice(restoreExec)
+    .find((e) => e.command.includes("restore"));
+  expect(JSON.stringify(restore?.command)).not.toContain("ghs_for_husk-2");
+});
+
+test("a restore fetches by its SHA a pushed worktree head whose branch was deleted", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const worktrees = host.worktrees("husk-1");
+  mkdirSync(worktrees, { recursive: true });
+  const a = join(worktrees, "aaaa");
+  host.git(host.repo("husk-1"), "worktree", "add", "-q", "-b", "sub-a", a);
+  const head = pushThenDeleteBranch(host, a, "sub-a", true);
+  writeFileSync(join(a, "README"), "base\na changed\n");
+  await stopAndKeepBackup(cp, "husk-1");
+  expect(backupPartNames(backupFile(host.backupDir, "husk-1"))).not.toContain(
+    "git",
+  );
+
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  const a2 = join(host.worktrees("husk-2"), "aaaa");
+  expect(host.git(a2, "rev-parse", "HEAD")).toBe(head);
+  expect(host.git(a2, "branch", "--show-current")).toBe("sub-a");
+  expect(readFileSync(join(a2, "README"), "utf8")).toBe("base\na changed\n");
+  expect(readFileSync(host.fetches, "utf8")).toContain(
+    `|fetch --quiet origin ${head}\n`,
+  );
+});
+
+test("a restore whose pushed head is no longer on origin gives restore-failed and keeps the backup", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  const repo1 = host.repo("husk-1");
+  host.git(repo1, "checkout", "-qb", "feature");
+  const head = pushThenDeleteBranch(host, repo1, "feature", false);
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  const backup = readFileSync(file);
+
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain(`commit ${head} is not in the repo`);
+  expect(readFileSync(file)).toEqual(backup);
+  expect(readFileSync(host.fetches, "utf8")).toContain(
+    `|fetch --quiet origin ${head}\n`,
+  );
 });
 
 /**

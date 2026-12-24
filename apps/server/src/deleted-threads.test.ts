@@ -145,11 +145,11 @@ const listIds = async (user: ActiveUser, query = "") =>
     }[]
   ).map((t) => t.id);
 
-async function mcpToken(user: ActiveUser) {
+async function mcpToken(user: ActiveUser, scope: "read" | "send" = "read") {
   await reauth(h, user);
   const reply = await user.client.req("POST", "/api/me/mcp-tokens", {
     name: "t",
-    scope: "read",
+    scope,
   });
   expect(reply.status).toBe(201);
   return reply.body.value as string;
@@ -406,6 +406,31 @@ describe("writes to a deleted thread", () => {
         "not-found",
       ]);
     }
+    const bobSend = await mcpToken(bob, "send");
+    const carolSend = await mcpToken(carol, "send");
+    const tools: [string, Record<string, unknown>][] = [
+      ["send_message", { threadId, turnId: crypto.randomUUID(), text: "Hi" }],
+      ["cancel_turn", { threadId, turnId }],
+      ["archive_thread", { threadId }],
+      ["delete_husk", { threadId }],
+      [
+        "subscribe_github",
+        { threadId, kinds: ["ci.completed"], filter: { type: "repo" } },
+      ],
+      ["unsubscribe_github", { threadId, subscriptionId: subscription }],
+    ];
+    for (const [name, args] of tools) {
+      const refused = await call(bobSend, name, args);
+      expect([name, refused.structuredContent?.error?.code]).toEqual([
+        name,
+        "thread-deleted",
+      ]);
+      const hidden = await call(carolSend, name, args);
+      expect([name, hidden.structuredContent?.error?.code]).toEqual([
+        name,
+        "not-found",
+      ]);
+    }
     expect(await socketOutcome(bob, `${t}/terminal?cols=80&rows=24`)).toBe(409);
     expect(await socketOutcome(carol, `${t}/terminal?cols=80&rows=24`)).toBe(
       404,
@@ -465,6 +490,10 @@ describe("writes to a deleted thread", () => {
         alice.client.req("POST", `${t}/archive`, {}),
         alice.client.req("POST", `${t}/members`, { username: "dave" }),
         alice.client.req("POST", `${t}/portals`, { port: 3000 }),
+        alice.client.req("POST", `${t}/github-subscriptions`, {
+          kinds: ["ci.completed"],
+          filter: { type: "repo" },
+        }),
       ];
       await until(
         async () =>
@@ -473,7 +502,7 @@ describe("writes to a deleted thread", () => {
               `SELECT 1 FROM pg_stat_activity
                WHERE application_name = current_setting('application_name')
                  AND wait_event_type = 'Lock'
-                 AND query LIKE 'SELECT deleted_at FROM threads%'`,
+                 AND query LIKE 'SELECT %deleted_at FROM threads WHERE id = $1 FOR UPDATE'`,
             )
           ).length === writes.length,
       );
@@ -494,6 +523,9 @@ describe("writes to a deleted thread", () => {
           threadId,
         ]),
       ).toEqual([]);
+      expect(await h.db.query("SELECT 1 FROM github_subscriptions")).toEqual(
+        [],
+      );
     },
   );
 
@@ -532,8 +564,30 @@ describe("undelete", () => {
     expect((await undelete(alice, "not an object")).status).toBe(400);
     expect(await listIds(alice)).toEqual([]);
 
+    // The host confirmed the delete, so no late view of the delete comes.
+    await until(
+      async () =>
+        (
+          await h.db.query(
+            "SELECT 1 FROM husks WHERE thread_id = $1 AND state <> 'deleted'",
+            [threadId],
+          )
+        ).length === 0,
+    );
+    // An open page of the thread gets the new view.
+    const seen: { type: string; thread?: { deletedAt: string | null } }[] = [];
+    const unsubscribe = h.app.services.events.subscribe(threadId, {
+      userId: bob.id,
+      sessionId: "test-session",
+      send: (message) => seen.push(message as (typeof seen)[number]),
+      close: () => {},
+    });
     const done = await undelete(alice);
+    unsubscribe();
     expect(done.status).toBe(204);
+    const views = seen.filter((m) => m.type === "thread");
+    expect(views.length).toBeGreaterThan(0);
+    expect(views.at(-1)?.thread?.deletedAt).toBeNull();
     expect(await listIds(alice)).toEqual([threadId]);
     expect(await listIds(bob)).toEqual([threadId]);
     expect(await listIds(alice, "?deleted=true")).toEqual([]);
@@ -704,9 +758,17 @@ describe("usage", () => {
     await until(
       async () => (await lastTurn(bob, threadId))?.status === "completed",
     );
-    expect(
-      (await alice.client.req("DELETE", `/api/threads/${threadId}`)).status,
-    ).toBe(204);
+    // A thread that bob left and alice then deleted is "left" for bob.
+    const leftDeleted = await usageOn(bob, "Left, then deleted");
+    await bob.client.req(
+      "DELETE",
+      `/api/threads/${leftDeleted}/members/${bob.id}`,
+    );
+    for (const id of [threadId, leftDeleted]) {
+      expect(
+        (await alice.client.req("DELETE", `/api/threads/${id}`)).status,
+      ).toBe(204);
+    }
 
     const rows = async (user: ActiveUser) => {
       const reply = await user.client.req("GET", "/api/me/usage");
@@ -724,6 +786,7 @@ describe("usage", () => {
     expect(await rows(bob)).toEqual({
       [threadId]: ["Old work", "deleted"],
       [left]: ["Left one", "left"],
+      [leftDeleted]: ["Left, then deleted", "left"],
     });
   });
 });

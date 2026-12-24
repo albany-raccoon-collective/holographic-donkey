@@ -155,23 +155,19 @@ function PeerFields({
   me,
   people,
   choices,
-  threadOf,
 }: {
   form: PeerForm;
   setForm: (form: PeerForm) => void;
   me: User;
   people: User[];
   choices: Thread[];
-  threadOf?: ThreadOf;
 }) {
   const toggle = (list: string[], id: string, on: boolean) =>
     on ? [...list, id] : list.filter((item) => item !== id);
-  // Keep a linked thread or a sender that is not a choice now, such as a
-  // thread that was deleted, so that a save does not drop it without a word.
-  const threadIds = [
-    ...choices.map((thread) => thread.id),
-    ...form.threadIds.filter((id) => !choices.some((t) => t.id === id)),
-  ];
+  // Only the choices: the Edit form drops a linked thread that is not a
+  // choice now, and says so (#709).
+  const threadIds = choices.map((thread) => thread.id);
+  // Keep a sender that is not a choice now, so that a save does not drop it.
   const senderIds = [
     ...people.map((user) => user.id),
     ...form.allowedSenderUserIds.filter(
@@ -248,9 +244,7 @@ function PeerFields({
                 })
               }
             />
-            {threadOf?.(id)?.title ??
-              choices.find((t) => t.id === id)?.title ??
-              "A thread you cannot see"}
+            {choices.find((t) => t.id === id)?.title}
           </label>
         ))}
       </fieldset>
@@ -465,6 +459,10 @@ function PeerCard({
   const [showLog, setShowLog] = useState(false);
   const action = useAction();
   const path = `/api/peers/${encodeURIComponent(peer.id)}`;
+  // A linked thread that is not a choice now: deleted, or the owner left it.
+  // The server refuses it in a PATCH, so the Edit form drops it (#709).
+  const isChoice = (id: string) => choices.some((thread) => thread.id === id);
+  const unavailable = peer.threadIds.filter((id) => !isChoice(id)).length;
 
   const save = (event: FormEvent) => {
     event.preventDefault();
@@ -552,13 +550,19 @@ function PeerCard({
       {value && <NewToken value={value} onDone={() => setValue(null)} />}
       {editing ? (
         <form className="stack narrow" onSubmit={save}>
+          {unavailable > 0 && (
+            <p className="branch-warning" role="status">
+              {unavailable === 1
+                ? "1 linked thread is no longer available and will be removed when you save."
+                : `${unavailable} linked threads are no longer available and will be removed when you save.`}
+            </p>
+          )}
           <PeerFields
             form={editing}
             setForm={setEditing}
             me={me}
             people={people}
             choices={choices}
-            threadOf={threadOf}
           />
           <div className="row">
             <button type="submit" className="primary" disabled={action.busy}>
@@ -579,7 +583,7 @@ function PeerCard({
                 description: peer.description,
                 mode: peer.mode,
                 allowedSenderUserIds: peer.allowedSenderUserIds,
-                threadIds: peer.threadIds,
+                threadIds: peer.threadIds.filter(isChoice),
               })
             }
           >

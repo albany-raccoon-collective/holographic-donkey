@@ -331,6 +331,44 @@ describe("Peers page (#709)", () => {
     ).toBe("Open");
   });
 
+  test("Edit drops linked threads that are not choices, and says so", async () => {
+    await reauthenticated();
+    // thread-3 is deleted, and the owner left thread-gone.
+    const stale = {
+      ...deploy,
+      threadIds: ["thread-1", "thread-3", "thread-gone"],
+    };
+    const page = await openPage(stale);
+    const notice =
+      "2 linked threads are no longer available and will be removed when you save.";
+    expect(card(page, "chocolate-deploy").textContent).not.toContain(notice);
+    await step(() => button(card(page, "chocolate-deploy"), "Edit").click());
+    const peer = card(page, "chocolate-deploy");
+    expect(peer.textContent).toContain(notice);
+    expect(peer.querySelector("form")?.textContent).not.toContain(
+      "Deleted one",
+    );
+    expect(check(peer, "Orchestrator").checked).toBe(true);
+    await step(() =>
+      typeInto(field(peer, "Description"), "The deploy agent on chocolate."),
+    );
+    net.answer("PATCH /api/peers/peer-1", {
+      status: 200,
+      body: {
+        peer: { ...deploy, description: "The deploy agent on chocolate." },
+      },
+    });
+    net.answer("GET /api/peers", listOf(deploy));
+    await step(() => button(peer, "Save").click());
+    await settle();
+    expect(net.sent("PATCH /api/peers/peer-1").map((c) => c.body)).toEqual([
+      {
+        description: "The deploy agent on chocolate.",
+        threadIds: ["thread-1"],
+      },
+    ]);
+  });
+
   test("the owner edits the linked threads and the allowed senders", async () => {
     await reauthenticated();
     const page = await openPage(deploy);

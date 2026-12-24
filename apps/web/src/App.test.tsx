@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { App } from "./App.tsx";
 import type { Thread, User } from "./api.ts";
+import { forgetPeerNames, loadPeerNames } from "./peerNames.ts";
 import {
   type FakeFetch,
   FakeSocket,
@@ -111,6 +112,39 @@ describe("next after login", () => {
     await logIn(page);
     expect(replaced).toEqual([]);
     expect(page.textContent).toContain("Log out");
+  });
+});
+
+describe("logout (#709)", () => {
+  test("drops the peer names, so the next user gets a new GET /api/peers", async () => {
+    forgetPeerNames();
+    history.replaceState(null, "", "/");
+    net.answer("GET /api/session", {
+      status: 200,
+      body: { user: alice, stage: "active", csrfToken: "t" },
+    });
+    net.answer("GET /api/threads", { status: 200, body: { threads: [] } });
+    const page = await render(<App />);
+    await settle();
+    net.answer("GET /api/peers", {
+      status: 200,
+      body: { peers: [{ id: "peer-1", name: "chocolate-deploy" }] },
+    });
+    expect((await loadPeerNames()).get("peer-1")).toBe("chocolate-deploy");
+
+    const logout = [...page.querySelectorAll("button")].find(
+      (b) => b.textContent === "Log out",
+    );
+    if (!logout) throw new Error("no Log out button");
+    net.answer("POST /api/auth/logout", { status: 204 });
+    await step(() => logout.click());
+    await settle();
+    expect(net.sent("POST /api/auth/logout")).toHaveLength(1);
+
+    // The next user owns no peer-1.
+    net.answer("GET /api/peers", { status: 200, body: { peers: [] } });
+    expect((await loadPeerNames()).get("peer-1")).toBeUndefined();
+    expect(net.sent("GET /api/peers")).toHaveLength(2);
   });
 });
 

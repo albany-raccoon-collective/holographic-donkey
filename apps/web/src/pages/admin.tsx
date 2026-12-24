@@ -397,10 +397,26 @@ function HostAutoUpdateTable({ hosts }: { hosts: HostInfo[] }) {
   );
 }
 
-function HostAutoUpdateRow({ host, now }: { host: HostInfo; now: number }) {
-  const autoUpdate = host.autoUpdate ?? null;
-  const registration = (
-    <td>
+/**
+ * The registration state of a host from the live hub (#733). The server holds
+ * it in memory only, so a refusal is not shown after a server restart until
+ * the host agent tries to register again.
+ */
+function RegistrationCell({ host }: { host: HostInfo }) {
+  if (host.registration === "refused-protocol") {
+    return (
+      <td data-registration="refused-protocol">
+        <span className="badge refused">Refused: protocol version</span>
+        <div className="muted small">
+          Update the host agent:{" "}
+          <code>sudo ~/holographic-donkey/deploy/hd-setup update</code> on that
+          machine
+        </div>
+      </td>
+    );
+  }
+  return (
+    <td data-registration={host.registration}>
       {host.connected ? (
         <span className="badge running">Connected</span>
       ) : (
@@ -408,6 +424,11 @@ function HostAutoUpdateRow({ host, now }: { host: HostInfo; now: number }) {
       )}
     </td>
   );
+}
+
+function HostAutoUpdateRow({ host, now }: { host: HostInfo; now: number }) {
+  const autoUpdate = host.autoUpdate ?? null;
+  const registration = <RegistrationCell host={host} />;
   if (autoUpdate === null) {
     return (
       <tr data-host={host.id}>

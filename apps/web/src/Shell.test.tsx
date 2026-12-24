@@ -82,14 +82,15 @@ async function open(threads: Thread[], user = alice) {
   return page;
 }
 
+/** The thread groups, without the Deleted section, which loads apart (#717). */
+const GROUPS = "[aria-label=Threads] section:not(.sidebar-deleted)";
+
 /** The thread titles in each group, in the order the sidebar shows them. */
 function groups(page: Element) {
-  return [...page.querySelectorAll("[aria-label=Threads] section")].map(
-    (section) => [
-      section.querySelector(".sidebar-group-name")?.textContent,
-      [...section.querySelectorAll("strong")].map((s) => s.textContent),
-    ],
-  );
+  return [...page.querySelectorAll(GROUPS)].map((section) => [
+    section.querySelector(".sidebar-group-name")?.textContent,
+    [...section.querySelectorAll("strong")].map((s) => s.textContent),
+  ]);
 }
 
 describe("sidebar", () => {
@@ -257,7 +258,7 @@ describe("collapsible groups (#609)", () => {
   };
   /** The groups that show their list, by the button and by the list. */
   const shown = (page: Element) =>
-    [...page.querySelectorAll("[aria-label=Threads] section")]
+    [...page.querySelectorAll(GROUPS)]
       .filter((section) => {
         const expanded =
           section
@@ -288,6 +289,8 @@ describe("collapsible groups (#609)", () => {
       ["Active", "1"],
       ["Inactive", "1"],
       ["Archived", "2"],
+      // Deleted has no number until it opens and loads (#717).
+      ["Deleted", undefined],
     ]);
     const archived = heading(page, "Archived");
     const id = archived.getAttribute("aria-controls") ?? "";
@@ -409,6 +412,114 @@ describe("collapsible groups (#609)", () => {
       "Inactive",
       "Archived",
     ]);
+  });
+});
+
+describe("Deleted section (#717)", () => {
+  const DELETED_PATH = "/api/threads?deleted=true";
+  const deletedThread = (id: string) =>
+    thread(id, { deletedAt: "2026-12-12T00:00:00Z" });
+  const answerDeleted = (threads: Thread[]) =>
+    net.answer(`GET ${DELETED_PATH}`, { status: 200, body: { threads } });
+  const section = (page: Element) => {
+    const found = page.querySelector(".sidebar-deleted");
+    if (!found) throw new Error("no Deleted section");
+    return found;
+  };
+  const headingOf = (page: Element) => {
+    const found = section(page).querySelector<HTMLButtonElement>("h2 > button");
+    if (!found) throw new Error("no Deleted heading");
+    return found;
+  };
+  const titles = (page: Element) =>
+    [...section(page).querySelectorAll("strong")].map((s) => s.textContent);
+
+  test("is collapsed by default and asks for nothing until it opens", async () => {
+    const page = await open([thread("a")]);
+    const heading = headingOf(page);
+    expect(heading.textContent).toBe("Deleted");
+    expect(heading.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      page.querySelector<HTMLElement>(
+        `#${heading.getAttribute("aria-controls")}`,
+      )?.hidden,
+    ).toBe(true);
+    expect(net.sent(`GET ${DELETED_PATH}`)).toHaveLength(0);
+    // A new page does not load it either while it is collapsed.
+    answerThreads([thread("a")]);
+    await step(() => navigate("/projects"));
+    await settle();
+    expect(net.sent(`GET ${DELETED_PATH}`)).toHaveLength(0);
+  });
+
+  test("loads the deleted threads when it opens, and shows them with the mark Deleted", async () => {
+    const page = await open([thread("a")]);
+    answerDeleted([deletedThread("gone"), deletedThread("older")]);
+    await step(() => headingOf(page).click());
+    await settle();
+    expect(net.sent(`GET ${DELETED_PATH}`)).toHaveLength(1);
+    expect(headingOf(page).getAttribute("aria-expanded")).toBe("true");
+    expect(headingOf(page).querySelector(".sidebar-count")?.textContent).toBe(
+      "2",
+    );
+    expect(titles(page)).toEqual(["Title gone", "Title older"]);
+    const link = section(page).querySelector(".sidebar-thread");
+    expect(link?.getAttribute("href")).toBe("/threads/gone");
+    expect(link?.textContent).toBe("Title goneowner/repo· Deleted");
+    // The other groups do not show the deleted threads.
+    expect(groups(page)).toEqual([["Inactive", ["Title a"]]]);
+    // Closed again, it hides the list.
+    await step(() => headingOf(page).click());
+    expect(titles(page)).toEqual([]);
+  });
+
+  test("keeps the open choice, and loads again on a new page and when the page asks", async () => {
+    let page = await open([thread("a")]);
+    answerDeleted([deletedThread("gone")]);
+    await step(() => headingOf(page).click());
+    await settle();
+    await unmount();
+    answerDeleted([deletedThread("gone")]);
+    page = await open([thread("a")]);
+    expect(titles(page)).toEqual(["Title gone"]);
+    expect(net.sent(`GET ${DELETED_PATH}`)).toHaveLength(2);
+
+    answerThreads([thread("a")]);
+    answerDeleted([deletedThread("gone"), deletedThread("new")]);
+    await step(() => navigate("/projects"));
+    await settle();
+    expect(titles(page)).toEqual(["Title gone", "Title new"]);
+
+    // After an undelete, the page asks for a reload: both lists load again.
+    answerThreads([thread("a"), thread("gone")]);
+    answerDeleted([deletedThread("new")]);
+    await step(() => reload());
+    await settle();
+    expect(titles(page)).toEqual(["Title new"]);
+    expect(groups(page)).toEqual([["Inactive", ["Title a", "Title gone"]]]);
+    expect(net.sent(`GET ${DELETED_PATH}`)).toHaveLength(4);
+  });
+
+  test("says when there are no deleted threads, and shows a failed load", async () => {
+    const page = await open([]);
+    answerDeleted([]);
+    await step(() => headingOf(page).click());
+    await settle();
+    expect(section(page).textContent).toContain("No deleted threads.");
+    expect(headingOf(page).querySelector(".sidebar-count")?.textContent).toBe(
+      "0",
+    );
+
+    answerThreads([]);
+    net.answer(`GET ${DELETED_PATH}`, {
+      status: 500,
+      body: { error: { code: "internal", message: "Database is down." } },
+    });
+    await step(() => navigate("/projects"));
+    await settle();
+    expect(section(page).querySelector("[role=alert]")?.textContent).toBe(
+      "Database is down.",
+    );
   });
 });
 

@@ -242,6 +242,7 @@ export function ThreadView({
   const { following, jumpToLatest, scrollRef } = useFollowLatest(terminalShown);
   const [deleteShown, setDeleteShown] = useState(false);
   const [deleteHuskShown, setDeleteHuskShown] = useState(false);
+  const undelete = useAction();
   // A thread loaded again after Start fresh. `streamThreadBefore` is the
   // stream's thread at the reload, so a later `thread` frame wins.
   const [reloaded, setReloaded] = useState<{
@@ -258,6 +259,14 @@ export function ThreadView({
     );
     setReloaded({ thread: latest, streamThreadBefore: stream.thread });
   }, [loadedThread.id, stream.thread]);
+  // The server closes the stream with 4404 right after a delete (#717), maybe
+  // before a `thread` frame with `deletedAt`. Load the thread again, so the
+  // page becomes read-only without a reload.
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+  useEffect(() => {
+    if (stream.closedCode === 4404) reloadRef.current().catch(() => {});
+  }, [stream.closedCode]);
   // The stream does not replay `turn` frames after a reconnect, so a turn that
   // started while the socket was down is not in `turns`. Load them again once
   // for each turn ID that the timeline shows and `turns` lacks.
@@ -292,6 +301,7 @@ export function ThreadView({
     thread.activeTurnId,
     thread.turnQueued,
     thread.archivedAt,
+    thread.deletedAt,
     thread.husk?.state,
   ]);
   const shownKey = useRef(sidebarKey);
@@ -356,14 +366,19 @@ export function ThreadView({
       : undefined;
   // The server sends false only when the agent lost earlier turns (#128).
   const forgot = husk?.restored === false;
+  // A deleted thread is read-only (#717): every write gets 409
+  // `thread-deleted`, so the page has no composer and no husk actions.
+  const deleted = thread.deletedAt !== null;
+  const isCreator = thread.creatorUserId === me.id;
+  const showTerminal = terminalShown && !deleted;
 
   return (
-    <div className={`thread-page${terminalShown ? " show-terminal" : ""}`}>
+    <div className={`thread-page${showTerminal ? " show-terminal" : ""}`}>
       <header className="thread-head">
         <div className="grow">
           <ThreadTitle
             thread={thread}
-            canRename={thread.creatorUserId === me.id}
+            canRename={isCreator && !deleted}
             onRenamed={(renamed) =>
               setReloaded({
                 thread: renamed,
@@ -373,20 +388,24 @@ export function ThreadView({
           />
           <div className="muted">
             {thread.repo} ·{" "}
-            <span
-              className={`husk-state husk-${preparing ? "preparing" : (husk?.state ?? "none")}`}
-            >
-              {huskLabel(husk, preparing)}
-            </span>
+            {deleted ? (
+              <span className="husk-state husk-none">Thread deleted</span>
+            ) : (
+              <span
+                className={`husk-state husk-${preparing ? "preparing" : (husk?.state ?? "none")}`}
+              >
+                {huskLabel(husk, preparing)}
+              </span>
+            )}
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
-          <HuskNote husk={husk} preparing={preparing} />
+          {!deleted && <HuskNote husk={husk} preparing={preparing} />}
           <ThreadFamily
             thread={thread}
             threads={threads}
             memberThread={memberThread}
           />
-          {thread.archivedAt && (
+          {thread.archivedAt && !deleted && (
             <p className="husk-note muted small">
               This thread is archived for all members. A new message unarchives
               it.
@@ -394,23 +413,26 @@ export function ThreadView({
           )}
           <ErrorText error={archive.error} />
         </div>
-        <button
-          type="button"
-          className="small"
-          disabled={archive.busy}
-          onClick={() =>
-            archive.run(async () => {
-              await api.post(
-                `/api/threads/${encodeURIComponent(thread.id)}/${thread.archivedAt ? "unarchive" : "archive"}`,
-                {},
-              );
-              await reload();
-            })
-          }
-        >
-          {thread.archivedAt ? "Unarchive" : "Archive"}
-        </button>
-        {thread.creatorUserId === me.id &&
+        {!deleted && (
+          <button
+            type="button"
+            className="small"
+            disabled={archive.busy}
+            onClick={() =>
+              archive.run(async () => {
+                await api.post(
+                  `/api/threads/${encodeURIComponent(thread.id)}/${thread.archivedAt ? "unarchive" : "archive"}`,
+                  {},
+                );
+                await reload();
+              })
+            }
+          >
+            {thread.archivedAt ? "Unarchive" : "Archive"}
+          </button>
+        )}
+        {isCreator &&
+          !deleted &&
           !isSubthread(thread) &&
           husk &&
           HUSK_DELETABLE.has(husk.state) && (
@@ -419,7 +441,7 @@ export function ThreadView({
               onClick={() => setDeleteHuskShown(true)}
             />
           )}
-        {thread.creatorUserId === me.id && (
+        {isCreator && !deleted && (
           <button
             type="button"
             className="danger small"
@@ -429,59 +451,67 @@ export function ThreadView({
           </button>
         )}
       </header>
-      {deleteHuskShown && (
+      {deleteHuskShown && !deleted && (
         <DeleteHuskDialog
           threadId={thread.id}
           onClose={() => setDeleteHuskShown(false)}
           onDeleted={reload}
         />
       )}
-      {deleteShown && (
+      {deleteShown && !deleted && (
         <DeleteThreadDialog
           threadId={thread.id}
           subthread={isSubthread(thread)}
           onClose={() => setDeleteShown(false)}
         />
       )}
-      <div className="thread-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={!terminalShown}
-          onClick={() => setTerminalShown(false)}
-        >
-          Conversation
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={terminalShown}
-          onClick={() => setTerminalShown(true)}
-        >
-          Terminal
-        </button>
-      </div>
+      {/* The terminal of a deleted thread gets 409 `thread-deleted`. */}
+      {!deleted && (
+        <div className="thread-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!terminalShown}
+            onClick={() => setTerminalShown(false)}
+          >
+            Conversation
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={terminalShown}
+            onClick={() => setTerminalShown(true)}
+          >
+            Terminal
+          </button>
+        </div>
+      )}
       {/* Only this part scrolls (#450). */}
       <div className="thread-scroll" ref={scrollRef}>
         {/* For a subthread, the server opens the terminal of its owner's husk (#613), and checks the reader's membership of the subthread. */}
-        {terminalShown && <TerminalTab threadId={thread.id} />}
-        <SharePanel thread={thread} me={me} />
-        <PortalsPanel
-          threadId={portalsOwner?.id ?? thread.id}
-          members={portalsOwner?.members ?? thread.members}
-          ownerTitle={portalsOwner?.title}
-          me={me}
-          services={stream.services}
-        />
-        <GithubSubscriptionsPanel
-          threadId={thread.id}
-          members={thread.members}
-          me={me}
-        />
-        <ServicesPanel
-          report={stream.services}
-          huskRunning={husk?.state === "running"}
-        />
+        {showTerminal && <TerminalTab threadId={thread.id} />}
+        <SharePanel thread={thread} me={me} readOnly={deleted} />
+        {/* The delete removed the husk and ended the GitHub subscriptions, so a deleted thread shows none of these panels. */}
+        {!deleted && (
+          <>
+            <PortalsPanel
+              threadId={portalsOwner?.id ?? thread.id}
+              members={portalsOwner?.members ?? thread.members}
+              ownerTitle={portalsOwner?.title}
+              me={me}
+              services={stream.services}
+            />
+            <GithubSubscriptionsPanel
+              threadId={thread.id}
+              members={thread.members}
+              me={me}
+            />
+            <ServicesPanel
+              report={stream.services}
+              huskRunning={husk?.state === "running"}
+            />
+          </>
+        )}
         {stream.closedReason && (
           <p className="error" role="alert">
             {stream.closedReason}
@@ -533,6 +563,7 @@ export function ThreadView({
               </span>
               {/* Only behind a running turn: Send now does not make a wait on cap, room, or template shorter (#474). */}
               {turn.status === "queued" &&
+                !deleted &&
                 !turn.waiting &&
                 active?.status === "running" && (
                   <button
@@ -547,7 +578,7 @@ export function ThreadView({
                     Send now
                   </button>
                 )}
-              {turn.status === "queued" && (
+              {turn.status === "queued" && !deleted && (
                 <button
                   type="button"
                   className="small"
@@ -571,64 +602,124 @@ export function ThreadView({
           </article>
         ))}
         {stream.timeline.turns.length === 0 && waiting.length === 0 && (
-          <p className="muted">No messages yet. Send the first one below.</p>
+          <p className="muted">
+            {deleted
+              ? "This thread has no messages."
+              : "No messages yet. Send the first one below."}
+          </p>
         )}
         <ErrorText error={action.error} />
       </div>
-      <div className="composer">
-        {!following && (
-          <button
-            type="button"
-            className="small jump-latest"
-            onClick={jumpToLatest}
-          >
-            Jump to latest
-          </button>
-        )}
-        {active && active.status === "running" && (
-          <div className="row running-bar">
-            <span className="grow">
-              Claude is working · billed to {payerName(active.senderUserId)}
-            </span>
+      {deleted && thread.deletedAt && (
+        <div className="composer">
+          {!following && (
             <button
               type="button"
-              className="danger"
-              disabled={action.busy}
-              onClick={() => action.run(() => cancel(thread.id, active.id))}
+              className="small jump-latest"
+              onClick={jumpToLatest}
             >
-              Cancel turn
+              Jump to latest
             </button>
+          )}
+          <div className="husk-callout deleted-banner" role="status">
+            <div className="row">
+              <strong className="grow">
+                Deleted {formatTime(thread.deletedAt)}
+              </strong>
+              {isCreator && (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={undelete.busy}
+                  onClick={() =>
+                    undelete.run(async () => {
+                      await api.post(
+                        `/api/threads/${encodeURIComponent(thread.id)}/undelete`,
+                        {},
+                      );
+                      await reload();
+                    }, undeleteErrorText)
+                  }
+                >
+                  Undelete
+                </button>
+              )}
+            </div>
+            <p className="small">
+              {isCreator
+                ? "This thread is read-only. Undelete brings it back with no husk, and its next message starts a fresh husk from the default branch."
+                : "This thread is read-only. Only its creator can undelete it."}
+            </p>
           </div>
-        )}
-        {thread.restoreFailed && (
-          <RestoreFailedBanner
+          <ErrorText error={undelete.error} />
+        </div>
+      )}
+      {!deleted && (
+        <div className="composer">
+          {!following && (
+            <button
+              type="button"
+              className="small jump-latest"
+              onClick={jumpToLatest}
+            >
+              Jump to latest
+            </button>
+          )}
+          {active && active.status === "running" && (
+            <div className="row running-bar">
+              <span className="grow">
+                Claude is working · billed to {payerName(active.senderUserId)}
+              </span>
+              <button
+                type="button"
+                className="danger"
+                disabled={action.busy}
+                onClick={() => action.run(() => cancel(thread.id, active.id))}
+              >
+                Cancel turn
+              </button>
+            </div>
+          )}
+          {thread.restoreFailed && (
+            <RestoreFailedBanner
+              threadId={thread.id}
+              message={thread.restoreFailed.message}
+              onStartedFresh={reload}
+            />
+          )}
+          {forgot && (
+            <p className="husk-callout" role="note">
+              The agent does not remember the earlier turns of this thread, and
+              changes that were not pushed are gone. Tell the agent again what
+              it must know.
+            </p>
+          )}
+          {deleteSoon && husk?.deletesAt && (
+            <p className="husk-callout warning" role="note">
+              The husk will be deleted on {formatTime(husk.deletesAt)}. Unpushed
+              work and the agent's session are saved on the host, and the next
+              husk gets them back. Send a message to keep the husk.
+            </p>
+          )}
+          <ReplyBox
             threadId={thread.id}
-            message={thread.restoreFailed.message}
-            onStartedFresh={reload}
+            busy={Boolean(thread.activeTurnId)}
+            onSent={jumpToLatest}
           />
-        )}
-        {forgot && (
-          <p className="husk-callout" role="note">
-            The agent does not remember the earlier turns of this thread, and
-            changes that were not pushed are gone. Tell the agent again what it
-            must know.
-          </p>
-        )}
-        {deleteSoon && husk?.deletesAt && (
-          <p className="husk-callout warning" role="note">
-            The husk will be deleted on {formatTime(husk.deletesAt)}. Unpushed
-            work and the agent's session are saved on the host, and the next
-            husk gets them back. Send a message to keep the husk.
-          </p>
-        )}
-        <ReplyBox
-          threadId={thread.id}
-          busy={Boolean(thread.activeTurnId)}
-          onSent={jumpToLatest}
-        />
-      </div>
+        </div>
+      )}
     </div>
   );
+}
+
+/**
+ * The server's message for a refused undelete (#720), such as "The project
+ * is deleted.", shows as text. Other errors get the usual text.
+ */
+function undeleteErrorText(error: unknown): string {
+  return error instanceof ApiError && error.code === "thread-deleted"
+    ? error.message
+    : errorText(error);
 }
 
 /**
@@ -893,8 +984,9 @@ function DeleteThreadDialog({
 }
 
 /**
- * A failed restore blocks the thread (#132). Start fresh deletes the saved
- * work of the last husk, after a confirm dialog.
+ * A failed restore blocks the thread (#132). Retry restore (#740) clears the
+ * block and keeps the saved work, so it asks for no confirmation. Start fresh
+ * deletes the saved work of the last husk, after a confirm dialog.
  */
 function RestoreFailedBanner({
   threadId,
@@ -907,6 +999,15 @@ function RestoreFailedBanner({
 }) {
   const [confirming, setConfirming] = useState(false);
   const action = useAction();
+  const retry = useAction();
+  const retryRestore = () =>
+    retry.run(async () => {
+      await api.post(
+        `/api/threads/${encodeURIComponent(threadId)}/retry-restore`,
+        {},
+      );
+      await onStartedFresh();
+    }, retryErrorText);
   const startFresh = () =>
     action.run(async () => {
       await api.post(
@@ -925,19 +1026,32 @@ function RestoreFailedBanner({
         <p className="restore-error">{message}</p>
         <div className="row">
           <span className="grow muted small">
-            A thread member can start fresh without the saved work.
+            A thread member can choose: Retry restore tries the saved work
+            again; Start fresh deletes it.
           </span>
+          <button
+            type="button"
+            disabled={retry.busy}
+            onClick={() => {
+              action.setError(null);
+              retryRestore();
+            }}
+          >
+            Retry restore
+          </button>
           <button
             type="button"
             className="danger"
             onClick={() => {
               action.setError(null);
+              retry.setError(null);
               setConfirming(true);
             }}
           >
             Start fresh
           </button>
         </div>
+        <ErrorText error={retry.error} />
         {!confirming && <ErrorText error={action.error} />}
       </div>
       {confirming && (
@@ -982,6 +1096,17 @@ function RestoreFailedBanner({
       )}
     </>
   );
+}
+
+/**
+ * The server's text for Retry restore (#739): `not-blocked` says that there
+ * is nothing to retry, which the shared text of Start fresh does not say.
+ */
+function retryErrorText(error: unknown): string {
+  return error instanceof ApiError &&
+    (error.code === "not-blocked" || error.code === "thread-deleted")
+    ? error.message
+    : errorText(error);
 }
 
 async function cancel(threadId: string, turnId: string) {
@@ -1179,7 +1304,16 @@ async function creatorHasSecrets(projectId: string): Promise<boolean> {
   return mine + project > 0;
 }
 
-function SharePanel({ thread, me }: { thread: Thread; me: User }) {
+function SharePanel({
+  thread,
+  me,
+  readOnly,
+}: {
+  thread: Thread;
+  me: User;
+  /** A deleted thread (#717): nobody can add, remove, or leave. */
+  readOnly: boolean;
+}) {
   const [username, setUsername] = useState("");
   const action = useAction();
   const isCreator = thread.creatorUserId === me.id;
@@ -1226,7 +1360,8 @@ function SharePanel({ thread, me }: { thread: Thread; me: User }) {
                 <span className="badge">Creator</span>
               )}
             </div>
-            {member.id !== thread.creatorUserId &&
+            {!readOnly &&
+              member.id !== thread.creatorUserId &&
               (isCreator || member.id === me.id) && (
                 <button
                   type="button"
@@ -1240,13 +1375,13 @@ function SharePanel({ thread, me }: { thread: Thread; me: User }) {
           </li>
         ))}
       </ul>
-      {warn && (
+      {warn && !readOnly && (
         <p className="notice" role="note">
           Members can read your personal secrets and this project's secrets
           through the terminal.
         </p>
       )}
-      {isCreator && (
+      {isCreator && !readOnly && (
         <form className="row" onSubmit={add}>
           <input
             className="grow"

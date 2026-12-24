@@ -8,6 +8,7 @@ import {
   EnvValueSchema,
   HUSK_DELETED_REASON,
   isReservedEnvName,
+  ListThreadsQuerySchema,
   type ModelChoice,
   ModelChoiceSchema,
   type PeerMessageView,
@@ -17,6 +18,7 @@ import {
   servicesReportExamples,
   streamJsonExamples,
   UpdatePeerRequestSchema,
+  type UsageResponse,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import {
@@ -133,6 +135,11 @@ type FakeThread = {
   activeTurnId: string | null;
   /** When a member archived the thread (#460). Absent means not archived. */
   archivedAt?: string | null;
+  /**
+   * When the creator deleted the thread (#717). Absent means not deleted. A
+   * deleted thread stays readable for its members, and every write gets 409.
+   */
+  deletedAt?: string | null;
   /** The thread whose agent started this one (#370). Absent means a person. */
   parentThreadId?: string | null;
   /**
@@ -1256,6 +1263,34 @@ export function createFakeApi({
     },
   );
   withScript("thread-14", ["turn-14"]);
+  // A thread that Alice deleted 2 days ago (#717), shared with Bob, so both
+  // can read it and only Alice can undelete it. Its husk went with the delete.
+  seedThread("thread-16", "Draft the release notes", 3 * DAY, null, {
+    memberIds: ["user-alice", "user-bob"],
+    deletedAt: iso(Date.now() - 2 * DAY),
+  });
+  seedTurn(
+    "turn-16",
+    "user-alice",
+    "Write release notes for the changes since the last tag.",
+    "completed",
+    success,
+    { threadId: "thread-16", at: Date.now() - 3 * DAY },
+  );
+  withScript("thread-16", ["turn-16"]);
+  // A thread that Alice left after she sent a turn, so her usage names it.
+  seedThread("thread-17", "Bob's old spike", 6 * DAY, null, {
+    creatorUserId: "user-bob",
+    memberIds: ["user-bob"],
+  });
+  seedTurn(
+    "turn-17",
+    "user-alice",
+    "Measure the cold start of the husk.",
+    "completed",
+    success,
+    { threadId: "thread-17", at: Date.now() - 6 * DAY },
+  );
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -1326,6 +1361,7 @@ export function createFakeApi({
       activeTurnId: t.activeTurnId,
       turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),
       archivedAt: t.archivedAt ?? null,
+      deletedAt: t.deletedAt ?? null,
       parentThreadId: t.parentThreadId ?? null,
       depth: depthOf(t),
       kind: t.huskThreadId ? "subthread" : "thread",
@@ -2494,9 +2530,26 @@ export function createFakeApi({
       }
       byThread.set(turn.threadId, sum);
     }
+    // Each row names its thread and its state for this user (#717).
+    const stateOf = (t: FakeThread | undefined) =>
+      !t?.memberIds.includes(me)
+        ? "left"
+        : t.deletedAt
+          ? "deleted"
+          : t.archivedAt
+            ? "archived"
+            : "open";
     return json(200, {
       total,
-      byThread: [...byThread].map(([threadId, usage]) => ({ threadId, usage })),
+      byThread: [...byThread].map(([threadId, usage]) => {
+        const t = threads.get(threadId);
+        return {
+          threadId,
+          title: t?.title ?? "",
+          state: stateOf(t),
+          usage,
+        } satisfies UsageResponse["byThread"][number];
+      }),
     });
   });
 
@@ -2606,12 +2659,14 @@ export function createFakeApi({
   // auto-update reports (#703) show each case: `chocolate` is up to date,
   // `vanilla` never sent one, `strawberry` sent its last one 2 hours ago, and
   // `mint` failed, with HTML in its text to show that the page shows it as
-  // text.
+  // text. The control plane refuses `strawberry` for its protocol version
+  // (#733), and has had no register from `vanilla` since it started.
   const fakeHosts = [
     {
       id: "chocolate",
       connected: true,
       connectedSince: iso(Date.now() - 2 * DAY),
+      registration: "accepted",
       capacity: {
         cpus: { total: 16, free: 0 },
         memoryMiB: { total: 63488, free: 2048 },
@@ -2634,6 +2689,7 @@ export function createFakeApi({
       id: "vanilla",
       connected: false,
       connectedSince: null,
+      registration: "none",
       capacity: null,
       husks: 0,
       autoUpdate: null,
@@ -2642,6 +2698,7 @@ export function createFakeApi({
       id: "strawberry",
       connected: false,
       connectedSince: null,
+      registration: "refused-protocol",
       capacity: null,
       husks: 0,
       autoUpdate: {
@@ -2659,6 +2716,7 @@ export function createFakeApi({
       id: "mint",
       connected: true,
       connectedSince: iso(Date.now() - 4 * HOUR),
+      registration: "accepted",
       capacity: {
         cpus: { total: 8, free: 8 },
         memoryMiB: { total: 32768, free: 30720 },
@@ -2930,7 +2988,12 @@ export function createFakeApi({
   route("DELETE", "/api/projects/:id", active, (c) => {
     const project = ownProject(c);
     if (!project) return notFound();
-    if ([...threads.values()].some((t) => t.projectId === project.id)) {
+    // Like the server, deleted threads do not count (#717).
+    if (
+      [...threads.values()].some(
+        (t) => t.projectId === project.id && !t.deletedAt,
+      )
+    ) {
       return fail(409, "project-has-threads", "Project has threads.");
     }
     projects.delete(project.id);
@@ -2968,17 +3031,29 @@ export function createFakeApi({
 
   // Threads.
 
-  route("GET", "/api/threads", active, (c) =>
-    json(200, {
+  route("GET", "/api/threads", active, (c) => {
+    // Like the server (#717): deleted threads only with `deleted=true`.
+    const parsed = ListThreadsQuerySchema.safeParse(
+      Object.fromEntries(c.url.searchParams),
+    );
+    if (!parsed.success) {
+      return fail(400, "invalid-request", "deleted: true or false");
+    }
+    const { deleted } = parsed.data;
+    return json(200, {
       threads: [...threads.values()]
-        .filter((t) => t.memberIds.includes(c.me().user.id))
+        .filter(
+          (t) =>
+            t.memberIds.includes(c.me().user.id) &&
+            Boolean(t.deletedAt) === deleted,
+        )
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         .map((t) => ({
           ...threadView(t),
           yourTurn: yourTurn(t, c.me().user.id),
         })),
-    }),
-  );
+    });
+  });
   route("POST", "/api/threads", active, (c) => {
     const { user } = c.me();
     const project = projects.get(str(c.body, "projectId") ?? "");
@@ -3024,7 +3099,11 @@ export function createFakeApi({
       return fail(403, "forbidden", "Creator only.");
     }
     // Like the server (#613): the subthreads that share the husk go first.
-    if ([...threads.values()].some((t) => t.huskThreadId === thread.id)) {
+    if (
+      [...threads.values()].some(
+        (t) => t.huskThreadId === thread.id && !t.deletedAt,
+      )
+    ) {
       return fail(
         409,
         "thread-has-subthreads",
@@ -3038,10 +3117,52 @@ export function createFakeApi({
         reason: HUSK_DELETED_REASON,
       });
     }
+    for (const turn of threadTurns(thread)) {
+      if (turn.status !== "queued") continue;
+      turn.status = "cancelled";
+      turn.endedAt = iso();
+      broadcast(thread, { type: "turn", turn });
+    }
     endSubscriptions(thread.id, "deleted");
-    threads.delete(thread.id);
     portals.delete(thread.id);
-    closeSockets((d) => d.threadId === thread.id, 4404);
+    // A delete hides the thread and keeps its rows (#717). The husk and its
+    // backup go, and the members can still read it.
+    thread.deletedAt = iso();
+    thread.husk = null;
+    thread.restoreFailed = undefined;
+    closeSockets((d) => d.threadId === thread.id && d.terminal !== null, 4404);
+    touch(thread);
+    return json(204, null);
+  });
+  route("POST", "/api/threads/:id/undelete", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (thread.creatorUserId !== c.me().user.id) {
+      return fail(403, "forbidden", "Creator only.");
+    }
+    if (!thread.deletedAt) return json(204, null);
+    // Like the server (#720): the delete removed a subthread's worktree.
+    if (thread.huskThreadId) {
+      return threads.get(thread.huskThreadId)?.deletedAt
+        ? fail(
+            409,
+            "thread-deleted",
+            "Undelete the subthread's owner thread first",
+          )
+        : fail(409, "thread-deleted", "A subthread cannot be undeleted.");
+    }
+    if (!projects.has(thread.projectId)) {
+      return fail(409, "thread-deleted", "The project is deleted.");
+    }
+    thread.deletedAt = null;
+    thread.notices = [
+      ...(thread.notices ?? []),
+      {
+        message: `${c.me().user.username} undeleted the thread. The next message starts a fresh husk from the default branch.`,
+        at: iso(),
+      },
+    ];
+    touch(thread);
     return json(204, null);
   });
   route("POST", "/api/threads/:id/members", active, (c) => {
@@ -3421,6 +3542,24 @@ export function createFakeApi({
     touch(thread);
     return json(204, null);
   });
+  route("POST", "/api/threads/:id/retry-restore", active, (c) => {
+    const thread = memberThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (!thread.restoreFailed) {
+      return fail(
+        409,
+        "not-blocked",
+        "This thread has no failed restore to retry.",
+      );
+    }
+    thread.restoreFailed = null;
+    thread.notices = [
+      ...(thread.notices ?? []),
+      { message: `${c.me().user.username} retried the restore.`, at: iso() },
+    ];
+    touch(thread);
+    return json(204, null);
+  });
   route("GET", "/api/threads/:id/events", active, (c) => {
     const thread = memberThread(c, c.params[0]);
     if (!thread) return notFound();
@@ -3477,6 +3616,9 @@ export function createFakeApi({
       }
       const thread = threads.get(terminal[1] ?? "");
       if (!thread?.memberIds.includes(session.userId)) return notFound();
+      if (thread.deletedAt) {
+        return fail(409, "thread-deleted", "The thread is deleted.");
+      }
       const size = parseTerminalSize(url);
       if (!size) return fail(400, "invalid-request", "Bad cols or rows.");
       const data = {
@@ -3521,6 +3663,22 @@ export function createFakeApi({
         body = value as Body;
       } catch {
         return fail(400, "invalid-request", "The body is not a JSON object.");
+      }
+    }
+
+    // Like the server (#717): every write to a deleted thread gets 409,
+    // except `seen`, which changes only the caller's own mark, and undelete.
+    const write = url.pathname.match(/^\/api\/threads\/([^/]+)(\/[^?]*)?$/);
+    if (
+      write &&
+      method !== "GET" &&
+      write[2] !== "/seen" &&
+      write[2] !== "/undelete" &&
+      session?.stage === "active"
+    ) {
+      const thread = threads.get(decodeURIComponent(write[1] ?? ""));
+      if (thread?.deletedAt && thread.memberIds.includes(session.userId)) {
+        return fail(409, "thread-deleted", "The thread is deleted.");
       }
     }
 

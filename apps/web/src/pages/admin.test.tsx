@@ -118,11 +118,17 @@ const formatted = (iso: string) =>
     timeStyle: "short",
   });
 
-function host(id: string, autoUpdate: unknown, connected = true) {
+function host(
+  id: string,
+  autoUpdate: unknown,
+  connected = true,
+  registration = connected ? "accepted" : "none",
+) {
   return {
     id,
     connected,
     connectedSince: connected ? ago(60 * MIN) : null,
+    registration,
     capacity: null,
     husks: 0,
     autoUpdate,
@@ -168,6 +174,31 @@ test("a host row shows on/off, the last check, the last result, the short commit
   expect(mint.textContent).toContain("Off");
   // Nothing failed, so the page has no warning.
   expect(page.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("the Registration column shows Connected, Disconnected, or Refused: protocol version with the update hint (#733)", async () => {
+  const { row } = await hostsPage([
+    host("chocolate", null),
+    host("vanilla", null, false),
+    host(
+      "strawberry",
+      { report: report(), receivedAt: ago(MIN) },
+      false,
+      "refused-protocol",
+    ),
+  ]);
+  const cell = (id: string) => row(id).querySelector("td[data-registration]");
+  expect(cell("chocolate")?.textContent).toBe("Connected");
+  expect(cell("vanilla")?.textContent).toBe("Disconnected");
+  expect(cell("strawberry")?.textContent).toBe(
+    "Refused: protocol versionUpdate the host agent: sudo ~/holographic-donkey/deploy/hd-setup update on that machine",
+  );
+  expect(cell("strawberry")?.querySelector("code")?.textContent).toBe(
+    "sudo ~/holographic-donkey/deploy/hd-setup update",
+  );
+  for (const id of ["chocolate", "vanilla"]) {
+    expect(cell(id)?.textContent).not.toContain("Refused");
+  }
 });
 
 test("a report older than 15 minutes shows no report since its time (#703)", async () => {

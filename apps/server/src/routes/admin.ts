@@ -159,6 +159,8 @@ export function adminRoutes(s: Services): Route[] {
               id,
               connected: since !== undefined,
               connectedSince: since?.toISOString() ?? null,
+              // In memory only, as for GET /hosts/release (#733).
+              registration: s.hub.registration(id),
               capacity: (row.capacity as Capacity | null) ?? null,
               husks: Number(row.husks),
               // Set on every host: null with no report (#702).

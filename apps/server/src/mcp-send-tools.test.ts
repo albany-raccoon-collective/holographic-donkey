@@ -34,6 +34,7 @@ const SEND_TOOLS = [
   "cancel_turn",
   "archive_thread",
   "delete_husk",
+  "retry_restore",
 ];
 
 /** A token of the user, and an SDK client on /mcp with it. */
@@ -752,7 +753,9 @@ test("a read token does not see or call the send tools, and the calls change not
         ? "get_thread or read_events"
         : name === "archive_thread" || name === "delete_husk"
           ? "turn-active"
-          : "make a new UUID for each message",
+          : name === "retry_restore"
+            ? "not-blocked"
+            : "make a new UUID for each message",
     );
   }
 
@@ -771,6 +774,7 @@ test("a read token does not see or call the send tools, and the calls change not
     ["cancel_turn", { threadId: shared, turnId: queued }],
     ["archive_thread", { threadId: shared }],
     ["delete_husk", { threadId: shared }],
+    ["retry_restore", { threadId: shared }],
   ] as const) {
     const got = await call(name, args);
     expect(got.error.code).toBe("forbidden");

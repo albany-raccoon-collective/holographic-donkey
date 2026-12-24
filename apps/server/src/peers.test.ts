@@ -576,6 +576,8 @@ describe("the peer token on /mcp", () => {
     expect((await call("peer_ack", { messageIds: ["x"] })).acked).toEqual([]);
     const refused = await call("peer_receive", { waitSeconds: 0 });
     expect(refused.error.code).toBe("rate-limited");
+    expect(typeof refused.error.retryAfterSeconds).toBe("number");
+    expect(refused.error.retryAfterSeconds).toBeGreaterThan(0);
     h.advance(61_000);
     expect((await call("peer_receive", { waitSeconds: 0 })).messages).toEqual(
       [],

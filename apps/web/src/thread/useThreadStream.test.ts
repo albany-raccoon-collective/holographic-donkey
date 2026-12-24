@@ -31,6 +31,8 @@ const thread: Thread = {
   turnQueued: true,
   archivedAt: null,
   deletedAt: null,
+  visibility: "private",
+  member: true,
   restoreFailed: null,
   notices: [{ message: "Note", kind: null, at }],
   createdAt: at,

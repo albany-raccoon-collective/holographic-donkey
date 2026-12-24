@@ -2517,6 +2517,57 @@ describe("deleted thread (#717)", () => {
     },
   );
 
+  test("a running turn and a queued turn that does not wait show no Send now and no Cancel turn", async () => {
+    const { page, socket } = await openThread(
+      deleted({ activeTurnId: "turn-1" }),
+      [
+        turn("turn-1", { status: "running", text: "Running question" }),
+        turn("turn-2", { status: "queued", waiting: null, text: "Next one" }),
+      ],
+    );
+    await step(() => socket.send(started("turn-1")));
+    expect(page.textContent).toContain("Next one");
+    expect(buttons(page)).not.toContain("Send now");
+    expect(buttons(page)).not.toContain("Cancel turn");
+    expect(buttons(page)).not.toContain("Cancel");
+  });
+
+  test("a 4404 close of the stream loads the thread again, and the page becomes read-only", async () => {
+    const { page, socket } = await openThread(thread());
+    expect(page.querySelector("[aria-label=Message]")).not.toBeNull();
+    net.answer("GET /api/threads/thread-1", {
+      status: 200,
+      body: { thread: deleted() },
+    });
+    await step(() => socket.serverClose(4404));
+    await settle();
+    expect(net.sent("GET /api/threads/thread-1")).toHaveLength(1);
+    expect(page.textContent).toContain("This thread was deleted.");
+    expect(banner(page)).not.toBeNull();
+    expect(page.querySelector("[aria-label=Message]")).toBeNull();
+    expect(buttons(page)).not.toContain("Delete thread");
+  });
+
+  test.each([
+    ["Delete thread", "delete-thread-title"],
+    ["Delete husk", "delete-husk-title"],
+  ])(
+    "an open %s dialog closes when the thread becomes deleted",
+    async (label, titleId) => {
+      const { page, socket } = await openThread(thread());
+      await step(() => button(page, label).click());
+      expect(page.querySelector(`#${titleId}`)).not.toBeNull();
+      // The thread frame keeps the husk, so only the guard closes the dialog.
+      await step(() =>
+        socket.send({
+          type: "thread",
+          thread: thread({ deletedAt: DELETED_AT }),
+        }),
+      );
+      expect(page.querySelector(`#${titleId}`)).toBeNull();
+    },
+  );
+
   test("a delete while the page is open makes it read-only, and closes the terminal", async () => {
     let changed = 0;
     const { page, socket } = await openThread(

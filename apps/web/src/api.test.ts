@@ -21,8 +21,10 @@ import {
 const ORIGIN = "http://localhost";
 
 /** An Api on the fake server, with a cookie jar in place of a browser's. */
-function setup({ githubApp = true } = {}) {
-  const fake = createFakeApi({ webOrigin: ORIGIN, githubApp });
+function setup({
+  githubApp = true,
+  fake = createFakeApi({ webOrigin: ORIGIN, githubApp }),
+} = {}) {
   const jar = new Map<string, string>();
   const sent: { path: string; csrf: string | null }[] = [];
   /** The text of each response body, in order. */
@@ -853,6 +855,24 @@ describe("fake API deleted threads (#717)", () => {
       "deleted",
     ]);
     expect(rows.get("thread-15")).toEqual(["Bob's old spike", "left"]);
+  });
+
+  test("the usage state comes in the order of API.md: left, else deleted, archived, or open", async () => {
+    const { api, fake } = setup();
+    await logIn(api);
+    // Archived and then deleted: deleted comes before archived.
+    await api.post("/api/threads/thread-5/archive", {});
+    await api.delete("/api/threads/thread-5");
+    // Left and then deleted by its creator: left comes first. Bob uses the
+    // same fake.
+    const bob = setup({ fake }).api;
+    await logIn(bob, "bob");
+    await bob.delete("/api/threads/thread-15");
+    const usage = UsageResponseSchema.parse(await api.get("/api/me/usage"));
+    const state = (id: string) =>
+      usage.byThread.find((row) => row.threadId === id)?.state;
+    expect(state("thread-5")).toBe("deleted");
+    expect(state("thread-15")).toBe("left");
   });
 });
 

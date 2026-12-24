@@ -259,6 +259,14 @@ export function ThreadView({
     );
     setReloaded({ thread: latest, streamThreadBefore: stream.thread });
   }, [loadedThread.id, stream.thread]);
+  // The server closes the stream with 4404 right after a delete (#717), maybe
+  // before a `thread` frame with `deletedAt`. Load the thread again, so the
+  // page becomes read-only without a reload.
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+  useEffect(() => {
+    if (stream.closedCode === 4404) reloadRef.current().catch(() => {});
+  }, [stream.closedCode]);
   // The stream does not replay `turn` frames after a reconnect, so a turn that
   // started while the socket was down is not in `turns`. Load them again once
   // for each turn ID that the timeline shows and `turns` lacks.
@@ -443,14 +451,14 @@ export function ThreadView({
           </button>
         )}
       </header>
-      {deleteHuskShown && (
+      {deleteHuskShown && !deleted && (
         <DeleteHuskDialog
           threadId={thread.id}
           onClose={() => setDeleteHuskShown(false)}
           onDeleted={reload}
         />
       )}
-      {deleteShown && (
+      {deleteShown && !deleted && (
         <DeleteThreadDialog
           threadId={thread.id}
           subthread={isSubthread(thread)}

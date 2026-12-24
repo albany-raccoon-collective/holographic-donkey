@@ -198,6 +198,7 @@ describe("sidebar", () => {
     "/settings/account",
     "/settings/security",
     "/settings/github",
+    "/settings/peers",
   ];
   test.each([
     [false, settings],

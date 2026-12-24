@@ -1307,6 +1307,13 @@ button.link:hover:not(:disabled) {
   background: #edf2ff;
 }
 
+/* A message from a peer outside HD (#709): never like a person's message. */
+.source-badge.peer {
+  color: #a34a00;
+  background: #fff4e6;
+  border: 1px dashed currentColor;
+}
+
 /* A branch name can have 255 characters and no spaces. */
 .subscription-filter {
   overflow-wrap: anywhere;

@@ -85,6 +85,7 @@ export function Shell({
     ["/settings/account", "Account"],
     ["/settings/security", "Security"],
     ["/settings/github", "GitHub"],
+    ["/settings/peers", "Peers"],
   ];
   const navLink = (to: string, label: string) => (
     <Link

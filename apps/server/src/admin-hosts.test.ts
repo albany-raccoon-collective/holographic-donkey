@@ -21,6 +21,7 @@ type HostView = {
   connectedSince: string | null;
   capacity: { cpus: { total: number; free: number } } | null;
   husks: number;
+  autoUpdate: unknown;
 };
 
 test("an admin sees each host, whether it is connected now, and its last capacity (#60)", async () => {
@@ -79,6 +80,7 @@ test("an admin sees each host, whether it is connected now, and its last capacit
       connectedSince: null,
       capacity: null,
       husks: 0,
+      autoUpdate: null,
     },
     {
       id: "host-live",
@@ -86,6 +88,7 @@ test("an admin sees each host, whether it is connected now, and its last capacit
       connectedSince: registeredAt,
       capacity: expect.objectContaining({ cpus: { total: 8, free: 5 } }),
       husks: 1,
+      autoUpdate: null,
     },
   ]);
 

@@ -126,6 +126,9 @@ export async function threadView(
     deletedAt: row.deleted_at
       ? new Date(row.deleted_at as string).toISOString()
       : null,
+    // A placeholder until #744 adds the column and the rules (#743).
+    visibility: "private",
+    member: true,
     restoreFailed: row.husk_restore_failed_at
       ? {
           message: row.husk_restore_failed_message as string,

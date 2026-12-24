@@ -141,6 +141,27 @@ export const ThreadKindSchema = z.enum(["thread", "subthread"]);
 export type ThreadKind = z.infer<typeof ThreadKindSchema>;
 
 /**
+ * Who can use a thread (#718).
+ * - `private`: only its members.
+ * - `public-read`: each user of the install can read the thread, its history,
+ *   its events, and its stream. Every write needs a member.
+ * - `public-read-write`: each user of the install can do what a member can
+ *   do. A user who sends a message or starts a turn becomes a member then.
+ *   Only the creator removes members, deletes the thread or its husk, and
+ *   changes the visibility.
+ *
+ * A deleted thread is readable only by its members at the delete, also when
+ * it was public (#717). A subthread takes the visibility of the thread that
+ * owns it, and cannot be more public than its owner.
+ */
+export const ThreadVisibilitySchema = z.enum([
+  "private",
+  "public-read",
+  "public-read-write",
+]);
+export type ThreadVisibility = z.infer<typeof ThreadVisibilitySchema>;
+
+/**
  * The API's `Thread`. A `subthread` has a `huskThreadId` and a
  * `parentThreadId`, and a `thread` has no `huskThreadId`.
  */
@@ -178,6 +199,16 @@ export const ThreadSchema = z
      * the time of the delete can read a deleted thread, and it is read-only.
      */
     deletedAt: TimestampSchema.nullable(),
+    /**
+     * Who can use the thread (#718). Always sent. A subthread has the
+     * visibility of the thread that owns it.
+     */
+    visibility: ThreadVisibilitySchema,
+    /**
+     * True if the user who asks is a member of the thread. False only when the
+     * user reads a public thread that the user is not a member of (#718).
+     */
+    member: z.boolean(),
     /**
      * Set while a failed restore blocks the thread (#132). `message` is the
      * host's error, at most 500 characters. Start fresh clears it, and so
@@ -286,6 +317,19 @@ export const RenameThreadRequestSchema = z.object({
 });
 export type RenameThreadRequest = z.input<typeof RenameThreadRequestSchema>;
 
+/**
+ * `PATCH /api/threads/:id/visibility` (#718). Only the creator can change it,
+ * and it needs reauth. A deleted thread gives 409 `thread-deleted`. A
+ * subthread gives 409, because it takes its owner's visibility. A change on
+ * an owner thread applies to its subthreads.
+ */
+export const SetThreadVisibilityRequestSchema = z.object({
+  visibility: ThreadVisibilitySchema,
+});
+export type SetThreadVisibilityRequest = z.input<
+  typeof SetThreadVisibilityRequestSchema
+>;
+
 /** `POST /api/threads/:id/members`. */
 export const AddMemberRequestSchema = z.object({ username: UsernameSchema });
 export type AddMemberRequest = z.input<typeof AddMemberRequestSchema>;
@@ -316,9 +360,15 @@ const QueryBooleanSchema = z
  * The query of `GET /api/threads` (#717), from `Object.fromEntries` of the
  * URL's search params. `deleted=true` lists only the deleted threads that the
  * user was a member of at the delete. The default lists no deleted thread.
+ * `public=true` lists only the public threads (`public-read` or
+ * `public-read-write`) that the user is not a member of (#718). The default
+ * lists only the threads that the user is a member of. A deleted thread is
+ * never in the public list. `deleted=true` and `public=true` together give
+ * 400 `invalid-request`.
  */
 export const ListThreadsQuerySchema = z.object({
   deleted: QueryBooleanSchema,
+  public: QueryBooleanSchema,
 });
 export type ListThreadsQuery = z.output<typeof ListThreadsQuerySchema>;
 
@@ -327,10 +377,15 @@ export type ListThreadsQuery = z.output<typeof ListThreadsQuerySchema>;
  * archived threads, and the default only the threads that are not archived.
  * `deleted: true` lists only the deleted threads, archived or not, and
  * `archived` then has no effect. The default lists no deleted thread (#717).
+ * `public: true` lists only the public threads (`public-read` or
+ * `public-read-write`) that the sender is not a member of (#718), and the
+ * default only the threads that the sender is a member of. `deleted: true`
+ * and `public: true` together give an error, as the 400 of `GET /api/threads`.
  */
 export const ListThreadsToolInputSchema = z.object({
   archived: z.boolean().default(false),
   deleted: z.boolean().default(false),
+  public: z.boolean().default(false),
   offset: z.int().min(0).default(0),
 });
 export type ListThreadsToolInput = z.input<typeof ListThreadsToolInputSchema>;

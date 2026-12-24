@@ -39,6 +39,8 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     turnQueued: false,
     archivedAt: null,
     deletedAt: null,
+    visibility: "private",
+    member: true,
     parentThreadId: null,
     depth: 0,
     kind: "thread",

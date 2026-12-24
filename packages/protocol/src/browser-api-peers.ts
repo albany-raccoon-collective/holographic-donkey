@@ -46,8 +46,13 @@ export const MAX_PEER_LIST_LENGTH = 100;
 export const PeerDescriptionSchema = z
   .string()
   .max(MAX_PEER_DESCRIPTION_LENGTH)
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: the regex refuses them.
-  .regex(/^[^\u0000-\u001f\u007f]*$/, "expected no control characters");
+  // Control characters (with U+0085), line and paragraph separators, and
+  // the bidi overrides and isolates, so that the text stays one line and
+  // shows in its real order. `PeerNameSchema` is ASCII only, so stricter.
+  .regex(
+    /^[^\p{Cc}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069]*$/u,
+    "expected no control, line break, or bidi control characters",
+  );
 
 /** A peer's token as the API shows it: never the value or the hash. */
 export const PeerTokenViewSchema = z.strictObject({

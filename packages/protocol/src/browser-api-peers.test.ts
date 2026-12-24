@@ -7,11 +7,14 @@ import {
   CreatePeerTokenRequestSchema,
   CreatePeerTokenResponseSchema,
   PEER_TOKEN_PREFIX,
+  PeerDescriptionSchema,
   PeerListResponseSchema,
   PeerMessageListResponseSchema,
   PeerMessageViewSchema,
+  PeerModeSchema,
   PeerNameSchema,
   PeerResponseSchema,
+  PeerTokenViewSchema,
   PeerViewSchema,
   UpdatePeerRequestSchema,
 } from "./browser-api-peers.ts";
@@ -218,4 +221,73 @@ test("a peer update changes only the fields it gives", () => {
   expect(UpdatePeerRequestSchema.safeParse({ name: "a b" }).success).toBe(
     false,
   );
+});
+
+test("a message view takes turnId null in both directions", () => {
+  const { toPeer, fromPeer } = peerExamples;
+  for (const view of [toPeer, fromPeer]) {
+    const message = { ...view, turnId: null };
+    expect(PeerMessageViewSchema.parse(message)).toEqual(message);
+  }
+});
+
+test("a token view takes lastUsedAt null before the first use", () => {
+  const token = {
+    expiresAt: "2027-01-22T10:00:00.000Z",
+    lastUsedAt: null,
+    expired: false,
+  };
+  expect(PeerTokenViewSchema.parse(token)).toEqual(token);
+});
+
+test("the peer modes are off, reply-only, and open, and no other", () => {
+  expect(PeerModeSchema.options).toEqual(["off", "reply-only", "open"]);
+});
+
+test("a message view refuses a negative hop count", () => {
+  expect(
+    PeerMessageViewSchema.safeParse({ ...peerExamples.toPeer, hopCount: -1 })
+      .success,
+  ).toBe(false);
+});
+
+describe("a peer description refuses each class of character that breaks its line or order", () => {
+  const classes: [string, string[]][] = [
+    ["C0 controls and DEL", ["\u0000", "\t", "\n", "\r", "\u001f", "\u007f"]],
+    ["C1 controls, with NEL", ["\u0080", "\u0085", "\u009f"]],
+    ["the line separator", ["\u2028"]],
+    ["the paragraph separator", ["\u2029"]],
+    [
+      "the bidi embeddings and overrides",
+      ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e"],
+    ],
+    ["the bidi isolates", ["\u2066", "\u2067", "\u2068", "\u2069"]],
+  ];
+  for (const [name, characters] of classes) {
+    test(name, () => {
+      for (const c of characters) {
+        const description = `Deploys HD${c} on chocolate.`;
+        expect(PeerDescriptionSchema.safeParse(description).success).toBe(
+          false,
+        );
+        expect(
+          CreatePeerRequestSchema.safeParse({ name: "p", description }).success,
+        ).toBe(false);
+        expect(UpdatePeerRequestSchema.safeParse({ description }).success).toBe(
+          false,
+        );
+      }
+    });
+  }
+
+  test("and takes other text, also outside ASCII", () => {
+    for (const description of [
+      "",
+      "The deploy agent on chocolate. It updates HD.",
+      "Déploie HD — 日本語 ok, with emoji 🦝.",
+      "\u200e left-to-right mark",
+    ]) {
+      expect(PeerDescriptionSchema.parse(description)).toBe(description);
+    }
+  });
 });

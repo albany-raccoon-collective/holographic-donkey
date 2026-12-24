@@ -163,6 +163,7 @@ describe("HostAutoUpdateReportSchema (#701)", () => {
       id: "host-a",
       connected: true,
       connectedSince: "2026-12-23T09:00:00Z",
+      registration: "accepted" as const,
       capacity: null,
       husks: 0,
     };
@@ -187,6 +188,30 @@ describe("HostAutoUpdateReportSchema (#701)", () => {
         false,
       );
     }
+  });
+
+  test("HostInfoSchema needs registration, and takes only the three values (#733)", () => {
+    const host = {
+      id: "host-a",
+      connected: false,
+      connectedSince: null,
+      capacity: null,
+      husks: 0,
+    };
+    for (const registration of [
+      "accepted",
+      "refused-protocol",
+      "none",
+    ] as const) {
+      expect(HostInfoSchema.parse({ ...host, registration })).toEqual({
+        ...host,
+        registration,
+      });
+    }
+    expect(HostInfoSchema.safeParse(host).success).toBe(false);
+    expect(
+      HostInfoSchema.safeParse({ ...host, registration: "refused" }).success,
+    ).toBe(false);
   });
 
   test("PROTOCOL_VERSION stays 17", () => {

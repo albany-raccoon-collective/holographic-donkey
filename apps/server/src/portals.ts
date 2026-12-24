@@ -1101,7 +1101,13 @@ export class Portals {
       member: user.member,
       close: () => socket.destroy(),
     };
-    socket.on("close", this.deps.events.subscribe(target.threadId, subscriber));
+    const unsubscribe = this.deps.events.subscribe(target.threadId, subscriber);
+    socket.on("close", unsubscribe);
+    // A socket that closed in the gap already had its close event.
+    if (socket.destroyed) {
+      unsubscribe();
+      return;
+    }
     // A loss of access between the check and the subscribe closed no socket.
     const again = await this.user(req, target);
     if (!again) return login();

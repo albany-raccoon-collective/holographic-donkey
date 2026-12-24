@@ -712,7 +712,9 @@ export function createApp(deps: AppDeps): App {
             data.member = subscriber.member;
           } catch (error) {
             if (!(error instanceof HttpError)) throw error;
-            // The close handler unsubscribes.
+            // The close handler unsubscribes, and touches no husk for a user
+            // who lost access.
+            data.member = false;
             ws.close(4403, "not a member");
             return;
           }

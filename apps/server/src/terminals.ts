@@ -207,7 +207,10 @@ export class Terminal {
       subscriber.member = member;
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
-      this.close(4403, "not a member");
+      // A thread deleted in the gap closes as `closeThread` does.
+      if (error.code === "thread-deleted") {
+        this.close(4404, "thread deleted");
+      } else this.close(4403, "not a member");
     }
   }
 

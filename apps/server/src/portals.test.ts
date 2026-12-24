@@ -1367,3 +1367,43 @@ test("a portal WebSocket that closes while its husk check runs opens no channel 
   expect(seen.some((s) => s.url === "/live")).toBe(false);
   ws.socket.destroy();
 });
+
+/** The number of `ThreadEvents` subscribers of the thread. */
+const subscribers = (threadId: string) =>
+  (
+    h.app.services.events as unknown as {
+      subscribers: Map<string, Set<unknown>>;
+    }
+  ).subscribers.get(threadId)?.size ?? 0;
+
+test("a portal WebSocket that the client resets in the gap leaves no subscriber (#753)", async () => {
+  const { alice, threadId, host } = await publicPortal("private");
+  const cookie = await login(alice, host);
+  let server: net.Socket | undefined;
+  h.app.portal.once("connection", (socket: net.Socket) => {
+    server = socket;
+  });
+  const ws = upgrade(host, cookie);
+  let done = false;
+  h.socketHooks.afterCheck = async (kind) => {
+    if (kind !== "portal") return;
+    h.socketHooks.afterCheck = undefined;
+    // The close event of the server socket comes before the subscribe.
+    const closed = new Promise((resolve) => server?.once("close", resolve));
+    ws.socket.resetAndDestroy();
+    await closed;
+    done = true;
+  };
+  await until(() => done);
+  // A later request has the same checks, so it ends after the upgrade.
+  expect((await portal("/", { host, cookie })).status).toBe(200);
+  expect(subscribers(threadId)).toBe(0);
+});
+
+test("a portal WebSocket that the client resets after the open leaves no subscriber (#753)", async () => {
+  const { alice, threadId, host } = await publicPortal("private");
+  const ws = await openSocket(host, await login(alice, host));
+  expect(subscribers(threadId)).toBe(1);
+  ws.socket.resetAndDestroy();
+  await until(() => subscribers(threadId) === 0);
+});

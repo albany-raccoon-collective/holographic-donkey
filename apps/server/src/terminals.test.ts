@@ -680,3 +680,14 @@ test("a member removed in the gap of a public-read-write thread keeps the termin
   );
   expect((await bobTerm.closed).code).toBe(4403);
 });
+
+test("a thread delete between the upgrade's check and the subscribe closes the terminal with 4404 (#753)", async () => {
+  const { alice, bob, threadId, terminals } = await setup();
+  await runTurn(alice, threadId);
+  inTheGap(bob.id, () =>
+    alice.client.req("DELETE", `/api/threads/${threadId}`),
+  );
+  const bobTerm = openTerminal(bob, threadId);
+  expect((await bobTerm.closed).code).toBe(4404);
+  expect(terminals).toHaveLength(0);
+});

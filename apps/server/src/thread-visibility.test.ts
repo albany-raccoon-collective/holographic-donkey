@@ -1253,6 +1253,27 @@ describe("the upgrade gap (#753)", () => {
     expect(bobStream.frames).toEqual([]);
   });
 
+  test("a member refused by the second check touches no husk when the stream closes", async () => {
+    const { alice, bob, threadId } = await fixture();
+    const { husks } = h.app.services.turns;
+    const touch = husks.touch.bind(husks);
+    const touched: string[] = [];
+    husks.touch = (id: string, portal?: boolean) => {
+      touched.push(id);
+      return touch(id, portal);
+    };
+    inTheGap(bob.id, () =>
+      alice.client.req("DELETE", `/api/threads/${threadId}/members/${bob.id}`),
+    );
+    expect(await rawStream(bob, threadId).closed).toBe(4403);
+    // alice's stream touches the husk after bob's socket closed on the
+    // server, so a touch of bob's close would come first.
+    const aliceStream = await openStream(alice, threadId);
+    await until(() => touched.length > 0);
+    expect(touched).toEqual([threadId]);
+    aliceStream.ws.close();
+  });
+
   test("a member removed in the gap of a public-read thread reads as a non-member: no husk touch, and a change to private closes the stream", async () => {
     const { alice, bob, threadId } = await fixture();
     expect((await setVisibility(alice, threadId, "public-read")).status).toBe(

@@ -8,6 +8,8 @@ import {
   HuskViewStateSchema,
   ListThreadsQuerySchema,
   ListThreadsToolInputSchema,
+  MAX_PINS,
+  PIN_THREAD_STATUS,
   RetryRestoreRequestSchema,
   SetThreadVisibilityRequestSchema,
   StartSubthreadToolInputSchema,
@@ -403,5 +405,33 @@ describe("StartSubthreadToolInputSchema (#788)", () => {
           .success,
       ).toBe(false);
     }
+  });
+});
+
+describe("thread pins (#784)", () => {
+  test("a list item has pinned and pinnedAt, and a thread without them parses", () => {
+    expect(ThreadSchema.parse(thread)).toEqual(thread);
+    const pinned = {
+      ...thread,
+      yourTurn: false,
+      pinned: true,
+      pinnedAt: "2026-12-25T00:00:00.000Z",
+    };
+    expect(ThreadSchema.parse(pinned)).toEqual(pinned);
+    const unpinned = { ...thread, pinned: false, pinnedAt: null };
+    expect(ThreadSchema.parse(unpinned)).toEqual(unpinned);
+    expect(ThreadSchema.safeParse({ ...thread, pinned: "yes" }).success).toBe(
+      false,
+    );
+    expect(
+      ThreadSchema.safeParse({ ...thread, pinned: true, pinnedAt: "soon" })
+        .success,
+    ).toBe(false);
+  });
+
+  test("the limit, the status, and the error code stay as decided", () => {
+    expect(MAX_PINS).toBe(20);
+    expect(PIN_THREAD_STATUS).toBe(204);
+    expect(ErrorCodeSchema.parse("pin-limit")).toBe("pin-limit");
   });
 });

@@ -44,6 +44,30 @@ export function decodeHostMessage(text: string): HostMessage {
   return result.data;
 }
 
+/**
+ * Reads only `protocolVersion` from a host's `register` frame, with no other
+ * check. A host agent of another version can send a `register` that the
+ * strict `RegisterSchema` refuses, such as a version 17 agent with no
+ * `instanceKind`. The control plane reads the version with this first, so
+ * that agent still gets `register.rejected`. Gives `undefined` if the frame
+ * is not JSON, not a `register`, or has no integer version of 1 or more.
+ */
+export function peekRegisterVersion(text: string): number | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const { type, protocolVersion } = value as Record<string, unknown>;
+  if (type !== "register") return undefined;
+  if (!Number.isInteger(protocolVersion) || (protocolVersion as number) < 1) {
+    return undefined;
+  }
+  return protocolVersion as number;
+}
+
 /** Parses and validates a text frame from the control plane. */
 export function decodeControlPlaneMessage(text: string): ControlPlaneMessage {
   const result = ControlPlaneMessageSchema.safeParse(parseJson(text));

@@ -15,6 +15,7 @@ import {
   type HuskStateReport,
   type Job,
   PROTOCOL_VERSION,
+  peekRegisterVersion,
   type Register,
   StreamChannel,
   type StreamOpen,
@@ -517,6 +518,15 @@ export class HostHub {
       connection.channels.get(channelId)?.receive(payload);
       return;
     }
+    if (!connection.registered) {
+      // An agent of another version can send a `register` that the strict
+      // decode refuses. Check its version first, so it gets
+      // `register.rejected`.
+      const version = peekRegisterVersion(frame);
+      if (version !== undefined && this.refuseProtocol(connection, version)) {
+        return;
+      }
+    }
     const message = decodeHostMessage(frame);
     if (!connection.registered) {
       if (message.type !== "register") {
@@ -532,17 +542,7 @@ export class HostHub {
     connection: Connection,
     message: Register,
   ): Promise<void> {
-    const required = this.options.protocolVersion ?? PROTOCOL_VERSION;
-    const check = checkProtocolVersion(message.protocolVersion, required);
-    if (!check.ok) {
-      this.refusedProtocol.add(connection.hostId);
-      this.reject(connection, {
-        reason: "incompatible-protocol",
-        message: check.message,
-        requiredProtocolVersion: required,
-      });
-      return;
-    }
+    if (this.refuseProtocol(connection, message.protocolVersion)) return;
     if (message.hostId !== connection.hostId) {
       this.reject(connection, {
         reason: "unknown-host",
@@ -577,6 +577,20 @@ export class HostHub {
     await this.reconcile(connection.hostId, message.husks);
     await this.jobs.resendPending(connection.hostId);
     await this.handlers?.registered(connection.hostId);
+  }
+
+  /** Sends `register.rejected` if the host's protocol version is not ours. */
+  private refuseProtocol(connection: Connection, version: number): boolean {
+    const required = this.options.protocolVersion ?? PROTOCOL_VERSION;
+    const check = checkProtocolVersion(version, required);
+    if (check.ok) return false;
+    this.refusedProtocol.add(connection.hostId);
+    this.reject(connection, {
+      reason: "incompatible-protocol",
+      message: check.message,
+      requiredProtocolVersion: required,
+    });
+    return true;
   }
 
   private reject(

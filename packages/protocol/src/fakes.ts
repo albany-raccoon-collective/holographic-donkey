@@ -30,6 +30,7 @@ import type {
   HuskStateReport,
   HuskWake,
   HuskWakeResult,
+  InstanceKind,
   Job,
   JobError,
   JobMessage,
@@ -54,6 +55,7 @@ import {
   encodeLine,
   type Frame,
   LineDecoder,
+  peekRegisterVersion,
   StreamChannel,
   type Transport,
 } from "./wire.ts";
@@ -148,6 +150,8 @@ export interface FakeHostAgentOptions {
   hostId: string;
   hostAgentVersion?: string;
   protocolVersion?: number;
+  /** What the host says in `register` that it runs husks as. Default `"vm"`. */
+  instanceKind?: InstanceKind;
   /**
    * What the host reports in `capacity`, after `register.accepted` and
    * after each `stop` and `delete`. A function can give a new value each
@@ -301,6 +305,7 @@ export class FakeHostAgent {
       hostId: this.options.hostId,
       hostAgentVersion: this.options.hostAgentVersion ?? "0.0.0-fake",
       protocolVersion: this.options.protocolVersion ?? PROTOCOL_VERSION,
+      instanceKind: this.options.instanceKind ?? "vm",
       husks: [...this.husks].map(([huskId, state]) => ({ huskId, state })),
     });
     return reply;
@@ -797,6 +802,12 @@ export class FakeControlPlane {
     transport.onFrame = (frame) => {
       const channels = hostId ? this.channels.get(hostId) : undefined;
       if (channels?.handle(frame)) return;
+      // Like the hub, check the version before the strict decode, so an
+      // older agent's `register` gets `register.rejected`.
+      const version = peekRegisterVersion(frame as string);
+      if (version !== undefined && this.refuseProtocol(transport, version)) {
+        return;
+      }
       const message = decodeHostMessage(frame as string);
       if (channels?.handle(message)) return;
       if (message.type === "register") {
@@ -913,24 +924,28 @@ export class FakeControlPlane {
     if (transport && !transport.closed) transport.send(encodeControl(message));
   }
 
+  /** Sends `register.rejected` and closes if the version is not ours. */
+  private refuseProtocol(transport: Transport, version: number): boolean {
+    const required = this.options.protocolVersion ?? PROTOCOL_VERSION;
+    const check = checkProtocolVersion(version, required);
+    if (check.ok) return false;
+    const rejection: RegisterRejected = {
+      type: "register.rejected",
+      reason: "incompatible-protocol",
+      message: check.message,
+      requiredProtocolVersion: required,
+    };
+    this.rejections.push(rejection);
+    transport.send(encodeControl(rejection));
+    queueMicrotask(() => transport.close());
+    return true;
+  }
+
   private register(
     transport: Transport,
     message: Extract<HostMessage, { type: "register" }>,
   ): void {
-    const required = this.options.protocolVersion ?? PROTOCOL_VERSION;
-    const check = checkProtocolVersion(message.protocolVersion, required);
-    if (!check.ok) {
-      const rejection: RegisterRejected = {
-        type: "register.rejected",
-        reason: "incompatible-protocol",
-        message: check.message,
-        requiredProtocolVersion: required,
-      };
-      this.rejections.push(rejection);
-      transport.send(encodeControl(rejection));
-      queueMicrotask(() => transport.close());
-      return;
-    }
+    if (this.refuseProtocol(transport, message.protocolVersion)) return;
     const old = this.connections.get(message.hostId);
     this.connections.set(message.hostId, transport);
     if (old && old !== transport) old.close();

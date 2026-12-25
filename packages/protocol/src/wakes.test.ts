@@ -514,8 +514,8 @@ describe("hd-wake: POST /wake, husk.wake, and husk.wake.result (W6)", () => {
     text: "done: 120 tests pass",
   };
 
-  test("the protocol version is 18", () => {
-    expect(PROTOCOL_VERSION).toBe(18);
+  test("the protocol version is 19", () => {
+    expect(PROTOCOL_VERSION).toBe(19);
   });
 
   test("the endpoint is POST /wake, with a body limit of 1 MiB", () => {

@@ -71,6 +71,14 @@ const HuskStateEntrySchema = z.strictObject({
 // Connection
 
 /**
+ * What a host runs its husks as: Incus VMs, or unprivileged Incus system
+ * containers. The host admin sets it for each host (#56 D1). It never
+ * changes during a connection.
+ */
+export const InstanceKindSchema = z.enum(["vm", "container"]);
+export type InstanceKind = z.infer<typeof InstanceKindSchema>;
+
+/**
  * The host agent's first message on every connection, including after a
  * reconnect. `husks` lists every husk the host has, so the control plane can
  * reconcile what changed while it was away.
@@ -80,6 +88,8 @@ export const RegisterSchema = z.strictObject({
   hostId: IdSchema,
   hostAgentVersion: z.string().min(1),
   protocolVersion: z.int().min(1),
+  /** What this host runs its husks as. */
+  instanceKind: InstanceKindSchema,
   husks: z.array(HuskStateEntrySchema),
 });
 export type Register = z.infer<typeof RegisterSchema>;
@@ -126,7 +136,7 @@ export const SpawnJobSchema = z.strictObject({
   kind: z.literal("spawn"),
   huskId: HuskIdSchema,
   project: ProjectSchema,
-  /** The stopped template VM to copy, such as the project's setup snapshot. */
+  /** The stopped template instance to copy, such as the project's setup snapshot. */
   template: z.string().min(1),
   size: HuskSizeSchema,
   /** How many GPUs to pass through. 0 for none. */
@@ -200,7 +210,7 @@ export const ExecJobSchema = z.strictObject({
 /**
  * Builds a setup snapshot: the host agent clones the project's repo at
  * `baseCommit`, runs its `.agents/setup` as root, checks the result, and
- * keeps the stopped VM as a template. Only the control plane sends it, as it
+ * keeps the stopped instance as a template. Only the control plane sends it, as it
  * sends every job. The output names the template, which later `spawn` jobs
  * give as `template`. A failed build has no template, and its error message
  * says why it failed, such as a failed setup or a changed runner unit.
@@ -305,7 +315,7 @@ export const JobOutputSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("build-template"),
-    /** The stopped VM the build made. */
+    /** The stopped template instance the build made. */
     template: z.string().min(1),
   }),
 ]);

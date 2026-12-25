@@ -1411,12 +1411,26 @@ test("start_subthread from /mcp counts against the limit of open agent threads",
       turnId: crypto.randomUUID(),
       text: "go",
     });
-  expect((await start()).thread.kind).toBe("subthread");
+  const turnId = crypto.randomUUID();
+  const first = await viaMcp(alice, "start_subthread", {
+    parentThreadId: s,
+    turnId,
+    text: "go",
+  });
+  expect(first.thread.kind).toBe("subthread");
   expect((await start()).error.code).toBe("open-thread-limit");
+  // A retry of the first start gets its first result, not the limit.
+  const again = await viaMcp(alice, "start_subthread", {
+    parentThreadId: s,
+    turnId,
+    text: "go",
+  });
+  expect(again.thread?.id).toBe(first.thread.id);
+  expect(again.turn?.id).toBe(turnId);
 });
 
-test("start_subthread from a husk call that names another parent puts the subthread in that parent's husk, as an agent message of the calling turn", async () => {
-  const { alice, p, s, tool } = await fixture();
+test("start_subthread from a husk call that names another parent puts the subthread in that parent's husk, as an agent message of the calling turn; a parent it cannot send to gets 404, and an archived one thread-archived", async () => {
+  const { alice, bob, p, s, tool } = await fixture();
   const other = await alice.client.req("POST", "/api/threads", {
     projectId: p,
     title: "Other",
@@ -1440,4 +1454,72 @@ test("start_subthread from a husk call that names another parent puts the subthr
     turnId: caller.turnId,
   });
   expect(started.turn.hopCount).toBe(1);
+
+  // A private thread of bob, which alice is not a member of: 404. bob has
+  // no project, so the test gives him a thread of P.
+  const bobs = await alice.client.req("POST", "/api/threads", {
+    projectId: p,
+    title: "Bob's",
+  });
+  await h.db.query("UPDATE threads SET creator_user_id = $2 WHERE id = $1", [
+    bobs.body.thread.id,
+    bob.id,
+  ]);
+  await h.db.query(
+    "UPDATE thread_members SET user_id = $2 WHERE thread_id = $1",
+    [bobs.body.thread.id, bob.id],
+  );
+  expect((await threadOf(bob, bobs.body.thread.id)).visibility).toBe("private");
+  expect(
+    (await alice.client.req("GET", `/api/threads/${bobs.body.thread.id}`))
+      .status,
+  ).toBe(404);
+  const hidden = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    parentThreadId: bobs.body.thread.id,
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  expect(hidden.error.code).toBe("not-found");
+
+  // An archived thread of alice: thread-archived.
+  const archivedThread = await alice.client.req("POST", "/api/threads", {
+    projectId: p,
+    title: "Archived",
+  });
+  const a = archivedThread.body.thread.id as string;
+  expect(
+    (await alice.client.req("POST", `/api/threads/${a}/archive`, {})).status,
+  ).toBeLessThan(300);
+  const archived = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    parentThreadId: a,
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  expect(archived.error.code).toBe("thread-archived");
+  expect(
+    await count(
+      "SELECT count(*) AS n FROM threads WHERE husk_thread_id = ANY($1::text[])",
+      [[bobs.body.thread.id, a]],
+    ),
+  ).toBe(0);
+});
+
+test("a retry of a start_subthread from /mcp after the parent's archive gets its first result", async () => {
+  const { alice, s } = await fixture();
+  const turnId = crypto.randomUUID();
+  const args = { parentThreadId: s, turnId, text: "go" };
+  const first = await viaMcp(alice, "start_subthread", args);
+  expect(first.thread.kind).toBe("subthread");
+  expect(
+    (await alice.client.req("POST", `/api/threads/${s}/archive`, {})).status,
+  ).toBeLessThan(300);
+  const again = await viaMcp(alice, "start_subthread", args);
+  expect(again.thread?.id).toBe(first.thread.id);
+  expect(again.turn?.id).toBe(turnId);
+  // A new start under the archived parent is still refused.
+  const fresh = await viaMcp(alice, "start_subthread", {
+    ...args,
+    turnId: crypto.randomUUID(),
+  });
+  expect(fresh.error.code).toBe("thread-archived");
 });

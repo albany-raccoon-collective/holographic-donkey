@@ -848,7 +848,13 @@ export class Turns {
           ));
         if (subthread) {
           if (!parent || parent.deleted_at) throw notFound();
-          if (parent.archived_at) {
+          // A retry gets its first result, also after an archive of the
+          // parent: the insert of its turn below finds the turn ID.
+          const retry = await tx.query(
+            "SELECT 1 FROM messages WHERE turn_id = $1",
+            [turnId],
+          );
+          if (parent.archived_at && retry.length === 0) {
             throw new HttpError(
               "thread-archived",
               "The parent thread is archived. Send it a message to unarchive it, then start the subthread.",

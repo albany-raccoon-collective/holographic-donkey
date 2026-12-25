@@ -108,6 +108,7 @@ type Thread = {
     stopsAt: string | null; // when a paused husk stops, if nobody uses it first
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
     restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns; null: no earlier husk of the thread ran a turn
+    kind: "vm" | "container"; // the instance kind of the husk's host, from the host's last register (#56 D8, #758). "container": the husk shares the host's kernel with the other husks there.
   } | null;
   activeTurnId: string | null; // the running turn
   turnQueued: boolean; // true if a turn is queued; the sidebar shows the thread under "Active" while activeTurnId is set or this is true (#460)

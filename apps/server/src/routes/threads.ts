@@ -138,6 +138,8 @@ export async function threadView(
           stopsAt: iso(deadlines?.stopsAt),
           deletesAt: iso(deadlines?.deletesAt),
           restored: (husk.restored as boolean | null) ?? null,
+          // The server does not store the host's kind yet: #758 sends it.
+          kind: "vm",
         }
       : null,
     activeTurnId: active?.id ?? null,

@@ -5,6 +5,7 @@ import {
   DeleteHuskResponseSchema,
   DeleteHuskToolResultSchema,
   HUSK_DELETE_FAILED_KIND,
+  HuskViewSchema,
   HuskViewStateSchema,
   ListThreadsQuerySchema,
   ListThreadsToolInputSchema,
@@ -207,6 +208,7 @@ describe("deleted threads (#717)", () => {
         stopsAt: null,
         deletesAt: null,
         restored: null,
+        kind: "vm",
       },
     };
     expect(DeleteHuskResponseSchema.parse({ thread: deleting })).toEqual({
@@ -216,6 +218,29 @@ describe("deleted threads (#717)", () => {
       DeleteHuskResponseSchema.safeParse({ thread: deleting, extra: 1 })
         .success,
     ).toBe(false);
+  });
+
+  test("a husk view has the kind of its host, and needs it (#56 D8, #814)", () => {
+    const husk = {
+      state: "running",
+      lastUsedAt: "2026-12-25T00:00:00.000Z",
+      stopsAt: null,
+      deletesAt: null,
+      restored: null,
+    } as const;
+    for (const kind of ["vm", "container"] as const) {
+      expect(HuskViewSchema.parse({ ...husk, kind }).kind).toBe(kind);
+      expect(
+        ThreadSchema.parse({ ...thread, husk: { ...husk, kind } }).husk?.kind,
+      ).toBe(kind);
+    }
+    expect(HuskViewSchema.safeParse(husk).success).toBe(false);
+    for (const kind of ["lxc", "VM", "", null, 1]) {
+      expect(HuskViewSchema.safeParse({ ...husk, kind }).success).toBe(false);
+      expect(
+        ThreadSchema.safeParse({ ...thread, husk: { ...husk, kind } }).success,
+      ).toBe(false);
+    }
   });
 
   test("deleting is a husk view state, and not a host state (#780)", () => {

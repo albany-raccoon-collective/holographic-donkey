@@ -290,6 +290,42 @@ test("a host agent with another protocol version is rejected with the version it
   }
 });
 
+test("a version 17 host agent's register with no instanceKind gets register.rejected, and the hub reports refused-protocol", async () => {
+  expect(PROTOCOL_VERSION).toBe(18);
+  const [hostEnd, hubEnd] = createTransportPair();
+  const received: unknown[] = [];
+  let closed = false;
+  hostEnd.onFrame = (frame) => {
+    if (typeof frame === "string") received.push(JSON.parse(frame));
+  };
+  hostEnd.onClose = () => {
+    closed = true;
+  };
+  hub.accept(hubEnd, "host-1");
+  // What a real version 17 host agent sends: no instanceKind.
+  hostEnd.send(
+    JSON.stringify({
+      type: "register",
+      hostId: "host-1",
+      hostAgentVersion: "0.0.0-v17",
+      protocolVersion: 17,
+      husks: [],
+    }),
+  );
+  await until(() => closed);
+  expect(received).toEqual([
+    {
+      type: "register.rejected",
+      reason: "incompatible-protocol",
+      requiredProtocolVersion: 18,
+      message:
+        "This control plane needs host protocol version 18, but the host agent speaks version 17. Upgrade the host agent.",
+    },
+  ]);
+  expect(hub.registration("host-1")).toBe("refused-protocol");
+  expect(hub.isConnected("host-1")).toBe(false);
+});
+
 test("a frame that fails the validators closes the connection", async () => {
   const [hostEnd, hubEnd] = createTransportPair();
   hub.accept(hubEnd, "host-1");

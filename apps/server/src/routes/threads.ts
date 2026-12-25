@@ -38,6 +38,7 @@ import {
   huskOwnerOf,
   idleDeadlines,
   lastUsed,
+  WAKE_HOLD,
 } from "../husks.ts";
 import type { Services } from "../services.ts";
 
@@ -50,6 +51,7 @@ import {
   visibilityOf,
 } from "../thread-access.ts";
 import { type MessageFrom, turnViews } from "../turns.ts";
+import { pendingWakeups, threadSubscriptions } from "../wakes.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
 import { ownedProject } from "./projects.ts";
 
@@ -58,7 +60,9 @@ import { ownedProject } from "./projects.ts";
  * acts if nobody uses the husk before then; they are null while it runs.
  * `member` is for the user `viewerId` (#718). A view for all the subscribers
  * of a thread has `viewerId` null: `ThreadEvents.publish` then sets `member`
- * for each subscriber.
+ * for each subscriber. With `wakesAt`, the view of a read of one thread
+ * has the pending wakeups and the active thread subscriptions at that time
+ * (#771).
  */
 export async function threadView(
   db: Db,
@@ -67,6 +71,7 @@ export async function threadView(
   viewerId: string | null,
   /** True while a Delete husk runs for the husk (#780). */
   isDeleting: (huskId: string) => boolean,
+  wakesAt?: Date,
 ): Promise<Thread | undefined> {
   // A subthread shows the husk, the restore block, and the visibility of
   // its owner (#613, #718).
@@ -90,6 +95,7 @@ export async function threadView(
   const husk = await one(
     db,
     `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at,
+       ${WAKE_HOLD} AS wake_hold,
        ho.instance_kind AS host_instance_kind
      FROM husks h LEFT JOIN hosts ho ON ho.id = h.host_id
      WHERE h.thread_id = $1 ORDER BY h.created_at DESC LIMIT 1`,
@@ -167,6 +173,10 @@ export async function threadView(
       kind: (notice.kind as string | null) ?? null,
       at: new Date(notice.created_at as string).toISOString(),
     })),
+    ...(wakesAt && {
+      pendingWakeups: await pendingWakeups(db, threadId),
+      threadSubscriptions: await threadSubscriptions(db, threadId, wakesAt),
+    }),
     createdAt: new Date(row.created_at as string).toISOString(),
     updatedAt: new Date(row.updated_at as string).toISOString(),
   };
@@ -187,14 +197,23 @@ export async function storedEvents(
   return rows.map((row) => ({ seq: Number(row.seq), event: row.event }));
 }
 
-/** The `Thread` view for the user `viewerId`, or 404. */
-async function foundView(s: Services, threadId: string, viewerId: string) {
+/**
+ * The `Thread` view for the user `viewerId`, or 404. A read of one thread
+ * has `wakes` (#771).
+ */
+async function foundView(
+  s: Services,
+  threadId: string,
+  viewerId: string,
+  wakes = false,
+) {
   const thread = await threadView(
     s.db,
     threadId,
     s.config.lifecycle,
     viewerId,
     (huskId) => s.turns.husks.isDeleting(huskId),
+    wakes ? s.now() : undefined,
   );
   if (!thread) throw notFound();
   return thread;
@@ -270,7 +289,7 @@ export async function listThreads(
  */
 export async function getThread(s: Services, userId: string, threadId: string) {
   const { row } = await usableThread(s.db, userId, threadId, "read");
-  return foundView(s, row.id as string, userId);
+  return foundView(s, row.id as string, userId, true);
 }
 
 /**
@@ -380,6 +399,7 @@ export async function startThread(
   userId: string,
   input: { projectId: string; title?: string } & MessageInput,
   from?: MessageFrom,
+  notifyThreadId?: string,
 ) {
   const project = await ownedProject(s, userId, input.projectId);
   const { model, effort } = await messageChoices(s, userId, input);
@@ -392,6 +412,8 @@ export async function startThread(
     model,
     effort,
     from && { threadId: from.threadId, turnId: from.turnId },
+    undefined,
+    notifyThreadId,
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
 }
@@ -414,6 +436,7 @@ export async function startSubthread(
   userId: string,
   input: { title?: string; parentThreadId?: string } & MessageInput,
   from?: MessageFrom,
+  notifyThreadId?: string,
 ) {
   const parentThreadId = input.parentThreadId ?? from?.threadId;
   if (!parentThreadId) {
@@ -452,6 +475,7 @@ export async function startSubthread(
     effort,
     from && { threadId: from.threadId, turnId: from.turnId },
     { huskThreadId: parent.owner_id as string, parentThreadId },
+    notifyThreadId,
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
 }
@@ -468,6 +492,7 @@ export async function sendMessage(
   threadId: string,
   input: MessageInput,
   from?: MessageFrom,
+  notifyThreadId?: string,
 ) {
   const { row: thread } = await usableThread(s.db, userId, threadId);
   const { model, effort } = await messageChoices(s, userId, input);
@@ -481,6 +506,7 @@ export async function sendMessage(
     model,
     effort,
     from && { threadId: from.threadId, turnId: from.turnId },
+    notifyThreadId,
   );
 }
 
@@ -513,11 +539,14 @@ async function publishThread(
     s.config.lifecycle,
     null,
     (huskId) => s.turns.husks.isDeleting(huskId),
+    s.now(),
   );
   if (!thread) return undefined;
   s.events.publish(threadId, { type: "thread", thread });
+  // The wakes are only in a read of one thread and in the stream (#771).
+  const { pendingWakeups: _w, threadSubscriptions: _s, ...view } = thread;
   return {
-    ...thread,
+    ...view,
     member: thread.members.some((member) => member.id === viewerId),
   };
 }

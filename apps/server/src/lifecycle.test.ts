@@ -486,6 +486,58 @@ test("a spawn after a husk that failed before any turn ran does not say that the
   expect((await threadOf(alice, threadId)).husk.restored).toBeNull();
 });
 
+test("the sweeper does not delete a husk whose thread has a pending wakeup or an active thread subscription (#771, W5)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  const watched = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  await until(async () => {
+    fake.finish();
+    return (await lastTurn(alice, threadId))?.status === "completed";
+  });
+  const { id: huskId } = await huskOf(threadId);
+  const wakes = h.app.services.wakes;
+  const wakeup = await wakes.schedule(
+    { userId: alice.id },
+    {
+      threadId,
+      wakeupId: crypto.randomUUID(),
+      inSeconds: 30 * 24 * 60 * 60,
+      text: "later",
+    },
+  );
+  h.advance(2_500);
+  await sweep();
+  h.advance(30_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  expect((await threadOf(alice, threadId)).husk.deletesAt).toBeNull();
+  h.advance(120_000);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  expect(kinds(fake.jobs, huskId)).not.toContain("delete");
+
+  // A subscription holds it too, when the wakeup goes.
+  await wakes.subscribe(
+    { userId: alice.id },
+    { threadId, watchThreadIds: [watched], expiresInDays: 1 },
+  );
+  await wakes.cancel({ userId: alice.id }, wakeup.id);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+
+  // When the subscription expires, the sweeper deletes the husk.
+  h.advance(24 * 60 * 60_000);
+  await wakes.tick();
+  expect((await threadOf(alice, threadId)).husk.deletesAt).not.toBeNull();
+  await sweep();
+  expect(fake.agent.husks.get(huskId)).toBe("deleted");
+});
+
 test("a husk with a queued or running turn is never paused, stopped, or deleted", async () => {
   const { alice, newThread } = await setup();
   const fake = await host();

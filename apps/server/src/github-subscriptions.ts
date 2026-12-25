@@ -7,7 +7,11 @@ import {
 } from "@holographic-donkey/protocol";
 import type { z } from "zod";
 import { type Db, one, type Row } from "./db.ts";
-import type { GithubEventKind, WatchedRepo } from "./github-events.ts";
+import {
+  FINAL_DEPLOYMENT_STATES,
+  type GithubEventKind,
+  type WatchedRepo,
+} from "./github-events.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
@@ -191,13 +195,22 @@ export function eventTrust(
   );
   let trust: "inside" | "outside";
   let branch: boolean;
-  if (event.kind === "ci.completed") {
-    // A run of a fork's head is outside, whoever started it.
-    trust =
-      event.headRepo !== null &&
-      event.headRepo.toLowerCase() === event.repo.toLowerCase()
-        ? "inside"
-        : "outside";
+  const ownHead =
+    event.headRepo !== null &&
+    event.headRepo.toLowerCase() === event.repo.toLowerCase();
+  if (
+    event.kind === "ci.completed" ||
+    event.kind === "deploy.waiting" ||
+    event.kind === "deploy.completed"
+  ) {
+    // A run of a fork's head is outside, whoever started it. A deployment
+    // is in the repo itself (#771).
+    trust = ownHead ? "inside" : "outside";
+    branch = trust === "inside";
+  } else if (event.kind === "pr.pushed") {
+    // The title is the author's, and the new commits are the head repo's
+    // (#771): a push to a fork's head is outside.
+    trust = subject === "inside" && ownHead ? "inside" : "outside";
     branch = trust === "inside";
   } else if (CLOSING.has(event.kind)) {
     // The closer does not change the trust of the title and the branch.
@@ -301,6 +314,11 @@ export function formatMessage(
     if (event.kind === "ci.completed") {
       const result = ciResult(event);
       if (result) lines.push(`result: ${result}`);
+    }
+    if (event.kind === "deploy.completed") {
+      // The server wrote the excerpt as "<environment>: <state>".
+      const state = event.excerpt.split(": ").at(-1) ?? "";
+      if (FINAL_DEPLOYMENT_STATES.has(state)) lines.push(`result: ${state}`);
     }
     lines.push(`subscription: ${subscriptionId}`);
     if (trusted.branch && event.branch !== null) {

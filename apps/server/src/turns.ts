@@ -321,7 +321,8 @@ export async function turnViews(
 ): Promise<TurnView[]> {
   const rows = await db.query(
     `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
-       m.source_peer_ref, m.peer_in_reply_to,
+       m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
+       m.wake_turn_id, m.wake_wakeup_id,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
        coalesce(sum(u.output_tokens), 0)::bigint AS output_tokens,
        coalesce(sum(u.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
@@ -330,7 +331,8 @@ export async function turnViews(
      LEFT JOIN usage u ON u.turn_id = t.id
      WHERE ${where}
      GROUP BY t.id, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
-       m.source_peer_ref, m.peer_in_reply_to
+       m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
+       m.wake_turn_id, m.wake_wakeup_id
      ORDER BY t.queued_at, t.id`,
     params,
   );
@@ -369,7 +371,17 @@ export async function turnViews(
  * peer's owner (#706). Its row also has the peer, the peer message, and the
  * `to-peer` message that it answers.
  */
-export type MessageSource = "person" | "github" | "agent" | "peer";
+export type MessageSource = "person" | "github" | "agent" | "peer" | "wake";
+
+/**
+ * The source of a wake turn (#771), as `messages` stores it: `wake_kind`,
+ * and the watched thread and turn of a turn-end wake, or the wakeup of a
+ * timer.
+ */
+export type MessageWake =
+  | { kind: "turn-ended"; threadId: string; turnId: string }
+  | { kind: "timer"; wakeupId: string }
+  | { kind: "husk" };
 
 /** The peer message of a turn that a peer made (#706). */
 export interface MessagePeer {
@@ -419,6 +431,24 @@ export const turnSource = (row: Row): TurnSource => {
       };
     case "github":
       return "github";
+    case "wake":
+      switch (row.wake_kind) {
+        case "turn-ended":
+          return {
+            kind: "wake",
+            wake: "turn-ended",
+            threadId: row.wake_thread_id as string,
+            turnId: row.wake_turn_id as string,
+          };
+        case "timer":
+          return {
+            kind: "wake",
+            wake: "timer",
+            wakeupId: row.wake_wakeup_id as string,
+          };
+        default:
+          return { kind: "wake", wake: "husk" };
+      }
     default:
       return "person";
   }
@@ -553,34 +583,73 @@ async function insertTurn(
     peer?: MessagePeer;
     /** The hop count (#371): 0 for a message from a person or GitHub. */
     hopCount?: number;
+    /** For a wake turn (#771): its source. */
+    wake?: MessageWake;
+    /** The notify thread of a call with `notify` (#771, W1). */
+    notifyThreadId?: string;
   },
 ): Promise<boolean> {
+  const wake = t.wake;
   const inserted = await tx.query(
     `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source, source_thread_id, source_turn_id, hop_count,
-       source_peer_id, source_peer_ref, source_peer_message_id, peer_in_reply_to)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11) ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
+       source_peer_id, source_peer_ref, source_peer_message_id, peer_in_reply_to,
+       wake_kind, wake_thread_id, wake_turn_id, wake_wakeup_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15)
+     ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
     [
       t.turnId,
       t.threadId,
       t.senderUserId,
       t.text,
-      t.peer ? "peer" : t.from ? "agent" : (t.source ?? "person"),
+      wake
+        ? "wake"
+        : t.peer
+          ? "peer"
+          : t.from
+            ? "agent"
+            : (t.source ?? "person"),
       t.from?.threadId ?? null,
       t.from?.turnId ?? null,
       t.hopCount ?? 0,
       t.peer?.peerId ?? null,
       t.peer?.messageId ?? null,
       t.peer?.inReplyTo ?? null,
+      wake?.kind ?? null,
+      wake?.kind === "turn-ended" ? wake.threadId : null,
+      wake?.kind === "turn-ended" ? wake.turnId : null,
+      wake?.kind === "timer" ? wake.wakeupId : null,
     ],
   );
   if (inserted.length === 0) return false;
   await tx.query(
-    `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort)
-     VALUES ($1, $2, $3, 'queued', $4, $5)`,
-    [t.turnId, t.threadId, t.senderUserId, t.model, t.effort],
+    `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort, notify_thread_id)
+     VALUES ($1, $2, $3, 'queued', $4, $5, $6)`,
+    [
+      t.turnId,
+      t.threadId,
+      t.senderUserId,
+      t.model,
+      t.effort,
+      t.notifyThreadId ?? null,
+    ],
   );
   return true;
 }
+
+/** `insertTurn` for the wakes of `wakes.ts` (#771), which hold the thread's row lock. */
+export const insertWakeTurn = (
+  tx: Db,
+  t: {
+    threadId: string;
+    senderUserId: string;
+    turnId: string;
+    text: string;
+    model: ModelChoice | null;
+    effort: Effort | null;
+    hopCount: number;
+    wake: MessageWake;
+  },
+) => insertTurn(tx, t);
 
 export class Turns {
   readonly husks: Husks;
@@ -649,6 +718,18 @@ export class Turns {
   onThreadChanged?: (threadId: string) => void;
   /** Called when a husk becomes `stopped`, `deleted`, or `failed`. */
   onHuskDown?: (huskId: string) => void;
+  /**
+   * Called in the transaction that ends a turn, after its `turn.ended` is
+   * stored (#771): it records the turn-end wakes. It must not lock a row of
+   * another thread.
+   */
+  onTurnEnding?: (
+    tx: Db,
+    turnId: string,
+    status: TurnOutcome["status"],
+  ) => Promise<void>;
+  /** Called after a turn end is published (#771): the wakes deliver. */
+  onTurnEnded?: () => void;
 
   constructor(private readonly deps: TurnsDeps) {
     this.husks = new Husks({
@@ -676,7 +757,9 @@ export class Turns {
    * Queues the turn for a message. The turn ID is the idempotency key: the
    * same turn ID again returns the same turn and starts nothing, and keeps
    * the turn's first model and effort. `created` is false for the same
-   * turn ID again. `from` marks an agent message (#370).
+   * turn ID again. `from` marks an agent message (#370). `notifyThreadId`
+   * is the thread that a wake turn goes to when the turn ends (#771, W1);
+   * the caller checked it.
    */
   async send(
     threadId: string,
@@ -686,6 +769,7 @@ export class Turns {
     model: ModelChoice | null,
     effort: Effort | null,
     from?: MessageFrom,
+    notifyThreadId?: string,
   ) {
     const created = await this.deps.db.transaction(async (tx) => {
       // An archive takes the same row lock, so it sees this turn (#460). A
@@ -719,6 +803,7 @@ export class Turns {
         effort,
         from,
         hopCount,
+        notifyThreadId,
       });
       if (inserted) {
         // A sender to a public-read-write thread becomes a member with the
@@ -857,6 +942,7 @@ export class Turns {
    * parent (#370). With `huskThreadId`, the new thread is a subthread
    * (#613): it runs in the husk of that thread, which must not be deleted,
    * and it gets the members of its parent, the thread of `from`.
+   * `notifyThreadId` is as in `send` (#771).
    */
   async start(
     projectId: string,
@@ -868,6 +954,7 @@ export class Turns {
     effort: Effort | null,
     from?: MessageFrom,
     subthread?: SubthreadPlace,
+    notifyThreadId?: string,
   ) {
     const db = this.deps.db;
     const used = new Error("turn ID in use");
@@ -993,6 +1080,7 @@ export class Turns {
           effort,
           from,
           hopCount,
+          notifyThreadId,
         });
         if (!inserted) throw used;
       });
@@ -1014,6 +1102,27 @@ export class Turns {
     }
     const turn = await this.queued(threadId, creatorUserId, turnId, created);
     return { threadId, turn, created };
+  }
+
+  /**
+   * After a wake (#771) committed: a new wake turn starts if it can, as
+   * after `send`. A wake that joined a queued wake turn publishes its new
+   * text.
+   */
+  async wakeQueued(
+    threadId: string,
+    turnId: string,
+    created: boolean,
+  ): Promise<void> {
+    if (!created) {
+      await this.publishTurn(turnId);
+      return;
+    }
+    await this.publishTurn(turnId);
+    // The thread view shows the queued turn and the cleared archive.
+    this.onThreadChanged?.(threadId);
+    await this.husks.touch(threadId);
+    this.kick(threadId);
   }
 
   /**
@@ -1066,7 +1175,7 @@ export class Turns {
           [turnId, this.deps.now()],
         );
         if (done.length !== 1) return undefined;
-        return this.storeEnded(insert, turnId, { status: "cancelled" });
+        return this.storeEnded(tx, insert, turnId, { status: "cancelled" });
       });
       if (ended) {
         await this.publishEnded(threadId, ended);
@@ -1388,7 +1497,9 @@ export class Turns {
       );
       const stored = [];
       for (const { id } of rows) {
-        stored.push(await this.storeEnded(insert, id, { status: "cancelled" }));
+        stored.push(
+          await this.storeEnded(tx, insert, id, { status: "cancelled" }),
+        );
       }
       return stored;
     });
@@ -2623,7 +2734,7 @@ export class Turns {
         [turnId, reason, this.deps.now()],
       );
       if (done.length !== 1) return undefined;
-      return this.storeEnded(insert, turnId, {
+      return this.storeEnded(tx, insert, turnId, {
         status: "failed",
         reason,
       });
@@ -3213,9 +3324,11 @@ export class Turns {
     // message (#706), for its header line. Before the channel open: from
     // the open to the `unsent` mark of a resent turn.start, nothing waits,
     // so a stop between them is not lost.
+    // The text now too: a wake can join a queued wake turn until the turn
+    // is running (#771, W4), and this read comes after that.
     const sourceRow = await one(
       this.deps.db,
-      `SELECT ${HEADER_COLUMNS} FROM messages m ${HEADER_JOINS}
+      `SELECT m.text, ${HEADER_COLUMNS} FROM messages m ${HEADER_JOINS}
        WHERE m.turn_id = $1`,
       [turnId],
     );
@@ -3265,7 +3378,7 @@ export class Turns {
       senderUserId: turn.sender_user_id as string,
       text: withEarlierMessages(
         lost.map((old) => harnessText(old.text, headerSource(old))),
-        harnessText(turn.text as string, source),
+        harnessText((sourceRow?.text ?? turn.text) as string, source),
         omitted,
       ),
       resumeSessionId: (row.claude_session_id as string | null) ?? null,
@@ -3691,7 +3804,7 @@ export class Turns {
           [turnId],
         );
       }
-      const stored = await this.storeEnded(insert, turnId, outcome);
+      const stored = await this.storeEnded(tx, insert, turnId, outcome);
       return { gh: gh?.gh_token_sealed ? gh : undefined, stored };
     });
     if (!ended) return false;
@@ -3725,12 +3838,17 @@ export class Turns {
    * (#550). The caller masks a failed outcome's reason first (#91), and
    * calls `publishEnded` after `storeEvents` returns.
    */
-  private storeEnded(
+  private async storeEnded(
+    tx: Db,
     insert: InsertEvent,
     turnId: string,
     outcome: TurnOutcome,
   ): Promise<StoredEvent> {
-    return insert({ type: "turn.ended", turnId, outcome });
+    const stored = await insert({ type: "turn.ended", turnId, outcome });
+    // The turn-end wakes (#771, W1) go in with the end, so a restart does
+    // not lose them. `publishEnded` then kicks their delivery.
+    await this.onTurnEnding?.(tx, turnId, outcome.status);
+    return stored;
   }
 
   /**
@@ -3775,6 +3893,7 @@ export class Turns {
   ): Promise<void> {
     await this.publishTurn(stored.event.turnId);
     this.onThreadChanged?.(threadId);
+    this.onTurnEnded?.();
   }
 
   /** A turn event with each secret value of the thread masked (#91). */

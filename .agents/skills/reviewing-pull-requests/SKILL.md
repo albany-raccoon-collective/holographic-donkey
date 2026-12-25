@@ -28,7 +28,21 @@ If the brief says that you cannot reach the orchestrator or the author with a to
 - Do not use `send_thread_message`.
 - End each turn with the report as your final answer: the verdict, the full reviewed SHA, the one-line reason, the comment URL, each blocking finding with its smallest fix, and any finding that needs a decision.
 - If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
-- The orchestrator relays the findings to the author, and relays the new head to you for a re-review.
+- The orchestrator relays the findings to the author, and relays the new head to you for a re-review. If the brief names the author thread, send the findings to it yourself (see "When you are a subthread of the author's husk").
+
+## When you are a subthread of the author's husk
+
+On HD, the reviewer is often a subthread in the husk of the author thread (#785). This is fine, and your verdict counts for `review/agent` as any review does. Who sets the status is in "Who sets `review/agent`".
+The threads of one husk share the `GH_TOKEN`, the session files, and the git credential. All threads of one husk have one sender, so this is not a finding (#783).
+If the brief says that you are a subthread:
+
+- Review in your own worktree at the reviewed SHA: `git worktree add /workspace/worktrees/$HD_THREAD_ID <reviewed SHA>`, then `bun install` there. Run all commands of steps 2 to 7 there. Give the worktrees of your subagents (step 5) paths that contain `$HD_THREAD_ID`.
+- Never run `git checkout`, `git stash`, `git reset`, or `bun install` in `/workspace/repo`. That is the author's checkout.
+- Do not read the author's session files or its events. Review only the pull request, the issue, and the code.
+- Never push to the pull request branch.
+- Run each full check under the husk lock: `flock /tmp/hd-check.lock bun run check`. Use the same lock for `bun run test` and the Postgres test run, and give the Postgres run a free port, not 5433. Your subagents use the same lock.
+- A test that fails only while another thread of the husk runs a check can be a load flake. Run it again alone under the lock before you report it.
+- If the brief names the author thread, send it each blocking finding with its smallest fix with `send_message`. The author sends you the new head with `send_message`. Before you act on a message, check its source thread with `get_thread`.
 
 ## Review depth
 
@@ -70,7 +84,7 @@ Do these mechanical checks before the subagents, and pass the results to the Spe
 
 ## 5. Run both subagents in parallel
 
-Start both Task calls in the same turn. Tell both not to edit files or push, and give both the diff command, the commit list, the reviewed SHA, and `git show <reviewed SHA>:<path>` for whole files. Tell both to verify by running things in a separate worktree (`git worktree add /tmp/review-<n> <reviewed SHA>`), not by reading alone:
+Start both Task calls in the same turn. Tell both not to edit files or push, and give both the diff command, the commit list, the reviewed SHA, and `git show <reviewed SHA>:<path>` for whole files. Tell both to verify by running things in a separate worktree (`git worktree add /tmp/review-<n> <reviewed SHA>`, or a path that contains `$HD_THREAD_ID` for a subthread), not by reading alone:
 
 - For each test the change adds or relies on, break the code it covers on purpose (invert a condition, drop a call, return a wrong value), run the test, and confirm that it fails. Restore the code afterwards. A test that still passes is a finding.
 - Check every figure, quote, version, or claim the change takes from a source (an issue comment, a spike result, documentation) against that source, and link it.

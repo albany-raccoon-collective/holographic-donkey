@@ -68,6 +68,10 @@ beforeEach(async () => {
           }
         : { ok: false, error: { code: "no-active-turn", message: "none" } },
     mcp: (hostId, request) => mcpHandler(hostId, request),
+    wake: async () => ({
+      ok: false,
+      error: { code: "unavailable", message: "none" },
+    }),
     huskState: async (_hostId, report) => {
       reports.push(report);
     },
@@ -587,6 +591,10 @@ test("a portal open waits for a free slot for a limited time, and a limited numb
     mcp: async () => ({
       ok: false,
       error: { code: "no-active-turn", message: "none" },
+    }),
+    wake: async () => ({
+      ok: false,
+      error: { code: "unavailable", message: "none" },
     }),
     huskState: async () => {},
     huskServices: async () => {},

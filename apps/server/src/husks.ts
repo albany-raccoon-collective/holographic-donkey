@@ -170,6 +170,19 @@ export const huskArchivedAt = (ownerParam: string) =>
       AND a.deleted_at IS NULL)`;
 
 /**
+ * SQL for the wake hold of the husk `h` (#771, W5): true while one of its
+ * threads that is not deleted, the owner `h.thread_id` or a subthread, has
+ * a pending wakeup or an active thread subscription in which it is the
+ * notify thread. The sweeper does not delete a held husk, so the wake finds
+ * the thread's work in place. The wake delivery deletes each expired thread
+ * subscription, so this does not read the clock.
+ */
+export const WAKE_HOLD = `EXISTS (SELECT 1 FROM threads wt
+  WHERE (wt.id = h.thread_id OR wt.husk_thread_id = h.thread_id) AND wt.deleted_at IS NULL
+    AND (EXISTS (SELECT 1 FROM wakeups wu WHERE wu.thread_id = wt.id AND wu.state = 'pending')
+      OR EXISTS (SELECT 1 FROM thread_subscriptions ws WHERE ws.thread_id = wt.id)))`;
+
+/**
  * True if a stop job of the server wrote the husk's backup after its last
  * use (#667). A husk that a host reported as stopped, as after a restart,
  * has no such backup, so a delete would lose its work since the last one.
@@ -190,7 +203,8 @@ const CURRENT_BACKUP = `(h.backup_host_id IS NOT NULL
  * husk with a backup newer than its last use is deleted
  * `archivedDeleteAfterMs` after its last use and its archive, if that is
  * earlier than the normal deadline. A paused archived husk stops no later
- * than that, so the stop writes the backup first (#667).
+ * than that, so the stop writes the backup first (#667). A husk with the
+ * wake hold (`WAKE_HOLD` as `wake_hold`, #771) has no delete time.
  */
 export function idleDeadlines(
   husk: Row,
@@ -199,6 +213,12 @@ export function idleDeadlines(
   const used = lastUsed(husk);
   if (husk.state !== "paused" && husk.state !== "stopped") {
     return { stopsAt: null, deletesAt: null };
+  }
+  if (husk.wake_hold === true) {
+    return {
+      stopsAt: husk.state === "paused" ? used + settings.stopAfterMs : null,
+      deletesAt: null,
+    };
   }
   let deletesAt = used + settings.deleteAfterMs;
   // A stopped husk goes early only with a backup newer than its last use,
@@ -547,7 +567,8 @@ export class Husks {
       );
     }
     const husks = await this.deps.db.query(
-      `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at
+      `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at,
+         ${WAKE_HOLD} AS wake_hold
        FROM husks h JOIN threads t ON t.id = h.thread_id
        WHERE t.deleted_at IS NULL AND h.host_id IS NOT NULL
          AND h.state IN ('running', 'paused', 'stopped') AND ${IDLE}`,
@@ -790,7 +811,8 @@ export class Husks {
     return this.deps.lock(threadId, async () => {
       const husk = await one(
         this.deps.db,
-        `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at
+        `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at,
+           ${WAKE_HOLD} AS wake_hold
          FROM husks h WHERE h.id = $1 AND h.host_id IS NOT NULL AND ${IDLE}`,
         [huskId],
       );

@@ -68,6 +68,7 @@ import { Templates } from "./templates.ts";
 import { parseSize, type TerminalData, Terminals } from "./terminals.ts";
 import { usableThread } from "./thread-access.ts";
 import { Turns } from "./turns.ts";
+import { Wakes } from "./wakes.ts";
 
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const STREAM_PATH = /^\/api\/threads\/([^/]+)\/stream$/;
@@ -290,8 +291,19 @@ export function createApp(deps: AppDeps): App {
     intervalMs: config.githubEventPollMs,
     now,
   });
+  const wakes = new Wakes({
+    db,
+    turns,
+    log,
+    agentLimits: () => config.agentLimits,
+    now,
+  });
+  turns.onTurnEnding = (tx, turnId, status) =>
+    wakes.recordTurnEnding(tx, turnId, status);
+  turns.onTurnEnded = () => wakes.kick();
   const services: Services = {
     ...partial,
+    wakes,
     githubEvents,
     githubPoller,
     githubSubscriptions,
@@ -308,6 +320,7 @@ export function createApp(deps: AppDeps): App {
       (await templates.token(hostId, request)) ?? turns.token(hostId, request),
     env: (hostId, huskId) => secrets.envFor(hostId, huskId),
     mcp: (hostId, request) => huskMcp.answer(hostId, request),
+    wake: (hostId, request) => wakes.huskWake(hostId, request),
     huskState: (hostId, report) => turns.huskState(hostId, report),
     huskServices: (hostId, report) => huskServices.report(hostId, report),
     registered: async (hostId) => {
@@ -322,8 +335,13 @@ export function createApp(deps: AppDeps): App {
     .startAwayDeadlines()
     .catch((error) => log.error("host away deadlines not started", { error }));
   turns.onThreadChanged = (threadId) => {
-    void threadView(db, threadId, config.lifecycle, null, (huskId) =>
-      turns.husks.isDeleting(huskId),
+    void threadView(
+      db,
+      threadId,
+      config.lifecycle,
+      null,
+      (huskId) => turns.husks.isDeleting(huskId),
+      now(),
     )
       .then((thread) => {
         if (thread) events.publish(threadId, { type: "thread", thread });
@@ -965,6 +983,7 @@ export function createApp(deps: AppDeps): App {
       templates.close();
       githubPoller.close();
       githubSubscriptions.close();
+      wakes.close();
       hub.closeAll();
     },
   };

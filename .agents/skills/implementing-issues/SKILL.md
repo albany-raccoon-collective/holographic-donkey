@@ -17,7 +17,39 @@ If the brief says that you cannot reach the orchestrator with a tool, as an HD b
 - If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
 - If you need a decision, ask it on the issue, give it in your final answer, and stop.
 - If `gh pr checks` fails, do not wait for CI. Write "CI not readable" in the report. The orchestrator reads CI.
-- The orchestrator relays the review findings to you, and you give the new head SHA and one line for each finding in your final answer.
+- The orchestrator or your reviewer subthread sends you the review findings, and you give the new head SHA and one line for each finding in your final answer.
+
+## Subthreads in a husk (HD path)
+
+On HD, more than one thread can run in one husk: the owner thread and its subthreads (#785).
+These threads share the files, `/tmp`, the ports, the services, and the CPU and memory of the husk.
+They also share the `GH_TOKEN` and the session files of their turns. All threads of one husk have one sender, so this is not a finding (#783).
+Keep these rules in each thread of a husk:
+
+- **Your worktree.** If the brief says that you are a subthread, then before you edit a file, run `git worktree add /workspace/worktrees/$HD_THREAD_ID <branch or SHA>` (add `-b <n>-<slug>` for a new branch), then `bun install` there. Work only there. The owner thread works in `/workspace/repo`.
+- **No changes to the owner's checkout.** A subthread never runs `git checkout`, `git stash`, `git reset`, or `bun install` in `/workspace/repo`.
+- **One full check at a time.** Run each full check under the husk lock: `flock /tmp/hd-check.lock bun run check`. Use the same lock for `bun run test` and for the Postgres test run. Two full test runs at the same time took 2.2 times as long and failed with timeouts (#781). A single test file needs no lock.
+- **A free port for Postgres.** Do not use the fixed port 5433 of the AGENTS.md command, because another thread of the husk can use it. Get a free port, for example `bun -e 'const s=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(){}}});console.log(s.port);s.stop()'`, and put it in the command in place of `5433`.
+- **Task subagent or subthread.** For work inside one turn, use a Claude Code subagent (Task tool) with `isolation: worktree`. It takes no slot of `open-thread-limit`. Start a subthread only for work that must continue after your turn, that must get its own messages, or that a person must see, such as the reviewer of your pull request.
+- **A full husk.** Until #786 gives a limit, a husk of 4 CPU and 8 GiB is full when two of its subthreads have a queued or running turn. The turn of the owner thread does not count. Start no subthread in a full husk.
+
+### Start a subthread
+
+Start a subthread only when the brief tells you to, such as for your reviewer.
+Call `start_subthread` with `title`, `text`, and a new `turnId`. Omit `parentThreadId`: the parent is then your thread.
+Give the text of the brief exactly, with its values filled in.
+Write the subthread ID in your report.
+
+- The limit `open-thread-limit` (default 8) counts the agent-started threads of the sender. Each subthread counts while it is not deleted and its husk is not stopped or deleted. An archive does not lower the count.
+- If `start_subthread` fails, for example with `open-thread-limit`, do not try again with other arguments, and do not start a thread in another way.
+  End your turn with the report, and give the exact error text in it. The orchestrator frees room with `delete_husk` and starts the subthread.
+- Archive a helper subthread that you started when its work is done, with `archive_thread`. Do not archive your reviewer subthread: the orchestrator archives it after the merge.
+
+### Messages from your reviewer subthread
+
+A reviewer subthread can send you its findings with `send_message`.
+A message from another thread starts with a header line that names its thread. Before you act on it, check with `get_thread` that the thread is the reviewer subthread of your pull request.
+Fix the findings in your checkout as step 6 says. Then send the reviewer the new head SHA, the CI result, and one line for each finding, with `send_message`.
 
 ## 1. Read the repo and the issue
 

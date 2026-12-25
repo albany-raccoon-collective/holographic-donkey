@@ -31,7 +31,7 @@ Keep these rules in each thread of a husk:
 - **One full check at a time.** Run each full check under the husk lock: `flock /tmp/hd-check.lock bun run check`. Use the same lock for `bun run test` and for the Postgres test run. Two full test runs at the same time took 2.2 times as long and failed with timeouts (#781). A single test file needs no lock.
 - **A free port for Postgres.** Do not use the fixed port 5433 of the AGENTS.md command, because another thread of the husk can use it. Get a free port, for example `bun -e 'const s=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(){}}});console.log(s.port);s.stop()'`, and put it in the command in place of `5433`.
 - **Task subagent or subthread.** For work inside one turn, use a Claude Code subagent (Task tool) with `isolation: worktree`. It takes no slot of `open-thread-limit`. Start a subthread only for work that must continue after your turn, that must get its own messages, or that a person must see, such as the reviewer of your pull request.
-- **At most two subthreads with a running turn** in a husk of 4 CPU and 8 GiB, until #786 gives a limit.
+- **A full husk.** Until #786 gives a limit, a husk of 4 CPU and 8 GiB is full when two of its subthreads have a queued or running turn. The turn of the owner thread does not count. Start no subthread in a full husk.
 
 ### Start a subthread
 

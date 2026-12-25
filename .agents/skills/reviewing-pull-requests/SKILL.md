@@ -32,7 +32,7 @@ If the brief says that you cannot reach the orchestrator or the author with a to
 
 ## When you are a subthread of the author's husk
 
-On HD, the reviewer is often a subthread in the husk of the author thread (#785). This is fine, and your review sets `review/agent` as any review does.
+On HD, the reviewer is often a subthread in the husk of the author thread (#785). This is fine, and your verdict counts for `review/agent` as any review does. Who sets the status is in "Who sets `review/agent`".
 The threads of one husk share the `GH_TOKEN`, the session files, and the git credential. All threads of one husk have one sender, so this is not a finding (#783).
 If the brief says that you are a subthread:
 

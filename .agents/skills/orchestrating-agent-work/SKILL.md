@@ -84,7 +84,7 @@ So use a subthread in a running husk first:
 - **Investigator or probe:** start it as a subthread of a husk of the same track or of a related issue, when one is running.
 - **Second author:** start it as a subthread of a running author husk only for a small or light issue. It works in its own worktree and on its own branch.
 - **New husk:** use `start_thread` only when no husk that fits is running, or when the husks that fit are full.
-  Until #786 gives a limit, a husk of 4 CPU and 8 GiB is full when two of its subthreads have a queued or running turn.
+  Until #786 gives a limit, a husk of 4 CPU and 8 GiB is full when two of its subthreads have a queued or running turn. The turn of the owner thread does not count.
 - Each brief for a subthread says this, with real values:
 
 ```text
@@ -99,7 +99,7 @@ Run each full check under the husk lock: `flock /tmp/hd-check.lock bun run check
   A subthread counts as agent-started, also when you start it from `/mcp`.
   A thread counts while it is not deleted and its husk is not stopped or deleted.
   An archive does not lower the count.
-  `delete_husk` on a finished owner thread lowers it by the owner and all its subthreads (section 7).
+  `delete_husk` on a finished owner thread lowers it by all its subthreads, and by the owner if a husk call started it (section 7).
   A husk also stops after 1 hour without use.
   A subthread in a stopped husk wakes it, so the owner and its other subthreads count again.
 - If `start_subthread` fails with `open-thread-limit`, delete the husk of a finished owner thread (section 7), then call it again with a new `turnId`.
@@ -346,7 +346,7 @@ Author thread: <author thread ID>. Send blocking findings straight to it. Send t
 
 Choose the depth by risk. Quick is for docs, comments, renames, and mechanical changes. Deep is for deploy or root code, the `sensitiveAreas`, the `deepReviewPaths`, shared contracts, and concurrency. Standard is for the rest. Name where the risk is. Do not say that the change works, that tests pass, or what you expect the reviewer to find.
 
-After you start the reviewer, send the author thread the reviewer thread's ID, so the author can send each new head straight to it. On the HD path, skip this step: you relay the messages (see section 5).
+After you start the reviewer, send the author thread the reviewer thread's ID, so the author can send each new head straight to it. On the HD path, for a reviewer subthread, the brief gives it the author thread ID, so skip this step. For an HD reviewer in its own husk, skip this step too: you relay the messages (see section 5).
 
 ### Reviewers on the HD path
 
@@ -394,7 +394,7 @@ The reviewer sends blocking findings straight to the author, and the author send
 - If the loop has no reviewer ID (for example an older thread), relay the findings yourself, and send the re-review request with the new head SHA.
 - On the HD path, a reviewer subthread sends its findings to the author thread with `send_message`. The author fixes them in its own checkout (`/workspace/repo` for the owner thread), and sends the new head SHA to the reviewer with `send_message`. Read each verdict from the reviewer's final answer, and set `review/agent` as below. Relay the findings yourself only for a reviewer in its own husk.
 
-On the HD path, the threads cannot reach each other, so you relay each message with `send_message`:
+For an HD reviewer in its own husk, the threads cannot reach each other, so you relay each message with `send_message` (steps 1 and 2). Step 3 applies to each HD reviewer:
 
 1. If the verdict is "Changes needed", send the author the blocking findings, each with its smallest fix. Do not send findings that need a decision before the user decides them.
 2. When the author reports a new head, check it with `gh pr view <n> --json headRefOid`. Send the reviewer the new full SHA, the CI result from `gh pr checks <n>`, and the author's line for each finding. Ask for a re-review.
@@ -426,7 +426,7 @@ If the head moved after the review, ask the reviewer for a new review first. Aft
 - Archive each author and reviewer thread once its pull request has merged and its follow-ups are done. Archive an investigator thread once the user has accepted its result and its pull request, if any, has merged. Do this with `amp.update_thread` through code_exec. Never archive a thread that is still at work or has open work. Tell the user which threads you archived.
 - On the HD path, archive a thread that is finished by the rule above with `archive_thread` (`{ threadId }`).
 - Archive the subthreads of a husk first, and the owner thread last. The thread that started a subthread can archive it when its work is done. Archive the subthreads that are left.
-- An archive does not lower `open-thread-limit`. When the owner and all subthreads of a husk are finished and archived, and the limit is near, call `delete_husk` on the owner thread. This removes the owner and its subthreads from the count.
+- An archive does not lower `open-thread-limit`. When the owner and all subthreads of a husk are finished and archived, and the limit is near, call `delete_husk` on the owner thread. This removes its subthreads from the count, and the owner if a husk call started it.
 - Claude Code fixes its tool list when the session starts. After a deploy that adds or changes an HD MCP tool, such as `archive_thread`, reconnect the `hd` MCP server (`/mcp`, then Reconnect) or start the session again before you use the tool.
 - If `archive_thread` gets the `turn-active` error (a tool result with `isError: true`), the thread has a queued or running turn. Keep it in the state file, set `archivePending` to true, and call `archive_thread` again on the next wake (step 1 of "Wake and poll").
 - When `archive_thread` succeeds, remove the thread from the state file. Tell the user which threads you archived.

@@ -25,12 +25,14 @@ import type {
 export class FakeProcess implements HuskProcess {
   readonly stdout: ReadableStream<Uint8Array>;
   readonly exited: Promise<number>;
+  readonly incusLost: Promise<boolean>;
   /** Everything written to stdin. */
   readonly written: Uint8Array[] = [];
   onWrite?: (data: Uint8Array) => void;
   killed = false;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private exit!: (code: number) => void;
+  private lost!: (lost: boolean) => void;
 
   constructor(
     readonly huskId: string,
@@ -43,6 +45,9 @@ export class FakeProcess implements HuskProcess {
     });
     this.exited = new Promise((resolve) => {
       this.exit = resolve;
+    });
+    this.incusLost = new Promise((resolve) => {
+      this.lost = resolve;
     });
   }
 
@@ -65,12 +70,16 @@ export class FakeProcess implements HuskProcess {
     );
   }
 
-  /** Ends the process as if it exited by itself. */
-  end(code = 0): void {
+  /**
+   * Ends the process as if it exited by itself, or, with `incusLost`, as if
+   * Incus lost the connection to it.
+   */
+  end(code = 0, incusLost = false): void {
     if (this.killed) return;
     this.killed = true;
     this.controller.close();
     this.exit(code);
+    this.lost(incusLost);
   }
 
   kill(): void {

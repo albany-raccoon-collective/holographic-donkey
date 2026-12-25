@@ -45,6 +45,8 @@ import {
   type HuskDriver,
   type HuskProcess,
   type HuskTerminal,
+  INCUS_LOST_REASON,
+  IncusLostError,
   JobFailure,
   type TerminalSize,
   tailText,
@@ -213,8 +215,26 @@ export interface HostAgentOptions {
   mcpTimeoutMs?: number;
   /** How often the host agent reads the capacity while registered. Only tests change it. Default 60 s. */
   capacityIntervalMs?: number;
+  /** The clock of the relay and watcher restarts. Only tests change it. */
+  restartClock?: RestartClock;
   log?: (message: string) => void;
 }
+
+/** The time and the timer that the relay and watcher restarts use. */
+export interface RestartClock {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): void;
+}
+
+/**
+ * The waits before the relay or the watcher starts again after an exit in a
+ * row (#801): 0.5, 1, 2, and 5 s, then 5 s for each later exit. An incusd
+ * restart ends each `incus exec`, and a short first wait gets the relay back
+ * soon after Incus is back.
+ */
+export const RESTART_BACKOFF_MS = [500, 1000, 2000, 5000];
+/** A relay or watcher that ran this long starts again after the first wait. */
+export const RESTART_RESET_MS = 30_000;
 
 /** An open `terminal` channel, and its PTY once the check passes. */
 interface TerminalChannel {
@@ -267,6 +287,10 @@ export class HostAgent {
   private readonly pendingRequests = new Map<string, PendingRequest>();
   private nextRequestId = 1;
   private readonly relays = new Map<string, HuskProcess>();
+  /** The exits in a row of each husk's relay and watcher, for restartDelay. */
+  private readonly relayRestarts = new Map<string, number>();
+  private readonly watcherRestarts = new Map<string, number>();
+  private readonly clock: RestartClock;
   /**
    * The turn that runs in each husk (#592), from the `agent-events` channel:
    * set by the `turn.start` that the control plane sends, or by the turn in
@@ -303,6 +327,12 @@ export class HostAgent {
     this.driver = options.driver;
     this.store = options.store ?? new JobStore();
     this.log = options.log ?? ((message) => console.error(message));
+    this.clock = options.restartClock ?? {
+      now: () => Date.now(),
+      setTimeout: (callback, ms) => {
+        setTimeout(callback, ms);
+      },
+    };
   }
 
   /**
@@ -1191,19 +1221,67 @@ export class HostAgent {
     );
     this.relays.set(huskId, relay);
     void this.serveRelay(huskId, relay);
-    void relay.exited.then((code) => {
-      if (this.relays.get(huskId) !== relay) return;
-      this.relays.delete(huskId);
-      this.log(`the token relay in husk ${huskId} exited with code ${code}`);
-      setTimeout(() => {
-        if (this.husks.get(huskId) === "running") this.startRelay(huskId);
-      }, 5000);
+    this.restartOnExit(huskId, relay, {
+      name: "the token relay",
+      processes: this.relays,
+      tries: this.relayRestarts,
+      start: () => this.startRelay(huskId),
     });
+  }
+
+  /**
+   * When `child` exits by itself, forgets it in `processes` and calls
+   * `start` after restartDelay, if the husk still runs (#801). A stop or a
+   * delete removes the process from `processes` first, so it does not start
+   * again.
+   */
+  private restartOnExit(
+    huskId: string,
+    child: HuskProcess,
+    restart: {
+      name: string;
+      processes: Map<string, HuskProcess>;
+      tries: Map<string, number>;
+      start: () => void;
+    },
+  ): void {
+    const startedAt = this.clock.now();
+    void child.exited.then((code) => {
+      if (restart.processes.get(huskId) !== child) return;
+      restart.processes.delete(huskId);
+      const delay = this.restartDelay(restart.tries, huskId, startedAt);
+      this.log(
+        `${restart.name} in husk ${huskId} exited with code ${code}; it starts again in ${delay} ms`,
+      );
+      this.clock.setTimeout(() => {
+        if (this.husks.get(huskId) === "running") restart.start();
+      }, delay);
+    });
+  }
+
+  /**
+   * How long to wait before the relay or the watcher of `huskId` starts
+   * again (#801): RESTART_BACKOFF_MS, one step more for each exit in a row,
+   * and from the first step again if the process ran RESTART_RESET_MS or
+   * more. `tries` keeps the count of exits in a row for each husk.
+   */
+  private restartDelay(
+    tries: Map<string, number>,
+    huskId: string,
+    startedAt: number,
+  ): number {
+    const ran = this.clock.now() - startedAt;
+    const done = ran >= RESTART_RESET_MS ? 0 : (tries.get(huskId) ?? 0);
+    tries.set(huskId, done + 1);
+    return (
+      RESTART_BACKOFF_MS[Math.min(done, RESTART_BACKOFF_MS.length - 1)] ?? 0
+    );
   }
 
   private stopRelay(huskId: string): void {
     const relay = this.relays.get(huskId);
     this.relays.delete(huskId);
+    this.relayRestarts.delete(huskId);
     // A stop or a delete ends the husk's turn; its runner reports the end
     // only after the next start.
     this.runningTurns.delete(huskId);
@@ -1213,8 +1291,8 @@ export class HostAgent {
   // Services (#79)
 
   /**
-   * Runs `hd-services watch` as husk in a running husk, and restarts it 5 s
-   * after it exits, as for the relay. Each line it prints is a report.
+   * Runs `hd-services watch` as husk in a running husk, and starts it again
+   * after it exits, with the backoff of the relay (#801). Each line it prints is a report.
    */
   private startWatcher(huskId: string): void {
     if (this.stopped || this.watchers.has(huskId)) return;
@@ -1225,19 +1303,18 @@ export class HostAgent {
     );
     this.watchers.set(huskId, watcher);
     void this.readWatcher(huskId, watcher);
-    void watcher.exited.then((code) => {
-      if (this.watchers.get(huskId) !== watcher) return;
-      this.watchers.delete(huskId);
-      this.log(`hd-services watch in husk ${huskId} exited with code ${code}`);
-      setTimeout(() => {
-        if (this.husks.get(huskId) === "running") this.startWatcher(huskId);
-      }, 5000);
+    this.restartOnExit(huskId, watcher, {
+      name: "hd-services watch",
+      processes: this.watchers,
+      tries: this.watcherRestarts,
+      start: () => this.startWatcher(huskId),
     });
   }
 
   private stopWatcher(huskId: string): void {
     const watcher = this.watchers.get(huskId);
     this.watchers.delete(huskId);
+    this.watcherRestarts.delete(huskId);
     watcher?.kill();
   }
 
@@ -1618,6 +1695,11 @@ export class HostAgent {
         { user: "husk", timeoutMs: TERMINAL_CHECK_TIMEOUT_MS },
       ));
     } catch (error) {
+      if (error instanceof IncusLostError) {
+        if (!channel.closed)
+          channel.close(this.incusLostClose(huskId, channel));
+        return;
+      }
       exitCode = -1;
       this.log(
         `checking the terminal in husk ${huskId}: ${errorMessage(error)}`,
@@ -1754,6 +1836,14 @@ export class HostAgent {
     }
   }
 
+  /** Logs one line for a channel that closes because Incus was lost, and gives its reason. */
+  private incusLostClose(huskId: string, channel: StreamChannel): string {
+    this.log(
+      `channel ${channel.channelId} in husk ${huskId} closes: Incus lost the connection`,
+    );
+    return INCUS_LOST_REASON(huskId);
+  }
+
   /**
    * Joins a channel to a child process in a husk. Credit goes back only once
    * the child has the bytes. Output is read only while the channel has
@@ -1813,7 +1903,9 @@ export class HostAgent {
         );
       }
       if (channel.closed) return;
-      const reason = await endReason();
+      const reason = (await child.incusLost)
+        ? this.incusLostClose(huskId, channel)
+        : await endReason();
       if (channel.closed) return;
       if (channel.bufferedBytes === 0) channel.close(reason);
       else channel.onDrain = () => channel.close(reason);

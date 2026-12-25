@@ -20,6 +20,26 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 `run` refuses a URL that is not `wss://`, and never logs the token.
 `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice.
 
+## Lost Incus connection
+
+When incusd restarts or is down, each `incus exec` exits with code 255 and an Incus error on stderr (#798, #800).
+A command in a husk can also exit with 255, so the host agent reads the last line of stderr that is not empty too (`isIncusLost` in `driver.ts`).
+It is a lost Incus connection only with exit code 255 and one of these lines:
+
+- It starts with `Error: Lost connection to the event listener`.
+- It starts with `Error: The incus daemon doesn't appear to be started`.
+- It contains `connect: connection refused`, and `/1.0` or `unix.socket`.
+
+Then:
+
+- `exec` throws `IncusLostError`, whose message starts with `Incus lost the connection to husk H.`, and does not return exit code 255.
+  The job fails with that message.
+  The waits for the agent and the DNS after a start still retry.
+- A process from `open` keeps the last 4 KiB of its stderr, and still sends its stderr on to the host agent's stderr.
+  A terminal keeps the last 4 KiB of its PTY output, because `incus exec -t` writes its errors to the PTY.
+- A channel whose process lost Incus, or whose terminal check lost Incus, closes with `INCUS_LOST_REASON`: `Incus lost the connection to husk H.`
+  The host agent logs one line for each such close.
+
 ## Container husks
 
 `--instance-kind vm|container` or `HD_INSTANCE_KIND` sets what the host's husks are (#56 D1).
@@ -275,6 +295,11 @@ Agreed on #25:
 - The token relay is HTTP on `/run/holographic-donkey/relay.sock`, owned by `husk`, mode 0600.
   `POST /token` takes `RelayTokenRequestSchema`, so the body cannot name `huskId` or `turnId`, and answers with the `response` field of `TokenResponseSchema`: 200 when `ok`, 403 for `no-active-turn` and `repo-not-allowed`, 503 for `unavailable`, 400 for a bad request.
   The host agent runs `husk/relay-bridge.mjs` in each running husk as root, so it adds the husk's ID itself.
+- When the relay exits, the host agent starts it again after 0.5 s, then 1, 2, and 5 s for exits in a row, then 5 s for each later exit (#801).
+  A relay that ran 30 s or more starts again after 0.5 s.
+  A stop or a delete resets the backoff, and a husk that is not running gets no new relay.
+  An incusd restart ends each `incus exec`, so the relay is back soon after Incus is back.
+- On stdin end, the relay bridge removes its socket path only if it is still the socket that it made (the same `dev` and `ino`), so it never removes the socket of a newer bridge (#801).
 - Both `POST /token` and `POST /mcp` take the optional header `x-hd-turn-id`, `RELAY_TURN_ID_HEADER` (#616, #618).
   The bridge sends each value of the header to the host agent as Node got it, in `turnIdHeader`, and the host agent checks them with `parseRelayTurnIdHeader`.
   Two or more headers, or a value that is not an `Id`, get 400, and nothing goes to the control plane.
@@ -351,7 +376,7 @@ Services are systemd user units of `husk`, so they keep running through a pause 
   If setup installs the real Amp CLI for `husk`, it links `~/.local/bin/amp`.
   Ubuntu's `~/.profile` puts that folder before `/usr/local/bin` when it exists, so the real CLI wins in login shells, in the Terminal's tmux shells, and in the PATH that the host agent records for Claude Code (#226).
   The shim wins in a plain `bash -c` or `sh -c`, and when setup installs the real CLI as `root`, which uses `/root`.
-- It runs `hd-services watch` as `husk` in each running husk, and starts it again 5 s after it exits.
+- It runs `hd-services watch` as `husk` in each running husk, and starts it again after it exits, with the backoff of the relay (#801).
   Each line is a report.
   The host agent checks it with `ServicesReportSchema`, and drops a bad line or a line over 256 KiB with a log entry.
   It sends `husk.services` at most once a second for each husk, with the latest report.

@@ -13,6 +13,8 @@ import {
   type HuskProcess,
   type HuskTerminal,
   type HuskUser,
+  IncusLostError,
+  isIncusLost,
   JobFailure,
   outputError,
   spawnProcess,
@@ -562,6 +564,10 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
         "timeout",
         `${command[0]} ran longer than ${options.timeoutMs} ms`,
       );
+    }
+    // Not the command's exit code: Incus lost the connection (#800).
+    if (isIncusLost(output.exitCode, output.stderr)) {
+      throw new IncusLostError(huskId, output.stderr);
     }
     return output;
   }

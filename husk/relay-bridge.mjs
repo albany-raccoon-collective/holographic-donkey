@@ -26,7 +26,14 @@
 // agent checks it with the schema and sends on the same bytes (#585 review).
 // A body over 1 MiB gets 413 here and does not go on.
 
-import { chmodSync, chownSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  chownSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
@@ -143,10 +150,22 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (res) reply(res, status, body);
 });
 
-// The host agent closes stdin when it stops serving this husk.
+// The `dev` and `ino` of the socket that this process made, once it listens.
+let own;
+
+// The host agent closes stdin when it stops serving this husk. A newer bridge
+// can have made its own socket at the same path by then (#801), so remove the
+// path only if it is still this bridge's socket. `server.close()` would
+// remove the path in all cases, so this exits without it.
 process.stdin.on("end", () => {
-  server.close();
-  rmSync(socket, { force: true });
+  if (own) {
+    try {
+      const now = lstatSync(socket);
+      if (now.dev === own.dev && now.ino === own.ino) rmSync(socket);
+    } catch {
+      // The path is gone already.
+    }
+  }
   process.exit(0);
 });
 
@@ -165,6 +184,8 @@ rmSync(socket, { force: true });
 // connect before it belongs to the owner.
 process.umask(0o177);
 server.listen(socket, () => {
+  const made = lstatSync(socket);
+  own = { dev: made.dev, ino: made.ino };
   chmodSync(socket, 0o600);
   if (process.getuid?.() === 0) chownSync(socket, ...lookUp(owner));
 });

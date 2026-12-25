@@ -147,6 +147,7 @@ test("the control plane sends a heartbeat every interval until the connection cl
       hostId: "chocolate",
       hostAgentVersion: "0.0.0-test",
       protocolVersion: PROTOCOL_VERSION,
+      instanceKind: "vm",
       husks: [],
     }),
   );
@@ -894,6 +895,24 @@ test("the fake host agent sends token requests with the turnId a test names, and
   expect("turnId" in (seen[2] as object)).toBe(false);
 });
 
+test("the fake host agent sends its instance kind in register, vm by default", async () => {
+  for (const [instanceKind, expected] of [
+    [undefined, "vm"],
+    ["container", "container"],
+  ] as const) {
+    const host = new FakeHostAgent({ hostId: "chocolate", instanceKind });
+    const [hostEnd, cpEnd] = createTransportPair();
+    const sent: unknown[] = [];
+    cpEnd.onFrame = (frame) => {
+      if (typeof frame === "string") sent.push(JSON.parse(frame));
+    };
+    void host.connect(hostEnd);
+    await settle();
+    expect(sent[0]).toMatchObject({ type: "register", instanceKind: expected });
+    host.disconnect();
+  }
+});
+
 test("a host agent with the protocol version before this one is rejected", async () => {
   const host = new FakeHostAgent({
     hostId: "chocolate",
@@ -902,7 +921,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(17);
+  expect(PROTOCOL_VERSION).toBe(18);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

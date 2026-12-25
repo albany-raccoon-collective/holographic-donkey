@@ -28,6 +28,7 @@ import type {
   HuskServicesReport,
   HuskState,
   HuskStateReport,
+  InstanceKind,
   Job,
   JobError,
   JobMessage,
@@ -145,6 +146,8 @@ export interface FakeHostAgentOptions {
   hostId: string;
   hostAgentVersion?: string;
   protocolVersion?: number;
+  /** What the host says in `register` that it runs husks as. Default `"vm"`. */
+  instanceKind?: InstanceKind;
   /**
    * What the host reports in `capacity`, after `register.accepted` and
    * after each `stop` and `delete`. A function can give a new value each
@@ -290,6 +293,7 @@ export class FakeHostAgent {
       hostId: this.options.hostId,
       hostAgentVersion: this.options.hostAgentVersion ?? "0.0.0-fake",
       protocolVersion: this.options.protocolVersion ?? PROTOCOL_VERSION,
+      instanceKind: this.options.instanceKind ?? "vm",
       husks: [...this.husks].map(([huskId, state]) => ({ huskId, state })),
     });
     return reply;

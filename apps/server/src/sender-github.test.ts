@@ -261,24 +261,17 @@ describe("the GitHub user of a turn (#755)", () => {
 
   test("a creator with no GitHub connection gets no notice", async () => {
     const f = await fixture({ visibility: "public-read-write" });
+    // A first turn makes the husk and its clone while alice is connected.
+    const first = await runningTurn(f, f.alice);
+    await finish(f, f.alice, first.turnId);
     await reauth(h, f.alice);
     const removed = await f.alice.client.req(
       "DELETE",
       "/api/github/connection",
     );
     expect(removed.status).toBeLessThan(300);
-    // The husk exists already, so no clone is needed for the turn.
-    const turnId = crypto.randomUUID();
-    await f.alice.client.req("POST", `/api/threads/${f.threadId}/messages`, {
-      turnId,
-      text: "x",
-    });
-    await until(async () => {
-      const rows = await h.db.query("SELECT status FROM turns WHERE id = $1", [
-        turnId,
-      ]);
-      return rows[0]?.status !== "queued";
-    });
+    const { turnId, runner } = await runningTurn(f, f.alice);
+    expect(runner.ghTokens.get(turnId)).toBeNull();
     await h.app.services.turns.idle();
     expect(await notices(f.threadId)).toEqual([]);
   });

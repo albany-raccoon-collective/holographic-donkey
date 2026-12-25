@@ -38,6 +38,7 @@ import {
   PORTAL_URL_PATH,
   RELAY_MCP_MAX_BODY_BYTES,
   STREAM_INITIAL_WINDOW,
+  type StreamChannel,
   servicesReportExamples,
   THREAD_ID_PATH,
   type TokenRequest,
@@ -52,12 +53,18 @@ import {
   HUSK_WAKE_FAILED_CHANNEL_REASON,
   MCP_TIMEOUT_MS,
   NO_TERMINAL_REASON,
+  type RestartClock,
   TERMINAL_DOWN_REASON,
   TERMINAL_STALLED_REASON,
   TOO_MANY_CHANNELS_REASON,
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
-import { JobFailure, spawnProcess } from "./driver.ts";
+import {
+  INCUS_LOST_REASON,
+  IncusLostError,
+  JobFailure,
+  spawnProcess,
+} from "./driver.ts";
 import { FakeDriver, FakeProcess } from "./fake-driver.ts";
 import {
   cloneRepo,
@@ -227,6 +234,7 @@ async function setup(
     runningHusks?: number;
     capacityIntervalMs?: number;
     instanceKind?: "vm" | "container";
+    restartClock?: RestartClock;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -241,6 +249,7 @@ async function setup(
     mcpTimeoutMs: options.mcpTimeoutMs,
     runningHusks: options.runningHusks,
     capacityIntervalMs: options.capacityIntervalMs,
+    restartClock: options.restartClock,
   });
   agents.push(agent);
   await agent.init();
@@ -4294,6 +4303,74 @@ test("a terminal that ends after a long pause for back pressure closes with a re
   );
 });
 
+test("a channel whose incus exec lost Incus closes with the Incus reason, logs one line, and a husk command that exits with 255 keeps its reason (#800)", async () => {
+  const log: string[] = [];
+  let checkLost = false;
+  const driver = new FakeDriver({
+    exec: (huskId, command) => {
+      if (checkLost && command.join(" ").includes("hd-terminal.service")) {
+        throw new IncusLostError(
+          huskId,
+          "Error: Lost connection to the event listener: websocket: close 1006 (abnormal closure): unexpected EOF",
+        );
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const { cp, wire } = await setup({ driver, log: (m) => log.push(m) });
+  await cp.sendJob("chocolate", spawn);
+  const closeOf = (channel: StreamChannel) => {
+    const got = { reason: undefined as string | undefined };
+    channel.onClose = (reason) => {
+      got.reason = reason;
+    };
+    return got;
+  };
+  const portal = closeOf(
+    cp.openStream("chocolate", {
+      kind: "portal",
+      huskId: "husk-1",
+      port: 3000,
+    }),
+  );
+  await settle();
+  const portalProcess = driver.processes.at(-1) as FakeProcess;
+  const events = closeOf(
+    cp.openStream("chocolate", { kind: "agent-events", huskId: "husk-1" }),
+  );
+  await settle();
+  const eventsProcess = driver.processes.at(-1) as FakeProcess;
+  const lostTerminal = openTerminal(cp);
+  const ownTerminal = openTerminal(cp);
+  await settle();
+  const [lostPty, ownPty] = driver.terminals;
+  if (!lostPty || !ownPty) throw new Error("no terminals");
+  portalProcess.end(255, true);
+  eventsProcess.end(255, true);
+  lostPty.end(255, true);
+  // tmux itself exits with 255: the reason stays tmux's.
+  ownPty.end(255);
+  await settle();
+  const reason = INCUS_LOST_REASON("husk-1");
+  expect(reason).toBe("Incus lost the connection to husk husk-1.");
+  expect(portal.reason).toBe(reason);
+  expect(events.reason).toBe(reason);
+  expect(lostTerminal.got.reason).toBe(reason);
+  expect(ownTerminal.got.reason).toBe(
+    "The terminal ended: tmux exited with code 255.",
+  );
+  // The terminal check whose exec lost Incus closes with the Incus reason too.
+  checkLost = true;
+  const checked = openTerminal(cp);
+  await settle();
+  expect(checked.got.reason).toBe(reason);
+  // One line for each of the four closes.
+  expect(
+    log.filter((line) => line.includes("Incus lost the connection")),
+  ).toHaveLength(4);
+  expect(wire.invalid).toEqual([]);
+});
+
 test("every channel close reason fits in a WebSocket close reason of 123 bytes", async () => {
   // The control plane makes husk IDs from UUIDs. The reasons that hold a husk
   // ID are longer for the longest ID the protocol allows (128 characters).
@@ -4359,6 +4436,10 @@ test("every channel close reason fits in a WebSocket close reason of 123 bytes",
     await settle();
     (driver.processes.at(-1) as FakeProcess).end(code);
   }
+  // A runner whose incus exec lost Incus (#800).
+  open("agent-events");
+  await settle();
+  (driver.processes.at(-1) as FakeProcess).end(255, true);
   await settle();
   // A reused channel ID, and a channel over the limit of 64.
   const first = open("agent-events");
@@ -4401,6 +4482,7 @@ test("every channel close reason fits in a WebSocket close reason of 123 bytes",
       `Nothing listens on port ${port} in husk ${id}.`,
       `The server on port ${port} in husk ${id} closed the connection.`,
       "The agent runner closed the connection.",
+      INCUS_LOST_REASON(id),
       `channel ID ${first.channelId} was already used on this connection`,
       TOO_MANY_CHANNELS_REASON,
       HUSK_PAUSED_REASON,
@@ -5212,30 +5294,109 @@ test("a build deletes hd-svc-* units that .agents/setup wrote before the save", 
   expect(driver.execs[removeUnits]?.options.user).toBe("root");
 });
 
-test("the host agent starts hd-services watch again 5 s after it exits", async () => {
-  const log: string[] = [];
-  const { cp, driver } = await setup({ log: (m) => log.push(m) });
+/** A clock whose time moves only with `advance`, for the restart backoff. */
+function fakeClock() {
+  let now = 0;
+  const timers: { at: number; callback: () => void }[] = [];
+  const delays: number[] = [];
+  return {
+    delays,
+    now: () => now,
+    setTimeout(callback: () => void, ms: number) {
+      delays.push(ms);
+      timers.push({ at: now + ms, callback });
+    },
+    /** Moves the time on by `ms`, and runs the timers that are due. */
+    async advance(ms: number) {
+      now += ms;
+      for (const timer of timers.filter((t) => t.at <= now)) {
+        timers.splice(timers.indexOf(timer), 1);
+        timer.callback();
+      }
+      await settle();
+    },
+  };
+}
+
+test.each([
+  ["the token relay", HUSK_FILES.relayBridge, "the token relay"],
+  ["hd-services watch", HUSK_FILES.hdServices, "hd-services watch"],
+] as const)(
+  "%s starts again after 0.5, 1, 2, 5, and 5 s for exits in a row, and after 0.5 s again once it ran 30 s (#801)",
+  async (_name, file, logName) => {
+    const log: string[] = [];
+    const clock = fakeClock();
+    const { cp, driver } = await setup({
+      log: (m) => log.push(m),
+      restartClock: clock,
+    });
+    await cp.sendJob("chocolate", spawn);
+    const started = () =>
+      driver.processes.filter((p) =>
+        (p as FakeProcess).command.includes(file),
+      ) as FakeProcess[];
+    expect(started()).toHaveLength(1);
+    const exitAndWait = async (wait: number) => {
+      const count = started().length;
+      started().at(-1)?.end(255);
+      await settle();
+      expect(clock.delays.at(-1)).toBe(wait);
+      // Not one step early, and at once when the step ends.
+      await clock.advance(wait - 1);
+      expect(started()).toHaveLength(count);
+      await clock.advance(1);
+      expect(started()).toHaveLength(count + 1);
+      expect(started().at(-1)?.killed).toBe(false);
+    };
+    await exitAndWait(500);
+    await exitAndWait(1000);
+    await exitAndWait(2000);
+    await exitAndWait(5000);
+    await exitAndWait(5000);
+    expect(log).toContain(
+      `${logName} in husk husk-1 exited with code 255; it starts again in 500 ms`,
+    );
+    // A process that ran 30 s starts again after the first step.
+    await clock.advance(29_999);
+    await exitAndWait(5000);
+    await clock.advance(30_000);
+    await exitAndWait(500);
+    await exitAndWait(1000);
+    // A delete resets the backoff: in a new husk, the first exit waits 0.5 s.
+    expect(
+      (await cp.sendJob("chocolate", { kind: "delete", huskId: "husk-1" })).ok,
+    ).toBe(true);
+    expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+    await exitAndWait(500);
+    // A husk that is not running gets no new process.
+    started().at(-1)?.end(255);
+    await settle();
+    expect(
+      (await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })).ok,
+    ).toBe(true);
+    const count = started().length;
+    await clock.advance(5000);
+    expect(started()).toHaveLength(count);
+  },
+);
+
+test("a new hd-services watch sends its reports to the control plane", async () => {
+  const clock = fakeClock();
+  const { cp, driver } = await setup({ restartClock: clock });
   await cp.sendJob("chocolate", spawn);
   const watchers = () =>
     driver.processes.filter((p) =>
       (p as FakeProcess).command.includes("watch"),
     ) as FakeProcess[];
-  expect(watchers().length).toBe(1);
   watchers()[0]?.end(1);
   await settle();
-  expect(log).toContain("hd-services watch in husk husk-1 exited with code 1");
-  await Bun.sleep(4500);
-  expect(watchers().length).toBe(1);
-  await Bun.sleep(1000);
-  expect(watchers().length).toBe(2);
+  await clock.advance(500);
   const again = watchers()[1];
   expect(again?.command).toEqual(["node", HUSK_FILES.hdServices, "watch"]);
-  expect(again?.killed).toBe(false);
-  // A report from the new watcher reaches the control plane.
   again?.emit(`${JSON.stringify(servicesReportExamples.none)}\n`);
   await settle();
   expect(cp.servicesReports.at(-1)).toMatchObject({ huskId: "husk-1" });
-}, 10_000);
+});
 
 // MCP calls from a husk (#369): the real relay bridge and the real hd-mcp
 // run on this machine, as if in the husk. The agent runner is a FakeProcess.

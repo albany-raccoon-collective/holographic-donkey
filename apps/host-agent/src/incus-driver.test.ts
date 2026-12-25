@@ -9,7 +9,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pickHost } from "../../server/src/scheduler.ts";
-import { JobFailure } from "./driver.ts";
+import {
+  IncusLostError,
+  isIncusLost,
+  JobFailure,
+  STDERR_TAIL_BYTES,
+} from "./driver.ts";
 import { IncusDriver, reclaimWaitMs, vmName } from "./incus.ts";
 
 // IncusDriver against a stub `incus` that logs its arguments and answers
@@ -1251,3 +1256,93 @@ for (const kind of ["vm", "container"] as const) {
     expect(calls.includes("getent")).toBe(false);
   });
 }
+
+/** A stub `incus` that writes `stderr` to stderr and exits with `code`. */
+function failing(name: string, code: number, stderr: string): string {
+  const path = join(dir, `incus-fail-${name}`);
+  writeFileSync(`${path}.stderr`, stderr);
+  writeFileSync(path, `#!/bin/sh\ncat '${path}.stderr' >&2\nexit ${code}\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+const INCUS_LOST_STDERR = [
+  "Error: Lost connection to the event listener: websocket: close 1006 (abnormal closure): unexpected EOF\n",
+  "Error: The incus daemon doesn't appear to be started (socket path: /var/lib/incus/unix.socket)\n",
+  'Error: Get "http://unix.socket/1.0": dial unix /var/lib/incus/unix.socket: connect: connection refused\n',
+  'some earlier line\n\nError: Post "http://incus/1.0/instances/husk-1/exec": dial tcp: connect: connection refused\r\n\n',
+];
+
+test.each(INCUS_LOST_STDERR.map((stderr, i) => [i, stderr] as const))(
+  "an incus exec that exits with 255 and Incus error %i throws an Incus error, and its process and terminal report incusLost (#800)",
+  async (i, stderr) => {
+    const incus = failing(`lost-${i}`, 255, stderr);
+    const driver = new IncusDriver({ project: "p", incus });
+    const thrown = await driver.exec("husk-1", ["true"], { user: "root" }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(thrown).toBeInstanceOf(IncusLostError);
+    expect(thrown).not.toBeInstanceOf(JobFailure);
+    expect((thrown as Error).message).toStartWith(
+      "Incus lost the connection to husk husk-1. Error: ",
+    );
+    const child = driver.open("husk-1", ["true"], "root");
+    expect(await child.exited).toBe(255);
+    expect(await child.incusLost).toBe(true);
+    const pty = driver.openTerminal("husk-1", ["tmux"], { cols: 80, rows: 24 });
+    await new Response(pty.stdout).arrayBuffer();
+    expect(await pty.exited).toBe(255);
+    expect(await pty.incusLost).toBe(true);
+  },
+);
+
+test.each([
+  [
+    "a husk command's own 255",
+    255,
+    "ssh: connect to host x port 22: Connection refused\n",
+  ],
+  [
+    "an Incus error that is not the last line",
+    255,
+    "Error: Lost connection to the event listener: EOF\nfatal: the command failed\n",
+  ],
+  [
+    "an Incus error with another exit code",
+    1,
+    "Error: Lost connection to the event listener: EOF\n",
+  ],
+  [
+    "a connection refused that is not to Incus",
+    255,
+    "curl: (7) Failed to connect: connect: connection refused\n",
+  ],
+] as const)(
+  "%s is the command's result, not an Incus error (#800)",
+  async (_name, code, stderr) => {
+    const incus = failing(`own-${code}-${stderr.length}`, code, stderr);
+    const driver = new IncusDriver({ project: "p", incus });
+    const output = await driver.exec("husk-1", ["ssh"], { user: "husk" });
+    expect(output).toEqual({ exitCode: code, stdout: "", stderr });
+    const child = driver.open("husk-1", ["ssh"], "husk");
+    expect(await child.exited).toBe(code);
+    expect(await child.incusLost).toBe(false);
+    const pty = driver.openTerminal("husk-1", ["tmux"], { cols: 80, rows: 24 });
+    await new Response(pty.stdout).arrayBuffer();
+    expect(await pty.exited).toBe(code);
+    expect(await pty.incusLost).toBe(false);
+  },
+);
+
+test("a process keeps the last 4 KiB of its stderr, so an Incus line after much other output still counts (#800)", async () => {
+  const line = "Error: Lost connection to the event listener: EOF";
+  const stderr = `${"x".repeat(100)}\n`.repeat(50);
+  const incus = failing("long", 255, `${stderr}${line}\n`);
+  const driver = new IncusDriver({ project: "p", incus });
+  const child = driver.open("husk-1", ["true"], "root");
+  expect(await child.incusLost).toBe(true);
+  expect(isIncusLost(255, `${line}\n${"x".repeat(STDERR_TAIL_BYTES)}`)).toBe(
+    false,
+  );
+});

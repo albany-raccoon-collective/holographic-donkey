@@ -499,20 +499,27 @@ describe("API shapes, stage 3 (#627)", () => {
           extra: true,
         }),
       );
-      h.close();
-      h = await startServer({ autoUpdateStatusFile: file });
-      const admin = await activeUser(h, "admin", { admin: true });
-      await reauth(h, admin);
-      const state = parsed(
-        await admin.client.req("GET", "/api/admin/auto-update"),
-        200,
-        AdminAutoUpdateResponseSchema,
-      );
-      expect(state.autoUpdate?.failed?.reason).toBe("No answer.");
+      // This test owns its harness and closes it after its last call. The
+      // afterEach closes only the shared one, so a late call after a timeout
+      // cannot get "Test database is closed" (#793).
+      const own = await startServer({ autoUpdateStatusFile: file });
+      try {
+        const admin = await activeUser(own, "admin", { admin: true });
+        await reauth(own, admin);
+        const state = parsed(
+          await admin.client.req("GET", "/api/admin/auto-update"),
+          200,
+          AdminAutoUpdateResponseSchema,
+        );
+        expect(state.autoUpdate?.failed?.reason).toBe("No answer.");
+      } finally {
+        await own.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+    // The setup of a user with TOTP and reauth is slow under load (#793).
+  }, 20_000);
 
   test("error responses parse with the shared strict error body", async () => {
     const alice = await activeUser(h, "alice");

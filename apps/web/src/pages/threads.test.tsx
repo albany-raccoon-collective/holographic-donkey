@@ -61,6 +61,7 @@ function thread(change: Partial<Thread> = {}): Thread {
       stopsAt: null,
       deletesAt: null,
       restored: null,
+      kind: "vm",
     },
     activeTurnId: null,
     turnQueued: false,
@@ -533,6 +534,7 @@ describe("subthreads (#615)", () => {
     stopsAt: null,
     deletesAt: null,
     restored: null,
+    kind: "vm",
   };
   // The server sends the owner's husk as the subthread's husk (#613).
   const sub = thread({
@@ -2097,6 +2099,7 @@ describe("husk lifecycle", () => {
     stopsAt: null,
     deletesAt: null,
     restored: null,
+    kind: "vm",
     ...change,
   });
   const lostNote = "does not remember the earlier turns";

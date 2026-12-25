@@ -9,11 +9,13 @@ import {
   encodeLine,
   type FakeAgentRunner,
   type FakeAgentRunnerOptions,
+  FakeHostAgent,
   HUSK_DELETED_REASON,
   type HuskSize,
   LineDecoder,
   type StreamChannel,
   StreamFrameSchema,
+  type Thread,
   ThreadSchema,
   TurnSchema,
 } from "@holographic-donkey/protocol";
@@ -4078,6 +4080,61 @@ describe("sidebar groups (#460)", () => {
     expect(archivedAt).toBeString();
     expect((await unarchive(carol)).status).toBe(404);
     expect((await listed(alice, threadId))?.archivedAt).toBe(archivedAt);
+  });
+});
+
+describe("the kind of the husk's host (#56 D8, #758)", () => {
+  /** Runs one turn, so that the thread has a husk on host-1, and reads it. */
+  async function huskKind(alice: ActiveUser, threadId: string) {
+    const sent = await alice.client.req(
+      "POST",
+      `/api/threads/${threadId}/messages`,
+      { turnId: crypto.randomUUID(), text: "Go" },
+    );
+    expect(sent.status).toBe(202);
+    let thread: Thread | undefined;
+    await until(async () => {
+      const got = await alice.client.req("GET", `/api/threads/${threadId}`);
+      thread = ThreadSchema.parse(got.body.thread);
+      return thread.husk !== null;
+    });
+    return thread?.husk?.kind;
+  }
+
+  for (const kind of ["vm", "container"] as const) {
+    test(`a husk on a ${kind} host shows kind ${kind}`, async () => {
+      const { alice, bob, threadId } = await sharedThread();
+      await connectHost(h, "host-1", { host: { instanceKind: kind } });
+      expect(await huskKind(alice, threadId)).toBe(kind);
+      // The thread list, read by another member, shows it too.
+      const list = await bob.client.req("GET", "/api/threads");
+      const listed = (list.body.threads as Thread[]).find(
+        (t) => t.id === threadId,
+      );
+      expect(ThreadSchema.parse(listed).husk?.kind).toBe(kind);
+    });
+  }
+
+  test("each register sets the host's kind, and the thread view follows it", async () => {
+    const { alice, threadId } = await sharedThread();
+    const vm = await connectHost(h, "host-1");
+    expect(await huskKind(alice, threadId)).toBe("vm");
+    // The same host comes back as a container host, as after hd-setup
+    // changed its kind (#56 D9).
+    const container = new FakeHostAgent({
+      hostId: "host-1",
+      instanceKind: "container",
+    });
+    await container.connect(await hostSocket(h, vm.token));
+    const kindNow = async () =>
+      ThreadSchema.parse(
+        (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread,
+      ).husk?.kind;
+    await until(async () => (await kindNow()) === "container");
+    const [row] = await h.db.query(
+      "SELECT instance_kind FROM hosts WHERE id = 'host-1'",
+    );
+    expect(row?.instance_kind).toBe("container");
   });
 });
 

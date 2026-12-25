@@ -5,6 +5,7 @@ import {
   DELETE_HUSK_STATUS,
   DeleteHuskRequestSchema,
   type HuskViewState,
+  type InstanceKind,
   ListThreadsQuerySchema,
   RenameThreadRequestSchema,
   RetryRestoreRequestSchema,
@@ -94,8 +95,10 @@ export async function threadView(
   const husk = await one(
     db,
     `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at,
-       ${WAKE_HOLD} AS wake_hold
-     FROM husks h WHERE h.thread_id = $1 ORDER BY h.created_at DESC LIMIT 1`,
+       ${WAKE_HOLD} AS wake_hold,
+       ho.instance_kind AS host_instance_kind
+     FROM husks h LEFT JOIN hosts ho ON ho.id = h.host_id
+     WHERE h.thread_id = $1 ORDER BY h.created_at DESC LIMIT 1`,
     [huskThreadId ?? threadId],
   );
   const deadlines = husk ? idleDeadlines(husk, settings) : undefined;
@@ -144,6 +147,9 @@ export async function threadView(
           stopsAt: iso(deadlines?.stopsAt),
           deletesAt: iso(deadlines?.deletesAt),
           restored: (husk.restored as boolean | null) ?? null,
+          // The kind of the husk's host, from its last register (#56 D8).
+          // A husk always has a host; "vm" only covers a missing one.
+          kind: (husk.host_instance_kind as InstanceKind | null) ?? "vm",
         }
       : null,
     activeTurnId: active?.id ?? null,

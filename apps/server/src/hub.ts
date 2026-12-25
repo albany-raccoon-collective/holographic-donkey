@@ -569,9 +569,11 @@ export class HostHub {
       type: "register.accepted",
       heartbeatIntervalMs: this.heartbeatMs,
     });
-    await this.db.query("UPDATE hosts SET last_seen_at = now() WHERE id = $1", [
-      connection.hostId,
-    ]);
+    // The kind cannot change during a connection, so register sets it (#56 D7).
+    await this.db.query(
+      "UPDATE hosts SET last_seen_at = now(), instance_kind = $2 WHERE id = $1",
+      [connection.hostId, message.instanceKind],
+    );
     connection.timer = setInterval(
       () => this.beat(connection),
       this.heartbeatMs,

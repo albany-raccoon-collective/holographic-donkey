@@ -4,7 +4,11 @@ import {
   EffortSchema,
   ModelChoiceSchema,
 } from "./agent-events.ts";
-import { HuskStateSchema, ServicesReportSchema } from "./host-protocol.ts";
+import {
+  HuskStateSchema,
+  InstanceKindSchema,
+  ServicesReportSchema,
+} from "./host-protocol.ts";
 import { IdSchema, TimestampSchema } from "./projects.ts";
 import {
   PendingWakeupSchema,
@@ -132,6 +136,11 @@ export const HuskViewSchema = z.strictObject({
   deletesAt: TimestampSchema.nullable(),
   /** False: the husk could not restore the thread's earlier husk. */
   restored: z.boolean().nullable(),
+  /**
+   * The instance kind of the host of the husk (#56 D8): `vm`, or `container`,
+   * which shares the host's kernel with the other husks there. Always sent.
+   */
+  kind: InstanceKindSchema,
 });
 export type HuskView = z.infer<typeof HuskViewSchema>;
 

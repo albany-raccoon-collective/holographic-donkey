@@ -2621,9 +2621,16 @@ test("Delete husk whose stop fails leaves the husk running, adds a husk-delete-f
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "stop"]);
   // The stream sends the end state: the husk again, with the notice, so the
   // page leaves "Deleting husk…" with no reload.
-  await until(() => stream.frames.at(-1)?.husk?.state === "running");
-  // Each publish reads the husk when its query runs, so the frame of the
-  // start can already show the end. The held-stop test checks "deleting".
+  // Each publish reads the notices, then the deleting state, so the frame of
+  // the start can show "running" with no notice yet. Wait for the frame
+  // with the notice, not only for "running" (#811). The held-stop test
+  // checks "deleting".
+  await until(() =>
+    (stream.frames.at(-1)?.notices ?? []).some(
+      (notice) => notice.kind === "husk-delete-failed",
+    ),
+  );
+  expect(stream.frames.at(-1)?.husk?.state).toBe("running");
   expect(stream.frames.at(-1)?.notices).toMatchObject([
     {
       kind: "husk-delete-failed",

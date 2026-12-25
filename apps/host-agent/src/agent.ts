@@ -15,6 +15,7 @@ import {
   type HuskMcp,
   type HuskMcpResult,
   type HuskState,
+  type InstanceKind,
   isReservedEnvName,
   type Job,
   type JobMessage,
@@ -186,6 +187,11 @@ export interface HostAgentOptions {
   hostId: string;
   hostAgentVersion: string;
   driver: HuskDriver & TemplateDriver;
+  /**
+   * What the host's husks are, sent in each `register` (#56 D7). It must be
+   * the kind of the driver. Default `vm`.
+   */
+  instanceKind?: InstanceKind;
   /** Default: a store in memory only. */
   store?: JobStore;
   /** Where `stop` writes backups. Default: `stateBackupDir(DEFAULT_STATE_DIR)`. */
@@ -341,8 +347,7 @@ export class HostAgent {
       hostId: this.options.hostId,
       hostAgentVersion: this.options.hostAgentVersion,
       protocolVersion: PROTOCOL_VERSION,
-      // Containers come with #56 part 2. Until then every host runs VMs.
-      instanceKind: "vm",
+      instanceKind: this.options.instanceKind ?? "vm",
       husks: [...this.husks].map(([huskId, state]) => ({ huskId, state })),
     });
     return reply;

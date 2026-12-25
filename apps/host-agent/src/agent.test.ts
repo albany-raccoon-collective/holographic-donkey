@@ -75,6 +75,8 @@ import {
   AGENT_PATH_TIMEOUT_MS,
   CHECKED_FILES,
   INSTALL_INCUS_SCRIPT,
+  RUNNER_HARDENING_PATH,
+  RUNNER_PROPERTIES,
   SETUP_ENV_PATH,
   type TemplateState,
   templateName,
@@ -224,6 +226,7 @@ async function setup(
     mcpTimeoutMs?: number;
     runningHusks?: number;
     capacityIntervalMs?: number;
+    instanceKind?: "vm" | "container";
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -231,6 +234,7 @@ async function setup(
     hostId: "chocolate",
     hostAgentVersion: "test",
     driver,
+    instanceKind: options.instanceKind,
     store: options.store,
     log: options.log ?? (() => {}),
     tokenTimeoutMs: options.tokenTimeoutMs,
@@ -1767,12 +1771,21 @@ function buildDriver(
     loginShell?: () => { exitCode: number; stdout: string; stderr: string };
     /** Answers the Incus install of a nested Incus build. */
     installIncus?: { exitCode: number; stdout: string; stderr: string };
+    /**
+     * The `systemctl show agent-runner.service` output, before and after
+     * setup. Default: `runnerShow("vm")` both times.
+     */
+    runnerUnit?: (afterSetup: boolean) => string;
   } = {},
 ) {
   const setupRan = new Set<string>();
   return new FakeDriver({
     before: options.before,
     exec: (huskId, command) => {
+      if (command[0] === "systemctl" && command[1] === "show") {
+        const show = options.runnerUnit ?? (() => runnerShow("vm"));
+        return { exitCode: 0, stdout: show(setupRan.has(huskId)), stderr: "" };
+      }
       if (command[1] === "-ilc" && options.loginShell) {
         return options.loginShell();
       }
@@ -1796,6 +1809,34 @@ function buildDriver(
     },
   });
 }
+/** The LXC generator's drop-in in a container husk (#56 D3). */
+const LXC_DROP_IN = "/run/systemd/system/service.d/zzz-lxc-service.conf";
+
+/**
+ * What `systemctl show agent-runner.service` prints in a good husk of the
+ * kind: in a container, the LXC drop-in comes before the hardening drop-in.
+ * `changes` replaces properties, and `dropIns` replaces the drop-in list.
+ */
+function runnerShow(
+  kind: "vm" | "container",
+  changes: Record<string, string> = {},
+  dropIns?: string[],
+): string {
+  const paths =
+    dropIns ??
+    (kind === "container"
+      ? [LXC_DROP_IN, RUNNER_HARDENING_PATH]
+      : [RUNNER_HARDENING_PATH]);
+  const properties = {
+    ...RUNNER_PROPERTIES,
+    DropInPaths: paths.join(" "),
+    ...changes,
+  };
+  return Object.entries(properties)
+    .map(([name, value]) => `${name}=${value}\n`)
+    .join("");
+}
+
 type FakeDriverBefore = (
   action: string,
   huskId: string,
@@ -1974,6 +2015,189 @@ test("a setup that changes the runner unit fails the build, names the file, and 
   expect(driver.templates.size).toBe(0);
   expect(driver.calls.get("remove:build-b1")).toBe(1);
   expect(driver.husks.size).toBe(0);
+});
+
+test("the build checks the eight runner unit properties that #56 D3 names, with their values", () => {
+  expect(RUNNER_PROPERTIES).toEqual({
+    NoNewPrivileges: "yes",
+    ProtectSystem: "strict",
+    ProtectHome: "read-only",
+    PrivateDevices: "yes",
+    ProtectKernelTunables: "yes",
+    ProtectControlGroups: "yes",
+    CapabilityBoundingSet: "cap_setgid cap_setuid cap_setpcap",
+    AmbientCapabilities: "cap_setgid cap_setuid cap_setpcap",
+  });
+});
+
+test("a build reloads systemd and checks the runner unit's properties before and after setup (#56 D3)", async () => {
+  for (const kind of ["vm", "container"] as const) {
+    const driver = buildDriver({ runnerUnit: () => runnerShow(kind) });
+    const { cp } = await setup({ driver });
+    expect([
+      kind,
+      (await cp.sendJob("chocolate", build(COMMIT_A), "b1")).ok,
+    ]).toEqual([kind, true]);
+    const steps = driver.execs.map((e) => e.command.join(" "));
+    const setupAt = steps.findIndex((c) => c.includes("./.agents/setup"));
+    const reloads = steps.flatMap((c, i) =>
+      c === "systemctl daemon-reload" ? [i] : [],
+    );
+    const shows = steps.flatMap((c, i) =>
+      c.startsWith("systemctl show agent-runner.service -p ") ? [i] : [],
+    );
+    expect(reloads).toHaveLength(2);
+    expect(shows).toHaveLength(2);
+    // Each show comes after its reload, one before setup and one after.
+    expect(reloads[0]).toBeLessThan(shows[0] as number);
+    expect(shows[0]).toBeLessThan(setupAt);
+    expect(reloads[1]).toBeGreaterThan(setupAt);
+    expect(reloads[1]).toBeLessThan(shows[1] as number);
+    expect(steps[shows[0] as number]).toBe(
+      `systemctl show agent-runner.service -p ${[...Object.keys(RUNNER_PROPERTIES), "DropInPaths"].join(",")}`,
+    );
+    for (const i of [...reloads, ...shows]) {
+      expect(driver.execs[i]?.options.user).toBe("root");
+    }
+  }
+  // The checked files include the drop-in.
+  expect(CHECKED_FILES.map(([path]) => path)).toContain(RUNNER_HARDENING_PATH);
+  expect(RUNNER_HARDENING_PATH).toBe(
+    "/etc/systemd/system/agent-runner.service.d/zzzz-holographic-donkey.conf",
+  );
+});
+
+test("a setup that deletes the hardening drop-in, or adds a drop-in that turns a setting off, fails the build in both kinds and names the property (#56 D3)", async () => {
+  const cases: [string, "vm" | "container", string, string][] = [
+    // In a VM the unit itself sets the three, so only DropInPaths changes.
+    [
+      "deletes the drop-in",
+      "vm",
+      runnerShow("vm", {}, []),
+      `.agents/setup changed agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}. A base VM from before #56 has no such drop-in: build it again with husk/build-base.sh`,
+    ],
+    // In a container the LXC drop-in then wins.
+    [
+      "deletes the drop-in",
+      "container",
+      runnerShow(
+        "container",
+        {
+          NoNewPrivileges: "no",
+          ProtectKernelTunables: "no",
+          ProtectControlGroups: "no",
+        },
+        [LXC_DROP_IN],
+      ),
+      '.agents/setup changed agent-runner.service: NoNewPrivileges is "no", not "yes"',
+    ],
+    ...(["vm", "container"] as const).map(
+      (kind) =>
+        [
+          "adds NoNewPrivileges=no",
+          kind,
+          runnerShow(kind, { NoNewPrivileges: "no" }, [
+            ...(kind === "container" ? [LXC_DROP_IN] : []),
+            RUNNER_HARDENING_PATH,
+            "/etc/systemd/system/agent-runner.service.d/zzzzz-setup.conf",
+          ]),
+          '.agents/setup changed agent-runner.service: NoNewPrivileges is "no", not "yes"',
+        ] as [string, "vm" | "container", string, string],
+    ),
+    // A drop-in that sorts first and changes none of the checked properties.
+    [
+      "adds an early drop-in",
+      "vm",
+      runnerShow("vm", {}, [
+        "/etc/systemd/system/agent-runner.service.d/00-setup.conf",
+        RUNNER_HARDENING_PATH,
+      ]),
+      `.agents/setup changed agent-runner.service: DropInPaths is "/etc/systemd/system/agent-runner.service.d/00-setup.conf ${RUNNER_HARDENING_PATH}", not "${RUNNER_HARDENING_PATH}"`,
+    ],
+    [
+      "drops a capability from the bounding set",
+      "container",
+      runnerShow("container", { CapabilityBoundingSet: "" }),
+      '.agents/setup changed agent-runner.service: CapabilityBoundingSet is "", not "cap_setgid cap_setuid cap_setpcap"',
+    ],
+  ];
+  for (const [what, kind, after, message] of cases) {
+    const driver = buildDriver({
+      runnerUnit: (afterSetup) => (afterSetup ? after : runnerShow(kind)),
+    });
+    const { cp } = await setup({ driver });
+    const result = await cp.sendJob("chocolate", build(COMMIT_A), "b1");
+    expect([what, kind, result]).toEqual([
+      what,
+      kind,
+      { ok: false, error: { code: "internal", message } },
+    ]);
+    expect(driver.templates.size).toBe(0);
+    expect(driver.calls.get("remove:build-b1")).toBe(1);
+  }
+});
+
+test("a base VM whose runner unit lacks a property fails the build before the clone (#56 D3)", async () => {
+  // A container base from before the drop-in.
+  const driver = buildDriver({
+    runnerUnit: () =>
+      runnerShow(
+        "container",
+        {
+          NoNewPrivileges: "no",
+          ProtectKernelTunables: "no",
+          ProtectControlGroups: "no",
+        },
+        [LXC_DROP_IN],
+      ),
+  });
+  const { cp } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", build(COMMIT_A), "b1");
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message:
+        'the base VM\'s agent-runner.service: NoNewPrivileges is "no", not "yes"',
+    },
+  });
+  const commands = driver.execs.map((e) => e.command.join(" "));
+  expect(commands.some((c) => c.includes(project.repo))).toBe(false);
+  // A VM base from before #56: the unit sets the three settings, but the
+  // drop-in is missing, and the error says to build the base again.
+  const old = buildDriver({ runnerUnit: () => runnerShow("vm", {}, []) });
+  const oldBase = await setup({ driver: old });
+  expect(await oldBase.cp.sendJob("chocolate", build(COMMIT_A), "b0")).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: `the base VM's agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}. A base VM from before #56 has no such drop-in: build it again with husk/build-base.sh`,
+    },
+  });
+  // A property that systemctl does not print is missing.
+  const missing = buildDriver({
+    runnerUnit: () => runnerShow("vm").replace(/^PrivateDevices=.*\n/m, ""),
+  });
+  const second = await setup({ driver: missing });
+  expect(await second.cp.sendJob("chocolate", build(COMMIT_A), "b2")).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message:
+        'the base VM\'s agent-runner.service: PrivateDevices is missing, not "yes"',
+    },
+  });
+});
+
+test("register says what the host's husks are, vm by default (#56 D7)", async () => {
+  for (const kind of [undefined, "vm", "container"] as const) {
+    const { wire } = await setup({ instanceKind: kind });
+    const register = wire.state.framesFromHost
+      .filter((f): f is string => typeof f === "string")
+      .map((f) => JSON.parse(f))
+      .find((m) => m.type === "register");
+    expect(register?.instanceKind).toBe(kind ?? "vm");
+  }
 });
 
 test("a base VM whose husk file differs fails the build before the clone and setup, and names the file", async () => {

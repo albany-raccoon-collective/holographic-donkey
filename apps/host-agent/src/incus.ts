@@ -3,6 +3,7 @@ import {
   HUSK_REPO_PATH,
   type HuskSize,
   type HuskState,
+  type InstanceKind,
 } from "@holographic-donkey/protocol";
 import {
   type ExecOptions,
@@ -103,6 +104,11 @@ export function checkInstanceName(name: string, what: string): string {
 export interface IncusDriverOptions {
   /** The Incus project the husks live in. Every API call names it. */
   project: string;
+  /**
+   * What the host's husks are (#56 D1): VMs, or unprivileged system
+   * containers. Default `vm`.
+   */
+  kind?: InstanceKind;
   /** The `incus` binary. Default `incus`. Tests point it at a stub. */
   incus?: string;
   /** The stopped base VM that template builds copy. Default `husk-base`. */
@@ -113,6 +119,8 @@ export interface IncusDriverOptions {
   dnsTimeoutMs?: number;
   /** The pause between two DNS checks. Default 1 s. Tests shorten it. */
   dnsIntervalMs?: number;
+  /** How long a start waits for the guest's agent, and in a container for systemd. Default 120 s. Tests shorten it. */
+  bootTimeoutMs?: number;
   /**
    * The disk in GiB that `capacity()` keeps out of the free disk, so a
    * template build or a `husk-base` rebuild has room (#768). Default
@@ -124,8 +132,23 @@ export interface IncusDriverOptions {
 type Instance = {
   name: string;
   status: string;
+  /** `virtual-machine` or `container`. */
+  type?: string;
   config: Record<string, string>;
 };
+
+/** Incus's instance type for each kind of husk. */
+const INCUS_TYPE: Record<InstanceKind, string> = {
+  vm: "virtual-machine",
+  container: "container",
+};
+
+/** What `checkHost` reads: a project config and a storage pool. */
+type ProjectInfo = { config?: Record<string, string> };
+type PoolInfo = { driver?: string };
+
+/** The states of `systemctl is-system-running` that end a container's boot wait (#56 D4). */
+const SYSTEMD_STATES = new Set(["running", "degraded"]);
 
 /**
  * Counts the copies of each template that run now. A delete waits until no
@@ -261,6 +284,8 @@ async function collect(
 export class IncusDriver implements HuskDriver, TemplateDriver {
   private readonly incus: string;
   private readonly base: string;
+  /** The kind of every husk, template, and build on this host. */
+  readonly kind: InstanceKind;
   private readonly copies = new TemplateCopies();
   private readonly log: (message: string) => void;
 
@@ -268,6 +293,54 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     this.incus = options.incus ?? "incus";
     this.log = options.log ?? ((message) => console.error(message));
     this.base = checkInstanceName(options.base ?? DEFAULT_BASE, "the base VM");
+    this.kind = options.kind ?? "vm";
+  }
+
+  /**
+   * Checks at start that Incus is safe for this host's kind (#56 D4, D5).
+   * For `container`, the project must be restricted, must not allow
+   * privileged containers or nesting, and the pool of the default profile's
+   * root disk must not use `dir`, which does not limit a container's disk.
+   * Throws an error that says what to change. For `vm` it checks nothing.
+   */
+  async checkHost(): Promise<void> {
+    if (this.kind !== "container") return;
+    const project = this.options.project;
+    const { config = {} } = (await this.query(
+      `/1.0/projects/${encodeURIComponent(project)}`,
+    )) as ProjectInfo;
+    const problems: string[] = [];
+    if (config.restricted !== "true") {
+      problems.push(
+        `the Incus project ${project} is not restricted: set restricted=true`,
+      );
+    }
+    // Incus's values: unprivileged (the default), isolated, or allow.
+    if (config["restricted.containers.privilege"] === "allow") {
+      problems.push(
+        `the Incus project ${project} allows privileged containers: unset restricted.containers.privilege, or set it to unprivileged or isolated`,
+      );
+    }
+    // Incus's values: block (the default) or allow.
+    if (config["restricted.containers.nesting"] === "allow") {
+      problems.push(
+        `the Incus project ${project} allows container nesting: unset restricted.containers.nesting, or set it to block`,
+      );
+    }
+    const pool = await this.rootPool();
+    const { driver } = (await this.query(
+      `/1.0/storage-pools/${encodeURIComponent(pool)}`,
+    )) as PoolInfo;
+    if (driver === "dir") {
+      problems.push(
+        `the storage pool ${pool} of the default profile's root disk uses the dir driver, which does not limit a container's disk: put the root disk on a btrfs or zfs pool, such as one from \`incus storage create hd btrfs size=<n>GiB\``,
+      );
+    }
+    if (problems.length > 0) {
+      throw new Error(
+        `The host agent does not run container husks here: ${problems.join("; ")}.`,
+      );
+    }
   }
 
   async list(): Promise<{ huskId: string; state: HuskState }[]> {
@@ -353,7 +426,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
           throw new JobFailure(
             "no-template",
             stale
-              ? `template ${template} was made from another base VM than ${this.base}, or its save did not end, so it was deleted`
+              ? `template ${template} was made from another base VM than ${this.base}, is not a ${this.kind}, or its save did not end, so it was deleted`
               : `no template ${template} on this host`,
           );
         }
@@ -383,7 +456,14 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     await this.waitForDns(name);
   }
 
+  /**
+   * Drops a VM guest's page cache before a pause (#156). A container has no
+   * guest kernel: its processes use the host's memory, and an unprivileged
+   * container cannot write `/proc/sys/vm`. So for a container this does
+   * nothing.
+   */
   async reclaim(huskId: string): Promise<void> {
+    if (this.kind === "container") return;
     const { config } = await this.existing(huskId);
     const { exitCode, stderr } = await this.exec(
       huskId,
@@ -515,6 +595,9 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     if (!instance) return "missing";
     // A save that stopped part way leaves the build ID on the VM.
     if (instance.config[BUILD_ID_KEY]) return "stale";
+    // A template of the other kind, such as from before a change of the
+    // host's kind (#56 D9). Then the control plane builds a new one.
+    if (!this.isKind(instance)) return "stale";
     const made = instance.config[BASE_UUID_KEY];
     if (!made) return "current";
     // While the base VM is rebuilt it can be missing; then keep the template.
@@ -535,6 +618,11 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     const uuid = base?.config["volatile.uuid"];
     if (!uuid) {
       throw new Error(`no base VM ${this.base} with a volatile.uuid`);
+    }
+    if (base && !this.isKind(base)) {
+      throw new Error(
+        `the base VM ${this.base} is a ${base.type}, but this host runs ${INCUS_TYPE[this.kind]} husks: build it again with husk/build-base.sh --kind ${this.kind}`,
+      );
     }
     const name = vmName(buildId);
     await this.copy(this.base, name, size, `${BUILD_ID_KEY}=${buildId}`);
@@ -618,18 +706,33 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     });
   }
 
-  /** Copies a stopped VM with the given size and one extra config key. */
+  /**
+   * True if the instance is of this host's kind. An instance without a type,
+   * as from an older stub, counts as one.
+   */
+  private isKind(instance: Instance): boolean {
+    return !instance.type || instance.type === INCUS_TYPE[this.kind];
+  }
+
+  /**
+   * Copies a stopped VM with the given size and one extra config key. A
+   * container gets its own UID range (#56 D4), so a process that gets out of
+   * one container as a mapped UID does not own the files of other husks.
+   */
   private async copy(
     source: string,
     name: string,
     size: HuskSize,
     key: string,
   ): Promise<void> {
+    const isolated =
+      this.kind === "container" ? ["-c", "security.idmap.isolated=true"] : [];
     await this.run([
       "copy",
       "--instance-only",
       "-c",
       key,
+      ...isolated,
       "-c",
       `limits.cpu=${size.cpus}`,
       "-c",
@@ -697,20 +800,54 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     await this.run(["stop", "--force", "--", name]);
   }
 
-  /** `incus start` returns before the guest runs commands; wait for its agent. */
+  /**
+   * `incus start` returns before the guest runs commands; wait for its agent.
+   * A container runs `incus exec` about 0.25 s after the start, before
+   * systemd and the network are up (#56 D4). So for a container, also wait
+   * until `systemctl is-system-running --wait` prints `running` or
+   * `degraded`, inside the same time limit.
+   */
   private async waitForAgent(name: string): Promise<void> {
-    const deadline = Date.now() + BOOT_TIMEOUT_MS;
+    const timeoutMs = this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
     const argv = [
       this.incus,
       ...this.execArgs(name, ["true"], { user: "root" }),
     ];
+    let answered = false;
     while (Date.now() < deadline) {
-      if ((await collect(argv)).exitCode === 0) return;
+      if ((await collect(argv)).exitCode === 0) {
+        answered = true;
+        break;
+      }
+      await Bun.sleep(200);
+    }
+    if (!answered) {
+      throw new JobFailure(
+        "timeout",
+        `VM ${name} did not answer incus exec within ${timeoutMs} ms`,
+      );
+    }
+    if (this.kind !== "container") return;
+    const wait = [
+      this.incus,
+      ...this.execArgs(name, ["systemctl", "is-system-running", "--wait"], {
+        user: "root",
+      }),
+    ];
+    let state = "";
+    while (Date.now() < deadline) {
+      // It exits 1 for degraded, so read what it prints.
+      const output = await collect(wait, {
+        timeoutMs: Math.max(1, deadline - Date.now()),
+      });
+      state = output.stdout.trim();
+      if (SYSTEMD_STATES.has(state)) return;
       await Bun.sleep(200);
     }
     throw new JobFailure(
       "timeout",
-      `VM ${name} did not answer incus exec within ${BOOT_TIMEOUT_MS} ms`,
+      `container ${name} did not reach the systemd state running or degraded within ${timeoutMs} ms${state ? ` (last state: ${state})` : ""}`,
     );
   }
 
@@ -744,8 +881,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     );
   }
 
-  /** The size and use of the pool that the default profile's root disk is on. */
-  private async poolSpace(): Promise<{ total: number; used: number }> {
+  /** The pool that the default profile's root disk is on. */
+  private async rootPool(): Promise<string> {
     const profile = (await this.query("/1.0/profiles/default")) as {
       devices: Record<string, { type?: string; path?: string; pool?: string }>;
     };
@@ -753,8 +890,14 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       (device) => device.type === "disk" && device.path === "/",
     );
     if (!root?.pool) throw new Error("the default profile has no root disk");
+    return root.pool;
+  }
+
+  /** The size and use of the pool that the default profile's root disk is on. */
+  private async poolSpace(): Promise<{ total: number; used: number }> {
+    const pool = await this.rootPool();
     const resources = (await this.query(
-      `/1.0/storage-pools/${encodeURIComponent(root.pool)}/resources`,
+      `/1.0/storage-pools/${encodeURIComponent(pool)}/resources`,
     )) as { space: { total: number; used: number } };
     return resources.space;
   }

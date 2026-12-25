@@ -4,8 +4,10 @@ The real Incus tests of the host agent are opt-in.
 [README.md](README.md#tests) says how to run them.
 Each section below describes one test, in the order they run.
 The tests are in two groups that share no state (#433).
-Group a is Spawn, Workspace of an older base VM, Nested Incus, Memory reclaim, Terminal, Turn survival, and Turn window.
-Group b is Template build, Stop and restore, Setup secrets, Services, and Running count.
+Group a is Spawn, Workspace of an older base VM, Nested Incus, Memory reclaim, Terminal, Turn survival, Turn window, and Runner unit check in a build.
+Group b is Template build, Stop and restore, Setup secrets, Services, Running count, and Runner hardening.
+`HD_INCUS_KIND` (`vm` or `container`, default `vm`) is the kind of the base and of every husk (#56).
+Nested Incus and Memory reclaim run only with `vm`: a container host forbids nesting, and a container has no guest page cache to reclaim.
 With two projects, the groups run at the same time, one in each project.
 After each test, an `afterEach` hook deletes the husks and templates that the test made, also when it failed (#462).
 So each test starts with only the base VM, and no test uses a husk or template of an earlier test.
@@ -102,3 +104,16 @@ It makes two husks without spawn jobs, pauses one, and starts the host agent wit
 Its driver also lists a third husk with no VM as running, so two husks count as awake.
 Then a wake of the paused husk and a spawn fail with `no-capacity`, the paused VM stays `Frozen`, and the spawn makes no VM.
 After a pause job of a running husk, the wake of the paused husk succeeds.
+
+## Runner hardening
+
+For #56 D3, it spawns a husk and checks that `agent-runner.service` has `NoNewPrivileges`, `ProtectKernelTunables`, and `ProtectControlGroups` set to `yes`, that the last entry of `DropInPaths` is the hardening drop-in, and that the runner has `NoNewPrivs: 1`.
+In a container, it also checks that the LXC drop-in `zzz-lxc-service.conf` is in `DropInPaths`, so the test shows that the hardening drop-in wins over it.
+Then it adds a probe drop-in with an `ExecStartPre` that becomes uid 0 through the unit's `CAP_SETUID` with `setpriv`, and restarts the unit.
+The probe checks that it is uid 0 with `NoNewPrivs: 1`, and that it cannot `mknod` a block device, find a block device in `/dev`, write `/proc/sys/vm/swappiness`, open `/sys/power/state` for writing, make a cgroup in `system.slice`, or write `/etc`.
+In a container, it spawns a second husk and checks that both have `security.idmap.isolated=true` and that their `volatile.idmap.current` differ.
+
+## Runner unit check in a build
+
+For #56 D3, it runs two builds whose `.agents/setup` deletes the hardening drop-in, or adds a drop-in with `NoNewPrivileges=no`.
+It checks that each build fails with a reason that names the property, and that the build instance is gone.

@@ -3,11 +3,18 @@
 # tmux, and Claude Code 2.1.337, then stops it. A stopped VM is a template: the host agent copies it
 # for each new husk, and `build-template` copies it to build a setup snapshot.
 #
+# With --kind container (or HD_INSTANCE_KIND=container), it builds an
+# unprivileged system container in place of a VM (#56). The host agent of a
+# container host copies it the same way. The default kind is vm.
+#
 # It also installs the agent track's files from this checkout: the agent
 # runner (compiled from packages/agent-runner/src/main.ts with Bun) as
 # /usr/local/bin/hd-agent-runner, husk/api-key-helper.sh as
 # /usr/local/bin/hd-api-key-helper, and husk/agent-runner.socket and
-# husk/agent-runner.service, both enabled. systemd makes the runner's socket
+# husk/agent-runner.service, both enabled. husk/agent-runner-hardening.conf
+# goes in /etc/systemd/system/agent-runner.service.d/ in both kinds, so the
+# LXC generator of a container image cannot turn off the runner's
+# NoNewPrivileges, ProtectKernelTunables, and ProtectControlGroups (#56 D3). systemd makes the runner's socket
 # as hd-runner with mode 0600 and passes it to the runner.
 #
 # husk/hd-terminal.service and husk/tmux.conf give each husk its shared
@@ -16,8 +23,8 @@
 # husk/husk-env.sh goes in /etc/profile.d, and the top of /etc/bash.bashrc
 # sources it, so login and interactive shells of husk load /home/husk/.env.
 #
-# Usage: HD_MODEL_PROXY_URL=<url> [HD_PORTAL_HOST_SUFFIX=<suffix>] husk/build-base.sh [name]
-# (default name: husk-base)
+# Usage: HD_MODEL_PROXY_URL=<url> [HD_PORTAL_HOST_SUFFIX=<suffix>] husk/build-base.sh [--kind vm|container] [name]
+# (default name: husk-base; default kind: HD_INSTANCE_KIND, else vm)
 # HD_MODEL_PROXY_URL is the model proxy on the control plane's HUSK_LISTEN
 # port, not the web origin. It goes in /etc/holographic-donkey/agent-runner.env.
 #
@@ -34,6 +41,19 @@
 # Set INCUS_PROJECT to use a project other than the remote's current one.
 set -euo pipefail
 
+kind=${HD_INSTANCE_KIND:-vm}
+if [ "${1:-}" = --kind ]; then
+  kind=${2:-}
+  shift 2 || shift $#
+fi
+case $kind in
+  vm) instance_type=(--vm) ;;
+  container) instance_type=() ;;
+  *)
+    echo "The kind must be vm or container, not '$kind'." >&2
+    exit 2
+    ;;
+esac
 name=${1:-husk-base}
 image=${IMAGE:-images:ubuntu/26.04}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -49,7 +69,7 @@ if ! [[ $portal_suffix =~ ^\.[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || [[ $portal_su
   echo "HD_PORTAL_HOST_SUFFIX must be a DNS suffix that starts with a dot, such as .local" >&2
   exit 2
 fi
-for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.socket husk/agent-runner.service husk/hd-terminal.service husk/tmux.conf; do
+for file in packages/agent-runner/src/main.ts husk/api-key-helper.sh husk/agent-runner.socket husk/agent-runner.service husk/agent-runner-hardening.conf husk/hd-terminal.service husk/tmux.conf; do
   if [ ! -f "$root/$file" ]; then
     echo "$root/$file is missing; the agent track (#26) adds it." >&2
     exit 2
@@ -69,7 +89,7 @@ printf '__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=%s\n' "$portal_suffix" > "$build/
   printf 'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1500/bus\n'
 } > "$build/agent-runner.env"
 
-incus "${project[@]}" launch "$image" "$name" --vm \
+incus "${project[@]}" launch "$image" "$name" "${instance_type[@]}" \
   -c limits.cpu=2 -c limits.memory=2GiB -d root,size=10GiB
 
 # `incus start` returns before the guest can run commands; wait for its agent.
@@ -77,6 +97,11 @@ for _ in $(seq 1200); do
   incus "${project[@]}" exec "$name" -- true 2>/dev/null && break
   sleep 0.1
 done
+# A container runs commands before systemd and its network are up (#56 D4).
+# is-system-running exits 1 for degraded, which is good enough here.
+if [ "$kind" = container ]; then
+  incus "${project[@]}" exec "$name" -- timeout 120 systemctl is-system-running --wait >/dev/null 2>&1 || true
+fi
 for _ in $(seq 120); do
   incus "${project[@]}" exec "$name" -- getent hosts deb.nodesource.com >/dev/null 2>&1 && break
   sleep 1
@@ -136,6 +161,7 @@ push "$build/hd-agent-runner" /usr/local/bin/hd-agent-runner 0755
 push "$root/husk/api-key-helper.sh" /usr/local/bin/hd-api-key-helper 0755
 push "$root/husk/agent-runner.socket" /etc/systemd/system/agent-runner.socket 0644
 push "$root/husk/agent-runner.service" /etc/systemd/system/agent-runner.service 0644
+push "$root/husk/agent-runner-hardening.conf" /etc/systemd/system/agent-runner.service.d/zzzz-holographic-donkey.conf 0644
 push "$root/husk/hd-terminal.service" /etc/systemd/system/hd-terminal.service 0644
 push "$root/husk/tmux.conf" /etc/holographic-donkey/tmux.conf 0644
 push "$build/agent-runner.env" /etc/holographic-donkey/agent-runner.env 0644

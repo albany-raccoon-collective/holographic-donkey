@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import type { InstanceKind } from "@holographic-donkey/protocol";
 import { HostAgent } from "./agent.ts";
 import {
   HOSTS_CONNECT_PATH,
@@ -21,11 +22,16 @@ export const HOST_AGENT_VERSION = "0.1.0";
 const USAGE = `Usage:
   host-agent run --url wss://<control plane>:<HUSK_LISTEN port>${HOSTS_CONNECT_PATH} --host-id <id>
                  --host-token-file <file> [--project <incus project>] [--state-dir <dir>]
-                 [--base <base VM>]
+                 [--base <base VM>] [--instance-kind vm|container]
 
 The host token file holds the token that hd host add printed, with mode 600.
 --base is the stopped base VM that build-template jobs copy (default husk-base).
+--instance-kind is what the husks are: vm (the default) or container, which are
+unprivileged Incus system containers that share the host's kernel. For container,
+the host agent does not start unless the project is restricted, allows no
+privileged containers and no nesting, and the root disk pool does not use dir.
 Environment: HD_CONTROL_PLANE_URL, HD_HOST_ID, HD_HOST_TOKEN_FILE, HD_INCUS_PROJECT, HD_STATE_DIR, HD_BASE_VM,
+HD_INSTANCE_KIND (vm or container, default vm),
 HD_BACKUP_LIMIT_MIB (the size limit of a stop's backup, 1 to 1024, default 100),
 HD_RUNNING_HUSKS (the planned number of husks that run at the same time, 1 to 999999, default no limit),
 HD_BUILD_RESERVE_GIB (the disk that the capacity report keeps free for one template build, 0 to 1024 GiB, default ${DEFAULT_BUILD_RESERVE_GIB}).`;
@@ -75,14 +81,27 @@ export function buildReserveGiB(value: string | undefined): number {
   return gib;
 }
 
+/** Reads --instance-kind or HD_INSTANCE_KIND (#56 D1). No value means `vm`. */
+export function instanceKind(value: string | undefined): InstanceKind {
+  if (value === undefined || value === "") return "vm";
+  if (value !== "vm" && value !== "container") {
+    throw new Error(
+      `The instance kind must be vm or container, not '${value}'.`,
+    );
+  }
+  return value;
+}
+
 /** The options of the Incus driver from the command line and the environment. */
 export function incusDriverOptions(
   project: string,
   base: string | undefined,
   env: Record<string, string | undefined>,
+  kind?: string,
 ): IncusDriverOptions {
   return {
     project,
+    kind: instanceKind(kind ?? env.HD_INSTANCE_KIND),
     base: base ?? env.HD_BASE_VM,
     buildReserveGiB: buildReserveGiB(env.HD_BUILD_RESERVE_GIB),
   };
@@ -104,13 +123,19 @@ async function main(argv: string[]): Promise<void> {
       project: { type: "string" },
       "state-dir": { type: "string" },
       base: { type: "string" },
+      "instance-kind": { type: "string" },
     },
   });
   const env = process.env;
   const project = values.project ?? env.HD_INCUS_PROJECT ?? "default";
   let options: IncusDriverOptions;
   try {
-    options = incusDriverOptions(project, values.base, env);
+    options = incusDriverOptions(
+      project,
+      values.base,
+      env,
+      values["instance-kind"],
+    );
   } catch (error) {
     fail((error as Error).message);
   }
@@ -132,6 +157,9 @@ async function main(argv: string[]): Promise<void> {
       } catch (error) {
         fail((error as Error).message);
       }
+      // Before the first connection: a container host that is not safe
+      // never registers (#56 D4, D5).
+      await driver.checkHost();
       const token = readHostToken(tokenFile);
       const stateDir =
         values["state-dir"] ?? env.HD_STATE_DIR ?? DEFAULT_STATE_DIR;
@@ -139,6 +167,7 @@ async function main(argv: string[]): Promise<void> {
         hostId,
         hostAgentVersion: HOST_AGENT_VERSION,
         driver,
+        instanceKind: driver.kind,
         store: new JobStore(join(stateDir, "jobs.json")),
         backupDir: stateBackupDir(stateDir),
         backupLimitBytes: backupLimit,

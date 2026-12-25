@@ -20,6 +20,25 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 `run` refuses a URL that is not `wss://`, and never logs the token.
 `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice.
 
+## Container husks
+
+`--instance-kind vm|container` or `HD_INSTANCE_KIND` sets what the host's husks are (#56 D1).
+The default is `vm`.
+`container` runs husks as unprivileged Incus system containers, which share the host's kernel; #56 has the risk that a container host takes on.
+`run` sends the kind in `register` (`instanceKind`, #56 D7), and does not start if the value is not `vm` or `container`.
+
+- Before it connects, a `container` host checks Incus (#56 D4, D5), and `run` exits with code 1 and says what to change if one check fails:
+  the project must have `restricted=true`, must not have `restricted.containers.privilege=allow` or `restricted.containers.nesting=allow`, and the pool of the default profile's root disk must not use the `dir` driver, which does not limit a container's disk.
+- Each copy of a container, for a husk or a build, gets `security.idmap.isolated=true`, so each husk has its own UID range (#56 D4).
+- A container runs `incus exec` about 0.25 s after `incus start`, before systemd and its network are up.
+  So `spawn`, `wake`, and a build start of a container also wait until `systemctl is-system-running --wait` prints `running` or `degraded`, inside the same 120 s limit as the wait for the agent, and then wait for DNS.
+- `pause` is a freeze, as for a VM (#56 D2).
+  The reclaim of the page cache before a pause (#156) does nothing for a container, which has no guest kernel.
+- `stop`, the quota shrink, `exec`, and the channels work as for a VM.
+- A template whose Incus type is not the host's kind is `stale` (#56 D9): a spawn from it fails with `no-template` and deletes it, and the control plane builds a new one.
+- A build fails before the copy if the base VM is not the host's kind, and the error says to build it again with `husk/build-base.sh --kind <kind>`.
+- Build a container base with `husk/build-base.sh --kind container`.
+
 ## Disk capacity
 
 - The capacity report keeps a build reserve out of `diskGiB.free`, never below 0 (#768).
@@ -176,7 +195,11 @@ There is no separate command.
 - Setup can print a value.
   The host agent replaces each value, and each line of a value with more than one line, with `[secret NAME]` in setup's output before the output goes to the log or to an error.
   A value that setup changed, such as in base64, is not found (#91).
-- Before and after setup, it compares `agent-runner.service`, `agent-runner.socket`, `hd-api-key-helper`, `hd-terminal.service`, `tmux.conf`, and the scripts in `/opt/holographic-donkey` with the host agent's copies of the files in `husk/`.
+- Before and after setup, it runs `systemctl daemon-reload` and compares these properties of `agent-runner.service` from `systemctl show` (#56 D3): `NoNewPrivileges`, `ProtectKernelTunables`, `ProtectControlGroups`, `PrivateDevices` (all `yes`), `ProtectSystem=strict`, `ProtectHome=read-only`, and `CapabilityBoundingSet` and `AmbientCapabilities` (`cap_setgid cap_setuid cap_setpcap`).
+  `DropInPaths` must end with the hardening drop-in `/etc/systemd/system/agent-runner.service.d/zzzz-holographic-donkey.conf`, and after setup it must be the same list as before setup.
+  If one differs, the build fails, and the reason names the property.
+  This check runs first, so a setup that deletes the drop-in or adds one that turns a setting off fails with the property's name.
+- Before and after setup, it compares `agent-runner.service`, the hardening drop-in, `agent-runner.socket`, `hd-api-key-helper`, `hd-terminal.service`, `tmux.conf`, and the scripts in `/opt/holographic-donkey` with the host agent's copies of the files in `husk/`.
   If one differs, the build fails, and the reason names the file.
 - After setup, it records the `PATH` for Claude Code (#226).
   Setup often adds a tool's folder to `PATH` only in `~/.bashrc`, which Claude Code's non-interactive shells do not read.
@@ -337,6 +360,8 @@ This runs every test in one project, one after another.
 To run the two test groups at the same time, set `HD_INCUS_PROJECT_B` to a second project that has its own copy of the base VM.
 Then group a runs in `HD_INCUS_PROJECT` and group b in `HD_INCUS_PROJECT_B`, and each output line starts with its group and project.
 Set `HD_INCUS_GROUP=a` or `b` to run one group alone.
+Set `HD_INCUS_KIND=container` to run every test with container husks (#56); the base must then be a container from `husk/build-base.sh --kind container`.
+The memory reclaim and nested Incus tests run only with `vm`.
 
 [`TESTS.md`](TESTS.md) describes each Incus test, in the order they run.
 

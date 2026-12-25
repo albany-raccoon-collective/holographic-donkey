@@ -38,8 +38,13 @@ import {
   TEMPLATE_PROJECT_KEY,
   vmName,
 } from "./incus.ts";
+import { instanceKind } from "./index.ts";
 import { backupFile, RESUME_LOG } from "./lifecycle.ts";
-import { WRITE_AGENT_PATH_SCRIPT } from "./template.ts";
+import {
+  buildProjectTemplate,
+  RUNNER_HARDENING_PATH,
+  WRITE_AGENT_PATH_SCRIPT,
+} from "./template.ts";
 
 // Runs the host agent against a real Incus host, with FakeControlPlane in
 // place of the control plane. Opt in with `bun run test:incus` in
@@ -49,6 +54,9 @@ import { WRITE_AGENT_PATH_SCRIPT } from "./template.ts";
 //   HD_TEST_GITHUB_TOKEN   a GitHub token that can read REPO, which plays the
 //                          control plane's short-lived token
 //   HD_INCUS_GROUP         optional: a or b runs only that group of tests (#433)
+//   HD_INCUS_KIND          vm (default) or container: the kind of HD_INCUS_TEMPLATE
+//                          and of every husk the tests make (#56). Build a
+//                          container base with husk/build-base.sh --kind container.
 // Each test deletes its husks and templates at its end, also when it fails.
 //
 // The tests are in two groups with about the same time. The groups share no
@@ -64,6 +72,13 @@ if (enabled && !["", "a", "b"].includes(group)) {
 const inGroup = (name: "a" | "b") =>
   enabled && (group === "" || group === name);
 const project = process.env.HD_INCUS_PROJECT ?? "orb-vms";
+const kind = instanceKind(process.env.HD_INCUS_KIND);
+/**
+ * Tests that only a VM host can run: the reclaim of a guest's page cache
+ * (#156), which a container does not have, and nested Incus (#417), which
+ * needs container nesting, which a container host forbids (#56 D4).
+ */
+const vmOnly = kind === "vm";
 const template = process.env.HD_INCUS_TEMPLATE ?? "husk-base";
 const githubToken = process.env.HD_TEST_GITHUB_TOKEN ?? "";
 const REPO = "ceceradio/holographic-donkey";
@@ -84,6 +99,8 @@ const limitIds = ["a", "b", "c", "d"].map((n) => `${huskId}-limit-${n}`);
 const nestedId = `${huskId}-nested`;
 // The /workspace test (#653) makes a husk with no spawn job.
 const workspaceId = `${huskId}-workspace`;
+// The runner hardening test (#56 D3) spawns two husks.
+const hardeningIds = [`${huskId}-hard-a`, `${huskId}-hard-b`];
 const testHusks = new Set([
   huskId,
   stopId,
@@ -95,9 +112,10 @@ const testHusks = new Set([
   ...limitIds,
   nestedId,
   workspaceId,
+  ...hardeningIds,
 ]);
 
-const driver = new IncusDriver({ project, base: template });
+const driver = new IncusDriver({ project, base: template, kind });
 const backupDir = mkdtempSync(join(tmpdir(), "hd-backups-"));
 /** Templates and husks the tests made, deleted after each test. */
 const made = { templates: new Set<string>(), husks: new Set<string>() };
@@ -1365,7 +1383,7 @@ sleep 5
         return super.exec(id, command, options);
       }
     }
-    const setupDriver = new SetupDriver({ project, base: template });
+    const setupDriver = new SetupDriver({ project, base: template, kind });
     const log: string[] = [];
     const agent = new HostAgent({
       hostId: "incus-test",
@@ -1515,7 +1533,7 @@ sleep 5
   1_200_000,
 );
 
-test.if(inGroup("a"))(
+test.if(inGroup("a") && vmOnly)(
   "a build with nested Incus on gives the husk Incus, and husk boots a test VM inside it as Claude Code would (#417)",
   async () => {
     if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
@@ -1546,7 +1564,7 @@ test.if(inGroup("a"))(
         return super.exec(id, command, options);
       }
     }
-    const nestedDriver = new NestedDriver({ project, base: template });
+    const nestedDriver = new NestedDriver({ project, base: template, kind });
     const log: string[] = [];
     const agent = new HostAgent({
       hostId: "incus-test",
@@ -1694,7 +1712,7 @@ async function vmMemoryMiB(id: string): Promise<number> {
   return Math.round(state.memory.usage / 1024 / 1024);
 }
 
-test.if(inGroup("a"))(
+test.if(inGroup("a") && vmOnly)(
   "a real 4 GiB husk gives its file cache back to the host before a pause, and the first typecheck after the wake is measured",
   async () => {
     const root = async (script: string) => {
@@ -1852,7 +1870,7 @@ test.if(inGroup("b"))(
         return super.exec(husk, command, options);
       }
     }
-    const svcDriver = new ServicesDriver({ project, base: template });
+    const svcDriver = new ServicesDriver({ project, base: template, kind });
     const log: string[] = [];
     const agent = new HostAgent({
       hostId: "incus-test",
@@ -2797,7 +2815,7 @@ test.if(inGroup("b"))(
     const agent = new HostAgent({
       hostId: "incus-test",
       hostAgentVersion: "test",
-      driver: new ListedDriver({ project, base: template }),
+      driver: new ListedDriver({ project, base: template, kind }),
       runningHusks: 1,
       log: (message) => log.push(message),
     });
@@ -2858,6 +2876,212 @@ test.if(inGroup("b"))(
       agent.stop();
       for (const id of limitIds) await driver.remove(id).catch(() => {});
       if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  600_000,
+);
+
+// Runs as uid 0 in the real runner unit, through the unit's CAP_SETUID, as
+// the #56 investigation did. Each line is "<what> blocked" or "<what> allowed".
+const PROBE_SCRIPT = `try() { if sh -c "$2" >/dev/null 2>&1; then echo "$1 allowed"; else echo "$1 blocked"; fi; }
+{
+  echo "uid $(id -u)"
+  grep '^NoNewPrivs:' /proc/self/status
+  try mknod 'mknod /tmp/hd-probe-sda b 8 0'
+  try block-devices '[ -n "$(find /dev -type b 2>/dev/null)" ]'
+  try swappiness 'v=$(cat /proc/sys/vm/swappiness) && echo "$v" > /proc/sys/vm/swappiness'
+  try power-state ': >> /sys/power/state'
+  try system-slice 'mkdir /sys/fs/cgroup/system.slice/hd-probe && rmdir /sys/fs/cgroup/system.slice/hd-probe'
+  try etc ': > /etc/hd-probe'
+} > /tmp/hd-probe.out 2>&1
+rm -f /tmp/hd-probe-sda /etc/hd-probe
+exit 0`;
+const PROBE_DROP_IN =
+  "/run/systemd/system/agent-runner.service.d/zzzzz-hd-probe.conf";
+
+test.if(inGroup("b"))(
+  `in a real ${kind} husk, the runner unit keeps its hardening, the runner has NoNewPrivs 1, and uid 0 in the unit cannot write a device, a sysctl, sysfs, or system.slice (#56 D3)`,
+  async () => {
+    const size = {
+      cpus: 1,
+      memoryMiB: 1024,
+      diskGiB: Number(process.env.HD_INCUS_DISK_GIB ?? 10),
+    };
+    const [id, other] = hardeningIds as [string, string];
+    const root = async (script: string, stdin?: string) => {
+      const out = await driver.exec(id, ["bash", "-c", script], {
+        user: "root",
+        stdin,
+        timeoutMs: 60_000,
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    const runnerActive = async () => {
+      for (let i = 0; i < 100; i++) {
+        const state = await driver.exec(
+          id,
+          ["systemctl", "is-active", "agent-runner.service"],
+          { user: "root" },
+        );
+        if (state.stdout.trim() === "active") return;
+        await Bun.sleep(200);
+      }
+      throw new Error("agent-runner.service is not active");
+    };
+    await driver.spawn(id, template, size);
+    await runnerActive();
+
+    const show = await root(
+      "systemctl show agent-runner.service -p NoNewPrivileges,ProtectKernelTunables,ProtectControlGroups,DropInPaths",
+    );
+    const properties = Object.fromEntries(
+      show
+        .trim()
+        .split("\n")
+        .map((line) => [
+          line.slice(0, line.indexOf("=")),
+          line.slice(line.indexOf("=") + 1),
+        ]),
+    );
+    const dropIns = (properties.DropInPaths ?? "").split(" ");
+    expect(properties).toMatchObject({
+      NoNewPrivileges: "yes",
+      ProtectKernelTunables: "yes",
+      ProtectControlGroups: "yes",
+    });
+    expect(dropIns.at(-1)).toBe(RUNNER_HARDENING_PATH);
+    // In a container, the LXC drop-in is there and the hardening one wins.
+    if (kind === "container") {
+      expect(dropIns).toContain(
+        "/run/systemd/system/service.d/zzz-lxc-service.conf",
+      );
+    }
+    expect(
+      await root(
+        "grep '^NoNewPrivs:' /proc/$(systemctl show -p MainPID --value agent-runner.service)/status",
+      ),
+    ).toMatch(/^NoNewPrivs:\s+1\n$/);
+
+    // A probe drop-in after the hardening one, which adds only ExecStartPre.
+    await root(
+      `install -d /run/systemd/system/agent-runner.service.d && cat > /run/hd-probe.sh && chmod 0755 /run/hd-probe.sh && printf '[Service]\\nExecStartPre=/usr/bin/setpriv --reuid=0 --regid=0 --clear-groups /bin/sh /run/hd-probe.sh\\n' > ${PROBE_DROP_IN} && rm -f /tmp/hd-probe.out && systemctl daemon-reload && systemctl restart agent-runner.service`,
+      PROBE_SCRIPT,
+    );
+    await runnerActive();
+    const lines = (await root("cat /tmp/hd-probe.out")).trim().split("\n");
+    expect(lines[0]).toBe("uid 0");
+    expect(lines[1]).toMatch(/^NoNewPrivs:\s+1$/);
+    expect(lines.slice(2)).toEqual([
+      "mknod blocked",
+      "block-devices blocked",
+      "swappiness blocked",
+      "power-state blocked",
+      "system-slice blocked",
+      "etc blocked",
+    ]);
+    await root(
+      `rm -f ${PROBE_DROP_IN} /run/hd-probe.sh && systemctl daemon-reload && systemctl restart agent-runner.service`,
+    );
+
+    // Each container husk has its own UID range (#56 D4).
+    if (kind === "container") {
+      await driver.spawn(other, template, size);
+      const config = async (huskId: string, key: string) =>
+        (
+          await Bun.$`incus --project ${project} config get -- ${vmName(huskId)} ${key}`.text()
+        ).trim();
+      for (const huskId of hardeningIds) {
+        expect(await config(huskId, "security.idmap.isolated")).toBe("true");
+      }
+      const maps = await Promise.all(
+        hardeningIds.map((huskId) => config(huskId, "volatile.idmap.current")),
+      );
+      expect(maps[0]).not.toBe("");
+      expect(maps[0]).not.toBe(maps[1]);
+    }
+    for (const huskId of hardeningIds) await driver.remove(huskId);
+  },
+  300_000,
+);
+
+test.if(inGroup("a"))(
+  `in a real ${kind} build, a setup that deletes the runner's hardening drop-in, or adds a drop-in with NoNewPrivileges=no, fails the build and names the property (#56 D3)`,
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    const dir = "/etc/systemd/system/agent-runner.service.d";
+    const cases: [string, string][] = [
+      [
+        `rm -f ${RUNNER_HARDENING_PATH}`,
+        kind === "container"
+          ? '.agents/setup changed agent-runner.service: NoNewPrivileges is "no", not "yes"'
+          : `.agents/setup changed agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}`,
+      ],
+      [
+        `printf '[Service]\\nNoNewPrivileges=no\\n' > ${dir}/zzzzz-setup.conf`,
+        '.agents/setup changed agent-runner.service: NoNewPrivileges is "no", not "yes"',
+      ],
+    ];
+    const heads = Bun.spawnSync([
+      "git",
+      "ls-remote",
+      `https://github.com/${REPO}.git`,
+      "refs/heads/main",
+    ]);
+    const head = heads.stdout.toString().split("\t")[0] ?? "";
+    expect(head).toMatch(/^[0-9a-f]{40}$/);
+    for (const [i, [change, message]] of cases.entries()) {
+      const setupScript = `#!/usr/bin/env bash\nset -eu\n${change}\n`;
+      class SetupDriver extends IncusDriver {
+        override async exec(
+          id: string,
+          command: string[],
+          options: Parameters<IncusDriver["exec"]>[2],
+        ) {
+          if (command[2]?.includes("exec ./.agents/setup")) {
+            const write = await super.exec(
+              id,
+              [
+                "bash",
+                "-c",
+                "mkdir -p .agents && cat > .agents/setup && chmod 755 .agents/setup",
+              ],
+              { user: "root", cwd: "/workspace/repo", stdin: setupScript },
+            );
+            if (write.exitCode !== 0) throw new Error(write.stderr);
+          }
+          return super.exec(id, command, options);
+        }
+      }
+      const setupDriver = new SetupDriver({ project, base: template, kind });
+      const jobId = `hardening-${Date.now()}-${i}`;
+      const error = await buildProjectTemplate(setupDriver, {
+        jobId,
+        job: {
+          kind: "build-template",
+          project: {
+            id: `hardening-test-${Date.now()}`,
+            repo: REPO,
+            baseBranch: "main",
+            huskSize: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
+            githubIdentity: "creator",
+            nestedIncus: false,
+          },
+          baseCommit: head,
+          secretsVersion: 0,
+        },
+        cloneToken: async () => githubToken,
+        secrets: async () => [],
+        log: () => {},
+      }).then(
+        () => undefined,
+        (e: Error) => e.message,
+      );
+      expect([change, error]).toEqual([change, message]);
+      // The failed build deleted its instance.
+      expect(
+        (await driver.list()).some((h) => h.huskId === `build-${jobId}`),
+      ).toBe(false);
     }
   },
   600_000,

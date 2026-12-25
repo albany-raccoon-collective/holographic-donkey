@@ -9,7 +9,7 @@ HD is single-tenant: one team of people who trust each other runs it on their ow
 - All HD users are trusted. Sharing between users, such as `public-read-write` threads and project members, is a feature, not a threat.
 - Do not report "another HD user could ..." as a finding, unless it crosses a hard line below.
 - These are not trusted, and are the real threats:
-  - Text from repos, issues, pull requests, comments, web pages, and tool output (prompt injection).
+  - Text from repos (other than the repo's `CLAUDE.md` and `AGENTS.md`), issues, pull requests, comments, web pages, and tool output (prompt injection).
   - Outside contributions, such as pull requests from forks.
   - Anything on the internet.
   - Code that runs in a husk. It must not reach the control plane's credentials, the Anthropic credentials of other users, or the host.

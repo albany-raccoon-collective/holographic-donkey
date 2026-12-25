@@ -14,8 +14,8 @@
 // environment, which the runner must remove. A turn that makes the model think
 // checks that a thinking block has text, from the hidden flag
 // --thinking-display (#562). It also checks what Claude Code loads in a husk
-// (#783): the repo's AGENTS.md, by itself when the repo has no CLAUDE.md, and
-// through the import in the managed CLAUDE.md (husk/managed-claude.md, here as
+// (#783): the repo's AGENTS.md, by itself when the repo has no CLAUDE.md (with
+// no import in the user CLAUDE.md), and through the import in the managed CLAUDE.md (husk/managed-claude.md, here as
 // the user CLAUDE.md) when it has one; a project MCP server's tool; and this repo's
 // skills through the .claude/skills symlink. Run this test before a bump of
 // the pinned version.
@@ -187,8 +187,9 @@ symlinkSync(
   join(repoRoot, ".claude", "skills"),
   join(workDir, ".claude", "skills"),
 );
-// The managed CLAUDE.md of the husk, as the user CLAUDE.md here, with its
-// import of /workspace/repo/AGENTS.md pointed at the test repo.
+// The managed CLAUDE.md of the husk, as the user CLAUDE.md here. With the
+// import, its line @/workspace/repo/AGENTS.md points at the test repo. Without
+// it, the line is gone, so a turn can prove the native load of AGENTS.md.
 const claudeConfigDir = join(dir, "claude-config");
 mkdirSync(claudeConfigDir);
 const managedImport = "@/workspace/repo/AGENTS.md";
@@ -200,10 +201,16 @@ if (!managedClaudeMd.includes(`\n${managedImport}\n`)) {
   console.error(`husk/managed-claude.md has no line ${managedImport}`);
   process.exit(1);
 }
-writeFileSync(
-  join(claudeConfigDir, "CLAUDE.md"),
-  managedClaudeMd.replace(managedImport, `@${join(workDir, "AGENTS.md")}`),
-);
+function writeUserClaudeMd(withImport: boolean): void {
+  writeFileSync(
+    join(claudeConfigDir, "CLAUDE.md"),
+    managedClaudeMd.replace(
+      `${managedImport}\n`,
+      withImport ? `@${join(workDir, "AGENTS.md")}\n` : "",
+    ),
+  );
+}
+writeUserClaudeMd(false);
 
 const env: Record<string, string | undefined> = {
   ...process.env,
@@ -288,9 +295,10 @@ async function runTurn(
   text: string,
   during?: (turnId: string) => Promise<void>,
   effort?: Effort,
-  fresh = false,
+  // True starts a new session: the turn gets no --resume.
+  newSession = false,
 ): Promise<Turn> {
-  if (fresh) sessionId = null;
+  if (newSession) sessionId = null;
   const token = generateTurnToken();
   store.addToken(token, {
     turnId,
@@ -549,14 +557,16 @@ try {
     "Without tools: reply with the marker line from this repo's instructions.",
     undefined,
     undefined,
-    true,
+    true, // newSession
   );
   check(
-    "with no CLAUDE.md, the turn knows the AGENTS.md marker with no tool call",
+    "with no CLAUDE.md and no import, the turn knows the AGENTS.md marker with no tool call",
     native.result?.result?.includes(agentsMarker) === true &&
       toolUses(native.turnId).length === 0,
     { result: native.result?.result, tools: toolUses(native.turnId) },
   );
+  // Now the user CLAUDE.md imports AGENTS.md, as the managed one does.
+  writeUserClaudeMd(true);
   const claudeMarker = `claude-marker-${randomUUID()}`;
   writeFileSync(
     join(workDir, "CLAUDE.md"),
@@ -568,7 +578,7 @@ try {
     "Without tools: reply with the marker lines from your instructions, one on each line.",
     undefined,
     undefined,
-    true,
+    true, // newSession
   );
   check(
     "with a CLAUDE.md, the import in the managed CLAUDE.md loads AGENTS.md",

@@ -356,6 +356,32 @@ describe("default thread visibility (#718)", () => {
     expect(select.value).toBe("public-read");
   });
 
+  test("Save of the default asks for reauthentication first, and a refusal sends nothing", async () => {
+    const { section, select } = await visibilityPanel("private");
+    // The page load asked already. Save must ask again, since the session
+    // has no recent authentication.
+    let asked = 0;
+    let allow = false;
+    api.onReauthRequired = async () => {
+      asked++;
+      return allow;
+    };
+    await choose(select, "public-read-write");
+    await step(() => button(section, "Save").click());
+    await settle();
+    expect(asked).toBe(1);
+    expect(net.sent("PUT /api/admin/thread-visibility")).toHaveLength(0);
+    allow = true;
+    net.answer("PUT /api/admin/thread-visibility", {
+      status: 200,
+      body: { defaultVisibility: "public-read-write" },
+    });
+    await step(() => button(section, "Save").click());
+    await settle();
+    expect(asked).toBe(2);
+    expect(net.sent("PUT /api/admin/thread-visibility")).toHaveLength(1);
+  });
+
   test("a failed load shows an error in this panel only", async () => {
     net.answer("GET /api/admin/users", { status: 200, body: { users: [] } });
     net.answer("GET /api/admin/invites", {

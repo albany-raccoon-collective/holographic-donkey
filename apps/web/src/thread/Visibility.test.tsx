@@ -32,6 +32,7 @@ async function openThread(
   t: Thread,
   me: User = aliceUser,
   onChanged?: () => void,
+  turns: ApiTurn[] = [],
 ) {
   net.answer(`GET /api/threads/${t.id}/portals`, {
     status: 200,
@@ -41,7 +42,6 @@ async function openThread(
     status: 200,
     body: { subscriptions: [] },
   });
-  const turns: ApiTurn[] = [];
   const page = await render(
     <ThreadView
       thread={t}
@@ -72,6 +72,35 @@ const notes = (page: Element) =>
   [...page.querySelectorAll(".visibility-warning p")].map((p) => p.textContent);
 const mark = (page: Element) =>
   page.querySelector(".thread-head .badge.public")?.textContent ?? null;
+
+/** A turn of Bob on thread-1. */
+const bobTurn = (id: string, status: ApiTurn["status"]): ApiTurn => ({
+  id,
+  threadId: "thread-1",
+  senderUserId: bobUser.id,
+  text: `Turn ${id}`,
+  source: "person",
+  hopCount: 0,
+  model: null,
+  effort: null,
+  status,
+  reason: null,
+  waiting: null,
+  createdAt: "2026-12-10T00:00:00Z",
+  startedAt: status === "running" ? "2026-12-10T00:00:01Z" : null,
+  endedAt: null,
+  usage: {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheCreationInputTokens: 0,
+    cacheReadInputTokens: 0,
+  },
+});
+/** A running turn, and a queued turn behind it that "Send now" can send. */
+const runningAndQueued = () => [
+  bobTurn("turn-run", "running"),
+  bobTurn("turn-next", "queued"),
+];
 
 /** Bob's thread, which Alice reads as a user who is not a member. */
 const bobsThread = (visibility: Thread["visibility"]) =>
@@ -197,7 +226,19 @@ describe("public marks (#718)", () => {
 
 describe("a user who is not a member (#718)", () => {
   test("reads a public-read thread with no composer, husk actions, terminal, or portals", async () => {
-    const { page } = await openThread(bobsThread("public-read"));
+    // A queued turn waits behind a running turn, so a member gets "Send now"
+    // and "Cancel" on it.
+    const { page } = await openThread(
+      {
+        ...bobsThread("public-read"),
+        activeTurnId: "turn-run",
+        turnQueued: true,
+      },
+      aliceUser,
+      undefined,
+      runningAndQueued(),
+    );
+    expect(page.textContent).toContain("Turn turn-next");
     expect(page.querySelector("[aria-label=Message]")).toBeNull();
     expect(page.querySelector("[role=tablist]")).toBeNull();
     expect(page.querySelector(".read-only-banner")?.textContent).toContain(
@@ -210,6 +251,9 @@ describe("a user who is not a member (#718)", () => {
       "Terminal",
       "Rename",
       "Leave",
+      "Send now",
+      "Cancel",
+      "Cancel turn",
     ])
       expect(buttons(page)).not.toContain(absent);
     expect(
@@ -220,6 +264,23 @@ describe("a user who is not a member (#718)", () => {
       ),
     ).toHaveLength(0);
     expect(mark(page)).toBe("Public");
+  });
+
+  test("on a public-read-write thread gets Send now and Cancel on a queued turn", async () => {
+    const { page } = await openThread(
+      {
+        ...bobsThread("public-read-write"),
+        activeTurnId: "turn-run",
+        turnQueued: true,
+      },
+      aliceUser,
+      undefined,
+      runningAndQueued(),
+    );
+    expect(page.textContent).toContain("Turn turn-next");
+    expect(buttons(page)).toContain("Send now");
+    expect(buttons(page)).toContain("Cancel");
+    expect(buttons(page)).toContain("Cancel turn");
   });
 
   test("a reader of a public-read thread gets no note that a message wakes the husk", async () => {

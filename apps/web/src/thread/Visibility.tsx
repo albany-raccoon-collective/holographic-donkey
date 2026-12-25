@@ -1,3 +1,4 @@
+import { ThreadVisibilitySchema } from "@holographic-donkey/protocol";
 import { useState } from "react";
 import { api, type Thread } from "../api.ts";
 import { ErrorText, useAction } from "../ui.tsx";
@@ -7,12 +8,8 @@ import { ErrorText, useAction } from "../ui.tsx";
  * thread, and the control of the creator.
  */
 
-/** The levels in the order of the menu. */
-export const VISIBILITY_LEVELS = [
-  "private",
-  "public-read",
-  "public-read-write",
-] as const;
+/** The levels in the order of the menu, from the protocol. */
+export const VISIBILITY_LEVELS = ThreadVisibilitySchema.options;
 export type VisibilityLevel = (typeof VISIBILITY_LEVELS)[number];
 
 export const VISIBILITY_LABELS: Record<VisibilityLevel, string> = {

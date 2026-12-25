@@ -6,6 +6,8 @@ import {
   DeleteHuskRequestSchema,
   type HuskViewState,
   ListThreadsQuerySchema,
+  MAX_PINS,
+  PIN_THREAD_STATUS,
   RenameThreadRequestSchema,
   RetryRestoreRequestSchema,
   type SendMessageRequest,
@@ -200,6 +202,12 @@ export interface ListThreadsFilter {
   deleted?: boolean;
   /** Only the public threads that the user is not a member of. */
   public?: boolean;
+  /**
+   * Also the public threads that the user pinned and is not a member of,
+   * when neither `deleted` nor `public` is set (#784). `GET /api/threads`
+   * sets it, so the sidebar shows them in Pinned. `list_threads` does not.
+   */
+  withPins?: boolean;
 }
 
 /** The error of `deleted` and `public` together (#718). */
@@ -211,6 +219,17 @@ export function deletedAndPublic(): HttpError {
 }
 
 /**
+ * The SQL condition that the user `userParam` can read the thread `alias`
+ * now and that it is not deleted (#784): the pins that the list shows and
+ * that count to `MAX_PINS`.
+ */
+const listedPinSql = (alias: string, userParam: string) =>
+  `(${alias}.deleted_at IS NULL
+    AND (EXISTS (SELECT 1 FROM thread_members pm
+                 WHERE pm.thread_id = ${alias}.id AND pm.user_id = ${userParam})
+         OR ${visibilityOf(alias)} <> 'private'))`;
+
+/**
  * The user's threads, newest first, with "your turn" for this user (#460):
  * `GET /api/threads` and the MCP tool `list_threads`. "Your turn" is true if
  * no turn is queued or running and the newest turn ended after the user last
@@ -218,7 +237,9 @@ export function deletedAndPublic(): HttpError {
  * the user was a member at the delete; else no deleted thread (#717). With
  * `public`, only the public threads that are not deleted and that the user
  * is not a member of, with `yourTurn` false (#718). `deleted` and `public`
- * together give 400 `invalid-request`.
+ * together give 400 `invalid-request`. Each thread has `pinned` and
+ * `pinnedAt` for this user (#784), and `withPins` adds the pinned public
+ * threads that the user is not a member of to the default list.
  */
 export async function listThreads(
   s: Services,
@@ -227,35 +248,108 @@ export async function listThreads(
 ) {
   const deleted = filter.deleted ?? false;
   if (deleted && filter.public) throw deletedAndPublic();
+  type ListRow = {
+    id: string;
+    your_turn: boolean;
+    pinned_at: string | Date | null;
+  };
   const rows = filter.public
-    ? await s.db.query<{ id: string; your_turn: boolean }>(
-        `SELECT t.id, false AS your_turn FROM threads t
+    ? await s.db.query<ListRow>(
+        `SELECT t.id, false AS your_turn, p.pinned_at FROM threads t
+         LEFT JOIN thread_pins p ON p.thread_id = t.id AND p.user_id = $1
          WHERE t.deleted_at IS NULL AND ${visibilityOf("t")} <> 'private'
            AND NOT EXISTS (SELECT 1 FROM thread_members m
                            WHERE m.thread_id = t.id AND m.user_id = $1)
          ORDER BY t.created_at DESC, t.id`,
         [userId],
       )
-    : await s.db.query<{ id: string; your_turn: boolean }>(
-        `SELECT t.id, coalesce(
-           NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
-                       AND q.status IN ('queued', 'running'))
-           AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
-               > coalesce(m.last_seen_at, '-infinity'),
-           false) AS your_turn
-         FROM threads t JOIN thread_members m ON m.thread_id = t.id
-         WHERE m.user_id = $1 AND (t.deleted_at IS NOT NULL) = $2
-         ORDER BY t.created_at DESC, t.id`,
-        [userId, deleted],
+    : await s.db.query<ListRow>(
+        `SELECT id, your_turn, pinned_at FROM (
+           SELECT t.id, t.created_at, coalesce(
+             NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
+                         AND q.status IN ('queued', 'running'))
+             AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
+                 > coalesce(m.last_seen_at, '-infinity'),
+             false) AS your_turn, p.pinned_at
+           FROM threads t JOIN thread_members m ON m.thread_id = t.id
+           LEFT JOIN thread_pins p ON p.thread_id = t.id AND p.user_id = $1
+           WHERE m.user_id = $1 AND (t.deleted_at IS NOT NULL) = $2
+           UNION ALL
+           SELECT t.id, t.created_at, false, p.pinned_at
+           FROM thread_pins p JOIN threads t ON t.id = p.thread_id
+           WHERE $3 AND NOT $2 AND p.user_id = $1 AND t.deleted_at IS NULL
+             AND ${visibilityOf("t")} <> 'private'
+             AND NOT EXISTS (SELECT 1 FROM thread_members m
+                             WHERE m.thread_id = t.id AND m.user_id = $1)
+         ) listed
+         ORDER BY created_at DESC, id`,
+        [userId, deleted, filter.withPins ?? false],
       );
   const threads = [];
   for (const row of rows) {
     threads.push({
       ...(await foundView(s, row.id, userId)),
       yourTurn: row.your_turn,
+      pinned: row.pinned_at !== null,
+      pinnedAt:
+        row.pinned_at === null ? null : new Date(row.pinned_at).toISOString(),
     });
   }
   return threads;
+}
+
+/**
+ * Pins a thread for the user only (#784): `PUT /api/threads/:id/pin`. Any
+ * user who can read the thread can pin it, else 404. A deleted thread gets
+ * 409 `thread-deleted`. A thread that is pinned already keeps its first pin
+ * time. A new pin past `MAX_PINS` gets 409 `pin-limit`. The user's row lock
+ * orders two pins of the same user, so they cannot both pass the limit.
+ */
+export async function pinThread(s: Services, userId: string, threadId: string) {
+  const { row } = await usableThread(s.db, userId, threadId, "read");
+  if (row.deleted_at) throw threadDeleted();
+  await s.db.transaction(async (tx) => {
+    await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
+    const pinned = await one(
+      tx,
+      "SELECT 1 FROM thread_pins WHERE user_id = $1 AND thread_id = $2",
+      [userId, row.id],
+    );
+    if (pinned) return;
+    const counted = await one<{ n: string | number }>(
+      tx,
+      `SELECT count(*) AS n FROM thread_pins p JOIN threads t ON t.id = p.thread_id
+       WHERE p.user_id = $1 AND ${listedPinSql("t", "$1")}`,
+      [userId],
+    );
+    if (Number(counted?.n ?? 0) >= MAX_PINS) {
+      throw new HttpError(
+        "pin-limit",
+        `You have ${MAX_PINS} pinned threads, the maximum. Unpin one first.`,
+      );
+    }
+    await tx.query(
+      "INSERT INTO thread_pins (user_id, thread_id, pinned_at) VALUES ($1, $2, $3)",
+      [userId, row.id, s.now()],
+    );
+  });
+}
+
+/**
+ * Removes the user's own pin of a thread (#784): `DELETE
+ * /api/threads/:id/pin`. Any user who can read the thread, also a deleted
+ * one, else 404. A thread that is not pinned gets the same answer.
+ */
+export async function unpinThread(
+  s: Services,
+  userId: string,
+  threadId: string,
+) {
+  const { row } = await usableThread(s.db, userId, threadId, "read");
+  await s.db.query(
+    "DELETE FROM thread_pins WHERE user_id = $1 AND thread_id = $2",
+    [userId, row.id],
+  );
 }
 
 /**
@@ -769,7 +863,10 @@ export function threadRoutes(s: Services): Route[] {
           );
         }
         return json({
-          threads: await listThreads(s, user(ctx).id, query.data),
+          threads: await listThreads(s, user(ctx).id, {
+            ...query.data,
+            withPins: true,
+          }),
         });
       },
     },
@@ -929,6 +1026,25 @@ export function threadRoutes(s: Services): Route[] {
         return json({
           thread: await changed(thread.id as string, user(ctx).id),
         });
+      },
+    },
+    {
+      // A pin is for this user only (#784).
+      method: "PUT",
+      pattern: "/api/threads/:id/pin",
+      access: ["active"],
+      handler: async (ctx) => {
+        await pinThread(s, user(ctx).id, ctx.params.id as string);
+        return new Response(null, { status: PIN_THREAD_STATUS });
+      },
+    },
+    {
+      method: "DELETE",
+      pattern: "/api/threads/:id/pin",
+      access: ["active"],
+      handler: async (ctx) => {
+        await unpinThread(s, user(ctx).id, ctx.params.id as string);
+        return new Response(null, { status: PIN_THREAD_STATUS });
       },
     },
     {

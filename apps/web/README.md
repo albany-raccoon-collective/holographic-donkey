@@ -30,6 +30,8 @@ A message with the word "markdown" gets a streamed Markdown reply with each elem
 
 Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try a Bun upgrade" is stopped and is deleted in less than 3 days, "Speed up the tests" has a new husk that could not restore the earlier one, and the turn on "Find the flaky test" waits for room.
 The fake also archives "Try a Bun upgrade", so the sidebar shows it under Archived (#460).
+No thread is pinned at the start. To see Pinned (#784), use a row's pin icon (it shows on hover) or Pin on the thread page; the fake keeps each user's pins until the dev server stops.
+A pin of the subthread "Review the parser split" brings its whole group into Pinned (#782).
 The creator of a thread can rename it from the thread header (#473).
 Each sidebar group collapses from its heading, and Archived starts collapsed (#609).
 The sidebar shows each subthread under its parent, and puts the whole group in one section by the state of all its threads (#782), so "Review the parser split" is under "Codeword notes".
@@ -102,7 +104,7 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 
 | Path | Holds |
 | --- | --- |
-| `src/Shell.tsx` | The sidebar: the threads in the groups Your turn, Active, Inactive, and Archived (#460), the Deleted section (#717), the other pages, and the menu button at phone width (#451) |
+| `src/Shell.tsx` | The sidebar: the sticky Pinned section first (#784), then the threads in the groups Your turn, Active, Inactive, and Archived (#460), the Public section (#718), the Deleted section (#717), the other pages, and the menu button at phone width (#451) |
 | `src/threadGroups.ts` | The groups of a top thread and its subthreads, and the section of each group (#782) |
 | `src/api.ts` | The API client: the CSRF token in memory, the reauthentication prompt and retry, and error texts |
 | `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
@@ -113,6 +115,7 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
 | `src/pages/peers.tsx` | Settings › Peers (#709): each peer's mode, linked threads, allowed senders, token, and message log |
 | `src/peerNames.ts` | The names of the reader's own peers, for the "From peer" mark, from one `GET /api/peers` |
+| `src/thread/Pin.tsx` | The Pin / Unpin control of a sidebar row and of the thread page, and the groups in Pinned, newest pin first (#784) |
 | `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372); the "Subthread" mark of a subthread, and its "Shares the husk of" line (#615) |
 | `src/thread/TerminalTab.tsx` | The Terminal tab: xterm.js with the WebGL renderer, or a message if the browser has no WebGL 2 |
 | `dev/fake-api.ts` | The fake API, for the dev server and the tests |

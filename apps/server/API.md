@@ -680,7 +680,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 - A user has at most 20 pins (`MAX_PINS`). A pin of a deleted thread, or of a thread that the user can no longer read, does not count, and the list does not show that thread.
 - A delete keeps the pins of the thread, so an undelete shows them again.
 - An archived thread keeps its pin, and the list shows it with `archivedAt`.
-- Two pins of one user at the same time take the user's row lock, so they cannot both pass the limit.
+- A pin takes the thread's row lock and then the user's row lock, the same order as the other writers. So two pins of one user at the same time cannot both pass the limit, and a pin that waits for a delete gets 409 `thread-deleted`.
 - No MCP tool reads or changes a pin.
 
 | Method and path | Body | Response | Notes |

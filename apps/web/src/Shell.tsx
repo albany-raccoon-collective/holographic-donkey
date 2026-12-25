@@ -128,8 +128,12 @@ export function Shell({
   const publicShown = publicThreads.data && {
     threads: publicThreads.data.threads.filter((t) => !t.pinned),
   };
-  // A row with its pin control (#784). `mark` shows its own state (#782).
-  const row = (thread: Thread, pin = true, mark = false) => (
+  // A row, with its pin control unless `noPin` (#784), and the mark of its
+  // own state if `mark` (#782).
+  const row = (
+    thread: Thread,
+    { noPin = false, mark = false }: { noPin?: boolean; mark?: boolean } = {},
+  ) => (
     <div className="sidebar-row">
       <ThreadLink
         thread={thread}
@@ -138,7 +142,7 @@ export function Shell({
         mark={mark}
         onNavigate={close}
       />
-      {pin && (
+      {!noPin && (
         <PinButton
           thread={thread}
           pinned={thread.pinned === true}
@@ -227,7 +231,7 @@ export function Shell({
                         // the mark of their state. Pinned is not a state,
                         // so each row there has its mark (#784).
                         marks={name === PINNED || family.size > 1}
-                        renderThread={(thread, mark) => row(thread, true, mark)}
+                        renderThread={(thread, mark) => row(thread, { mark })}
                       />
                     ))}
                   </ul>
@@ -251,7 +255,7 @@ export function Shell({
             loaded={deleted}
             empty="No deleted threads."
             onToggle={() => toggle(DELETED)}
-            renderThread={(thread) => row(thread, false)}
+            renderThread={(thread) => row(thread, { noPin: true })}
           />
         </nav>
         <nav className="sidebar-foot" aria-label="Pages">

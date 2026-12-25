@@ -305,12 +305,25 @@ export async function listThreads(
  * user who can read the thread can pin it, else 404. A deleted thread gets
  * 409 `thread-deleted`. A thread that is pinned already keeps its first pin
  * time. A new pin past `MAX_PINS` gets 409 `pin-limit`. The user's row lock
- * orders two pins of the same user, so they cannot both pass the limit.
+ * orders two pins of the same user, so they cannot both pass the limit. It
+ * comes after the thread's row lock (see the lock order below).
  */
 export async function pinThread(s: Services, userId: string, threadId: string) {
   const { row } = await usableThread(s.db, userId, threadId, "read");
   if (row.deleted_at) throw threadDeleted();
   await s.db.transaction(async (tx) => {
+    // The lock order is always the thread row, then the user row, as in
+    // `checkAgentSend` (agent-limits.ts) and the GitHub subscribe. The
+    // insert's foreign key takes FOR KEY SHARE on the thread row, so a
+    // user lock first could deadlock with a writer that holds the thread.
+    // The thread lock also orders the pin with a delete that commits now.
+    const locked = await one(
+      tx,
+      "SELECT deleted_at FROM threads WHERE id = $1 FOR UPDATE",
+      [row.id],
+    );
+    if (!locked) throw notFound();
+    if (locked.deleted_at) throw threadDeleted();
     await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
     const pinned = await one(
       tx,

@@ -81,6 +81,26 @@ async function pinOf(user: ActiveUser, threadId: string, query = "") {
   return thread && { pinned: thread.pinned, pinnedAt: thread.pinnedAt };
 }
 
+/** The creator sets the visibility; the session has a recent reauth. */
+async function setVisibility(
+  user: ActiveUser,
+  threadId: string,
+  visibility: "private" | "public-read",
+) {
+  await reauth(h, user);
+  const reply = await user.client.req(
+    "PATCH",
+    `/api/threads/${threadId}/visibility`,
+    { visibility },
+  );
+  expect(reply.status).toBe(200);
+}
+
+/** How many times the thread is in the user's list. */
+async function timesListed(user: ActiveUser, threadId: string, query = "") {
+  return (await list(user, query)).filter((t) => t.id === threadId).length;
+}
+
 describe("pin and unpin (#784)", () => {
   test("a pin shows in the list with its time, and an unpin clears it", async () => {
     const { alice, threadId } = await fixture();
@@ -165,7 +185,63 @@ describe("pin and unpin (#784)", () => {
   });
 });
 
+describe("pins of public threads in each list (#784)", () => {
+  test("the public list shows only the reader's own pin", async () => {
+    const { alice, bob, carol, newThread } = await fixture();
+    const open = await newThread("Open work");
+    await setVisibility(alice, open, "public-read");
+    // carol pins it. bob is not a member either, and sees no pin.
+    expect((await pin(carol, open)).status).toBe(204);
+    expect(await timesListed(bob, open, "?public=true")).toBe(1);
+    expect(await pinOf(bob, open, "?public=true")).toEqual({
+      pinned: false,
+      pinnedAt: null,
+    });
+    expect((await pinOf(carol, open, "?public=true"))?.pinned).toBe(true);
+  });
+
+  test("a pinned public thread of a non-member is not in the deleted list, and is not listed after a delete", async () => {
+    const { alice, carol, newThread } = await fixture();
+    const open = await newThread("Open work");
+    await setVisibility(alice, open, "public-read");
+    expect((await pin(carol, open)).status).toBe(204);
+    expect(await timesListed(carol, open)).toBe(1);
+    expect(await timesListed(carol, open, "?deleted=true")).toBe(0);
+    expect(
+      (await alice.client.req("DELETE", `/api/threads/${open}`)).status,
+    ).toBe(204);
+    expect(await timesListed(carol, open)).toBe(0);
+    expect(await timesListed(carol, open, "?deleted=true")).toBe(0);
+  });
+
+  test("a member's pinned public thread is listed one time", async () => {
+    const { alice, threadId } = await fixture();
+    await setVisibility(alice, threadId, "public-read");
+    expect((await pin(alice, threadId)).status).toBe(204);
+    expect(await timesListed(alice, threadId)).toBe(1);
+    expect((await pinOf(alice, threadId))?.pinned).toBe(true);
+  });
+});
+
 describe("the pin limit (#784)", () => {
+  test("the pin of a thread that the user can no longer read does not count", async () => {
+    const { alice, carol, newThread } = await fixture();
+    const ids: string[] = [];
+    for (let i = 0; i <= MAX_PINS; i++) {
+      const id = await newThread(`Open ${i}`);
+      await setVisibility(alice, id, "public-read");
+      ids.push(id);
+    }
+    for (const id of ids.slice(0, MAX_PINS)) {
+      expect((await pin(carol, id)).status).toBe(204);
+    }
+    const extra = ids[MAX_PINS] as string;
+    expect((await pin(carol, extra)).body.error?.code).toBe("pin-limit");
+    // carol cannot read the first thread now, so its pin does not count.
+    await setVisibility(alice, ids[0] as string, "private");
+    expect((await pin(carol, extra)).status).toBe(204);
+  });
+
   test(`a pin past ${MAX_PINS} gets 409 pin-limit, and deleted threads do not count`, async () => {
     const { alice, threadId, newThread } = await fixture();
     const ids: string[] = [];
@@ -256,6 +332,54 @@ describe("a pin that races another pin of the same user (#784)", () => {
         409,
         "pin-limit",
       ]);
+    },
+  );
+});
+
+describe("the lock order of a pin (#784)", () => {
+  // PGlite has one connection, so no second transaction can hold a row
+  // while the pin waits. The server-postgres check runs this test.
+  test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
+    "a pin and a writer that holds the thread row and then takes the user row do not deadlock, on Postgres",
+    async () => {
+      const { alice, threadId } = await fixture();
+      // As an agent send or a GitHub subscribe: the thread row first, then
+      // the user row.
+      let next = () => {};
+      const go = new Promise<void>((resolve) => {
+        next = resolve;
+      });
+      let holding = () => {};
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      const writer = h.db.transaction(async (tx) => {
+        await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE", [
+          threadId,
+        ]);
+        holding();
+        await go;
+        await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [
+          alice.id,
+        ]);
+      });
+      await held;
+      const pinned = pin(alice, threadId);
+      // The pin waits for a lock that the writer holds.
+      await until(
+        async () =>
+          (
+            await h.db.query(
+              `SELECT 1 FROM pg_stat_activity
+               WHERE application_name = current_setting('application_name')
+                 AND wait_event_type = 'Lock'`,
+            )
+          ).length === 1,
+      );
+      next();
+      await writer;
+      expect((await pinned).status).toBe(204);
+      expect((await pinOf(alice, threadId))?.pinned).toBe(true);
     },
   );
 });

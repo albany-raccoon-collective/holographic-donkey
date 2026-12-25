@@ -32,6 +32,7 @@ Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try
 The fake also archives "Try a Bun upgrade", so the sidebar shows it under Archived (#460).
 The creator of a thread can rename it from the thread header (#473).
 Each sidebar group collapses from its heading, and Archived starts collapsed (#609).
+The sidebar shows each subthread under its parent, and puts the whole group in one section by the state of all its threads (#782), so "Review the parser split" is under "Codeword notes".
 Like the server, the fake trims the new title and refuses one that is empty or over 200 characters.
 The fake's one connected host, `chocolate`, has no free CPU, so that turn waits until someone cancels it.
 The Admin page lists it next to `vanilla`, a host that is not connected (#60).
@@ -102,6 +103,7 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 | Path | Holds |
 | --- | --- |
 | `src/Shell.tsx` | The sidebar: the threads in the groups Your turn, Active, Inactive, and Archived (#460), the Deleted section (#717), the other pages, and the menu button at phone width (#451) |
+| `src/threadGroups.ts` | The groups of a top thread and its subthreads, and the section of each group (#782) |
 | `src/api.ts` | The API client: the CSRF token in memory, the reauthentication prompt and retry, and error texts |
 | `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
 | `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |

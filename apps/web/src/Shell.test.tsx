@@ -654,3 +654,84 @@ describe("Public section (#718)", () => {
     expect(marks).toEqual(["Public", null]);
   });
 });
+
+describe("subthread groups (#782)", () => {
+  const sub = (id: string, parent: string, change: Partial<Thread> = {}) =>
+    thread(id, {
+      parentThreadId: parent,
+      depth: 1,
+      kind: "subthread",
+      huskThreadId: parent,
+      ...change,
+    });
+  const family = () => [
+    thread("other", { activeTurnId: "turn-o" }),
+    sub("review", "owner", { yourTurn: true }),
+    sub("deep", "review", { depth: 2, archivedAt: "2026-12-11T00:00:00Z" }),
+    thread("owner", { activeTurnId: "turn-1" }),
+    sub("idle", "owner"),
+  ];
+
+  test("puts one group in one section only: the parent first, the subthreads indented under it, each row with its own mark", async () => {
+    const page = await open(family());
+    expect(groups(page)).toEqual([
+      [
+        "Your turn",
+        ["Title owner", "Title review", "Title deep", "Title idle"],
+      ],
+      ["Active", ["Title other"]],
+    ]);
+    const section = page.querySelector("section[aria-label='Your turn']");
+    expect(section?.querySelector(".sidebar-count")?.textContent).toBe("4");
+    // Each level is one more list, which the CSS indents.
+    const level = (id: string) => {
+      let n = 0;
+      let at = section
+        ?.querySelector(`a[href='/threads/${id}']`)
+        ?.closest("ul") as Element | null;
+      while (at && at !== section) {
+        if (at.tagName === "UL") n++;
+        at = at.parentElement;
+      }
+      return n;
+    };
+    expect(["owner", "review", "deep", "idle"].map(level)).toEqual([
+      1, 2, 3, 2,
+    ]);
+    expect(section?.querySelectorAll("ul.sidebar-subthreads")).toHaveLength(2);
+    const marks = [...(section?.querySelectorAll(".sidebar-thread") ?? [])].map(
+      (row) => [
+        row.querySelector(".badge.state")?.textContent ?? null,
+        row.querySelector(".badge.subthread") !== null,
+      ],
+    );
+    expect(marks).toEqual([
+      ["Active", false],
+      ["Your turn", true],
+      ["Archived", true],
+      [null, true],
+    ]);
+    // A thread alone is in the section of its state, so it has no state mark.
+    const other = page.querySelector("a[href='/threads/other']");
+    expect(other?.querySelector(".badge.state")).toBeNull();
+  });
+
+  test("an archived group with a live subthread is under Inactive, not Archived", async () => {
+    const page = await open([
+      sub("live", "old"),
+      thread("old", { archivedAt: "2026-12-11T00:00:00Z" }),
+    ]);
+    expect(groups(page)).toEqual([["Inactive", ["Title old", "Title live"]]]);
+  });
+
+  test("opens the collapsed section of the open thread's group", async () => {
+    globalThis.localStorage.setItem(
+      `hd.prefs.${COLLAPSED_PREF}`,
+      JSON.stringify({ "Your turn": true }),
+    );
+    history.replaceState(null, "", "/threads/idle");
+    const page = await open(family());
+    const list = page.querySelector("#sidebar-group-your-turn");
+    expect(list?.hasAttribute("hidden")).toBe(false);
+  });
+});

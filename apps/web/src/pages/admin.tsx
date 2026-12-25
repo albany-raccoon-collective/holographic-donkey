@@ -2,9 +2,11 @@ import {
   type AdminAutoUpdateResponse,
   type AdminHostListResponse,
   type AdminInviteListResponse,
+  type AdminThreadVisibilityResponse,
   type AdminUserListResponse,
   type CreateInviteResponse,
   MAX_CONCURRENT_TURNS_LIMIT,
+  type SetAdminThreadVisibilityRequest,
   type SetMaxConcurrentTurnsRequest,
   type SetMaxConcurrentTurnsResponse,
 } from "@holographic-donkey/protocol";
@@ -15,10 +17,12 @@ import {
   api,
   type HostInfo,
 } from "../api.ts";
+import { VisibilityForm } from "../thread/Visibility.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
 /**
- * Admin: auto-update, hosts, users, and invite links. Every admin route needs recent
+ * Admin: auto-update, the default thread visibility, hosts, users, and
+ * invite links. Every admin route needs recent
  * authentication, so loading this page can show the reauth prompt.
  */
 export function AdminPage({ currentUserId }: { currentUserId: string }) {
@@ -53,6 +57,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
       <ErrorText error={data.error ?? action.error} />
       {data.data && <AutoUpdatePanel state={data.data[3].autoUpdate} />}
       <HostFailureWarnings hosts={hosts} />
+      <ThreadVisibilityDefault />
       <section className="panel">
         <h2>Invite links</h2>
         <p className="muted">
@@ -320,6 +325,58 @@ function AutoUpdatePanel({ state }: { state: AutoUpdateInfo }) {
             <code>sudo deploy/hd-setup auto-update on</code>
           </p>
         </>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The visibility that a new thread takes (#718). A change applies to new
+ * threads only. Each creator can still change the visibility of a thread.
+ */
+function ThreadVisibilityDefault() {
+  // It loads apart from the rest of the page, so a failure here hides only
+  // this panel.
+  const loaded = useLoad(
+    () =>
+      api.sensitive(() =>
+        api.get<AdminThreadVisibilityResponse>("/api/admin/thread-visibility"),
+      ),
+    [],
+  );
+  const [changed, setChanged] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const current = changed ?? loaded.data?.defaultVisibility;
+  return (
+    <section className="panel" aria-label="Default thread visibility">
+      <h2>Default thread visibility</h2>
+      <p className="muted small">
+        Each new thread takes this visibility. Existing threads keep theirs. The
+        creator of a thread can change it on the thread page. A subthread always
+        takes the visibility of the thread that owns its husk.
+      </p>
+      <ErrorText error={loaded.error} />
+      {current !== undefined && (
+        <VisibilityForm
+          current={current}
+          label="Default thread visibility"
+          onSave={async (level) => {
+            setSaved(false);
+            const result = await api.put<AdminThreadVisibilityResponse>(
+              "/api/admin/thread-visibility",
+              {
+                defaultVisibility: level,
+              } satisfies SetAdminThreadVisibilityRequest,
+            );
+            setChanged(result.defaultVisibility);
+            setSaved(true);
+          }}
+        />
+      )}
+      {saved && (
+        <p className="ok small" role="status">
+          Saved
+        </p>
       )}
     </section>
   );

@@ -1041,3 +1041,173 @@ describe("fake API passwords (#625)", () => {
     expect(await change("😀".repeat(128))).toBeNull();
   });
 });
+
+describe("fake API thread visibility (#718)", () => {
+  type Listed = {
+    id: string;
+    visibility: string;
+    member: boolean;
+    yourTurn?: boolean;
+    members: { id: string }[];
+  };
+  const list = async (api: Api, query = "") =>
+    (await api.get<{ threads: Listed[] }>(`/api/threads${query}`)).threads;
+  const refusal = (request: Promise<unknown>) =>
+    request.catch((cause: unknown) => cause);
+  async function as(username: string) {
+    const { api, fake } = setup();
+    await logIn(api, username);
+    return { api, fake };
+  }
+
+  test("every thread view has visibility and member, and a seeded thread is public", async () => {
+    const { api } = await as("alice");
+    const threads = await list(api);
+    for (const t of threads) expect(t.member).toBe(true);
+    const byId = new Map(threads.map((t) => [t.id, t]));
+    expect(byId.get("thread-3")?.visibility).toBe("public-read");
+    expect(byId.get("thread-1")?.visibility).toBe("private");
+  });
+
+  test("public=true lists other users' public threads only, with member false and yourTurn false", async () => {
+    const alice = (await as("alice")).api;
+    const shown = await list(alice, "?public=true");
+    expect(
+      shown.map((t) => [t.id, t.visibility, t.member, t.yourTurn]),
+    ).toEqual([
+      ["thread-18", "public-read", false, false],
+      ["thread-19", "public-read-write", false, false],
+    ]);
+    // Bob's private thread is in neither list of Alice.
+    expect((await list(alice)).map((t) => t.id)).not.toContain("thread-11");
+    const bob = (await as("bob")).api;
+    expect((await list(bob, "?public=true")).map((t) => t.id)).toEqual([
+      "thread-3",
+    ]);
+    expect(
+      await refusal(list(alice, "?public=true&deleted=true")),
+    ).toMatchObject({ status: 400, code: "invalid-request" });
+    expect(await refusal(list(alice, "?public=yes"))).toMatchObject({
+      status: 400,
+      code: "invalid-request",
+    });
+  });
+
+  test("a user who is not a member reads a public-read thread, and each write gets 403", async () => {
+    const { api } = await as("alice");
+    const { thread } = await api.get<{ thread: Listed }>(
+      "/api/threads/thread-18",
+    );
+    expect(thread.member).toBe(false);
+    await api.get("/api/threads/thread-18/turns");
+    await api.get("/api/threads/thread-18/events");
+    await api.get("/api/threads/thread-18/portals");
+    // Seen is a read, and changes nothing.
+    await api.post("/api/threads/thread-18/seen", {});
+    for (const request of [
+      api.post("/api/threads/thread-18/messages", {
+        turnId: crypto.randomUUID(),
+        text: "hello",
+      }),
+      api.post("/api/threads/thread-18/archive", {}),
+      api.post("/api/threads/thread-18/portals", { port: 5173 }),
+      api.get("/api/threads/thread-18/terminal?cols=80&rows=24"),
+    ])
+      expect(await refusal(request)).toMatchObject({
+        status: 403,
+        code: "forbidden",
+      });
+    // Creator-only routes get 403 too.
+    for (const request of [
+      api.patch("/api/threads/thread-18", { title: "Mine" }),
+      api.patch("/api/threads/thread-18/visibility", { visibility: "private" }),
+    ])
+      expect(await refusal(request)).toMatchObject({
+        status: 403,
+        code: "forbidden",
+      });
+    // A private thread of another user stays 404, also for its stream.
+    expect(await refusal(api.get("/api/threads/thread-11"))).toMatchObject({
+      status: 404,
+    });
+    expect(
+      await refusal(api.get("/api/threads/thread-11/stream")),
+    ).toMatchObject({ status: 404 });
+  });
+
+  test("a send to a public-read-write thread makes the sender a member", async () => {
+    const { api } = await as("alice");
+    await api.post("/api/threads/thread-19/messages", {
+      turnId: crypto.randomUUID(),
+      text: "An idea",
+    });
+    const { thread } = await api.get<{ thread: Listed }>(
+      "/api/threads/thread-19",
+    );
+    expect(thread.member).toBe(true);
+    expect(thread.members.map((m) => m.id)).toContain("user-alice");
+    expect((await list(api)).map((t) => t.id)).toContain("thread-19");
+    expect((await list(api, "?public=true")).map((t) => t.id)).toEqual([
+      "thread-18",
+    ]);
+  });
+
+  test("the creator changes the visibility with reauth, and a subthread gets 409", async () => {
+    const { api, fake } = await as("alice");
+    const reply = await api.patch<{ thread: Listed }>(
+      "/api/threads/thread-1/visibility",
+      { visibility: "public-read-write" },
+    );
+    expect(reply.thread.visibility).toBe("public-read-write");
+    // Its subthread takes the owner's level.
+    const sub = await api.get<{ thread: Listed }>("/api/threads/thread-13");
+    expect(sub.thread.visibility).toBe("public-read-write");
+    expect(
+      await refusal(
+        api.patch("/api/threads/thread-13/visibility", {
+          visibility: "private",
+        }),
+      ),
+    ).toMatchObject({ status: 409, code: "conflict" });
+    expect(
+      await refusal(
+        api.patch("/api/threads/thread-1/visibility", { visibility: "open" }),
+      ),
+    ).toMatchObject({ status: 400, code: "invalid-request" });
+    fake.expireRecentAuth();
+    expect(
+      await refusal(
+        api.patch("/api/threads/thread-1/visibility", {
+          visibility: "private",
+        }),
+      ),
+    ).toMatchObject({ status: 403, code: "reauth-required" });
+  });
+
+  test("the admin default applies to new threads only", async () => {
+    const { api } = await as("alice");
+    expect(
+      await api.get<{ defaultVisibility: string }>(
+        "/api/admin/thread-visibility",
+      ),
+    ).toEqual({ defaultVisibility: "private" });
+    await api.put("/api/admin/thread-visibility", {
+      defaultVisibility: "public-read",
+    });
+    const { thread } = await api.post<{ thread: Listed }>("/api/threads", {
+      projectId: "proj-1",
+    });
+    expect(thread.visibility).toBe("public-read");
+    const old = await api.get<{ thread: Listed }>("/api/threads/thread-1");
+    expect(old.thread.visibility).toBe("private");
+    expect(
+      await refusal(
+        api.put("/api/admin/thread-visibility", { defaultVisibility: "open" }),
+      ),
+    ).toMatchObject({ status: 400, code: "invalid-request" });
+    const bob = (await as("bob")).api;
+    expect(
+      await refusal(bob.get("/api/admin/thread-visibility")),
+    ).toMatchObject({ status: 403, code: "forbidden" });
+  });
+});

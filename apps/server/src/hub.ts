@@ -13,6 +13,7 @@ import {
   type HuskMcpResult,
   type HuskServicesReport,
   type HuskStateReport,
+  type InstanceKind,
   type Job,
   PROTOCOL_VERSION,
   peekRegisterVersion,
@@ -92,6 +93,8 @@ interface Connection {
   /** When the host registered on this connection, as `now()`. */
   registeredAt?: number;
   capacity?: Capacity;
+  /** The instance kind from `register` (#56 D7). It cannot change on a connection. */
+  instanceKind?: InstanceKind;
   /** Open channels on this connection. */
   channels: Map<number, StreamChannel>;
   nextChannelId: number;
@@ -206,18 +209,21 @@ export class HostHub {
    * `prefer` gets the husk if it has room, such as the host with a backup.
    * With `only`, no other host gets it. `huskId` names the reservation for
    * `unplace` and `hold`. The next capacity report drops it, unless `hold`
-   * holds it.
+   * holds it. With `vmOnly`, only a host of kind `vm` gets it, as for a
+   * project with nested Incus (#809).
    */
   place(
     need: Need,
     prefer?: string,
     only = false,
     huskId?: string,
+    vmOnly = false,
   ): string | undefined {
     const candidates: Candidate[] = [];
     for (const connection of this.connections.values()) {
       const capacity =
         this.reserved.get(connection.hostId) ?? connection.capacity;
+      if (vmOnly && connection.instanceKind !== "vm") continue;
       if (connection.registered && capacity) {
         candidates.push({ hostId: connection.hostId, capacity });
       }
@@ -303,6 +309,15 @@ export class HostHub {
     const connection = this.connections.get(hostId);
     if (!connection?.registered || !connection.capacity) return undefined;
     return this.reserved.get(hostId) ?? connection.capacity;
+  }
+
+  /**
+   * The instance kind of a connected and registered host (#56 D7), or
+   * undefined if it is not connected.
+   */
+  instanceKindOf(hostId: string): InstanceKind | undefined {
+    const connection = this.connections.get(hostId);
+    return connection?.registered ? connection.instanceKind : undefined;
   }
 
   /** The hosts that are connected and registered. */
@@ -557,6 +572,7 @@ export class HostHub {
     // such as `templates.prune`, goes before `register.accepted`.
     connection.registered = true;
     connection.registeredAt = this.now();
+    connection.instanceKind = message.instanceKind;
     this.refusedProtocol.delete(connection.hostId);
     this.send(connection, {
       type: "register.accepted",

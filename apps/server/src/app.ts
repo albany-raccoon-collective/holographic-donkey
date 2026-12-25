@@ -312,8 +312,12 @@ export function createApp(deps: AppDeps): App {
       await turns.hostRegistered(hostId);
     },
     capacity: (hostId) => turns.capacityReported(hostId),
-    disconnected: () => {},
+    disconnected: (hostId) => turns.hostDisconnected(hostId),
   };
+  // A restart counts as a disconnect of each host with husks (#763).
+  void turns
+    .startAwayDeadlines()
+    .catch((error) => log.error("host away deadlines not started", { error }));
   turns.onThreadChanged = (threadId) => {
     void threadView(db, threadId, config.lifecycle, null)
       .then((thread) => {

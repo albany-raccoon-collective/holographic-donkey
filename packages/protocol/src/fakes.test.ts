@@ -902,7 +902,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(17);
+  expect(PROTOCOL_VERSION).toBe(18);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

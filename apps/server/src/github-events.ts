@@ -18,6 +18,10 @@ export const GITHUB_EVENT_KINDS = [
   "pr.review",
   "pr.review_comment",
   "ci.completed",
+  // No source writes these yet: the server part of #771 adds them.
+  "pr.pushed",
+  "deploy.waiting",
+  "deploy.completed",
 ] as const;
 export type GithubEventKind = (typeof GITHUB_EVENT_KINDS)[number];
 

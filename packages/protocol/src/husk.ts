@@ -2,6 +2,8 @@ import { z } from "zod";
 import {
   HuskMcpResultSchema,
   HuskMcpSchema,
+  HuskWakeResultSchema,
+  HuskWakeSchema,
   RelayGithubTokenBodySchema,
   RelayTurnTokenBodySchema,
   TokenResponseSchema,
@@ -198,4 +200,60 @@ export const RELAY_PAYLOAD_TOO_LARGE_STATUS = 413;
 export function relayMcpStatus(response: RelayMcpResponse): 200 | 403 | 503 {
   if (response.ok) return 200;
   return response.error.code === "unavailable" ? 503 : 403;
+}
+
+/**
+ * The relay's wake endpoint (#771, W6), served as HTTP over
+ * `RELAY_SOCKET_PATH` next to `POST /mcp`. `hd-wake` calls it. It needs no
+ * token and no running turn: the host agent sends the body on in
+ * `husk.wake`, with the husk's identity.
+ */
+export const RELAY_WAKE_ENDPOINT = { method: "POST", path: "/wake" } as const;
+
+/** The path of the `hd-wake` command in each husk, next to `hd-services` and `hd-mcp`. */
+export const HD_WAKE_PATH = "/usr/local/bin/hd-wake";
+
+/**
+ * The body of `POST /wake`: `hd-wake "<text>"`, and `threadId` for
+ * `hd-wake --thread <id>`. The body has no `huskId` or `wakeId`, and the
+ * schema refuses both: the host agent adds them. A body that is not valid
+ * gets `RELAY_BAD_REQUEST_STATUS`, and a body over
+ * `RELAY_WAKE_MAX_BODY_BYTES` gets `RELAY_PAYLOAD_TOO_LARGE_STATUS`.
+ */
+export const RelayWakeRequestSchema = z.strictObject({
+  text: HuskWakeSchema.shape.text,
+  threadId: IdSchema.optional(),
+});
+export type RelayWakeRequest = z.infer<typeof RelayWakeRequestSchema>;
+
+/**
+ * The body of every `POST /wake` response for a valid request: the
+ * `response` of `husk.wake.result`, unchanged.
+ */
+export const RelayWakeResponseSchema = HuskWakeResultSchema.shape.response;
+export type RelayWakeResponse = z.infer<typeof RelayWakeResponseSchema>;
+
+/** The largest `POST /wake` body, 1 MiB. */
+export const RELAY_WAKE_MAX_BODY_BYTES = 1024 * 1024;
+
+/** The status of a `POST /wake` response whose `code` is `rate-limited`. */
+export const RELAY_TOO_MANY_REQUESTS_STATUS = 429;
+
+/**
+ * The status of a `POST /wake` response for a valid request: 200 for a
+ * queued wake, 403 for `not-allowed` and `dropped`, 429 for `rate-limited`,
+ * and 503 for `unavailable`.
+ */
+export function relayWakeStatus(
+  response: RelayWakeResponse,
+): 200 | 403 | 429 | 503 {
+  if (response.ok) return 200;
+  switch (response.error.code) {
+    case "rate-limited":
+      return RELAY_TOO_MANY_REQUESTS_STATUS;
+    case "unavailable":
+      return 503;
+    default:
+      return 403;
+  }
 }

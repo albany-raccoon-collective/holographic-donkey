@@ -4161,7 +4161,13 @@ describe("API shapes (#38)", () => {
       .body.thread;
     expect(Object.keys(thread).sort()).toEqual(
       Object.keys(ThreadSchema.shape)
-        .filter((key) => key !== "yourTurn")
+        // The server part of #771 sends pendingWakeups and threadSubscriptions.
+        .filter(
+          (key) =>
+            !["yourTurn", "pendingWakeups", "threadSubscriptions"].includes(
+              key,
+            ),
+        )
         .sort(),
     );
     for (const key of Object.keys(thread)) {

@@ -6,6 +6,11 @@ import {
 } from "./agent-events.ts";
 import { HuskStateSchema, ServicesReportSchema } from "./host-protocol.ts";
 import { IdSchema, TimestampSchema } from "./projects.ts";
+import {
+  PendingWakeupSchema,
+  ThreadSubscriptionSchema,
+  WakeTurnSourceSchema,
+} from "./wakes.ts";
 
 // The browser ↔ control plane API, stage 1 (#38): the thread stream, threads,
 // turns, and the thread terminal frames. `apps/server/API.md` describes each
@@ -42,6 +47,8 @@ export type TurnUsage = z.infer<typeof TurnUsageSchema>;
  * The reader can be outside the source thread. `peer` is a Claude Code
  * session outside HD, with its peer token, and the sender is the peer's
  * owner (#675). `inReplyTo` is the `to-peer` message that it answers.
+ * `wake` is the server, from a wake of the thread (#771): `wake` in it says
+ * which kind, as `wakes.ts` describes.
  */
 export const TurnSourceSchema = z.union([
   z.literal("person"),
@@ -56,6 +63,7 @@ export const TurnSourceSchema = z.union([
     peerId: IdSchema,
     inReplyTo: IdSchema.nullable(),
   }),
+  WakeTurnSourceSchema,
 ]);
 export type TurnSource = z.infer<typeof TurnSourceSchema>;
 
@@ -82,7 +90,7 @@ export const TurnSchema = z.strictObject({
   senderUserId: IdSchema,
   text: z.string(),
   source: TurnSourceSchema,
-  /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
+  /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. A wake turn has the count of the turn that caused it plus 1 (#771). */
   hopCount: z.int().min(0),
   /** The model the turn runs with. Null is Claude Code's own default. */
   model: ModelChoiceSchema.nullable(),
@@ -101,11 +109,14 @@ export const TurnSchema = z.strictObject({
 export type Turn = z.infer<typeof TurnSchema>;
 
 /**
- * A husk's state in the API: the host agent's states, and `pending`, which
- * API.md lists but the server never sends (#624 decides if it goes).
+ * A husk's state in the API: the host agent's states, `pending`, which
+ * API.md lists but the server never sends (#624 decides if it goes), and
+ * `deleting` (#780): a Delete husk runs in the background. When it ends, the
+ * state is `deleted`, or the husk's state again if a job failed.
  */
 export const HuskViewStateSchema = z.enum([
   "pending",
+  "deleting",
   ...HuskStateSchema.options,
 ]);
 export type HuskViewState = z.infer<typeof HuskViewStateSchema>;
@@ -123,6 +134,12 @@ export const HuskViewSchema = z.strictObject({
   restored: z.boolean().nullable(),
 });
 export type HuskView = z.infer<typeof HuskViewSchema>;
+
+/**
+ * The `ThreadNotice.kind` of a Delete husk that failed in the background
+ * (#780). The message gives the reason. The husk stays.
+ */
+export const HUSK_DELETE_FAILED_KIND = "husk-delete-failed";
 
 /** One line the server posted in a thread. */
 export const ThreadNoticeSchema = z.strictObject({
@@ -225,6 +242,17 @@ export const ThreadSchema = z
      * opened the thread.
      */
     yourTurn: z.boolean().optional(),
+    /**
+     * Only in a read of one thread (`GET /api/threads/:id`, the stream's
+     * `thread` frame, and `get_thread`): the thread's pending wakeups,
+     * soonest first (#771).
+     */
+    pendingWakeups: z.array(PendingWakeupSchema).optional(),
+    /**
+     * Only where `pendingWakeups` is: the active subscriptions in which this
+     * thread is the notify thread, oldest first (#771).
+     */
+    threadSubscriptions: z.array(ThreadSubscriptionSchema).optional(),
     createdAt: TimestampSchema,
     updatedAt: TimestampSchema,
   })
@@ -400,6 +428,36 @@ export type UndeleteThreadRequest = z.input<typeof UndeleteThreadRequestSchema>;
 
 /** The status of a successful undelete. The response has no body. */
 export const UNDELETE_THREAD_STATUS = 204;
+
+/**
+ * `POST /api/threads/:id/delete-husk` (#671, #780): an empty body. Only the
+ * creator can delete the husk. The server checks the request, starts the
+ * delete in the background, and answers `DELETE_HUSK_STATUS` with the thread
+ * at once. While the delete runs, `thread.husk.state` is `deleting`. A second
+ * request while a delete runs gets the same answer and starts nothing more.
+ * A thread with no husk to delete gets the same answer, and nothing changes.
+ */
+export const DeleteHuskRequestSchema = z.object({});
+export type DeleteHuskRequest = z.input<typeof DeleteHuskRequestSchema>;
+
+/** The status of an accepted Delete husk (#780). */
+export const DELETE_HUSK_STATUS = 202;
+
+/** The body of an accepted Delete husk (#780). */
+export const DeleteHuskResponseSchema = z.strictObject({
+  thread: ThreadSchema,
+});
+export type DeleteHuskResponse = z.infer<typeof DeleteHuskResponseSchema>;
+
+/**
+ * The result of the MCP tool `delete_husk` (#780). `started` is true when a
+ * delete runs, also one that an earlier call started, and false when the
+ * thread had no husk to delete. Read the end with `get_thread`.
+ */
+export const DeleteHuskToolResultSchema = z.strictObject({
+  started: z.boolean(),
+});
+export type DeleteHuskToolResult = z.infer<typeof DeleteHuskToolResultSchema>;
 
 /**
  * `POST /api/threads/:id/retry-restore` (#738): an empty body. Any member can

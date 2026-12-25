@@ -10,6 +10,7 @@ import {
   TimestampSchema,
   TurnTokenResponseSchema,
 } from "./projects.ts";
+import { HUSK_WAKE_MAX_TEXT } from "./wakes.ts";
 
 // Messages between the control plane and a host agent. The host agent opens
 // one WebSocket to the control plane and keeps it open. Control messages
@@ -814,6 +815,67 @@ export const HuskMcpResultSchema = z.strictObject({
 });
 export type HuskMcpResult = z.infer<typeof HuskMcpResultSchema>;
 
+// Wakes from a husk (#771, W6). The relay's `POST /wake` takes the body of
+// `hd-wake`, and the host agent sends it on as `husk.wake`. The host agent
+// fills in `huskId` itself, so a husk cannot wake another husk's threads. A
+// wake needs no running turn, so a process that outlives its turn can send
+// one.
+
+/**
+ * One wake from a process in a husk. The host agent sends an unanswered
+ * `husk.wake` again after each `register.accepted`, with the same
+ * `requestId` and `wakeId`. The control plane queues at most one wake for
+ * each `wakeId`, and answers a repeat as it answered the first.
+ */
+export const HuskWakeSchema = z.strictObject({
+  type: z.literal("husk.wake"),
+  /** Unique per connection; matches the result. */
+  requestId: IdSchema,
+  huskId: HuskIdSchema,
+  /** Made by the host agent for each `POST /wake`. */
+  wakeId: z.uuid(),
+  /**
+   * The thread to wake: a subthread of the same husk (`hd-wake --thread`).
+   * Null: the husk's own thread.
+   */
+  threadId: IdSchema.nullable(),
+  /** The server cuts it to `WAKE_TEXT_MAX_CHARS` after the header `HUSK_WAKE_HEADER`. */
+  text: z.string().min(1).max(HUSK_WAKE_MAX_TEXT),
+});
+export type HuskWake = z.infer<typeof HuskWakeSchema>;
+
+export const HuskWakeErrorSchema = z.strictObject({
+  /**
+   * `not-allowed`: `threadId` is not a thread of this husk, or the husk is
+   * not on the calling host. `rate-limited`: the husk sent
+   * `HUSK_WAKES_PER_HOUR` wakes in the last hour. `dropped`: the thread is
+   * deleted, or the hop limit stops the wake. `unavailable`: the control
+   * plane could not queue the wake. The host agent also answers
+   * `unavailable` when it cannot reach the control plane before its
+   * timeout. Until then, it keeps the wake and sends it again after a
+   * reconnect. At the timeout, it drops the wake and never sends it after a
+   * later reconnect, so that a wake that `hd-wake` reported as failed is not
+   * queued, and a retry gives only one wake.
+   */
+  code: z.enum(["not-allowed", "rate-limited", "dropped", "unavailable"]),
+  message: z.string().min(1),
+});
+export type HuskWakeError = z.infer<typeof HuskWakeErrorSchema>;
+
+/**
+ * The answer to `husk.wake`. `turnId` is the queued wake turn. It can be a
+ * wake turn that was queued before, which the wake joined (W4).
+ */
+export const HuskWakeResultSchema = z.strictObject({
+  type: z.literal("husk.wake.result"),
+  requestId: IdSchema,
+  response: z.union([
+    z.strictObject({ ok: z.literal(true), turnId: IdSchema }),
+    z.strictObject({ ok: z.literal(false), error: HuskWakeErrorSchema }),
+  ]),
+});
+export type HuskWakeResult = z.infer<typeof HuskWakeResultSchema>;
+
 /** Every JSON control message a host agent sends. */
 export const HostMessageSchema = z.union([
   RegisterSchema,
@@ -827,6 +889,7 @@ export const HostMessageSchema = z.union([
   TokenRequestSchema,
   EnvRequestSchema,
   HuskMcpSchema,
+  HuskWakeSchema,
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 
@@ -845,5 +908,6 @@ export const ControlPlaneMessageSchema = z.union([
   TokenResponseSchema,
   EnvResponseSchema,
   HuskMcpResultSchema,
+  HuskWakeResultSchema,
 ]);
 export type ControlPlaneMessage = z.infer<typeof ControlPlaneMessageSchema>;

@@ -485,17 +485,17 @@ test("a late second answer to one requestId changes nothing: the call resolves o
   expect(host.connected).toBe(true);
 });
 
-test("a host agent with protocol version 17 is refused with the text to upgrade it", async () => {
-  expect(PROTOCOL_VERSION).toBe(18);
-  const host = new FakeHostAgent({ hostId: "chocolate", protocolVersion: 17 });
+test("a host agent with protocol version 18 is refused with the text to upgrade it", async () => {
+  expect(PROTOCOL_VERSION).toBe(19);
+  const host = new FakeHostAgent({ hostId: "chocolate", protocolVersion: 18 });
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply).toEqual({
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 18,
+    requiredProtocolVersion: 19,
     message:
-      "This control plane needs host protocol version 18, but the host agent speaks version 17. Upgrade the host agent.",
+      "This control plane needs host protocol version 19, but the host agent speaks version 18. Upgrade the host agent.",
   });
 });
 

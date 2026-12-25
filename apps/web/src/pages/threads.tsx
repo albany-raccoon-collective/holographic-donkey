@@ -51,6 +51,8 @@ const huskLabels: Record<string, string> = {
   running: "Husk running",
   paused: "Husk paused",
   stopped: "Husk stopped",
+  // A Delete husk runs in the background (#780).
+  deleting: "Deleting husk…",
   deleted: "Husk deleted",
   failed: "Husk failed",
 };
@@ -264,6 +266,12 @@ export function ThreadView({
     );
     setReloaded({ thread: latest, streamThreadBefore: stream.thread });
   }, [loadedThread.id, stream.thread]);
+  // Shows the thread of a reply, such as the 202 of Delete husk (#780). A
+  // stream frame that came after `before`, the stream's thread when the
+  // request started, is newer and wins.
+  const showReply = useCallback((latest: Thread, before: Thread | null) => {
+    setReloaded({ thread: latest, streamThreadBefore: before });
+  }, []);
   // The server closes the stream with 4404 right after a delete (#717), maybe
   // before a `thread` frame with `deletedAt`. Load the thread again, so the
   // page becomes read-only without a reload.
@@ -466,8 +474,9 @@ export function ThreadView({
       {deleteHuskShown && !deleted && (
         <DeleteHuskDialog
           threadId={thread.id}
+          streamThread={stream.thread}
           onClose={() => setDeleteHuskShown(false)}
-          onDeleted={reload}
+          onStarted={showReply}
         />
       )}
       {deleteShown && !deleted && (
@@ -916,34 +925,43 @@ function DeleteHuskButton({
 }
 
 /**
- * Asks the creator to confirm, then deletes the thread's husk and keeps the
- * thread and the husk's saved work (#671).
+ * Asks the creator to confirm, then starts the delete of the thread's husk,
+ * which keeps the thread and the husk's saved work (#671). The server
+ * answers 202 at once and deletes in the background (#780), so the dialog
+ * closes on the reply. The page shows "Deleting husk…", and the stream shows
+ * the end, or a notice if the delete failed.
  */
 function DeleteHuskDialog({
   threadId,
+  streamThread,
   onClose,
-  onDeleted,
+  onStarted,
 }: {
   threadId: string;
+  /** The stream's thread when the dialog renders. */
+  streamThread: Thread | null;
   onClose: () => void;
-  onDeleted: () => Promise<void>;
+  /** Gets the reply's thread, and the stream's thread at the click. */
+  onStarted: (thread: Thread, before: Thread | null) => void;
 }) {
   const action = useAction();
-  const remove = () =>
-    action.run(
+  const remove = () => {
+    const before = streamThread;
+    return action.run(
       async () => {
-        await api.post(
+        const { thread } = await api.post<{ thread: Thread }>(
           `/api/threads/${encodeURIComponent(threadId)}/delete-husk`,
           {},
         );
         onClose();
-        await onDeleted();
+        onStarted(thread, before);
       },
       (cause) =>
         cause instanceof ApiError && cause.code === "turn-active"
           ? TURN_ACTIVE_TEXT
           : errorText(cause),
     );
+  };
   return (
     <div className="overlay">
       <div

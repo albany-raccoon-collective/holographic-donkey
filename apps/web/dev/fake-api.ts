@@ -251,6 +251,8 @@ const DEFAULT_MAX_CONCURRENT_TURNS = 2;
 const PORTAL_DOMAIN = "local";
 /** How long a fake template build takes. */
 const BUILD_MS = 20_000;
+/** How long a Delete husk runs in the background (#780). */
+const DELETE_HUSK_MS = 8_000;
 /**
  * The fake's reply to a message with the word "markdown" (#486): each
  * Markdown element, a long code line, and hostile input that must show as
@@ -3675,6 +3677,10 @@ export function createFakeApi({
         "A subthread runs in the husk of the thread that started it. Delete the husk from that thread.",
       );
     }
+    // A second request while the delete runs starts nothing more (#780).
+    if (thread.husk?.state === "deleting") {
+      return json(202, { thread: threadView(thread, c.me().user.id) });
+    }
     const busy = huskThreads(thread).some((t) =>
       threadTurns(t).some(
         (x) => x.status === "queued" || x.status === "running",
@@ -3687,11 +3693,18 @@ export function createFakeApi({
         "A turn is queued or running in this husk. Wait for it to end, or cancel it, then delete the husk.",
       );
     }
-    if (thread.husk && thread.husk.state !== "deleted") {
-      thread.husk.state = "deleted";
+    const husk = thread.husk;
+    if (husk && ["running", "paused", "stopped"].includes(husk.state)) {
+      // The delete runs in the background, as on the server (#780).
+      husk.state = "deleting";
       broadcastThread(thread);
+      setTimeout(() => {
+        if (husk.state !== "deleting") return;
+        husk.state = "deleted";
+        broadcastThread(thread);
+      }, DELETE_HUSK_MS);
     }
-    return json(204, null);
+    return json(202, { thread: threadView(thread, c.me().user.id) });
   });
   route("POST", "/api/threads/:id/unarchive", active, (c) => {
     const thread = writableThread(c, c.params[0]);

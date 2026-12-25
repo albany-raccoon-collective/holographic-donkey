@@ -191,6 +191,29 @@ test("a control plane with heartbeats off stays silent but still resends jobs", 
   expect((await result).ok).toBe(true);
 });
 
+test("a held job runs until completeJobs, and the other jobs still complete (#780)", async () => {
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    hold: (job) => job.kind === "pause",
+  });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  let paused = false;
+  const pause = cp
+    .sendJob("chocolate", { kind: "pause", huskId: "husk-1" })
+    .then((result) => {
+      paused = true;
+      return result;
+    });
+  await settle();
+  expect(paused).toBe(false);
+  expect(host.husks.get("husk-1")).toBe("running");
+  host.completeJobs();
+  expect((await pause).ok).toBe(true);
+  expect(host.husks.get("husk-1")).toBe("paused");
+});
+
 test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();
@@ -914,7 +937,7 @@ test("the fake host agent sends its instance kind in register, vm by default", a
 });
 
 test("a version 17 host agent's register with no instanceKind gets register.rejected from the fake control plane", async () => {
-  expect(PROTOCOL_VERSION).toBe(18);
+  expect(PROTOCOL_VERSION).toBe(19);
   const cp = new FakeControlPlane();
   const [hostEnd, cpEnd] = createTransportPair();
   cp.accept(cpEnd);
@@ -940,9 +963,9 @@ test("a version 17 host agent's register with no instanceKind gets register.reje
   const rejection: RegisterRejected = {
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 18,
+    requiredProtocolVersion: 19,
     message:
-      "This control plane needs host protocol version 18, but the host agent speaks version 17. Upgrade the host agent.",
+      "This control plane needs host protocol version 19, but the host agent speaks version 17. Upgrade the host agent.",
   };
   expect(received).toEqual([rejection]);
   expect(cp.rejections).toEqual([rejection]);
@@ -958,7 +981,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(18);
+  expect(PROTOCOL_VERSION).toBe(19);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

@@ -2849,10 +2849,12 @@ export class Turns {
       const newId = crypto.randomUUID();
       hostId = hub.place(
         { size, gpus: 0 },
-        backupHost ?? undefined,
-        retryHost !== undefined,
-        newId,
-        vmOnly,
+        {
+          prefer: backupHost ?? undefined,
+          only: retryHost !== undefined,
+          huskId: newId,
+          vmOnly,
+        },
       );
       if (!hostId) {
         await this.husks.evict(

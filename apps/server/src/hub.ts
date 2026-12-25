@@ -104,6 +104,18 @@ interface Connection {
   queue: Promise<void>;
 }
 
+/** The options of `HostHub.place`. */
+export interface PlaceOptions {
+  /** This host gets the husk if it has room, such as the host with a backup. */
+  prefer?: string;
+  /** With `prefer`, no other host gets the husk. */
+  only?: boolean;
+  /** Names the reservation for `unplace` and `hold`. */
+  huskId?: string;
+  /** Only a host of kind `vm` gets the husk, as for a project with nested Incus (#809). */
+  vmOnly?: boolean;
+}
+
 export class HostHub {
   readonly jobs: JobQueue;
   handlers?: HubHandlers;
@@ -206,19 +218,10 @@ export class HostHub {
 
   /**
    * Picks a connected host with room for `need`, and reserves the room.
-   * `prefer` gets the husk if it has room, such as the host with a backup.
-   * With `only`, no other host gets it. `huskId` names the reservation for
-   * `unplace` and `hold`. The next capacity report drops it, unless `hold`
-   * holds it. With `vmOnly`, only a host of kind `vm` gets it, as for a
-   * project with nested Incus (#809).
+   * The next capacity report drops the reservation, unless `hold` holds it.
    */
-  place(
-    need: Need,
-    prefer?: string,
-    only = false,
-    huskId?: string,
-    vmOnly = false,
-  ): string | undefined {
+  place(need: Need, options: PlaceOptions = {}): string | undefined {
+    const { prefer, only = false, huskId, vmOnly = false } = options;
     const candidates: Candidate[] = [];
     for (const connection of this.connections.values()) {
       const capacity =

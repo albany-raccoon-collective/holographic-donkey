@@ -1791,6 +1791,69 @@ describe("nested Incus only on VM hosts (#809)", () => {
     await until(() => spawns(vm.agent).length === 1);
   });
 
+  test("with the VM host full, a nested turn waits for room, and an idle husk on a container host is not evicted", async () => {
+    const alice = await owner();
+    const vm = await connectHost(h, "host-v", {
+      host: { instanceKind: "vm", capacity: room(0) },
+    });
+    const container = await connectHost(h, "host-c", {
+      host: { instanceKind: "container", capacity: room(0) },
+    });
+    // An idle paused husk of a plain thread on the container host, out of
+    // the eviction window, so an eviction there would stop it.
+    const plain = await thread(alice, await project(alice));
+    const old = new Date(h.clock.t - 24 * 60 * 60 * 1000);
+    await h.db.query(
+      `INSERT INTO husks (id, thread_id, host_id, state, last_work_at, last_interaction_at)
+       VALUES ('idle-husk', $1, 'host-c', 'paused', $2, $2)`,
+      [plain, old],
+    );
+    const nested = await thread(alice, await nestedProject(alice));
+    expect((await send(alice, nested)).status).toBe(202);
+    await until(
+      async () => (await turns(alice, nested))[0]?.waiting === "room",
+    );
+    await h.app.services.turns.idle();
+    await delivered("host-c", container.agent);
+    await delivered("host-v", vm.agent);
+    // The container host got only its template builds: no stop, no spawn.
+    const jobIds = (agent: { runs: Map<string, number> }) =>
+      [...agent.runs.keys()].filter(
+        (id) => !id.startsWith("build:") && !id.startsWith("probe:"),
+      );
+    expect(jobIds(container.agent)).toEqual([]);
+    expect(jobIds(vm.agent)).toEqual([]);
+    const [idle] = await h.db.query(
+      "SELECT state FROM husks WHERE id = 'idle-husk'",
+    );
+    expect(idle?.state).toBe("paused");
+  });
+
+  test("a restore retry whose backup host is offline fails at once when only a container host is online", async () => {
+    const alice = await owner();
+    await addHost(h, "host-gone");
+    const container = await connectHost(h, "host-c", {
+      host: { instanceKind: "container" },
+    });
+    const nested = await thread(alice, await nestedProject(alice));
+    await h.db.query(
+      `INSERT INTO husks (id, thread_id, host_id, state, last_work_at, last_interaction_at, backup_host_id)
+       VALUES ('old-husk', $1, 'host-gone', 'deleted', $2, $2, 'host-gone')`,
+      [nested, new Date(h.clock.t)],
+    );
+    await h.db.query(
+      "UPDATE threads SET restore_retried_at = $2 WHERE id = $1",
+      [nested, new Date(h.clock.t)],
+    );
+    expect((await send(alice, nested)).status).toBe(202);
+    expect(await ended(alice, nested)).toMatchObject({
+      status: "failed",
+      reason: NESTED_INCUS_NO_VM_HOST_REASON,
+    });
+    await delivered("host-c", container.agent);
+    expect(spawns(container.agent)).toHaveLength(0);
+  });
+
   test("a restore retry that can go only to a container host fails with the reason", async () => {
     const alice = await owner();
     const vm = await connectHost(h, "host-v", { host: { instanceKind: "vm" } });

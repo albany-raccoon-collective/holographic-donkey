@@ -1798,9 +1798,12 @@ describe("delete husk (#671)", () => {
     expect(on.parentElement?.hasAttribute("title")).toBe(false);
   });
 
-  test("deletes after confirmation, stays on the thread, and shows the deleted husk", async () => {
+  const huskText = (page: Element) =>
+    page.querySelector(".husk-state")?.textContent ?? "";
+
+  test("closes the dialog on the 202, shows Deleting husk…, then the end state from the stream (#780)", async () => {
     history.replaceState(null, "", "/threads/thread-1");
-    const { page } = await openThread();
+    const { page, socket } = await openThread();
     const confirm = await openDialog(page);
     expect(confirm.textContent).toContain("The husk's VM is deleted");
     expect(confirm.textContent).toContain(
@@ -1810,18 +1813,71 @@ describe("delete husk (#671)", () => {
       "The next message starts a new husk and restores the saved work into it.",
     );
     expect(net.sent(path)).toHaveLength(0);
-    net.answer(path, { status: 204 });
-    net.answer(getPath, {
-      status: 200,
-      body: { thread: huskIn("deleted") },
-    });
+    net.answer(path, { status: 202, body: { thread: huskIn("deleting") } });
     await step(() => button(confirm, "Delete husk").click());
     await settle();
     expect(net.sent(path)).toEqual([expect.objectContaining({ body: {} })]);
     expect(net.sent("DELETE /api/threads/thread-1")).toHaveLength(0);
+    // The page shows the reply's thread, and loads nothing more.
+    expect(net.sent(getPath)).toHaveLength(0);
     expect(dialog(page)).toBeNull();
     expect(location.pathname).toBe("/threads/thread-1");
+    expect(huskText(page)).toContain("Deleting husk…");
     expect(() => button(page, "Delete husk")).toThrow();
+    // The message box does not wait on the delete.
+    const composer = page.querySelector<HTMLTextAreaElement>("textarea");
+    expect(composer).not.toBeNull();
+    expect(composer?.disabled).toBe(false);
+
+    await step(() =>
+      socket.send({ type: "thread", thread: huskIn("deleted") }),
+    );
+    expect(huskText(page)).toContain("Husk deleted");
+    expect(huskText(page)).not.toContain("Deleting husk…");
+  });
+
+  test("a failed delete shows the husk again and the notice from the stream (#780)", async () => {
+    const { page, socket } = await openThread();
+    const confirm = await openDialog(page);
+    net.answer(path, { status: 202, body: { thread: huskIn("deleting") } });
+    await step(() => button(confirm, "Delete husk").click());
+    await settle();
+    expect(huskText(page)).toContain("Deleting husk…");
+    const message =
+      "The host did not delete the husk. The husk did not stop: timeout";
+    await step(() =>
+      socket.send({
+        type: "thread",
+        thread: {
+          ...huskIn("running"),
+          notices: [
+            {
+              message,
+              kind: "husk-delete-failed",
+              at: "2026-12-25T00:00:00Z",
+            },
+          ],
+        },
+      }),
+    );
+    expect(huskText(page)).toContain("Husk running");
+    expect(page.querySelector(".thread-notice")?.textContent).toContain(
+      message,
+    );
+    expect(button(page, "Delete husk").disabled).toBe(false);
+  });
+
+  test("a stream frame that comes before the 202 wins over the reply's thread (#780)", async () => {
+    const { page, socket } = await openThread();
+    const confirm = await openDialog(page);
+    net.answer(path, { status: 202, body: { thread: huskIn("deleting") } });
+    await step(() => {
+      button(confirm, "Delete husk").click();
+      socket.send({ type: "thread", thread: huskIn("deleted") });
+    });
+    await settle();
+    expect(dialog(page)).toBeNull();
+    expect(huskText(page)).toContain("Husk deleted");
   });
 
   test("Cancel closes the dialog and deletes nothing", async () => {

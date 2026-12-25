@@ -243,6 +243,8 @@ const DEFAULT_MAX_CONCURRENT_TURNS = 2;
 const PORTAL_DOMAIN = "local";
 /** How long a fake template build takes. */
 const BUILD_MS = 20_000;
+/** How long a Delete husk runs in the background (#780). */
+const DELETE_HUSK_MS = 8_000;
 /**
  * The fake's reply to a message with the word "markdown" (#486): each
  * Markdown element, a long code line, and hostile input that must show as
@@ -1367,6 +1369,10 @@ export function createFakeApi({
       kind: t.huskThreadId ? "subthread" : "thread",
       huskThreadId: t.huskThreadId ?? null,
       restoreFailed: t.restoreFailed ?? null,
+      // The fake has no thread visibility (#718), but the stream's check of a
+      // `thread` frame needs both fields, so the page uses the frame (#780).
+      visibility: "private",
+      member: true,
       notices: (t.notices ?? [])
         .slice(-50)
         .map((notice) => ({ kind: null, ...notice })),
@@ -3487,6 +3493,10 @@ export function createFakeApi({
         "A subthread runs in the husk of the thread that started it. Delete the husk from that thread.",
       );
     }
+    // A second request while the delete runs starts nothing more (#780).
+    if (thread.husk?.state === "deleting") {
+      return json(202, { thread: threadView(thread) });
+    }
     const busy = huskThreads(thread).some((t) =>
       threadTurns(t).some(
         (x) => x.status === "queued" || x.status === "running",
@@ -3499,11 +3509,18 @@ export function createFakeApi({
         "A turn is queued or running in this husk. Wait for it to end, or cancel it, then delete the husk.",
       );
     }
-    if (thread.husk && thread.husk.state !== "deleted") {
-      thread.husk.state = "deleted";
+    const husk = thread.husk;
+    if (husk && ["running", "paused", "stopped"].includes(husk.state)) {
+      // The delete runs in the background, as on the server (#780).
+      husk.state = "deleting";
       broadcast(thread, { type: "thread", thread: threadView(thread) });
+      setTimeout(() => {
+        if (husk.state !== "deleting") return;
+        husk.state = "deleted";
+        broadcast(thread, { type: "thread", thread: threadView(thread) });
+      }, DELETE_HUSK_MS);
     }
-    return json(204, null);
+    return json(202, { thread: threadView(thread) });
   });
   route("POST", "/api/threads/:id/unarchive", active, (c) => {
     const thread = memberThread(c, c.params[0]);

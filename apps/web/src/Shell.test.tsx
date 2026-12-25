@@ -654,3 +654,201 @@ describe("Public section (#718)", () => {
     expect(marks).toEqual(["Public", null]);
   });
 });
+
+describe("Pinned section (#784)", () => {
+  const pinned = (id: string, at: string, change: Partial<Thread> = {}) =>
+    thread(id, { pinned: true, pinnedAt: at, ...change });
+  const pinnedSection = (page: Element) => {
+    const found = page.querySelector<HTMLElement>("section.sidebar-pinned");
+    if (!found) throw new Error("no Pinned section");
+    return found;
+  };
+  const pinControl = (page: Element, label: string) => {
+    const found = page.querySelector<HTMLButtonElement>(
+      `button.pin-button[aria-label="${label}"]`,
+    );
+    if (!found) throw new Error(`no control "${label}"`);
+    return found;
+  };
+
+  test("is first, in pin order, newest pin first, and no pinned thread shows again", async () => {
+    const page = await open([
+      thread("a", { yourTurn: true }),
+      pinned("b", "2026-12-20T00:00:00Z"),
+      pinned("c", "2026-12-22T00:00:00Z", { activeTurnId: "turn-c" }),
+      pinned("d", "2026-12-21T00:00:00Z", {
+        archivedAt: "2026-12-11T00:00:00Z",
+      }),
+      thread("e", { archivedAt: "2026-12-11T00:00:00Z" }),
+      thread("f", { pinned: false, pinnedAt: null }),
+    ]);
+    expect(groups(page)).toEqual([
+      ["Pinned", ["Title c", "Title d", "Title b"]],
+      ["Your turn", ["Title a"]],
+      ["Inactive", ["Title f"]],
+      ["Archived", ["Title e"]],
+    ]);
+    // Each row is in the sidebar one time only.
+    const hrefs = [...page.querySelectorAll(".sidebar-thread")].map((l) =>
+      l.getAttribute("href"),
+    );
+    expect(new Set(hrefs).size).toBe(hrefs.length);
+    // The section is a labelled region, and it is open.
+    const section = pinnedSection(page);
+    expect(section.getAttribute("aria-label")).toBe("Pinned");
+    expect(section.querySelector("ul")?.hidden).toBe(false);
+  });
+
+  test("has no section when no thread is pinned", async () => {
+    const page = await open([thread("a")]);
+    expect(page.querySelector("section.sidebar-pinned")).toBeNull();
+    expect(groups(page)).toEqual([["Inactive", ["Title a"]]]);
+  });
+
+  test("the section and its rows are sticky at the top of the list, and scroll inside at 40% of the list height", async () => {
+    const page = await open([pinned("a", "2026-12-20T00:00:00Z")]);
+    // The section is in the list's scroll area, so it sticks to its top.
+    expect(pinnedSection(page).parentElement?.className).toBe(
+      "sidebar-threads",
+    );
+    const css = await Bun.file(
+      new URL("./styles.css", import.meta.url).pathname,
+    ).text();
+    const rule = css.match(/\n\.sidebar-pinned \{([^}]*)\}/)?.[1] ?? "";
+    const props = Object.fromEntries(
+      rule
+        .split(";")
+        .map((p) => p.trim().split(/:\s*/))
+        .filter((p) => p.length === 2),
+    );
+    expect(props).toMatchObject({
+      position: "sticky",
+      top: "0",
+      "max-height": "40%",
+      "overflow-y": "auto",
+      background: "var(--panel)",
+    });
+    expect(Number(props["z-index"])).toBeGreaterThan(0);
+    const list = css.match(/\n\.sidebar-threads \{([^}]*)\}/)?.[1] ?? "";
+    expect(list).toContain("overflow-y: auto");
+  });
+
+  test("a row's control pins the thread and loads the list again", async () => {
+    const page = await open([thread("a"), thread("b")]);
+    const control = pinControl(page, "Pin Title a");
+    expect(control.title).toBe("Pin Title a");
+    net.answer("PUT /api/threads/a/pin", { status: 204 });
+    answerThreads([pinned("a", "2026-12-25T00:00:00Z"), thread("b")]);
+    await step(() => control.click());
+    await settle();
+    expect(net.sent("PUT /api/threads/a/pin")).toHaveLength(1);
+    expect(net.sent("GET /api/threads")).toHaveLength(2);
+    expect(groups(page)).toEqual([
+      ["Pinned", ["Title a"]],
+      ["Inactive", ["Title b"]],
+    ]);
+    expect(pinControl(page, "Unpin Title a").className).toContain("pinned");
+  });
+
+  test("a pinned row's control unpins the thread, and the thread goes back to its group", async () => {
+    const page = await open([pinned("a", "2026-12-20T00:00:00Z")]);
+    net.answer("DELETE /api/threads/a/pin", { status: 204 });
+    answerThreads([thread("a", { pinned: false, pinnedAt: null })]);
+    await step(() => pinControl(page, "Unpin Title a").click());
+    await settle();
+    expect(net.sent("DELETE /api/threads/a/pin")).toHaveLength(1);
+    expect(groups(page)).toEqual([["Inactive", ["Title a"]]]);
+  });
+
+  test("shows the limit error at the row, and the thread stays unpinned", async () => {
+    const page = await open([thread("a")]);
+    net.answer("PUT /api/threads/a/pin", {
+      status: 409,
+      body: { error: { code: "pin-limit", message: "limit" } },
+    });
+    await step(() => pinControl(page, "Pin Title a").click());
+    await settle();
+    expect(page.querySelector(".pin-error")?.textContent).toBe(
+      "You have 20 pinned threads, the maximum. Unpin one first.",
+    );
+    expect(pinControl(page, "Pin Title a")).toBeTruthy();
+    expect(net.sent("GET /api/threads")).toHaveLength(1);
+  });
+
+  test("opens the collapsed Pinned section of the open thread", async () => {
+    globalThis.localStorage.setItem(
+      `hd.prefs.${COLLAPSED_PREF}`,
+      JSON.stringify({ Pinned: true }),
+    );
+    history.replaceState(null, "", "/threads/a");
+    const page = await open([pinned("a", "2026-12-20T00:00:00Z")]);
+    expect(pinnedSection(page).querySelector("ul")?.hidden).toBe(false);
+  });
+
+  test("a pinned public thread is in Pinned and not in Public, and a public row has a control", async () => {
+    const other = { creatorUserId: bob.id, members: [bob], member: false };
+    const page = await open([
+      pinned("pub", "2026-12-20T00:00:00Z", {
+        ...other,
+        visibility: "public-read",
+      }),
+    ]);
+    net.answer("GET /api/threads?public=true", {
+      status: 200,
+      body: {
+        threads: [
+          thread("pub", {
+            ...other,
+            visibility: "public-read",
+            pinned: true,
+            pinnedAt: "2026-12-20T00:00:00Z",
+          }),
+          thread("open", { ...other, visibility: "public-read" }),
+        ],
+      },
+    });
+    const publicHeading = page.querySelector<HTMLButtonElement>(
+      ".sidebar-public h2 > button",
+    );
+    await step(() => publicHeading?.click());
+    await settle();
+    const publicSection = page.querySelector(".sidebar-public");
+    expect(
+      [...(publicSection?.querySelectorAll(".sidebar-thread") ?? [])].map((l) =>
+        l.getAttribute("href"),
+      ),
+    ).toEqual(["/threads/open"]);
+    expect(publicSection?.querySelector(".sidebar-count")?.textContent).toBe(
+      "1",
+    );
+    expect(pinControl(page, "Pin Title open")).toBeTruthy();
+    expect(
+      pinnedSection(page).querySelector(".sidebar-thread")?.textContent,
+    ).toContain("Title pub");
+  });
+
+  test("a deleted row has no control", async () => {
+    const page = await open([thread("a")]);
+    net.answer("GET /api/threads?deleted=true", {
+      status: 200,
+      body: {
+        threads: [
+          thread("gone", {
+            deletedAt: "2026-12-12T00:00:00Z",
+            pinned: true,
+            pinnedAt: "2026-12-11T00:00:00Z",
+          }),
+        ],
+      },
+    });
+    const heading = page.querySelector<HTMLButtonElement>(
+      ".sidebar-deleted h2 > button",
+    );
+    await step(() => heading?.click());
+    await settle();
+    const deletedSection = page.querySelector(".sidebar-deleted");
+    expect(deletedSection?.querySelector(".sidebar-thread")).toBeTruthy();
+    expect(deletedSection?.querySelector(".pin-button")).toBeNull();
+    expect(page.querySelector("section.sidebar-pinned")).toBeNull();
+  });
+});

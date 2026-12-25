@@ -26,6 +26,7 @@ import {
   type HuskView,
   type HuskViewState,
   type InviteInfo,
+  MAX_PINS,
   MAX_PORT,
   MAX_PORTALS,
   type McpTokenView,
@@ -133,7 +134,7 @@ export type {
   SessionInfo,
 };
 // The portal limits (#78 D7) come from protocol.
-export { MAX_PORT, MAX_PORTALS, MIN_PORT };
+export { MAX_PINS, MAX_PORT, MAX_PORTALS, MIN_PORT };
 export type SecondFactors = SecondFactorStatus;
 /** The response to adding a TOTP app or a passkey. */
 export type { FactorAdded };
@@ -223,7 +224,7 @@ export class Api {
   post<T>(path: string, body: unknown = {}) {
     return this.request<T>("POST", path, body);
   }
-  put<T>(path: string, body: unknown) {
+  put<T>(path: string, body?: unknown) {
     return this.request<T>("PUT", path, body);
   }
   patch<T>(path: string, body: unknown) {
@@ -364,6 +365,7 @@ const errorTexts: Partial<Record<ErrorCode, string>> = {
     "The host did not delete the saved work, so nothing changed. The host can be offline. Try again later.",
   "invalid-port": `A port is a whole number from ${MIN_PORT} to ${MAX_PORT}.`,
   "portal-limit": `This thread has ${MAX_PORTALS} portals, the maximum. Delete one first.`,
+  "pin-limit": `You have ${MAX_PINS} pinned threads, the maximum. Unpin one first.`,
   "project-has-threads": "Delete the threads of this project first.",
   "thread-has-subthreads":
     "Subthreads share the husk of this thread. Delete the subthreads first, then delete this thread.",

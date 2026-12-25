@@ -1211,3 +1211,37 @@ describe("fake API thread visibility (#718)", () => {
     ).toMatchObject({ status: 403, code: "forbidden" });
   });
 });
+
+describe("fake API thread pins (#784)", () => {
+  type Listed = {
+    id: string;
+    member: boolean;
+    pinned?: boolean;
+    pinnedAt?: string | null;
+  };
+  const list = async (api: Api, query = "") =>
+    (await api.get<{ threads: Listed[] }>(`/api/threads${query}`)).threads;
+  const refusal = (request: Promise<unknown>) =>
+    request.catch((cause: unknown) => cause);
+
+  test("a pin is per user, and adds a pinned public thread to the list", async () => {
+    const { api } = setup();
+    await logIn(api, "alice");
+    expect((await list(api)).every((t) => t.pinned === false)).toBe(true);
+    await api.put("/api/threads/thread-1/pin");
+    await api.put("/api/threads/thread-18/pin");
+    const listed = new Map((await list(api)).map((t) => [t.id, t]));
+    expect(listed.get("thread-1")?.pinned).toBe(true);
+    expect(listed.get("thread-1")?.pinnedAt).toEqual(expect.any(String));
+    expect(listed.get("thread-18")).toMatchObject({
+      member: false,
+      pinned: true,
+    });
+    // Bob's private thread cannot be pinned.
+    expect(await refusal(api.put("/api/threads/thread-11/pin"))).toMatchObject({
+      status: 404,
+    });
+    await api.delete("/api/threads/thread-18/pin");
+    expect((await list(api)).map((t) => t.id)).not.toContain("thread-18");
+  });
+});

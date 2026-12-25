@@ -3,6 +3,7 @@ import { api, type Thread, type User } from "./api.ts";
 import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
+import { PinButton, pinnedThreads } from "./thread/Pin.tsx";
 import { isSubthread, SubthreadBadge } from "./thread/ThreadFamily.tsx";
 import { PublicBadge } from "./thread/Visibility.tsx";
 import { ErrorText, useLoad } from "./ui.tsx";
@@ -72,21 +73,28 @@ export function Shell({
 
   const all = threads.data?.threads ?? [];
   // The server sends the newest thread first, and each group keeps that order.
-  // Each thread is in one group: Archived first, then Active, then Your turn.
+  // Each thread is in one group: Pinned first (#784), then Archived, then
+  // Active, then Your turn. A pinned thread is only in Pinned, newest pin
+  // first, also when it is archived.
   const group = (t: Thread) =>
-    t.archivedAt
-      ? "Archived"
-      : t.activeTurnId || t.turnQueued
-        ? "Active"
-        : t.yourTurn
-          ? "Your turn"
-          : "Inactive";
+    t.pinned
+      ? PINNED
+      : t.archivedAt
+        ? "Archived"
+        : t.activeTurnId || t.turnQueued
+          ? "Active"
+          : t.yourTurn
+            ? "Your turn"
+            : "Inactive";
   const groups: [string, Thread[]][] = [
-    "Your turn",
-    "Active",
-    "Inactive",
-    "Archived",
-  ].map((name) => [name, all.filter((t) => group(t) === name)]);
+    [PINNED, pinnedThreads(all)],
+    ...["Your turn", "Active", "Inactive", "Archived"].map(
+      (name): [string, Thread[]] => [
+        name,
+        all.filter((t) => group(t) === name),
+      ],
+    ),
+  ];
   // The group of the open thread opens, so the open thread is always in view.
   // This does not change the stored choice, so the group closes again after
   // a reload on another page.
@@ -116,6 +124,24 @@ export function Shell({
     ["/settings/github", "GitHub"],
     ["/settings/peers", "Peers"],
   ];
+  // A pinned public thread is in Pinned, from the default list, and not again
+  // in Public (#784).
+  const publicShown = publicThreads.data && {
+    threads: publicThreads.data.threads.filter((t) => !t.pinned),
+  };
+  const row = (thread: Thread, pin = true) => (
+    <div className="sidebar-row">
+      <ThreadLink thread={thread} me={user} path={path} onNavigate={close} />
+      {pin && (
+        <PinButton
+          thread={thread}
+          pinned={thread.pinned === true}
+          onChanged={reload}
+          compact
+        />
+      )}
+    </div>
+  );
   const navLink = (to: string, label: string) => (
     <Link
       key={to}
@@ -166,7 +192,11 @@ export function Shell({
           {groups.map(
             ([name, list]) =>
               list.length > 0 && (
-                <section key={name} aria-label={name}>
+                <section
+                  key={name}
+                  aria-label={name}
+                  className={name === PINNED ? "sidebar-pinned" : undefined}
+                >
                   <h2 className="sidebar-label">
                     <button
                       type="button"
@@ -181,14 +211,7 @@ export function Shell({
                   </h2>
                   <ul id={groupId(name)} hidden={collapsed[name]}>
                     {list.map((thread) => (
-                      <li key={thread.id}>
-                        <ThreadLink
-                          thread={thread}
-                          me={user}
-                          path={path}
-                          onNavigate={close}
-                        />
-                      </li>
+                      <li key={thread.id}>{row(thread)}</li>
                     ))}
                   </ul>
                 </section>
@@ -200,17 +223,10 @@ export function Shell({
           <LazySection
             name={PUBLIC}
             open={publicOpen}
-            loaded={publicThreads}
+            loaded={{ data: publicShown, error: publicThreads.error }}
             empty="No public threads of other users."
             onToggle={() => toggle(PUBLIC)}
-            renderThread={(thread) => (
-              <ThreadLink
-                thread={thread}
-                me={user}
-                path={path}
-                onNavigate={close}
-              />
-            )}
+            renderThread={(thread) => row(thread)}
           />
           <LazySection
             name={DELETED}
@@ -218,14 +234,7 @@ export function Shell({
             loaded={deleted}
             empty="No deleted threads."
             onToggle={() => toggle(DELETED)}
-            renderThread={(thread) => (
-              <ThreadLink
-                thread={thread}
-                me={user}
-                path={path}
-                onNavigate={close}
-              />
-            )}
+            renderThread={(thread) => row(thread, false)}
           />
         </nav>
         <nav className="sidebar-foot" aria-label="Pages">
@@ -248,6 +257,8 @@ export function Shell({
 
 /** The stored map of group name to true when the group is collapsed (#609). */
 export const COLLAPSED_PREF = "sidebar.collapsed";
+/** The sidebar section of the reader's pinned threads, at the top (#784). */
+const PINNED = "Pinned";
 /** The sidebar section of the deleted threads (#717). */
 const DELETED = "Deleted";
 /** The sidebar section of other users' public threads (#718). */

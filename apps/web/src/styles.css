@@ -409,6 +409,79 @@ details[open] > summary > .tool-summary {
   margin: 12px 8px;
 }
 
+/*
+ * Pinned (#784): the section stays at the top of the thread list while the
+ * rest scrolls under it. If its rows take more than 40% of the list height,
+ * it scrolls inside itself. The negative margin covers the list's padding,
+ * so no row shows beside it.
+ */
+.sidebar-pinned {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  max-height: 40%;
+  overflow-y: auto;
+  margin: 0 -8px;
+  padding: 0 8px 4px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+/* A thread row: the link, and its pin control at the end (#784). */
+.sidebar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.sidebar-row > .sidebar-thread {
+  flex: 1;
+  min-width: 0;
+}
+
+.pin-button {
+  display: flex;
+  padding: 4px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  opacity: 0;
+}
+
+.pin-button svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+}
+
+.pin-button.pinned {
+  color: var(--accent);
+}
+
+.pin-button.pinned svg {
+  fill: currentColor;
+}
+
+/* An unpinned row shows its control on hover and on keyboard focus. */
+.pin-button:focus-visible,
+.pin-button.pinned,
+.sidebar-row:hover .pin-button {
+  opacity: 1;
+}
+
+/* A touch screen has no hover, so each control shows. */
+@media (hover: none) {
+  .pin-button {
+    opacity: 1;
+  }
+}
+
+.pin-error {
+  flex-basis: 100%;
+  font-size: 12px;
+  padding: 0 8px;
+}
+
 .sidebar-foot {
   border-top: 1px solid var(--border);
   padding: 4px 8px 8px;

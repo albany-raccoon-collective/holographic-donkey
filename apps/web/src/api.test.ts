@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AdminHostListResponseSchema,
+  HuskViewSchema,
   UsageResponseSchema,
 } from "@holographic-donkey/protocol";
 import {
@@ -75,6 +76,17 @@ const putCredential = (api: Api, value: string) =>
     kind: "api-key",
     value,
   });
+
+test("each husk view of the fake API parses with the strict schema (#814)", async () => {
+  const { api } = setup();
+  await logIn(api);
+  const { threads } = await api.get<{ threads: { husk: unknown }[] }>(
+    "/api/threads",
+  );
+  const husks = threads.map((t) => t.husk).filter((h) => h !== null);
+  expect(husks.length).toBeGreaterThan(0);
+  for (const husk of husks) expect(HuskViewSchema.parse(husk).kind).toBe("vm");
+});
 
 describe("Api", () => {
   test("sends the right CSRF token on every request that changes data", async () => {

@@ -144,6 +144,7 @@ describe("sidebar", () => {
           stopsAt: null,
           deletesAt: null,
           restored: null,
+          kind: "vm",
         },
       }),
     ]);

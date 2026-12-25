@@ -126,7 +126,7 @@ export class IncusLostError extends Error {
 }
 
 /** Keeps the last STDERR_TAIL_BYTES bytes of a stream of chunks. */
-class Tail {
+export class Tail {
   private bytes = new Uint8Array(0);
 
   push(chunk: Uint8Array): void {

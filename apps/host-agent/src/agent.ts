@@ -1221,16 +1221,40 @@ export class HostAgent {
     );
     this.relays.set(huskId, relay);
     void this.serveRelay(huskId, relay);
+    this.restartOnExit(huskId, relay, {
+      name: "the token relay",
+      processes: this.relays,
+      tries: this.relayRestarts,
+      start: () => this.startRelay(huskId),
+    });
+  }
+
+  /**
+   * When `child` exits by itself, forgets it in `processes` and calls
+   * `start` after restartDelay, if the husk still runs (#801). A stop or a
+   * delete removes the process from `processes` first, so it does not start
+   * again.
+   */
+  private restartOnExit(
+    huskId: string,
+    child: HuskProcess,
+    restart: {
+      name: string;
+      processes: Map<string, HuskProcess>;
+      tries: Map<string, number>;
+      start: () => void;
+    },
+  ): void {
     const startedAt = this.clock.now();
-    void relay.exited.then((code) => {
-      if (this.relays.get(huskId) !== relay) return;
-      this.relays.delete(huskId);
-      const delay = this.restartDelay(this.relayRestarts, huskId, startedAt);
+    void child.exited.then((code) => {
+      if (restart.processes.get(huskId) !== child) return;
+      restart.processes.delete(huskId);
+      const delay = this.restartDelay(restart.tries, huskId, startedAt);
       this.log(
-        `the token relay in husk ${huskId} exited with code ${code}; it starts again in ${delay} ms`,
+        `${restart.name} in husk ${huskId} exited with code ${code}; it starts again in ${delay} ms`,
       );
       this.clock.setTimeout(() => {
-        if (this.husks.get(huskId) === "running") this.startRelay(huskId);
+        if (this.husks.get(huskId) === "running") restart.start();
       }, delay);
     });
   }
@@ -1279,17 +1303,11 @@ export class HostAgent {
     );
     this.watchers.set(huskId, watcher);
     void this.readWatcher(huskId, watcher);
-    const startedAt = this.clock.now();
-    void watcher.exited.then((code) => {
-      if (this.watchers.get(huskId) !== watcher) return;
-      this.watchers.delete(huskId);
-      const delay = this.restartDelay(this.watcherRestarts, huskId, startedAt);
-      this.log(
-        `hd-services watch in husk ${huskId} exited with code ${code}; it starts again in ${delay} ms`,
-      );
-      this.clock.setTimeout(() => {
-        if (this.husks.get(huskId) === "running") this.startWatcher(huskId);
-      }, delay);
+    this.restartOnExit(huskId, watcher, {
+      name: "hd-services watch",
+      processes: this.watchers,
+      tries: this.watcherRestarts,
+      start: () => this.startWatcher(huskId),
     });
   }
 

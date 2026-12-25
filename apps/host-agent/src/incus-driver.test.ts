@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import {
   chmodSync,
   mkdtempSync,
@@ -14,6 +14,8 @@ import {
   isIncusLost,
   JobFailure,
   STDERR_TAIL_BYTES,
+  spawnProcess,
+  Tail,
 } from "./driver.ts";
 import { IncusDriver, reclaimWaitMs, vmName } from "./incus.ts";
 
@@ -1270,6 +1272,7 @@ const INCUS_LOST_STDERR = [
   "Error: Lost connection to the event listener: websocket: close 1006 (abnormal closure): unexpected EOF\n",
   "Error: The incus daemon doesn't appear to be started (socket path: /var/lib/incus/unix.socket)\n",
   'Error: Get "http://unix.socket/1.0": dial unix /var/lib/incus/unix.socket: connect: connection refused\n',
+  "Error: dial unix /var/lib/incus/unix.socket: connect: connection refused\n",
   'some earlier line\n\nError: Post "http://incus/1.0/instances/husk-1/exec": dial tcp: connect: connection refused\r\n\n',
 ];
 
@@ -1314,6 +1317,11 @@ test.each([
     "Error: Lost connection to the event listener: EOF\n",
   ],
   [
+    "a line that has but does not start with an Incus error",
+    255,
+    "ssh: Error: Lost connection to the event listener\n",
+  ],
+  [
     "a connection refused that is not to Incus",
     255,
     "curl: (7) Failed to connect: connect: connection refused\n",
@@ -1345,4 +1353,40 @@ test("a process keeps the last 4 KiB of its stderr, so an Incus line after much 
   expect(isIncusLost(255, `${line}\n${"x".repeat(STDERR_TAIL_BYTES)}`)).toBe(
     false,
   );
+});
+
+test("a Tail keeps only the last 4 KiB of its chunks (#800)", () => {
+  const tail = new Tail();
+  expect(tail.text()).toBe("");
+  tail.push(new TextEncoder().encode("a".repeat(3000)));
+  tail.push(new TextEncoder().encode("b".repeat(3000)));
+  const text = tail.text();
+  expect(text).toHaveLength(STDERR_TAIL_BYTES);
+  expect(text).toBe(
+    `${"a".repeat(STDERR_TAIL_BYTES - 3000)}${"b".repeat(3000)}`,
+  );
+});
+
+test("spawnProcess writes the process's stderr on to the host agent's stderr (#800)", async () => {
+  const written: string[] = [];
+  const spy = spyOn(process.stderr, "write").mockImplementation(((
+    chunk: string | Uint8Array,
+  ) => {
+    written.push(
+      typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+    );
+    return true;
+  }) as typeof process.stderr.write);
+  try {
+    const child = spawnProcess([
+      "sh",
+      "-c",
+      "printf 'one\\ntwo\\n' >&2; exit 3",
+    ]);
+    expect(await child.exited).toBe(3);
+    expect(await child.incusLost).toBe(false);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(written.join("")).toBe("one\ntwo\n");
 });

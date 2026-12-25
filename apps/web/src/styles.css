@@ -381,6 +381,13 @@ details[open] > summary > .tool-summary {
   align-items: center;
 }
 
+/* The subthreads of a group, under their parent, one indent for each level (#782). */
+.sidebar ul.sidebar-subthreads {
+  margin-left: 10px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
 /* A long title or repo gets an ellipsis. The husk state stays whole. */
 .sidebar-title,
 .sidebar-repo {
@@ -402,6 +409,17 @@ details[open] > summary > .tool-summary {
   display: flex;
   gap: 4px;
   font-size: 12px;
+  white-space: nowrap;
+}
+
+/* The state mark of a row in a group (#782) starts the second line. */
+.sidebar-meta > .badge.state {
+  flex-shrink: 0;
+  margin-left: 0;
+}
+
+.sidebar-thread-title > .badge {
+  flex-shrink: 0;
   white-space: nowrap;
 }
 
@@ -747,6 +765,17 @@ tr.total td {
   background: #fff4e6;
   color: #a34a00;
   border: 1px dashed currentColor;
+}
+
+/* The own state of a row in a group (#782). The text says the state, so color is not needed. */
+.badge.state-your-turn {
+  background: #fff9db;
+  color: #8a6100;
+}
+
+.badge.state-active {
+  background: #edf2ff;
+  color: var(--accent);
 }
 
 .badge.running {

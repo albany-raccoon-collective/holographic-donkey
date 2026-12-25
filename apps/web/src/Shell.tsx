@@ -5,6 +5,14 @@ import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
 import { isSubthread, SubthreadBadge } from "./thread/ThreadFamily.tsx";
 import { PublicBadge } from "./thread/Visibility.tsx";
+import {
+  type Family,
+  type FamilyNode,
+  families,
+  SECTIONS,
+  type Section,
+  threadState,
+} from "./threadGroups.ts";
 import { ErrorText, useLoad } from "./ui.tsx";
 
 /**
@@ -71,29 +79,19 @@ export function Shell({
   }, [menuOpen]);
 
   const all = threads.data?.threads ?? [];
-  // The server sends the newest thread first, and each group keeps that order.
-  // Each thread is in one group: Archived first, then Active, then Your turn.
-  const group = (t: Thread) =>
-    t.archivedAt
-      ? "Archived"
-      : t.activeTurnId || t.turnQueued
-        ? "Active"
-        : t.yourTurn
-          ? "Your turn"
-          : "Inactive";
-  const groups: [string, Thread[]][] = [
-    "Your turn",
-    "Active",
-    "Inactive",
-    "Archived",
-  ].map((name) => [name, all.filter((t) => group(t) === name)]);
+  // Each subthread is in the group of its parent, and each group is in one
+  // section by the state of all its threads (#782). The server sends the
+  // newest thread first, and the groups keep that order.
+  const allFamilies = families(all);
+  const groups: [Section, Family[]][] = SECTIONS.map((name) => [
+    name,
+    allFamilies.filter((f) => f.section === name),
+  ]);
   // The group of the open thread opens, so the open thread is always in view.
   // This does not change the stored choice, so the group closes again after
   // a reload on another page.
-  const current = all.find(
-    (t) => path === `/threads/${encodeURIComponent(t.id)}`,
-  );
-  const openGroup = current ? group(current) : undefined;
+  const isOpen = (t: Thread) => path === `/threads/${encodeURIComponent(t.id)}`;
+  const openGroup = allFamilies.find((f) => hasThread(f.top, isOpen))?.section;
   useEffect(() => {
     if (openGroup)
       setCollapsed((was) =>
@@ -176,19 +174,30 @@ export function Shell({
                       onClick={() => toggle(name)}
                     >
                       <span className="sidebar-group-name">{name}</span>
-                      <span className="sidebar-count">{list.length}</span>
+                      <span className="sidebar-count">
+                        {list.reduce((n, f) => n + f.size, 0)}
+                      </span>
                     </button>
                   </h2>
                   <ul id={groupId(name)} hidden={collapsed[name]}>
-                    {list.map((thread) => (
-                      <li key={thread.id}>
-                        <ThreadLink
-                          thread={thread}
-                          me={user}
-                          path={path}
-                          onNavigate={close}
-                        />
-                      </li>
+                    {list.map((family) => (
+                      <FamilyRows
+                        key={family.top.thread.id}
+                        node={family.top}
+                        // A thread alone is in the section of its own
+                        // state, so only the rows of a larger group get
+                        // the mark of their state.
+                        marks={family.size > 1}
+                        renderThread={(thread, mark) => (
+                          <ThreadLink
+                            thread={thread}
+                            me={user}
+                            path={path}
+                            mark={mark}
+                            onNavigate={close}
+                          />
+                        )}
+                      />
                     ))}
                   </ul>
                 </section>
@@ -326,6 +335,49 @@ function readCollapsed(): Record<string, boolean> {
   };
 }
 
+const hasThread = (node: FamilyNode, test: (t: Thread) => boolean): boolean =>
+  test(node.thread) || node.children.some((c) => hasThread(c, test));
+
+/**
+ * The rows of one group (#782): the thread first, and the threads it started
+ * in a list under it, so each level is indented once more.
+ */
+function FamilyRows({
+  node,
+  marks,
+  renderThread,
+}: {
+  node: FamilyNode;
+  marks: boolean;
+  renderThread: (thread: Thread, mark: boolean) => ReactNode;
+}) {
+  return (
+    <li>
+      {renderThread(node.thread, marks)}
+      {node.children.length > 0 && (
+        <ul className="sidebar-subthreads">
+          {node.children.map((child) => (
+            <FamilyRows
+              key={child.thread.id}
+              node={child}
+              marks={marks}
+              renderThread={renderThread}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+/** The text of a row's own state mark in a group (#782). Inactive has none. */
+const STATE_MARKS: Record<Section, string | null> = {
+  "Your turn": "Your turn",
+  Active: "Active",
+  Inactive: null,
+  Archived: "Archived",
+};
+
 const groupId = (name: string) =>
   `sidebar-group-${name.toLowerCase().replace(/ /g, "-")}`;
 
@@ -333,13 +385,18 @@ function ThreadLink({
   thread,
   me,
   path,
+  mark = false,
   onNavigate,
 }: {
   thread: Thread;
   me: User;
   path: string;
+  /** Show the mark of the thread's own state, in a group (#782). */
+  mark?: boolean;
   onNavigate: () => void;
 }) {
+  const state = threadState(thread);
+  const stateMark = mark ? STATE_MARKS[state] : null;
   const to = `/threads/${encodeURIComponent(thread.id)}`;
   // Shared is for the reader's own threads. A public thread of other users
   // is not shared with the reader (#718).
@@ -360,6 +417,14 @@ function ThreadLink({
         <PublicBadge visibility={thread.visibility} />
       </span>
       <span className="sidebar-meta muted">
+        {/* On the second line, so the title keeps its room. */}
+        {stateMark && (
+          <span
+            className={`badge state state-${state.toLowerCase().replace(/ /g, "-")}`}
+          >
+            {stateMark}
+          </span>
+        )}
         <span className="sidebar-repo">{thread.repo}</span>
         <span>
           · {thread.deletedAt ? "Deleted" : huskLabel(thread.husk, false)}

@@ -10,7 +10,7 @@ import {
 } from "./agent-events.ts";
 import { FakeAgentRunner, FakeControlPlane, FakeHostAgent } from "./fakes.ts";
 import { servicesReportExamples } from "./fixtures.ts";
-import type { Job, TokenRequest } from "./host-protocol.ts";
+import type { Job, RegisterRejected, TokenRequest } from "./host-protocol.ts";
 import { STREAM_INITIAL_WINDOW } from "./host-protocol.ts";
 import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
 import {
@@ -937,7 +937,7 @@ test("a version 17 host agent's register with no instanceKind gets register.reje
     }),
   );
   await settle();
-  const rejection = {
+  const rejection: RegisterRejected = {
     type: "register.rejected",
     reason: "incompatible-protocol",
     requiredProtocolVersion: 18,

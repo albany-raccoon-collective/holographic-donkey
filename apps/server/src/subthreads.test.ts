@@ -1390,10 +1390,14 @@ test("start_subthread from /mcp into a stopped husk: the subthread's first turn 
     turnId: crypto.randomUUID(),
     text: "Wake up",
   });
-  expect(started.thread.husk.state).toBe("stopped");
+  // The start kicks the pump before it reads its view, so the view's husk
+  // state can be stopped or already waking: the test does not check it.
   await running(started.turn.id);
   expect((await turnRow(started.turn.id))?.husk_id).toBe(owner.huskId);
   expect(await state()).toBe("running");
+  expect((await threadOf(alice, started.thread.id)).husk.state).toBe("running");
+  // No new husk: the owner's one husk woke.
+  expect(await count("SELECT count(*) AS n FROM husks")).toBe(1);
   expect(
     jobs
       .filter((job) => "huskId" in job && job.huskId === owner.huskId)

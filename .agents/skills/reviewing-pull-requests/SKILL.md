@@ -38,6 +38,8 @@ The brief names a depth. If it names none, use standard.
 - **Standard**: the full process below.
 - **Deep**: deploy or root code, the `sensitiveAreas` and `deepReviewPaths` in `factory.json`, shared contracts, and concurrency. The full process, and the brief's risk areas get extra probes.
 
+Before you report a security finding, read the "Trust model" section of the root `AGENTS.md`: other users of the project are trusted, and a finding must cross one of its hard lines or come from an untrusted source.
+
 Match the cost of a check to the risk. Do not build toolchains or extra environments unless a named risk needs them.
 
 ## 1. Read the repo's rules

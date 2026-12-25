@@ -229,6 +229,13 @@ test("a turn sends turn.started, each event unchanged, and turn.ended", async ()
     },
   });
   expect(run?.args).not.toContain("--strict-mcp-config");
+  // The settings give the key helper, and load the repo's .mcp.json servers
+  // without an approval prompt (#783).
+  const settings = run?.args[run.args.indexOf("--settings") + 1];
+  expect(JSON.parse(settings ?? "null")).toEqual({
+    apiKeyHelper: "/bin/false",
+    enableAllProjectMcpServers: true,
+  });
   // Claude Code never gets a credential from the runner's environment.
   expect(run?.envNames).not.toContain("ANTHROPIC_API_KEY");
   expect(run?.envNames).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");

@@ -42,10 +42,36 @@
 set -euo pipefail
 
 kind=${HD_INSTANCE_KIND:-vm}
-if [ "${1:-}" = --kind ]; then
-  kind=${2:-}
-  shift 2 || shift $#
-fi
+name=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --kind)
+      if [ $# -lt 2 ]; then
+        echo "--kind needs a value: vm or container." >&2
+        exit 2
+      fi
+      kind=$2
+      shift 2
+      ;;
+    --kind=*)
+      kind=${1#--kind=}
+      shift
+      ;;
+    -*)
+      echo "Unknown option $1. Usage: husk/build-base.sh [--kind vm|container] [name]" >&2
+      exit 2
+      ;;
+    *)
+      if [ -n "$name" ]; then
+        echo "Give at most one name, not '$name' and '$1'." >&2
+        exit 2
+      fi
+      name=$1
+      shift
+      ;;
+  esac
+done
+name=${name:-husk-base}
 case $kind in
   vm) instance_type=(--vm) ;;
   container) instance_type=() ;;
@@ -54,7 +80,6 @@ case $kind in
     exit 2
     ;;
 esac
-name=${1:-husk-base}
 image=${IMAGE:-images:ubuntu/26.04}
 root=$(cd "$(dirname "$0")/.." && pwd)
 project=()

@@ -3015,7 +3015,7 @@ test.if(inGroup("a"))(
         `rm -f ${RUNNER_HARDENING_PATH}`,
         kind === "container"
           ? '.agents/setup changed agent-runner.service: NoNewPrivileges is "no", not "yes"'
-          : `.agents/setup changed agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}`,
+          : `.agents/setup changed agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}. A base VM from before #56 has no such drop-in: build it again with husk/build-base.sh`,
       ],
       [
         `printf '[Service]\\nNoNewPrivileges=no\\n' > ${dir}/zzzzz-setup.conf`,

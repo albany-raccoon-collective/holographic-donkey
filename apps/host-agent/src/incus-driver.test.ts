@@ -1137,3 +1137,117 @@ test("a container reclaim runs nothing in the husk and does not wait, because a 
   expect(Date.now() - started).toBeLessThan(500);
   expect(readFileSync(log, "utf8")).toBe("");
 });
+
+/**
+ * A stub incus for the boot wait of a wake (#56 D4). `incus exec -- true`
+ * fails its first `agentFailures` tries, each after `failSleep` s, or always
+ * with -1. `systemd` is what `systemctl is-system-running --wait` does:
+ * print a state, or `hang` for 30 s. `exec sleep` so a kill ends it.
+ */
+function bootStub(
+  name: string,
+  agentFailures: number,
+  systemd: "running" | "maintenance" | "hang",
+  failSleep = 0,
+): string {
+  const path = join(dir, `incus-boot-${name}`);
+  const tries = join(dir, `boot-tries-${name}`);
+  writeFileSync(tries, "");
+  const husk = vmName("husk-1");
+  const answer =
+    systemd === "hang"
+      ? "exec sleep 30"
+      : `echo ${systemd}; [ ${systemd} = running ]`;
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/${husk}"*) echo '{"name":"${husk}","status":"Stopped","config":{}}' ;;
+  *" -- true")
+    echo x >> '${tries}'
+    if [ ${agentFailures} -lt 0 ] || [ "$(wc -l < '${tries}')" -le ${agentFailures} ]; then
+      sleep ${failSleep}
+      echo 'Error: VM agent not running' >&2
+      exit 1
+    fi
+    ;;
+  *" -- systemctl is-system-running --wait") ${answer} ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("a container whose agent answers late and whose systemd never runs fails within the one boot time limit, not a second one (#56 D4)", async () => {
+  // Two failed tries take about 2 × (0.15 s + 0.2 s), so the agent answers
+  // at about 0.7 s of the 1 s limit. A second limit for systemd would end
+  // at about 1.7 s or later.
+  const incus = bootStub("late-agent", 2, "maintenance", 0.15);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    kind: "container",
+    bootTimeoutMs: 1000,
+  });
+  writeFileSync(log, "");
+  const started = Date.now();
+  const error = await driver.wake("husk-1").catch((e) => e);
+  const elapsed = Date.now() - started;
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(error.message).toContain(
+    "did not reach the systemd state running or degraded within 1000 ms (last state: maintenance)",
+  );
+  expect(readFileSync(log, "utf8").includes("is-system-running --wait")).toBe(
+    true,
+  );
+  expect(elapsed).toBeGreaterThanOrEqual(1000);
+  expect(elapsed).toBeLessThan(1600);
+});
+
+test("a container whose systemctl is-system-running --wait hangs is stopped at the boot deadline (#56 D4)", async () => {
+  const incus = bootStub("hang", 0, "hang");
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    kind: "container",
+    bootTimeoutMs: 500,
+  });
+  const started = Date.now();
+  const error = await driver.wake("husk-1").catch((e) => e);
+  const elapsed = Date.now() - started;
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(error.message).toContain(
+    "did not reach the systemd state running or degraded within 500 ms",
+  );
+  // The 30 s hang was killed at the deadline.
+  expect(elapsed).toBeGreaterThanOrEqual(500);
+  expect(elapsed).toBeLessThan(2000);
+}, 10_000);
+
+for (const kind of ["vm", "container"] as const) {
+  test(`a ${kind} whose agent never answers fails with a timeout and waits for nothing after it (#56 D4)`, async () => {
+    const incus = bootStub(`never-${kind}`, -1, "running");
+    const driver = new IncusDriver({
+      project: "p",
+      incus,
+      kind,
+      bootTimeoutMs: 400,
+    });
+    writeFileSync(log, "");
+    const started = Date.now();
+    const error = await driver.wake("husk-1").catch((e) => e);
+    expect(error).toBeInstanceOf(JobFailure);
+    expect(error.code).toBe("timeout");
+    expect(error.message).toBe(
+      `VM ${vmName("husk-1")} did not answer incus exec within 400 ms`,
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    const calls = readFileSync(log, "utf8");
+    expect(calls.includes("is-system-running")).toBe(false);
+    expect(calls.includes("getent")).toBe(false);
+  });
+}

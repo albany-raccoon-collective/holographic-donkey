@@ -598,7 +598,7 @@ export async function checkRunnerUnit(
   const dropIns = (found.get("DropInPaths") ?? "").split(/\s+/).filter(Boolean);
   if (dropIns.at(-1) !== RUNNER_HARDENING_PATH) {
     throw new Error(
-      `${reason}: DropInPaths is ${JSON.stringify(dropIns.join(" "))}, and its last entry is not ${RUNNER_HARDENING_PATH}`,
+      `${reason}: DropInPaths is ${JSON.stringify(dropIns.join(" "))}, and its last entry is not ${RUNNER_HARDENING_PATH}. A base VM from before #56 has no such drop-in: build it again with husk/build-base.sh`,
     );
   }
   if (expected && dropIns.join(" ") !== expected.join(" ")) {

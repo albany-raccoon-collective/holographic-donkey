@@ -7,7 +7,8 @@ The tests are in two groups that share no state (#433).
 Group a is Spawn, Workspace of an older base VM, Nested Incus, Memory reclaim, Terminal, Turn survival, Turn window, and Runner unit check in a build.
 Group b is Template build, Stop and restore, Setup secrets, Services, Running count, and Runner hardening.
 `HD_INCUS_KIND` (`vm` or `container`, default `vm`) is the kind of the base and of every husk (#56).
-Nested Incus and Memory reclaim run only with `vm`: a container host forbids nesting, and a container has no guest page cache to reclaim.
+Nested Incus and Memory reclaim run only with `vm`.
+A container host forbids nesting, and a container has no guest page cache to reclaim.
 With two projects, the groups run at the same time, one in each project.
 After each test, an `afterEach` hook deletes the husks and templates that the test made, also when it failed (#462).
 So each test starts with only the base VM, and no test uses a husk or template of an earlier test.
@@ -107,11 +108,21 @@ After a pause job of a running husk, the wake of the paused husk succeeds.
 
 ## Runner hardening
 
-For #56 D3, it spawns a husk and checks that `agent-runner.service` has `NoNewPrivileges`, `ProtectKernelTunables`, and `ProtectControlGroups` set to `yes`, that the last entry of `DropInPaths` is the hardening drop-in, and that the runner has `NoNewPrivs: 1`.
-In a container, it also checks that the LXC drop-in `zzz-lxc-service.conf` is in `DropInPaths`, so the test shows that the hardening drop-in wins over it.
-Then it adds a probe drop-in with an `ExecStartPre` that becomes uid 0 through the unit's `CAP_SETUID` with `setpriv`, and restarts the unit.
-The probe checks that it is uid 0 with `NoNewPrivs: 1`, and that it cannot `mknod` a block device, find a block device in `/dev`, write `/proc/sys/vm/swappiness`, open `/sys/power/state` for writing, make a cgroup in `system.slice`, or write `/etc`.
-In a container, it spawns a second husk and checks that both have `security.idmap.isolated=true` and that their `volatile.idmap.current` differ.
+For #56 D3, it spawns a husk.
+It checks that `agent-runner.service` has `NoNewPrivileges`, `ProtectKernelTunables`, and `ProtectControlGroups` set to `yes`.
+It checks that the last entry of `DropInPaths` is the hardening drop-in, and that the runner has `NoNewPrivs: 1`.
+In a container, it also checks that the LXC drop-in `zzz-lxc-service.conf` is in `DropInPaths`.
+So the test shows that the hardening drop-in wins over the LXC drop-in.
+Then it adds a probe drop-in and restarts the unit.
+The probe is an `ExecStartPre` that becomes uid 0 with `setpriv`, through the unit's `CAP_SETUID`.
+The probe checks that it is uid 0 with `NoNewPrivs: 1`.
+It checks that it cannot do these things:
+- `mknod` a block device, or find a block device in `/dev`.
+- Write `/proc/sys/vm/swappiness`, or open `/sys/power/state` for writing.
+- Make a cgroup in `system.slice`, or write `/etc`.
+
+In a container, the test spawns a second husk.
+It checks that both husks have `security.idmap.isolated=true`, and that their `volatile.idmap.current` values differ.
 
 ## Runner unit check in a build
 

@@ -2017,6 +2017,19 @@ test("a setup that changes the runner unit fails the build, names the file, and 
   expect(driver.husks.size).toBe(0);
 });
 
+test("the build checks the eight runner unit properties that #56 D3 names, with their values", () => {
+  expect(RUNNER_PROPERTIES).toEqual({
+    NoNewPrivileges: "yes",
+    ProtectSystem: "strict",
+    ProtectHome: "read-only",
+    PrivateDevices: "yes",
+    ProtectKernelTunables: "yes",
+    ProtectControlGroups: "yes",
+    CapabilityBoundingSet: "cap_setgid cap_setuid cap_setpcap",
+    AmbientCapabilities: "cap_setgid cap_setuid cap_setpcap",
+  });
+});
+
 test("a build reloads systemd and checks the runner unit's properties before and after setup (#56 D3)", async () => {
   for (const kind of ["vm", "container"] as const) {
     const driver = buildDriver({ runnerUnit: () => runnerShow(kind) });
@@ -2061,7 +2074,7 @@ test("a setup that deletes the hardening drop-in, or adds a drop-in that turns a
       "deletes the drop-in",
       "vm",
       runnerShow("vm", {}, []),
-      `.agents/setup changed agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}`,
+      `.agents/setup changed agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}. A base VM from before #56 has no such drop-in: build it again with husk/build-base.sh`,
     ],
     // In a container the LXC drop-in then wins.
     [
@@ -2150,6 +2163,17 @@ test("a base VM whose runner unit lacks a property fails the build before the cl
   });
   const commands = driver.execs.map((e) => e.command.join(" "));
   expect(commands.some((c) => c.includes(project.repo))).toBe(false);
+  // A VM base from before #56: the unit sets the three settings, but the
+  // drop-in is missing, and the error says to build the base again.
+  const old = buildDriver({ runnerUnit: () => runnerShow("vm", {}, []) });
+  const oldBase = await setup({ driver: old });
+  expect(await oldBase.cp.sendJob("chocolate", build(COMMIT_A), "b0")).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message: `the base VM's agent-runner.service: DropInPaths is "", and its last entry is not ${RUNNER_HARDENING_PATH}. A base VM from before #56 has no such drop-in: build it again with husk/build-base.sh`,
+    },
+  });
   // A property that systemctl does not print is missing.
   const missing = buildDriver({
     runnerUnit: () => runnerShow("vm").replace(/^PrivateDevices=.*\n/m, ""),

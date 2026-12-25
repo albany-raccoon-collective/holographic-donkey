@@ -2754,6 +2754,22 @@ describe("input limits (#625)", () => {
   });
 });
 
+/** A thread page whose thread list the test changes (#784). */
+let setThreads: (threads: Thread[]) => void = () => {};
+function PinPage({ t }: { t: Thread }) {
+  const [threads, set] = useState<Thread[]>([t]);
+  setThreads = set;
+  return (
+    <ThreadView
+      thread={t}
+      initialTurns={[]}
+      me={alice}
+      onSessionEnded={() => {}}
+      threads={threads}
+    />
+  );
+}
+
 describe("Pin control (#784)", () => {
   test("waits for the thread list, then pins and unpins, and loads the sidebar again", async () => {
     let changed = 0;
@@ -2810,21 +2826,7 @@ describe("Pin control (#784)", () => {
       status: 200,
       body: { subscriptions: [] },
     });
-    let setThreads: (threads: Thread[]) => void = () => {};
-    function Page() {
-      const [threads, set] = useState<Thread[]>([t]);
-      setThreads = set;
-      return (
-        <ThreadView
-          thread={t}
-          initialTurns={[]}
-          me={alice}
-          onSessionEnded={() => {}}
-          threads={threads}
-        />
-      );
-    }
-    const page = await render(<Page />);
+    const page = await render(<PinPage t={t} />);
     expect(button(page, "Pin")).toBeTruthy();
     await step(() =>
       setThreads([{ ...t, pinned: true, pinnedAt: "2026-12-20T00:00:00Z" }]),

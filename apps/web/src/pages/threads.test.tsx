@@ -6,6 +6,7 @@ import {
   setSystemTime,
   test,
 } from "bun:test";
+import { useState } from "react";
 import type { ApiTurn, Portal, Thread, User } from "../api.ts";
 import {
   button,
@@ -2797,6 +2798,38 @@ describe("Pin control (#784)", () => {
         ["Pin", "Unpin"].includes(b.textContent ?? ""),
       ),
     ).toBe(false);
+  });
+
+  test("follows a new thread list, as when the sidebar pins the open thread", async () => {
+    const t = thread();
+    net.answer(`GET /api/threads/${t.id}/portals`, {
+      status: 200,
+      body: { portals: [] },
+    });
+    net.answer(`GET /api/threads/${t.id}/github-subscriptions`, {
+      status: 200,
+      body: { subscriptions: [] },
+    });
+    let setThreads: (threads: Thread[]) => void = () => {};
+    function Page() {
+      const [threads, set] = useState<Thread[]>([t]);
+      setThreads = set;
+      return (
+        <ThreadView
+          thread={t}
+          initialTurns={[]}
+          me={alice}
+          onSessionEnded={() => {}}
+          threads={threads}
+        />
+      );
+    }
+    const page = await render(<Page />);
+    expect(button(page, "Pin")).toBeTruthy();
+    await step(() =>
+      setThreads([{ ...t, pinned: true, pinnedAt: "2026-12-20T00:00:00Z" }]),
+    );
+    expect(button(page, "Unpin")).toBeTruthy();
   });
 
   test("shows the limit error", async () => {

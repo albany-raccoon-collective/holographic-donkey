@@ -7,6 +7,7 @@ import {
   type Harness,
   reauth,
   startServer,
+  until,
 } from "./test/harness.ts";
 
 // Thread pins (#784): a per-user pin of a thread that the user can read.
@@ -200,6 +201,63 @@ describe("the pin limit (#784)", () => {
     const [a, b] = await Promise.all([pin(alice, threadId), pin(alice, other)]);
     expect([a.status, b.status].sort()).toEqual([204, 409]);
   });
+});
+
+describe("a pin that races another pin of the same user (#784)", () => {
+  // PGlite has one connection, so no second transaction can hold the user
+  // row while the pin waits. The server-postgres check runs this test.
+  test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
+    "a pin waits for the user's row lock, and then counts the other pin, on Postgres",
+    async () => {
+      const { alice, threadId, newThread } = await fixture();
+      for (let i = 0; i < MAX_PINS - 1; i++) {
+        expect((await pin(alice, await newThread(`Thread ${i}`))).status).toBe(
+          204,
+        );
+      }
+      const last = await newThread("Last");
+      // A pin of the last free place, not yet committed.
+      let commit = () => {};
+      const committed = new Promise<void>((resolve) => {
+        commit = resolve;
+      });
+      let holding = () => {};
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      const other = h.db.transaction(async (tx) => {
+        await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [
+          alice.id,
+        ]);
+        await tx.query(
+          "INSERT INTO thread_pins (user_id, thread_id, pinned_at) VALUES ($1, $2, now())",
+          [alice.id, last],
+        );
+        holding();
+        await committed;
+      });
+      await held;
+      const late = pin(alice, threadId);
+      await until(
+        async () =>
+          (
+            await h.db.query(
+              `SELECT 1 FROM pg_stat_activity
+               WHERE application_name = current_setting('application_name')
+                 AND wait_event_type = 'Lock'
+                 AND query LIKE 'SELECT 1 FROM users WHERE id = $1 FOR UPDATE'`,
+            )
+          ).length === 1,
+      );
+      commit();
+      await other;
+      const reply = await late;
+      expect([reply.status, reply.body.error?.code]).toEqual([
+        409,
+        "pin-limit",
+      ]);
+    },
+  );
 });
 
 describe("pins of deleted and archived threads (#784)", () => {

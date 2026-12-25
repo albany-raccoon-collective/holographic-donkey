@@ -11,6 +11,7 @@ import { callTool, mcpTools } from "./mcp-tools.ts";
 import {
   type ActiveUser,
   activeUser,
+  addHost,
   connectHost,
   type Harness,
   readyTemplate,
@@ -2281,6 +2282,24 @@ async function reportStopped(
   fake.agent.husks.set(huskId, "stopped");
 }
 
+/** The husk states of the `thread` frames that the thread's stream sends. */
+function watchThread(threadId: string, userId: string, session: string) {
+  const frames: {
+    husk: { state: string } | null;
+    notices: { kind: string | null; message: string }[];
+  }[] = [];
+  const unsubscribe = h.app.services.events.subscribe(threadId, {
+    userId,
+    member: true,
+    sessionId: session,
+    send: (message) => {
+      if (message.type === "thread") frames.push(message.thread);
+    },
+    close: () => {},
+  });
+  return { frames, unsubscribe };
+}
+
 const noticesOf = async (threadId: string) =>
   h.db.query<{ message: string; kind: string | null }>(
     "SELECT message, kind FROM thread_notices WHERE thread_id = $1 ORDER BY id",
@@ -2539,10 +2558,28 @@ test("Delete husk whose stop fails leaves the husk running, adds a husk-delete-f
   await pausedThread(alice, threadId, fake);
   const { id: huskId } = await huskOf(threadId);
   failNext = failOnce("internal", (job) => job.kind === "stop");
+  const stream = watchThread(
+    threadId,
+    alice.id,
+    alice.client.session as string,
+  );
   const reply = await deleteHusk(alice, threadId);
   expect(reply.status).toBe(202);
   await h.app.services.turns.idle();
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "stop"]);
+  // The stream sends the end state: the husk again, with the notice, so the
+  // page leaves "Deleting husk…" with no reload.
+  await until(() => stream.frames.at(-1)?.husk?.state === "running");
+  // Each publish reads the husk when its query runs, so the frame of the
+  // start can already show the end. The held-stop test checks "deleting".
+  expect(stream.frames.at(-1)?.notices).toMatchObject([
+    {
+      kind: "husk-delete-failed",
+      message:
+        "The host did not delete the husk. The husk did not stop: test internal",
+    },
+  ]);
+  stream.unsubscribe();
   expect((await huskOf(threadId)).state).toBe("running");
   const view = await threadOf(alice, threadId);
   expect(view.husk.state).toBe("running");
@@ -2584,6 +2621,71 @@ test("Delete husk of a stopped husk whose delete fails leaves it stopped and add
         "The host did not delete the husk. The husk did not delete: test internal",
     },
   ]);
+});
+
+test("Delete husk whose jobs find a running turn under the lock sends no job, leaves the husk, and adds the notice (#780)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: huskId } = await huskOf(threadId);
+  const [last] = await h.db.query<{ id: string }>(
+    "SELECT id FROM turns WHERE thread_id = $1",
+    [threadId],
+  );
+  const release = await holdLock(threadId);
+  const stream = watchThread(
+    threadId,
+    alice.id,
+    alice.client.session as string,
+  );
+  const reply = await deleteHusk(alice, threadId);
+  expect(reply.status).toBe(202);
+  expect(reply.body.thread.husk.state).toBe("deleting");
+  // A pump that got the lock before the delete's jobs starts a turn. The
+  // test marks the earlier turn running under the held lock, in its place.
+  await h.db.query("UPDATE turns SET status = 'running' WHERE id = $1", [
+    last?.id,
+  ]);
+  await release();
+  await h.app.services.turns.idle();
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
+  expect(fake.agent.husks.get(huskId)).toBe("running");
+  expect(await noticesOf(threadId)).toEqual([
+    {
+      kind: "husk-delete-failed",
+      message:
+        "The host did not delete the husk. A turn started in this husk before the delete. Wait for it to end, or cancel it, then delete the husk.",
+    },
+  ]);
+  await until(() => stream.frames.at(-1)?.husk?.state === "running");
+  stream.unsubscribe();
+});
+
+test("Delete husk whose husk moved to another host under the lock sends no job and adds the notice (#780)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: huskId } = await huskOf(threadId);
+  await addHost(h, "host-2");
+  const release = await holdLock(threadId);
+  expect((await deleteHusk(alice, threadId)).status).toBe(202);
+  // The husk moves while the delete waits for the lock.
+  await h.db.query("UPDATE husks SET host_id = 'host-2' WHERE id = $1", [
+    huskId,
+  ]);
+  await release();
+  await h.app.services.turns.idle();
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
+  expect(await noticesOf(threadId)).toEqual([
+    {
+      kind: "husk-delete-failed",
+      message:
+        "The host did not delete the husk. The husk moved to another host. Try again.",
+    },
+  ]);
+  expect((await threadOf(alice, threadId)).husk.state).toBe("running");
 });
 
 test("Delete husk of a husk whose host is not connected gives 502 husk-job-failed and sends no job", async () => {

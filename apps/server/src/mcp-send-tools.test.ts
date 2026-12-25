@@ -709,8 +709,27 @@ describe("delete_husk", () => {
     expect(host.agent.husks.get(huskId as string)).toBe("running");
 
     // The delete runs in the background (#780): get_thread shows the end.
+    // A held lock keeps it running, so a second call comes during it: it
+    // gets started: true too, and writes no second audit row.
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const held = (
+      h.app.services.turns as unknown as {
+        withThread(threadId: string, fn: () => Promise<void>): Promise<void>;
+      }
+    ).withThread(shared, () => released);
     const deleted = await asAlice.call("delete_husk", { threadId: shared });
     expect(deleted).toEqual({ started: true });
+    const during = await asAlice.call("delete_husk", { threadId: shared });
+    expect(during).toEqual({ started: true });
+    expect(
+      (await asAlice.call("get_thread", { threadId: shared })).thread.husk
+        .state,
+    ).toBe("deleting");
+    release();
+    await held;
     await h.app.services.turns.idle();
     expect(host.agent.husks.get(huskId as string)).toBe("deleted");
     expect(host.agent.backups.has(huskId as string)).toBe(true);

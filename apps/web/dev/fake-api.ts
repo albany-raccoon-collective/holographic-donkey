@@ -15,8 +15,11 @@ import {
   type PeerView,
   recordedAgentEvents,
   type ServicesReport,
+  SetAdminThreadVisibilityRequestSchema,
+  SetThreadVisibilityRequestSchema,
   servicesReportExamples,
   streamJsonExamples,
+  type ThreadVisibility,
   UpdatePeerRequestSchema,
   type UsageResponse,
 } from "@holographic-donkey/protocol";
@@ -149,6 +152,11 @@ type FakeThread = {
   huskThreadId?: string | null;
   /** When each member last opened the thread page (#460). */
   seenAt?: Record<string, string>;
+  /**
+   * Who can use the thread (#718). Absent means `private`. A subthread uses
+   * the visibility of its owner, as on the server.
+   */
+  visibility?: ThreadVisibility;
   createdAt: string;
   updatedAt: string;
   events: { seq: number; event: AgentEvent }[];
@@ -501,6 +509,8 @@ export function createFakeApi({
   const projects = new Map<string, FakeProject>();
   const secrets = new Map<string, Map<string, FakeSecret>>();
   const threads = new Map<string, FakeThread>();
+  /** The visibility that a new thread takes (#718), as the admin sets it. */
+  let defaultVisibility: ThreadVisibility = "private";
   /** The portals of each thread, by thread ID. */
   const portals = new Map<string, FakePortal[]>();
   /** Every GitHub subscription, by ID, also the ended ones (#580). */
@@ -1292,6 +1302,54 @@ export function createFakeApi({
     { threadId: "thread-17", at: Date.now() - 6 * DAY },
   );
 
+  // Public threads (#718). Alice made "Tidy the README" public-read. Bob has
+  // a public-read thread and a public-read-write thread that Alice is not a
+  // member of, so she finds them in the Public section of the sidebar. She
+  // can only read the first. She can send to the second, and then she is a
+  // member.
+  const tidy = threads.get("thread-3");
+  if (tidy) tidy.visibility = "public-read";
+  seedThread(
+    "thread-18",
+    "Bob's API notes",
+    DAY / 2,
+    { state: "paused", lastUsedAt: Date.now() - DAY / 2, restored: null },
+    {
+      creatorUserId: "user-bob",
+      memberIds: ["user-bob"],
+      visibility: "public-read",
+    },
+  );
+  seedTurn(
+    "turn-18",
+    "user-bob",
+    "List every route in API.md that changed this week.",
+    "completed",
+    success,
+    { threadId: "thread-18", at: Date.now() - DAY / 2 },
+  );
+  withScript("thread-18", ["turn-18"]);
+  seedThread(
+    "thread-19",
+    "Bob's open whiteboard",
+    DAY / 2 + MIN,
+    { state: "paused", lastUsedAt: Date.now() - DAY / 2, restored: null },
+    {
+      creatorUserId: "user-bob",
+      memberIds: ["user-bob"],
+      visibility: "public-read-write",
+    },
+  );
+  seedTurn(
+    "turn-19",
+    "user-bob",
+    "Collect ideas for the next sprint here. Anyone can add one.",
+    "completed",
+    success,
+    { threadId: "thread-19", at: Date.now() - DAY / 2 },
+  );
+  withScript("thread-19", ["turn-19"]);
+
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
   }
@@ -1337,7 +1395,11 @@ export function createFakeApi({
       ...[...threads.values()].filter((x) => x.huskThreadId === owner.id),
     ];
   };
-  const threadView = (t: FakeThread) => {
+  /** The visibility of a thread: a subthread has its owner's (#718). */
+  const visibilityOf = (t: FakeThread): ThreadVisibility =>
+    huskOwner(t).visibility ?? "private";
+  /** The thread as `viewerId` sees it: `member` is for that user (#718). */
+  const threadView = (t: FakeThread, viewerId: string) => {
     const husk = huskOwner(t).husk;
     return {
       id: t.id,
@@ -1366,6 +1428,8 @@ export function createFakeApi({
       depth: depthOf(t),
       kind: t.huskThreadId ? "subthread" : "thread",
       huskThreadId: t.huskThreadId ?? null,
+      visibility: visibilityOf(t),
+      member: t.memberIds.includes(viewerId),
       restoreFailed: t.restoreFailed ?? null,
       notices: (t.notices ?? [])
         .slice(-50)
@@ -1515,6 +1579,15 @@ export function createFakeApi({
     for (const ws of sockets)
       if (ws.data.threadId === thread.id && !ws.data.terminal) send(ws, frame);
   }
+  /** A `thread` frame for each socket, with `member` for its user (#718). */
+  function broadcastThread(thread: FakeThread) {
+    for (const ws of sockets)
+      if (ws.data.threadId === thread.id && !ws.data.terminal)
+        send(ws, {
+          type: "thread",
+          thread: threadView(thread, ws.data.userId),
+        });
+  }
   function emit(thread: FakeThread, event: AgentEvent) {
     const seq = (thread.events.at(-1)?.seq ?? 0) + 1;
     thread.events.push({ seq, event });
@@ -1524,7 +1597,7 @@ export function createFakeApi({
     thread.updatedAt = iso();
     // The threads of one husk show its state (#613), so each gets the change.
     for (const t of huskThreads(thread)) {
-      broadcast(t, { type: "thread", thread: threadView(t) });
+      broadcastThread(t);
     }
   }
   function closeSockets(match: (data: StreamData) => boolean, code: number) {
@@ -1770,6 +1843,35 @@ export function createFakeApi({
     return thread?.memberIds.includes(c.me().user.id) ? thread : null;
   };
   const notFound = () => fail(404, "not-found", "Not found.");
+  /**
+   * Like the server (#718): a member reads a thread, and so does each user
+   * when the thread is public and not deleted.
+   */
+  const canRead = (thread: FakeThread, userId: string) =>
+    thread.memberIds.includes(userId) ||
+    (!thread.deletedAt && visibilityOf(thread) !== "private");
+  const readableThread = (c: Ctx, id: string | undefined) => {
+    const thread = id ? threads.get(id) : undefined;
+    return thread && canRead(thread, c.me().user.id) ? thread : null;
+  };
+  /**
+   * The thread for a write, or the error (#718): 404 if the user cannot read
+   * it, and 403 for a user who is not a member of a `public-read` thread.
+   */
+  const writableThread = (
+    c: Ctx,
+    id: string | undefined,
+  ): FakeThread | Response => {
+    const thread = readableThread(c, id);
+    if (!thread) return notFound();
+    if (
+      thread.memberIds.includes(c.me().user.id) ||
+      visibilityOf(thread) === "public-read-write"
+    ) {
+      return thread;
+    }
+    return fail(403, "forbidden", "Only members can change this thread.");
+  };
 
   /** The secrets of one scope, by its key from `secretScope()`. */
   const scopeSecrets = (scope: string) => {
@@ -2654,6 +2756,28 @@ export function createFakeApi({
     () => json(200, { autoUpdate: fakeAutoUpdate }),
     admin,
   );
+  // The install default of a new thread's visibility (#718).
+  route(
+    "GET",
+    "/api/admin/thread-visibility",
+    active,
+    () => json(200, { defaultVisibility }),
+    admin,
+  );
+  route(
+    "PUT",
+    "/api/admin/thread-visibility",
+    active,
+    (c) => {
+      const parsed = SetAdminThreadVisibilityRequestSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "defaultVisibility: not a level");
+      }
+      defaultVisibility = parsed.data.defaultVisibility;
+      return json(200, { defaultVisibility });
+    },
+    admin,
+  );
   // The hosts: one connected but full, so a turn that waits for room keeps
   // waiting, and one that is disconnected and never sent a report. Their
   // auto-update reports (#703) show each case: `chocolate` is up to date,
@@ -3037,20 +3161,32 @@ export function createFakeApi({
       Object.fromEntries(c.url.searchParams),
     );
     if (!parsed.success) {
-      return fail(400, "invalid-request", "deleted: true or false");
+      return fail(
+        400,
+        "invalid-request",
+        "deleted and public must each be true or false.",
+      );
     }
-    const { deleted } = parsed.data;
+    const { deleted, public: listPublic } = parsed.data;
+    if (deleted && listPublic) {
+      return fail(400, "invalid-request", "Ask for deleted or public.");
+    }
+    const me = c.me().user.id;
+    // With `public=true` (#718): the public threads that are not deleted and
+    // that the user is not a member of, archived or not.
+    const listed = (t: FakeThread) =>
+      listPublic
+        ? !t.memberIds.includes(me) &&
+          !t.deletedAt &&
+          visibilityOf(t) !== "private"
+        : t.memberIds.includes(me) && Boolean(t.deletedAt) === deleted;
     return json(200, {
       threads: [...threads.values()]
-        .filter(
-          (t) =>
-            t.memberIds.includes(c.me().user.id) &&
-            Boolean(t.deletedAt) === deleted,
-        )
+        .filter(listed)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         .map((t) => ({
-          ...threadView(t),
-          yourTurn: yourTurn(t, c.me().user.id),
+          ...threadView(t, me),
+          yourTurn: listPublic ? false : yourTurn(t, me),
         })),
     });
   });
@@ -3066,19 +3202,23 @@ export function createFakeApi({
       memberIds: [user.id],
       husk: null,
       activeTurnId: null,
+      // A new thread takes the install default (#718).
+      visibility: defaultVisibility,
       createdAt: iso(),
       updatedAt: iso(),
       events: [],
     };
     threads.set(thread.id, thread);
-    return json(201, { thread: threadView(thread) });
+    return json(201, { thread: threadView(thread, c.me().user.id) });
   });
   route("GET", "/api/threads/:id", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    return thread ? json(200, { thread: threadView(thread) }) : notFound();
+    const thread = readableThread(c, c.params[0]);
+    return thread
+      ? json(200, { thread: threadView(thread, c.me().user.id) })
+      : notFound();
   });
   route("PATCH", "/api/threads/:id", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     if (thread.creatorUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Creator only.");
@@ -3090,10 +3230,52 @@ export function createFakeApi({
     }
     thread.title = title;
     touch(thread);
-    return json(200, { thread: threadView(thread) });
+    return json(200, { thread: threadView(thread, c.me().user.id) });
   });
+  // Like the server (#718): the creator changes the visibility, with reauth.
+  route(
+    "PATCH",
+    "/api/threads/:id/visibility",
+    active,
+    (c) => {
+      const thread = readableThread(c, c.params[0]);
+      if (!thread) return notFound();
+      if (thread.creatorUserId !== c.me().user.id) {
+        return fail(403, "forbidden", "Creator only.");
+      }
+      const parsed = SetThreadVisibilityRequestSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "visibility: not a level");
+      }
+      if (thread.huskThreadId) {
+        return fail(
+          409,
+          "conflict",
+          "A subthread takes the visibility of the thread that owns its husk. Change it on that thread.",
+        );
+      }
+      const { visibility } = parsed.data;
+      thread.visibility = visibility;
+      // Close the sockets of users who are not members that the new level
+      // does not allow: all of them for private, and the terminals for
+      // public-read.
+      for (const t of huskThreads(thread)) {
+        closeSockets(
+          (d) =>
+            d.threadId === t.id &&
+            !t.memberIds.includes(d.userId) &&
+            (visibility === "private" ||
+              (visibility === "public-read" && d.terminal !== null)),
+          4403,
+        );
+      }
+      touch(thread);
+      return json(200, { thread: threadView(thread, c.me().user.id) });
+    },
+    { reauth: true },
+  );
   route("DELETE", "/api/threads/:id", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     if (thread.creatorUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Creator only.");
@@ -3135,7 +3317,7 @@ export function createFakeApi({
     return json(204, null);
   });
   route("POST", "/api/threads/:id/undelete", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     if (thread.creatorUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Creator only.");
@@ -3166,7 +3348,7 @@ export function createFakeApi({
     return json(204, null);
   });
   route("POST", "/api/threads/:id/members", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     if (thread.creatorUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Creator only.");
@@ -3176,10 +3358,10 @@ export function createFakeApi({
     if (!user) return fail(404, "user-not-found", "No such user.");
     if (!thread.memberIds.includes(user.id)) thread.memberIds.push(user.id);
     touch(thread);
-    return json(201, { thread: threadView(thread) });
+    return json(201, { thread: threadView(thread, c.me().user.id) });
   });
   route("DELETE", "/api/threads/:id/members/:userId", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     const target = c.params[1];
     const me = c.me().user.id;
     if (!thread || !target || !thread.memberIds.includes(target)) {
@@ -3211,7 +3393,7 @@ export function createFakeApi({
     return found;
   };
   route("GET", "/api/threads/:id/portals", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     return json(200, {
       portals: (portals.get(thread.id) ?? [])
@@ -3220,8 +3402,8 @@ export function createFakeApi({
     });
   });
   route("POST", "/api/threads/:id/portals", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    if (!thread) return notFound();
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     const port = c.body.port;
     if (
       typeof port !== "number" ||
@@ -3247,8 +3429,8 @@ export function createFakeApi({
     return json(201, { portal: portalView(thread.id, portal) });
   });
   route("DELETE", "/api/threads/:id/portals/:port", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    if (!thread) return notFound();
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     // A port that is not registered answers 204 too (#78 Scope B).
     const all = portals.get(thread.id) ?? [];
     const at = all.findIndex((p) => String(p.port) === c.params[1]);
@@ -3275,7 +3457,7 @@ export function createFakeApi({
     }
   };
   route("GET", "/api/threads/:id/github-subscriptions", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     return json(200, { subscriptions: activeSubscriptions(thread.id) });
   });
@@ -3284,8 +3466,8 @@ export function createFakeApi({
     "/api/threads/:id/github-subscriptions/:subscriptionId",
     active,
     (c) => {
-      const thread = memberThread(c, c.params[0]);
-      if (!thread) return notFound();
+      const thread = writableThread(c, c.params[0]);
+      if (thread instanceof Response) return thread;
       const found = githubSubscriptions.get(c.params[1] ?? "");
       if (!found || found.threadId !== thread.id) return notFound();
       // An ended subscription comes back again with 200, as from the server.
@@ -3297,21 +3479,21 @@ export function createFakeApi({
     },
   );
   route("GET", "/api/threads/:id/services", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     // A subthread uses the services of its owner's husk (#613).
     return json(200, { services: huskOwner(thread).services ?? null });
   });
   route("GET", "/api/threads/:id/turns", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     return json(200, {
       turns: [...turns.values()].filter((t) => t.threadId === thread.id),
     });
   });
   route("POST", "/api/threads/:id/messages", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    if (!thread) return notFound();
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     const { user } = c.me();
     const turnId = str(c.body, "turnId");
     const text = str(c.body, "text")?.trim() ?? "";
@@ -3350,6 +3532,8 @@ export function createFakeApi({
     if (!credentials.has(user.id)) {
       return fail(409, "anthropic-credential-missing", "No credential.");
     }
+    // A sender to a public-read-write thread becomes a member (#718).
+    if (!thread.memberIds.includes(user.id)) thread.memberIds.push(user.id);
     const turn: FakeTurn = {
       id: turnId,
       threadId: thread.id,
@@ -3369,7 +3553,7 @@ export function createFakeApi({
     turns.set(turnId, turn);
     // A new message unarchives the thread (#460).
     thread.archivedAt = null;
-    broadcast(thread, { type: "thread", thread: threadView(thread) });
+    broadcastThread(thread);
     // A blocked thread fails each new turn at once and starts no husk.
     if (thread.restoreFailed) {
       broadcast(thread, { type: "turn", turn });
@@ -3396,9 +3580,10 @@ export function createFakeApi({
     return json(202, { turn });
   });
   route("POST", "/api/threads/:id/turns/:turnId/cancel", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     const turn = c.params[1] ? turns.get(c.params[1]) : undefined;
-    if (!thread || turn?.threadId !== thread.id) return notFound();
+    if (turn?.threadId !== thread.id) return notFound();
     if (turn.status === "queued") {
       turn.status = "cancelled";
       turn.waiting = null;
@@ -3414,9 +3599,10 @@ export function createFakeApi({
     return json(202, { turn });
   });
   route("POST", "/api/threads/:id/turns/:turnId/send-now", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     const turn = c.params[1] ? turns.get(c.params[1]) : undefined;
-    if (!thread || turn?.threadId !== thread.id) return notFound();
+    if (turn?.threadId !== thread.id) return notFound();
     if (turn.status === "queued") {
       sentNowAt.set(turn.id, Date.now());
       const running = thread.activeTurnId
@@ -3438,14 +3624,16 @@ export function createFakeApi({
     return json(202, { turn });
   });
   route("POST", "/api/threads/:id/seen", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
+    // A read: a user who is not a member changes nothing (#718).
+    if (!thread.memberIds.includes(c.me().user.id)) return json(204, null);
     thread.seenAt = { ...thread.seenAt, [c.me().user.id]: iso() };
     return json(204, null);
   });
   route("POST", "/api/threads/:id/archive", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    if (!thread) return notFound();
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     if (
       threadTurns(thread).some(
         (t) => t.status === "queued" || t.status === "running",
@@ -3469,13 +3657,13 @@ export function createFakeApi({
     if (!thread.huskThreadId && idle && thread.husk?.state === "running") {
       thread.husk.state = "paused";
     }
-    broadcast(thread, { type: "thread", thread: threadView(thread) });
-    return json(200, { thread: threadView(thread) });
+    broadcastThread(thread);
+    return json(200, { thread: threadView(thread, c.me().user.id) });
   });
   // Like the server (#671): the creator deletes the husk and keeps the
   // thread and the saved work. The next turn starts a new husk.
   route("POST", "/api/threads/:id/delete-husk", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     if (thread.creatorUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Only the thread's creator can do this.");
@@ -3501,20 +3689,20 @@ export function createFakeApi({
     }
     if (thread.husk && thread.husk.state !== "deleted") {
       thread.husk.state = "deleted";
-      broadcast(thread, { type: "thread", thread: threadView(thread) });
+      broadcastThread(thread);
     }
     return json(204, null);
   });
   route("POST", "/api/threads/:id/unarchive", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    if (!thread) return notFound();
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     thread.archivedAt = null;
-    broadcast(thread, { type: "thread", thread: threadView(thread) });
-    return json(200, { thread: threadView(thread) });
+    broadcastThread(thread);
+    return json(200, { thread: threadView(thread, c.me().user.id) });
   });
   route("POST", "/api/threads/:id/start-fresh", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    if (!thread) return notFound();
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     if (!thread.restoreFailed) {
       return fail(
         409,
@@ -3543,8 +3731,8 @@ export function createFakeApi({
     return json(204, null);
   });
   route("POST", "/api/threads/:id/retry-restore", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
-    if (!thread) return notFound();
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
     if (!thread.restoreFailed) {
       return fail(
         409,
@@ -3561,7 +3749,7 @@ export function createFakeApi({
     return json(204, null);
   });
   route("GET", "/api/threads/:id/events", active, (c) => {
-    const thread = memberThread(c, c.params[0]);
+    const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();
     const afterSeq = Number(c.url.searchParams.get("afterSeq") ?? 0) || 0;
     const limit = Math.min(
@@ -3594,7 +3782,7 @@ export function createFakeApi({
         return fail(401, "unauthenticated", "Log in.");
       }
       const thread = threads.get(stream[1] ?? "");
-      if (!thread?.memberIds.includes(session.userId)) return notFound();
+      if (!thread || !canRead(thread, session.userId)) return notFound();
       const afterSeq = Number(url.searchParams.get("afterSeq") ?? 0) || 0;
       const data = {
         threadId: thread.id,
@@ -3615,9 +3803,15 @@ export function createFakeApi({
         return fail(401, "unauthenticated", "Log in.");
       }
       const thread = threads.get(terminal[1] ?? "");
-      if (!thread?.memberIds.includes(session.userId)) return notFound();
+      if (!thread || !canRead(thread, session.userId)) return notFound();
       if (thread.deletedAt) {
         return fail(409, "thread-deleted", "The thread is deleted.");
+      }
+      if (
+        !thread.memberIds.includes(session.userId) &&
+        visibilityOf(thread) !== "public-read-write"
+      ) {
+        return fail(403, "forbidden", "Only members can open the terminal.");
       }
       const size = parseTerminalSize(url);
       if (!size) return fail(400, "invalid-request", "Bad cols or rows.");

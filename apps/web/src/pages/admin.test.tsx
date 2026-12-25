@@ -1,12 +1,18 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { api } from "../api.ts";
 import {
+  button,
   type FakeFetch,
   render,
   resetNetwork,
   settle,
   setupDom,
+  step,
 } from "../test-dom.tsx";
+import {
+  PUBLIC_READ_WARNING,
+  PUBLIC_WRITE_WARNING,
+} from "../thread/Visibility.tsx";
 import { AdminPage } from "./admin.tsx";
 
 setupDom();
@@ -18,12 +24,20 @@ beforeEach(() => {
   api.onReauthRequired = async () => true;
 });
 
+function answerVisibility(defaultVisibility = "private") {
+  net.answer("GET /api/admin/thread-visibility", {
+    status: 200,
+    body: { defaultVisibility },
+  });
+}
+
 // Renders the Admin page with this answer to GET /api/admin/auto-update, and
 // returns the Auto-update panel.
 async function panel(autoUpdate: unknown) {
   net.answer("GET /api/admin/users", { status: 200, body: { users: [] } });
   net.answer("GET /api/admin/invites", { status: 200, body: { invites: [] } });
   net.answer("GET /api/admin/hosts", { status: 200, body: { hosts: [] } });
+  answerVisibility();
   net.answer("GET /api/admin/auto-update", {
     status: 200,
     body: { autoUpdate },
@@ -93,6 +107,7 @@ async function hostsPage(hosts: unknown[]) {
   net.answer("GET /api/admin/users", { status: 200, body: { users: [] } });
   net.answer("GET /api/admin/invites", { status: 200, body: { invites: [] } });
   net.answer("GET /api/admin/hosts", { status: 200, body: { hosts } });
+  answerVisibility();
   net.answer("GET /api/admin/auto-update", {
     status: 200,
     body: { autoUpdate: null },
@@ -275,4 +290,94 @@ test("report text from a host renders as text, never as HTML (#703)", async () =
   expect(row("mint").textContent).toContain(lastResult);
   expect(row("mint").textContent).toContain(reason);
   expect(page.querySelector('[role="alert"]')?.textContent).toContain(reason);
+});
+
+describe("default thread visibility (#718)", () => {
+  async function visibilityPanel(defaultVisibility: string) {
+    net.answer("GET /api/admin/users", { status: 200, body: { users: [] } });
+    net.answer("GET /api/admin/invites", {
+      status: 200,
+      body: { invites: [] },
+    });
+    net.answer("GET /api/admin/hosts", { status: 200, body: { hosts: [] } });
+    net.answer("GET /api/admin/auto-update", {
+      status: 200,
+      body: { autoUpdate: null },
+    });
+    answerVisibility(defaultVisibility);
+    const page = await render(<AdminPage currentUserId="u1" />);
+    await settle();
+    const section = page.querySelector(
+      "[aria-label='Default thread visibility']",
+    );
+    const select = section?.querySelector("select");
+    if (!section || !select) throw new Error("no visibility panel");
+    return { page, section, select };
+  }
+  const warnings = (section: Element) =>
+    [...section.querySelectorAll(".visibility-warning p")].map(
+      (p) => p.textContent,
+    );
+  async function choose(select: HTMLSelectElement, value: string) {
+    await step(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  test("shows the install default with the warnings of its level", async () => {
+    const { section, select } = await visibilityPanel("public-read-write");
+    expect(select.value).toBe("public-read-write");
+    expect(warnings(section)).toEqual([
+      PUBLIC_READ_WARNING,
+      PUBLIC_WRITE_WARNING,
+    ]);
+  });
+
+  test("Save sends PUT with the new level, and the warnings follow the choice", async () => {
+    const { section, select } = await visibilityPanel("private");
+    expect(warnings(section)).toEqual([]);
+    await choose(select, "public-read");
+    expect(warnings(section)).toEqual([PUBLIC_READ_WARNING]);
+    net.answer("PUT /api/admin/thread-visibility", {
+      status: 200,
+      body: { defaultVisibility: "public-read" },
+    });
+    await step(() => button(section, "Save").click());
+    await settle();
+    expect(net.sent("PUT /api/admin/thread-visibility")).toEqual([
+      {
+        method: "PUT",
+        path: "/api/admin/thread-visibility",
+        body: { defaultVisibility: "public-read" },
+      },
+    ]);
+    expect(section.querySelector("[role=status]")?.textContent).toBe("Saved");
+    expect(select.value).toBe("public-read");
+  });
+
+  test("a failed load shows an error in this panel only", async () => {
+    net.answer("GET /api/admin/users", { status: 200, body: { users: [] } });
+    net.answer("GET /api/admin/invites", {
+      status: 200,
+      body: { invites: [] },
+    });
+    net.answer("GET /api/admin/hosts", { status: 200, body: { hosts: [] } });
+    net.answer("GET /api/admin/auto-update", {
+      status: 200,
+      body: { autoUpdate: null },
+    });
+    net.answer("GET /api/admin/thread-visibility", {
+      status: 500,
+      body: { error: { code: "internal", message: "Database down." } },
+    });
+    const page = await render(<AdminPage currentUserId="u1" />);
+    await settle();
+    const section = page.querySelector(
+      "[aria-label='Default thread visibility']",
+    );
+    expect(section?.querySelector("[role=alert]")).not.toBeNull();
+    expect(section?.querySelector("select")).toBeNull();
+    expect(page.textContent).toContain("Invite links");
+  });
 });

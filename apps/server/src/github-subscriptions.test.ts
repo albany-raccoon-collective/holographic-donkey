@@ -6,6 +6,7 @@ import {
 } from "@modelcontextprotocol/client";
 import type { GithubEvent } from "./github-events.ts";
 import {
+  eventTrust,
   formatMessage,
   MAX_MESSAGES_PER_HOUR,
   OUTSIDE_MARK,
@@ -322,6 +323,73 @@ const projectOf = async (user: ActiveUser) =>
     | undefined;
 
 describe("delivery", () => {
+  test("pr.pushed, deploy.waiting, and deploy.completed wake a thread that subscribed to them (#771)", async () => {
+    const { alice, bob, shared } = await fixture();
+    await subscribe(bob, shared, {
+      kinds: ["pr.pushed", "deploy.waiting", "deploy.completed"],
+    });
+    const sha = "e".repeat(40);
+    await record(
+      event({
+        key: "pushed:7:e",
+        kind: "pr.pushed",
+        sha,
+        branch: "feature",
+        prNumbers: [7],
+        actor: null,
+        authorAssociation: null,
+        excerpt: "PR title",
+        subjectAuthor: "dana",
+        subjectAssociation: "MEMBER",
+        headRepo: REPO,
+      }),
+      event({
+        key: "waiting:1:1:5",
+        kind: "deploy.waiting",
+        sha,
+        actor: "dana",
+        authorAssociation: null,
+        excerpt: "chocolate: waiting",
+        headRepo: REPO,
+      }),
+      event({
+        key: "deploy:2:3",
+        kind: "deploy.completed",
+        number: null,
+        actor: "github-actions[bot]",
+        authorAssociation: null,
+        excerpt: "chocolate: success",
+        headRepo: REPO,
+      }),
+      // A push to a fork's head is outside: it does not wake the thread.
+      event({
+        key: "pushed:8:f",
+        kind: "pr.pushed",
+        number: 8,
+        actor: null,
+        authorAssociation: null,
+        subjectAuthor: "dana",
+        subjectAssociation: "MEMBER",
+        headRepo: "fork/repo",
+      }),
+    );
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const [turn] = await githubTurns(alice, shared);
+    const parts = blocks(turn?.text ?? "");
+    expect(parts).toHaveLength(3);
+    expect(parts[0]).toContain("kind: pr.pushed");
+    expect(parts[0]).toContain(`sha: ${sha}`);
+    expect(parts[0]).toContain("branch: feature");
+    expect(parts[0]).toContain("\nPR title\n");
+    expect(parts[1]).toContain("kind: deploy.waiting");
+    expect(parts[1]).toContain("\nchocolate: waiting\n");
+    expect(parts[2]).toContain("kind: deploy.completed");
+    expect(parts[2]).toContain("result: success");
+  });
+
   test("3 matching events in 30 s make one message, with the subscriber as sender", async () => {
     const { alice, bob, shared } = await fixture();
     // An event from before the subscription is not sent.
@@ -1407,5 +1475,85 @@ describe("formatMessage", () => {
     expect(text.split("\n").filter((l) => l.startsWith("kind:"))).toHaveLength(
       1,
     );
+  });
+
+  // #771: the trust of the new kinds.
+  test("pr.pushed is inside only for an inside author's pull request from the repo itself", () => {
+    const pushed = {
+      ...base,
+      kind: "pr.pushed" as const,
+      key: "pushed:7:abc",
+      actor: null,
+      authorAssociation: null,
+      sha: "e".repeat(40),
+      branch: "feature",
+      excerpt: "PR title",
+      subjectAuthor: "dana",
+      subjectAssociation: "MEMBER",
+      headRepo: REPO,
+    };
+    expect(eventTrust(pushed, undefined)).toEqual({
+      event: "inside",
+      quote: true,
+      branch: true,
+    });
+    for (const outside of [
+      { headRepo: "fork/r" },
+      { headRepo: null },
+      { subjectAssociation: "CONTRIBUTOR" },
+    ]) {
+      expect(eventTrust({ ...pushed, ...outside }, undefined).event).toBe(
+        "outside",
+      );
+    }
+    const text = formatMessage([{ event: pushed, subscriptionId: "s1" }], {
+      botLogin: undefined,
+      ownLogin: null,
+    });
+    expect(text).toContain("kind: pr.pushed");
+    expect(text).toContain(`sha: ${"e".repeat(40)}`);
+    expect(text).toContain("branch: feature");
+  });
+
+  test("deploy events are inside for a head in the repo, and deploy.completed has its result", () => {
+    const completed = {
+      ...base,
+      kind: "deploy.completed" as const,
+      key: "deploy:1:2",
+      number: null,
+      actor: "github-actions[bot]",
+      authorAssociation: null,
+      excerpt: "chocolate: failure",
+      headRepo: REPO,
+    };
+    expect(eventTrust(completed, undefined).event).toBe("inside");
+    const text = formatMessage([{ event: completed, subscriptionId: "s1" }], {
+      botLogin: undefined,
+      ownLogin: null,
+    });
+    expect(text).toContain("result: failure");
+    // A state that is not a final one is not a result line.
+    expect(
+      formatMessage(
+        [
+          {
+            event: { ...completed, excerpt: "chocolate: evil" },
+            subscriptionId: "s1",
+          },
+        ],
+        { botLogin: undefined, ownLogin: null },
+      ),
+    ).not.toContain("result:");
+    const waiting = {
+      ...completed,
+      kind: "deploy.waiting" as const,
+      excerpt: "chocolate: waiting",
+    };
+    expect(eventTrust(waiting, undefined).event).toBe("inside");
+    expect(eventTrust({ ...waiting, headRepo: "fork/r" }, undefined)).toEqual({
+      event: "outside",
+      quote: false,
+      branch: false,
+    });
   });
 });

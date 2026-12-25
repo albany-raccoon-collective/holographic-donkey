@@ -18,7 +18,7 @@ export const GITHUB_EVENT_KINDS = [
   "pr.review",
   "pr.review_comment",
   "ci.completed",
-  // No source writes these yet: the server part of #771 adds them.
+  // #771: a new head of an open PR, and deployments.
   "pr.pushed",
   "deploy.waiting",
   "deploy.completed",
@@ -51,7 +51,11 @@ export interface GithubEvent {
    */
   subjectAuthor?: string | null;
   subjectAssociation?: string | null;
-  /** For `ci.completed`: the repo of the run's or status's head, such as a fork. */
+  /**
+   * For `ci.completed`, `pr.pushed`, and `deploy.waiting`: the repo of the
+   * run's, status's, or pull request's head, such as a fork. For
+   * `deploy.completed`: the repo, because a deployment is in the repo.
+   */
   headRepo?: string | null;
 }
 
@@ -260,7 +264,20 @@ const LIST_PATHS: Record<ListName, string> = {
 const ACTIVE_RUN_LISTS = {
   "runs-queued": `/actions/runs?status=queued&per_page=${PER_PAGE}`,
   "runs-in-progress": `/actions/runs?status=in_progress&per_page=${PER_PAGE}`,
+  // A run that waits for a deployment approval (#771, deploy.waiting).
+  "runs-waiting": `/actions/runs?status=waiting&per_page=${PER_PAGE}`,
 } as const;
+
+/** The deployments list, newest first (#771, deploy.completed). */
+const DEPLOYMENTS_PATH = `/deployments?per_page=${PER_PAGE}`;
+
+/** The deployment states that end a deployment (#771). */
+export const FINAL_DEPLOYMENT_STATES = new Set([
+  "success",
+  "failure",
+  "error",
+  "inactive",
+]);
 
 interface User {
   login?: string;
@@ -313,6 +330,7 @@ interface RunItem {
 
 interface PullItem {
   number: number;
+  title?: string;
   state: string;
   html_url: string;
   head: { sha: string; ref: string; repo?: { full_name?: string } | null };
@@ -332,6 +350,28 @@ interface ReviewItem {
   author_association?: string;
   submitted_at?: string | null;
   commit_id?: string;
+}
+
+interface PendingDeploymentItem {
+  environment?: { id?: number; name?: string } | null;
+}
+
+interface DeploymentItem {
+  id: number;
+  sha?: string | null;
+  environment?: string | null;
+  creator?: User | null;
+  created_at: string;
+}
+
+interface DeploymentStatusItem {
+  id: number;
+  state: string;
+  environment?: string | null;
+  creator?: User | null;
+  target_url?: string | null;
+  log_url?: string | null;
+  created_at: string;
 }
 
 interface StatusItem {
@@ -512,6 +552,169 @@ export class GithubPoller implements GithubEventSource {
     }
     await this.pollPendingRuns(poll);
     await this.pollPulls(poll);
+    try {
+      await this.pollDeployments(poll);
+    } catch (error) {
+      if (!(error instanceof ReadFailed)) throw error;
+      this.deps.log.warn("github event list read failed", {
+        repo: watched.repo,
+        list: "deployments",
+        status: error.status,
+      });
+    }
+    await this.pollPendingDeployments(poll);
+  }
+
+  /**
+   * Stores one `deploy.waiting` for each environment that a waiting run
+   * waits for (#771). The key has the run attempt, so a re-run that waits
+   * again is a new event.
+   */
+  private async recordWaiting(poll: RepoPoll, run: RunItem) {
+    const read = await this.get(
+      poll.github,
+      poll.watched,
+      `/actions/runs/${run.id}/pending_deployments`,
+    );
+    const pending = (
+      Array.isArray(read?.body) ? read.body : []
+    ) as PendingDeploymentItem[];
+    const events = pending.flatMap((item): GithubEvent[] => {
+      const name = item.environment?.name;
+      if (!name) return [];
+      const prNumbers = (run.pull_requests ?? []).map((pr) => pr.number);
+      return [
+        {
+          key: `waiting:${run.id}:${run.run_attempt ?? 1}:${item.environment?.id ?? name}`,
+          kind: "deploy.waiting",
+          repo: poll.watched.repo,
+          number: prNumbers[0] ?? null,
+          sha: run.head_sha,
+          branch: run.head_branch,
+          prNumbers,
+          actor: (run.triggering_actor ?? run.actor)?.login ?? null,
+          authorAssociation: null,
+          url: run.html_url,
+          at: new Date(run.updated_at),
+          excerpt: `${name}: waiting`,
+          headRepo: run.head_repository?.full_name ?? null,
+        },
+      ];
+    });
+    await this.deps.store.record(events);
+  }
+
+  /**
+   * Reads the deployments list, and tracks each new deployment until its
+   * status is final (#771). The first read of a repo starts from now.
+   */
+  private async pollDeployments(poll: RepoPoll) {
+    const { github, watched } = poll;
+    const list = "deployments";
+    const state = await this.listState(watched.repo, list);
+    const read = await this.get(github, watched, DEPLOYMENTS_PATH, state?.etag);
+    if (!read) return;
+    if (state) {
+      const since = Math.max(
+        state.cursor.getTime() - OVERLAP_MS,
+        state.startedAt.getTime(),
+      );
+      for (const deployment of itemsOf(read.body) as DeploymentItem[]) {
+        if (time(deployment.created_at) < since) continue;
+        await this.deps.db.query(
+          `INSERT INTO github_poll_deployments (repo, deployment_id, environment, sha, added_at)
+           VALUES ($1, $2, $3, $4, $5) ON CONFLICT (repo, deployment_id) DO NOTHING`,
+          [
+            watched.repo.toLowerCase(),
+            deployment.id,
+            deployment.environment ?? "",
+            deployment.sha ?? null,
+            this.now(),
+          ],
+        );
+      }
+    }
+    await this.saveListState(watched.repo, list, {
+      etag: read.etag,
+      cursor: read.date,
+      startedAt: state?.startedAt ?? read.date,
+    });
+  }
+
+  /**
+   * Reads the newest status of each tracked deployment, with its ETag, and
+   * stores `deploy.completed` when it is final (#771).
+   */
+  private async pollPendingDeployments(poll: RepoPoll) {
+    const { github, watched } = poll;
+    const repo = watched.repo.toLowerCase();
+    const rows = await this.deps.db.query<Record<string, unknown>>(
+      "SELECT * FROM github_poll_deployments WHERE repo = $1 ORDER BY deployment_id",
+      [repo],
+    );
+    const now = this.now().getTime();
+    for (const row of rows) {
+      const id = Number(row.deployment_id);
+      const drop = () =>
+        this.deps.db.query(
+          "DELETE FROM github_poll_deployments WHERE repo = $1 AND deployment_id = $2",
+          [repo, id],
+        );
+      if (
+        now - new Date(row.added_at as string).getTime() >
+        PENDING_RUN_MAX_MS
+      ) {
+        await drop();
+        continue;
+      }
+      try {
+        const read = await this.get(
+          github,
+          watched,
+          `/deployments/${id}/statuses?per_page=1`,
+          row.etag as string | null,
+        );
+        if (!read) continue;
+        const [status] = itemsOf(read.body) as DeploymentStatusItem[];
+        if (status && FINAL_DEPLOYMENT_STATES.has(status.state)) {
+          const environment = (row.environment as string) || "deployment";
+          await this.deps.store.record([
+            {
+              key: `deploy:${id}:${status.id}`,
+              kind: "deploy.completed",
+              repo: watched.repo,
+              number: null,
+              sha: (row.sha as string | null) ?? null,
+              branch: null,
+              prNumbers: [],
+              actor: status.creator?.login ?? null,
+              authorAssociation: null,
+              url:
+                status.target_url ||
+                status.log_url ||
+                `https://github.com/${watched.repo}/deployments`,
+              at: new Date(status.created_at),
+              excerpt: `${environment}: ${status.state}`,
+              headRepo: watched.repo,
+            },
+          ]);
+          await drop();
+        } else {
+          await this.deps.db.query(
+            "UPDATE github_poll_deployments SET etag = $3 WHERE repo = $1 AND deployment_id = $2",
+            [repo, id, read.etag],
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof ReadFailed)) throw error;
+        if (error.status === 404) await drop();
+        this.deps.log.warn("github deployment read failed", {
+          repo: watched.repo,
+          deploymentId: id,
+          status: error.status,
+        });
+      }
+    }
   }
 
   /**
@@ -769,6 +972,7 @@ export class GithubPoller implements GithubEventSource {
           await this.deps.store.record([runEvent(watched.repo, run)]);
           await this.dropRun(watched.repo, id);
         } else {
+          if (run?.status === "waiting") await this.recordWaiting(poll, run);
           await this.deps.db.query(
             "UPDATE github_poll_runs SET etag = $3 WHERE repo = $1 AND run_id = $2",
             [watched.repo.toLowerCase(), id, read.etag],
@@ -888,6 +1092,33 @@ export class GithubPoller implements GithubEventSource {
    * `since`. The same head keeps its ETag.
    */
   private async track(repo: string, pull: PullItem, since: Date, seen: string) {
+    // A new head of an open pull request that the poller tracked is a push
+    // (#771). The first poll of a repo and a new row are no push.
+    const [before] = await this.deps.db.query<{ head_sha: string }>(
+      "SELECT head_sha FROM github_poll_prs WHERE repo = $1 AND number = $2",
+      [repo.toLowerCase(), pull.number],
+    );
+    if (before && before.head_sha !== pull.head.sha && pull.state === "open") {
+      await this.deps.store.record([
+        {
+          key: `pushed:${pull.number}:${pull.head.sha}`,
+          kind: "pr.pushed",
+          repo,
+          number: pull.number,
+          sha: pull.head.sha,
+          branch: pull.head.ref,
+          prNumbers: [pull.number],
+          actor: null,
+          authorAssociation: null,
+          url: pull.html_url,
+          at: new Date(pull.updated_at),
+          excerpt: pull.title ?? "",
+          subjectAuthor: pull.user?.login ?? null,
+          subjectAssociation: pull.author_association ?? null,
+          headRepo: pull.head.repo?.full_name ?? null,
+        },
+      ]);
+    }
     await this.deps.db.query(
       `INSERT INTO github_poll_prs (repo, number, url, head_sha, branch,
          reviews_since, status_since, started_at, seen_updated_at, closed, changed_at,

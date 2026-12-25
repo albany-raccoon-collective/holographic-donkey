@@ -843,7 +843,9 @@ export const HuskWakeErrorSchema = z.strictObject({
    * plane could not queue the wake. The host agent also answers
    * `unavailable` when it cannot reach the control plane before its
    * timeout. Until then, it keeps the wake and sends it again after a
-   * reconnect.
+   * reconnect. At the timeout, it drops the wake and never sends it after a
+   * later reconnect, so that a wake that `hd-wake` reported as failed is not
+   * queued, and a retry gives only one wake.
    */
   code: z.enum(["not-allowed", "rate-limited", "dropped", "unavailable"]),
   message: z.string().min(1),

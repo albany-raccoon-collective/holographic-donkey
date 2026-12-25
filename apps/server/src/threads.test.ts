@@ -2190,6 +2190,9 @@ describe("GitHub tokens", () => {
     await until(
       async () => (await turns(alice, threadId))[0]?.status === "running",
     );
+    // The turn mints its gh token after it is running, so wait for the mint,
+    // not only for the status (#796).
+    await until(async () => h.github.minted.some((m) => m.permission === "gh"));
     const [huskId] = [...host.agent.husks.keys()] as string[];
     const ok = await host.agent.requestGithubToken(huskId as string, {
       repo: REPO,

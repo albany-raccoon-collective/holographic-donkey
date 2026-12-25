@@ -518,8 +518,7 @@ describe("API shapes, stage 3 (#627)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-    // The setup of a user with TOTP and reauth is slow under load (#793).
-  }, 20_000);
+  });
 
   test("error responses parse with the shared strict error body", async () => {
     const alice = await activeUser(h, "alice");

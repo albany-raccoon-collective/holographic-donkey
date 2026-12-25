@@ -8,6 +8,7 @@ import {
   type Notify,
   type PendingWakeup,
   type ThreadSubscription,
+  timerWakeHeader,
   turnEndedWakeHeader,
   WAKE_MAX_LINES,
   WAKEUP_MAX_SECONDS,
@@ -39,13 +40,6 @@ import { insertWakeTurn, type MessageWake, type Turns } from "./turns.ts";
 // count of the turn that caused it plus 1, and a wake over the hop limit is
 // dropped. A wake to a deleted thread is dropped; a wake unarchives the
 // thread (W5).
-
-/**
- * The header line of a timer wake (W2). The protocol fixes no text for it:
- * the text of the wakeup follows, and its creator wrote it.
- */
-export const timerWakeHeader = (wakeupId: string) =>
-  `[Wake: the wakeup ${wakeupId} is due. The text that was scheduled with it follows.]`;
 
 /** The kept answers of `hd-wake` calls go after this time. */
 /**

@@ -6,6 +6,7 @@ import {
   type TurnSource,
   TurnSourceSchema,
 } from "./browser-api.ts";
+import { ErrorCodeSchema } from "./browser-api-auth.ts";
 import {
   GithubEventKindSchema,
   SubscribeGithubRequestSchema,
@@ -48,11 +49,13 @@ import {
   SubscribeThreadsToolInputSchema,
   type ThreadSubscription,
   ThreadSubscriptionListSchema,
+  timerWakeHeader,
   turnEndedWakeHeader,
   UnsubscribeThreadsResultSchema,
   UnsubscribeThreadsToolInputSchema,
   WAKE_MAX_LINES,
   WAKE_TEXT_MAX_CHARS,
+  WAKE_TOOL_ERROR_CODES,
   WAKEUP_MAX_SECONDS,
   WAKEUP_MIN_SECONDS,
   wakeDroppedLine,
@@ -125,6 +128,13 @@ describe("the decided limits and texts (#771)", () => {
     );
   });
 
+  test("the timer header is the decided text (#808)", () => {
+    const id = "6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+    expect(timerWakeHeader(id)).toBe(
+      `[Wake: the wakeup ${id} is due. The text that was scheduled with it follows.]`,
+    );
+  });
+
   test("the dropped line says how many wakes were dropped", () => {
     expect(wakeDroppedLine(7)).toBe("[7 more wakes were dropped.]");
   });
@@ -138,6 +148,36 @@ describe("the decided limits and texts (#771)", () => {
     const cut = cutWakeText(emoji);
     expect(Array.from(cut)).toHaveLength(WAKE_TEXT_MAX_CHARS);
     expect(cut).toBe("😀".repeat(WAKE_TEXT_MAX_CHARS));
+  });
+});
+
+describe("the error codes of the wake tools (#808)", () => {
+  test("name each wake tool, and each code is an API error code", () => {
+    expect(Object.keys(WAKE_TOOL_ERROR_CODES).sort()).toEqual([
+      "cancel_wakeup",
+      "list_wakeups",
+      "notify",
+      "schedule_wakeup",
+      "subscribe_threads",
+      "unsubscribe_threads",
+    ]);
+    for (const codes of Object.values(WAKE_TOOL_ERROR_CODES)) {
+      for (const code of codes) expect(ErrorCodeSchema.parse(code)).toBe(code);
+      expect(new Set(codes).size).toBe(codes.length);
+    }
+  });
+
+  test("subscription-limit is the code of the pending wakeup cap, and only schedule_wakeup has it", () => {
+    const withCode = (code: string) =>
+      Object.entries(WAKE_TOOL_ERROR_CODES)
+        .filter(([, codes]) => (codes as readonly string[]).includes(code))
+        .map(([tool]) => tool);
+    expect(withCode("subscription-limit")).toEqual(["schedule_wakeup"]);
+    expect(withCode("hop-limit")).toEqual(["schedule_wakeup"]);
+    expect(withCode("conflict").sort()).toEqual([
+      "cancel_wakeup",
+      "schedule_wakeup",
+    ]);
   });
 });
 

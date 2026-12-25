@@ -129,6 +129,20 @@ export const UpdateProjectRequestSchema = z.object({
 });
 export type UpdateProjectRequest = z.input<typeof UpdateProjectRequestSchema>;
 
+/**
+ * The input of the MCP tool `update_project` (#790): the project, and the
+ * fields of `PATCH /api/projects/:id` that the tool can change. Only
+ * `huskSize` for now. A field that is not sent does not change. Another
+ * field, such as `repo`, is an error, not a field that the tool drops.
+ */
+export const UpdateProjectToolInputSchema = z.strictObject({
+  projectId: z.string().min(1).max(128),
+  huskSize: UpdateProjectRequestSchema.shape.huskSize,
+});
+export type UpdateProjectToolInput = z.input<
+  typeof UpdateProjectToolInputSchema
+>;
+
 // GitHub.
 
 /** The user's GitHub connection. */

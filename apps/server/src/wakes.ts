@@ -21,7 +21,7 @@ import { HttpError, notFound } from "./http.ts";
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
-import { memberThread, threadDeleted, usableThread } from "./thread-access.ts";
+import { threadDeleted, usableThread } from "./thread-access.ts";
 import { insertWakeTurn, type MessageWake, type Turns } from "./turns.ts";
 
 // Wakes (#771). A wake queues one turn in its notify thread, sent as that
@@ -48,6 +48,25 @@ export const timerWakeHeader = (wakeupId: string) =>
   `[Wake: the wakeup ${wakeupId} is due. The text that was scheduled with it follows.]`;
 
 /** The kept answers of `hd-wake` calls go after this time. */
+/**
+ * The thread for a wake call (notify, subscribe, schedule, cancel), which
+ * needs a member that can write it (#771). A user who cannot read the thread
+ * gets 404, as for a missing one. A user who can read it but is not a member
+ * gets 403 `forbidden`, also on a `public-read-write` thread. A deleted
+ * thread gets 409 `thread-deleted`.
+ */
+async function wakeMember(db: Db, userId: string, threadId: string) {
+  const { row, member } = await usableThread(db, userId, threadId, "read");
+  if (!member) {
+    throw new HttpError(
+      "forbidden",
+      "Only a member of this thread can do this. Ask its creator to add you as a member.",
+    );
+  }
+  if (row.deleted_at) throw threadDeleted();
+  return row;
+}
+
 export const HUSK_WAKE_KEEP_MS = 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
 
@@ -199,7 +218,7 @@ export class Wakes {
         "notify.threadId: give the thread to wake. Only a call from a husk has a default.",
       );
     }
-    await memberThread(this.deps.db, caller.userId, threadId, "write");
+    await wakeMember(this.deps.db, caller.userId, threadId);
     return threadId;
   }
 
@@ -219,12 +238,7 @@ export class Wakes {
     },
   ): Promise<ThreadSubscription[]> {
     const db = this.deps.db;
-    const notify = await memberThread(
-      db,
-      caller.userId,
-      input.threadId,
-      "write",
-    );
+    const notify = await wakeMember(db, caller.userId, input.threadId);
     for (const watchId of input.watchThreadIds) {
       if (watchId === notify.id) {
         throw new HttpError(
@@ -274,11 +288,10 @@ export class Wakes {
     caller: WakeCaller,
     input: { threadId: string; watchThreadIds: string[] },
   ): Promise<string[]> {
-    const notify = await memberThread(
+    const notify = await wakeMember(
       this.deps.db,
       caller.userId,
       input.threadId,
-      "write",
     );
     const rows = await this.deps.db.query<{ watch_thread_id: string }>(
       `DELETE FROM thread_subscriptions WHERE thread_id = $1
@@ -323,7 +336,7 @@ export class Wakes {
   ): Promise<PendingWakeup> {
     const db = this.deps.db;
     const threadId = this.wakeupThread(caller, input.threadId);
-    await memberThread(db, caller.userId, threadId, "write");
+    await wakeMember(db, caller.userId, threadId);
     const now = this.deps.now();
     const fireAt =
       input.at !== undefined
@@ -399,7 +412,7 @@ export class Wakes {
       wakeupId,
     ]);
     if (!row) throw notFound();
-    await memberThread(db, caller.userId, row.thread_id as string, "write");
+    await wakeMember(db, caller.userId, row.thread_id as string);
     const done = await one(
       db,
       `UPDATE wakeups SET state = 'cancelled', ended_at = $2

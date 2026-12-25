@@ -409,13 +409,14 @@ test("a husk call's notify defaults to its own thread; an MCP token must name a 
   expect((await start({ threadId: bobs, on: ["ended"] })).error.code).toBe(
     "not-found",
   );
-  // A public thread that alice can read is not a notify thread for her.
+  // A public thread that alice can read, and even write, is not a notify
+  // thread for her: she is not a member.
   await reauth(h, bob);
   await bob.client.req("PATCH", `/api/threads/${bobs}/visibility`, {
     visibility: "public-read-write",
   });
   expect((await start({ threadId: bobs, on: ["ended"] })).error.code).toBe(
-    "not-found",
+    "forbidden",
   );
   const gone = await newThread(alice, projectId, "Gone");
   expect(
@@ -904,4 +905,130 @@ test("hd-wake: at most 30 queued wakes of a husk in an hour, and a repeat of a w
       wakeId: crypto.randomUUID(),
     }),
   ).toMatchObject({ ok: false, error: { code: "not-allowed" } });
+});
+
+test("a wakeup from a husk turn has the turn's hop count plus 1, and a turn at the hop limit gets hop-limit", async () => {
+  const { n, host } = await fixture({ agentLimits: { maxHopCount: 3 } });
+  const wakes = h.app.services.wakes;
+  // A wake turn with hop count 2 runs in N's husk.
+  const queued = await h.db.transaction((tx) =>
+    wakes.wakeIn(tx, n, [{ text: "go", hop: 2 }], { kind: "husk" }),
+  );
+  const cause = (queued as { turnId: string }).turnId;
+  await h.app.services.turns.wakeQueued(n, cause, true);
+  const huskId = await running(cause);
+  const wakeupId = crypto.randomUUID();
+  const scheduled = await huskTool(host, huskId, cause, "schedule_wakeup", {
+    wakeupId,
+    inSeconds: 60,
+    text: "Again.",
+  });
+  expect(scheduled.error).toBeUndefined();
+  await finish(host, cause);
+
+  h.advance(61 * SECOND);
+  await wakes.tick();
+  const fired = (await wakeTurns(n)).find((t) => t.source.wake === "timer");
+  expect(fired).toMatchObject({
+    source: { kind: "wake", wake: "timer", wakeupId },
+    hopCount: 3,
+  });
+  // The fired turn is at the limit, so its own wakeup would be over it.
+  await running(fired?.id as string);
+  expect(
+    await huskTool(host, huskId, fired?.id as string, "schedule_wakeup", {
+      wakeupId: crypto.randomUUID(),
+      inSeconds: 60,
+      text: "Again.",
+    }),
+  ).toMatchObject({ error: { code: "hop-limit" } });
+  expect(
+    await h.db.query("SELECT 1 FROM wakeups WHERE state = 'pending'"),
+  ).toEqual([]);
+});
+
+test("a joined wake turn has the highest hop count of its wakes", async () => {
+  const { n } = await fixture();
+  const wakes = h.app.services.wakes;
+  const wake = (hop: number) =>
+    h.db.transaction((tx) =>
+      wakes.wakeIn(tx, n, [{ text: `hop ${hop}`, hop }], { kind: "husk" }),
+    );
+  const first = (await wake(1)) as { turnId: string };
+  expect(await wake(4)).toEqual({ turnId: first.turnId, created: false });
+  expect(await wake(2)).toEqual({ turnId: first.turnId, created: false });
+  const [turn] = await wakeTurns(n);
+  expect(turn).toMatchObject({ id: first.turnId, hopCount: 4 });
+  expect(turn?.text).toBe("hop 1\n\nhop 4\n\nhop 2");
+});
+
+test("cancel_wakeup needs a member: a user who cannot read the thread gets not-found, and one who can only read it gets forbidden", async () => {
+  const { alice, bob, n } = await fixture();
+  const asAlice = await mcp(alice);
+  const asBob = await mcp(bob);
+  const wakeupId = crypto.randomUUID();
+  const scheduled = await asAlice("schedule_wakeup", {
+    threadId: n,
+    wakeupId,
+    inSeconds: 60,
+    text: "Check CI.",
+  });
+  expect(scheduled.error).toBeUndefined();
+
+  // N is private: bob cannot read it.
+  expect(await asBob("cancel_wakeup", { wakeupId })).toMatchObject({
+    error: { code: "not-found" },
+  });
+  // N is public-read: bob reads its wakeups, but cannot cancel one.
+  const shared = await asAlice("set_thread_visibility", {
+    threadId: n,
+    visibility: "public-read",
+  });
+  expect(shared.error).toBeUndefined();
+  expect(await asBob("list_wakeups", { threadId: n })).toEqual({
+    wakeups: [scheduled.wakeup],
+  });
+  expect(await asBob("cancel_wakeup", { wakeupId })).toMatchObject({
+    error: { code: "forbidden" },
+  });
+  // The same rule for the other wake calls.
+  expect(
+    await asBob("schedule_wakeup", {
+      threadId: n,
+      wakeupId: crypto.randomUUID(),
+      inSeconds: 60,
+      text: "x",
+    }),
+  ).toMatchObject({ error: { code: "forbidden" } });
+  expect(await asAlice("list_wakeups", { threadId: n })).toEqual({
+    wakeups: [scheduled.wakeup],
+  });
+  expect((await asAlice("cancel_wakeup", { wakeupId })).wakeup).toMatchObject({
+    id: wakeupId,
+  });
+});
+
+test("a turn with notify to a thread that also watches its thread gives one wake", async () => {
+  const { alice, n, w, host } = await fixture();
+  const call = await mcp(alice);
+  const subscribed = await call("subscribe_threads", {
+    threadId: n,
+    watchThreadIds: [w],
+  });
+  expect(subscribed.error).toBeUndefined();
+  const turnId = crypto.randomUUID();
+  const sent = await call("send_message", {
+    threadId: w,
+    turnId,
+    text: "Do it",
+    notify: { threadId: n, on: ["ended"] },
+  });
+  expect(sent.error).toBeUndefined();
+  await finish(host, turnId);
+  await delivered();
+  const wakes = await wakeTurns(n);
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0]?.text).toBe(
+    `${turnEndedWakeHeader({ turnId, title: "Watched\nsecond line", threadId: w, outcome: "completed" })}\n${answerOf(turnId)}`,
+  );
 });

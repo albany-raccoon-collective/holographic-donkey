@@ -153,6 +153,11 @@ export interface FakeHostAgentOptions {
   capacity?: Capacity | (() => Capacity);
   /** When false, jobs keep running until `completeJobs()`. Default true. */
   autoComplete?: boolean;
+  /**
+   * A job for which this returns true keeps running until `completeJobs()`,
+   * also with `autoComplete`, so a test can hold one job (#780).
+   */
+  hold?: (job: Job) => boolean;
   /** Answers `exec` jobs. Default: exit code 0, the command echoed on stdout. */
   exec?: (job: Extract<Job, { kind: "exec" }>) => {
     exitCode: number;
@@ -489,7 +494,10 @@ export class FakeHostAgent {
     if (this.running.has(jobId)) return;
     this.running.set(jobId, message);
     this.runs.set(jobId, (this.runs.get(jobId) ?? 0) + 1);
-    if (this.options.autoComplete ?? true) {
+    if (
+      (this.options.autoComplete ?? true) &&
+      !this.options.hold?.(message.job)
+    ) {
       queueMicrotask(() => void this.finish(jobId));
     }
   }

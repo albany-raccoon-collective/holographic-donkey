@@ -1159,7 +1159,9 @@ test("Delete husk of a subthread gives husk-is-shared, and of the owner turn-act
   expect(
     (await alice.client.req("POST", `/api/threads/${s}/delete-husk`, {}))
       .status,
-  ).toBe(204);
+  ).toBe(202);
+  // The jobs run in the background (#780).
+  await h.app.services.turns.idle();
   expect(lifecycle()).toEqual(["spawn", "stop", "delete"]);
   expect(jobs.find((job) => job.kind === "delete")).toEqual({
     kind: "delete",

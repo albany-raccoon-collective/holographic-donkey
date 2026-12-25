@@ -42,6 +42,7 @@ A failed restore blocks "Port the parser to Rust" (#132), so each new message fa
 Its first Start fresh gets 502 `backup-delete-failed`, as if the backup's host is offline.
 The next one works, clears the block, and posts a notice in the thread.
 Retry restore (#740) clears the block at once, keeps the saved work, and posts a notice.
+Delete husk answers at once and shows "Deleting husk…" for 8 seconds, then "Husk deleted" (#780).
 A new project, or a rebuild of `alice-kim/notes`, builds a template for 20 seconds.
 In that time, a message on a thread of the project waits for the template.
 To try a re-point (#208), open "Repository moved or renamed" on `alice-kim/notes` and enter `alice-kim/notebook`, the same GitHub repo under a new name.

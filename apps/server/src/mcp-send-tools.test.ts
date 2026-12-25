@@ -708,17 +708,19 @@ describe("delete_husk", () => {
     expect(hidden.error.code).toBe("not-found");
     expect(host.agent.husks.get(huskId as string)).toBe("running");
 
+    // The delete runs in the background (#780): get_thread shows the end.
     const deleted = await asAlice.call("delete_husk", { threadId: shared });
-    expect(deleted).toEqual({ deleted: true });
+    expect(deleted).toEqual({ started: true });
+    await h.app.services.turns.idle();
     expect(host.agent.husks.get(huskId as string)).toBe("deleted");
     expect(host.agent.backups.has(huskId as string)).toBe(true);
     const view = (await asAlice.call("get_thread", { threadId: shared }))
       .thread;
     expect(view.husk.state).toBe("deleted");
     expect(view.members).toHaveLength(2);
-    // Nothing more to delete: success, deleted false, and no second row.
+    // Nothing more to delete: success, started false, and no second row.
     const again = await asAlice.call("delete_husk", { threadId: shared });
-    expect(again).toEqual({ deleted: false });
+    expect(again).toEqual({ started: false });
 
     expect(
       (await auditRows()).filter((r) => r.action === "mcp.husk-deleted"),

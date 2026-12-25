@@ -1,7 +1,8 @@
-import type {
-  HuskStateReport,
-  Job,
-  JobResult,
+import {
+  HUSK_DELETE_FAILED_KIND,
+  type HuskStateReport,
+  type Job,
+  type JobResult,
 } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
 import { type Db, one, type Row } from "./db.ts";
@@ -51,11 +52,14 @@ export interface HusksDeps {
 }
 
 /**
- * What `deleteHusk` did: `deleted`, `no-husk` (nothing to delete, a
- * success), a refusal, or the failed host job.
+ * What `deleteHusk` did (#780): `started` (the jobs run in the background),
+ * `running` (a delete that an earlier request started still runs),
+ * `no-husk` (nothing to delete, a success), a refusal, or a check that
+ * failed before any job.
  */
 export type DeleteHuskOutcome =
-  | "deleted"
+  | "started"
+  | "running"
   | "no-husk"
   | "turn-active"
   | "husk-is-shared"
@@ -239,6 +243,8 @@ export class Husks {
   private timer?: ReturnType<typeof setInterval>;
   /** True while a sweep of the sweeper runs. */
   private sweeping = false;
+  /** The husks whose Delete husk runs (#780). In memory: a restart ends it. */
+  private readonly deleting = new Set<string>();
 
   constructor(private readonly deps: HusksDeps) {}
 
@@ -603,17 +609,31 @@ export class Husks {
   }
 
   /**
+   * True while a Delete husk of `deleteHusk` runs for the husk (#780). The
+   * thread view then shows the husk as `deleting`.
+   */
+  isDeleting(huskId: string): boolean {
+    return this.deleting.has(huskId);
+  }
+
+  /**
    * Deletes the thread's husk and keeps its backup, so the next message
    * restores the work in a new husk (#671): `POST
-   * /api/threads/:id/delete-husk` and the MCP tool `delete_husk`. It always
-   * writes a fresh backup first: a running or paused husk gets `stop`, and a
-   * stopped husk gets `wake` and then `stop`, because a husk that stopped
-   * without a stop job, as after a host restart, has no current backup. Then
-   * it gets `delete` with `keepBackup`. All of it runs under the thread's
-   * lock, with the sweeper's check: never while a turn of any of the husk's
-   * threads is queued or running. A subthread shares its owner's husk
-   * (#613), so it gets `husk-is-shared`. A thread with no husk, or with a
-   * deleted or failed one, gets `no-husk` and nothing changes.
+   * /api/threads/:id/delete-husk` and the MCP tool `delete_husk`. It checks
+   * the request, starts the jobs in the background, and returns `started`
+   * at once (#780). A second request while a delete runs gets `running` and
+   * starts nothing more. A subthread shares its owner's husk (#613), so it
+   * gets `husk-is-shared`. A thread with no husk, or with a deleted or
+   * failed one, gets `no-husk` and nothing changes. A queued or running turn
+   * of any of the husk's threads gives `turn-active`.
+   *
+   * The jobs run under the thread's lock, so a message sent during the
+   * delete waits (queued) for it, and then starts a new husk that restores
+   * the backup. A running or paused husk gets `stop`, which writes the
+   * backup. A stopped husk wrote its backup at its stop, and its disk does
+   * not change while it is stopped, so it gets no `wake` and `stop` (#780).
+   * Then the husk gets `delete` with `keepBackup`. If a job fails, the husk
+   * stays and the thread gets a `HUSK_DELETE_FAILED_KIND` notice.
    */
   async deleteHusk(threadId: string): Promise<DeleteHuskOutcome> {
     const thread = await one(
@@ -622,47 +642,90 @@ export class Husks {
       [threadId],
     );
     if (thread?.husk_thread_id) return "husk-is-shared";
-    return this.deps.lock(threadId, async () => {
-      const husk = await one(
-        this.deps.db,
-        `SELECT h.*, ${IDLE} AS idle FROM husks h WHERE h.id = (${currentHuskId("$1")})`,
-        [threadId],
-      );
-      if (!husk) return "no-husk";
-      if (!husk.idle) return "turn-active";
-      const huskId = husk.id as string;
-      const hostId = husk.host_id as string | null;
-      const state = husk.state as string;
-      if (!hostId || !["running", "paused", "stopped"].includes(state)) {
-        return { error: `The husk is ${state}. Try again later.` };
-      }
-      if (!this.deps.hub.isConnected(hostId)) {
-        return { error: "The husk's host is not connected. Try again later." };
-      }
-      if (state === "stopped") {
-        const woke = await this.wake(huskId, hostId, threadId);
-        if (woke === "no-room") {
-          return {
-            error:
-              "The host has no room to start the husk and write its backup. Try again later.",
-          };
-        }
-        if (woke !== "running") {
-          return {
-            error: `The husk did not start to write its backup: ${woke === "timeout" ? "timeout" : woke.error}`,
-          };
-        }
-      }
+    const husk = await one(
+      this.deps.db,
+      `SELECT h.*, ${IDLE} AS idle FROM husks h WHERE h.id = (${currentHuskId("$1")})`,
+      [threadId],
+    );
+    // No await from here to the lock call, so two requests cannot both
+    // start a delete. A pump that gets the lock first is checked again in
+    // `deleteJobs`.
+    if (!husk) return "no-husk";
+    const huskId = husk.id as string;
+    if (this.deleting.has(huskId)) return "running";
+    if (!husk.idle) return "turn-active";
+    const hostId = husk.host_id as string | null;
+    const state = husk.state as string;
+    if (!hostId || !["running", "paused", "stopped"].includes(state)) {
+      return { error: `The husk is ${state}. Try again later.` };
+    }
+    if (!this.deps.hub.isConnected(hostId)) {
+      return { error: "The husk's host is not connected. Try again later." };
+    }
+    this.deleting.add(huskId);
+    void this.deps
+      .lock(threadId, () => this.deleteJobs(threadId, huskId, hostId))
+      .catch((error) =>
+        this.deps.log.error("husk delete failed", { huskId, error }),
+      )
+      .finally(() => {
+        this.deleting.delete(huskId);
+        this.deps.onThreadChanged(threadId);
+      });
+    this.deps.onThreadChanged(threadId);
+    return "started";
+  }
+
+  /**
+   * The jobs of a Delete husk (#780). Call it under the thread's lock. A job
+   * that fails adds a notice with the reason, and the husk stays.
+   */
+  private async deleteJobs(
+    threadId: string,
+    huskId: string,
+    hostId: string,
+  ): Promise<void> {
+    // Read the husk again: an action that went before this one, such as a
+    // sweep, may have changed it.
+    const husk = await one(
+      this.deps.db,
+      `SELECT h.state, h.host_id, EXISTS (SELECT 1 FROM turns q
+         JOIN threads qt ON qt.id = q.thread_id
+         WHERE ${huskOwnerOf("qt")} = h.thread_id AND q.status = 'running') AS busy
+       FROM husks h WHERE h.id = $1`,
+      [huskId],
+    );
+    const state = husk?.state as string | undefined;
+    // Gone already, as after a thread delete or a sweep: nothing to do.
+    if (!husk || state === "deleted" || state === "failed") return;
+    let error: string | undefined;
+    if (husk.busy) {
+      error =
+        "A turn started in this husk before the delete. Wait for it to end, or cancel it, then delete the husk.";
+    } else if (husk.host_id !== hostId) {
+      error = "The husk moved to another host. Try again.";
+    } else if (!["running", "paused", "stopped"].includes(state as string)) {
+      error = `The husk is ${state}. Try again later.`;
+    } else if (state !== "stopped") {
       const stopped = await this.run(huskId, hostId, "stop");
-      if (stopped !== true) {
-        return { error: `The husk did not stop: ${stopped.error}` };
-      }
+      if (stopped !== true) error = `The husk did not stop: ${stopped.error}`;
+    }
+    if (error === undefined) {
       const deleted = await this.run(huskId, hostId, "delete");
       if (deleted !== true) {
-        return { error: `The husk did not delete: ${deleted.error}` };
+        error = `The husk did not delete: ${deleted.error}`;
       }
-      return "deleted";
-    });
+    }
+    if (error === undefined) return;
+    await this.deps.db.query(
+      "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+      [
+        threadId,
+        `The host did not delete the husk. ${error}`,
+        HUSK_DELETE_FAILED_KIND,
+        this.deps.now(),
+      ],
+    );
   }
 
   close(): void {

@@ -190,6 +190,29 @@ test("a control plane with heartbeats off stays silent but still resends jobs", 
   expect((await result).ok).toBe(true);
 });
 
+test("a held job runs until completeJobs, and the other jobs still complete (#780)", async () => {
+  const host = new FakeHostAgent({
+    hostId: "chocolate",
+    hold: (job) => job.kind === "pause",
+  });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  let paused = false;
+  const pause = cp
+    .sendJob("chocolate", { kind: "pause", huskId: "husk-1" })
+    .then((result) => {
+      paused = true;
+      return result;
+    });
+  await settle();
+  expect(paused).toBe(false);
+  expect(host.husks.get("husk-1")).toBe("running");
+  host.completeJobs();
+  expect((await pause).ok).toBe(true);
+  expect(host.husks.get("husk-1")).toBe("paused");
+});
+
 test("a husk goes through spawn, exec, pause, wake, and delete", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const cp = new FakeControlPlane();

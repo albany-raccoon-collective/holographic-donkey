@@ -315,7 +315,9 @@ export function createApp(deps: AppDeps): App {
     disconnected: () => {},
   };
   turns.onThreadChanged = (threadId) => {
-    void threadView(db, threadId, config.lifecycle, null)
+    void threadView(db, threadId, config.lifecycle, null, (huskId) =>
+      turns.husks.isDeleting(huskId),
+    )
       .then((thread) => {
         if (thread) events.publish(threadId, { type: "thread", thread });
       })

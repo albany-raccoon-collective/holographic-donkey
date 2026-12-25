@@ -13,11 +13,15 @@ import {
   activeUser,
   connectHost,
   type Harness,
+  reauth,
   startServer,
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
-import { WORKTREE_NOT_REMOVED_KIND } from "./turns.ts";
+import {
+  MIXED_GITHUB_USERS_MESSAGE,
+  WORKTREE_NOT_REMOVED_KIND,
+} from "./turns.ts";
 
 // Subthreads (#613, #608 stage 1): `start_subthread` makes a thread that runs
 // in the caller's husk. The turns of one husk run one at a time, unless its
@@ -778,10 +782,14 @@ const noTurn = {
 
 /**
  * In a husk whose runner accepts turnIdEnv: alice's turn A of the owner
- * and bob's turn B of a subthread run at the same time (#617).
+ * and bob's turn B of a subthread run at the same time (#617). `prepare`
+ * runs before the turns.
  */
-async function twoSenders() {
+async function twoSenders(
+  prepare?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+) {
   const f = await fixture({}, true);
+  await prepare?.(f);
   const { alice, bob, s, tool } = f;
   const a = await runningTurn(alice, s);
   const started = await tool(a.huskId, a.turnId, "start_subthread", {
@@ -843,6 +851,96 @@ test("two running turns of two senders in one husk: each named token request get
     );
     expect(git.ok).toBe(true);
   }
+});
+
+/**
+ * Two senders in one husk on a public-read-write owner (#755): bob has a
+ * GitHub connection, and the project's identity is `identity`.
+ */
+const twoGithubUsers = (identity: "creator" | "bot") =>
+  twoSenders(async ({ alice, bob, s, p }) => {
+    h.github.reach.set("bob-gh", []);
+    const connect = await bob.client.req("POST", "/api/github/connect", {});
+    const state = new URL(connect.body.url).searchParams.get("state");
+    await bob.client.req(
+      "GET",
+      `/api/github/callback?code=bob-gh-oauthcode&state=${state}`,
+    );
+    if (identity === "bot") {
+      await h.db.query(
+        "UPDATE projects SET github_identity = 'bot' WHERE id = $1",
+        [p],
+      );
+    }
+    await reauth(h, alice);
+    const set = await alice.client.req(
+      "PATCH",
+      `/api/threads/${s}/visibility`,
+      { visibility: "public-read-write" },
+    );
+    expect(set.status).toBe(200);
+  });
+
+test("two running turns of two GitHub users in one husk: each named git request gets its own user's token, a cached token is never served to the other user, and an unnamed request is refused (#755)", async () => {
+  const { host, a, b, huskId } = await twoGithubUsers("creator");
+  const git = async (turnId: string | undefined) =>
+    host.agent.requestGithubToken(
+      huskId,
+      { repo: REPO, permission: "write" },
+      turnId,
+    );
+  const login = async (turnId: string) => {
+    const reply = await git(turnId);
+    if (!reply.ok || reply.kind !== "github") throw new Error("no token");
+    const scoped = h.github.scoped.find((t) => t.token === reply.token);
+    const user = await h.github.user(scoped?.from as string);
+    expect(reply.identity).toEqual({ kind: "creator", login: user.login });
+    return { login: user.login, token: reply.token };
+  };
+  const a1 = await login(a.turnId);
+  expect(a1.login).toBe("alice-gh");
+  // alice's token is cached, but bob's turn gets a new token of his own.
+  const b1 = await login(b);
+  expect(b1.login).toBe("bob-gh");
+  expect(b1.token).not.toBe(a1.token);
+  // And alice's turn never gets bob's cached token.
+  const a2 = await login(a.turnId);
+  expect(a2.login).toBe("alice-gh");
+  expect(a2.token).not.toBe(b1.token);
+  // A token of the other user replaces each cached one, and is revoked.
+  await until(() => h.github.revoked.length >= 2);
+  expect(h.github.revoked.map((r) => r.token)).toEqual(
+    expect.arrayContaining([a1.token, b1.token]),
+  );
+  // The cached row holds alice's user now.
+  const rows = await h.db.query(
+    "SELECT user_id, login FROM husk_git_tokens WHERE husk_id = $1 AND permission = 'write'",
+    [huskId],
+  );
+  expect(rows).toEqual([{ user_id: expect.any(String), login: "alice-gh" }]);
+  // With no turn named, the server cannot tell which user, so it refuses.
+  expect(await git(undefined)).toEqual({
+    ok: false,
+    error: { code: "unavailable", message: MIXED_GITHUB_USERS_MESSAGE },
+  });
+  for (const permission of ["read", "write"] as const) {
+    expect(
+      await host.agent.requestGithubToken(huskId, { repo: REPO, permission }),
+    ).toMatchObject({ ok: false, error: { code: "unavailable" } });
+  }
+});
+
+test("two running turns of two senders in one husk of a bot project: an unnamed git request still gets the bot's token (#755)", async () => {
+  const { host, huskId } = await twoGithubUsers("bot");
+  expect(
+    await host.agent.requestGithubToken(huskId, {
+      repo: REPO,
+      permission: "write",
+    }),
+  ).toMatchObject({
+    ok: true,
+    identity: { kind: "bot", login: h.github.botLogin },
+  });
 });
 
 test("with two running turns, a turn token request or a husk.mcp that names no turn gets no-active-turn; with one, it works as before (#617)", async () => {

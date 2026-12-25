@@ -558,6 +558,17 @@ A project belongs to the user who made it. Only the owner can see or change it.
 
 **Re-point.** The project saves GitHub's numeric repo ID, which stays the same when a repo moves or is renamed. A `repo` in `PATCH` must be a repo that the owner's GitHub connection reaches, with the saved ID; another repo fails with `repo-mismatch`. A project made before repo IDs takes the ID of the repo at its first re-point. The server saves the new name and app installation, keeps the threads, and builds the setup template again. Husks cloned before the re-point keep the old remote URL, which GitHub redirects: their token requests with an earlier name of the project get a token for the current repo.
 
+**GitHub identity.** `githubIdentity` says as which GitHub account the husk's `gh` token and git tokens act.
+- `bot`: the app's bot, with an installation token, for each turn.
+- `creator`: the thread creator's GitHub connection, with a user token narrowed to the repo.
+- With `creator`, a turn of a sender who is not the creator acts as that sender on a `public-read-write` thread (#755). The rule uses the visibility of the thread that owns the husk.
+- The server reads the rule when the turn starts, and the turn keeps its GitHub user to its end, also when the visibility changes. The next turn uses the new rule.
+- On a `private` or `public-read` thread, each turn of a member acts as the creator.
+- `identity.kind` stays `creator` for a sender's token, and `identity.login` is the sender's login.
+- A sender with no GitHub connection gets no `gh` token, and each git request of the turn gets `unavailable`. The turn runs, and the thread gets the notice "This turn has no GitHub access. Connect GitHub in Settings to push and use gh as yourself." with `kind: "no-github-access"`.
+- A git request that names its turn gets a token of that turn's GitHub user. A git request that names no turn gets `unavailable` when the running turns of the husk have more than one GitHub user. The clone before the first turn, and the clone of a portal start, use the creator, read only.
+- The husk keeps one cached git token for each permission, with its user. A request of another user mints a new token, and the server revokes the old one.
+
 **Secrets in setup.** `.agents/setup` gets the project's secrets as environment variables, never personal secrets. Each add, replace, or delete of a project secret makes the project's templates out of date, and the server builds them again on each connected host that has one. A new husk never copies an out-of-date template: its turn stays `queued` with `waiting: "template"` until the new build is ready. While that build runs, `template.reason` is `secrets-changed`. If the build fails, the husk starts without setup. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437). A personal secret change rebuilds nothing.
 
 ## Secrets
@@ -627,6 +638,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 - A user who sends a message to a `public-read-write` thread, or subscribes it to GitHub events, becomes a member in the same transaction. So billing, the cap, `yourTurn`, and notices stay member rules. A message takes the thread's row lock, as a visibility change does, so a message that commits after a change to `public-read` gets 403.
 - Only the creator removes other members, deletes the thread or its husk, renames it, undeletes it, and changes its visibility: 403 `forbidden` for another user who can read it.
 - `POST /api/threads/:id/seen` is a read: for a user who is not a member it changes nothing and gives 204.
+- On a `public-read-write` thread of a project with `githubIdentity: creator`, a turn of a sender who is not the creator acts on GitHub as that sender (#755). See **GitHub identity** in Projects.
 - A subthread takes the visibility of the thread that owns its husk (#613), and the server reads the owner's value. So a change on an owner applies to its subthreads at once.
 - A deleted thread is readable only by its members at the delete, also when it was public (#717). It is never in the public list.
 - A new thread takes the install default (`GET /api/admin/thread-visibility`) at creation, from `POST /api/threads` and `start_thread`. Each thread made before #744 is `private`.

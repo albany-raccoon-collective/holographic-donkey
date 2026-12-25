@@ -62,6 +62,7 @@ import {
   newThreadVisibility,
   threadDeleted,
   usableThread,
+  visibilityOf,
 } from "./thread-access.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
@@ -80,6 +81,17 @@ export const TURN_EVENTS_DROPPED_KIND = "turn-events-dropped";
 
 /** The `thread_notices.kind` when a turn ran at the default effort because the husk's runner does not accept `effort` (#331). */
 export const OLD_RUNNER_EFFORT_KIND = "old-runner-effort";
+
+/** The `thread_notices.kind` when a turn runs with no GitHub token because its sender has no GitHub connection (#755). */
+export const NO_GITHUB_ACCESS_KIND = "no-github-access";
+
+/** The notice for a turn of a sender with no GitHub connection (#755). */
+export const NO_GITHUB_ACCESS_NOTICE =
+  "This turn has no GitHub access. Connect GitHub in Settings to push and use gh as yourself.";
+
+/** The refusal of a git request that names no turn while turns of more than one GitHub user run in the husk (#755). */
+export const MIXED_GITHUB_USERS_MESSAGE =
+  "This husk runs turns of more than one GitHub user. Name the turn: set HD_TURN_ID to the turn's ID.";
 
 /** The notice for a turn that ran at the default effort on an older runner. */
 export const OLD_RUNNER_EFFORT_NOTICE =
@@ -1585,14 +1597,20 @@ export class Turns {
     // One exception: a spawn clones the repo before its turn runs. So a
     // creating husk whose thread has a queued turn gets a read token, and the
     // repo check below keeps it to the project's repo.
-    // A github request that names no turn is served while any turn of the
-    // husk runs, because every thread in a husk has one creator (#608 2A).
-    const running = await one(
-      this.deps.db,
-      `SELECT 1 FROM turns WHERE husk_id = $1 AND status = 'running'
-         AND ($2::text IS NULL OR id = $2)`,
+    // Each running turn has a GitHub user (#755): the one that startTurn
+    // stored, or the thread's creator for a turn from before #755. A github
+    // request that names no turn is served only when all running turns of
+    // the husk have one GitHub user, so a turn never gets the token of
+    // another user.
+    const users = await this.deps.db.query<{ github_user: string }>(
+      `SELECT DISTINCT coalesce(tt.github_user_id, th.creator_user_id) AS github_user
+       FROM turns t JOIN threads th ON th.id = t.thread_id
+         LEFT JOIN turn_tokens tt ON tt.turn_id = t.id
+       WHERE t.husk_id = $1 AND t.status = 'running'
+         AND ($2::text IS NULL OR t.id = $2)`,
       [request.huskId, named ?? null],
     );
+    const running = users.length > 0;
     // A husk that a portal starts has no turn, so it clones the same way.
     // The clone names no turn.
     const cloning =
@@ -1616,7 +1634,11 @@ export class Turns {
         `This husk may only use ${husk.repo}, not ${repo}.`,
       );
     }
-    const minted = await this.gitToken(request.huskId, husk, permission);
+    if (users.length > 1)
+      return refuse("unavailable", MIXED_GITHUB_USERS_MESSAGE);
+    // The clone before the first turn uses the creator, read only.
+    const user = users[0]?.github_user ?? (husk.creator_user_id as string);
+    const minted = await this.gitToken(request.huskId, husk, permission, user);
     if ("gone" in minted) {
       return refuse("no-active-turn", "This husk is not running.");
     }
@@ -1631,21 +1653,23 @@ export class Turns {
   }
 
   /**
-   * A GitHub token for the project's repo, as the thread's creator or as the
-   * app's bot (the project's `github_identity`). `project` is a thread row
-   * joined to its project, with `repo`, `github_identity`,
-   * `installation_id`, and `creator_user_id`.
+   * A GitHub token for the project's repo, as the GitHub user `user` (see
+   * `turnGithubUser`) or as the app's bot (the project's `github_identity`).
+   * `project` is a thread row joined to its project, with `repo`,
+   * `github_identity`, `installation_id`, and `creator_user_id`. `noConnection`
+   * says that `user` has no GitHub connection.
    */
   private async githubToken(
     project: Row,
     access: RepoAccess,
+    user: string,
   ): Promise<
     | {
         token: string;
         expiresAt: Date;
         identity: { kind: GithubIdentityKind; login: string };
       }
-    | { refused: string }
+    | { refused: string; noConnection?: true }
   > {
     const github = this.deps.github;
     if (!github) return { refused: "No GitHub App is configured." };
@@ -1664,31 +1688,59 @@ export class Turns {
         identity: { kind: "bot", login: github.botLogin },
       };
     }
-    const creator = await this.deps.githubConnections.token(
-      project.creator_user_id as string,
-    );
-    if (!creator) {
-      return { refused: "The thread's creator has no GitHub connection." };
+    const connection = await this.deps.githubConnections.token(user);
+    if (!connection) {
+      return {
+        refused:
+          user === project.creator_user_id
+            ? "The thread's creator has no GitHub connection."
+            : "The turn's sender has no GitHub connection. Connect GitHub in Settings.",
+        noConnection: true,
+      };
     }
-    // Never the creator's full user token: narrow it to this repo and permission.
+    // Never the user's full user token: narrow it to this repo and permission.
     const scoped = await github.scopeUserToken(
-      creator.token,
+      connection.token,
       project.repo as string,
       access,
     );
     const fallbackExpiry = new Date(this.deps.now().getTime() + 60 * 60 * 1000);
     return {
       token: scoped.token,
-      expiresAt: scoped.expiresAt ?? creator.expiresAt ?? fallbackExpiry,
-      identity: { kind: "creator", login: creator.login },
+      expiresAt: scoped.expiresAt ?? connection.expiresAt ?? fallbackExpiry,
+      identity: { kind: "creator", login: connection.login },
     };
   }
 
   /**
-   * The husk's git token for `permission` (#43). It is the sealed one if
-   * that is for the project's current repo and identity and does not expire
-   * within GIT_TOKEN_REFRESH_MS. Else it is a new one, which replaces the
-   * old one, and the old one is revoked. The server keeps a new token only
+   * The GitHub user of a turn of `sender` on the thread `threadId` (#755),
+   * read in `db` at this time: the sender if the project's identity is
+   * `creator` and the thread's owner is `public-read-write`; else the
+   * thread's creator.
+   */
+  private async turnGithubUser(
+    db: Db,
+    threadId: string,
+    sender: string,
+  ): Promise<string> {
+    const row = (await one(
+      db,
+      `SELECT t.creator_user_id, p.github_identity, ${visibilityOf("t")} AS visibility
+       FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = $1`,
+      [threadId],
+    )) as Row;
+    return row.github_identity === "creator" &&
+      row.visibility === "public-read-write"
+      ? sender
+      : (row.creator_user_id as string);
+  }
+
+  /**
+   * The husk's git token for `permission` (#43), as the GitHub user `user`
+   * (#755). It is the sealed one if that is for the project's current repo,
+   * identity, and user, and does not expire within GIT_TOKEN_REFRESH_MS.
+   * Else it is a new one, which replaces the old one, and the old one is
+   * revoked. The server keeps a new token only
    * while the husk is creating or running and its thread is not deleted;
    * else it revokes it and returns `gone`.
    */
@@ -1696,6 +1748,7 @@ export class Turns {
     huskId: string,
     project: Row,
     permission: "read" | "write",
+    user: string,
   ): Promise<
     | {
         token: string;
@@ -1707,6 +1760,8 @@ export class Turns {
   > {
     return withKeyLock(this.gitLocks, huskId, async () => {
       const context = gitContext(huskId, permission);
+      // A bot token has no user.
+      const userId = project.github_identity === "bot" ? null : user;
       const old = await one(
         this.deps.db,
         "SELECT * FROM husk_git_tokens WHERE husk_id = $1 AND permission = $2",
@@ -1716,6 +1771,7 @@ export class Turns {
         old &&
         old.repo === project.repo &&
         old.identity === project.github_identity &&
+        (old.user_id ?? null) === userId &&
         new Date(old.expires_at as string).getTime() -
           this.deps.now().getTime() >
           GIT_TOKEN_REFRESH_MS
@@ -1729,15 +1785,15 @@ export class Turns {
           },
         };
       }
-      const minted = await this.githubToken(project, permission);
-      if ("refused" in minted) return minted;
+      const minted = await this.githubToken(project, permission, user);
+      if ("refused" in minted) return { refused: minted.refused };
       const saved = await this.deps.db.query(
-        `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at)
-         SELECT $1, $2, $3, $4, $5, $6, $7 WHERE EXISTS (
+        `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at, user_id)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8 WHERE EXISTS (
            SELECT 1 FROM husks h JOIN threads t ON t.id = h.thread_id
            WHERE h.id = $1 AND h.state IN ('creating', 'running') AND t.deleted_at IS NULL)
          ON CONFLICT (husk_id, permission) DO UPDATE SET token_sealed = $3,
-           identity = $4, login = $5, repo = $6, expires_at = $7
+           identity = $4, login = $5, repo = $6, expires_at = $7, user_id = $8
          RETURNING husk_id`,
         [
           huskId,
@@ -1747,6 +1803,7 @@ export class Turns {
           minted.identity.login,
           project.repo,
           minted.expiresAt,
+          userId,
         ],
       );
       // The husk paused or went away while GitHub answered.
@@ -1789,15 +1846,21 @@ export class Turns {
   }
 
   /**
-   * Makes the turn's `gh` token (#264) and seals it in the turn's
-   * `turn_tokens` row, so a resent `turn.start` carries the same token. If
-   * GitHub refuses, the turn runs without `gh`.
+   * Makes the turn's `gh` token (#264) as the turn's GitHub user `user`
+   * (#755), and seals it in the turn's `turn_tokens` row, so a resent
+   * `turn.start` carries the same token. If GitHub refuses, the turn runs
+   * without `gh`. A turn of a sender who is not the creator and has no
+   * GitHub connection gets a notice.
    */
-  private async mintGhToken(thread: Row, turnId: string): Promise<void> {
+  private async mintGhToken(
+    thread: Row,
+    turnId: string,
+    user: string,
+  ): Promise<void> {
     if (!this.deps.github) return;
     let minted: Awaited<ReturnType<Turns["githubToken"]>>;
     try {
-      minted = await this.githubToken(thread, "gh");
+      minted = await this.githubToken(thread, "gh", user);
     } catch (error) {
       this.deps.log.warn("the turn runs without a gh token", { turnId, error });
       return;
@@ -1807,6 +1870,18 @@ export class Turns {
         turnId,
         reason: minted.refused,
       });
+      if (minted.noConnection && user !== thread.creator_user_id) {
+        await this.deps.db.query(
+          "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+          [
+            thread.id,
+            NO_GITHUB_ACCESS_NOTICE,
+            NO_GITHUB_ACCESS_KIND,
+            this.deps.now(),
+          ],
+        );
+        this.onThreadChanged?.(thread.id as string);
+      }
       return;
     }
     const saved = await this.deps.db.query(
@@ -2246,6 +2321,9 @@ export class Turns {
     this.unsent.add(turnId);
     try {
       const sender = next.sender_user_id as string;
+      // The turn's GitHub user (#755), from the owner's visibility now. The
+      // turn keeps it, also when the visibility changes while it runs.
+      let githubUser = sender;
       const started = await this.caps.commitRunning(sender, () =>
         this.deps.db.transaction(async (tx) => {
           const updated = await tx.query(
@@ -2254,9 +2332,10 @@ export class Turns {
             [turnId, husk.id],
           );
           if (updated.length !== 1) return false;
+          githubUser = await this.turnGithubUser(tx, threadId, sender);
           await tx.query(
-            `INSERT INTO turn_tokens (token_hash, turn_id, thread_id, sender_user_id, expires_at, token_sealed)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
+            `INSERT INTO turn_tokens (token_hash, turn_id, thread_id, sender_user_id, expires_at, token_sealed, github_user_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
             [
               sha256(token),
               turnId,
@@ -2264,6 +2343,7 @@ export class Turns {
               next.sender_user_id,
               expiresAt,
               await this.deps.box.seal(token, `turn:${turnId}`),
+              githubUser,
             ],
           );
           return true;
@@ -2277,7 +2357,7 @@ export class Turns {
       // The turns of the husk's other threads now wait for it (#613), unless
       // the husk runs turns at the same time (#617).
       if (!together) await this.markHuskWaiting(owner.id as string, [threadId]);
-      await this.mintGhToken(thread, turnId);
+      await this.mintGhToken(thread, turnId, githubUser);
       await this.sendStart(husk.hostId, husk.id, threadId, next, true);
     } finally {
       this.unsent.delete(turnId);

@@ -30,6 +30,11 @@ import { ThreadTimeline } from "../thread/ThreadTimeline.tsx";
 import { useFollowLatest } from "../thread/useFollowLatest.ts";
 import { useThreadStream } from "../thread/useThreadStream.tsx";
 import {
+  canWrite,
+  PublicBadge,
+  VisibilityPanel,
+} from "../thread/Visibility.tsx";
+import {
   EffortSelect,
   ErrorText,
   formatTime,
@@ -311,6 +316,8 @@ export function ThreadView({
     thread.archivedAt,
     thread.deletedAt,
     thread.husk?.state,
+    thread.visibility,
+    thread.member,
   ]);
   const shownKey = useRef(sidebarKey);
   const shownTurnId = useRef(thread.activeTurnId);
@@ -378,7 +385,11 @@ export function ThreadView({
   // `thread-deleted`, so the page has no composer and no husk actions.
   const deleted = thread.deletedAt !== null;
   const isCreator = thread.creatorUserId === me.id;
-  const showTerminal = terminalShown && !deleted;
+  // A user who is not a member of a public-read thread only reads it (#718):
+  // no composer, no husk actions, no terminal, and no portals. On a
+  // public-read-write thread, the user can do what a member can do.
+  const writable = !deleted && canWrite(thread);
+  const showTerminal = terminalShown && writable;
 
   return (
     <div className={`thread-page${showTerminal ? " show-terminal" : ""}`}>
@@ -405,9 +416,10 @@ export function ThreadView({
                 {huskLabel(husk, preparing)}
               </span>
             )}
+            <PublicBadge visibility={thread.visibility} />
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
-          {!deleted && <HuskNote husk={husk} preparing={preparing} />}
+          {writable && <HuskNote husk={husk} preparing={preparing} />}
           <ThreadFamily
             thread={thread}
             threads={threads}
@@ -421,7 +433,7 @@ export function ThreadView({
           )}
           <ErrorText error={archive.error} />
         </div>
-        {!deleted && (
+        {writable && (
           <button
             type="button"
             className="small"
@@ -474,8 +486,8 @@ export function ThreadView({
           onClose={() => setDeleteShown(false)}
         />
       )}
-      {/* The terminal of a deleted thread gets 409 `thread-deleted`. */}
-      {!deleted && (
+      {/* The terminal of a deleted thread gets 409 `thread-deleted`, and of a public-read thread 403 for a user who is not a member. */}
+      {writable && (
         <div className="thread-tabs" role="tablist">
           <button
             type="button"
@@ -499,9 +511,20 @@ export function ThreadView({
       <div className="thread-scroll" ref={scrollRef}>
         {/* For a subthread, the server opens the terminal of its owner's husk (#613), and checks the reader's membership of the subthread. */}
         {showTerminal && <TerminalTab threadId={thread.id} />}
+        <VisibilityPanel
+          thread={thread}
+          isCreator={isCreator}
+          readOnly={deleted}
+          onChanged={(changed) =>
+            setReloaded({
+              thread: changed,
+              streamThreadBefore: stream.thread,
+            })
+          }
+        />
         <SharePanel thread={thread} me={me} readOnly={deleted} />
-        {/* The delete removed the husk and ended the GitHub subscriptions, so a deleted thread shows none of these panels. */}
-        {!deleted && (
+        {/* The delete removed the husk and ended the GitHub subscriptions, so a deleted thread shows none of these panels. A reader of a public-read thread who is not a member cannot use the portals or change the subscriptions. */}
+        {writable && (
           <>
             <PortalsPanel
               threadId={portalsOwner?.id ?? thread.id}
@@ -515,11 +538,13 @@ export function ThreadView({
               members={thread.members}
               me={me}
             />
-            <ServicesPanel
-              report={stream.services}
-              huskRunning={husk?.state === "running"}
-            />
           </>
+        )}
+        {!deleted && (
+          <ServicesPanel
+            report={stream.services}
+            huskRunning={husk?.state === "running"}
+          />
         )}
         {stream.closedReason && (
           <p className="error" role="alert">
@@ -572,7 +597,7 @@ export function ThreadView({
               </span>
               {/* Only behind a running turn: Send now does not make a wait on cap, room, or template shorter (#474). */}
               {turn.status === "queued" &&
-                !deleted &&
+                writable &&
                 !turn.waiting &&
                 active?.status === "running" && (
                   <button
@@ -587,7 +612,7 @@ export function ThreadView({
                     Send now
                   </button>
                 )}
-              {turn.status === "queued" && !deleted && (
+              {turn.status === "queued" && writable && (
                 <button
                   type="button"
                   className="small"
@@ -663,7 +688,24 @@ export function ThreadView({
           <ErrorText error={undelete.error} />
         </div>
       )}
-      {!deleted && (
+      {!deleted && !writable && (
+        <div className="composer">
+          {!following && (
+            <button
+              type="button"
+              className="small jump-latest"
+              onClick={jumpToLatest}
+            >
+              Jump to latest
+            </button>
+          )}
+          <p className="husk-callout read-only-banner" role="status">
+            You can read this public thread. Only its members can send messages,
+            use its husk, its terminal, and its portals.
+          </p>
+        </div>
+      )}
+      {writable && (
         <div className="composer">
           {!following && (
             <button
@@ -708,6 +750,13 @@ export function ThreadView({
               The husk will be deleted on {formatTime(husk.deletesAt)}. Unpushed
               work and the agent's session are saved on the host, and the next
               husk gets them back. Send a message to keep the husk.
+            </p>
+          )}
+          {!thread.member && (
+            <p className="husk-callout" role="note">
+              You are not a member of this thread. When you send a message, you
+              become a member, and your turns are billed to your own Anthropic
+              credential.
             </p>
           )}
           <ReplyBox

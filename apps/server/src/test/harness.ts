@@ -291,8 +291,21 @@ export interface Harness {
    * fakes. Do not use this harness after it; close the one it returns.
    */
   restart(): Promise<Harness>;
+  /**
+   * Waits for the pending requests of each `Client` (at most 1 s), then stops
+   * the server and closes the database. After close, a request of a `Client`
+   * never settles, and a request that the stop cuts never settles. A test that
+   * timed out can still send requests after its afterEach closes the harness.
+   * Without this, such a request fails with ECONNREFUSED as an unhandled error
+   * between tests (#802).
+   */
   close(): Promise<void>;
+  /** Sends one request of a `Client` through the close rules above. */
+  send<T>(request: () => Promise<T>): Promise<T>;
 }
+
+/** A promise that never settles, for a request after close. */
+const never = <T>() => new Promise<T>(() => {});
 
 /** What a restarted server keeps from the server before it. */
 interface Kept {
@@ -389,6 +402,8 @@ export async function startServer(
     app.portal.listen(0, "127.0.0.1", resolve),
   );
   const portalAddress = app.portal.address();
+  let closed = false;
+  const pending = new Set<Promise<unknown>>();
   const stop = () => {
     app.close();
     web.stop(true);
@@ -419,8 +434,26 @@ export async function startServer(
       return startServer(options, { db, kv, box, clock });
     },
     async close() {
+      closed = true;
+      await Promise.race([Promise.allSettled(pending), Bun.sleep(1000)]);
       stop();
       await db.close();
+    },
+    send<T>(request: () => Promise<T>): Promise<T> {
+      if (closed) return never<T>();
+      const sent = request();
+      pending.add(sent);
+      return sent.then(
+        (value) => {
+          pending.delete(sent);
+          return value;
+        },
+        (error: unknown) => {
+          pending.delete(sent);
+          if (closed) return never<T>();
+          throw error;
+        },
+      );
     },
   };
 }
@@ -450,6 +483,19 @@ export class Client {
       csrf?: string | null;
       headers?: Record<string, string>;
     } = {},
+  ): Promise<Reply> {
+    return this.h.send(() => this.send(method, path, payload, options));
+  }
+
+  private async send(
+    method: string,
+    path: string,
+    payload: unknown,
+    options: {
+      origin?: string | null;
+      csrf?: string | null;
+      headers?: Record<string, string>;
+    },
   ): Promise<Reply> {
     const headers: Record<string, string> = { ...options.headers };
     const cookie = [...this.cookies].map(([k, v]) => `${k}=${v}`).join("; ");

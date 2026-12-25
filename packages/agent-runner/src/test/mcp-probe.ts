@@ -1,6 +1,7 @@
 // A stdio MCP server for `real-claude.ts`. When Claude Code starts it, it
 // writes PROBE_SECRET and PROBE_FROM_CONFIG from its environment as JSON to
-// the file in argv[2], then answers `initialize` and `tools/list` with no tools.
+// the file in argv[2], then answers `initialize`, and `tools/list` with one
+// tool, `ping`, so a turn lists `mcp__probe__ping` (#783).
 import { writeFileSync } from "node:fs";
 import { LineDecoder } from "@holographic-donkey/protocol";
 
@@ -29,7 +30,15 @@ for await (const chunk of process.stdin) {
             serverInfo: { name: "probe", version: "1" },
           }
         : request.method === "tools/list"
-          ? { tools: [] }
+          ? {
+              tools: [
+                {
+                  name: "ping",
+                  description: "A probe tool. It does nothing.",
+                  inputSchema: { type: "object", properties: {} },
+                },
+              ],
+            }
           : undefined;
     process.stdout.write(
       `${JSON.stringify(

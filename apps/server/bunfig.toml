@@ -1,0 +1,5 @@
+# The server tests run from here in CI (server-postgres). `bun test` reads only
+# the bunfig.toml of its working directory, so this preloads the same 20 s
+# default test timeout as the root bunfig.toml (#802).
+[test]
+preload = ["../../test-setup.ts"]

@@ -37,6 +37,7 @@ Move an item to Observations only after you check it. Do not call a hypothesis t
 
 - For a problem, reproduce it first. Record the exact steps, the environment, and the versions. If you cannot reproduce it, say so, and say what you tried.
 - For a number, measure it. Record the method, the sample size, the spread (such as min, median, max), and the conditions. Run each measurement more than one time.
+- Before you name a security risk, read the "Trust model" section of the root `AGENTS.md`: other users of the project are trusted, and a risk must cross one of its hard lines or come from an untrusted source.
 - For a claim from a source, open the source and quote it with a link. Prefer primary sources: the code, the official documentation, the changelog, the specification.
 - Change one thing at a time, and keep a control: the same steps without the change.
 

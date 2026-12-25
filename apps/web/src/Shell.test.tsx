@@ -84,8 +84,8 @@ async function open(threads: Thread[], user = alice) {
   return page;
 }
 
-/** The thread groups, without the Deleted section, which loads apart (#717). */
-const GROUPS = "[aria-label=Threads] section:not(.sidebar-deleted)";
+/** The thread groups, without the Public and Deleted sections, which load apart (#717, #718). */
+const GROUPS = "[aria-label=Threads] section:not(.sidebar-lazy)";
 
 /** The thread titles in each group, in the order the sidebar shows them. */
 function groups(page: Element) {
@@ -291,7 +291,9 @@ describe("collapsible groups (#609)", () => {
       ["Active", "1"],
       ["Inactive", "1"],
       ["Archived", "2"],
-      // Deleted has no number until it opens and loads (#717).
+      // Public and Deleted have no number until they open and load (#717,
+      // #718).
+      ["Public", undefined],
       ["Deleted", undefined],
     ]);
     const archived = heading(page, "Archived");
@@ -562,5 +564,93 @@ describe("phone menu", () => {
       page.querySelector<HTMLElement>("[aria-label='Close the menu']")?.click(),
     );
     expect(isOpen(page)).toBe(false);
+  });
+});
+
+describe("Public section (#718)", () => {
+  const PUBLIC_PATH = "/api/threads?public=true";
+  const publicThread = (id: string, visibility: Thread["visibility"]) =>
+    thread(id, {
+      creatorUserId: bob.id,
+      members: [bob],
+      visibility,
+      member: false,
+    });
+  const section = (page: Element) => {
+    const found = page.querySelector(".sidebar-public");
+    if (!found) throw new Error("no Public section");
+    return found;
+  };
+  const headingOf = (page: Element) => {
+    const found = section(page).querySelector<HTMLButtonElement>("h2 > button");
+    if (!found) throw new Error("no Public heading");
+    return found;
+  };
+
+  test("is collapsed by default and asks for nothing until it opens", async () => {
+    const page = await open([thread("a")]);
+    expect(headingOf(page).textContent).toBe("Public");
+    expect(headingOf(page).getAttribute("aria-expanded")).toBe("false");
+    expect(net.sent(`GET ${PUBLIC_PATH}`)).toHaveLength(0);
+    answerThreads([thread("a")]);
+    await step(() => navigate("/projects"));
+    await settle();
+    expect(net.sent(`GET ${PUBLIC_PATH}`)).toHaveLength(0);
+  });
+
+  test("loads the public threads when it opens, with a mark for each level", async () => {
+    const page = await open([thread("a")]);
+    net.answer(`GET ${PUBLIC_PATH}`, {
+      status: 200,
+      body: {
+        threads: [
+          publicThread("read", "public-read"),
+          publicThread("write", "public-read-write"),
+        ],
+      },
+    });
+    await step(() => headingOf(page).click());
+    await settle();
+    expect(net.sent(`GET ${PUBLIC_PATH}`)).toHaveLength(1);
+    expect(headingOf(page).querySelector(".sidebar-count")?.textContent).toBe(
+      "2",
+    );
+    const links = [...section(page).querySelectorAll(".sidebar-thread")];
+    expect(links.map((l) => l.getAttribute("href"))).toEqual([
+      "/threads/read",
+      "/threads/write",
+    ]);
+    expect(
+      links.map((l) => l.querySelector(".badge.public")?.textContent),
+    ).toEqual(["Public", "Public (write)"]);
+    // A public thread of another user is not shared with the reader.
+    expect(section(page).querySelector(".badge.shared")).toBeNull();
+    // The choice is stored, so the section stays open on the next load.
+    expect(
+      JSON.parse(
+        globalThis.localStorage.getItem(`hd.prefs.${COLLAPSED_PREF}`) ?? "{}",
+      ),
+    ).toEqual(expect.objectContaining({ Public: false }));
+  });
+
+  test("an empty list says so", async () => {
+    const page = await open([thread("a")]);
+    net.answer(`GET ${PUBLIC_PATH}`, { status: 200, body: { threads: [] } });
+    await step(() => headingOf(page).click());
+    await settle();
+    expect(section(page).textContent).toContain(
+      "No public threads of other users.",
+    );
+  });
+
+  test("the user's own public thread has the mark in its group, and a private one has none", async () => {
+    const page = await open([
+      thread("mine", { visibility: "public-read" }),
+      thread("closed"),
+    ]);
+    const marks = [...page.querySelectorAll(".sidebar-thread")].map(
+      (l) => l.querySelector(".badge.public")?.textContent ?? null,
+    );
+    expect(marks).toEqual(["Public", null]);
   });
 });

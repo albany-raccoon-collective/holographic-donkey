@@ -586,8 +586,7 @@ describe("pages and the result cap", () => {
     expect(count).toBeGreaterThan(1);
     const web = (await alice.client.req("GET", "/api/threads")).body.threads;
     expect(ids).toEqual(web.map((t: { id: string }) => t.id));
-    // 70 threads take about 5 s under load (#791).
-  }, 20_000);
+  });
 
   test("a result over the cap without pages comes back cut, with cut: true", async () => {
     const { alice, shared } = await fixture();

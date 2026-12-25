@@ -840,7 +840,10 @@ describe("thread stream", () => {
   });
 
   for (const [code, message] of [
-    [4403, "You are no longer a member of this thread."],
+    [
+      4403,
+      "You are no longer a member of this thread, or it is no longer public.",
+    ],
     [4404, "This thread was deleted."],
   ] as const) {
     test(`close code ${code} shows why and does not reconnect`, async () => {

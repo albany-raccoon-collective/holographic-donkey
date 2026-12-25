@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { FakeAgentRunner } from "@holographic-donkey/protocol/fakes";
+import type { FakeAgentRunner } from "@holographic-donkey/protocol";
 import {
   type ActiveUser,
   activeUser,
@@ -66,7 +66,7 @@ async function fixture(options: {
   for (const user of [alice, bob, carol]) {
     const saved = await user.client.req("PUT", "/api/me/anthropic-credential", {
       kind: "api-key",
-      value: `sk-ant-api03-test-token-not-real-${user.username}`,
+      value: `sk-ant-api03-test-token-not-real-${user.id.slice(0, 4)}`,
     });
     expect(saved.status).toBe(200);
   }

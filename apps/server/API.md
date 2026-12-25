@@ -298,7 +298,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `read_events` | `read` | `{ threadId, afterSeq?: number, limit?: number, view?: "full" \| "text" }` | `{ events, nextAfterSeq, more }`: the events of `GET /api/threads/:id/events`, oldest first. `afterSeq` defaults to 0 and `limit` to 500, at most 1000. Call again with `afterSeq: nextAfterSeq` while `more` is true. |
 | `list_portals` | `read` | `{ threadId }` | `{ portals: Portal[] }`, the same as `GET /api/threads/:id/portals` |
 | `start_thread` | `send` | `{ projectId, title?, text, turnId, model?, effort? }` | `{ thread: Thread, turn: Turn }`: a new thread in a project that the token's user owns, with the user as creator and member, and its first message as a queued turn. The thread, the membership, and the turn are made in one transaction. The thread has `kind: "thread"`, and its own husk. |
-| `start_subthread` | `send` | `{ title?, text, turnId, model?, effort? }` | `{ thread: Thread, turn: Turn }`: only for a husk call. A new subthread of the calling thread, with its first message as a queued turn. See "Subthreads" below. |
+| `start_subthread` | `send` | `{ parentThreadId?, title?, text, turnId, model?, effort? }` | `{ thread: Thread, turn: Turn }`: a new subthread of `parentThreadId`, in the husk of its owner, with its first message as a queued turn. A husk call can omit `parentThreadId`: the parent is then the calling thread. A call to `/mcp` must give it (#788). The input is `StartSubthreadToolInputSchema` from `packages/protocol`. See "Subthreads" below. |
 | `send_message` | `send` | `{ threadId, text, turnId, model?, effort? }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/messages` |
 | `cancel_turn` | `send` | `{ threadId, turnId }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/turns/:turnId/cancel` |
 | `archive_thread` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/archive`, also 409 `turn-active` (#545) |
@@ -460,20 +460,31 @@ type ReceivedMessage = {
 - As for husk calls, a turn can name another running turn of the same husk.
 
 **Subthreads** (#613, #608 stage 1).
-`start_subthread` makes a subthread that runs in the husk of the calling thread.
+`start_subthread` makes a subthread that runs in the husk of its parent thread.
 It makes no husk, and the scheduler reserves no host room for it.
 
-- Only a husk call can use it, during a running turn.
-  A call to `/mcp` gets `forbidden`.
-- The turn's sender must be the creator of the thread that owns the husk (#608 decision 2A).
+- The parent is `parentThreadId`.
+  A husk call can omit it, during a running turn: the parent is then the calling thread.
+  A call to `/mcp`, such as from a Claude Code session outside HD, must give it (#788).
+  Without it, the call gets `invalid-request`, and no thread is made.
+- The caller must be able to send to the parent: a member, or any user of a `public-read-write` thread.
+  Else the call gets 404 `not-found`, or `forbidden` for a `public-read` thread, as for `send_message`.
+  A husk call can always use its own thread.
+- The caller (for a husk call, the turn's sender) must be the creator of the thread that owns the parent's husk (#608 decision 2A).
   Else the call gets `forbidden`, and no thread is made.
+- An archived parent gets 409 `thread-archived`, and stays archived (#788).
 - The subthread uses the project, the repo, and the husk of the husk's owner.
-  Its creator is the turn's sender.
-  It gets the calling thread's members.
-- `parentThreadId` is the calling thread, and `depth` is the parent's depth plus 1, as for `start_thread`.
-  `huskThreadId` is the thread that owns the husk, also when the caller is a subthread.
-- It counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`.
-  It is open while its husk is not stopped or deleted.
+  Its creator is the caller.
+  It gets the parent's members.
+- `parentThreadId` is the parent, and `depth` is the parent's depth plus 1, as for `start_thread`.
+  `huskThreadId` is the thread that owns the husk, also when the parent is a subthread.
+- The husk need not run.
+  The subthread's first turn wakes a paused or stopped husk, and restores or spawns a deleted one, as a turn of the owner does (#788).
+- From a husk call, it counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`.
+  Its message is an agent message of the calling turn.
+- From `/mcp`, it has no source turn: its message is a `person` message with hop count 0, as for `start_thread` from `/mcp`.
+  So only `open-thread-limit` applies to it (#788).
+- It is open while its husk is not stopped or deleted.
 - Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads.
   A turn waits with `waiting: "husk"` while a turn of another thread of the husk runs.
 - A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time (#617), one turn at a time for each thread.
@@ -500,7 +511,7 @@ A retry of a start or send with the same `turnId` gets its first result, and is 
 | Code | Limit | Default |
 | --- | --- | --- |
 | `turn-start-limit` | Threads that the husk calls of one turn start. | 5 |
-| `open-thread-limit` | Open agent-started threads of the sender, for a start. A thread is open when a husk call started it, the sender is its creator, it is not deleted, and its husk is not stopped or deleted. A thread with no husk is open while it has a queued or running turn. | 8 |
+| `open-thread-limit` | Open agent-started threads of the sender, for a start. A thread is open when a husk call started it or it is a subthread (#788), the sender is its creator, it is not deleted, and its husk is not stopped or deleted. A thread with no husk is open while it has a queued or running turn. | 8 |
 | `turn-message-limit` | Messages that the husk calls of one turn send. A start counts as a message. | 20 |
 | `hop-limit` | The highest hop count of a message (`Turn.hopCount`). | 20 |
 | `husk-call-rate` | `tools/call` messages of one husk in any 60 seconds. | 60 |

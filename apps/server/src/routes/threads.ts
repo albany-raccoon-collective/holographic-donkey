@@ -376,25 +376,42 @@ export async function startThread(
 }
 
 /**
- * A subthread of the calling thread with its first message: the MCP tool
- * `start_subthread` (#613). It runs in the caller's husk, and uses the
- * project of that husk's owner. The caller's thread is its parent. Only the
- * creator of the husk's owner may call it (#608 decision 2A); then the
- * subthread's creator is that user, and it gets the parent's members. The
- * same turn ID again gives the same thread and turn, and `created` is false.
+ * A subthread with its first message: the MCP tool `start_subthread` (#613,
+ * #788). Its parent is `input.parentThreadId`, or else the calling thread
+ * of the husk call `from`. A call to /mcp has no `from`, and must name the
+ * parent. The user must be able to send to the parent (a member, or any
+ * user of a `public-read-write` thread), else 404 or 403 as for a message,
+ * and must be the creator of the thread that owns the parent's husk (#608
+ * decision 2A), else 403. The subthread runs in that husk, uses the
+ * owner's project, and gets the parent's members. The husk need not run:
+ * the pump wakes, restores, or spawns it for the first turn, as for a turn
+ * of the owner. The same turn ID again gives the same thread and turn, and
+ * `created` is false.
  */
 export async function startSubthread(
   s: Services,
   userId: string,
-  input: { title?: string } & MessageInput,
-  from: MessageFrom,
+  input: { title?: string; parentThreadId?: string } & MessageInput,
+  from?: MessageFrom,
 ) {
+  const parentThreadId = input.parentThreadId ?? from?.threadId;
+  if (!parentThreadId) {
+    throw new HttpError(
+      "invalid-request",
+      "parentThreadId is required: name the thread whose husk the subthread runs in.",
+    );
+  }
+  // A husk call's own thread is a thread it can send to; another parent
+  // gets the checks of a message (#788).
+  if (parentThreadId !== from?.threadId) {
+    await usableThread(s.db, userId, parentThreadId);
+  }
   const parent = await one(
     s.db,
     `SELECT o.id AS owner_id, o.project_id, o.creator_user_id
      FROM threads t JOIN threads o ON o.id = ${huskOwnerOf("t")}
      WHERE t.id = $1 AND t.deleted_at IS NULL AND o.deleted_at IS NULL`,
-    [from.threadId],
+    [parentThreadId],
   );
   if (!parent) throw notFound();
   if (parent.creator_user_id !== userId) {
@@ -412,8 +429,8 @@ export async function startSubthread(
     input.text,
     model,
     effort,
-    { threadId: from.threadId, turnId: from.turnId },
-    parent.owner_id as string,
+    from && { threadId: from.threadId, turnId: from.turnId },
+    { huskThreadId: parent.owner_id as string, parentThreadId },
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
 }

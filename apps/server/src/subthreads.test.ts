@@ -230,6 +230,24 @@ async function finish(host: Host, huskId: string, turnId: string) {
   await until(async () => (await turnRow(turnId))?.status === "completed");
 }
 
+/** One tool call to /mcp with a send token of `user` (#788): the result or the tool error. */
+async function viaMcp(
+  user: ActiveUser,
+  name: string,
+  args: Record<string, unknown>,
+  // biome-ignore lint/suspicious/noExplicitAny: a JSON tool result
+): Promise<any> {
+  const result = await callTool(
+    mcpTools(h.app.services),
+    { userId: user.id, scope: "send", tokenId: "test-token-id" },
+    name,
+    args,
+    () => {},
+  );
+  const content = result.structuredContent as { error?: unknown };
+  return result.isError ? { error: content.error } : content;
+}
+
 const threadOf = async (user: ActiveUser, threadId: string) =>
   (await user.client.req("GET", `/api/threads/${threadId}`)).body.thread;
 
@@ -326,17 +344,13 @@ test("start_subthread from a turn whose sender is not the owner's creator is ref
     text: "Not mine",
   });
   expect(refused.error.code).toBe("forbidden");
-  // A call to /mcp is no husk call: it is refused too.
-  const viaToken = await callTool(
-    mcpTools(h.app.services),
-    { userId: bob.id, scope: "send", tokenId: "test-token-id" },
-    "start_subthread",
-    { turnId: crypto.randomUUID(), text: "No husk" },
-    () => {},
-  );
-  expect(viaToken.structuredContent).toMatchObject({
-    error: { code: "forbidden" },
+  // A call to /mcp that names the parent is refused too (#788).
+  const viaToken = await viaMcp(bob, "start_subthread", {
+    parentThreadId: s,
+    turnId: crypto.randomUUID(),
+    text: "Not mine",
   });
+  expect(viaToken.error.code).toBe("forbidden");
   expect(
     await count(
       "SELECT count(*) AS n FROM threads WHERE parent_thread_id = $1",
@@ -1201,4 +1215,229 @@ test("Retry restore on a subthread clears the block of the husk's owner, and pos
     {},
   );
   expect(again.body.error.code).toBe("not-blocked");
+});
+
+// start_subthread from /mcp (#788): a caller outside HD names the parent.
+
+const sweep = () => h.app.services.turns.husks.sweep();
+
+test("start_subthread from /mcp makes a subthread in the husk of the parent's owner, with the parent's members and no source turn; its turn runs in that husk", async () => {
+  const { alice, p, s, host, jobs } = await fixture();
+  const owner = await runningTurn(alice, s);
+  const started = await viaMcp(alice, "start_subthread", {
+    parentThreadId: s,
+    title: "From outside",
+    turnId: crypto.randomUUID(),
+    text: "Make a worktree, then work",
+  });
+  const sub = started.thread;
+  expect(sub).toMatchObject({
+    kind: "subthread",
+    parentThreadId: s,
+    huskThreadId: s,
+    depth: 1,
+    projectId: p,
+    creatorUserId: alice.id,
+    title: "From outside",
+  });
+  expect(
+    sub.members.map((m: { username: string }) => m.username).sort(),
+  ).toEqual(["alice", "bob"]);
+  // A message from /mcp has no source turn, as for start_thread from /mcp.
+  expect(started.turn).toMatchObject({ source: "person", hopCount: 0 });
+  const row = (
+    await h.db.query<{ parent_turn_id: string | null }>(
+      "SELECT parent_turn_id FROM threads WHERE id = $1",
+      [sub.id],
+    )
+  )[0];
+  expect(row?.parent_turn_id).toBeNull();
+  const audit = await h.db.query<{ details: unknown }>(
+    "SELECT details FROM audit_log WHERE action = 'mcp.thread-started'",
+  );
+  expect(audit.map((r) => r.details)).toEqual([
+    { tokenId: "test-token-id", threadId: sub.id, turnId: started.turn.id },
+  ]);
+
+  // The turn runs in the owner's husk, after the owner's turn: no new husk.
+  await finish(host, owner.huskId, owner.turnId);
+  await running(started.turn.id);
+  expect((await turnRow(started.turn.id))?.husk_id).toBe(owner.huskId);
+  expect(jobs.filter((job) => job.kind === "spawn")).toHaveLength(1);
+
+  // A subthread as the parent: the husk is still the owner's.
+  const nested = await viaMcp(alice, "start_subthread", {
+    parentThreadId: sub.id,
+    turnId: crypto.randomUUID(),
+    text: "Deeper",
+  });
+  expect(nested.thread).toMatchObject({
+    kind: "subthread",
+    parentThreadId: sub.id,
+    huskThreadId: s,
+    depth: 2,
+  });
+
+  // The same turn ID again gives the same thread and turn.
+  const again = await viaMcp(alice, "start_subthread", {
+    parentThreadId: sub.id,
+    turnId: nested.turn.id,
+    text: "Deeper",
+  });
+  expect(again.thread.id).toBe(nested.thread.id);
+  expect(
+    await count("SELECT count(*) AS n FROM threads WHERE husk_thread_id = $1", [
+      s,
+    ]),
+  ).toBe(2);
+});
+
+test("start_subthread from /mcp without parentThreadId gets invalid-request, and no thread is made", async () => {
+  const { alice } = await fixture();
+  const refused = await viaMcp(alice, "start_subthread", {
+    turnId: crypto.randomUUID(),
+    text: "Where?",
+  });
+  expect(refused.error.code).toBe("invalid-request");
+  expect(refused.error.message).toContain("parentThreadId");
+  expect(
+    await count(
+      "SELECT count(*) AS n FROM threads WHERE husk_thread_id IS NOT NULL",
+    ),
+  ).toBe(0);
+});
+
+test("start_subthread from /mcp: a parent the caller cannot send to gets 404 or forbidden; a member who is not the husk's creator gets forbidden; a missing parent gets 404", async () => {
+  const { alice, bob, s } = await fixture();
+  const carol = await activeUser(h, "carol");
+  await carol.client.req("PUT", "/api/me/anthropic-credential", {
+    kind: "api-key",
+    value: "sk-ant-api03-test-token-not-real-carol",
+  });
+  const start = (user: ActiveUser, parentThreadId: string) =>
+    viaMcp(user, "start_subthread", {
+      parentThreadId,
+      turnId: crypto.randomUUID(),
+      text: "go",
+    });
+  // A private thread that carol is not a member of.
+  expect((await start(carol, s)).error.code).toBe("not-found");
+  expect((await start(alice, "no-such-thread")).error.code).toBe("not-found");
+  // bob is a member, but alice created the husk's owner (#608 2A).
+  expect((await start(bob, s)).error.code).toBe("forbidden");
+  // A public-read thread is read-only to carol.
+  await h.db.query(
+    "UPDATE threads SET visibility = 'public-read' WHERE id = $1",
+    [s],
+  );
+  expect((await start(carol, s)).error.code).toBe("forbidden");
+  // public-read-write: carol can send to it, but is not the husk's creator.
+  await h.db.query(
+    "UPDATE threads SET visibility = 'public-read-write' WHERE id = $1",
+    [s],
+  );
+  const open = await start(carol, s);
+  expect(open.error.code).toBe("forbidden");
+  expect(open.error.message).toContain("creator");
+  expect(
+    await count(
+      "SELECT count(*) AS n FROM threads WHERE husk_thread_id IS NOT NULL",
+    ),
+  ).toBe(0);
+});
+
+test("start_subthread from /mcp with an archived parent gets thread-archived, and no thread is made", async () => {
+  const { alice, s } = await fixture();
+  const archived = await alice.client.req(
+    "POST",
+    `/api/threads/${s}/archive`,
+    {},
+  );
+  expect(archived.status).toBeLessThan(300);
+  const refused = await viaMcp(alice, "start_subthread", {
+    parentThreadId: s,
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  expect(refused.error.code).toBe("thread-archived");
+  expect(
+    await count(
+      "SELECT count(*) AS n FROM threads WHERE husk_thread_id IS NOT NULL",
+    ),
+  ).toBe(0);
+  // The parent stays archived.
+  expect((await threadOf(alice, s)).archivedAt).not.toBeNull();
+});
+
+test("start_subthread from /mcp into a stopped husk: the subthread's first turn wakes the same husk", async () => {
+  const { alice, s, host, jobs } = await fixture();
+  const owner = await runningTurn(alice, s);
+  await finish(host, owner.huskId, owner.turnId);
+  h.advance(2_500);
+  await sweep();
+  h.advance(30_000);
+  await sweep();
+  const state = async () =>
+    (
+      await h.db.query<{ state: string }>(
+        "SELECT state FROM husks WHERE id = $1",
+        [owner.huskId],
+      )
+    )[0]?.state;
+  await until(async () => (await state()) === "stopped");
+  const started = await viaMcp(alice, "start_subthread", {
+    parentThreadId: s,
+    turnId: crypto.randomUUID(),
+    text: "Wake up",
+  });
+  expect(started.thread.husk.state).toBe("stopped");
+  await running(started.turn.id);
+  expect((await turnRow(started.turn.id))?.husk_id).toBe(owner.huskId);
+  expect(await state()).toBe("running");
+  expect(
+    jobs
+      .filter((job) => "huskId" in job && job.huskId === owner.huskId)
+      .map((job) => job.kind),
+  ).toEqual(["spawn", "pause", "stop", "wake"]);
+});
+
+test("start_subthread from /mcp counts against the limit of open agent threads", async () => {
+  const { alice, s } = await fixture({
+    agentLimits: { openThreadsPerSender: 1 },
+  });
+  const start = () =>
+    viaMcp(alice, "start_subthread", {
+      parentThreadId: s,
+      turnId: crypto.randomUUID(),
+      text: "go",
+    });
+  expect((await start()).thread.kind).toBe("subthread");
+  expect((await start()).error.code).toBe("open-thread-limit");
+});
+
+test("start_subthread from a husk call that names another parent puts the subthread in that parent's husk, as an agent message of the calling turn", async () => {
+  const { alice, p, s, tool } = await fixture();
+  const other = await alice.client.req("POST", "/api/threads", {
+    projectId: p,
+    title: "Other",
+  });
+  const t = other.body.thread.id as string;
+  const caller = await runningTurn(alice, s);
+  const started = await tool(caller.huskId, caller.turnId, "start_subthread", {
+    parentThreadId: t,
+    turnId: crypto.randomUUID(),
+    text: "go",
+  });
+  expect(started.thread).toMatchObject({
+    kind: "subthread",
+    parentThreadId: t,
+    huskThreadId: t,
+    depth: 1,
+  });
+  expect(started.turn.source).toMatchObject({
+    kind: "agent",
+    threadId: s,
+    turnId: caller.turnId,
+  });
+  expect(started.turn.hopCount).toBe(1);
 });

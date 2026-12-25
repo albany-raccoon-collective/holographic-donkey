@@ -2,6 +2,7 @@ import {
   type AgentEvent,
   ListThreadsToolInputSchema,
   SetThreadVisibilityRequestSchema,
+  StartSubthreadToolInputSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import type { McpScope } from "./auth/mcp-tokens.ts";
@@ -162,12 +163,6 @@ const audited = (
 
 const START_INPUT = z.object({
   projectId: z.string().min(1).max(128),
-  title: TITLE.optional(),
-  ...MESSAGE_FIELDS,
-});
-
-/** `start_thread` without the project: a subthread uses its husk's (#613). */
-const START_SUBTHREAD_INPUT = z.object({
   title: TITLE.optional(),
   ...MESSAGE_FIELDS,
 });
@@ -426,17 +421,11 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "start_subthread",
-      description: `Start a subthread of your thread with its first message. The subthread runs in your husk, with your project, repo, terminal, portals, and services, and your thread is its parent. It makes no husk. The turns of the threads in one husk run one at a time. Only a turn of the creator of the husk's owner thread can call this. A subthread starts in /workspace/repo: tell it in the message what to do, such as to make its own worktree with git worktree add /workspace/worktrees/<its thread ID> -b <branch>. Returns the subthread and its queued turn. ${SEND_RULES} ${UNTRUSTED}`,
-      input: START_SUBTHREAD_INPUT,
+      description: `Start a subthread with its first message. It runs in the husk of its parent thread, with the parent's project, repo, terminal, portals, and services, and it gets the parent's members. It makes no husk. parentThreadId: the parent, a thread that you can send to (a member, or a public-read-write thread). An agent in a husk can omit it: the parent is then your thread. A call with an MCP token must give it. Only the creator of the thread that owns the husk can do this: another user gets forbidden. An archived parent gets thread-archived. If the husk is paused or stopped, the subthread's first turn wakes it, as a turn of the owner does. The turns of the threads in one husk run one at a time, or at the same time if the husk's runner can. A subthread starts in /workspace/repo: tell it in the message what to do, such as to make its own worktree with git worktree add /workspace/worktrees/<its thread ID> -b <branch>. Returns the subthread and its queued turn. ${SEND_RULES} ${UNTRUSTED}`,
+      input: StartSubthreadToolInputSchema,
       scope: "send",
       handler: async (caller, args) => {
-        if (!caller.husk) {
-          throw new HttpError(
-            "forbidden",
-            "Only an agent in a husk can start a subthread, during a running turn. Use start_thread.",
-          );
-        }
-        const input = args as z.infer<typeof START_SUBTHREAD_INPUT>;
+        const input = args as z.infer<typeof StartSubthreadToolInputSchema>;
         const { thread, turn, created } = await startSubthread(
           s,
           caller.userId,

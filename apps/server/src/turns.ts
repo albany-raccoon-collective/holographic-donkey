@@ -33,7 +33,7 @@ import {
   type TurnWaiting,
   withAcceptedFields,
 } from "@holographic-donkey/protocol";
-import { checkAgentSend } from "./agent-limits.ts";
+import { checkAgentSend, checkOpenThreads } from "./agent-limits.ts";
 import { SenderCaps } from "./caps.ts";
 import type { AgentLimits, LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
@@ -351,6 +351,16 @@ export interface MessagePeer {
 export interface MessageFrom {
   threadId: string;
   turnId: string;
+}
+
+/**
+ * Where `Turns.start` puts a subthread (#613, #788): the thread that owns
+ * the husk, and the parent. `from`, the source of the message, is the
+ * calling thread of a husk call, and is absent for a call to /mcp.
+ */
+export interface SubthreadPlace {
+  huskThreadId: string;
+  parentThreadId: string;
 }
 
 /**
@@ -811,10 +821,14 @@ export class Turns {
     model: ModelChoice | null,
     effort: Effort | null,
     from?: MessageFrom,
-    huskThreadId?: string,
+    subthread?: SubthreadPlace,
   ) {
     const db = this.deps.db;
     const used = new Error("turn ID in use");
+    const huskThreadId = subthread?.huskThreadId;
+    // The parent: the parent of a subthread, which a call can name (#788),
+    // or else the calling thread of a husk call.
+    const parentId = subthread?.parentThreadId ?? from?.threadId;
     let threadId: string = crypto.randomUUID();
     let created = true;
     try {
@@ -823,10 +837,23 @@ export class Turns {
         // checkAgentSend: the order of `send` and the GitHub messages. The
         // foreign key of parent_thread_id takes this lock anyway, but after
         // the sender's row, which can deadlock with a send into the parent.
-        if (from) {
-          await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR KEY SHARE", [
-            from.threadId,
-          ]);
+        // An archive and a delete lock the row FOR UPDATE, so this sees the
+        // parent's archived_at and deleted_at at their commit (#788).
+        const parent =
+          parentId &&
+          (await one(
+            tx,
+            "SELECT archived_at, deleted_at FROM threads WHERE id = $1 FOR KEY SHARE",
+            [parentId],
+          ));
+        if (subthread) {
+          if (!parent || parent.deleted_at) throw notFound();
+          if (parent.archived_at) {
+            throw new HttpError(
+              "thread-archived",
+              "The parent thread is archived. Send it a message to unarchive it, then start the subthread.",
+            );
+          }
         }
         // The race (#613, #608 decision 4A): a delete of the owner and this
         // start run at the same time. The delete locks the owner row with
@@ -863,6 +890,16 @@ export class Turns {
             turnId,
             "start",
           ));
+        // A subthread from /mcp has no source turn, so only the limit of
+        // open agent-started threads applies to it (#788).
+        if (subthread && !from) {
+          await checkOpenThreads(
+            tx,
+            this.deps.agentLimits,
+            creatorUserId,
+            turnId,
+          );
+        }
         // depth: the parent's depth plus 1, or 0 (#371). No cap.
         await tx.query(
           `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth, husk_thread_id, visibility)
@@ -875,7 +912,7 @@ export class Turns {
             creatorUserId,
             title,
             this.deps.now(),
-            from?.threadId ?? null,
+            parentId ?? null,
             from?.turnId ?? null,
             huskThreadId ?? null,
           ],
@@ -885,12 +922,12 @@ export class Turns {
           [threadId, creatorUserId],
         );
         // A subthread gets its parent's members (#608 decision 2A).
-        if (huskThreadId && from) {
+        if (huskThreadId && parentId) {
           await tx.query(
             `INSERT INTO thread_members (thread_id, user_id)
              SELECT $1, user_id FROM thread_members WHERE thread_id = $2
              ON CONFLICT DO NOTHING`,
-            [threadId, from.threadId],
+            [threadId, parentId],
           );
         }
         // A second call with this turn ID waits here for the first to end.

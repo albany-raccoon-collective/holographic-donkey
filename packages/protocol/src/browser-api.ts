@@ -348,6 +348,21 @@ export const SendMessageRequestSchema = z.object({
 export type SendMessageRequest = z.input<typeof SendMessageRequestSchema>;
 
 /**
+ * The input of the MCP tool `start_subthread` (#613, #788): the fields of
+ * `SendMessageRequestSchema`, a title, and the parent thread. A husk call
+ * can omit `parentThreadId`: the parent is then the calling thread. A call
+ * to `/mcp` must give it: the server refuses the call without it.
+ */
+export const StartSubthreadToolInputSchema = z.object({
+  parentThreadId: IdSchema.optional(),
+  title: ThreadTitleSchema.optional(),
+  ...SendMessageRequestSchema.shape,
+});
+export type StartSubthreadToolInput = z.input<
+  typeof StartSubthreadToolInputSchema
+>;
+
+/**
  * A boolean in a query string: `true` or `false`, and false when absent. Any
  * other text is an error, so that a typo does not show the wrong list.
  */

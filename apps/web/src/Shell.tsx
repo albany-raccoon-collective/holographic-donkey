@@ -129,9 +129,17 @@ export function Shell({
   const publicShown = publicThreads.data && {
     threads: publicThreads.data.threads.filter((t) => !t.pinned),
   };
-  const row = (thread: Thread, pin = true) => (
+  // A row in Pinned has the Archived mark of an archived thread, because it
+  // is not in the Archived section (#784).
+  const row = (thread: Thread, pin = true, archivedMark = false) => (
     <div className="sidebar-row">
-      <ThreadLink thread={thread} me={user} path={path} onNavigate={close} />
+      <ThreadLink
+        thread={thread}
+        me={user}
+        path={path}
+        onNavigate={close}
+        archivedMark={archivedMark}
+      />
       {pin && (
         <PinButton
           thread={thread}
@@ -211,7 +219,9 @@ export function Shell({
                   </h2>
                   <ul id={groupId(name)} hidden={collapsed[name]}>
                     {list.map((thread) => (
-                      <li key={thread.id}>{row(thread)}</li>
+                      <li key={thread.id}>
+                        {row(thread, true, name === PINNED)}
+                      </li>
                     ))}
                   </ul>
                 </section>
@@ -345,11 +355,14 @@ function ThreadLink({
   me,
   path,
   onNavigate,
+  archivedMark = false,
 }: {
   thread: Thread;
   me: User;
   path: string;
   onNavigate: () => void;
+  /** Shows Archived for an archived thread, as in Pinned (#784). */
+  archivedMark?: boolean;
 }) {
   const to = `/threads/${encodeURIComponent(thread.id)}`;
   // Shared is for the reader's own threads. A public thread of other users
@@ -369,6 +382,9 @@ function ThreadLink({
         {isSubthread(thread) && <SubthreadBadge />}
         {shared && <span className="badge shared">Shared</span>}
         <PublicBadge visibility={thread.visibility} />
+        {archivedMark && thread.archivedAt && (
+          <span className="badge archived">Archived</span>
+        )}
       </span>
       <span className="sidebar-meta muted">
         <span className="sidebar-repo">{thread.repo}</span>

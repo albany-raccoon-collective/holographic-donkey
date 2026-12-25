@@ -4165,11 +4165,16 @@ describe("API shapes (#38)", () => {
     expect(Object.keys(thread).sort()).toEqual(
       Object.keys(ThreadSchema.shape)
         // The server part of #771 sends pendingWakeups and threadSubscriptions.
+        // Only the list sends yourTurn, pinned, and pinnedAt (#784).
         .filter(
           (key) =>
-            !["yourTurn", "pendingWakeups", "threadSubscriptions"].includes(
-              key,
-            ),
+            ![
+              "yourTurn",
+              "pinned",
+              "pinnedAt",
+              "pendingWakeups",
+              "threadSubscriptions",
+            ].includes(key),
         )
         .sort(),
     );

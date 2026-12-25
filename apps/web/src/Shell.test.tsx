@@ -693,6 +693,11 @@ describe("Pinned section (#784)", () => {
       l.getAttribute("href"),
     );
     expect(new Set(hrefs).size).toBe(hrefs.length);
+    // Only the archived pinned thread has the Archived mark.
+    const marks = [...page.querySelectorAll(".sidebar-thread")].map(
+      (l) => l.querySelector(".badge.archived")?.textContent ?? null,
+    );
+    expect(marks).toEqual([null, "Archived", null, null, null, null]);
     // The section is a labelled region, and it is open.
     const section = pinnedSection(page);
     expect(section.getAttribute("aria-label")).toBe("Pinned");

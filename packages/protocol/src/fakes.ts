@@ -28,6 +28,8 @@ import type {
   HuskServicesReport,
   HuskState,
   HuskStateReport,
+  HuskWake,
+  HuskWakeResult,
   InstanceKind,
   Job,
   JobError,
@@ -41,6 +43,7 @@ import type {
   TokenRequest,
   TokenResponse,
 } from "./host-protocol.ts";
+import type { RelayWakeRequest } from "./husk.ts";
 import type { JsonRpcCall } from "./json-rpc.ts";
 import { type GithubTokenRequest, generateTurnToken } from "./projects.ts";
 import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
@@ -256,6 +259,14 @@ export class FakeHostAgent {
       resolve: (response: HuskMcpResult["response"]) => void;
     }
   >();
+  /** Unanswered `husk.wake` messages, sent again after each `register.accepted`. */
+  private readonly wakeRequests = new Map<
+    string,
+    {
+      message: HuskWake;
+      resolve: (response: HuskWakeResult["response"]) => void;
+    }
+  >();
   private readonly envRequests = new Map<
     string,
     (response: EnvAnswer) => void
@@ -398,6 +409,34 @@ export class FakeHostAgent {
   }
 
   /**
+   * Sends `husk.wake` with the body of one `POST /wake` from `huskId`, as the
+   * real host agent does for each `hd-wake` call (#771), and resolves with
+   * the answer. It needs no turn. The fake makes a new `wakeId` for each
+   * call, and sends an unanswered one again after each `register.accepted`,
+   * with the same `requestId` and `wakeId`. It never sends `husk.wake` on its
+   * own.
+   */
+  sendWake(
+    huskId: string,
+    request: RelayWakeRequest,
+  ): Promise<HuskWakeResult["response"]> {
+    const requestId = `wake-${this.nextRequestId++}`;
+    const message: HuskWake = {
+      type: "husk.wake",
+      requestId,
+      huskId,
+      wakeId: crypto.randomUUID(),
+      threadId: request.threadId ?? null,
+      text: request.text,
+    };
+    const response = new Promise<HuskWakeResult["response"]>((resolve) =>
+      this.wakeRequests.set(requestId, { message, resolve }),
+    );
+    this.send(message);
+    return response;
+  }
+
+  /**
    * Sends `husk.services` with the report a test gives, as the real host
    * agent does for each line of `hd-services watch`. The fake never sends
    * it on its own.
@@ -442,6 +481,9 @@ export class FakeHostAgent {
         for (const pending of this.mcpRequests.values()) {
           this.send(pending.message);
         }
+        for (const pending of this.wakeRequests.values()) {
+          this.send(pending.message);
+        }
         this.registered?.(message);
         return;
       case "register.rejected":
@@ -464,6 +506,10 @@ export class FakeHostAgent {
       case "husk.mcp.result":
         this.mcpRequests.get(message.requestId)?.resolve(message.response);
         this.mcpRequests.delete(message.requestId);
+        return;
+      case "husk.wake.result":
+        this.wakeRequests.get(message.requestId)?.resolve(message.response);
+        this.wakeRequests.delete(message.requestId);
         return;
       case "env.response": {
         const { type: _, requestId, ...answer } = message;
@@ -699,6 +745,12 @@ export interface FakeControlPlaneOptions {
    * (method not found).
    */
   mcp?: (request: HuskMcp) => HuskMcpResult["response"] | undefined;
+  /**
+   * Answers `husk.wake` with the `response` of `husk.wake.result` (#771).
+   * Undefined sends no answer, as when the connection drops first. Default:
+   * the wake is queued in the turn `wake-turn-<wakeId>`.
+   */
+  wake?: (request: HuskWake) => HuskWakeResult["response"] | undefined;
 }
 
 /** The body of `env.response`, without `type` and `requestId`. */
@@ -729,6 +781,8 @@ export class FakeControlPlane {
   readonly rejections: RegisterRejected[] = [];
   /** Every `husk.mcp` received, including repeats. */
   readonly mcpRequests: HuskMcp[] = [];
+  /** Every `husk.wake` received, including repeats. */
+  readonly wakeRequests: HuskWake[] = [];
   private readonly connections = new Map<string, Transport>();
   private readonly channels = new Map<string, Channels>();
   private readonly pending = new Map<string, PendingJob>();
@@ -977,6 +1031,18 @@ export class FakeControlPlane {
         }
         return;
       }
+      case "husk.wake": {
+        this.wakeRequests.push(message);
+        const response = (this.options.wake ?? defaultWake)(message);
+        if (response) {
+          this.send(hostId, {
+            type: "husk.wake.result",
+            requestId: message.requestId,
+            response,
+          });
+        }
+        return;
+      }
       case "register":
       case "heartbeat":
       case "stream.close":
@@ -1035,6 +1101,10 @@ function defaultTokens(request: TokenRequest): TokenResponse["response"] {
     expiresAt,
     identity: { kind: "creator", login: "fake-creator" },
   };
+}
+
+function defaultWake(request: HuskWake): HuskWakeResult["response"] {
+  return { ok: true, turnId: `wake-turn-${request.wakeId}` };
 }
 
 function defaultMcp(request: HuskMcp): HuskMcpResult["response"] {

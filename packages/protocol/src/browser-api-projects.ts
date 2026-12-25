@@ -214,7 +214,12 @@ export type AddPortalRequest = z.input<typeof AddPortalRequestSchema>;
 
 // GitHub subscriptions (#579).
 
-/** The kinds of GitHub events that a thread can subscribe to. */
+/**
+ * The kinds of GitHub events that a thread can subscribe to. `pr.pushed`: a
+ * new head SHA on an open pull request. `deploy.waiting`: a deployment that
+ * waits for approval in the deploy environment. `deploy.completed`: a
+ * deployment that ended, with its outcome in the text (#771).
+ */
 export const GithubEventKindSchema = z.enum([
   "issue.opened",
   "issue.closed",
@@ -225,6 +230,9 @@ export const GithubEventKindSchema = z.enum([
   "pr.review",
   "pr.review_comment",
   "ci.completed",
+  "pr.pushed",
+  "deploy.waiting",
+  "deploy.completed",
 ]);
 export type GithubEventKind = z.infer<typeof GithubEventKindSchema>;
 

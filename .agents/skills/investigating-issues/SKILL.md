@@ -17,6 +17,19 @@ If the brief says that you cannot reach the orchestrator with a tool, as an HD b
 - If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
 - If you need a decision, ask it on the issue, give it in your final answer, and stop.
 
+## Subthreads in a husk (HD path)
+
+On HD, an investigator or a probe often runs as a subthread in the husk of a thread of the same track or of a related issue (#785).
+The threads of one husk share the files, `/tmp`, the ports, and the CPU and memory. They also share the `GH_TOKEN` and the session files of their turns, which is not a finding (#783).
+Keep the rules of "Subthreads in a husk" in `.agents/skills/implementing-issues/SKILL.md`. In short:
+
+- If the brief says that you are a subthread, run `git worktree add /workspace/worktrees/$HD_THREAD_ID <branch or SHA>`, then `bun install` there, before you edit or build. Work only there.
+- Never run `git checkout`, `git stash`, `git reset`, or `bun install` in `/workspace/repo`.
+- Run each full check, `bun run test`, and the Postgres test run under the husk lock: `flock /tmp/hd-check.lock <command>`. Give the Postgres run a free port, not 5433.
+- A measurement of CPU, memory, or time is not clean while another thread of the husk runs a check. Record which threads of the husk had a running turn, or take the measurement under the husk lock.
+- For parallel work inside one turn, use a Task subagent (step 4), not a subthread.
+- If you start a subthread for a probe, archive it with `archive_thread` when its work is done. If `start_subthread` fails, end your turn with the report and the exact error.
+
 ## 1. Read the repo and the issue
 
 - Read `.agents/factory.json`, `CONTRIBUTING.md`, the root `AGENTS.md`, the issue template, and the pull request template. Take the check command, labels, directory rules, and the place for research results and documents from them.

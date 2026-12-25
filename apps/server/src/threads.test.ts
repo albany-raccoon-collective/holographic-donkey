@@ -4221,21 +4221,17 @@ describe("API shapes (#38)", () => {
       .body.thread;
     expect(Object.keys(thread).sort()).toEqual(
       Object.keys(ThreadSchema.shape)
-        // The server part of #771 sends pendingWakeups and threadSubscriptions.
         // Only the list sends yourTurn, pinned, and pinnedAt (#784).
-        .filter(
-          (key) =>
-            ![
-              "yourTurn",
-              "pinned",
-              "pinnedAt",
-              "pendingWakeups",
-              "threadSubscriptions",
-            ].includes(key),
-        )
+        .filter((key) => !["yourTurn", "pinned", "pinnedAt"].includes(key))
         .sort(),
     );
+    // A read of one thread has the wakes (#771). They are optional fields,
+    // so a view without them still parses.
+    const optional = ["pendingWakeups", "threadSubscriptions"];
+    expect(thread.pendingWakeups).toEqual([]);
+    expect(thread.threadSubscriptions).toEqual([]);
     for (const key of Object.keys(thread)) {
+      if (optional.includes(key)) continue;
       const { [key]: _, ...without } = thread;
       expect(ThreadSchema.safeParse(without).success).toBe(false);
     }

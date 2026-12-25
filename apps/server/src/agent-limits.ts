@@ -85,14 +85,44 @@ export async function checkAgentSend(
       `This turn has started ${started} threads, the limit of starts in one turn (${limits.startsPerTurn}).`,
     );
   }
-  const open = await openAgentThreads(tx, from.senderUserId);
+  await checkOpenLimit(tx, limits, from.senderUserId);
+  return hop;
+}
+
+/**
+ * Checks only the limit of open agent-started threads, for a start of a
+ * subthread from `/mcp`, which has no source turn (#788). It locks the
+ * sender's row as `checkAgentSend` does, after the thread rows. A start
+ * whose turn ID exists already is a retry, and gets no check.
+ */
+export async function checkOpenThreads(
+  tx: Db,
+  limits: AgentLimits,
+  senderUserId: string,
+  messageTurnId: string,
+): Promise<void> {
+  await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [
+    senderUserId,
+  ]);
+  const retry = await tx.query("SELECT 1 FROM messages WHERE turn_id = $1", [
+    messageTurnId,
+  ]);
+  if (retry.length > 0) return;
+  await checkOpenLimit(tx, limits, senderUserId);
+}
+
+async function checkOpenLimit(
+  tx: Db,
+  limits: AgentLimits,
+  senderUserId: string,
+) {
+  const open = await openAgentThreads(tx, senderUserId);
   if (open >= limits.openThreadsPerSender) {
     throw new HttpError(
       "open-thread-limit",
       `You have ${open} open agent-started threads, the limit for each sender (${limits.openThreadsPerSender}). A thread stops being open when its husk stops or is deleted, or when it is deleted.`,
     );
   }
-  return hop;
 }
 
 /**

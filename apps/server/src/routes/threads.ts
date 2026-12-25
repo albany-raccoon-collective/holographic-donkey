@@ -2,6 +2,8 @@ import {
   AddMemberRequestSchema,
   type AgentEvent,
   CreateThreadRequestSchema,
+  DELETE_HUSK_STATUS,
+  DeleteHuskRequestSchema,
   type HuskViewState,
   ListThreadsQuerySchema,
   RenameThreadRequestSchema,
@@ -66,6 +68,8 @@ export async function threadView(
   threadId: string,
   settings: LifecycleSettings,
   viewerId: string | null,
+  /** True while a Delete husk runs for the husk (#780). */
+  isDeleting: (huskId: string) => boolean,
   wakesAt?: Date,
 ): Promise<Thread | undefined> {
   // A subthread shows the husk, the restore block, and the visibility of
@@ -130,7 +134,12 @@ export async function threadView(
     members: members.map(toUser),
     husk: husk
       ? {
-          state: husk.state as HuskViewState,
+          // A running Delete husk shows as `deleting` (#780) until the husk
+          // is deleted, also while its stop runs.
+          state:
+            husk.state !== "deleted" && isDeleting(husk.id as string)
+              ? "deleting"
+              : (husk.state as HuskViewState),
           lastUsedAt: new Date(lastUsed(husk)).toISOString(),
           stopsAt: iso(deadlines?.stopsAt),
           deletesAt: iso(deadlines?.deletesAt),
@@ -197,6 +206,7 @@ async function foundView(
     threadId,
     s.config.lifecycle,
     viewerId,
+    (huskId) => s.turns.husks.isDeleting(huskId),
     wakes ? s.now() : undefined,
   );
   if (!thread) throw notFound();
@@ -403,26 +413,43 @@ export async function startThread(
 }
 
 /**
- * A subthread of the calling thread with its first message: the MCP tool
- * `start_subthread` (#613). It runs in the caller's husk, and uses the
- * project of that husk's owner. The caller's thread is its parent. Only the
- * creator of the husk's owner may call it (#608 decision 2A); then the
- * subthread's creator is that user, and it gets the parent's members. The
- * same turn ID again gives the same thread and turn, and `created` is false.
+ * A subthread with its first message: the MCP tool `start_subthread` (#613,
+ * #788). Its parent is `input.parentThreadId`, or else the calling thread
+ * of the husk call `from`. A call to /mcp has no `from`, and must name the
+ * parent. The user must be able to send to the parent (a member, or any
+ * user of a `public-read-write` thread), else 404 or 403 as for a message,
+ * and must be the creator of the thread that owns the parent's husk (#608
+ * decision 2A), else 403. The subthread runs in that husk, uses the
+ * owner's project, and gets the parent's members. The husk need not run:
+ * the pump wakes, restores, or spawns it for the first turn, as for a turn
+ * of the owner. The same turn ID again gives the same thread and turn, and
+ * `created` is false.
  */
 export async function startSubthread(
   s: Services,
   userId: string,
-  input: { title?: string } & MessageInput,
-  from: MessageFrom,
+  input: { title?: string; parentThreadId?: string } & MessageInput,
+  from?: MessageFrom,
   notifyThreadId?: string,
 ) {
+  const parentThreadId = input.parentThreadId ?? from?.threadId;
+  if (!parentThreadId) {
+    throw new HttpError(
+      "invalid-request",
+      "parentThreadId is required: name the thread whose husk the subthread runs in.",
+    );
+  }
+  // A husk call's own thread is a thread it can send to; another parent
+  // gets the checks of a message (#788).
+  if (parentThreadId !== from?.threadId) {
+    await usableThread(s.db, userId, parentThreadId);
+  }
   const parent = await one(
     s.db,
     `SELECT o.id AS owner_id, o.project_id, o.creator_user_id
      FROM threads t JOIN threads o ON o.id = ${huskOwnerOf("t")}
      WHERE t.id = $1 AND t.deleted_at IS NULL AND o.deleted_at IS NULL`,
-    [from.threadId],
+    [parentThreadId],
   );
   if (!parent) throw notFound();
   if (parent.creator_user_id !== userId) {
@@ -440,8 +467,8 @@ export async function startSubthread(
     input.text,
     model,
     effort,
-    { threadId: from.threadId, turnId: from.turnId },
-    parent.owner_id as string,
+    from && { threadId: from.threadId, turnId: from.turnId },
+    { huskThreadId: parent.owner_id as string, parentThreadId },
     notifyThreadId,
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
@@ -505,6 +532,7 @@ async function publishThread(
     threadId,
     s.config.lifecycle,
     null,
+    (huskId) => s.turns.husks.isDeleting(huskId),
     s.now(),
   );
   if (!thread) return undefined;
@@ -575,15 +603,17 @@ export async function archiveThread(
  * The thread's creator deletes its husk and keeps the thread and the
  * husk's backup (#671): `POST /api/threads/:id/delete-husk` and the MCP tool
  * `delete_husk`. The same callers as a thread delete: a non-member gets 404,
- * and a member who is not the creator gets 403. The next message restores
- * the backup in a new husk. Returns false if the thread had no husk to
- * delete, which is a success too.
+ * and a member who is not the creator gets 403. The jobs run in the
+ * background (#780): this returns when the delete starts. The next message
+ * restores the backup in a new husk. Returns `started` if this call started
+ * the delete, `running` if an earlier call's delete still runs, and
+ * `no-husk` if the thread had no husk to delete, which is a success too.
  */
 export async function deleteHusk(
   s: Services,
   userId: string,
   threadId: string,
-): Promise<boolean> {
+): Promise<"started" | "running" | "no-husk"> {
   const { row: thread } = await usableThread(s.db, userId, threadId);
   if (thread.creator_user_id !== userId) {
     throw new HttpError("forbidden", "Only the thread's creator can do this.");
@@ -602,14 +632,13 @@ export async function deleteHusk(
       "A subthread runs in the husk of the thread that started it. Delete the husk from that thread.",
     );
   }
-  if (outcome === "no-husk") return false;
-  if (outcome !== "deleted") {
+  if (typeof outcome === "object") {
     throw new HttpError(
       "husk-job-failed",
       `The host did not delete the husk. ${outcome.error}`,
     );
   }
-  return true;
+  return outcome;
 }
 
 /**
@@ -889,9 +918,14 @@ export function threadRoutes(s: Services): Route[] {
       pattern: "/api/threads/:id/delete-husk",
       access: ["active"],
       handler: async (ctx) => {
-        await body(ctx, z.object({}));
-        await deleteHusk(s, user(ctx).id, ctx.params.id as string);
-        return noContent();
+        await body(ctx, DeleteHuskRequestSchema);
+        const me = user(ctx);
+        const id = ctx.params.id as string;
+        await deleteHusk(s, me.id, id);
+        return json(
+          { thread: await foundView(s, id, me.id) },
+          DELETE_HUSK_STATUS,
+        );
       },
     },
     {

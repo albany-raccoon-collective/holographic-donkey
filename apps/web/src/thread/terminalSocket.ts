@@ -60,7 +60,7 @@ export function waitText(reason: TerminalWaitReason | null): string {
 const closeTexts: Record<number, string> = {
   1008: "The server closed the terminal because it did not accept a frame.",
   4401: "Your session ended. Log in again.",
-  4403: "You are no longer a member of this thread.",
+  4403: "You are no longer a member of this thread, or its visibility no longer lets you use the terminal.",
   4404: "This thread was deleted.",
   4409: "The husk cannot start now.",
   4410: "The terminal closed.",

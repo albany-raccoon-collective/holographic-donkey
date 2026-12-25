@@ -103,7 +103,7 @@ type Thread = {
   kind: "thread" | "subthread"; // a thread has its own husk; a subthread runs in the husk of huskThreadId (#613)
   huskThreadId: string | null; // for a subthread, the thread that owns its husk, also for a subthread of a subthread; null for a thread
   husk: { // for a subthread, the husk of huskThreadId
-    state: "creating" | "running" | "paused" | "stopped" | "deleted" | "failed";
+    state: "creating" | "running" | "paused" | "stopped" | "deleting" | "deleted" | "failed"; // "deleting": a Delete husk runs in the background (#780); after it, "deleted", or the husk's state again if a job failed
     lastUsedAt: string; // the later of the last agent work and the last interaction
     stopsAt: string | null; // when a paused husk stops, if nobody uses it first
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
@@ -114,7 +114,7 @@ type Thread = {
   archivedAt: string | null; // when a member archived the thread; null if it is not archived (#460)
   deletedAt: string | null; // when the creator deleted the thread; null if it is not deleted. A deleted thread is read-only (#717)
   restoreFailed: { message: string; at: string } | null; // set while a failed restore blocks the thread, or for a subthread, its husk's owner; message is the host's error, at most 500 characters
-  notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111), "turn-events-dropped" (#305), "old-runner-effort" (#331), "worktree-not-removed" (#613), or null
+  notices: { message: string; kind: string | null; at: string }[]; // the last 50 lines the server posted in the thread, oldest first; kind "secrets-too-large" (#111), "turn-events-dropped" (#305), "old-runner-effort" (#331), "worktree-not-removed" (#613), "husk-delete-failed" (#780), or null
   pendingWakeups?: PendingWakeup[]; // only in GET /api/threads/:id, the stream's thread frame, and get_thread: soonest first (#771)
   threadSubscriptions?: ThreadSubscription[]; // where pendingWakeups is: the active subscriptions in which this thread is the notify thread, oldest first (#771)
   createdAt: string; updatedAt: string;
@@ -295,16 +295,17 @@ A `send` token gets the `read` tools and the `send` tools.
 | Tool | Scope | Arguments | Result |
 | --- | --- | --- | --- |
 | `list_projects` | `read` | none | `{ projects: Project[] }`, the same as `GET /api/projects` |
+| `update_project` | `send` | `{ projectId, huskSize? }` | `{ project: Project }`, with the code, rules, and errors of `PATCH /api/projects/:id` (#790). The input is `UpdateProjectToolInputSchema` from `packages/protocol`. Only `huskSize` for now; another field gets `invalid-request`. A project that the user does not own gets `not-found`. A size under the limits of `HuskSize` gets `invalid-request`. Without `huskSize`, nothing changes. |
 | `list_threads` | `read` | `{ archived?: boolean, deleted?: boolean, public?: boolean, offset?: number }` | `{ threads: ThreadItem[], more, nextOffset }`: the threads of `GET /api/threads`, newest first, that are archived or not (default: not archived). The input is `ListThreadsToolInputSchema` from `packages/protocol`. `deleted: true` lists only the deleted threads of `GET /api/threads?deleted=true`, archived or not, and `archived` then has no effect; the default lists no deleted thread (#717). `public: true` lists only the threads of `GET /api/threads?public=true`, that are archived or not as `archived` says (#718). `deleted: true` and `public: true` together get `invalid-request`. If `more` is true, call again with `offset: nextOffset`. A new thread moves the list by one, so a page can repeat a thread. If a thread on an earlier page is archived or deleted between calls, the list moves back by one, so a page can skip a thread. |
 | `get_thread` | `read` | `{ threadId }` | `{ thread: Thread, turns: Turn[] }`: the `Thread` of `GET /api/threads/:id`, and from `GET /api/threads/:id/turns` the queued and running turns and the last ended turn, oldest first. |
 | `read_events` | `read` | `{ threadId, afterSeq?: number, limit?: number, view?: "full" \| "text" }` | `{ events, nextAfterSeq, more }`: the events of `GET /api/threads/:id/events`, oldest first. `afterSeq` defaults to 0 and `limit` to 500, at most 1000. Call again with `afterSeq: nextAfterSeq` while `more` is true. |
 | `list_portals` | `read` | `{ threadId }` | `{ portals: Portal[] }`, the same as `GET /api/threads/:id/portals` |
 | `start_thread` | `send` | `{ projectId, title?, text, turnId, model?, effort?, notify? }` | `{ thread: Thread, turn: Turn }`: a new thread in a project that the token's user owns, with the user as creator and member, and its first message as a queued turn. The thread, the membership, and the turn are made in one transaction. The thread has `kind: "thread"`, and its own husk. |
-| `start_subthread` | `send` | `{ title?, text, turnId, model?, effort?, notify? }` | `{ thread: Thread, turn: Turn }`: only for a husk call. A new subthread of the calling thread, with its first message as a queued turn. See "Subthreads" below. |
+| `start_subthread` | `send` | `{ parentThreadId?, title?, text, turnId, model?, effort?, notify? }` | `{ thread: Thread, turn: Turn }`: a new subthread of `parentThreadId`, in the husk of its owner, with its first message as a queued turn. A husk call can omit `parentThreadId`: the parent is then the calling thread. A call to `/mcp` must give it (#788). The input is `StartSubthreadToolInputSchema` from `packages/protocol`. See "Subthreads" below. |
 | `send_message` | `send` | `{ threadId, text, turnId, model?, effort?, notify? }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/messages` |
 | `cancel_turn` | `send` | `{ threadId, turnId }` | `{ turn: Turn }`, with the rules of `POST /api/threads/:id/turns/:turnId/cancel` |
 | `archive_thread` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/archive`, also 409 `turn-active` (#545) |
-| `delete_husk` | `send` | `{ threadId }` | `{ deleted: boolean }`, with the rules of `POST /api/threads/:id/delete-husk`: `forbidden`, `turn-active`, `husk-is-shared`, and `husk-job-failed` as there. `deleted` is false when the thread had no husk to delete (#671) |
+| `delete_husk` | `send` | `{ threadId }` | `{ started: boolean }` at once, with the rules of `POST /api/threads/:id/delete-husk`: `forbidden`, `turn-active`, `husk-is-shared`, and `husk-job-failed` as there. The delete runs in the background: `get_thread` shows the husk state `deleting`, then `deleted`, or a `husk-delete-failed` notice (#780). `started` is true also while a delete that an earlier call started runs, and false when the thread had no husk to delete (#671) |
 | `retry_restore` | `send` | `{ threadId }` | `{ thread: Thread }`, with the rules of `POST /api/threads/:id/retry-restore`: `not-blocked` as there (#739) |
 | `set_thread_visibility` | `send` | `{ threadId, visibility }` | `{ thread: Thread }`, with the rules of `PATCH /api/threads/:id/visibility`, but with no reauth (#718). `visibility` is `private` or `public-read` only: `public-read-write` gets `forbidden` with "Set public-read-write in the web UI.", because only the PATCH route with reauth opens the husk to all users. A husk call gets `forbidden`: an agent in a husk never changes a visibility. The audit row `thread.visibility-changed` has the token's ID in `tokenId`. |
 | `list_github_subscriptions` | `read` | `{ threadId }` | `{ subscriptions: GithubSubscription[] }`, the same as `GET /api/threads/:id/github-subscriptions` |
@@ -360,8 +361,9 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - Any member can cancel a turn, as in the web UI.
 - The audit log records one row for each call that changes something: `mcp.thread-started`, `mcp.message-sent`, and `mcp.turn-cancelled`, with `{ tokenId, threadId, turnId }`. It never holds the message text. A retry with the same `turnId` writes no row. A repeat `cancel_turn` on a turn that still runs sends the stop again but writes no row. The read tools write no rows.
 - `archive_thread` writes `mcp.thread-archived` with `{ tokenId, threadId }`. A thread that was archived already gets no row.
-- `delete_husk` writes `mcp.husk-deleted` with `{ tokenId, threadId }`. A call with `deleted: false` gets no row.
+- `delete_husk` writes `mcp.husk-deleted` with `{ tokenId, threadId }` when the call starts a delete (#780). A call with `started: false`, or a call while an earlier delete runs, gets no row.
 - `retry_restore` writes `mcp.restore-retried` with `{ tokenId, threadId }`. A refused call gets no row.
+- `update_project` writes `mcp.project-updated` with `{ tokenId, projectId }` and the new `cpus`, `memoryMiB`, and `diskGiB` if the call sent `huskSize`. A refused call gets no row.
 - `subscribe_github` writes `mcp.github-subscribed` and `unsubscribe_github` writes `mcp.github-unsubscribed`, with `{ tokenId, threadId, subscriptionId }`.
 - `subscribe_threads` writes `mcp.threads-subscribed`, and `unsubscribe_threads` writes `mcp.threads-unsubscribed` when a subscription ended, with `{ tokenId, threadId }` of the notify thread (#771).
 - `schedule_wakeup` writes `mcp.wakeup-scheduled`, also for a retry, and `cancel_wakeup` writes `mcp.wakeup-cancelled`, with `{ tokenId, threadId }` (#771).
@@ -469,20 +471,31 @@ type ReceivedMessage = {
 - As for husk calls, a turn can name another running turn of the same husk.
 
 **Subthreads** (#613, #608 stage 1).
-`start_subthread` makes a subthread that runs in the husk of the calling thread.
+`start_subthread` makes a subthread that runs in the husk of its parent thread.
 It makes no husk, and the scheduler reserves no host room for it.
 
-- Only a husk call can use it, during a running turn.
-  A call to `/mcp` gets `forbidden`.
-- The turn's sender must be the creator of the thread that owns the husk (#608 decision 2A).
+- The parent is `parentThreadId`.
+  A husk call can omit it, during a running turn: the parent is then the calling thread.
+  A call to `/mcp`, such as from a Claude Code session outside HD, must give it (#788).
+  Without it, the call gets `invalid-request`, and no thread is made.
+- The caller must be able to send to the parent: a member, or any user of a `public-read-write` thread.
+  Else the call gets 404 `not-found`, or `forbidden` for a `public-read` thread, as for `send_message`.
+  A husk call can always use its own thread.
+- The caller (for a husk call, the turn's sender) must be the creator of the thread that owns the parent's husk (#608 decision 2A).
   Else the call gets `forbidden`, and no thread is made.
+- An archived parent gets 409 `thread-archived`, and stays archived (#788).
 - The subthread uses the project, the repo, and the husk of the husk's owner.
-  Its creator is the turn's sender.
-  It gets the calling thread's members.
-- `parentThreadId` is the calling thread, and `depth` is the parent's depth plus 1, as for `start_thread`.
-  `huskThreadId` is the thread that owns the husk, also when the caller is a subthread.
-- It counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`.
-  It is open while its husk is not stopped or deleted.
+  Its creator is the caller.
+  It gets the parent's members.
+- `parentThreadId` is the parent, and `depth` is the parent's depth plus 1, as for `start_thread`.
+  `huskThreadId` is the thread that owns the husk, also when the parent is a subthread.
+- The husk need not run.
+  The subthread's first turn wakes a paused or stopped husk, and restores or spawns a deleted one, as a turn of the owner does (#788).
+- From a husk call, it counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`.
+  Its message is an agent message of the calling turn.
+- From `/mcp`, it has no source turn: its message is a `person` message with hop count 0, as for `start_thread` from `/mcp`.
+  So only `open-thread-limit` applies to it (#788).
+- It is open while its husk is not stopped or deleted.
 - Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads.
   A turn waits with `waiting: "husk"` while a turn of another thread of the husk runs.
 - A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time (#617), one turn at a time for each thread.
@@ -509,7 +522,7 @@ A retry of a start or send with the same `turnId` gets its first result, and is 
 | Code | Limit | Default |
 | --- | --- | --- |
 | `turn-start-limit` | Threads that the husk calls of one turn start. | 5 |
-| `open-thread-limit` | Open agent-started threads of the sender, for a start. A thread is open when a husk call started it, the sender is its creator, it is not deleted, and its husk is not stopped or deleted. A thread with no husk is open while it has a queued or running turn. | 8 |
+| `open-thread-limit` | Open agent-started threads of the sender, for a start. A thread is open when a husk call started it or it is a subthread (#788), the sender is its creator, it is not deleted, and its husk is not stopped or deleted. A thread with no husk is open while it has a queued or running turn. | 8 |
 | `turn-message-limit` | Messages that the husk calls of one turn send. A start counts as a message. | 20 |
 | `hop-limit` | The highest hop count of a message (`Turn.hopCount`). | 20 |
 | `husk-call-rate` | `tools/call` messages of one husk in any 60 seconds. | 60 |
@@ -559,7 +572,7 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | 201 `{ project, branchRules }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }` (`{ cpus: 4, memoryMiB: 8192, diskGiB: 30 }` with `nestedIncus`), `creator`, `false`. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
 | `GET /api/projects/:id/branch-rules` | | `{ branchRules }` | Owner only. `branchRules` is `{ status: "read", forcePushBlocked, deletionBlocked, forcePushBypass, deletionBypass, fullCheck }`, or `{ status: "unknown" }` when the server cannot read the base branch's GitHub rules (#43). `*Blocked` is true only if GitHub blocks the action for everyone. `*Bypass` lists the rules that block the action but that some actors can bypass: `"ruleset"` (a bypass list) or `"classic"` (classic protection without `enforce_admins`). `fullCheck` is false if the server could not read classic protection or a ruleset's bypass list, so the answer is from the rulesets only (#295). `POST /api/projects` returns `branchRules` next to `project` too. |
-| `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | `{ project }` | A change of `nestedIncus` rebuilds the project's setup templates, and no husk copies a template built with the other setting. Husks that exist keep their template; only new husks get the new setting. Turning it on without `huskSize` raises each part of the size to at least 4 CPU, 8192 MiB, and 30 GiB; turning it off keeps the size. `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
+| `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | `{ project }` | A change of `nestedIncus` rebuilds the project's setup templates, and no husk copies a template built with the other setting. Husks that exist keep their template; only new husks get the new setting. Turning it on without `huskSize` raises each part of the size to at least 4 CPU, 8192 MiB, and 30 GiB; turning it off keeps the size. `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. A change of `huskSize` rebuilds nothing: the next new husk gets the new size, also when it copies a ready setup template, because the host sets the size on the copy. Husks that exist keep their size until they are made again (#790). The server does not check `huskSize` against the hosts: a husk that no host has room for waits for room. The MCP tool `update_project` calls the same code. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
 | `DELETE /api/projects/:id` | | 204 | 409 `project-has-threads`. Each host deletes the project's setup templates: a connected host at once, an offline host when it connects again. |
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
 
@@ -679,7 +692,7 @@ Members of a thread can read it, send messages, and cancel turns. Only the threa
 | `PATCH /api/threads/:id/visibility` | `{ visibility }` (`SetThreadVisibilityRequest`) | `{ thread }` | **(reauth)** Creator only (#718): 404 for a user who cannot read the thread, 403 `forbidden` for another user. 400 `invalid-request` for a value that is not one of the three levels. 409 `thread-deleted` for a deleted thread. 409 `conflict` for a subthread, which takes its owner's visibility. The change applies to the owner's subthreads. The same value again is a success. The audit log records `thread.visibility-changed` with `threadId`, `from`, and `to`. |
 | `DELETE /api/threads/:id` | | 204 | Creator only. Deletes the husk and fails any running turn. 409 `thread-has-subthreads` while a subthread that is not deleted runs in the thread's husk (#613). For a subthread: fails its running turn, stops it in the owner's husk, and removes its worktree `/workspace/worktrees/<id>` with `git -C /workspace/repo worktree remove --force`, if it is there. If the husk is not running, or the removal fails, the delete still succeeds, and the owner gets a `worktree-not-removed` notice. |
 | `POST /api/threads/:id/undelete` | `{}` | 204 | Creator only: 404 for a non-member, 403 `forbidden` for a member who is not the creator (#717). Clears `deletedAt` and adds a notice. The delete removed the husk and its backup, so the thread comes back with no husk and no Claude Code session, and its next message starts a fresh husk from the project's default branch. A husk whose host has not confirmed its delete yet counts as deleted. A deleted subthread cannot be undeleted, because the delete removed its worktree (#720): 409 `thread-deleted` with "Undelete the subthread's owner thread first" while its owner is deleted, else "A subthread cannot be undeleted.". 409 `thread-deleted` with "The project is deleted." when the thread's project is deleted (#720). The delete ended the thread's GitHub subscriptions, and an undelete does not bring them back: subscribe again. A thread that is not deleted gets 204 and nothing changes. |
-| `POST /api/threads/:id/delete-husk` | `{}` | 204 | Creator only, as for `DELETE /api/threads/:id`: 404 for a non-member, 403 `forbidden` for a member who is not the creator (#671). Deletes the thread's husk and keeps the thread, its events, members, and GitHub subscriptions, and the husk's backup. It always writes a fresh backup first: a running or paused husk gets `stop`, a stopped husk gets `wake` and then `stop`. Then the husk gets `delete` with `keepBackup`, so the next message spawns a new husk that restores the work. 409 `turn-active` while a turn of any thread of the husk is queued or running; then the husk is not touched. 409 `husk-is-shared` for a subthread, which runs in its owner's husk. 502 `husk-job-failed` if the husk is `creating` or `pending` or has no host, if the host is not connected, or if a job fails; then the husk is not deleted. A thread with no husk, or with a deleted or failed one, gets 204 and nothing changes. |
+| `POST /api/threads/:id/delete-husk` | `{}` | 202 `{ thread: Thread }` | Creator only, as for `DELETE /api/threads/:id`: 404 for a non-member, 403 `forbidden` for a member who is not the creator (#671). Deletes the thread's husk and keeps the thread, its events, members, and GitHub subscriptions, and the husk's backup. The server checks the request, answers 202 at once with the thread, and runs the jobs in the background (#780). While they run, `thread.husk.state` is `deleting`, and the stream sends each change. A running or paused husk gets `stop`, which writes the backup. A stopped husk wrote its backup at its stop, so it gets no `wake` and `stop` (#780). Then the husk gets `delete` with `keepBackup`, so the next message spawns a new husk that restores the work. A message sent during the delete is queued, and starts after the delete on a new husk. If a job fails, the husk is not deleted, and the thread gets a notice with `kind` `husk-delete-failed` and the reason. A second request while a delete runs gets 202 and starts nothing more. 409 `turn-active` while a turn of any thread of the husk is queued or running; then the husk is not touched. 409 `husk-is-shared` for a subthread, which runs in its owner's husk. 502 `husk-job-failed`, before any job, if the husk is `creating` or `pending` or has no host, or if the host is not connected. A thread with no husk, or with a deleted or failed one, gets 202 and nothing changes. |
 | `POST /api/threads/:id/seen` | `{}` | 204 | Any member. The thread page calls it when it opens. It records the time for this user only, so it clears `yourTurn` for this user and for no other member. |
 | `POST /api/threads/:id/archive` | `{}` | `{ thread }` | Any member. Sets `archivedAt` for all members and pauses the running husk at once. 409 `turn-active` if a turn is queued or running, so an archive never stops a turn. An archive of a subthread only hides it. An archive of an owner does not archive its subthreads, and its husk pauses only when no thread of the husk has a queued or running turn. A new message clears `archivedAt`, and the husk wakes as for any message. |
 | `POST /api/threads/:id/unarchive` | `{}` | `{ thread }` | Any member. Clears `archivedAt` for all members. The husk stays paused until the next message. |

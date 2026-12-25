@@ -1,6 +1,7 @@
 import {
   type AgentEvent,
   CancelWakeupToolInputSchema,
+  DeleteHuskToolResultSchema,
   ListThreadsToolInputSchema,
   ListWakeupsToolInputSchema,
   MAX_PENDING_WAKEUPS,
@@ -9,10 +10,12 @@ import {
   type Notify,
   ScheduleWakeupToolInputSchema,
   SetThreadVisibilityRequestSchema,
+  StartSubthreadToolInputSchema,
   SubscribeThreadsToolInputSchema,
   THREAD_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS,
   THREAD_SUBSCRIPTION_MAX_EXPIRY_DAYS,
   UnsubscribeThreadsToolInputSchema,
+  UpdateProjectToolInputSchema,
   WAKE_MAX_LINES,
   WAKE_TEXT_MAX_CHARS,
 } from "@holographic-donkey/protocol";
@@ -21,7 +24,7 @@ import type { McpScope } from "./auth/mcp-tokens.ts";
 import { SUBSCRIBE_FIELDS } from "./github-subscriptions.ts";
 import { HttpError } from "./http.ts";
 import * as peers from "./peers.ts";
-import { listProjects } from "./routes/projects.ts";
+import { listProjects, updateProject } from "./routes/projects.ts";
 import {
   archiveThread,
   cancelTurn,
@@ -139,6 +142,16 @@ const SEND_TO_PEER_INPUT = z.object({
   threadId: THREAD_ID.optional(),
 });
 
+/** The caller in an audit row: the MCP token, or the husk and its turn. */
+const callerDetails = (caller: McpCaller): Record<string, string> =>
+  caller.husk
+    ? {
+        huskId: caller.husk.huskId,
+        sourceThreadId: caller.husk.threadId,
+        sourceTurnId: caller.husk.turnId,
+      }
+    : { tokenId: caller.tokenId as string };
+
 /** One audit row for a send tool call that changed something (#513, Q2). Never the text. */
 const audited = (
   s: Services,
@@ -164,13 +177,7 @@ const audited = (
     action,
     actorUserId: caller.userId,
     details: {
-      ...(caller.husk
-        ? {
-            huskId: caller.husk.huskId,
-            sourceThreadId: caller.husk.threadId,
-            sourceTurnId: caller.husk.turnId,
-          }
-        : { tokenId: caller.tokenId }),
+      ...callerDetails(caller),
       threadId,
       ...(turnId && { turnId }),
       ...(subscriptionId && { subscriptionId }),
@@ -184,10 +191,9 @@ const START_INPUT = z.object({
   ...NOTIFY_FIELDS,
 });
 
-/** `start_thread` without the project: a subthread uses its husk's (#613). */
+/** The protocol's `start_subthread` input (#788), with `notify` (#771). */
 const START_SUBTHREAD_INPUT = z.object({
-  title: TITLE.optional(),
-  ...MESSAGE_FIELDS,
+  ...StartSubthreadToolInputSchema.shape,
   ...NOTIFY_FIELDS,
 });
 
@@ -242,6 +248,29 @@ export function mcpTools(s: Services): McpTool[] {
       handler: async (caller) => ({
         projects: await listProjects(s, caller.userId),
       }),
+    },
+    {
+      name: "update_project",
+      description:
+        "Change the husk size of a project that you created: huskSize { cpus, memoryMiB, diskGiB }. It changes the project as PATCH /api/projects/:id does, with its errors: a project that is not yours, or that does not exist, gets not-found, and a size under 1 CPU, 256 MiB memory, or 1 GiB disk, or a part that is not an integer, gets invalid-request. The server does not check the size against the hosts: a husk that no host has room for waits for room. New husks get the new size. Running husks keep their size until they are made again, such as after delete_husk. Without huskSize, nothing changes. Returns the project.",
+      input: UpdateProjectToolInputSchema,
+      scope: "send",
+      handler: async (caller, args) => {
+        const { projectId, ...input } = args as z.output<
+          typeof UpdateProjectToolInputSchema
+        >;
+        const project = await updateProject(s, caller.userId, projectId, input);
+        await s.audit.record({
+          action: "mcp.project-updated",
+          actorUserId: caller.userId,
+          details: {
+            ...callerDetails(caller),
+            projectId,
+            ...input.huskSize,
+          },
+        });
+        return { project };
+      },
     },
     {
       name: "list_threads",
@@ -460,16 +489,10 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "start_subthread",
-      description: `Start a subthread of your thread with its first message. The subthread runs in your husk, with your project, repo, terminal, portals, and services, and your thread is its parent. It makes no husk. The turns of the threads in one husk run one at a time. Only a turn of the creator of the husk's owner thread can call this. A subthread starts in /workspace/repo: tell it in the message what to do, such as to make its own worktree with git worktree add /workspace/worktrees/<its thread ID> -b <branch>. Returns the subthread and its queued turn. ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
+      description: `Start a subthread with its first message. It runs in the husk of its parent thread, with the parent's project, repo, terminal, portals, and services, and it gets the parent's members. It makes no husk. parentThreadId: the parent, a thread that you can send to (a member, or a public-read-write thread). An agent in a husk can omit it: the parent is then your thread. A call with an MCP token must give it. Only the creator of the thread that owns the husk can do this: another user gets forbidden. An archived parent gets thread-archived. If the husk is paused or stopped, the subthread's first turn wakes it, as a turn of the owner does. The turns of the threads in one husk run one at a time, or at the same time if the husk's runner can. A subthread starts in /workspace/repo: tell it in the message what to do, such as to make its own worktree with git worktree add /workspace/worktrees/<its thread ID> -b <branch>. Returns the subthread and its queued turn. ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
       input: START_SUBTHREAD_INPUT,
       scope: "send",
       handler: async (caller, args) => {
-        if (!caller.husk) {
-          throw new HttpError(
-            "forbidden",
-            "Only an agent in a husk can start a subthread, during a running turn. Use start_thread.",
-          );
-        }
         const input = args as z.infer<typeof START_SUBTHREAD_INPUT>;
         const notify = await s.wakes.notifyThread(
           caller,
@@ -667,14 +690,18 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "delete_husk",
-      description: `Delete the husk (VM) of a thread that you created, to free its disk. The thread stays, with its events, members, and GitHub subscriptions. The husk's work is saved first and the backup stays: the next message to the thread starts a new husk and restores the work. Only the thread's creator can do this: another member gets forbidden, and a user who is not a member gets not-found. A thread with a queued or running turn, also of a subthread in the same husk, gets turn-active: wait for the turn to end, or cancel it. A subthread gets husk-is-shared: delete the husk from the thread that owns it. husk-job-failed means the host did not do it. The result has deleted: false when the thread had no husk to delete, and then nothing changed. ${UNTRUSTED}`,
+      description: `Start the delete of the husk (VM) of a thread that you created, to free its disk. It returns at once with started: true, and the delete runs in the background: get_thread shows the husk state deleting while it runs, then deleted. If a host job fails, the husk stays, and the thread gets a notice of kind husk-delete-failed with the reason. The thread stays, with its events, members, and GitHub subscriptions. A running or paused husk is stopped first, which saves its work; the backup stays: the next message to the thread waits for the delete, then starts a new husk and restores the work. Only the thread's creator can do this: another member gets forbidden, and a user who is not a member gets not-found. A thread with a queued or running turn, also of a subthread in the same husk, gets turn-active: wait for the turn to end, or cancel it. A subthread gets husk-is-shared: delete the husk from the thread that owns it. husk-job-failed means the delete could not start, as when the husk's host is not connected. A call while a delete runs also gets started: true and starts nothing more. started: false means the thread had no husk to delete, and nothing changed. ${UNTRUSTED}`,
       input: z.object({ threadId: THREAD_ID }),
       scope: "send",
       handler: async (caller, args) => {
         const threadId = args.threadId as string;
-        const deleted = await deleteHusk(s, caller.userId, threadId);
-        if (deleted) await audited(s, "mcp.husk-deleted", caller, threadId);
-        return { deleted };
+        const outcome = await deleteHusk(s, caller.userId, threadId);
+        if (outcome === "started") {
+          await audited(s, "mcp.husk-deleted", caller, threadId);
+        }
+        return DeleteHuskToolResultSchema.parse({
+          started: outcome !== "no-husk",
+        });
       },
     },
     {

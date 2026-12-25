@@ -42,6 +42,7 @@ A failed restore blocks "Port the parser to Rust" (#132), so each new message fa
 Its first Start fresh gets 502 `backup-delete-failed`, as if the backup's host is offline.
 The next one works, clears the block, and posts a notice in the thread.
 Retry restore (#740) clears the block at once, keeps the saved work, and posts a notice.
+Delete husk answers at once and shows "Deleting husk…" for 8 seconds, then "Husk deleted" (#780).
 A new project, or a rebuild of `alice-kim/notes`, builds a template for 20 seconds.
 In that time, a message on a thread of the project waits for the template.
 To try a re-point (#208), open "Repository moved or renamed" on `alice-kim/notes` and enter `alice-kim/notebook`, the same GitHub repo under a new name.
@@ -78,6 +79,12 @@ The agent of "Codeword notes" started "Split the notes parser" and sent its firs
 Its fifth turn comes from "Bob's private plan", which Alice is not in, so Alice sees only "From another thread", and Bob sees the link and the title.
 That thread also started "Bob's plan follow-up", which Bob shared with Alice, so Alice sees "Started by another thread" there.
 The fake counts the depth of each thread from its parents, so both started threads show "Depth 1" (#600).
+Thread visibility (#718): Alice's "Tidy the README" is `public-read`, so Bob finds it under Public in the sidebar.
+Bob's "Bob's API notes" is `public-read` and "Bob's open whiteboard" is `public-read-write`, and Alice is in neither.
+Alice can only read the first: it has no composer, no terminal, and no portals.
+She can send to the second, and then she is a member.
+The creator changes the visibility in the Visibility panel of the thread page, with reauthentication.
+The Admin page sets the visibility of new threads, which starts at `private`.
 The agent of "Codeword notes" also started the subthread "Review the parser split", which shares its husk, so the subthread has the "Subthread" mark, its page says "Shares the husk of Codeword notes", and its portals are those of "Codeword notes" (#615).
 The turns of one husk run one at a time, so a message on the subthread while a turn of "Codeword notes" runs waits for the husk.
 A delete of "Codeword notes" gets 409 `thread-has-subthreads` until the subthread is deleted.

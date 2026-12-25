@@ -310,6 +310,9 @@ export function ProjectsPage({ me }: { me: User }) {
             />
             <ProjectSecrets projectId={project.id} />
             {project.ownerUserId === me.id && (
+              <EditHuskSize project={project} onChanged={projects.reload} />
+            )}
+            {project.ownerUserId === me.id && (
               <RepointProject project={project} onRepointed={projects.reload} />
             )}
           </li>
@@ -552,6 +555,87 @@ function ProjectSecrets({ projectId }: { projectId: string }) {
           }
         />
       )}
+    </details>
+  );
+}
+
+/**
+ * The owner's form to change the project's husk size (#790), with the
+ * limits of the New project form. It shows memory in GiB, in steps of
+ * 256 MiB, the server's smallest memory.
+ */
+function EditHuskSize({
+  project,
+  onChanged,
+}: {
+  project: Project;
+  onChanged: () => void;
+}) {
+  const [cpus, setCpus] = useState(String(project.huskSize.cpus));
+  const [memoryGiB, setMemoryGiB] = useState(
+    String(project.huskSize.memoryMiB / 1024),
+  );
+  const [diskGiB, setDiskGiB] = useState(String(project.huskSize.diskGiB));
+  const action = useAction();
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    action.run(async () => {
+      await api.patch(`/api/projects/${encodeURIComponent(project.id)}`, {
+        huskSize: {
+          cpus: Number(cpus),
+          memoryMiB: Math.round(Number(memoryGiB) * 1024),
+          diskGiB: Number(diskGiB),
+        },
+      } satisfies UpdateProjectRequest);
+      onChanged();
+    });
+  };
+  return (
+    <details className="secrets husk-size">
+      <summary>Edit husk size</summary>
+      <form className="stack" onSubmit={submit}>
+        <p className="muted small">
+          New husks get the new size. Running husks keep their size until they
+          are made again.
+        </p>
+        <div className="grid">
+          <Field label="CPUs">
+            <input
+              type="number"
+              required
+              min={1}
+              max={64}
+              value={cpus}
+              onChange={(event) => setCpus(event.target.value)}
+            />
+          </Field>
+          <Field label="Memory (GiB)">
+            <input
+              type="number"
+              required
+              min={0.25}
+              step={0.25}
+              value={memoryGiB}
+              onChange={(event) => setMemoryGiB(event.target.value)}
+            />
+          </Field>
+          <Field label="Disk (GiB)">
+            <input
+              type="number"
+              required
+              min={1}
+              value={diskGiB}
+              onChange={(event) => setDiskGiB(event.target.value)}
+            />
+          </Field>
+        </div>
+        <ErrorText error={action.error} />
+        <div>
+          <button type="submit" disabled={action.busy}>
+            Save husk size
+          </button>
+        </div>
+      </form>
     </details>
   );
 }

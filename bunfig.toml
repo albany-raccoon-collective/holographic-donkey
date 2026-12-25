@@ -1,0 +1,4 @@
+# Preloads the 20 s default test timeout (#802). `bun test` reads only the
+# bunfig.toml of its working directory, so apps/server has its own copy.
+[test]
+preload = ["./test-setup.ts"]

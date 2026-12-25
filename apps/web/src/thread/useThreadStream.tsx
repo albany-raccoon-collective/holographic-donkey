@@ -37,7 +37,7 @@ const NEVER_OPENED =
 
 const closeReasons: Record<number, string> = {
   4401: "Your session ended. Log in again.",
-  4403: "You are no longer a member of this thread.",
+  4403: "You are no longer a member of this thread, or it is no longer public.",
   4404: "This thread was deleted.",
 };
 

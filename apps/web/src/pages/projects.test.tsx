@@ -516,6 +516,82 @@ describe("project template", () => {
     });
   });
 
+  describe("edit husk size (#790)", () => {
+    const sizeForm = (page: Element) =>
+      page.querySelector(".husk-size form") as HTMLFormElement;
+    const inputs = (page: Element) =>
+      [
+        ...sizeForm(page).querySelectorAll('input[type="number"]'),
+      ] as HTMLInputElement[];
+
+    test("the owner sends PATCH with the new size, and the page shows it", async () => {
+      const page = await openProjects(me.id);
+      expect(page.textContent).toContain("Edit husk size");
+      expect(page.textContent).toContain(
+        "New husks get the new size. Running husks keep their size until they are made again.",
+      );
+      const [cpus, memory, disk] = inputs(page) as [
+        HTMLInputElement,
+        HTMLInputElement,
+        HTMLInputElement,
+      ];
+      expect([cpus.value, memory.value, disk.value]).toEqual(["2", "4", "20"]);
+      // The limits of the New project form, with memory in GiB.
+      expect([cpus.min, cpus.max, memory.min, memory.step, disk.min]).toEqual([
+        "1",
+        "64",
+        "0.25",
+        "0.25",
+        "1",
+      ]);
+
+      // A refused change shows the server's error.
+      net.answer("PATCH /api/projects/proj-1", {
+        status: 400,
+        body: { error: { code: "invalid-request", message: "Too small." } },
+      });
+      await step(() => typeInto(cpus, "8"));
+      await step(() => typeInto(memory, "16.5"));
+      await step(() => typeInto(disk, "40"));
+      await step(() => button(page, "Save husk size").click());
+      await settle();
+      expect(page.querySelector('[role="alert"]')?.textContent).toBe(
+        "Too small.",
+      );
+
+      const big = {
+        ...project(me.id),
+        huskSize: { cpus: 8, memoryMiB: 16896, diskGiB: 40 },
+      };
+      net.answer("PATCH /api/projects/proj-1", {
+        status: 200,
+        body: { project: big },
+      });
+      net.answer("GET /api/projects", {
+        status: 200,
+        body: { projects: [big] },
+      });
+      await step(() => button(page, "Save husk size").click());
+      await settle();
+      expect(net.sent("PATCH /api/projects/proj-1").map((r) => r.body)).toEqual(
+        [
+          { huskSize: { cpus: 8, memoryMiB: 16896, diskGiB: 40 } },
+          { huskSize: { cpus: 8, memoryMiB: 16896, diskGiB: 40 } },
+        ],
+      );
+      expect(page.querySelector('[role="alert"]')).toBeNull();
+      expect(page.textContent).toContain(
+        "8 CPUs, 16.5 GiB memory, 40 GiB disk",
+      );
+    });
+
+    test("a user who is not the owner has no control", async () => {
+      const page = await openProjects("user-bob");
+      expect(page.textContent).not.toContain("Edit husk size");
+      expect(() => button(page, "Save husk size")).toThrow();
+    });
+  });
+
   test("has no re-point control for a user who is not the owner", async () => {
     const page = await openProjects("user-bob");
     expect(page.textContent).not.toContain("Repository moved or renamed");

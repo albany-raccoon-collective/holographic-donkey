@@ -7,6 +7,7 @@ import {
   type ProjectListResponse,
   type ProjectResponse,
   type ProjectView,
+  type UpdateProjectRequest,
   UpdateProjectRequestSchema,
 } from "@holographic-donkey/protocol";
 import { one, type Row } from "../db.ts";
@@ -162,6 +163,85 @@ async function reachable(s: Services, userId: string, repo: string) {
   return found;
 }
 
+/**
+ * Changes a project (#790): `PATCH /api/projects/:id` and the MCP tool
+ * `update_project`. Only the owner can change it; another user gets 404,
+ * as for a missing project. A field that is not in `input` does not change.
+ * A new husk takes the new size, also from a ready setup template, because
+ * the spawn sends the size and the host sets it on the copy. A husk that
+ * exists keeps its size.
+ */
+export async function updateProject(
+  s: Services,
+  userId: string,
+  id: string,
+  input: UpdateProjectRequest,
+): Promise<ProjectView> {
+  const row = await ownedProject(s, userId, id);
+  // A re-point (#208): the same GitHub repo under a new name, or in a
+  // new installation. A project from before repo IDs saves its ID here.
+  const oldRepo = row.repo as string;
+  const moved = input.repo ? await reachable(s, userId, input.repo) : undefined;
+  if (
+    moved &&
+    row.github_repo_id !== null &&
+    Number(row.github_repo_id) !== moved.id
+  ) {
+    throw new HttpError(
+      "repo-mismatch",
+      `${moved.repo} is another GitHub repo than ${oldRepo}. A project can only follow its own repo to a new name.`,
+    );
+  }
+  const repo = moved?.repo ?? oldRepo;
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  // Husks cloned from an earlier name still ask for tokens with it.
+  const previous = (row.previous_repos as string[]).filter(
+    (name) => !same(name, repo),
+  );
+  if (!same(oldRepo, repo)) previous.push(oldRepo);
+  const nested = input.nestedIncus ?? (row.nested_incus as boolean);
+  const nestedChanged = nested !== row.nested_incus;
+  // Turning nested Incus on without a size raises each part of the
+  // size to at least NESTED_SIZE. Turning it off keeps the size.
+  const old = row.husk_size as typeof DEFAULT_SIZE;
+  const size =
+    input.huskSize ??
+    (nestedChanged && nested
+      ? {
+          cpus: Math.max(old.cpus, NESTED_SIZE.cpus),
+          memoryMiB: Math.max(old.memoryMiB, NESTED_SIZE.memoryMiB),
+          diskGiB: Math.max(old.diskGiB, NESTED_SIZE.diskGiB),
+        }
+      : old);
+  const updated = await one(
+    s.db,
+    `UPDATE projects SET base_branch = $2, husk_size = $3::text::jsonb, github_identity = $4,
+         repo = $5, installation_id = $6, github_repo_id = $7, previous_repos = $8::text::jsonb,
+         nested_incus = $9
+       WHERE id = $1 RETURNING *`,
+    [
+      row.id,
+      input.baseBranch ?? row.base_branch,
+      JSON.stringify(size),
+      input.githubIdentity ?? row.github_identity,
+      repo,
+      moved?.installationId ?? row.installation_id,
+      moved?.id ?? row.github_repo_id,
+      JSON.stringify(previous),
+      nested,
+    ],
+  );
+  if (
+    nestedChanged ||
+    (moved &&
+      (moved.repo !== oldRepo ||
+        moved.installationId !== Number(row.installation_id)))
+  ) {
+    await s.templates.rebuild(row.id as string);
+  }
+  return projectView(s, updated as Row);
+}
+
 export function projectRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
   return [
@@ -239,81 +319,15 @@ export function projectRoutes(s: Services): Route[] {
       method: "PATCH",
       pattern: "/api/projects/:id",
       access: ["active"],
-      handler: async (ctx) => {
-        const input = await body(ctx, UpdateProjectRequestSchema);
-        const row = await ownedProject(
-          s,
-          user(ctx).id,
-          ctx.params.id as string,
-        );
-        // A re-point (#208): the same GitHub repo under a new name, or in a
-        // new installation. A project from before repo IDs saves its ID here.
-        const oldRepo = row.repo as string;
-        const moved = input.repo
-          ? await reachable(s, user(ctx).id, input.repo)
-          : undefined;
-        if (
-          moved &&
-          row.github_repo_id !== null &&
-          Number(row.github_repo_id) !== moved.id
-        ) {
-          throw new HttpError(
-            "repo-mismatch",
-            `${moved.repo} is another GitHub repo than ${oldRepo}. A project can only follow its own repo to a new name.`,
-          );
-        }
-        const repo = moved?.repo ?? oldRepo;
-        const same = (a: string, b: string) =>
-          a.toLowerCase() === b.toLowerCase();
-        // Husks cloned from an earlier name still ask for tokens with it.
-        const previous = (row.previous_repos as string[]).filter(
-          (name) => !same(name, repo),
-        );
-        if (!same(oldRepo, repo)) previous.push(oldRepo);
-        const nested = input.nestedIncus ?? (row.nested_incus as boolean);
-        const nestedChanged = nested !== row.nested_incus;
-        // Turning nested Incus on without a size raises each part of the
-        // size to at least NESTED_SIZE. Turning it off keeps the size.
-        const old = row.husk_size as typeof DEFAULT_SIZE;
-        const size =
-          input.huskSize ??
-          (nestedChanged && nested
-            ? {
-                cpus: Math.max(old.cpus, NESTED_SIZE.cpus),
-                memoryMiB: Math.max(old.memoryMiB, NESTED_SIZE.memoryMiB),
-                diskGiB: Math.max(old.diskGiB, NESTED_SIZE.diskGiB),
-              }
-            : old);
-        const updated = await one(
-          s.db,
-          `UPDATE projects SET base_branch = $2, husk_size = $3::text::jsonb, github_identity = $4,
-             repo = $5, installation_id = $6, github_repo_id = $7, previous_repos = $8::text::jsonb,
-             nested_incus = $9
-           WHERE id = $1 RETURNING *`,
-          [
-            row.id,
-            input.baseBranch ?? row.base_branch,
-            JSON.stringify(size),
-            input.githubIdentity ?? row.github_identity,
-            repo,
-            moved?.installationId ?? row.installation_id,
-            moved?.id ?? row.github_repo_id,
-            JSON.stringify(previous),
-            nested,
-          ],
-        );
-        if (
-          nestedChanged ||
-          (moved &&
-            (moved.repo !== oldRepo ||
-              moved.installationId !== Number(row.installation_id)))
-        ) {
-          await s.templates.rebuild(row.id as string);
-        }
-        return json({
-          project: await projectView(s, updated as Row),
-        } satisfies ProjectResponse);
-      },
+      handler: async (ctx) =>
+        json({
+          project: await updateProject(
+            s,
+            user(ctx).id,
+            ctx.params.id as string,
+            await body(ctx, UpdateProjectRequestSchema),
+          ),
+        } satisfies ProjectResponse),
     },
     {
       method: "POST",

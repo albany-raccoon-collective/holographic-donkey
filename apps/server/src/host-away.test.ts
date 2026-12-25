@@ -7,7 +7,11 @@ import {
   startServer,
   until,
 } from "./test/harness.ts";
-import { HOST_AWAY_DEADLINE_MS, HOST_AWAY_REASON } from "./turns.ts";
+import {
+  HOST_AWAY_DEADLINE_MS,
+  HOST_AWAY_REASON,
+  HOST_NOT_CONNECTED_ERROR,
+} from "./turns.ts";
 
 // The host-away deadline (#763). A host that is away for less than the
 // deadline keeps its turns. After the deadline, the turns of its husks fail
@@ -164,6 +168,8 @@ test("a turn after a cancel while the host is away stays queued, and starts when
   const queued = await send(alice, threadId, "Next");
   await h.app.services.turns.idle();
   await away(host);
+  // As if the turn waited for room before: the away branch clears it.
+  await h.db.query("UPDATE turns SET waiting = 'room' WHERE id = $1", [queued]);
   const cancel = await alice.client.req(
     "POST",
     `/api/threads/${threadId}/turns/${turnId}/cancel`,
@@ -199,6 +205,10 @@ test("a turn after a cancel while the host is away never runs, and fails at the 
   );
   await h.app.services.turns.idle();
   expect((await turn(queued))?.status).toBe("queued");
+  // A portal start gives one text before the deadline, the turn reason after.
+  expect(await h.app.services.turns.startHusk(threadId, alice.id)).toEqual({
+    error: HOST_NOT_CONNECTED_ERROR,
+  });
 
   h.advance(HOST_AWAY_DEADLINE_MS);
   expect(await sweep()).toEqual(["host-1"]);
@@ -206,6 +216,9 @@ test("a turn after a cancel while the host is away never runs, and fails at the 
     status: "failed",
     reason: HOST_AWAY_REASON,
     started_at: null,
+  });
+  expect(await h.app.services.turns.startHusk(threadId, alice.id)).toEqual({
+    error: HOST_AWAY_REASON,
   });
 
   // After the deadline, a new turn on the running husk fails at once.
@@ -223,41 +236,49 @@ test("a turn after a cancel while the host is away never runs, and fails at the 
   expect(running).toEqual([]);
 });
 
-test("a turn on a stopped husk whose host is past the deadline fails at once, with no wake", async () => {
-  const { alice, threadId, host, turnId, huskId, runner } = await runningTurn();
-  runner.finishTurns();
-  await until(async () => (await turn(turnId))?.status === "completed");
-  await h.db.query("UPDATE husks SET state = 'stopped' WHERE id = $1", [
-    huskId,
-  ]);
-  await away(host);
+test.each(["stopped", "paused"])(
+  "a turn on a %s husk whose host is past the deadline fails at once, with no wake",
+  async (state) => {
+    const { alice, threadId, host, turnId, huskId, runner } =
+      await runningTurn();
+    runner.finishTurns();
+    await until(async () => (await turn(turnId))?.status === "completed");
+    await h.db.query("UPDATE husks SET state = $2 WHERE id = $1", [
+      huskId,
+      state,
+    ]);
+    await away(host);
 
-  // Before the deadline, the turn waits for the host and no wake goes out.
-  const early = await send(alice, threadId, "Early");
-  await h.app.services.turns.idle();
-  expect(await turn(early)).toMatchObject({ status: "queued", waiting: null });
-  expect(wakeJobs()).toEqual([]);
-
-  // Past the deadline, before the timer's sweep: a new message fails at
-  // once, and the waiting turn before it too.
-  h.advance(HOST_AWAY_DEADLINE_MS);
-  const late = await send(alice, threadId, "Late");
-  await h.app.services.turns.idle();
-  for (const id of [early, late]) {
-    expect(await turn(id)).toMatchObject({
-      status: "failed",
-      reason: HOST_AWAY_REASON,
+    // Before the deadline, the turn waits for the host and no wake goes out.
+    const early = await send(alice, threadId, "Early");
+    await h.app.services.turns.idle();
+    expect(await turn(early)).toMatchObject({
+      status: "queued",
+      waiting: null,
     });
-  }
-  expect(await sweep()).toEqual(["host-1"]);
-  expect(wakeJobs()).toEqual([]);
-  // The host comes back with no wake job to send again.
-  await host.connect();
-  await h.app.services.turns.idle();
-  expect(
-    [...host.agent.runs.keys()].filter((id) => id.startsWith("wake:")),
-  ).toEqual([]);
-});
+    expect(wakeJobs()).toEqual([]);
+
+    // Past the deadline, before the timer's sweep: a new message fails at
+    // once, and the waiting turn before it too.
+    h.advance(HOST_AWAY_DEADLINE_MS);
+    const late = await send(alice, threadId, "Late");
+    await h.app.services.turns.idle();
+    for (const id of [early, late]) {
+      expect(await turn(id)).toMatchObject({
+        status: "failed",
+        reason: HOST_AWAY_REASON,
+      });
+    }
+    expect(await sweep()).toEqual(["host-1"]);
+    expect(wakeJobs()).toEqual([]);
+    // The host comes back with no wake job to send again.
+    await host.connect();
+    await h.app.services.turns.idle();
+    expect(
+      [...host.agent.runs.keys()].filter((id) => id.startsWith("wake:")),
+    ).toEqual([]);
+  },
+);
 
 test("after a server restart, a host that does not register again within the deadline has its turns failed", async () => {
   const { host, turnId } = await runningTurn();
@@ -268,10 +289,94 @@ test("after a server restart, a host that does not register again within the dea
   h.advance(HOST_AWAY_DEADLINE_MS - 1);
   expect(await sweep()).toEqual([]);
   expect((await turn(turnId))?.status).toBe("running");
+  // A second start keeps the time the host went away.
+  await h.app.services.turns.startAwayDeadlines();
   h.advance(1);
   expect(await sweep()).toEqual(["host-1"]);
   expect(await turn(turnId)).toMatchObject({
     status: "failed",
     reason: HOST_AWAY_REASON,
   });
+});
+
+test("the deadline timer fails the running and queued turns by itself", async () => {
+  await h.close();
+  h = await startServer({ hostAwayTimerMs: 20 });
+  const { alice, threadId, host, turnId } = await runningTurn();
+  const queued = await send(alice, threadId, "Next");
+  await h.app.services.turns.idle();
+  await away(host);
+  // The timer runs every 20 ms and does nothing before the deadline.
+  expect((await turn(turnId))?.status).toBe("running");
+  h.advance(HOST_AWAY_DEADLINE_MS);
+  for (const id of [turnId, queued]) {
+    await until(async () => (await turn(id))?.status === "failed");
+    expect((await turn(id))?.reason).toBe(HOST_AWAY_REASON);
+  }
+});
+
+test("a reconnect while the deadline fails the turns stops the fails", async () => {
+  const { alice, threadId, host, turnId, runner } = await runningTurn();
+  const queued = await send(alice, threadId, "Next");
+  await h.app.services.turns.idle();
+  await away(host);
+  // The host registers again just after the running turn fails, before the
+  // loop reaches the queued turn.
+  const turns = h.app.services.turns;
+  const changed = turns.onThreadChanged;
+  let registered = false;
+  turns.onThreadChanged = (id) => {
+    changed?.(id);
+    if (!registered) {
+      registered = true;
+      void turns.hostRegistered("host-1");
+    }
+  };
+  h.advance(HOST_AWAY_DEADLINE_MS);
+  expect(await sweep()).toEqual(["host-1"]);
+  expect(await turn(turnId)).toMatchObject({
+    status: "failed",
+    reason: HOST_AWAY_REASON,
+  });
+  expect((await turn(queued))?.status).toBe("queued");
+  turns.onThreadChanged = changed;
+
+  await host.connect();
+  await until(async () => (await turn(queued))?.started_at != null);
+  runner.finishTurns();
+  await until(async () => (await turn(queued))?.status === "completed");
+});
+
+test("a queued turn that starts while the deadline fails the turns is not failed", async () => {
+  const { alice, threadId, host, turnId } = await runningTurn();
+  const queued = await send(alice, threadId, "Next");
+  await h.app.services.turns.idle();
+  await away(host);
+  // The queued turn leaves `queued` after the list is read, as a start does:
+  // the next transaction waits for the change.
+  const turns = h.app.services.turns;
+  const changed = turns.onThreadChanged;
+  const transaction = h.db.transaction;
+  let moved: Promise<unknown> | undefined;
+  turns.onThreadChanged = (id) => {
+    changed?.(id);
+    moved ??= transaction.call(h.db, (tx) =>
+      tx.query("UPDATE turns SET status = 'running' WHERE id = $1", [queued]),
+    );
+  };
+  h.db.transaction = (async (fn: Parameters<typeof transaction>[0]) => {
+    await moved;
+    return transaction.call(h.db, fn);
+  }) as typeof transaction;
+  h.advance(HOST_AWAY_DEADLINE_MS);
+  try {
+    expect(await turns.sweepAwayHosts()).toEqual(["host-1"]);
+  } finally {
+    turns.onThreadChanged = changed;
+    h.db.transaction = transaction;
+  }
+  expect(moved).toBeDefined();
+  expect((await turn(turnId))?.status).toBe("failed");
+  expect((await turn(queued))?.status).toBe("running");
+  expect((await endedEvents(queued)).length).toBe(0);
 });

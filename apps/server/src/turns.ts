@@ -228,6 +228,12 @@ export interface TurnsDeps {
   runnerAcceptsTimeoutMs?: number;
   /** How long the server waits for each worktree `exec` job. Default `WORKTREE_EXEC_WAIT_MS` (#654). */
   worktreeExecWaitMs?: number;
+  /**
+   * The delay of each host-away deadline timer (#763). Default: the time
+   * left before `HOST_AWAY_DEADLINE_MS` ends. Tests set it short and move
+   * the clock; the deadline itself does not change.
+   */
+  hostAwayTimerMs?: number;
   now: () => Date;
 }
 
@@ -1567,7 +1573,7 @@ export class Turns {
     if (this.deps.hub.isConnected(hostId) || this.away.has(hostId)) return;
     const entry = { since: this.deps.now().getTime(), expired: false };
     this.away.set(hostId, entry);
-    this.scheduleAway(hostId, HOST_AWAY_DEADLINE_MS);
+    this.scheduleAway(hostId, this.awayTimerMs(entry));
   }
 
   /**
@@ -1594,10 +1600,7 @@ export class Turns {
         this.hostBack(hostId);
         continue;
       }
-      if (entry.expired) continue;
-      const left =
-        entry.since + HOST_AWAY_DEADLINE_MS - this.deps.now().getTime();
-      if (left > 0) continue;
+      if (entry.expired || this.awayLeftMs(entry) > 0) continue;
       entry.expired = true;
       clearTimeout(entry.timer);
       entry.timer = undefined;
@@ -1605,9 +1608,19 @@ export class Turns {
       this.deps.log.warn("host away past the deadline; its turns fail", {
         hostId,
       });
-      await this.failHostTurns(hostId);
+      await this.failHostTurns(hostId, entry);
     }
     return expired;
+  }
+
+  /** The time left before the deadline of an away host ends, in ms (#763). */
+  private awayLeftMs(entry: { since: number }): number {
+    return entry.since + HOST_AWAY_DEADLINE_MS - this.deps.now().getTime();
+  }
+
+  /** The delay of the next deadline timer: `hostAwayTimerMs`, or the time left. */
+  private awayTimerMs(entry: { since: number }): number {
+    return this.deps.hostAwayTimerMs ?? Math.max(this.awayLeftMs(entry), 1000);
   }
 
   /** The host registered again: forget its deadline (#763). */
@@ -1623,9 +1636,7 @@ export class Turns {
     if (this.deps.hub.isConnected(hostId)) return false;
     const entry = this.away.get(hostId);
     return (
-      entry !== undefined &&
-      (entry.expired ||
-        this.deps.now().getTime() - entry.since >= HOST_AWAY_DEADLINE_MS)
+      entry !== undefined && (entry.expired || this.awayLeftMs(entry) <= 0)
     );
   }
 
@@ -1641,9 +1652,7 @@ export class Turns {
           // The clock can be behind the timer, such as after a clock change.
           const current = this.away.get(hostId);
           if (current === entry && !entry.expired && !entry.timer) {
-            const left =
-              entry.since + HOST_AWAY_DEADLINE_MS - this.deps.now().getTime();
-            this.scheduleAway(hostId, Math.max(left, 1000));
+            this.scheduleAway(hostId, this.awayTimerMs(entry));
           }
         })
         .catch((error) =>
@@ -1657,9 +1666,14 @@ export class Turns {
    * Fails the running turns in the husks of the host, and the queued turns
    * of the threads whose current husk is on the host, with
    * `HOST_AWAY_REASON` (#763). The first `turn.ended` of a turn wins, so a
-   * late one from the runner changes nothing.
+   * late one from the runner changes nothing. A queued turn fails only while
+   * it is queued, so a turn that a reconnect started is not failed. The loop
+   * stops when the host registers again, as `entry` is then not its record.
    */
-  private async failHostTurns(hostId: string): Promise<void> {
+  private async failHostTurns(
+    hostId: string,
+    entry: { since: number },
+  ): Promise<void> {
     const running = await this.deps.db.query<{ id: string; thread_id: string }>(
       `SELECT t.id, t.thread_id FROM turns t JOIN husks h ON h.id = t.husk_id
        WHERE h.host_id = $1 AND t.status = 'running'
@@ -1673,15 +1687,25 @@ export class Turns {
        ORDER BY q.queued_at, q.id`,
       [hostId],
     );
+    // A queued turn sent after the end of a running turn waits behind it, so
+    // kick the threads of the running turns. failQueued kicks its own thread.
     const threads = new Set<string>();
-    for (const turn of [...running, ...queued]) {
-      threads.add(turn.thread_id);
-      await this.end(turn.thread_id, turn.id, {
-        status: "failed",
-        reason: HOST_AWAY_REASON,
-      });
+    try {
+      for (const turn of running) {
+        if (this.away.get(hostId) !== entry) return;
+        threads.add(turn.thread_id);
+        await this.end(turn.thread_id, turn.id, {
+          status: "failed",
+          reason: HOST_AWAY_REASON,
+        });
+      }
+      for (const turn of queued) {
+        if (this.away.get(hostId) !== entry) return;
+        await this.failQueued(turn.thread_id, turn.id, HOST_AWAY_REASON);
+      }
+    } finally {
+      for (const threadId of threads) this.kick(threadId);
     }
-    for (const threadId of threads) this.kick(threadId);
   }
 
   /** Answers `token.request` from a husk's helpers. */

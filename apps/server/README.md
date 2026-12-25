@@ -353,6 +353,8 @@ The timer is per host and in memory, and a new `register` of the host cancels it
 A server start starts the timer for each host that has husks and is not connected.
 When the deadline ends, the running turns in the host's husks and the queued turns of the threads whose husk is on the host fail with "The husk's host went offline. Send the message again when the host is back."
 The first `turn.ended` of a turn wins, so a late `turn.ended` from the runner changes nothing.
+A queued turn fails only while it is still queued, and the fails stop if the host registers again during them.
+Tests set `hostAwayTimerMs` to run the timer often, and move the clock; the deadline does not change.
 No turn becomes `running`, and no `wake` goes out, for a `running`, `paused`, or `stopped` husk whose host is not connected.
 Before the deadline, the turn stays `queued` with no `waiting`, and the next `register` starts it.
 After the deadline, the turn fails at once with the same reason.

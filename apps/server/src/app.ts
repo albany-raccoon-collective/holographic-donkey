@@ -92,6 +92,8 @@ export interface AppDeps {
   runnerAcceptsTimeoutMs?: number;
   /** How long the server waits for each worktree `exec` job (#654). */
   worktreeExecWaitMs?: number;
+  /** The delay of each host-away deadline timer (#763). */
+  hostAwayTimerMs?: number;
   /** The MCP tools. Default: `mcpTools`. Tests add tools here. */
   mcpTools?: (s: Services) => McpTool[];
   /** Test hooks of the thread stream, terminal, and portal sockets. */
@@ -237,6 +239,7 @@ export function createApp(deps: AppDeps): App {
     turnStartTimeoutMs: deps.turnStartTimeoutMs,
     runnerAcceptsTimeoutMs: deps.runnerAcceptsTimeoutMs,
     worktreeExecWaitMs: deps.worktreeExecWaitMs,
+    hostAwayTimerMs: deps.hostAwayTimerMs,
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);

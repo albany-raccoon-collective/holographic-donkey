@@ -308,6 +308,7 @@ export async function startServer(
     turnStartTimeoutMs?: number;
     runnerAcceptsTimeoutMs?: number;
     worktreeExecWaitMs?: number;
+    hostAwayTimerMs?: number;
     webDistDir?: string;
     autoUpdateStatusFile?: string;
     releaseFile?: string;
@@ -373,6 +374,7 @@ export async function startServer(
     turnStartTimeoutMs: options.turnStartTimeoutMs,
     runnerAcceptsTimeoutMs: options.runnerAcceptsTimeoutMs,
     worktreeExecWaitMs: options.worktreeExecWaitMs,
+    hostAwayTimerMs: options.hostAwayTimerMs,
     mcpTools: options.mcpTools,
     anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
   });

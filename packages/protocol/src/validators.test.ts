@@ -95,6 +95,7 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       hostId: "chocolate",
       hostAgentVersion: "0.1.0",
       protocolVersion: 1,
+      instanceKind: "vm",
       husks: [{ huskId: "husk-1", state: "paused" }],
     },
     {
@@ -102,6 +103,7 @@ const cases: [string, z.ZodType, unknown, unknown][] = [
       hostId: "chocolate",
       hostAgentVersion: "0.1.0",
       protocolVersion: "1",
+      instanceKind: "vm",
       husks: [],
     },
   ],
@@ -1345,6 +1347,33 @@ test("a stream open of every kind refuses a path as a husk ID", () => {
   }
 });
 
+test("register takes each instance kind, and refuses no kind or another kind", () => {
+  const register = {
+    type: "register",
+    hostId: "chocolate",
+    hostAgentVersion: "0.1.0",
+    protocolVersion: 1,
+    husks: [],
+  };
+  for (const instanceKind of ["vm", "container"]) {
+    expect(
+      RegisterSchema.safeParse({ ...register, instanceKind }).success,
+    ).toBe(true);
+    expect(() =>
+      decodeHostMessage(JSON.stringify({ ...register, instanceKind })),
+    ).not.toThrow();
+  }
+  expect(RegisterSchema.safeParse(register).success).toBe(false);
+  for (const instanceKind of ["lxc", "VM", "", null, 1]) {
+    expect(
+      RegisterSchema.safeParse({ ...register, instanceKind }).success,
+    ).toBe(false);
+  }
+  expect(() => decodeHostMessage(JSON.stringify(register))).toThrow(
+    ProtocolError,
+  );
+});
+
 test("husk reports refuse a path as a husk ID, but token and env requests take a build job ID", () => {
   expect(
     HuskStateReportSchema.safeParse({
@@ -1360,6 +1389,7 @@ test("husk reports refuse a path as a husk ID, but token and env requests take a
       hostId: "chocolate",
       hostAgentVersion: "0.0.0",
       protocolVersion: 4,
+      instanceKind: "vm",
       husks: [{ huskId: "../jobs.json", state: "stopped" }],
     }).success,
   ).toBe(false);

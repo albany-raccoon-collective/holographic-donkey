@@ -341,6 +341,8 @@ export class HostAgent {
       hostId: this.options.hostId,
       hostAgentVersion: this.options.hostAgentVersion,
       protocolVersion: PROTOCOL_VERSION,
+      // Containers come with #56 part 2. Until then every host runs VMs.
+      instanceKind: "vm",
       husks: [...this.husks].map(([huskId, state]) => ({ huskId, state })),
     });
     return reply;

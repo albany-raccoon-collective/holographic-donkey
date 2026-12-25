@@ -92,6 +92,8 @@ export interface AppDeps {
   runnerAcceptsTimeoutMs?: number;
   /** How long the server waits for each worktree `exec` job (#654). */
   worktreeExecWaitMs?: number;
+  /** The delay of each host-away deadline timer (#763). */
+  hostAwayTimerMs?: number;
   /** The MCP tools. Default: `mcpTools`. Tests add tools here. */
   mcpTools?: (s: Services) => McpTool[];
   /** Test hooks of the thread stream, terminal, and portal sockets. */
@@ -237,6 +239,7 @@ export function createApp(deps: AppDeps): App {
     turnStartTimeoutMs: deps.turnStartTimeoutMs,
     runnerAcceptsTimeoutMs: deps.runnerAcceptsTimeoutMs,
     worktreeExecWaitMs: deps.worktreeExecWaitMs,
+    hostAwayTimerMs: deps.hostAwayTimerMs,
     now,
   });
   templates.kick = (threadId) => turns.kick(threadId);
@@ -312,8 +315,12 @@ export function createApp(deps: AppDeps): App {
       await turns.hostRegistered(hostId);
     },
     capacity: (hostId) => turns.capacityReported(hostId),
-    disconnected: () => {},
+    disconnected: (hostId) => turns.hostDisconnected(hostId),
   };
+  // A restart counts as a disconnect of each host with husks (#763).
+  void turns
+    .startAwayDeadlines()
+    .catch((error) => log.error("host away deadlines not started", { error }));
   turns.onThreadChanged = (threadId) => {
     void threadView(db, threadId, config.lifecycle, null)
       .then((thread) => {

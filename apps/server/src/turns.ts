@@ -1,4 +1,5 @@
 import {
+  AGENT_EVENTS_DETACH_TIMEOUT_MS,
   type AgentEvent,
   type AgentRunnerInput,
   AgentRunnerInputSchema,
@@ -101,6 +102,20 @@ export const OLD_RUNNER_EFFORT_NOTICE =
 export const HOST_TIMEOUT_REASON =
   "The husk's host did not answer in time. Try again.";
 
+/**
+ * How long a host may be away before the server fails the turns of its
+ * husks (#763): the runner's detach limit plus 1 minute, so the server never
+ * fails a turn that the runner could still finish.
+ */
+export const HOST_AWAY_DEADLINE_MS = AGENT_EVENTS_DETACH_TIMEOUT_MS + 60_000;
+
+/** The `failed` reason for a turn whose host was away past the deadline (#763). */
+export const HOST_AWAY_REASON =
+  "The husk's host went offline. Send the message again when the host is back.";
+
+/** The error of a husk start with no turn while the husk's host is not connected. */
+export const HOST_NOT_CONNECTED_ERROR = "The husk's host is not connected.";
+
 /** The `failed` reason for a turn whose runner sent no `turn.started` in time. */
 export const RUNNER_NO_START_REASON =
   "The husk's agent runner did not start the turn. It may be too old. Use Start fresh.";
@@ -175,10 +190,15 @@ export const REFUSED_EVENT_LIMIT = 3;
 /** Why a queued turn has not started. */
 export type { TurnWaiting };
 
-/** What `ensureHusk` did: the husk runs, it waits, or it failed. */
+/**
+ * What `ensureHusk` did: the husk runs, it waits, or it failed. `away` is a
+ * husk whose host is not connected and not yet past the deadline: the turn
+ * stays queued with no `waiting`, and the next `register` kicks it (#763).
+ */
 type HuskOutcome =
   | { id: string; hostId: string }
   | { waiting: "room" | "template" }
+  | { away: true }
   | { failed: string };
 
 /** What `startHusk` did. */
@@ -220,6 +240,12 @@ export interface TurnsDeps {
   runnerAcceptsTimeoutMs?: number;
   /** How long the server waits for each worktree `exec` job. Default `WORKTREE_EXEC_WAIT_MS` (#654). */
   worktreeExecWaitMs?: number;
+  /**
+   * The delay of each host-away deadline timer (#763). Default: the time
+   * left before `HOST_AWAY_DEADLINE_MS` ends. Tests set it short and move
+   * the clock; the deadline itself does not change.
+   */
+  hostAwayTimerMs?: number;
   now: () => Date;
 }
 
@@ -588,6 +614,19 @@ export class Turns {
   private readonly startTimers = new Map<
     string,
     ReturnType<typeof setTimeout>
+  >();
+  /**
+   * Each host that is not connected, from its disconnect or the server's
+   * start, until it registers again (#763). In memory only. `expired` is set
+   * when the deadline ended and the host's turns failed.
+   */
+  private readonly away = new Map<
+    string,
+    {
+      since: number;
+      timer?: ReturnType<typeof setTimeout>;
+      expired: boolean;
+    }
   >();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
@@ -1530,11 +1569,155 @@ export class Turns {
   }
 
   /** After a host registers: reopen its channels and start waiting turns. */
-  async hostRegistered(_hostId: string): Promise<void> {
+  async hostRegistered(hostId: string): Promise<void> {
+    this.hostBack(hostId);
     const threads = await this.deps.db.query<{ thread_id: string }>(
       "SELECT DISTINCT thread_id FROM turns WHERE status IN ('queued', 'running')",
     );
     for (const { thread_id } of threads) this.kick(thread_id);
+  }
+
+  /**
+   * A registered host disconnected: start its deadline (#763). A host that
+   * is already away keeps the time it went away.
+   */
+  hostDisconnected(hostId: string): void {
+    if (this.deps.hub.isConnected(hostId) || this.away.has(hostId)) return;
+    const entry = { since: this.deps.now().getTime(), expired: false };
+    this.away.set(hostId, entry);
+    this.scheduleAway(hostId, this.awayTimerMs(entry));
+  }
+
+  /**
+   * At the server's start, starts the deadline of each host that has husks
+   * and is not connected (#763), as if it disconnected now.
+   */
+  async startAwayDeadlines(): Promise<void> {
+    const hosts = await this.deps.db.query<{ host_id: string }>(
+      `SELECT DISTINCT host_id FROM husks
+       WHERE host_id IS NOT NULL AND state NOT IN ('deleted', 'failed')`,
+    );
+    for (const { host_id } of hosts) this.hostDisconnected(host_id);
+  }
+
+  /**
+   * Fails the turns of each host that is away for the deadline or longer
+   * (#763). The deadline timers call it; a test calls it after it moves the
+   * clock. Returns the IDs of the hosts whose turns it failed.
+   */
+  async sweepAwayHosts(): Promise<string[]> {
+    const expired: string[] = [];
+    for (const [hostId, entry] of [...this.away]) {
+      if (this.deps.hub.isConnected(hostId)) {
+        this.hostBack(hostId);
+        continue;
+      }
+      if (entry.expired || this.awayLeftMs(entry) > 0) continue;
+      entry.expired = true;
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+      expired.push(hostId);
+      this.deps.log.warn("host away past the deadline; its turns fail", {
+        hostId,
+      });
+      await this.failHostTurns(hostId, entry);
+    }
+    return expired;
+  }
+
+  /** The time left before the deadline of an away host ends, in ms (#763). */
+  private awayLeftMs(entry: { since: number }): number {
+    return entry.since + HOST_AWAY_DEADLINE_MS - this.deps.now().getTime();
+  }
+
+  /** The delay of the next deadline timer: `hostAwayTimerMs`, or the time left. */
+  private awayTimerMs(entry: { since: number }): number {
+    return this.deps.hostAwayTimerMs ?? Math.max(this.awayLeftMs(entry), 1000);
+  }
+
+  /** The host registered again: forget its deadline (#763). */
+  private hostBack(hostId: string): void {
+    const entry = this.away.get(hostId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.away.delete(hostId);
+  }
+
+  /** True when the host is not connected and its deadline has ended (#763). */
+  private hostAwayExpired(hostId: string): boolean {
+    if (this.deps.hub.isConnected(hostId)) return false;
+    const entry = this.away.get(hostId);
+    return (
+      entry !== undefined && (entry.expired || this.awayLeftMs(entry) <= 0)
+    );
+  }
+
+  private scheduleAway(hostId: string, delayMs: number): void {
+    const entry = this.away.get(hostId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      if (this.away.get(hostId) !== entry) return;
+      void this.sweepAwayHosts()
+        .then(() => {
+          // The clock can be behind the timer, such as after a clock change.
+          const current = this.away.get(hostId);
+          if (current === entry && !entry.expired && !entry.timer) {
+            this.scheduleAway(hostId, this.awayTimerMs(entry));
+          }
+        })
+        .catch((error) =>
+          this.deps.log.error("host away sweep failed", { hostId, error }),
+        );
+    }, delayMs);
+    entry.timer.unref?.();
+  }
+
+  /**
+   * Fails the running turns in the husks of the host, and the queued turns
+   * of the threads whose current husk is on the host, with
+   * `HOST_AWAY_REASON` (#763). The first `turn.ended` of a turn wins, so a
+   * late one from the runner changes nothing. A queued turn fails only while
+   * it is queued, so a turn that a reconnect started is not failed. The loop
+   * stops when the host registers again, as `entry` is then not its record.
+   */
+  private async failHostTurns(
+    hostId: string,
+    entry: { since: number },
+  ): Promise<void> {
+    const running = await this.deps.db.query<{ id: string; thread_id: string }>(
+      `SELECT t.id, t.thread_id FROM turns t JOIN husks h ON h.id = t.husk_id
+       WHERE h.host_id = $1 AND t.status = 'running'
+       ORDER BY t.queued_at, t.id`,
+      [hostId],
+    );
+    const queued = await this.deps.db.query<{ id: string; thread_id: string }>(
+      `SELECT q.id, q.thread_id FROM turns q
+       JOIN husks h ON h.id = (${currentHuskId("q.thread_id")})
+       WHERE h.host_id = $1 AND q.status = 'queued'
+       ORDER BY q.queued_at, q.id`,
+      [hostId],
+    );
+    // A queued turn sent after the end of a running turn waits behind it, so
+    // kick the threads of the running turns. failQueued kicks its own thread.
+    const threads = new Set<string>();
+    try {
+      for (const turn of running) {
+        if (this.away.get(hostId) !== entry) return;
+        threads.add(turn.thread_id);
+        await this.end(turn.thread_id, turn.id, {
+          status: "failed",
+          reason: HOST_AWAY_REASON,
+        });
+      }
+      for (const turn of queued) {
+        if (this.away.get(hostId) !== entry) return;
+        await this.failQueued(turn.thread_id, turn.id, HOST_AWAY_REASON);
+      }
+    } finally {
+      for (const threadId of threads) this.kick(threadId);
+    }
   }
 
   /** Answers `token.request` from a husk's helpers. */
@@ -1955,6 +2138,7 @@ export class Turns {
     for (const entry of this.channels.values()) entry.reported();
     for (const timer of this.startTimers.values()) clearTimeout(timer);
     this.startTimers.clear();
+    for (const entry of this.away.values()) clearTimeout(entry.timer);
   }
 
   /** Waits until every queued pump of every thread has run. For tests. */
@@ -2067,6 +2251,7 @@ export class Turns {
         this.caps.release(userId);
       }
       await this.caps.kickSender(userId);
+      if ("away" in outcome) return { error: HOST_NOT_CONNECTED_ERROR };
       if ("waiting" in outcome) return outcome.waiting;
       if ("failed" in outcome) return { error: outcome.failed };
       return "running";
@@ -2300,6 +2485,11 @@ export class Turns {
     const turnId = next.id as string;
     const roomKicks = this.roomKicks;
     const husk = await this.ensureHusk(owner, turnId);
+    if ("away" in husk) {
+      // The next `register` of the host kicks the thread (#763).
+      await this.setWaiting(turnId, null);
+      return;
+    }
     if ("waiting" in husk) {
       await this.setWaiting(turnId, husk.waiting);
       // Room that came back before the turn was marked as waiting for it,
@@ -2526,6 +2716,20 @@ export class Turns {
       this.deps.log.info("no host has room; the husk waits", { threadId });
       return { waiting: "room" };
     };
+    // A husk on a host that is not connected gets no turn (#763): the turn
+    // waits for the host until its deadline, then fails at once. No job goes
+    // to the host, so a wake does not wait for the job timeout.
+    if (
+      husk?.host_id &&
+      (husk.state === "running" ||
+        husk.state === "paused" ||
+        husk.state === "stopped") &&
+      !this.deps.hub.isConnected(husk.host_id as string)
+    ) {
+      return this.hostAwayExpired(husk.host_id as string)
+        ? fail(HOST_AWAY_REASON)
+        : { away: true };
+    }
     if (husk?.state === "running" && husk.host_id) {
       return { id: husk.id as string, hostId: husk.host_id as string };
     }

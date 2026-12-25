@@ -43,6 +43,11 @@ interface Fake {
   reviews: Map<number, Obj[]>;
   statuses: Map<string, Obj[]>;
   closedBy: Map<number, string>;
+  /** Deployments, newest first by creation, and their statuses, newest first (#771). */
+  deployments: Obj[];
+  deploymentStatuses: Map<number, Obj[]>;
+  /** The environments that each waiting run waits for (#771). */
+  pendingDeployments: Map<number, Obj[]>;
   /**
    * Answers by path prefix, with the query, such as 403 for `/actions/runs`.
    * `o/s /issues` is for one repo only.
@@ -62,6 +67,9 @@ function reset() {
     reviews: new Map(),
     statuses: new Map(),
     closedBy: new Map(),
+    deployments: [],
+    deploymentStatuses: new Map(),
+    pendingDeployments: new Map(),
     fail: new Map(),
     requests: [],
   };
@@ -160,7 +168,29 @@ const server = Bun.serve({
       const open = [...fake.pulls.values()].filter((p) => p.state === "open");
       return answer(request, paged(open.sort(byUpdated), url));
     }
-    let match = repoPath.match(/^\/actions\/runs\/(\d+)$/);
+    if (repoPath === "/deployments") {
+      const sorted = [...fake.deployments].sort(
+        (a, b) =>
+          String(b.created_at).localeCompare(String(a.created_at)) ||
+          Number(b.id) - Number(a.id),
+      );
+      return answer(request, paged(sorted, url));
+    }
+    let match = repoPath.match(/^\/deployments\/(\d+)\/statuses$/);
+    if (match) {
+      return answer(
+        request,
+        paged(fake.deploymentStatuses.get(Number(match[1])) ?? [], url),
+      );
+    }
+    match = repoPath.match(/^\/actions\/runs\/(\d+)\/pending_deployments$/);
+    if (match) {
+      return answer(
+        request,
+        fake.pendingDeployments.get(Number(match[1])) ?? [],
+      );
+    }
+    match = repoPath.match(/^\/actions\/runs\/(\d+)$/);
     if (match) {
       const run = fake.runs.find((r) => r.id === Number(match?.[1]));
       return run
@@ -276,6 +306,7 @@ function addPull(number: number, sha: string, time = now()) {
   });
   fake.pulls.set(number, {
     number,
+    title: `PR ${number}`,
     state: "open",
     html_url: `https://github.test/o/r/pull/${number}`,
     head: { sha, ref: `branch-${number}`, repo: { full_name: "o/r" } },
@@ -582,9 +613,146 @@ describe("GithubPoller", () => {
     ]);
     await p.poll();
     expect(await store.since()).toMatchObject([
+      // The new head is a push (#771).
+      { kind: "pr.pushed", sha, number: 7, branch: "branch-7" },
       { kind: "ci.completed", sha, number: 7, excerpt: "ci: failure" },
       { kind: "ci.completed", sha, number: 7, excerpt: "lint: error" },
     ]);
+  });
+
+  test("a new head of an open pull request is one pr.pushed, and the first poll and a closed one give none (#771)", async () => {
+    addPull(7, "a".repeat(40), at(-100));
+    addPull(8, "b".repeat(40), at(-100));
+    const p = poller();
+    await p.poll();
+    expect(await kinds()).toEqual([]);
+    advance(30);
+    const sha = "e".repeat(40);
+    (fake.pulls.get(7) as Obj).head = {
+      sha,
+      ref: "branch-7",
+      repo: { full_name: "o/r" },
+    };
+    Object.assign(fake.issues[0] as Obj, { updated_at: now() });
+    // #8 closes with a new head: no push.
+    Object.assign(fake.pulls.get(8) as Obj, {
+      state: "closed",
+      head: { sha: "f".repeat(40), ref: "branch-8" },
+    });
+    Object.assign(fake.issues[1] as Obj, {
+      state: "closed",
+      closed_at: now(),
+      updated_at: now(),
+    });
+    await p.poll();
+    advance(30);
+    Object.assign(fake.issues[0] as Obj, { updated_at: now() });
+    await p.poll();
+    const pushed = (await store.since()).filter((e) => e.kind === "pr.pushed");
+    expect(pushed).toMatchObject([
+      {
+        key: `pushed:7:${sha}`,
+        number: 7,
+        sha,
+        branch: "branch-7",
+        prNumbers: [7],
+        excerpt: "PR 7",
+        subjectAuthor: "bob",
+        subjectAssociation: "COLLABORATOR",
+        headRepo: "o/r",
+      },
+    ]);
+  });
+
+  test("a run that waits for a deployment approval is one deploy.waiting for each environment and attempt (#771)", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    const run = addRun("waiting");
+    fake.pendingDeployments.set(run.id as number, [
+      { environment: { id: 5, name: "chocolate" } },
+    ]);
+    // The first poll adds the run; the next one reads it.
+    await p.poll();
+    advance(30);
+    await p.poll();
+    advance(30);
+    await p.poll();
+    // A re-run waits again: a new event.
+    Object.assign(run, { run_attempt: 2, updated_at: now() });
+    advance(30);
+    await p.poll();
+    const waiting = (await store.since()).filter(
+      (e) => e.kind === "deploy.waiting",
+    );
+    expect(waiting).toMatchObject([
+      {
+        key: `waiting:${run.id}:1:5`,
+        excerpt: "chocolate: waiting",
+        sha: "c".repeat(40),
+        prNumbers: [7],
+        headRepo: "o/r",
+      },
+      { key: `waiting:${run.id}:2:5` },
+    ]);
+  });
+
+  test("a deployment is deploy.completed once when its newest status is final, and one from before the first poll is not (#771)", async () => {
+    const old = {
+      id: nextId++,
+      sha: "c".repeat(40),
+      environment: "chocolate",
+      created_at: at(-60),
+    };
+    fake.deployments.push(old);
+    fake.deploymentStatuses.set(old.id, [
+      { id: nextId++, state: "in_progress", created_at: now() },
+    ]);
+    const p = poller();
+    await p.poll();
+    advance(30);
+    const deployment = {
+      id: nextId++,
+      sha: "d".repeat(40),
+      environment: "chocolate",
+      created_at: now(),
+    };
+    fake.deployments.push(deployment);
+    fake.deploymentStatuses.set(deployment.id, [
+      { id: nextId++, state: "in_progress", created_at: now() },
+    ]);
+    await p.poll();
+    expect(await kinds()).toEqual([]);
+    advance(30);
+    const final = {
+      id: nextId++,
+      state: "failure",
+      creator: { login: "github-actions[bot]" },
+      log_url: "https://github.test/o/r/actions/runs/9",
+      created_at: now(),
+    };
+    fake.deploymentStatuses.set(deployment.id, [
+      final,
+      ...(fake.deploymentStatuses.get(deployment.id) ?? []),
+    ]);
+    fake.deploymentStatuses.set(old.id, [
+      { id: nextId++, state: "success", created_at: now() },
+    ]);
+    await p.poll();
+    advance(30);
+    await p.poll();
+    expect(await store.since()).toMatchObject([
+      {
+        key: `deploy:${deployment.id}:${final.id}`,
+        kind: "deploy.completed",
+        sha: "d".repeat(40),
+        excerpt: "chocolate: failure",
+        url: "https://github.test/o/r/actions/runs/9",
+        actor: "github-actions[bot]",
+        headRepo: "o/r",
+      },
+    ]);
+    expect(await store.since()).toHaveLength(1);
   });
 
   test("two events with the same update time are both stored", async () => {
@@ -637,6 +805,7 @@ describe("GithubPoller", () => {
       ["runs", 403],
       ["runs-queued", 403],
       ["runs-in-progress", 403],
+      ["runs-waiting", 403],
     ]);
   });
 

@@ -1,0 +1,922 @@
+import {
+  cutWakeText,
+  HUSK_WAKE_HEADER,
+  HUSK_WAKES_PER_HOUR,
+  type HuskWake,
+  type HuskWakeResult,
+  MAX_PENDING_WAKEUPS,
+  type Notify,
+  type PendingWakeup,
+  type ThreadSubscription,
+  turnEndedWakeHeader,
+  WAKE_MAX_LINES,
+  WAKEUP_MAX_SECONDS,
+  WAKEUP_MIN_SECONDS,
+  type WakeTurnOutcome,
+  wakeDroppedLine,
+} from "@holographic-donkey/protocol";
+import type { AgentLimits } from "./config.ts";
+import { type Db, one, type Row } from "./db.ts";
+import { HttpError, notFound } from "./http.ts";
+import { withKeyLock } from "./key-lock.ts";
+import type { Logger } from "./log.ts";
+import { defaultEffort, defaultModel } from "./routes/me.ts";
+import { memberThread, threadDeleted, usableThread } from "./thread-access.ts";
+import { insertWakeTurn, type MessageWake, type Turns } from "./turns.ts";
+
+// Wakes (#771). A wake queues one turn in its notify thread, sent as that
+// thread's creator, so it is billed to the creator and counts against the
+// creator's cap (W4). The sources:
+// - W1: the end of a turn whose call had `notify`, and of each turn of a
+//   thread that a thread subscription watches. The transaction that ends
+//   the turn writes one `wake_outbox` row for each notify thread, so a
+//   restart does not lose it; `tick` delivers the rows.
+// - W2: a wakeup of `schedule_wakeup`. `tick` fires each pending wakeup
+//   whose time came, also one from before a restart.
+// - W6: `hd-wake` in a husk, as `husk.wake` from the host agent.
+// While a wake turn is queued in the notify thread, a new wake joins it as
+// one more line, so a burst gives one turn (W4). A wake turn has the hop
+// count of the turn that caused it plus 1, and a wake over the hop limit is
+// dropped. A wake to a deleted thread is dropped; a wake unarchives the
+// thread (W5).
+
+/**
+ * The header line of a timer wake (W2). The protocol fixes no text for it:
+ * the text of the wakeup follows, and its creator wrote it.
+ */
+export const timerWakeHeader = (wakeupId: string) =>
+  `[Wake: the wakeup ${wakeupId} is due. The text that was scheduled with it follows.]`;
+
+/** The kept answers of `hd-wake` calls go after this time. */
+export const HUSK_WAKE_KEEP_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+
+/** The caller of a wake tool: a user, and the husk call's thread and turn, if any. */
+export interface WakeCaller {
+  userId: string;
+  husk?: { threadId: string; turnId: string };
+}
+
+/** One wake: its line, and the hop count that it gives the turn. */
+interface WakeLine {
+  text: string;
+  hop: number;
+}
+
+/** What a wake did: queued a new turn, joined one, or was dropped. */
+export type WakeOutcome =
+  | { turnId: string; created: boolean }
+  | { dropped: "deleted" | "hop-limit" };
+
+export interface WakesDeps {
+  db: Db;
+  turns: Turns;
+  log: Logger;
+  agentLimits: () => AgentLimits;
+  now: () => Date;
+  /** How often `tick` runs after `start`. Default 5 s. */
+  intervalMs?: number;
+}
+
+const iso = (value: unknown) => new Date(value as string).toISOString();
+
+export function subscriptionView(row: Row): ThreadSubscription {
+  return {
+    id: row.id as string,
+    threadId: row.thread_id as string,
+    watchThreadId: row.watch_thread_id as string,
+    subscriberUserId: row.subscriber_user_id as string,
+    createdAt: iso(row.created_at),
+    expiresAt: iso(row.expires_at),
+  };
+}
+
+export function wakeupView(row: Row): PendingWakeup {
+  return {
+    id: row.id as string,
+    threadId: row.thread_id as string,
+    creatorUserId: row.creator_user_id as string,
+    text: row.text as string,
+    fireAt: iso(row.fire_at),
+    createdAt: iso(row.created_at),
+  };
+}
+
+/** The pending wakeups of a thread, soonest first. */
+export async function pendingWakeups(
+  db: Db,
+  threadId: string,
+): Promise<PendingWakeup[]> {
+  const rows = await db.query(
+    `SELECT * FROM wakeups WHERE thread_id = $1 AND state = 'pending'
+     ORDER BY fire_at, id`,
+    [threadId],
+  );
+  return rows.map(wakeupView);
+}
+
+/** The active subscriptions in which `threadId` is the notify thread, oldest first. */
+export async function threadSubscriptions(
+  db: Db,
+  threadId: string,
+  now: Date,
+): Promise<ThreadSubscription[]> {
+  const rows = await db.query(
+    `SELECT * FROM thread_subscriptions WHERE thread_id = $1 AND expires_at > $2
+     ORDER BY created_at, id`,
+    [threadId, now],
+  );
+  return rows.map(subscriptionView);
+}
+
+/**
+ * The last assistant text of a turn, from its stored events: the text
+ * blocks of its last assistant message with text, or else the `result` of
+ * its result event. Empty if it has none.
+ */
+export async function lastAssistantText(
+  db: Db,
+  threadId: string,
+  turnId: string,
+): Promise<string> {
+  const rows = await db.query<{ event: { event?: unknown } }>(
+    `SELECT event FROM turn_events
+     WHERE thread_id = $1 AND turn_id = $2 AND event->>'type' = 'turn.event'
+       AND event->'event'->>'type' IN ('assistant', 'result')
+     ORDER BY seq DESC LIMIT 200`,
+    [threadId, turnId],
+  );
+  let result = "";
+  for (const { event } of rows) {
+    const inner = (typeof event === "string" ? JSON.parse(event) : event) as {
+      event?: { type?: unknown; result?: unknown; message?: unknown };
+    };
+    const claude = inner.event;
+    if (claude?.type === "result") {
+      if (!result && typeof claude.result === "string") result = claude.result;
+      continue;
+    }
+    const content = (claude?.message as { content?: unknown } | undefined)
+      ?.content;
+    if (!Array.isArray(content)) continue;
+    const text = content
+      .filter(
+        (block): block is { type: "text"; text: string } =>
+          block?.type === "text" && typeof block.text === "string",
+      )
+      .map((block) => block.text)
+      .join("\n\n");
+    if (text) return text;
+  }
+  return result;
+}
+
+export class Wakes {
+  private timer?: ReturnType<typeof setInterval>;
+  private running?: Promise<void>;
+  private again = false;
+  /** The `hd-wake` calls of each husk run one at a time, for the rate limit. */
+  private readonly huskLocks = new Map<string, Promise<void>>();
+
+  constructor(private readonly deps: WakesDeps) {}
+
+  // W1: notify.
+
+  /**
+   * The notify thread of a call with `notify`, or undefined without it.
+   * From a husk call, it defaults to the calling thread. From an MCP token,
+   * it is required. The caller must be a member of it and able to write it.
+   */
+  async notifyThread(
+    caller: WakeCaller,
+    notify: Notify | undefined,
+  ): Promise<string | undefined> {
+    if (!notify) return undefined;
+    const threadId = notify.threadId ?? caller.husk?.threadId;
+    if (!threadId) {
+      throw new HttpError(
+        "invalid-request",
+        "notify.threadId: give the thread to wake. Only a call from a husk has a default.",
+      );
+    }
+    await memberThread(this.deps.db, caller.userId, threadId, "write");
+    return threadId;
+  }
+
+  // W1: thread subscriptions.
+
+  /**
+   * Thread `threadId` wakes at each turn end of each watched thread. The
+   * caller must be a member of `threadId` and able to write it, and able
+   * to read each watched thread. A pair that exists gets the new expiry.
+   */
+  async subscribe(
+    caller: WakeCaller,
+    input: {
+      threadId: string;
+      watchThreadIds: string[];
+      expiresInDays: number;
+    },
+  ): Promise<ThreadSubscription[]> {
+    const db = this.deps.db;
+    const notify = await memberThread(
+      db,
+      caller.userId,
+      input.threadId,
+      "write",
+    );
+    for (const watchId of input.watchThreadIds) {
+      if (watchId === notify.id) {
+        throw new HttpError(
+          "invalid-request",
+          "watchThreadIds: a thread cannot watch itself.",
+        );
+      }
+      const { row } = await usableThread(db, caller.userId, watchId, "read");
+      if (row.deleted_at) throw threadDeleted();
+    }
+    const now = this.deps.now();
+    const expiresAt = new Date(
+      now.getTime() + input.expiresInDays * 24 * HOUR_MS,
+    );
+    const rows = await db.transaction(async (tx) => {
+      await tx.query(
+        "DELETE FROM thread_subscriptions WHERE thread_id = $1 AND expires_at <= $2",
+        [notify.id, now],
+      );
+      const made: Row[] = [];
+      for (const watchId of input.watchThreadIds) {
+        const row = await one(
+          tx,
+          `INSERT INTO thread_subscriptions (id, thread_id, watch_thread_id, subscriber_user_id, created_at, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (thread_id, watch_thread_id) DO UPDATE SET expires_at = EXCLUDED.expires_at
+           RETURNING *`,
+          [
+            crypto.randomUUID(),
+            notify.id,
+            watchId,
+            notify.creator_user_id,
+            now,
+            expiresAt,
+          ],
+        );
+        if (row) made.push(row);
+      }
+      return made;
+    });
+    this.deps.turns.onThreadChanged?.(notify.id as string);
+    return rows.map(subscriptionView);
+  }
+
+  /** Ends the subscriptions of `threadId` to the watched threads. Returns the ones that ended. */
+  async unsubscribe(
+    caller: WakeCaller,
+    input: { threadId: string; watchThreadIds: string[] },
+  ): Promise<string[]> {
+    const notify = await memberThread(
+      this.deps.db,
+      caller.userId,
+      input.threadId,
+      "write",
+    );
+    const rows = await this.deps.db.query<{ watch_thread_id: string }>(
+      `DELETE FROM thread_subscriptions WHERE thread_id = $1
+         AND watch_thread_id IN (SELECT jsonb_array_elements_text($2::text::jsonb))
+         AND expires_at > $3
+       RETURNING watch_thread_id`,
+      [notify.id, JSON.stringify(input.watchThreadIds), this.deps.now()],
+    );
+    if (rows.length > 0) this.deps.turns.onThreadChanged?.(notify.id as string);
+    const ended = new Set(rows.map((row) => row.watch_thread_id));
+    return input.watchThreadIds.filter((id) => ended.has(id));
+  }
+
+  // W2: timers.
+
+  /** The thread of a wakeup tool: the given one, or the husk call's own. */
+  private wakeupThread(caller: WakeCaller, threadId: string | undefined) {
+    const id = threadId ?? caller.husk?.threadId;
+    if (!id) {
+      throw new HttpError(
+        "invalid-request",
+        "threadId: give the thread. Only a call from a husk has a default.",
+      );
+    }
+    return id;
+  }
+
+  /**
+   * Schedules one wake turn in the thread. The caller must be a member of
+   * the thread and able to write it. The same `wakeupId` again returns the
+   * first wakeup and changes nothing.
+   */
+  async schedule(
+    caller: WakeCaller,
+    input: {
+      threadId?: string;
+      wakeupId: string;
+      inSeconds?: number;
+      at?: string;
+      text: string;
+    },
+  ): Promise<PendingWakeup> {
+    const db = this.deps.db;
+    const threadId = this.wakeupThread(caller, input.threadId);
+    await memberThread(db, caller.userId, threadId, "write");
+    const now = this.deps.now();
+    const fireAt =
+      input.at !== undefined
+        ? new Date(input.at)
+        : new Date(now.getTime() + (input.inSeconds as number) * 1000);
+    const offset = (fireAt.getTime() - now.getTime()) / 1000;
+    if (
+      input.at !== undefined &&
+      (offset < WAKEUP_MIN_SECONDS || offset > WAKEUP_MAX_SECONDS)
+    ) {
+      throw new HttpError(
+        "invalid-request",
+        `at: give a time from ${WAKEUP_MIN_SECONDS} seconds to ${WAKEUP_MAX_SECONDS / 86_400} days after the server's time, ${now.toISOString()}.`,
+      );
+    }
+    const hop = await this.causeHop(db, caller);
+    const max = this.deps.agentLimits().maxHopCount;
+    const row = await db.transaction(async (tx) => {
+      const locked = await one(
+        tx,
+        "SELECT deleted_at FROM threads WHERE id = $1 FOR UPDATE",
+        [threadId],
+      );
+      if (!locked) throw notFound();
+      if (locked.deleted_at) throw threadDeleted();
+      const known = await one(tx, "SELECT * FROM wakeups WHERE id = $1", [
+        input.wakeupId,
+      ]);
+      if (known) {
+        if (
+          known.thread_id !== threadId ||
+          known.creator_user_id !== caller.userId
+        ) {
+          throw new HttpError(
+            "conflict",
+            "This wakeupId is already used. Make a new one for each wakeup.",
+          );
+        }
+        return known;
+      }
+      if (hop > max) {
+        throw new HttpError(
+          "hop-limit",
+          `This wakeup would have hop count ${hop}, over the hop count limit of ${max}.`,
+        );
+      }
+      const pending = await one<{ n: string | number }>(
+        tx,
+        "SELECT count(*) AS n FROM wakeups WHERE thread_id = $1 AND state = 'pending'",
+        [threadId],
+      );
+      if (Number(pending?.n) >= MAX_PENDING_WAKEUPS) {
+        throw new HttpError(
+          "subscription-limit",
+          `This thread has ${MAX_PENDING_WAKEUPS} pending wakeups, the most it can have. Cancel one first.`,
+        );
+      }
+      return one(
+        tx,
+        `INSERT INTO wakeups (id, thread_id, creator_user_id, text, fire_at, created_at, hop_count, state)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending') RETURNING *`,
+        [input.wakeupId, threadId, caller.userId, input.text, fireAt, now, hop],
+      );
+    });
+    this.deps.turns.onThreadChanged?.(threadId);
+    return wakeupView(row as Row);
+  }
+
+  /** Cancels a pending wakeup of a thread that the caller can write. */
+  async cancel(caller: WakeCaller, wakeupId: string): Promise<PendingWakeup> {
+    const db = this.deps.db;
+    const row = await one(db, "SELECT * FROM wakeups WHERE id = $1", [
+      wakeupId,
+    ]);
+    if (!row) throw notFound();
+    await memberThread(db, caller.userId, row.thread_id as string, "write");
+    const done = await one(
+      db,
+      `UPDATE wakeups SET state = 'cancelled', ended_at = $2
+       WHERE id = $1 AND state = 'pending' RETURNING *`,
+      [wakeupId, this.deps.now()],
+    );
+    if (!done) {
+      throw new HttpError(
+        "conflict",
+        `This wakeup is ${row.state}, so it cannot be cancelled.`,
+      );
+    }
+    this.deps.turns.onThreadChanged?.(row.thread_id as string);
+    return wakeupView(done);
+  }
+
+  /** The pending wakeups of a thread that the caller can read, soonest first. */
+  async list(
+    caller: WakeCaller,
+    threadId: string | undefined,
+  ): Promise<PendingWakeup[]> {
+    const id = this.wakeupThread(caller, threadId);
+    const { row } = await usableThread(this.deps.db, caller.userId, id, "read");
+    return pendingWakeups(this.deps.db, row.id as string);
+  }
+
+  /**
+   * The hop count of a wake that the caller's call makes: the hop count of
+   * the husk call's turn plus 1, or 0 for a call with no turn.
+   */
+  private async causeHop(db: Db, caller: WakeCaller): Promise<number> {
+    if (!caller.husk) return 0;
+    const row = await one<{ hop_count: number }>(
+      db,
+      "SELECT hop_count FROM messages WHERE turn_id = $1",
+      [caller.husk.turnId],
+    );
+    return Number(row?.hop_count ?? 0) + 1;
+  }
+
+  // The wake itself.
+
+  /**
+   * Queues the wakes in the thread, in the transaction `tx`. It locks the
+   * thread's row first, as a message does, then the queued wake turn's row. A wake turn that is queued in
+   * the thread gets the lines, until it has `WAKE_MAX_LINES`; then one last
+   * line counts the dropped ones. Else a new wake turn has the lines, with
+   * the thread's creator as its sender, and the thread is unarchived. The
+   * turn's source is the source of its first wake. Lines over the hop limit
+   * are dropped. Call `turns.wakeQueued` after the commit.
+   */
+  async wakeIn(
+    tx: Db,
+    threadId: string,
+    lines: WakeLine[],
+    wake: MessageWake,
+  ): Promise<WakeOutcome> {
+    // FOR NO KEY UPDATE, not FOR UPDATE: it waits for a message, an
+    // archive, and a delete, which take FOR UPDATE, and for other wakes. A
+    // turn end inserts turn_events with a foreign key to this row, which
+    // takes FOR KEY SHARE after its turn row lock; FOR UPDATE here, with the
+    // turn row lock below, could deadlock with it.
+    const thread = await one(
+      tx,
+      "SELECT deleted_at, creator_user_id FROM threads WHERE id = $1 FOR NO KEY UPDATE",
+      [threadId],
+    );
+    if (!thread || thread.deleted_at) return { dropped: "deleted" };
+    const max = this.deps.agentLimits().maxHopCount;
+    const kept = lines.filter((line) => line.hop <= max);
+    if (kept.length === 0) return { dropped: "hop-limit" };
+    const hop = Math.max(...kept.map((line) => line.hop));
+    // FOR UPDATE of the turn row: the pump's update to running waits for
+    // this commit, and then `sendStart` reads the new text. A turn that is
+    // running already gets no more lines.
+    const queued = await one(
+      tx,
+      `SELECT w.*, t.id FROM wake_turns w JOIN turns t ON t.id = w.turn_id
+       WHERE w.thread_id = $1 AND t.status = 'queued'
+       ORDER BY t.queued_at, t.id LIMIT 1 FOR UPDATE OF t, w`,
+      [threadId],
+    );
+    if (queued) {
+      const turnId = queued.turn_id as string;
+      const room = Math.max(0, WAKE_MAX_LINES - Number(queued.lines));
+      const joined = kept.slice(0, room).map((line) => line.text);
+      const dropped = Number(queued.dropped) + kept.length - joined.length;
+      const body = [queued.body as string, ...joined].join("\n\n");
+      await tx.query(
+        "UPDATE wake_turns SET lines = $2, dropped = $3, body = $4 WHERE turn_id = $1",
+        [turnId, Number(queued.lines) + joined.length, dropped, body],
+      );
+      await tx.query(
+        "UPDATE messages SET text = $2, hop_count = greatest(hop_count, $3) WHERE turn_id = $1",
+        [turnId, withDropped(body, dropped), hop],
+      );
+      return { turnId, created: false };
+    }
+    const sender = thread.creator_user_id as string;
+    const turnId = crypto.randomUUID();
+    const first = kept.slice(0, WAKE_MAX_LINES).map((line) => line.text);
+    const dropped = kept.length - first.length;
+    const body = first.join("\n\n");
+    await insertWakeTurn(tx, {
+      threadId,
+      senderUserId: sender,
+      turnId,
+      text: withDropped(body, dropped),
+      model: await defaultModel(tx, sender),
+      effort: await defaultEffort(tx, sender),
+      hopCount: hop,
+      wake,
+    });
+    await tx.query(
+      "INSERT INTO wake_turns (turn_id, thread_id, lines, dropped, body) VALUES ($1, $2, $3, $4, $5)",
+      [turnId, threadId, first.length, dropped, body],
+    );
+    // A wake unarchives the thread, as a message does (W5).
+    await tx.query(
+      "UPDATE threads SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL",
+      [threadId],
+    );
+    return { turnId, created: true };
+  }
+
+  /** Runs `wakeIn` in its own transaction, and starts or publishes the turn. */
+  private async wake(
+    threadId: string,
+    write: (tx: Db) => Promise<WakeOutcome | undefined>,
+  ): Promise<WakeOutcome | undefined> {
+    const outcome = await this.deps.db.transaction(write);
+    if (outcome && "turnId" in outcome) {
+      await this.deps.turns.wakeQueued(
+        threadId,
+        outcome.turnId,
+        outcome.created,
+      );
+    }
+    return outcome;
+  }
+
+  /**
+   * Records the turn-end wakes of a turn, in the transaction that ends it:
+   * one outbox row for its `notify` thread and for each thread whose active
+   * subscription watches its thread. It only inserts rows, and takes no
+   * lock on a notify thread.
+   */
+  async recordTurnEnding(
+    tx: Db,
+    turnId: string,
+    status: WakeTurnOutcome,
+  ): Promise<void> {
+    await tx.query(
+      `INSERT INTO wake_outbox (thread_id, watch_thread_id, turn_id, outcome, created_at)
+       SELECT n.thread_id, t.thread_id, t.id, $2, $3 FROM turns t
+       CROSS JOIN LATERAL (
+         SELECT t.notify_thread_id AS thread_id WHERE t.notify_thread_id IS NOT NULL
+         UNION
+         SELECT s.thread_id FROM thread_subscriptions s
+         WHERE s.watch_thread_id = t.thread_id AND s.expires_at > $3
+       ) n
+       WHERE t.id = $1
+       ON CONFLICT (thread_id, turn_id) DO NOTHING`,
+      [turnId, status, this.deps.now()],
+    );
+  }
+
+  // W6: hd-wake.
+
+  /**
+   * Answers one `husk.wake` from `hostId`. The hub checked that the husk
+   * is on this host. The wake goes to the husk's own thread, or to a
+   * subthread of the same husk. A repeat of a `wakeId` gets the first
+   * answer. At most `HUSK_WAKES_PER_HOUR` queued wakes of one husk in an
+   * hour.
+   */
+  huskWake(
+    hostId: string,
+    message: HuskWake,
+  ): Promise<HuskWakeResult["response"]> {
+    return withKeyLock(this.huskLocks, message.huskId, () =>
+      this.huskWakeNow(hostId, message),
+    );
+  }
+
+  private async huskWakeNow(
+    hostId: string,
+    message: HuskWake,
+  ): Promise<HuskWakeResult["response"]> {
+    const db = this.deps.db;
+    const kept = await one<{ response: unknown }>(
+      db,
+      "SELECT response FROM husk_wakes WHERE husk_id = $1 AND wake_id = $2",
+      [message.huskId, message.wakeId],
+    );
+    if (kept) {
+      return (
+        typeof kept.response === "string"
+          ? JSON.parse(kept.response)
+          : kept.response
+      ) as HuskWakeResult["response"];
+    }
+    const refuse = (
+      code: "not-allowed" | "rate-limited" | "dropped",
+      text: string,
+    ): HuskWakeResult["response"] => ({
+      ok: false,
+      error: { code, message: text },
+    });
+    const husk = await one(
+      db,
+      `SELECT thread_id FROM husks WHERE id = $1 AND host_id = $2
+         AND state NOT IN ('deleted', 'failed')`,
+      [message.huskId, hostId],
+    );
+    let response: HuskWakeResult["response"];
+    let queued: { threadId: string; turnId: string; created: boolean } | null =
+      null;
+    const now = this.deps.now();
+    if (!husk) {
+      response = refuse("not-allowed", "This host has no such husk.");
+    } else {
+      const ownerId = husk.thread_id as string;
+      const threadId = message.threadId ?? ownerId;
+      const target =
+        threadId === ownerId
+          ? { id: ownerId }
+          : await one(
+              db,
+              "SELECT id FROM threads WHERE id = $1 AND husk_thread_id = $2",
+              [threadId, ownerId],
+            );
+      const recent = await one<{ n: string | number }>(
+        db,
+        `SELECT count(*) AS n FROM husk_wakes
+         WHERE husk_id = $1 AND queued AND created_at > $2`,
+        [message.huskId, new Date(now.getTime() - HOUR_MS)],
+      );
+      if (!target) {
+        response = refuse(
+          "not-allowed",
+          "hd-wake --thread takes only a subthread of this husk.",
+        );
+      } else if (Number(recent?.n) >= HUSK_WAKES_PER_HOUR) {
+        response = refuse(
+          "rate-limited",
+          `This husk sent ${HUSK_WAKES_PER_HOUR} wakes in the last hour, the most it can send. Try again later.`,
+        );
+      } else {
+        const outcome = await db.transaction(async (tx) => {
+          const hop = await one<{ hop_count: number }>(
+            tx,
+            `SELECT m.hop_count FROM turns t JOIN messages m ON m.turn_id = t.id
+             WHERE t.thread_id = $1 AND t.started_at IS NOT NULL
+             ORDER BY t.started_at DESC, t.id DESC LIMIT 1`,
+            [threadId],
+          );
+          const result = await this.wakeIn(
+            tx,
+            threadId,
+            [
+              {
+                text: `${HUSK_WAKE_HEADER}\n${cutWakeText(message.text)}`,
+                hop: hop ? Number(hop.hop_count) + 1 : 0,
+              },
+            ],
+            { kind: "husk" },
+          );
+          const answer: HuskWakeResult["response"] =
+            "turnId" in result
+              ? { ok: true, turnId: result.turnId }
+              : refuse(
+                  "dropped",
+                  result.dropped === "deleted"
+                    ? "The thread is deleted."
+                    : "The hop count limit stops this wake.",
+                );
+          await keep(tx, message, answer, now);
+          return { result, answer };
+        });
+        response = outcome.answer;
+        if ("turnId" in outcome.result) {
+          queued = { threadId, ...outcome.result };
+        }
+      }
+    }
+    if (!queued) {
+      // A refusal is kept too, so a repeat gets the same answer.
+      await keep(db, message, response, now);
+    } else {
+      await this.deps.turns.wakeQueued(
+        queued.threadId,
+        queued.turnId,
+        queued.created,
+      );
+    }
+    return response;
+  }
+
+  // The delivery.
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => this.kick(), this.deps.intervalMs ?? 5000);
+    // A wakeup whose time passed while the server was down fires now.
+    this.kick();
+  }
+
+  close(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  /** Runs `tick` soon. Ticks run one at a time. */
+  kick(): void {
+    void this.tick().catch((error) =>
+      this.deps.log.error("wake delivery failed", { error }),
+    );
+  }
+
+  /**
+   * Fires the wakeups whose time came, delivers the turn-end wakes, and
+   * deletes the expired subscriptions and old `hd-wake` answers. One tick
+   * runs at a time; a call during a tick runs one more tick after it.
+   */
+  async tick(): Promise<void> {
+    if (this.running) {
+      this.again = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      try {
+        do {
+          this.again = false;
+          await this.fireDue();
+          await this.deliverOutbox();
+          await this.prune();
+        } while (this.again);
+      } finally {
+        this.running = undefined;
+      }
+    })();
+    return this.running;
+  }
+
+  private async prune(): Promise<void> {
+    const now = this.deps.now();
+    await this.deps.db.query(
+      "DELETE FROM thread_subscriptions WHERE expires_at <= $1",
+      [now],
+    );
+    await this.deps.db.query("DELETE FROM husk_wakes WHERE created_at < $1", [
+      new Date(now.getTime() - HUSK_WAKE_KEEP_MS),
+    ]);
+  }
+
+  /** Fires each pending wakeup whose time came, oldest first. */
+  private async fireDue(): Promise<void> {
+    for (;;) {
+      const due = await this.deps.db.query(
+        `SELECT * FROM wakeups WHERE state = 'pending' AND fire_at <= $1
+         ORDER BY fire_at, id LIMIT 100`,
+        [this.deps.now()],
+      );
+      for (const wakeup of due) {
+        try {
+          await this.fire(wakeup);
+        } catch (error) {
+          // One wakeup must not stop the ones after it.
+          this.deps.log.error("wakeup failed", { wakeupId: wakeup.id, error });
+        }
+      }
+      if (due.length < 100) return;
+    }
+  }
+
+  private async fire(wakeup: Row): Promise<void> {
+    const threadId = wakeup.thread_id as string;
+    const wakeupId = wakeup.id as string;
+    await this.wake(threadId, async (tx) => {
+      // The thread's row lock first, as every wake takes it.
+      await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE", [
+        threadId,
+      ]);
+      const still = await one(
+        tx,
+        "SELECT 1 FROM wakeups WHERE id = $1 AND state = 'pending' FOR UPDATE",
+        [wakeupId],
+      );
+      if (!still) return undefined;
+      const outcome = await this.wakeIn(
+        tx,
+        threadId,
+        [
+          {
+            text: `${timerWakeHeader(wakeupId)}\n${cutWakeText(wakeup.text as string)}`,
+            hop: Number(wakeup.hop_count),
+          },
+        ],
+        { kind: "timer", wakeupId },
+      );
+      await tx.query(
+        "UPDATE wakeups SET state = $2, ended_at = $3, turn_id = $4 WHERE id = $1",
+        [
+          wakeupId,
+          "turnId" in outcome ? "fired" : "dropped",
+          this.deps.now(),
+          "turnId" in outcome ? outcome.turnId : null,
+        ],
+      );
+      return outcome;
+    });
+    this.deps.turns.onThreadChanged?.(threadId);
+  }
+
+  /** Delivers the turn-end wakes of each notify thread, oldest first. */
+  private async deliverOutbox(): Promise<void> {
+    const threads = await this.deps.db.query<{ thread_id: string }>(
+      `SELECT thread_id FROM wake_outbox GROUP BY thread_id ORDER BY min(id) LIMIT 500`,
+    );
+    for (const { thread_id } of threads) {
+      try {
+        await this.deliver(thread_id);
+      } catch (error) {
+        this.deps.log.error("turn end wake failed", {
+          threadId: thread_id,
+          error,
+        });
+      }
+    }
+  }
+
+  /**
+   * Queues the waiting turn-end wakes of one notify thread, in one
+   * transaction with the thread's row lock, and deletes their outbox rows.
+   * A wake from a thread that the notify thread's creator cannot read now
+   * is dropped.
+   */
+  private async deliver(threadId: string): Promise<void> {
+    await this.wake(threadId, async (tx) => {
+      const thread = await one(
+        tx,
+        "SELECT creator_user_id FROM threads WHERE id = $1 FOR NO KEY UPDATE",
+        [threadId],
+      );
+      const rows = await tx.query(
+        `DELETE FROM wake_outbox WHERE id IN (
+           SELECT id FROM wake_outbox WHERE thread_id = $1 ORDER BY id LIMIT 200)
+         RETURNING *`,
+        [threadId],
+      );
+      rows.sort((a, b) => Number(a.id) - Number(b.id));
+      if (!thread || rows.length === 0) return undefined;
+      const lines: WakeLine[] = [];
+      let source: MessageWake | undefined;
+      for (const row of rows) {
+        const watchId = row.watch_thread_id as string;
+        const turnId = row.turn_id as string;
+        try {
+          await usableThread(
+            tx,
+            thread.creator_user_id as string,
+            watchId,
+            "read",
+          );
+        } catch (error) {
+          if (error instanceof HttpError) continue;
+          throw error;
+        }
+        const watched = await one(
+          tx,
+          `SELECT th.title, m.hop_count FROM threads th
+           JOIN messages m ON m.turn_id = $2 AND m.thread_id = th.id
+           WHERE th.id = $1`,
+          [watchId, turnId],
+        );
+        if (!watched) continue;
+        const header = turnEndedWakeHeader({
+          turnId,
+          title: watched.title as string,
+          threadId: watchId,
+          outcome: row.outcome as WakeTurnOutcome,
+        });
+        const text = cutWakeText(await lastAssistantText(tx, watchId, turnId));
+        lines.push({
+          text: text ? `${header}\n${text}` : header,
+          hop: Number(watched.hop_count ?? 0) + 1,
+        });
+        source ??= { kind: "turn-ended", threadId: watchId, turnId };
+      }
+      if (!source) return undefined;
+      return this.wakeIn(tx, threadId, lines, source);
+    });
+  }
+}
+
+/** The text of a wake turn: its kept lines, and the dropped line if it dropped some. */
+function withDropped(body: string, dropped: number): string {
+  return dropped > 0 ? `${body}\n\n${wakeDroppedLine(dropped)}` : body;
+}
+
+/** Keeps the answer of one `hd-wake` call, for a repeat and the rate limit. */
+async function keep(
+  db: Db,
+  message: HuskWake,
+  response: HuskWakeResult["response"],
+  now: Date,
+): Promise<void> {
+  await db.query(
+    `INSERT INTO husk_wakes (husk_id, wake_id, queued, response, created_at)
+     VALUES ($1, $2, $3, $4::text::jsonb, $5) ON CONFLICT DO NOTHING`,
+    [
+      message.huskId,
+      message.wakeId,
+      response.ok,
+      JSON.stringify(response),
+      now,
+    ],
+  );
+}

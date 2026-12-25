@@ -19,6 +19,7 @@ import type { Portals } from "./portals.ts";
 import type { Secrets } from "./secrets.ts";
 import type { Templates } from "./templates.ts";
 import type { Turns } from "./turns.ts";
+import type { Wakes } from "./wakes.ts";
 
 /** Everything a route or service needs, built once in app.ts. */
 export interface Services {
@@ -50,5 +51,7 @@ export interface Services {
   githubSubscriptions: GithubSubscriptions;
   /** The waits of `peer_receive` (#706). */
   peerInbox: PeerInbox;
+  /** Turn-end wakes, thread subscriptions, wakeups, and `hd-wake` (#771). */
+  wakes: Wakes;
   now: () => Date;
 }

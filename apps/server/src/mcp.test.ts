@@ -195,6 +195,7 @@ describe("the MCP protocol", () => {
         "list_portals",
         "list_projects",
         "list_threads",
+        "list_wakeups",
         "read_events",
         "test_crash",
         "test_missing",

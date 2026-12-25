@@ -13,6 +13,8 @@ import {
   type HuskMcpResult,
   type HuskServicesReport,
   type HuskStateReport,
+  type HuskWake,
+  type HuskWakeResult,
   type Job,
   PROTOCOL_VERSION,
   peekRegisterVersion,
@@ -75,6 +77,11 @@ export interface HubHandlers {
    * that the husk is on this host.
    */
   mcp(hostId: string, request: HuskMcp): Promise<HuskMcpResult["response"]>;
+  /**
+   * Answers `husk.wake`, a wake of `hd-wake` (#771, W6). The handler
+   * checks that the husk is on this host.
+   */
+  wake(hostId: string, request: HuskWake): Promise<HuskWakeResult["response"]>;
   huskState(hostId: string, report: HuskStateReport): Promise<void>;
   /** A husk's services report. The handler checks that the husk is on this host. */
   huskServices(hostId: string, report: HuskServicesReport): Promise<void>;
@@ -749,6 +756,11 @@ export class HostHub {
         // wait for a job result that comes in a later frame of this host.
         void this.answerMcp(connection, message);
         return;
+      case "husk.wake":
+        // Not in the frame queue either: the wake waits for the thread's
+        // row lock, which a slow transaction can hold.
+        void this.answerWake(connection, message);
+        return;
       case "env.request": {
         const unavailable: EnvAnswer = {
           ok: false,
@@ -845,6 +857,44 @@ export class HostHub {
         ),
       });
     }
+  }
+
+  /** Answers one `husk.wake` with one `husk.wake.result` for its `requestId`. */
+  private async answerWake(
+    connection: Connection,
+    message: HuskWake,
+  ): Promise<void> {
+    const { hostId } = connection;
+    let response: HuskWakeResult["response"];
+    try {
+      response = this.handlers
+        ? await this.handlers.wake(hostId, message)
+        : {
+            ok: false,
+            error: {
+              code: "unavailable",
+              message: "The control plane is starting.",
+            },
+          };
+    } catch (error) {
+      this.log.error("husk wake failed", {
+        hostId,
+        huskId: message.huskId,
+        error,
+      });
+      response = {
+        ok: false,
+        error: {
+          code: "unavailable",
+          message: "The control plane could not queue the wake.",
+        },
+      };
+    }
+    this.send(connection, {
+      type: "husk.wake.result",
+      requestId: message.requestId,
+      response,
+    });
   }
 
   private sendJob(hostId: string, jobId: string, job: Job): void {

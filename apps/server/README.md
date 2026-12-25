@@ -93,6 +93,10 @@ The thread tools `list_peers` and `send_to_peer` are in `mcpTools`, and check th
 A peer message becomes a turn of the peer's owner, with the source `peer` and a header line (`harnessText` in `turns.ts`).
 `peer_receive` waits in memory (`PeerInbox`) for a new message of its peer, so it works only with one server process.
 `routes/peers.ts` has the owner's routes.
+`wakes.ts` has wakes (#771): turn-end `notify` and thread subscriptions, wakeups, `husk.wake` from `hd-wake`, and the coalescing of wake turns.
+A turn end writes its wakes to `wake_outbox` in its own transaction, and `Wakes.tick` delivers them and fires due wakeups, every 5 s after `start`.
+Each wake takes the notify thread's row lock, and a wake joins a queued wake turn under that turn's row lock, so the pump's update to running orders with it.
+[API.md](API.md#wakes) has the rules.
 
 To add the endpoint to Claude Code, follow [Use from Claude Code](#use-from-claude-code).
 

@@ -7,13 +7,14 @@ import {
   openWebSocket,
   readHostToken,
 } from "./connection.ts";
-import { IncusDriver } from "./incus.ts";
+import { IncusDriver, type IncusDriverOptions } from "./incus.ts";
 import { JobStore } from "./job-store.ts";
 import {
   DEFAULT_BACKUP_LIMIT_BYTES,
   DEFAULT_STATE_DIR,
   stateBackupDir,
 } from "./lifecycle.ts";
+import { DEFAULT_BUILD_RESERVE_GIB } from "./template.ts";
 
 export const HOST_AGENT_VERSION = "0.1.0";
 
@@ -26,7 +27,8 @@ The host token file holds the token that hd host add printed, with mode 600.
 --base is the stopped base VM that build-template jobs copy (default husk-base).
 Environment: HD_CONTROL_PLANE_URL, HD_HOST_ID, HD_HOST_TOKEN_FILE, HD_INCUS_PROJECT, HD_STATE_DIR, HD_BASE_VM,
 HD_BACKUP_LIMIT_MIB (the size limit of a stop's backup, 1 to 1024, default 100),
-HD_RUNNING_HUSKS (the planned number of husks that run at the same time, 1 to 999999, default no limit).`;
+HD_RUNNING_HUSKS (the planned number of husks that run at the same time, 1 to 999999, default no limit),
+HD_BUILD_RESERVE_GIB (the disk that the capacity report keeps free for one template build, 0 to 1024 GiB, default ${DEFAULT_BUILD_RESERVE_GIB}).`;
 
 /**
  * Reads HD_BACKUP_LIMIT_MIB as bytes. The upper bound is 1024 because
@@ -58,6 +60,34 @@ export function runningHusks(value: string | undefined): number | undefined {
   return Number(value);
 }
 
+/**
+ * Reads HD_BUILD_RESERVE_GIB, the disk in GiB that the capacity report keeps
+ * free for one template build (#768). 0 keeps no reserve.
+ */
+export function buildReserveGiB(value: string | undefined): number {
+  if (value === undefined || value === "") return DEFAULT_BUILD_RESERVE_GIB;
+  const gib = /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : Number.NaN;
+  if (!(gib >= 0 && gib <= 1024)) {
+    throw new Error(
+      `HD_BUILD_RESERVE_GIB must be a whole number from 0 to 1024, not '${value}'.`,
+    );
+  }
+  return gib;
+}
+
+/** The options of the Incus driver from the command line and the environment. */
+export function incusDriverOptions(
+  project: string,
+  base: string | undefined,
+  env: Record<string, string | undefined>,
+): IncusDriverOptions {
+  return {
+    project,
+    base: base ?? env.HD_BASE_VM,
+    buildReserveGiB: buildReserveGiB(env.HD_BUILD_RESERVE_GIB),
+  };
+}
+
 function fail(message: string): never {
   console.error(`${message}\n\n${USAGE}`);
   process.exit(2);
@@ -78,10 +108,13 @@ async function main(argv: string[]): Promise<void> {
   });
   const env = process.env;
   const project = values.project ?? env.HD_INCUS_PROJECT ?? "default";
-  const driver = new IncusDriver({
-    project,
-    base: values.base ?? env.HD_BASE_VM,
-  });
+  let options: IncusDriverOptions;
+  try {
+    options = incusDriverOptions(project, values.base, env);
+  } catch (error) {
+    fail((error as Error).message);
+  }
+  const driver = new IncusDriver(options);
 
   switch (positionals[0]) {
     case "run": {

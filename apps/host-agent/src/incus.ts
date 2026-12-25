@@ -20,6 +20,7 @@ import {
 } from "./driver.ts";
 import {
   DEFAULT_BASE,
+  DEFAULT_BUILD_RESERVE_GIB,
   TEMPLATE_LIMITS,
   type TemplateDriver,
   type TemplateOrigin,
@@ -112,6 +113,12 @@ export interface IncusDriverOptions {
   dnsTimeoutMs?: number;
   /** The pause between two DNS checks. Default 1 s. Tests shorten it. */
   dnsIntervalMs?: number;
+  /**
+   * The disk in GiB that `capacity()` keeps out of the free disk, so a
+   * template build or a `husk-base` rebuild has room (#768). Default
+   * `DEFAULT_BUILD_RESERVE_GIB`.
+   */
+  buildReserveGiB?: number;
 }
 
 type Instance = {
@@ -285,6 +292,11 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    * up the `limits.cpu` of every instance, stopped and paused ones too, but
    * CPU in a VM is a share of time, and memory and disk are the real limits.
    * So CPU never blocks a placement then (#565).
+   *
+   * The free disk is less the build reserve, never below 0 (#768). So the
+   * control plane places no husk in the room of one build, and evicts a
+   * stopped husk first when a spawn needs that room. The builds do not
+   * check the capacity, so they can use the reserve.
    */
   async capacity(): Promise<Capacity> {
     const [state, host] = (await Promise.all([
@@ -311,6 +323,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
         free: Math.max(0, Math.floor((space.total - space.used) / GiB)),
       };
     }
+    const reserve = this.options.buildReserveGiB ?? DEFAULT_BUILD_RESERVE_GIB;
+    diskGiB = { ...diskGiB, free: Math.max(0, diskGiB.free - reserve) };
     return {
       cpus:
         cpu.limit >= 0

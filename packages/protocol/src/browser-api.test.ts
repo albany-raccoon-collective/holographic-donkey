@@ -11,6 +11,7 @@ import {
   ListThreadsToolInputSchema,
   RetryRestoreRequestSchema,
   SetThreadVisibilityRequestSchema,
+  StartSubthreadToolInputSchema,
   type Thread,
   ThreadSchema,
   type ThreadVisibility,
@@ -403,5 +404,29 @@ describe("thread visibility (#718)", () => {
     expect(
       ListThreadsToolInputSchema.safeParse({ public: "true" }).success,
     ).toBe(false);
+  });
+});
+
+describe("StartSubthreadToolInputSchema (#788)", () => {
+  const base = { turnId: "6f1d2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b", text: "go" };
+
+  test("parentThreadId is optional, and is kept when given", () => {
+    expect(StartSubthreadToolInputSchema.parse(base)).toEqual(base);
+    expect(
+      StartSubthreadToolInputSchema.parse({
+        ...base,
+        parentThreadId: "thread-1",
+        title: "Sub",
+      }),
+    ).toEqual({ ...base, parentThreadId: "thread-1", title: "Sub" });
+  });
+
+  test("an empty parentThreadId, or one with a control character, is refused", () => {
+    for (const parentThreadId of ["", "thread\n1", 7]) {
+      expect(
+        StartSubthreadToolInputSchema.safeParse({ ...base, parentThreadId })
+          .success,
+      ).toBe(false);
+    }
   });
 });

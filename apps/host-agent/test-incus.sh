@@ -8,6 +8,9 @@
 # HD_INCUS_PROJECT_B at the same time (#433). Each project must have the
 # stopped base VM HD_INCUS_TEMPLATE. Each output line starts with its group
 # and project. It waits for both groups, and fails if one of them fails.
+#
+# HD_INCUS_KIND (vm or container, default vm) is the kind of the base and of
+# every husk that the tests make (#56).
 set -euo pipefail
 cd "$(dirname "$0")"
 export HD_INCUS_TEST=1

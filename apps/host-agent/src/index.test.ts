@@ -1,9 +1,12 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   backupLimitBytes,
   buildReserveGiB,
   incusDriverOptions,
+  instanceKind,
   runningHusks,
 } from "./index.ts";
 
@@ -86,6 +89,7 @@ test("HD_BUILD_RESERVE_GIB sets the build reserve in GiB, with 12 GiB when it is
 test("the Incus driver gets the build reserve from HD_BUILD_RESERVE_GIB (#768)", () => {
   expect(incusDriverOptions("p", undefined, {})).toEqual({
     project: "p",
+    kind: "vm",
     base: undefined,
     buildReserveGiB: 12,
   });
@@ -94,8 +98,64 @@ test("the Incus driver gets the build reserve from HD_BUILD_RESERVE_GIB (#768)",
       HD_BASE_VM: "base-b",
       HD_BUILD_RESERVE_GIB: "20",
     }),
-  ).toEqual({ project: "p", base: "base-a", buildReserveGiB: 20 });
+  ).toEqual({ project: "p", kind: "vm", base: "base-a", buildReserveGiB: 20 });
   expect(
     incusDriverOptions("p", undefined, { HD_BASE_VM: "base-b" }).base,
   ).toBe("base-b");
+});
+
+test("--instance-kind and HD_INSTANCE_KIND set the kind, with vm when neither is set (#56 D1)", () => {
+  expect(instanceKind(undefined)).toBe("vm");
+  expect(instanceKind("")).toBe("vm");
+  expect(instanceKind("vm")).toBe("vm");
+  expect(instanceKind("container")).toBe("container");
+  for (const value of ["lxc", "VM", "Container", " vm", "virtual-machine"]) {
+    expect(() => instanceKind(value)).toThrow(
+      `The instance kind must be vm or container, not '${value}'.`,
+    );
+  }
+  const env = { HD_INSTANCE_KIND: "container" };
+  expect(incusDriverOptions("p", undefined, env).kind).toBe("container");
+  // The flag wins over the environment.
+  expect(incusDriverOptions("p", undefined, env, "vm").kind).toBe("vm");
+  expect(() =>
+    incusDriverOptions("p", undefined, { HD_INSTANCE_KIND: "x" }),
+  ).toThrow("The instance kind must be vm or container, not 'x'.");
+});
+
+const stubDir = mkdtempSync(join(tmpdir(), "index-incus-stub-"));
+afterAll(() => rmSync(stubDir, { recursive: true, force: true }));
+
+test("run does not start with a bad instance kind", () => {
+  const r = run({ HD_INSTANCE_KIND: "lxc" });
+  expect(r.exitCode).toBe(2);
+  expect(r.stderr.toString()).toContain(
+    "The instance kind must be vm or container, not 'lxc'.",
+  );
+});
+
+test("run as container does not start on a dir pool, and says what to change, before it reads the host token (#56 D5)", () => {
+  // A stub incus on PATH: a restricted project, and a dir pool.
+  writeFileSync(
+    join(stubDir, "incus"),
+    `#!/bin/sh
+case "$*" in
+  *"/1.0/projects/"*) echo '{"config":{"restricted":"true"}}' ;;
+  *"/profiles/default"*) echo '{"devices":{"root":{"type":"disk","path":"/","pool":"default"}}}' ;;
+  *"/storage-pools/default"*) echo '{"driver":"dir"}' ;;
+  *) exit 1 ;;
+esac
+`,
+  );
+  chmodSync(join(stubDir, "incus"), 0o755);
+  const r = run({
+    HD_INSTANCE_KIND: "container",
+    PATH: `${stubDir}:${process.env.PATH ?? ""}`,
+  });
+  expect(r.exitCode).toBe(1);
+  const stderr = r.stderr.toString();
+  expect(stderr).toContain(
+    "The host agent does not run container husks here: the storage pool default of the default profile's root disk uses the dir driver",
+  );
+  expect(stderr).not.toContain("host-token");
 });

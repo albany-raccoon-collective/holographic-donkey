@@ -209,7 +209,7 @@ printf '%s\\n' "$*" >> '${log}'
  */
 function templateStub(
   name: string,
-  instances: { name: string; config: Record<string, string> }[],
+  instances: { name: string; type?: string; config: Record<string, string> }[],
 ): string {
   const path = join(dir, `incus-${name}`);
   const cases = instances
@@ -225,6 +225,7 @@ case "$*" in
 ${cases}
   *"/1.0/instances?recursion=1"*) echo '${JSON.stringify(instances)}' ;;
   "query -- /1.0/instances/"*) echo 'Error: Instance not found' >&2; exit 1 ;;
+  *" -- systemctl is-system-running --wait") echo running ;;
 esac
 `,
   );
@@ -818,3 +819,435 @@ esac
     }
   }
 });
+
+/**
+ * A stub incus for the start check of a container host (#56 D4, D5): the
+ * project's config and the driver of the root disk's pool.
+ */
+function hostStub(
+  name: string,
+  config: Record<string, string>,
+  poolDriver: string,
+): string {
+  const path = join(dir, `incus-host-${name}`);
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/projects/p?"*) echo '${JSON.stringify({ name: "p", config })}' ;;
+  *"/profiles/default"*) echo '{"devices":{"root":{"type":"disk","path":"/","pool":"pool-a"}}}' ;;
+  *"/storage-pools/pool-a?"*) echo '{"name":"pool-a","driver":"${poolDriver}"}' ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+const RESTRICTED = { restricted: "true" };
+
+test("a container host on a restricted project with a btrfs pool passes the start check, and a VM host checks nothing (#56 D4)", async () => {
+  for (const config of [
+    RESTRICTED,
+    {
+      ...RESTRICTED,
+      "restricted.containers.privilege": "isolated",
+      "restricted.containers.nesting": "block",
+    },
+  ]) {
+    const incus = hostStub("ok", config, "btrfs");
+    await new IncusDriver({
+      project: "p",
+      incus,
+      kind: "container",
+    }).checkHost();
+  }
+  writeFileSync(log, "");
+  const vm = hostStub("vm", {}, "dir");
+  await new IncusDriver({ project: "p", incus: vm }).checkHost();
+  await new IncusDriver({ project: "p", incus: vm, kind: "vm" }).checkHost();
+  expect(readFileSync(log, "utf8")).toBe("");
+});
+
+test("a container host does not start on a project that is not restricted, allows privileged containers or nesting, or on a dir pool, and the error says what to change (#56 D4, D5)", async () => {
+  const cases: [string, Record<string, string>, string, string][] = [
+    [
+      "open",
+      {},
+      "btrfs",
+      "the Incus project p is not restricted: set restricted=true",
+    ],
+    [
+      "unrestricted",
+      { restricted: "false" },
+      "zfs",
+      "the Incus project p is not restricted: set restricted=true",
+    ],
+    [
+      "privileged",
+      { ...RESTRICTED, "restricted.containers.privilege": "allow" },
+      "btrfs",
+      "the Incus project p allows privileged containers: unset restricted.containers.privilege, or set it to unprivileged or isolated",
+    ],
+    [
+      "nesting",
+      { ...RESTRICTED, "restricted.containers.nesting": "allow" },
+      "btrfs",
+      "the Incus project p allows container nesting: unset restricted.containers.nesting, or set it to block",
+    ],
+    [
+      "dir",
+      RESTRICTED,
+      "dir",
+      "the storage pool pool-a of the default profile's root disk uses the dir driver, which does not limit a container's disk",
+    ],
+  ];
+  for (const [name, config, pool, message] of cases) {
+    const incus = hostStub(name, config, pool);
+    const driver = new IncusDriver({ project: "p", incus, kind: "container" });
+    const error = await driver.checkHost().catch((e) => e);
+    expect([name, error]).toEqual([name, expect.any(Error)]);
+    expect(error.message).toStartWith(
+      "The host agent does not run container husks here: ",
+    );
+    expect([name, error.message]).toEqual([
+      name,
+      expect.stringContaining(message),
+    ]);
+  }
+  // Every problem is in one error.
+  const all = hostStub(
+    "all",
+    {
+      "restricted.containers.privilege": "allow",
+      "restricted.containers.nesting": "allow",
+    },
+    "dir",
+  );
+  const error = await new IncusDriver({
+    project: "p",
+    incus: all,
+    kind: "container",
+  })
+    .checkHost()
+    .catch((e) => e);
+  expect(error.message.split("; ")).toHaveLength(4);
+});
+
+const containerBase = {
+  name: "base",
+  type: "container",
+  config: { "volatile.uuid": "uuid-new" },
+};
+
+test("a container spawn and a container build copy with security.idmap.isolated=true, and a VM copy without it (#56 D4)", async () => {
+  const containers = templateStub("isolated", [
+    containerBase,
+    { name: "tpl-a", type: "container", config: {} },
+  ]);
+  const driver = new IncusDriver({
+    project: "p",
+    incus: containers,
+    base: "base",
+    kind: "container",
+  });
+  writeFileSync(log, "");
+  await driver.spawn("husk-1", "tpl-a", size);
+  await driver.startBuild("build-1", size);
+  const copies = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.includes(" copy "));
+  expect(copies).toHaveLength(2);
+  for (const copy of copies) {
+    expect(copy).toContain(" -c security.idmap.isolated=true ");
+  }
+
+  const vms = templateStub("not-isolated", [
+    { ...containerBase, type: "virtual-machine" },
+    { name: "tpl-a", type: "virtual-machine", config: {} },
+  ]);
+  const vm = new IncusDriver({ project: "p", incus: vms, base: "base" });
+  writeFileSync(log, "");
+  await vm.spawn("husk-1", "tpl-a", size);
+  await vm.startBuild("build-1", size);
+  const vmCopies = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.includes(" copy "));
+  expect(vmCopies).toHaveLength(2);
+  for (const copy of vmCopies) expect(copy).not.toContain("security.idmap");
+});
+
+for (const [kind, other] of [
+  ["vm", "container"],
+  ["container", "virtual-machine"],
+] as const) {
+  test(`on a ${kind} host, a template that is a ${other} is stale, and a spawn from it fails with no-template and deletes it (#56 D9)`, async () => {
+    const own = kind === "vm" ? "virtual-machine" : "container";
+    const incus = templateStub(`kind-${kind}`, [
+      { ...containerBase, type: own },
+      { name: "tpl-other", type: other, config: {} },
+      { name: "tpl-own", type: own, config: {} },
+    ]);
+    const driver = new IncusDriver({ project: "p", incus, base: "base", kind });
+    expect(await driver.templateState("tpl-other")).toBe("stale");
+    expect(await driver.templateState("tpl-own")).toBe("current");
+    writeFileSync(log, "");
+    const error = await driver
+      .spawn("husk-1", "tpl-other", size)
+      .catch((e) => e);
+    expect(error).toBeInstanceOf(JobFailure);
+    expect(error.code).toBe("no-template");
+    expect(error.message).toContain(`is not a ${kind}`);
+    const lines = readFileSync(log, "utf8").split("\n");
+    expect(lines.some((l) => l.includes(" copy "))).toBe(false);
+    expect(lines).toContain("--project p delete -f -- tpl-other");
+  });
+
+  test(`on a ${kind} host, a build from a base that is a ${other} fails before the copy and says why (#56 D9)`, async () => {
+    const incus = templateStub(`base-${kind}`, [
+      { ...containerBase, type: other },
+    ]);
+    const driver = new IncusDriver({ project: "p", incus, base: "base", kind });
+    writeFileSync(log, "");
+    const error = await driver.startBuild("build-1", size).catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toBe(
+      `the base VM base is a ${other}, but this host runs ${kind === "vm" ? "virtual-machine" : "container"} husks: build it again with husk/build-base.sh --kind ${kind}`,
+    );
+    expect(readFileSync(log, "utf8")).not.toContain(" copy ");
+  });
+}
+
+/**
+ * A stub incus for a container whose systemd prints the given states, one
+ * for each `systemctl is-system-running --wait`, then the last one again.
+ */
+function systemdStub(name: string, states: string[]): string {
+  const path = join(dir, `incus-systemd-${name}`);
+  const tries = join(dir, `systemd-tries-${name}`);
+  writeFileSync(tries, "");
+  const husk = vmName("husk-1");
+  const cases = states
+    .map((state, i) => `    ${i + 1}) s=${state} ;;`)
+    .join("\n");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/${husk}"*) echo '{"name":"${husk}","type":"container","status":"Stopped","config":{}}' ;;
+  *"/instances/tpl-a"*) echo '{"name":"tpl-a","type":"container","config":{}}' ;;
+  *"/instances/base"*) echo '{"name":"base","type":"container","config":{"volatile.uuid":"uuid-new"}}' ;;
+  *" systemctl is-system-running --wait")
+    echo x >> '${tries}'
+    s=${states.at(-1)}
+    case "$(wc -l < '${tries}')" in
+${cases}
+    esac
+    echo "$s"
+    [ "$s" = running ]
+    ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+for (const action of ["spawn", "wake", "build"] as const) {
+  const run = async (driver: IncusDriver) => {
+    if (action === "spawn") await driver.spawn("husk-1", "tpl-a", size);
+    else if (action === "wake") await driver.wake("husk-1");
+    else await driver.startBuild("build-1", size);
+  };
+
+  test(`a container ${action} waits for systemd after the agent answers and before the DNS wait, and accepts degraded (#56 D4)`, async () => {
+    for (const last of ["running", "degraded"]) {
+      const incus = systemdStub(`${action}-${last}`, [
+        "starting",
+        "initializing",
+        last,
+      ]);
+      const driver = new IncusDriver({
+        project: "p",
+        incus,
+        base: "base",
+        kind: "container",
+      });
+      writeFileSync(log, "");
+      await run(driver);
+      const calls = readFileSync(log, "utf8").split("\n");
+      const agent = calls.findIndex((l) => l.endsWith(" -- true"));
+      const systemd = calls.findIndex((l) =>
+        l.endsWith(" -- systemctl is-system-running --wait"),
+      );
+      const dns = calls.findIndex((l) => l.includes(" getent hosts "));
+      expect(agent).toBeGreaterThan(-1);
+      expect(systemd).toBeGreaterThan(agent);
+      expect(dns).toBeGreaterThan(systemd);
+      expect(calls.filter((l) => l.includes("is-system-running"))).toHaveLength(
+        3,
+      );
+    }
+  });
+
+  test(`a container ${action} whose systemd never runs fails with a timeout that names the state, and a VM ${action} does not wait for systemd (#56 D4)`, async () => {
+    const incus = systemdStub(`${action}-never`, ["maintenance"]);
+    const driver = new IncusDriver({
+      project: "p",
+      incus,
+      base: "base",
+      kind: "container",
+      bootTimeoutMs: 300,
+    });
+    const started = Date.now();
+    const error = await run(driver).catch((e) => e);
+    expect(error).toBeInstanceOf(JobFailure);
+    expect(error.code).toBe("timeout");
+    expect(error.message).toContain(
+      "did not reach the systemd state running or degraded within 300 ms (last state: maintenance)",
+    );
+    expect(Date.now() - started).toBeLessThan(5000);
+
+    const vm = new IncusDriver({ project: "p", incus, base: "base" });
+    writeFileSync(log, "");
+    // The stub's instances are containers, so only the spawn and the wake
+    // of a VM host get past the kind checks; the build refuses the base.
+    if (action === "wake") {
+      await run(vm);
+      expect(readFileSync(log, "utf8")).not.toContain("is-system-running");
+    }
+  });
+}
+
+test("a container reclaim runs nothing in the husk and does not wait, because a container has no guest kernel", async () => {
+  const path = join(dir, "incus-reclaim-container");
+  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexit 1\n`);
+  chmodSync(path, 0o755);
+  writeFileSync(log, "");
+  const driver = new IncusDriver({
+    project: "p",
+    incus: path,
+    kind: "container",
+  });
+  const started = Date.now();
+  await driver.reclaim("husk-1");
+  expect(Date.now() - started).toBeLessThan(500);
+  expect(readFileSync(log, "utf8")).toBe("");
+});
+
+/**
+ * A stub incus for the boot wait of a wake (#56 D4). `incus exec -- true`
+ * fails its first `agentFailures` tries, each after `failSleep` s, or always
+ * with -1. `systemd` is what `systemctl is-system-running --wait` does:
+ * print a state, or `hang` for 30 s. `exec sleep` so a kill ends it.
+ */
+function bootStub(
+  name: string,
+  agentFailures: number,
+  systemd: "running" | "maintenance" | "hang",
+  failSleep = 0,
+): string {
+  const path = join(dir, `incus-boot-${name}`);
+  const tries = join(dir, `boot-tries-${name}`);
+  writeFileSync(tries, "");
+  const husk = vmName("husk-1");
+  const answer =
+    systemd === "hang"
+      ? "exec sleep 30"
+      : `echo ${systemd}; [ ${systemd} = running ]`;
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/${husk}"*) echo '{"name":"${husk}","status":"Stopped","config":{}}' ;;
+  *" -- true")
+    echo x >> '${tries}'
+    if [ ${agentFailures} -lt 0 ] || [ "$(wc -l < '${tries}')" -le ${agentFailures} ]; then
+      sleep ${failSleep}
+      echo 'Error: VM agent not running' >&2
+      exit 1
+    fi
+    ;;
+  *" -- systemctl is-system-running --wait") ${answer} ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("a container whose agent answers late and whose systemd never runs fails within the one boot time limit, not a second one (#56 D4)", async () => {
+  // Two failed tries take about 2 × (0.15 s + 0.2 s), so the agent answers
+  // at about 0.7 s of the 1 s limit. A second limit for systemd would end
+  // at about 1.7 s or later.
+  const incus = bootStub("late-agent", 2, "maintenance", 0.15);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    kind: "container",
+    bootTimeoutMs: 1000,
+  });
+  writeFileSync(log, "");
+  const started = Date.now();
+  const error = await driver.wake("husk-1").catch((e) => e);
+  const elapsed = Date.now() - started;
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(error.message).toContain(
+    "did not reach the systemd state running or degraded within 1000 ms (last state: maintenance)",
+  );
+  expect(readFileSync(log, "utf8").includes("is-system-running --wait")).toBe(
+    true,
+  );
+  expect(elapsed).toBeGreaterThanOrEqual(1000);
+  expect(elapsed).toBeLessThan(1600);
+});
+
+test("a container whose systemctl is-system-running --wait hangs is stopped at the boot deadline (#56 D4)", async () => {
+  const incus = bootStub("hang", 0, "hang");
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    kind: "container",
+    bootTimeoutMs: 500,
+  });
+  const started = Date.now();
+  const error = await driver.wake("husk-1").catch((e) => e);
+  const elapsed = Date.now() - started;
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(error.message).toContain(
+    "did not reach the systemd state running or degraded within 500 ms",
+  );
+  // The 30 s hang was killed at the deadline.
+  expect(elapsed).toBeGreaterThanOrEqual(500);
+  expect(elapsed).toBeLessThan(2000);
+}, 10_000);
+
+for (const kind of ["vm", "container"] as const) {
+  test(`a ${kind} whose agent never answers fails with a timeout and waits for nothing after it (#56 D4)`, async () => {
+    const incus = bootStub(`never-${kind}`, -1, "running");
+    const driver = new IncusDriver({
+      project: "p",
+      incus,
+      kind,
+      bootTimeoutMs: 400,
+    });
+    writeFileSync(log, "");
+    const started = Date.now();
+    const error = await driver.wake("husk-1").catch((e) => e);
+    expect(error).toBeInstanceOf(JobFailure);
+    expect(error.code).toBe("timeout");
+    expect(error.message).toBe(
+      `VM ${vmName("husk-1")} did not answer incus exec within 400 ms`,
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    const calls = readFileSync(log, "utf8");
+    expect(calls.includes("is-system-running")).toBe(false);
+    expect(calls.includes("getent")).toBe(false);
+  });
+}

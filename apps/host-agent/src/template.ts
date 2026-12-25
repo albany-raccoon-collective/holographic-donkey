@@ -14,6 +14,9 @@ import runnerUnit from "../../../husk/agent-runner.service" with {
 import socketUnit from "../../../husk/agent-runner.socket" with {
   type: "text",
 };
+import runnerHardening from "../../../husk/agent-runner-hardening.conf" with {
+  type: "text",
+};
 import apiKeyHelper from "../../../husk/api-key-helper.sh" with {
   type: "text",
 };
@@ -138,12 +141,36 @@ export const INSTALL_INCUS_TIMEOUT_MS = 10 * 60_000;
 export const INSTALL_INCUS_SCRIPT = `${zabblyLib}\n${installIncusScript}`;
 
 /**
+ * The drop-in that gives the runner unit its hardening back in a container
+ * (#56 D3). Its name sorts after the LXC generator's `zzz-lxc-service.conf`.
+ */
+export const RUNNER_HARDENING_PATH =
+  "/etc/systemd/system/agent-runner.service.d/zzzz-holographic-donkey.conf";
+
+/**
+ * The properties of `agent-runner.service` that `systemctl show` must give
+ * after a `daemon-reload` in a build (#56 D3), in both kinds of husk. The
+ * build also checks `DropInPaths`: see `checkRunnerUnit`.
+ */
+export const RUNNER_PROPERTIES: Record<string, string> = {
+  NoNewPrivileges: "yes",
+  ProtectSystem: "strict",
+  ProtectHome: "read-only",
+  PrivateDevices: "yes",
+  ProtectKernelTunables: "yes",
+  ProtectControlGroups: "yes",
+  CapabilityBoundingSet: "cap_setgid cap_setuid cap_setpcap",
+  AmbientCapabilities: "cap_setgid cap_setuid cap_setpcap",
+};
+
+/**
  * The files that the agent runner, the token relay, and the terminal depend
  * on, and the text they must have. `.agents/setup` runs as root, so the
  * build checks that it did not change them.
  */
 export const CHECKED_FILES: [path: string, text: string][] = [
   ["/etc/systemd/system/agent-runner.service", runnerUnit],
+  [RUNNER_HARDENING_PATH, runnerHardening],
   ["/etc/systemd/system/agent-runner.socket", socketUnit],
   ["/usr/local/bin/hd-api-key-helper", apiKeyHelper],
   ["/etc/systemd/system/hd-terminal.service", terminalUnit],
@@ -167,7 +194,7 @@ export interface BuildOptions {
 /**
  * Builds the project's template at `job.baseCommit`: copies the base VM,
  * clones the repo, runs `.agents/setup` as root with the project's secrets,
- * checks CHECKED_FILES, deletes the env files, and keeps the stopped VM as
+ * checks the runner unit's properties and CHECKED_FILES, deletes the env files, and keeps the stopped VM as
  * the template. Then it deletes the project's older templates. A failed
  * build deletes its VM and saves no template. Returns the template's name.
  * The caller runs one build at a time.
@@ -192,6 +219,11 @@ export async function buildProjectTemplate(
     const baseUuid = await driver.startBuild(buildId, SETUP_SIZE);
     await installHuskFiles(driver, buildId);
     await checkFiles(driver, buildId, (path) => `the base VM's ${path}`);
+    const dropIns = await checkRunnerUnit(
+      driver,
+      buildId,
+      "the base VM's agent-runner.service",
+    );
     log(`cloning ${job.project.repo} at ${job.baseCommit}`);
     await cloneRepo(driver, buildId, job.project, await cloneToken());
     await checkout(driver, buildId, job);
@@ -207,6 +239,13 @@ export async function buildProjectTemplate(
     await writeSetupEnv(driver, buildId, entries);
     const mask = new SecretMask(entries, SETUP_OUTPUT_MASK);
     await runSetup(driver, buildId, mask, log);
+    // The unit check first, so its error names the property that changed.
+    await checkRunnerUnit(
+      driver,
+      buildId,
+      ".agents/setup changed agent-runner.service",
+      dropIns,
+    );
     await checkFiles(
       driver,
       buildId,
@@ -502,6 +541,72 @@ async function checkFiles(
       );
     }
   }
+}
+
+/** How long the `daemon-reload` and `systemctl show` of the runner check can take. */
+export const RUNNER_CHECK_TIMEOUT_MS = 60_000;
+
+/**
+ * Runs `systemctl daemon-reload` in the build VM, so systemd reads the unit
+ * files and drop-ins as a new boot would (the generators run again too), then
+ * compares the properties of `agent-runner.service` with RUNNER_PROPERTIES
+ * (#56 D3). `.agents/setup` runs as root, so it could add a drop-in that
+ * turns a setting off, or delete RUNNER_HARDENING_PATH.
+ *
+ * `DropInPaths` must end with RUNNER_HARDENING_PATH, so no drop-in comes
+ * after it. With `expected`, the list from the check before setup, it must
+ * also be the same list, so setup added and removed no drop-in. Fails with
+ * `<reason>: <property> is ...` and returns the `DropInPaths` list.
+ */
+export async function checkRunnerUnit(
+  driver: HuskDriver,
+  buildId: string,
+  reason: string,
+  expected?: string[],
+): Promise<string[]> {
+  const reload = await driver.exec(buildId, ["systemctl", "daemon-reload"], {
+    user: "root",
+    timeoutMs: RUNNER_CHECK_TIMEOUT_MS,
+  });
+  if (reload.exitCode !== 0) {
+    throw new Error(`systemctl daemon-reload failed: ${outputError(reload)}`);
+  }
+  const names = [...Object.keys(RUNNER_PROPERTIES), "DropInPaths"];
+  const show = await driver.exec(
+    buildId,
+    ["systemctl", "show", "agent-runner.service", "-p", names.join(",")],
+    { user: "root", timeoutMs: RUNNER_CHECK_TIMEOUT_MS },
+  );
+  if (show.exitCode !== 0) {
+    throw new Error(
+      `systemctl show agent-runner.service failed: ${outputError(show)}`,
+    );
+  }
+  const found = new Map<string, string>();
+  for (const line of show.stdout.split("\n")) {
+    const at = line.indexOf("=");
+    if (at > 0) found.set(line.slice(0, at), line.slice(at + 1).trim());
+  }
+  for (const [name, value] of Object.entries(RUNNER_PROPERTIES)) {
+    const got = found.get(name);
+    if (got !== value) {
+      throw new Error(
+        `${reason}: ${name} is ${got === undefined ? "missing" : JSON.stringify(got)}, not ${JSON.stringify(value)}`,
+      );
+    }
+  }
+  const dropIns = (found.get("DropInPaths") ?? "").split(/\s+/).filter(Boolean);
+  if (dropIns.at(-1) !== RUNNER_HARDENING_PATH) {
+    throw new Error(
+      `${reason}: DropInPaths is ${JSON.stringify(dropIns.join(" "))}, and its last entry is not ${RUNNER_HARDENING_PATH}. A base VM from before #56 has no such drop-in: build it again with husk/build-base.sh`,
+    );
+  }
+  if (expected && dropIns.join(" ") !== expected.join(" ")) {
+    throw new Error(
+      `${reason}: DropInPaths is ${JSON.stringify(dropIns.join(" "))}, not ${JSON.stringify(expected.join(" "))}`,
+    );
+  }
+  return dropIns;
 }
 
 /**

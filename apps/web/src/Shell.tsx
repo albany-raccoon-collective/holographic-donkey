@@ -4,6 +4,7 @@ import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
 import { isSubthread, SubthreadBadge } from "./thread/ThreadFamily.tsx";
+import { PublicBadge } from "./thread/Visibility.tsx";
 import { ErrorText, useLoad } from "./ui.tsx";
 
 /**
@@ -41,12 +42,24 @@ export function Shell({
         : Promise.resolve(undefined),
     [deletedOpen, path],
   );
+  // The Public section (#718) works in the same way: the public threads that
+  // the user is not a member of load only while it is open.
+  const publicOpen = !collapsed[PUBLIC];
+  const publicThreads = useLoad(
+    () =>
+      publicOpen
+        ? api.get<{ threads: Thread[] }>("/api/threads?public=true")
+        : Promise.resolve(undefined),
+    [publicOpen, path],
+  );
   const reloadThreads = threads.reload;
   const reloadDeleted = deleted.reload;
+  const reloadPublic = publicThreads.reload;
   const reload = useCallback(() => {
     reloadThreads();
     reloadDeleted();
-  }, [reloadThreads, reloadDeleted]);
+    reloadPublic();
+  }, [reloadThreads, reloadDeleted, reloadPublic]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -184,43 +197,36 @@ export function Shell({
           {threads.data && all.length === 0 && (
             <p className="muted small sidebar-empty">No threads yet.</p>
           )}
-          <section aria-label={DELETED} className="sidebar-deleted">
-            <h2 className="sidebar-label">
-              <button
-                type="button"
-                className="sidebar-group"
-                aria-expanded={deletedOpen}
-                aria-controls={groupId(DELETED)}
-                onClick={() => toggle(DELETED)}
-              >
-                <span className="sidebar-group-name">{DELETED}</span>
-                {deletedOpen && deleted.data && (
-                  <span className="sidebar-count">
-                    {deleted.data.threads.length}
-                  </span>
-                )}
-              </button>
-            </h2>
-            <div id={groupId(DELETED)} hidden={!deletedOpen}>
-              <ErrorText error={deletedOpen ? deleted.error : null} />
-              {deletedOpen && deleted.data?.threads.length === 0 && (
-                <p className="muted small sidebar-empty">No deleted threads.</p>
-              )}
-              <ul>
-                {deletedOpen &&
-                  deleted.data?.threads.map((thread) => (
-                    <li key={thread.id}>
-                      <ThreadLink
-                        thread={thread}
-                        me={user}
-                        path={path}
-                        onNavigate={close}
-                      />
-                    </li>
-                  ))}
-              </ul>
-            </div>
-          </section>
+          <LazySection
+            name={PUBLIC}
+            open={publicOpen}
+            loaded={publicThreads}
+            empty="No public threads of other users."
+            onToggle={() => toggle(PUBLIC)}
+            renderThread={(thread) => (
+              <ThreadLink
+                thread={thread}
+                me={user}
+                path={path}
+                onNavigate={close}
+              />
+            )}
+          />
+          <LazySection
+            name={DELETED}
+            open={deletedOpen}
+            loaded={deleted}
+            empty="No deleted threads."
+            onToggle={() => toggle(DELETED)}
+            renderThread={(thread) => (
+              <ThreadLink
+                thread={thread}
+                me={user}
+                path={path}
+                onNavigate={close}
+              />
+            )}
+          />
         </nav>
         <nav className="sidebar-foot" aria-label="Pages">
           {navLink("/projects", "Projects")}
@@ -244,10 +250,67 @@ export function Shell({
 export const COLLAPSED_PREF = "sidebar.collapsed";
 /** The sidebar section of the deleted threads (#717). */
 const DELETED = "Deleted";
+/** The sidebar section of other users' public threads (#718). */
+const PUBLIC = "Public";
 const DEFAULT_COLLAPSED: Record<string, boolean> = {
   Archived: true,
+  [PUBLIC]: true,
   [DELETED]: true,
 };
+
+/**
+ * A sidebar section that loads its threads only while it is open, such as
+ * Deleted (#717) and Public (#718). The count shows once they loaded.
+ */
+function LazySection({
+  name,
+  open,
+  loaded,
+  empty,
+  onToggle,
+  renderThread,
+}: {
+  name: string;
+  open: boolean;
+  loaded: { data?: { threads: Thread[] }; error: string | null };
+  empty: string;
+  onToggle: () => void;
+  renderThread: (thread: Thread) => ReactNode;
+}) {
+  return (
+    <section
+      aria-label={name}
+      className={`sidebar-lazy sidebar-${name.toLowerCase()}`}
+    >
+      <h2 className="sidebar-label">
+        <button
+          type="button"
+          className="sidebar-group"
+          aria-expanded={open}
+          aria-controls={groupId(name)}
+          onClick={onToggle}
+        >
+          <span className="sidebar-group-name">{name}</span>
+          {open && loaded.data && (
+            <span className="sidebar-count">{loaded.data.threads.length}</span>
+          )}
+        </button>
+      </h2>
+      <div id={groupId(name)} hidden={!open}>
+        <ErrorText error={open ? loaded.error : null} />
+        {open && loaded.data?.threads.length === 0 && (
+          <p className="muted small sidebar-empty">{empty}</p>
+        )}
+        <ul>
+          {open &&
+            loaded.data?.threads.map((thread) => (
+              <li key={thread.id}>{renderThread(thread)}</li>
+            ))}
+        </ul>
+      </div>
+    </section>
+  );
+}
 
 const isCollapsedMap = (value: unknown): value is Record<string, boolean> =>
   typeof value === "object" &&
@@ -278,7 +341,9 @@ function ThreadLink({
   onNavigate: () => void;
 }) {
   const to = `/threads/${encodeURIComponent(thread.id)}`;
-  const shared = thread.members.some((m) => m.id !== me.id);
+  // Shared is for the reader's own threads. A public thread of other users
+  // is not shared with the reader (#718).
+  const shared = thread.member && thread.members.some((m) => m.id !== me.id);
   return (
     <Link
       to={to}
@@ -292,6 +357,7 @@ function ThreadLink({
         </strong>
         {isSubthread(thread) && <SubthreadBadge />}
         {shared && <span className="badge shared">Shared</span>}
+        <PublicBadge visibility={thread.visibility} />
       </span>
       <span className="sidebar-meta muted">
         <span className="sidebar-repo">{thread.repo}</span>

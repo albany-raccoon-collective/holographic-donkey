@@ -708,17 +708,38 @@ describe("delete_husk", () => {
     expect(hidden.error.code).toBe("not-found");
     expect(host.agent.husks.get(huskId as string)).toBe("running");
 
+    // The delete runs in the background (#780): get_thread shows the end.
+    // A held lock keeps it running, so a second call comes during it: it
+    // gets started: true too, and writes no second audit row.
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const held = (
+      h.app.services.turns as unknown as {
+        withThread(threadId: string, fn: () => Promise<void>): Promise<void>;
+      }
+    ).withThread(shared, () => released);
     const deleted = await asAlice.call("delete_husk", { threadId: shared });
-    expect(deleted).toEqual({ deleted: true });
+    expect(deleted).toEqual({ started: true });
+    const during = await asAlice.call("delete_husk", { threadId: shared });
+    expect(during).toEqual({ started: true });
+    expect(
+      (await asAlice.call("get_thread", { threadId: shared })).thread.husk
+        .state,
+    ).toBe("deleting");
+    release();
+    await held;
+    await h.app.services.turns.idle();
     expect(host.agent.husks.get(huskId as string)).toBe("deleted");
     expect(host.agent.backups.has(huskId as string)).toBe(true);
     const view = (await asAlice.call("get_thread", { threadId: shared }))
       .thread;
     expect(view.husk.state).toBe("deleted");
     expect(view.members).toHaveLength(2);
-    // Nothing more to delete: success, deleted false, and no second row.
+    // Nothing more to delete: success, started false, and no second row.
     const again = await asAlice.call("delete_husk", { threadId: shared });
-    expect(again).toEqual({ deleted: false });
+    expect(again).toEqual({ started: false });
 
     expect(
       (await auditRows()).filter((r) => r.action === "mcp.husk-deleted"),

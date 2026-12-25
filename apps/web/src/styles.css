@@ -1356,3 +1356,17 @@ button.link:hover:not(:disabled) {
 .page h3.host-auto-update-title {
   margin: 24px 0 4px;
 }
+
+/* Thread visibility (#718). */
+.badge.public {
+  background: #e6fcf5;
+  color: #087f5b;
+}
+
+.visibility-form .row {
+  margin-bottom: 8px;
+}
+
+.visibility-warning p {
+  margin: 4px 0;
+}

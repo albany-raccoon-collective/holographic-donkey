@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DELETE_HUSK_STATUS,
+  DeleteHuskRequestSchema,
+  DeleteHuskResponseSchema,
+  DeleteHuskToolResultSchema,
+  HUSK_DELETE_FAILED_KIND,
+  HuskViewStateSchema,
   ListThreadsQuerySchema,
   ListThreadsToolInputSchema,
   RetryRestoreRequestSchema,
@@ -189,6 +195,41 @@ describe("deleted threads (#717)", () => {
   test("an undelete has an empty body and answers 204", () => {
     expect(UndeleteThreadRequestSchema.parse({})).toEqual({});
     expect(UNDELETE_THREAD_STATUS).toBe(204);
+  });
+
+  test("a Delete husk has an empty body and answers 202 with the thread (#780)", () => {
+    expect(DeleteHuskRequestSchema.parse({})).toEqual({});
+    expect(DELETE_HUSK_STATUS).toBe(202);
+    const deleting: Thread = {
+      ...thread,
+      husk: {
+        state: "deleting",
+        lastUsedAt: "2026-12-25T00:00:00.000Z",
+        stopsAt: null,
+        deletesAt: null,
+        restored: null,
+      },
+    };
+    expect(DeleteHuskResponseSchema.parse({ thread: deleting })).toEqual({
+      thread: deleting,
+    });
+    expect(
+      DeleteHuskResponseSchema.safeParse({ thread: deleting, extra: 1 })
+        .success,
+    ).toBe(false);
+  });
+
+  test("deleting is a husk view state, and not a host state (#780)", () => {
+    expect(HuskViewStateSchema.parse("deleting")).toBe("deleting");
+    expect(HuskViewStateSchema.safeParse("deletin").success).toBe(false);
+  });
+
+  test("delete_husk returns started, and a failed delete has a notice kind (#780)", () => {
+    expect(DeleteHuskToolResultSchema.parse({ started: false })).toEqual({
+      started: false,
+    });
+    expect(DeleteHuskToolResultSchema.safeParse({}).success).toBe(false);
+    expect(HUSK_DELETE_FAILED_KIND).toBe("husk-delete-failed");
   });
 
   test("a retry restore has an empty body", () => {

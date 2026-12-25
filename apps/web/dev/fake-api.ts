@@ -1424,6 +1424,8 @@ export function createFakeApi({
             ? iso(husk.lastUsedAt + DELETE_AFTER_MS)
             : null,
         restored: husk.restored,
+        // The fake has VM hosts only, as the server until #758.
+        kind: "vm",
       },
       activeTurnId: t.activeTurnId,
       turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),

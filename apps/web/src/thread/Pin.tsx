@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Thread } from "../api.ts";
+import type { Family, FamilyNode } from "../threadGroups.ts";
 import { ErrorText, useAction } from "../ui.tsx";
 
 /**
@@ -11,14 +12,28 @@ import { ErrorText, useAction } from "../ui.tsx";
 export const pinPath = (threadId: string) =>
   `/api/threads/${encodeURIComponent(threadId)}/pin`;
 
+/** The newest pin of a thread in the group, or null if none is pinned. */
+function newestPin(node: FamilyNode): string | null {
+  let newest = node.thread.pinned ? (node.thread.pinnedAt ?? "") : null;
+  for (const child of node.children) {
+    const pin = newestPin(child);
+    if (pin !== null && (newest === null || pin > newest)) newest = pin;
+  }
+  return newest;
+}
+
 /**
- * The pinned threads, newest pin first. A deleted thread is never pinned in
- * the list: the server does not list it, and the Deleted section has it.
+ * The groups (#782) in Pinned, newest pin first (#784). A pinned thread
+ * brings its whole group: its top thread and all the subthreads. A deleted
+ * thread is never pinned in the list: the server does not list it, and the
+ * Deleted section has it.
  */
-export function pinnedThreads(threads: Thread[]): Thread[] {
-  return threads
-    .filter((t) => t.pinned && !t.deletedAt)
-    .sort((a, b) => (b.pinnedAt ?? "").localeCompare(a.pinnedAt ?? ""));
+export function pinnedFamilies(groups: Family[]): Family[] {
+  return groups
+    .map((family) => ({ family, pin: newestPin(family.top) }))
+    .filter((g): g is { family: Family; pin: string } => g.pin !== null)
+    .sort((a, b) => b.pin.localeCompare(a.pin))
+    .map((g) => g.family);
 }
 
 /**

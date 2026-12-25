@@ -144,6 +144,7 @@ describe("sidebar", () => {
           stopsAt: null,
           deletesAt: null,
           restored: null,
+          kind: "vm",
         },
       }),
     ]);
@@ -655,6 +656,87 @@ describe("Public section (#718)", () => {
   });
 });
 
+describe("subthread groups (#782)", () => {
+  const sub = (id: string, parent: string, change: Partial<Thread> = {}) =>
+    thread(id, {
+      parentThreadId: parent,
+      depth: 1,
+      kind: "subthread",
+      huskThreadId: parent,
+      ...change,
+    });
+  const family = () => [
+    thread("other", { activeTurnId: "turn-o" }),
+    sub("review", "owner", { yourTurn: true }),
+    sub("deep", "review", { depth: 2, archivedAt: "2026-12-11T00:00:00Z" }),
+    thread("owner", { activeTurnId: "turn-1" }),
+    sub("idle", "owner"),
+  ];
+
+  test("puts one group in one section only: the parent first, the subthreads indented under it, each row with its own mark", async () => {
+    const page = await open(family());
+    expect(groups(page)).toEqual([
+      [
+        "Your turn",
+        ["Title owner", "Title review", "Title deep", "Title idle"],
+      ],
+      ["Active", ["Title other"]],
+    ]);
+    const section = page.querySelector("section[aria-label='Your turn']");
+    expect(section?.querySelector(".sidebar-count")?.textContent).toBe("4");
+    // Each level is one more list, which the CSS indents.
+    const level = (id: string) => {
+      let n = 0;
+      let at = section
+        ?.querySelector(`a[href='/threads/${id}']`)
+        ?.closest("ul") as Element | null;
+      while (at && at !== section) {
+        if (at.tagName === "UL") n++;
+        at = at.parentElement;
+      }
+      return n;
+    };
+    expect(["owner", "review", "deep", "idle"].map(level)).toEqual([
+      1, 2, 3, 2,
+    ]);
+    expect(section?.querySelectorAll("ul.sidebar-subthreads")).toHaveLength(2);
+    const marks = [...(section?.querySelectorAll(".sidebar-thread") ?? [])].map(
+      (row) => [
+        row.querySelector(".badge.state")?.textContent ?? null,
+        row.querySelector(".badge.subthread") !== null,
+      ],
+    );
+    expect(marks).toEqual([
+      ["Active", false],
+      ["Your turn", true],
+      ["Archived", true],
+      [null, true],
+    ]);
+    // A thread alone is in the section of its state, so it has no state mark.
+    const other = page.querySelector("a[href='/threads/other']");
+    expect(other?.querySelector(".badge.state")).toBeNull();
+  });
+
+  test("an archived group with a live subthread is under Inactive, not Archived", async () => {
+    const page = await open([
+      sub("live", "old"),
+      thread("old", { archivedAt: "2026-12-11T00:00:00Z" }),
+    ]);
+    expect(groups(page)).toEqual([["Inactive", ["Title old", "Title live"]]]);
+  });
+
+  test("opens the collapsed section of the open thread's group", async () => {
+    globalThis.localStorage.setItem(
+      `hd.prefs.${COLLAPSED_PREF}`,
+      JSON.stringify({ "Your turn": true }),
+    );
+    history.replaceState(null, "", "/threads/idle");
+    const page = await open(family());
+    const list = page.querySelector("#sidebar-group-your-turn");
+    expect(list?.hasAttribute("hidden")).toBe(false);
+  });
+});
+
 describe("Pinned section (#784)", () => {
   const pinned = (id: string, at: string, change: Partial<Thread> = {}) =>
     thread(id, { pinned: true, pinnedAt: at, ...change });
@@ -693,15 +775,90 @@ describe("Pinned section (#784)", () => {
       l.getAttribute("href"),
     );
     expect(new Set(hrefs).size).toBe(hrefs.length);
-    // Only the archived pinned thread has the Archived mark.
+    // Pinned is not a state, so each row there has the mark of its own
+    // state (#782): the archived pinned thread has Archived. The other
+    // sections keep a thread alone without a mark.
     const marks = [...page.querySelectorAll(".sidebar-thread")].map(
-      (l) => l.querySelector(".badge.archived")?.textContent ?? null,
+      (l) => l.querySelector(".badge.state")?.textContent ?? null,
     );
-    expect(marks).toEqual([null, "Archived", null, null, null, null]);
+    expect(marks).toEqual(["Active", "Archived", null, null, null, null]);
     // The section is a labelled region, and it is open.
     const section = pinnedSection(page);
     expect(section.getAttribute("aria-label")).toBe("Pinned");
     expect(section.querySelector("ul")?.hidden).toBe(false);
+  });
+
+  const sub = (id: string, parent: string, change: Partial<Thread> = {}) =>
+    thread(id, {
+      parentThreadId: parent,
+      depth: 1,
+      kind: "subthread",
+      huskThreadId: parent,
+      ...change,
+    });
+
+  test("a pinned subthread brings its whole group into Pinned, and the group is in no other section (#782)", async () => {
+    const page = await open([
+      sub("review", "owner", {
+        yourTurn: true,
+        pinned: true,
+        pinnedAt: "2026-12-20T00:00:00Z",
+      }),
+      thread("owner", { activeTurnId: "turn-1" }),
+      sub("idle", "owner"),
+      thread("other", { activeTurnId: "turn-o" }),
+    ]);
+    expect(groups(page)).toEqual([
+      ["Pinned", ["Title owner", "Title review", "Title idle"]],
+      ["Active", ["Title other"]],
+    ]);
+    const section = pinnedSection(page);
+    // The parent first, and its subthreads indented under it.
+    expect(section.querySelectorAll("ul.sidebar-subthreads")).toHaveLength(1);
+    expect(section.querySelector(".sidebar-count")?.textContent).toBe("3");
+    // Each row keeps its own state mark and its own pin control.
+    expect(
+      [...section.querySelectorAll(".sidebar-thread")].map(
+        (l) => l.querySelector(".badge.state")?.textContent ?? null,
+      ),
+    ).toEqual(["Active", "Your turn", null]);
+    expect(pinControl(page, "Unpin Title review")).toBeTruthy();
+    expect(pinControl(page, "Pin Title owner")).toBeTruthy();
+  });
+
+  test("a pinned parent brings its subthreads, and groups go by their newest pin", async () => {
+    const page = await open([
+      sub("child", "parent"),
+      thread("parent", { pinned: true, pinnedAt: "2026-12-20T00:00:00Z" }),
+      thread("alone", { pinned: true, pinnedAt: "2026-12-21T00:00:00Z" }),
+      sub("late", "old", { pinned: true, pinnedAt: "2026-12-23T00:00:00Z" }),
+      thread("old", { pinned: true, pinnedAt: "2026-12-01T00:00:00Z" }),
+    ]);
+    expect(groups(page)).toEqual([
+      [
+        "Pinned",
+        [
+          "Title old",
+          "Title late",
+          "Title alone",
+          "Title parent",
+          "Title child",
+        ],
+      ],
+    ]);
+  });
+
+  test("opens the collapsed Pinned section when the open thread is a subthread in a pinned group", async () => {
+    globalThis.localStorage.setItem(
+      `hd.prefs.${COLLAPSED_PREF}`,
+      JSON.stringify({ Pinned: true }),
+    );
+    history.replaceState(null, "", "/threads/child");
+    const page = await open([
+      sub("child", "parent"),
+      thread("parent", { pinned: true, pinnedAt: "2026-12-20T00:00:00Z" }),
+    ]);
+    expect(pinnedSection(page).querySelector("ul")?.hidden).toBe(false);
   });
 
   test("has no section when no thread is pinned", async () => {

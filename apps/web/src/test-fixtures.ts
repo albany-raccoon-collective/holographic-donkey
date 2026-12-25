@@ -31,6 +31,7 @@ export function threadFixture(change: Partial<Thread> = {}): Thread {
       stopsAt: null,
       deletesAt: null,
       restored: null,
+      kind: "vm",
     },
     activeTurnId: null,
     turnQueued: false,

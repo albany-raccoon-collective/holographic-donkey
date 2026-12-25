@@ -482,7 +482,12 @@ export class AgentRunner {
     const args = [
       ...CLAUDE_FLAGS,
       "--settings",
-      JSON.stringify({ apiKeyHelper: this.options.apiKeyHelper }),
+      // enableAllProjectMcpServers approves the repo's .mcp.json servers, so
+      // no approval prompt can block them in `-p` mode (#783).
+      JSON.stringify({
+        apiKeyHelper: this.options.apiKeyHelper,
+        enableAllProjectMcpServers: true,
+      }),
       // Claude Code takes more than one value after `--mcp-config`, so the
       // `=` form keeps the next argument out of it.
       `--mcp-config=${JSON.stringify(MCP_CONFIG)}`,

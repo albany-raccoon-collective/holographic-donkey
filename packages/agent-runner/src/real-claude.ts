@@ -13,7 +13,12 @@
 // in each model request, with CLAUDE_CODE_EFFORT_LEVEL=max in the runner's
 // environment, which the runner must remove. A turn that makes the model think
 // checks that a thinking block has text, from the hidden flag
-// --thinking-display (#562). Run this test before a bump of the pinned version.
+// --thinking-display (#562). It also checks what Claude Code loads in a husk
+// (#783): the repo's AGENTS.md, by itself when the repo has no CLAUDE.md, and
+// through the import in the managed CLAUDE.md (husk/managed-claude.md, here as
+// the user CLAUDE.md) when it has one; a project MCP server's tool; and this repo's
+// skills through the .claude/skills symlink. Run this test before a bump of
+// the pinned version.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -22,6 +27,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { connect } from "node:net";
@@ -173,16 +179,36 @@ writeFileSync(
     },
   }),
 );
+// No .claude/settings.json: the runner's --settings must load the server.
+// .claude/skills points to this repo's .claude/skills symlink (#783).
+const repoRoot = join(import.meta.dir, "..", "..", "..");
 mkdirSync(join(workDir, ".claude"));
+symlinkSync(
+  join(repoRoot, ".claude", "skills"),
+  join(workDir, ".claude", "skills"),
+);
+// The managed CLAUDE.md of the husk, as the user CLAUDE.md here, with its
+// import of /workspace/repo/AGENTS.md pointed at the test repo.
+const claudeConfigDir = join(dir, "claude-config");
+mkdirSync(claudeConfigDir);
+const managedImport = "@/workspace/repo/AGENTS.md";
+const managedClaudeMd = readFileSync(
+  join(repoRoot, "husk", "managed-claude.md"),
+  "utf8",
+);
+if (!managedClaudeMd.includes(`\n${managedImport}\n`)) {
+  console.error(`husk/managed-claude.md has no line ${managedImport}`);
+  process.exit(1);
+}
 writeFileSync(
-  join(workDir, ".claude", "settings.json"),
-  JSON.stringify({ enableAllProjectMcpServers: true }),
+  join(claudeConfigDir, "CLAUDE.md"),
+  managedClaudeMd.replace(managedImport, `@${join(workDir, "AGENTS.md")}`),
 );
 
 const env: Record<string, string | undefined> = {
   ...process.env,
   HD_RELAY_SOCKET: relaySocket,
-  CLAUDE_CONFIG_DIR: join(dir, "claude-config"),
+  CLAUDE_CONFIG_DIR: claudeConfigDir,
   // It wins over --effort in Claude Code, so the runner must remove it.
   CLAUDE_CODE_EFFORT_LEVEL: "max",
 };
@@ -192,14 +218,7 @@ const runner = new AgentRunner({
   claudePath,
   cwd: workDir,
   anthropicBaseUrl: proxyUrl,
-  apiKeyHelper: join(
-    import.meta.dir,
-    "..",
-    "..",
-    "..",
-    "husk",
-    "api-key-helper.sh",
-  ),
+  apiKeyHelper: join(repoRoot, "husk", "api-key-helper.sh"),
   extraArgs: ["--permission-mode", "bypassPermissions"],
   env,
   envFile,
@@ -269,7 +288,9 @@ async function runTurn(
   text: string,
   during?: (turnId: string) => Promise<void>,
   effort?: Effort,
+  fresh = false,
 ): Promise<Turn> {
+  if (fresh) sessionId = null;
   const token = generateTurnToken();
   store.addToken(token, {
     turnId,
@@ -478,6 +499,83 @@ try {
   check(
     `\${PROBE_SECRET} in .mcp.json gets the value from the env file`,
     mcp.PROBE_FROM_CONFIG === probeValue,
+  );
+
+  // What Claude Code loads in a husk (#783).
+  const init = eventsOf("turn-1").find(
+    (e) => e.type === "system" && e.subtype === "init",
+  ) as
+    | {
+        tools?: string[];
+        skills?: string[];
+        mcp_servers?: { name: string; status: string }[];
+      }
+    | undefined;
+  check(
+    "the project MCP server connects, and its tool is listed",
+    init?.mcp_servers?.some(
+      (s) => s.name === "probe" && s.status === "connected",
+    ) === true && init?.tools?.includes("mcp__probe__ping") === true,
+    {
+      mcp_servers: init?.mcp_servers,
+      tools: init?.tools?.filter((t) => t.startsWith("mcp__")),
+    },
+  );
+  check(
+    "a skill of this repo is listed through .claude/skills",
+    init?.skills?.includes("implementing-issues") === true,
+    init?.skills,
+  );
+  const toolUses = (turnId: string) =>
+    eventsOf(turnId).flatMap((e) =>
+      e.type === "assistant"
+        ? (
+            e as {
+              message: {
+                content: { type: string; name?: string; input?: unknown }[];
+              };
+            }
+          ).message.content.filter((b) => b.type === "tool_use")
+        : [],
+    );
+  const agentsMarker = `agents-marker-${randomUUID()}`;
+  writeFileSync(
+    join(workDir, "AGENTS.md"),
+    `# Probe repo\n\nThe marker is ${agentsMarker}.\n`,
+  );
+  const native = await runTurn(
+    "turn-agents",
+    "user-a",
+    "Without tools: reply with the marker line from this repo's instructions.",
+    undefined,
+    undefined,
+    true,
+  );
+  check(
+    "with no CLAUDE.md, the turn knows the AGENTS.md marker with no tool call",
+    native.result?.result?.includes(agentsMarker) === true &&
+      toolUses(native.turnId).length === 0,
+    { result: native.result?.result, tools: toolUses(native.turnId) },
+  );
+  const claudeMarker = `claude-marker-${randomUUID()}`;
+  writeFileSync(
+    join(workDir, "CLAUDE.md"),
+    `# Claude\n\nThe marker is ${claudeMarker}.\n`,
+  );
+  const managed = await runTurn(
+    "turn-agents-managed",
+    "user-a",
+    "Without tools: reply with the marker lines from your instructions, one on each line.",
+    undefined,
+    undefined,
+    true,
+  );
+  check(
+    "with a CLAUDE.md, the import in the managed CLAUDE.md loads AGENTS.md",
+    toolUses(managed.turnId).length === 0 &&
+      managed.result?.result?.includes(agentsMarker) === true &&
+      managed.result?.result?.includes(claudeMarker) === true,
+    { result: managed.result?.result, tools: toolUses(managed.turnId) },
   );
 
   // A turn.start for an acked turn starts nothing.

@@ -75,7 +75,7 @@ describe("HostReleaseSchema (#672)", () => {
       method: "GET",
       path: "/hosts/release",
     });
-    expect(PROTOCOL_VERSION).toBe(18);
+    expect(PROTOCOL_VERSION).toBe(19);
   });
 });
 
@@ -214,7 +214,7 @@ describe("HostAutoUpdateReportSchema (#701)", () => {
     ).toBe(false);
   });
 
-  test("PROTOCOL_VERSION stays 18", () => {
-    expect(PROTOCOL_VERSION).toBe(18);
+  test("PROTOCOL_VERSION stays 19", () => {
+    expect(PROTOCOL_VERSION).toBe(19);
   });
 });

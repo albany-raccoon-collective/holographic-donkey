@@ -6,6 +6,11 @@ import {
 } from "./agent-events.ts";
 import { HuskStateSchema, ServicesReportSchema } from "./host-protocol.ts";
 import { IdSchema, TimestampSchema } from "./projects.ts";
+import {
+  PendingWakeupSchema,
+  ThreadSubscriptionSchema,
+  WakeTurnSourceSchema,
+} from "./wakes.ts";
 
 // The browser ↔ control plane API, stage 1 (#38): the thread stream, threads,
 // turns, and the thread terminal frames. `apps/server/API.md` describes each
@@ -42,6 +47,8 @@ export type TurnUsage = z.infer<typeof TurnUsageSchema>;
  * The reader can be outside the source thread. `peer` is a Claude Code
  * session outside HD, with its peer token, and the sender is the peer's
  * owner (#675). `inReplyTo` is the `to-peer` message that it answers.
+ * `wake` is the server, from a wake of the thread (#771): `wake` in it says
+ * which kind, as `wakes.ts` describes.
  */
 export const TurnSourceSchema = z.union([
   z.literal("person"),
@@ -56,6 +63,7 @@ export const TurnSourceSchema = z.union([
     peerId: IdSchema,
     inReplyTo: IdSchema.nullable(),
   }),
+  WakeTurnSourceSchema,
 ]);
 export type TurnSource = z.infer<typeof TurnSourceSchema>;
 
@@ -82,7 +90,7 @@ export const TurnSchema = z.strictObject({
   senderUserId: IdSchema,
   text: z.string(),
   source: TurnSourceSchema,
-  /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. */
+  /** The message's hop count (#371): 0 from a person or GitHub events, else the sending turn's count plus 1. A wake turn has the count of the turn that caused it plus 1 (#771). */
   hopCount: z.int().min(0),
   /** The model the turn runs with. Null is Claude Code's own default. */
   model: ModelChoiceSchema.nullable(),
@@ -225,6 +233,17 @@ export const ThreadSchema = z
      * opened the thread.
      */
     yourTurn: z.boolean().optional(),
+    /**
+     * Only in a read of one thread (`GET /api/threads/:id`, the stream's
+     * `thread` frame, and `get_thread`): the thread's pending wakeups,
+     * soonest first (#771).
+     */
+    pendingWakeups: z.array(PendingWakeupSchema).optional(),
+    /**
+     * Only where `pendingWakeups` is: the active subscriptions in which this
+     * thread is the notify thread, oldest first (#771).
+     */
+    threadSubscriptions: z.array(ThreadSubscriptionSchema).optional(),
     createdAt: TimestampSchema,
     updatedAt: TimestampSchema,
   })

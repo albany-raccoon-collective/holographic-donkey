@@ -914,7 +914,7 @@ test("the fake host agent sends its instance kind in register, vm by default", a
 });
 
 test("a version 17 host agent's register with no instanceKind gets register.rejected from the fake control plane", async () => {
-  expect(PROTOCOL_VERSION).toBe(18);
+  expect(PROTOCOL_VERSION).toBe(19);
   const cp = new FakeControlPlane();
   const [hostEnd, cpEnd] = createTransportPair();
   cp.accept(cpEnd);
@@ -940,9 +940,9 @@ test("a version 17 host agent's register with no instanceKind gets register.reje
   const rejection: RegisterRejected = {
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 18,
+    requiredProtocolVersion: 19,
     message:
-      "This control plane needs host protocol version 18, but the host agent speaks version 17. Upgrade the host agent.",
+      "This control plane needs host protocol version 19, but the host agent speaks version 17. Upgrade the host agent.",
   };
   expect(received).toEqual([rejection]);
   expect(cp.rejections).toEqual([rejection]);
@@ -958,7 +958,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(18);
+  expect(PROTOCOL_VERSION).toBe(19);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

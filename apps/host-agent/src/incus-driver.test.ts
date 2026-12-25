@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pickHost } from "../../server/src/scheduler.ts";
 import { JobFailure } from "./driver.ts";
 import { IncusDriver, reclaimWaitMs, vmName } from "./incus.ts";
 
@@ -23,13 +24,17 @@ const MiB = 1024 ** 2;
 function stub(
   diskLimit: number,
   cpu: { limit: number; usage: number } = { limit: 12, usage: 3 },
+  diskUsage = 11 * GiB + 1,
 ): string {
-  const path = join(dir, `incus-${diskLimit}-${cpu.limit}-${cpu.usage}`);
+  const path = join(
+    dir,
+    `incus-${diskLimit}-${cpu.limit}-${cpu.usage}-${diskUsage}`,
+  );
   const state = {
     resources: {
       cpu,
       memory: { limit: 24 * GiB, usage: 2 * GiB + 512 * MiB },
-      disk: { limit: diskLimit, usage: 11 * GiB + 1 },
+      disk: { limit: diskLimit, usage: diskUsage },
     },
   };
   writeFileSync(
@@ -49,20 +54,75 @@ esac
   return path;
 }
 
-test("capacity is the project's limits less its usage", async () => {
+test("capacity is the project's limits less its usage, and the free disk less the build reserve", async () => {
   const driver = new IncusDriver({ project: "p", incus: stub(40 * GiB) });
   expect(await driver.capacity()).toEqual({
     cpus: { total: 12, free: 9 },
     memoryMiB: { total: 24 * 1024, free: 24 * 1024 - 2560 },
-    // 11 GiB and one byte used rounds up to 12.
-    diskGiB: { total: 40, free: 28 },
+    // 11 GiB and one byte used rounds up to 12, and the 12 GiB build
+    // reserve stays out of the free disk (#768).
+    diskGiB: { total: 40, free: 28 - 12 },
     gpus: [],
   });
 });
 
-test("without a project disk limit, disk is the root pool's real size and free space", async () => {
+test("without a project disk limit, disk is the root pool's real size and free space less the build reserve", async () => {
   const driver = new IncusDriver({ project: "p", incus: stub(-1) });
-  expect((await driver.capacity()).diskGiB).toEqual({ total: 150, free: 129 });
+  expect((await driver.capacity()).diskGiB).toEqual({
+    total: 150,
+    free: 129 - 12,
+  });
+});
+
+test("buildReserveGiB sets the build reserve, and 0 keeps none (#768)", async () => {
+  const limit = (buildReserveGiB: number) =>
+    new IncusDriver({ project: "p", incus: stub(40 * GiB), buildReserveGiB })
+      .capacity()
+      .then((c) => c.diskGiB);
+  expect(await limit(0)).toEqual({ total: 40, free: 28 });
+  expect(await limit(20)).toEqual({ total: 40, free: 8 });
+  const pool = new IncusDriver({
+    project: "p",
+    incus: stub(-1),
+    buildReserveGiB: 20,
+  });
+  expect((await pool.capacity()).diskGiB).toEqual({ total: 150, free: 109 });
+});
+
+test("with less free disk than the build reserve, the free disk is 0 (#768)", async () => {
+  // 35 GiB of 40 GiB used: 5 GiB is free, less than the 12 GiB reserve.
+  const driver = new IncusDriver({
+    project: "p",
+    incus: stub(40 * GiB, undefined, 35 * GiB),
+  });
+  expect((await driver.capacity()).diskGiB).toEqual({ total: 40, free: 0 });
+  // Also with the disk over the limit.
+  const over = new IncusDriver({
+    project: "p",
+    incus: stub(40 * GiB, undefined, 45 * GiB),
+  });
+  expect((await over.capacity()).diskGiB).toEqual({ total: 40, free: 0 });
+});
+
+test("the scheduler places no husk that would leave less than the build reserve, so eviction runs (#768)", async () => {
+  // 40 GiB limit, 8 GiB used: 32 GiB is free, and a 20 GiB husk leaves
+  // the 12 GiB reserve, so it is placed.
+  const husk = { cpus: 1, memoryMiB: 1024, diskGiB: 20 };
+  const place = async (usage: number) => {
+    const driver = new IncusDriver({
+      project: "p",
+      incus: stub(40 * GiB, undefined, usage),
+    });
+    const capacity = await driver.capacity();
+    return pickHost([{ hostId: "chocolate", capacity }], {
+      size: husk,
+      gpus: 0,
+    });
+  };
+  expect(await place(8 * GiB)).toBe("chocolate");
+  // 21 GiB free fits the husk, but leaves only 1 GiB of the 12 GiB reserve.
+  // No host fits, so the control plane fails with no-capacity and evicts.
+  expect(await place(19 * GiB)).toBeUndefined();
 });
 
 test("without a project CPU limit, CPU never blocks a placement (#565)", async () => {

@@ -62,6 +62,14 @@ export const DEFAULT_BASE = "husk-base";
 export const SETUP_SIZE: HuskSize = { cpus: 2, memoryMiB: 4096, diskGiB: 10 };
 
 /**
+ * The disk in GiB that the capacity report keeps free for one build (#768):
+ * the root disk of a build VM (`SETUP_SIZE`, or `husk-base-next` in a
+ * `husk-base` rebuild) plus 2 GiB for the cached image, which Incus counts in
+ * the project's `limits.disk`. `HD_BUILD_RESERVE_GIB` changes it.
+ */
+export const DEFAULT_BUILD_RESERVE_GIB = SETUP_SIZE.diskGiB + 2;
+
+/**
  * The limits of a saved template, so a stopped template holds little of the
  * project's limits. `spawn` sets each husk's own limits on its copy.
  */

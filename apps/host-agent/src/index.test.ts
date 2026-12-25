@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { backupLimitBytes, runningHusks } from "./index.ts";
+import {
+  backupLimitBytes,
+  buildReserveGiB,
+  incusDriverOptions,
+  runningHusks,
+} from "./index.ts";
 
 test("HD_BACKUP_LIMIT_MIB sets the backup limit in MiB, with 100 MiB when it is not set", () => {
   expect(backupLimitBytes(undefined)).toBe(100 * 1024 * 1024);
@@ -58,4 +63,39 @@ test("run does not start with a bad HD_BACKUP_LIMIT_MIB or HD_RUNNING_HUSKS", ()
   expect(bad.stderr.toString()).toContain(
     "HD_RUNNING_HUSKS must be a whole number from 1 to 999999, not '0'.",
   );
+  const reserve = run({ HD_BUILD_RESERVE_GIB: "1025" });
+  expect(reserve.exitCode).toBe(2);
+  expect(reserve.stderr.toString()).toContain(
+    "HD_BUILD_RESERVE_GIB must be a whole number from 0 to 1024, not '1025'.",
+  );
+});
+
+test("HD_BUILD_RESERVE_GIB sets the build reserve in GiB, with 12 GiB when it is not set (#768)", () => {
+  expect(buildReserveGiB(undefined)).toBe(12);
+  expect(buildReserveGiB("")).toBe(12);
+  expect(buildReserveGiB("0")).toBe(0);
+  expect(buildReserveGiB("20")).toBe(20);
+  expect(buildReserveGiB("1024")).toBe(1024);
+  for (const value of ["-1", "1025", "1.5", "012", "12GiB", " 12", "abc"]) {
+    expect(() => buildReserveGiB(value)).toThrow(
+      `HD_BUILD_RESERVE_GIB must be a whole number from 0 to 1024, not '${value}'.`,
+    );
+  }
+});
+
+test("the Incus driver gets the build reserve from HD_BUILD_RESERVE_GIB (#768)", () => {
+  expect(incusDriverOptions("p", undefined, {})).toEqual({
+    project: "p",
+    base: undefined,
+    buildReserveGiB: 12,
+  });
+  expect(
+    incusDriverOptions("p", "base-a", {
+      HD_BASE_VM: "base-b",
+      HD_BUILD_RESERVE_GIB: "20",
+    }),
+  ).toEqual({ project: "p", base: "base-a", buildReserveGiB: 20 });
+  expect(
+    incusDriverOptions("p", undefined, { HD_BASE_VM: "base-b" }).base,
+  ).toBe("base-b");
 });

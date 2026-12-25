@@ -20,6 +20,15 @@ The host token is the one `hd host add` printed; keep it in a file with mode 600
 `run` refuses a URL that is not `wss://`, and never logs the token.
 `run` keeps job IDs and unacked results in `--state-dir` (default `/var/lib/holographic-donkey`), so a restart never runs a job twice.
 
+## Disk capacity
+
+- The capacity report keeps a build reserve out of `diskGiB.free`, never below 0 (#768).
+  The reserve is `HD_BUILD_RESERVE_GIB` GiB (default 12): the 10 GiB root disk of one build VM, plus 2 GiB for the cached image, which Incus counts in the project's `limits.disk`.
+  It applies with a project disk limit and with the pool space when there is no limit.
+  So the control plane places no husk in that room, and evicts a stopped husk first when a spawn needs it.
+  A project template build and a `husk-base` rebuild do not check the capacity, so they can use the reserve.
+  0 keeps no reserve, and `run` does not start if the value is not a whole number from 0 to 1024.
+
 ## Git author
 
 - In a `spawn`, after the clone, the host agent sets the husk user's global git `user.name` and `user.email` (#650).

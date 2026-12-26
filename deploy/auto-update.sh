@@ -17,7 +17,10 @@
 #     run `test-incus` has the conclusion success or the commit has no run of
 #     that workflow. Only check runs from GitHub Actions count.
 #  4. Waits until no turn is running, for 1 hour at most. The wait start is in
-#     a file, so a reboot does not reset it.
+#     a file, so a reboot does not reset it. It does not wait if the target
+#     keeps the host protocol version of the deployed commit and needrestart
+#     lists no incus unit: running turns ride through the restart (#772, see
+#     rides_through).
 #  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
@@ -46,10 +49,14 @@
 # and the registration of its host agent. The run installs that commit in
 # hd-host only if it is on the branch, newer than the deployed commit, and a
 # person approved it or a commit after it (the same gate). It waits for idle
-# as on the control plane, and on a failure it rolls back hd-host and turns
+# as on the control plane, also with the ride through, and on a failure it rolls back hd-host and turns
 # auto-update off.
 
 auto_max_wait=${HD_AUTO_MAX_WAIT:-3600}
+# 0 turns off the ride through (#772): the update then always waits for idle.
+auto_ride_through=${HD_AUTO_RIDE_THROUGH:-1}
+# The file in the repo that gives the host protocol version.
+auto_protocol_file=packages/protocol/src/versioning.ts
 auto_api_budget=30
 auto_units=(hd-auto-update.timer hd-auto-update.service)
 # The directory of the units. The tests use another directory.
@@ -397,6 +404,59 @@ decide_idle() {
   else
     auto_idle='wait'
   fi
+}
+
+# The host protocol version at the commit $1 in $src. Fails if git cannot
+# read the file, or if the file does not have exactly one line
+# `export const PROTOCOL_VERSION = <n>;`.
+protocol_version() {
+  local text lines
+  text=$(git -C "$src" show "$1:$auto_protocol_file") || return 1
+  lines=$(sed -n 's/^export const PROTOCOL_VERSION = \([0-9][0-9]*\);$/\1/p' <<<"$text")
+  [[ $lines =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$lines"
+}
+
+# Decides if the update from $1 to $2 rides through running turns (#772).
+# A restart takes some seconds, and a running turn survives it (#305), if the
+# host protocol stays the same. Sets auto_version to the version. Returns 1,
+# and the update waits for idle, if HD_AUTO_RIDE_THROUGH is 0, if a version
+# cannot be read, if the versions differ, or if the update restarts incusd
+# for a new library (held_restart, #797): that restart cuts the running husk
+# turns.
+rides_through() {
+  local old new unit
+  auto_version=''
+  [[ $auto_ride_through != 0 ]] || return 1
+  if ! old=$(protocol_version "$1") || ! new=$(protocol_version "$2"); then
+    say "Cannot read the host protocol version of ${1:0:12} or ${2:0:12}. The update waits for idle."
+    return 1
+  fi
+  if [[ $old != "$new" ]]; then
+    say "The update changes the host protocol version from $old to $new. It waits for idle."
+    return 1
+  fi
+  if unit=$(held_incus); then
+    say "needrestart says that $unit uses an old library, so the update restarts incusd. It waits for idle."
+    return 1
+  fi
+  auto_version=$new
+}
+
+# Prints the first incus unit that restart_held_units would restart now, and
+# fails if it would restart none. It reads `needrestart -b` as
+# restart_held_units does: no needrestart, or a failed run, restarts nothing.
+held_incus() {
+  local out unit
+  [[ -x $needrestart_bin ]] || return 1
+  out=$("$needrestart_bin" -b 2>/dev/null) || return 1
+  while IFS= read -r unit; do
+    if [[ $unit == incus.service || $unit == incus.socket ]]; then
+      printf '%s\n' "$unit"
+      return 0
+    fi
+  done < <(held_restarts "$out")
+  return 1
 }
 
 # Checks the answer $1 of GET /hosts/release. Sets rel_commit to the commit,
@@ -958,6 +1018,11 @@ auto_run() {
   aset CHECKED "$auto_target"
   say "${auto_target:0:12} passed its checks."
 
+  if rides_through "$deployed" "$auto_target"; then
+    say "No wait: the update keeps host protocol version $auto_version."
+    auto_apply "$deployed" "$auto_target"
+    return
+  fi
   if ! running=$(running_turns) || ! is_number "$running"; then
     auto_result "error: cannot count the running turns"
     return 1
@@ -1156,6 +1221,8 @@ auto_run_host() {
   if [[ -n $refused ]]; then
     # The control plane gives this host no work, so no turn waits for it.
     say "$(refused_text "$deployed") The update does not wait for idle."
+  elif rides_through "$deployed" "$target"; then
+    say "No wait: the update keeps host protocol version $auto_version."
   else
     # A wait start belongs to one target. A new target starts a new wait.
     if [[ $(aget WAIT_TARGET) != "$target" ]]; then aunset WAIT_SINCE; fi

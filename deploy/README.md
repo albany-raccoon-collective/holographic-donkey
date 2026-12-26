@@ -271,6 +271,13 @@ Every 5 minutes, the timer does these steps:
 4. It waits until no turn is `running`.
    If turns still run 1 hour after the first wait started, it updates anyway.
    The wait start is in a file, so a reboot does not reset it.
+   It does not wait if the target commit keeps the host protocol version (#772).
+   It reads `PROTOCOL_VERSION` in `packages/protocol/src/versioning.ts` at the deployed commit and at the target commit.
+   If both are numbers and equal, the update starts at once, and the journal says "No wait: the update keeps host protocol version <n>."
+   The restart takes some seconds, and running turns continue through it (#305).
+   If the versions differ, or a read fails, it waits as above.
+   It also waits as above if `needrestart -b` lists `incus.service` or `incus.socket`, because the update then restarts incusd, and that restart cuts the running husk turns (#797).
+   To always wait, set `HD_AUTO_RIDE_THROUGH=0`: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_AUTO_RIDE_THROUGH=0`.
 5. It updates the same way as `update`.
    Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
 6. It rebuilds `husk-base` if `husk/`, `packages/agent-runner/`, `packages/protocol/`, or `bun.lock` changed since the commit that `husk-base` was built from.
@@ -414,6 +421,7 @@ The order of updates:
 3. Every 5 minutes, the timer on the second machine reads `GET /hosts/release` from `hd-host`, with the host token and the control plane's CA.
 4. It installs that commit in `hd-host` only if the commit is on the branch, newer than the commit in `hd-host`, and a person approved it or a commit after it in the environment of the gate.
 5. It waits until no turn runs on this host, for 1 hour at most, as on the control plane.
+   It does not wait if the commit keeps the host protocol version of the commit in `hd-host`, as on the control plane.
 6. The health check: `hd-host-agent` runs, and within 60 seconds the control plane accepts its connection.
 7. On a failure, it installs the old commit again, writes the reason to `auto-update.failed`, and turns auto-update off. `hd-setup status` shows `FAILED` and the reason.
 8. After each check, and after `auto-update on`, `auto-update off`, and `update`, it sends its status to `PUT /hosts/auto-update` from `hd-host`, for the Admin page (#704).

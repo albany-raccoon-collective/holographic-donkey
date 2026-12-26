@@ -46,6 +46,7 @@ import type { Services } from "../services.ts";
 
 export { memberThread } from "../thread-access.ts";
 
+import { purgeThreadStore } from "../store.ts";
 import {
   newThreadVisibility,
   threadDeleted,
@@ -1007,6 +1008,9 @@ export function threadRoutes(s: Services): Route[] {
               thread.id,
               s.now(),
             ]);
+            // The purge of the thread's store scope (#773). An undelete
+            // does not bring the keys back.
+            await purgeThreadStore(tx, thread.id as string);
             await GithubSubscriptions.endForThread(
               tx,
               thread.id as string,

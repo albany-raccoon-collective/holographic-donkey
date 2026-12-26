@@ -27,6 +27,7 @@ import {
   type Route,
 } from "../http.ts";
 import type { Services } from "../services.ts";
+import { purgeProjectStore } from "../store.ts";
 import { templateView } from "../templates.ts";
 import { reachableRepos } from "./github.ts";
 
@@ -447,6 +448,9 @@ export function projectRoutes(s: Services): Route[] {
             row.id,
             s.now(),
           ]);
+          // The project's store (#773). Each thread is deleted, so each
+          // thread scope is empty already: this deletes the project scope.
+          await purgeProjectStore(tx, row.id as string);
         });
         s.templates.projectDeleted(row.id as string);
         return noContent();

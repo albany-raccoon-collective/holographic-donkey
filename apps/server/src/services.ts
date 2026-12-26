@@ -17,6 +17,7 @@ import type { Logger } from "./log.ts";
 import type { PeerInbox } from "./peers.ts";
 import type { Portals } from "./portals.ts";
 import type { Secrets } from "./secrets.ts";
+import type { ObjectStore } from "./store.ts";
 import type { Templates } from "./templates.ts";
 import type { Turns } from "./turns.ts";
 import type { Wakes } from "./wakes.ts";
@@ -53,5 +54,7 @@ export interface Services {
   peerInbox: PeerInbox;
   /** Turn-end wakes, thread subscriptions, wakeups, and `hd-wake` (#771). */
   wakes: Wakes;
+  /** The object store for husks (#773). */
+  store: ObjectStore;
   now: () => Date;
 }

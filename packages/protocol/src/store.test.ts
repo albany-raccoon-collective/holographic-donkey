@@ -341,6 +341,17 @@ describe("store_get, store_list, and store_delete", () => {
     ).toBe(false);
   });
 
+  test("store_list takes the key to list after, for the next page (#773, part 2)", () => {
+    expect(
+      StoreListToolInputSchema.parse({ scope: "project", after: "notes/a" }),
+    ).toEqual({ scope: "project", prefix: "", after: "notes/a" });
+    for (const after of ["", "a/", "/a", "a//b"]) {
+      expect(
+        StoreListToolInputSchema.safeParse({ scope: "project", after }).success,
+      ).toBe(false);
+    }
+  });
+
   test("store_delete takes an optional ifVersion", () => {
     const del = (input: object) =>
       StoreDeleteToolInputSchema.safeParse({
@@ -388,6 +399,7 @@ describe("the tool results", () => {
       { ...projectKey, latest: version(3) },
       { ...threadKey, latest: version(1, { kind: "file", size: 0 }) },
     ],
+    nextAfter: null,
     usage: {
       keys: 2,
       bytes: 24,
@@ -398,6 +410,14 @@ describe("the tool results", () => {
 
   test("store_list gives each key with its latest version and the project usage", () => {
     expect(StoreListResultSchema.parse(list)).toEqual(list);
+    expect(
+      ok(StoreListResultSchema, { ...list, nextAfter: "notes/plan.md" }),
+    ).toBe(true);
+    expect(ok(StoreListResultSchema, { ...list, nextAfter: "a//" })).toBe(
+      false,
+    );
+    const { nextAfter: _, ...noNext } = list;
+    expect(ok(StoreListResultSchema, noNext)).toBe(false);
     expect(
       ok(StoreListResultSchema, {
         ...list,

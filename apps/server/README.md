@@ -73,6 +73,9 @@ Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-
 To add a tool, add it to `mcpTools` with a name, a description, a Zod input object, a scope, and a handler.
 `callTool` caps each result at 20,000 characters (`MAX_RESULT_CHARS`), for every caller.
 A tool that returns a list uses `fitPage`, so that a page holds as many items as fit.
+`store_list` makes its own pages, because its `nextAfter` can be a key of 256 characters, more than the room of `fitPage` (#773).
+`store.ts` holds the object store for husks (#773): the access rules of the `thread` and `project` scopes, the limits, the versions, and the purge with a thread delete and a project delete.
+`routes/store.ts` holds the read and delete routes of the project Store page, with the same rules.
 The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the same functions as their routes in `routes/threads.ts`, so a turn from a tool is billed to the token's user and gets that user's cap.
 `start_subthread` (#613) makes a subthread, a thread with `threads.husk_thread_id` set to the thread that owns the husk.
 A husk call can omit its `parentThreadId`, and a call to `/mcp` must give it (#788).

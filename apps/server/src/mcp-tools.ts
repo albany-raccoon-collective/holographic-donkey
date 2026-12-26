@@ -10,7 +10,17 @@ import {
   type Notify,
   ScheduleWakeupToolInputSchema,
   SetThreadVisibilityRequestSchema,
+  STORE_DATA_NOTE,
+  STORE_GET_MAX_BYTES,
+  STORE_MAX_BYTES_PER_PROJECT,
+  STORE_MAX_KEYS_PER_PROJECT,
+  STORE_MAX_VALUE_BYTES,
+  STORE_MAX_VERSIONS,
   StartSubthreadToolInputSchema,
+  StoreDeleteToolInputSchema,
+  StoreGetToolInputSchema,
+  StoreListToolInputSchema,
+  StorePutToolInputSchema,
   SubscribeThreadsToolInputSchema,
   THREAD_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS,
   THREAD_SUBSCRIPTION_MAX_EXPIRY_DAYS,
@@ -151,6 +161,28 @@ const callerDetails = (caller: McpCaller): Record<string, string> =>
         sourceTurnId: caller.husk.turnId,
       }
     : { tokenId: caller.tokenId as string };
+
+/** The audit row of a store write (#773): where, and the version. Never the value. */
+const storeAudited = (
+  s: Services,
+  action: "mcp.store-put" | "mcp.store-deleted",
+  caller: McpCaller,
+  where: { scope: string; projectId: string; threadId: string | null },
+  key: string,
+  version: number,
+) =>
+  s.audit.record({
+    action,
+    actorUserId: caller.userId,
+    details: {
+      ...callerDetails(caller),
+      scope: where.scope,
+      projectId: where.projectId,
+      threadId: where.threadId,
+      key,
+      version,
+    },
+  });
 
 /** One audit row for a send tool call that changed something (#513, Q2). Never the text. */
 const audited = (
@@ -600,6 +632,68 @@ export function mcpTools(s: Services): McpTool[] {
           args.threadId as string | undefined,
         ),
       }),
+    },
+    {
+      name: "store_put",
+      description: `Write a value to the object store, as a new version of key. scope: thread (one thread; from a husk, threadId defaults to your own thread, also in a subthread) or project (each thread of one project; from a husk, projectId defaults to your thread's project). With an MCP token, give threadId or projectId. Give value (UTF-8 text) or file (base64), at most ${STORE_MAX_VALUE_BYTES} bytes (else store-value-too-large). ifVersion: write only if the latest version is this number (0: only if the key does not exist), else conflict. A project has at most ${STORE_MAX_KEYS_PER_PROJECT} keys and ${STORE_MAX_BYTES_PER_PROJECT} bytes in all its scopes (else store-full). The store keeps the last ${STORE_MAX_VERSIONS} versions of each key, with the writer and time of each. A thread scope follows the thread's access; only the project's owner and members of a thread of the project write the project scope. Returns the new version. ${STORE_DATA_NOTE}`,
+      input: StorePutToolInputSchema,
+      scope: "send",
+      handler: async (caller, args) => {
+        const input = args as z.output<typeof StorePutToolInputSchema>;
+        const where = await s.store.locate(caller, input, "write");
+        const put = await s.store.put(caller, where, input);
+        await storeAudited(
+          s,
+          "mcp.store-put",
+          caller,
+          where,
+          put.key,
+          put.version.version,
+        );
+        return put;
+      },
+    },
+    {
+      name: "store_get",
+      description: `Read a value from the object store: the latest version of key, or version. The scope rules are those of store_put. A value comes in pieces of at most ${STORE_GET_MAX_BYTES} bytes from byte offset (default 0): while nextOffset is not null, call again with offset: nextOffset. value is UTF-8 text for kind text and base64 for kind file. versions lists the kept versions, newest first, with the writer and time of each. ${STORE_DATA_NOTE}`,
+      input: StoreGetToolInputSchema,
+      scope: "read",
+      handler: async (caller, args) => {
+        const input = args as z.output<typeof StoreGetToolInputSchema>;
+        const where = await s.store.locate(caller, input, "read");
+        return s.store.get(where, input, MAX_RESULT_CHARS);
+      },
+    },
+    {
+      name: "store_list",
+      description: `List the keys of one scope of the object store that start with prefix, in code point order, with the latest version of each and the project's usage. The scope rules are those of store_put. The list comes in pages: while nextAfter is not null, call again with after: nextAfter. ${STORE_DATA_NOTE}`,
+      input: StoreListToolInputSchema,
+      scope: "read",
+      handler: async (caller, args) => {
+        const input = args as z.output<typeof StoreListToolInputSchema>;
+        const where = await s.store.locate(caller, input, "read");
+        return s.store.list(where, input, MAX_RESULT_CHARS);
+      },
+    },
+    {
+      name: "store_delete",
+      description: `Delete a key of the object store, with each of its versions. The scope rules are those of store_put: a delete is a write. ifVersion: delete only if the latest version is this number, else conflict. Returns the latest version that it deleted. ${STORE_DATA_NOTE}`,
+      input: StoreDeleteToolInputSchema,
+      scope: "send",
+      handler: async (caller, args) => {
+        const input = args as z.output<typeof StoreDeleteToolInputSchema>;
+        const where = await s.store.locate(caller, input, "write");
+        const deleted = await s.store.delete(where, input);
+        await storeAudited(
+          s,
+          "mcp.store-deleted",
+          caller,
+          where,
+          deleted.key,
+          deleted.deletedVersion,
+        );
+        return deleted;
+      },
     },
     {
       name: "set_thread_visibility",

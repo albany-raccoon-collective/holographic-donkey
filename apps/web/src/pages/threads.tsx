@@ -411,6 +411,13 @@ export function ThreadView({
           />
           <div className="muted">
             {thread.repo} ·{" "}
+            {/* Each reader of the thread can read the project store (#859). */}
+            <Link
+              to={`/projects/${encodeURIComponent(thread.projectId)}/store`}
+            >
+              Store
+            </Link>
+            {" · "}
             {deleted ? (
               <span className="husk-state husk-none">Thread deleted</span>
             ) : (

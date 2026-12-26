@@ -2556,7 +2556,7 @@ describe("deleted thread (#717)", () => {
       `Deleted ${new Date(DELETED_AT).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}`,
     );
     expect(page.querySelector(".thread-head")?.textContent).toContain(
-      "owner/repo · Thread deleted",
+      "owner/repo · Store · Thread deleted",
     );
     expect(page.querySelector("[aria-label=Message]")).toBeNull();
     expect(page.querySelector("[aria-label='Username to add']")).toBeNull();
@@ -2850,6 +2850,49 @@ describe("Pin control (#784)", () => {
       "You have 20 pinned threads, the maximum. Unpin one first.",
     );
     expect(button(page, "Pin")).toBeTruthy();
+  });
+});
+
+describe("Store link (#859)", () => {
+  const storeLink = (page: Element) =>
+    [...page.querySelectorAll(".thread-head a")].find(
+      (a) => a.textContent === "Store",
+    );
+
+  test("a public-read reader who is not the owner gets a link to the project's Store page", async () => {
+    const { page } = await openThread(
+      thread({
+        projectId: "proj/1",
+        member: false,
+        visibility: "public-read",
+        creatorUserId: "user-bob",
+      }),
+      [],
+      alice,
+    );
+    expect(storeLink(page)?.getAttribute("href")).toBe(
+      "/projects/proj%2F1/store",
+    );
+  });
+
+  test("a subthread and a deleted thread show the link too", async () => {
+    const sub = await openThread(
+      thread({ parentThreadId: "thread-parent", depth: 1 }),
+      [],
+      alice,
+    );
+    expect(storeLink(sub.page)?.getAttribute("href")).toBe(
+      "/projects/proj-1/store",
+    );
+    await unmount();
+    const gone = await openThread(
+      thread({ deletedAt: "2026-12-12T09:30:00Z", husk: null }),
+      [],
+      alice,
+    );
+    expect(storeLink(gone.page)?.getAttribute("href")).toBe(
+      "/projects/proj-1/store",
+    );
   });
 });
 

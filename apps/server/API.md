@@ -71,7 +71,7 @@ type HuskSize = { cpus: number; memoryMiB: number; diskGiB: number };
 type Project = {
   id: string; repo: string; baseBranch: string; huskSize: HuskSize;
   githubIdentity: "creator" | "bot"; ownerUserId: string; createdAt: string;
-  nestedIncus: boolean; // #422: the template installs Incus, so husks can launch VMs; off by default
+  nestedIncus: boolean; // #422: the template installs Incus, so husks can launch VMs; off by default. A new husk of such a project goes only to a host of kind vm (#809): with no VM host online and a container host online, the turn fails at once with a reason that names nested Incus and container hosts; with no host online, it waits for room
   template: Template | null; // null until the first build starts
 }; // ProjectSchema from packages/protocol, plus ownerUserId, createdAt, and template
 type Template = {

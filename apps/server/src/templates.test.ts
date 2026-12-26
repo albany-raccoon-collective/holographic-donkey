@@ -21,7 +21,10 @@ import {
   until,
   WEB_ORIGIN,
 } from "./test/harness.ts";
-import { HOST_TIMEOUT_REASON } from "./turns.ts";
+import {
+  HOST_TIMEOUT_REASON,
+  NESTED_INCUS_NO_VM_HOST_REASON,
+} from "./turns.ts";
 
 let h: Harness;
 beforeEach(async () => {
@@ -1698,6 +1701,186 @@ describe("nested Incus (#422)", () => {
     expect(await job(builds(host.agent)[0] as string)).toMatchObject({
       project: { nestedIncus: false },
     });
+  });
+});
+
+describe("nested Incus only on VM hosts (#809)", () => {
+  /** A capacity report with this much free memory. */
+  const room = (memoryFree: number) => ({
+    cpus: { total: 16, free: 16 },
+    memoryMiB: { total: 65536, free: memoryFree },
+    diskGiB: { total: 500, free: 500 },
+    gpus: [],
+  });
+  const nestedProject = async (user: ActiveUser) => {
+    const reply = await user.client.req("POST", "/api/projects", {
+      repo: REPO,
+      nestedIncus: true,
+    });
+    expect(reply.status).toBe(201);
+    return reply.body.project.id as string;
+  };
+  const ended = async (user: ActiveUser, threadId: string) => {
+    let turn: { status: string; reason: string | null } | undefined;
+    await until(async () => {
+      [turn] = await turns(user, threadId);
+      return turn?.status === "failed" || turn?.status === "succeeded";
+    });
+    return turn;
+  };
+
+  test("a nested project goes to the VM host, also when a container host has more room", async () => {
+    const alice = await owner();
+    const container = await connectHost(h, "host-c", {
+      host: { instanceKind: "container", capacity: room(60000) },
+    });
+    const vm = await connectHost(h, "host-v", {
+      host: { instanceKind: "vm", capacity: room(20000) },
+    });
+    const nested = await thread(alice, await nestedProject(alice));
+    expect((await send(alice, nested)).status).toBe(202);
+    await until(() => spawns(vm.agent).length === 1);
+    // The plain project goes to the container host, which has more room.
+    const plain = await thread(alice, await project(alice));
+    expect((await send(alice, plain)).status).toBe(202);
+    await until(() => spawns(container.agent).length === 1);
+    await delivered("host-c", container.agent);
+    await delivered("host-v", vm.agent);
+    expect(spawns(vm.agent)).toHaveLength(1);
+    expect(spawns(container.agent)).toHaveLength(1);
+    const husks = await h.db.query(
+      "SELECT thread_id, host_id FROM husks ORDER BY host_id",
+    );
+    expect(husks).toEqual([
+      { thread_id: plain, host_id: "host-c" },
+      { thread_id: nested, host_id: "host-v" },
+    ]);
+  });
+
+  test("with only container hosts, a nested turn fails at once with the reason, and a plain turn runs", async () => {
+    const alice = await owner();
+    const container = await connectHost(h, "host-c", {
+      host: { instanceKind: "container" },
+    });
+    const nested = await thread(alice, await nestedProject(alice));
+    expect((await send(alice, nested)).status).toBe(202);
+    expect(await ended(alice, nested)).toMatchObject({
+      status: "failed",
+      reason: NESTED_INCUS_NO_VM_HOST_REASON,
+    });
+    expect(NESTED_INCUS_NO_VM_HOST_REASON).toContain("nested Incus");
+    expect(NESTED_INCUS_NO_VM_HOST_REASON).toContain("Container hosts");
+    const plain = await thread(alice, await project(alice));
+    expect((await send(alice, plain)).status).toBe(202);
+    await until(() => spawns(container.agent).length === 1);
+    await delivered("host-c", container.agent);
+    expect(spawns(container.agent)).toHaveLength(1);
+    const husks = await h.db.query("SELECT thread_id FROM husks");
+    expect(husks).toEqual([{ thread_id: plain }]);
+  });
+
+  test("with no host at all, a nested turn waits for room, as any turn does", async () => {
+    const alice = await owner();
+    const nested = await thread(alice, await nestedProject(alice));
+    expect((await send(alice, nested)).status).toBe(202);
+    await until(
+      async () => (await turns(alice, nested))[0]?.waiting === "room",
+    );
+    // A VM host comes online, and the waiting turn gets a husk there.
+    const vm = await connectHost(h, "host-v", { host: { instanceKind: "vm" } });
+    await until(() => spawns(vm.agent).length === 1);
+  });
+
+  test("with the VM host full, a nested turn waits for room, and an idle husk on a container host is not evicted", async () => {
+    const alice = await owner();
+    const vm = await connectHost(h, "host-v", {
+      host: { instanceKind: "vm", capacity: room(0) },
+    });
+    const container = await connectHost(h, "host-c", {
+      host: { instanceKind: "container", capacity: room(0) },
+    });
+    // An idle paused husk of a plain thread on the container host, out of
+    // the eviction window, so an eviction there would stop it.
+    const plain = await thread(alice, await project(alice));
+    const old = new Date(h.clock.t - 24 * 60 * 60 * 1000);
+    await h.db.query(
+      `INSERT INTO husks (id, thread_id, host_id, state, last_work_at, last_interaction_at)
+       VALUES ('idle-husk', $1, 'host-c', 'paused', $2, $2)`,
+      [plain, old],
+    );
+    const nested = await thread(alice, await nestedProject(alice));
+    expect((await send(alice, nested)).status).toBe(202);
+    await until(
+      async () => (await turns(alice, nested))[0]?.waiting === "room",
+    );
+    await h.app.services.turns.idle();
+    await delivered("host-c", container.agent);
+    await delivered("host-v", vm.agent);
+    // The container host got only its template builds: no stop, no spawn.
+    const jobIds = (agent: { runs: Map<string, number> }) =>
+      [...agent.runs.keys()].filter(
+        (id) => !id.startsWith("build:") && !id.startsWith("probe:"),
+      );
+    expect(jobIds(container.agent)).toEqual([]);
+    expect(jobIds(vm.agent)).toEqual([]);
+    const [idle] = await h.db.query(
+      "SELECT state FROM husks WHERE id = 'idle-husk'",
+    );
+    expect(idle?.state).toBe("paused");
+  });
+
+  test("a restore retry whose backup host is offline fails at once when only a container host is online", async () => {
+    const alice = await owner();
+    await addHost(h, "host-gone");
+    const container = await connectHost(h, "host-c", {
+      host: { instanceKind: "container" },
+    });
+    const nested = await thread(alice, await nestedProject(alice));
+    await h.db.query(
+      `INSERT INTO husks (id, thread_id, host_id, state, last_work_at, last_interaction_at, backup_host_id)
+       VALUES ('old-husk', $1, 'host-gone', 'deleted', $2, $2, 'host-gone')`,
+      [nested, new Date(h.clock.t)],
+    );
+    await h.db.query(
+      "UPDATE threads SET restore_retried_at = $2 WHERE id = $1",
+      [nested, new Date(h.clock.t)],
+    );
+    expect((await send(alice, nested)).status).toBe(202);
+    expect(await ended(alice, nested)).toMatchObject({
+      status: "failed",
+      reason: NESTED_INCUS_NO_VM_HOST_REASON,
+    });
+    await delivered("host-c", container.agent);
+    expect(spawns(container.agent)).toHaveLength(0);
+  });
+
+  test("a restore retry that can go only to a container host fails with the reason", async () => {
+    const alice = await owner();
+    const vm = await connectHost(h, "host-v", { host: { instanceKind: "vm" } });
+    const container = await connectHost(h, "host-c", {
+      host: { instanceKind: "container" },
+    });
+    const nested = await thread(alice, await nestedProject(alice));
+    // The thread's earlier husk left its backup on the container host, and
+    // a first restore failed, so the retry may use only that host.
+    await h.db.query(
+      `INSERT INTO husks (id, thread_id, host_id, state, last_work_at, last_interaction_at, backup_host_id)
+       VALUES ('old-husk', $1, 'host-c', 'deleted', $2, $2, 'host-c')`,
+      [nested, new Date(h.clock.t)],
+    );
+    await h.db.query(
+      "UPDATE threads SET restore_retried_at = $2 WHERE id = $1",
+      [nested, new Date(h.clock.t)],
+    );
+    expect((await send(alice, nested)).status).toBe(202);
+    expect(await ended(alice, nested)).toMatchObject({
+      status: "failed",
+      reason: NESTED_INCUS_NO_VM_HOST_REASON,
+    });
+    await delivered("host-c", container.agent);
+    await delivered("host-v", vm.agent);
+    expect(spawns(vm.agent)).toHaveLength(0);
+    expect(spawns(container.agent)).toHaveLength(0);
   });
 });
 

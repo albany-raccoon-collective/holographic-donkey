@@ -473,7 +473,7 @@ test("the scheduler places a husk on the host with the most free memory and keep
   // With only, a preferred host without room gets nothing, and no other
   // host gets it either. host-2 has room for this husk.
   const large = { ...need, size: { ...need.size, memoryMiB: 7000 } };
-  expect(hub.place(large, "host-1", true)).toBeUndefined();
+  expect(hub.place(large, { prefer: "host-1", only: true })).toBeUndefined();
   expect(hub.place(need)).toBe("host-2");
   // host-2 now has 4904 MiB reserved-free, less than host-1's 6000.
   expect(hub.place(need)).toBe("host-1");
@@ -495,8 +495,8 @@ test("unplace gives back the room of one named reservation, once", async () => {
   await agent.connect(pair("host-1"));
   await until(() => !!hub.capacity("host-1"));
   const need = { size: { cpus: 4, memoryMiB: 8192, diskGiB: 30 }, gpus: 0 };
-  expect(hub.place(need, undefined, false, "husk-a")).toBe("host-1");
-  expect(hub.place(need, undefined, false, "husk-b")).toBe("host-1");
+  expect(hub.place(need, { huskId: "husk-a" })).toBe("host-1");
+  expect(hub.place(need, { huskId: "husk-b" })).toBe("host-1");
   expect(hub.place(need)).toBeUndefined();
   // An unknown name changes nothing.
   hub.unplace("host-1", "husk-unknown");
@@ -532,25 +532,25 @@ test("a held reservation stays after a capacity report until release and the nex
   };
   const need = { size: { cpus: 4, memoryMiB: 8192, diskGiB: 50 }, gpus: 0 };
   // place alone does not hold: the next report frees the room.
-  expect(hub.place(need, undefined, false, "husk-x")).toBe("host-1");
+  expect(hub.place(need, { huskId: "husk-x" })).toBe("host-1");
   expect(hub.place(need)).toBeUndefined();
   await report();
-  expect(hub.place(need, undefined, false, "husk-a")).toBe("host-1");
+  expect(hub.place(need, { huskId: "husk-a" })).toBe("host-1");
   hub.hold("host-1", "husk-a", need);
   // The spawn of husk-a runs. A report that does not show it yet does not
   // free its room.
   await report();
-  expect(hub.place(need, undefined, false, "husk-b")).toBeUndefined();
+  expect(hub.place(need, { huskId: "husk-b" })).toBeUndefined();
   await report();
   expect(hub.place(need)).toBeUndefined();
   // The spawn ends. The room stays reserved until the next report.
   hub.release("host-1", "husk-a");
   expect(hub.place(need)).toBeUndefined();
   await report();
-  expect(hub.place(need, undefined, false, "husk-b")).toBe("host-1");
+  expect(hub.place(need, { huskId: "husk-b" })).toBe("host-1");
   // unplace of a held reservation after a report still gives it back.
   hub.unplace("host-1", "husk-b");
-  expect(hub.place(need, undefined, false, "husk-c")).toBe("host-1");
+  expect(hub.place(need, { huskId: "husk-c" })).toBe("host-1");
   hub.hold("host-1", "husk-c", need);
   await report();
   expect(hub.place(need)).toBeUndefined();

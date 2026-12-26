@@ -113,6 +113,13 @@ export const HOST_AWAY_DEADLINE_MS = AGENT_EVENTS_DETACH_TIMEOUT_MS + 60_000;
 export const HOST_AWAY_REASON =
   "The husk's host went offline. Send the message again when the host is back.";
 
+/**
+ * The `failed` reason for a new husk of a project with nested Incus when
+ * every connected host runs husks as containers (#809, #56 D4).
+ */
+export const NESTED_INCUS_NO_VM_HOST_REASON =
+  "This project has nested Incus on, which runs only on VM hosts, and no VM host is online. Container hosts cannot run nested Incus. Turn off nested Incus for the project, or ask an admin to bring a VM host online.";
+
 /** The error of a husk start with no turn while the husk's host is not connected. */
 export const HOST_NOT_CONNECTED_ERROR = "The husk's host is not connected.";
 
@@ -2930,16 +2937,39 @@ export class Turns {
       // no backup to restore, so it would start without the saved work.
       const retryHost =
         thread.restore_retried_at && backupHost ? backupHost : undefined;
+      // A project with nested Incus runs only on VM hosts (#809). With no
+      // connected VM host but a container host, or a retry that can go
+      // only to a container host, no wait can help: the turn fails now.
+      // With no host at all, it waits, as for any project.
+      const vmOnly = thread.nested_incus === true;
+      const hub = this.deps.hub;
+      const placeable = hub
+        .connectedHostIds()
+        .filter((id) => !vmOnly || hub.instanceKindOf(id) === "vm");
+      if (
+        vmOnly &&
+        ((retryHost !== undefined &&
+          hub.instanceKindOf(retryHost) === "container") ||
+          (placeable.length === 0 && hub.connectedHostIds().length > 0))
+      ) {
+        this.deps.log.info("no VM host for a nested Incus project", {
+          threadId,
+        });
+        return fail(NESTED_INCUS_NO_VM_HOST_REASON);
+      }
       const newId = crypto.randomUUID();
-      hostId = this.deps.hub.place(
+      hostId = hub.place(
         { size, gpus: 0 },
-        backupHost ?? undefined,
-        retryHost !== undefined,
-        newId,
+        {
+          prefer: backupHost ?? undefined,
+          only: retryHost !== undefined,
+          huskId: newId,
+          vmOnly,
+        },
       );
       if (!hostId) {
         await this.husks.evict(
-          retryHost ? [retryHost] : this.deps.hub.connectedHostIds(),
+          retryHost ? [retryHost] : placeable,
           threadId,
           false,
           { size, gpus: 0 },

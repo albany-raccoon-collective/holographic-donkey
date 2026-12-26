@@ -15,6 +15,7 @@ import {
   type HuskStateReport,
   type HuskWake,
   type HuskWakeResult,
+  type InstanceKind,
   type Job,
   PROTOCOL_VERSION,
   peekRegisterVersion,
@@ -99,6 +100,8 @@ interface Connection {
   /** When the host registered on this connection, as `now()`. */
   registeredAt?: number;
   capacity?: Capacity;
+  /** The instance kind from `register` (#56 D7). It cannot change on a connection. */
+  instanceKind?: InstanceKind;
   /** Open channels on this connection. */
   channels: Map<number, StreamChannel>;
   nextChannelId: number;
@@ -106,6 +109,18 @@ interface Connection {
   timer?: ReturnType<typeof setInterval>;
   /** Frames are handled one at a time, in order. */
   queue: Promise<void>;
+}
+
+/** The options of `HostHub.place`. */
+export interface PlaceOptions {
+  /** This host gets the husk if it has room, such as the host with a backup. */
+  prefer?: string;
+  /** With `prefer`, no other host gets the husk. */
+  only?: boolean;
+  /** Names the reservation for `unplace` and `hold`. */
+  huskId?: string;
+  /** Only a host of kind `vm` gets the husk, as for a project with nested Incus (#809). */
+  vmOnly?: boolean;
 }
 
 export class HostHub {
@@ -210,21 +225,15 @@ export class HostHub {
 
   /**
    * Picks a connected host with room for `need`, and reserves the room.
-   * `prefer` gets the husk if it has room, such as the host with a backup.
-   * With `only`, no other host gets it. `huskId` names the reservation for
-   * `unplace` and `hold`. The next capacity report drops it, unless `hold`
-   * holds it.
+   * The next capacity report drops the reservation, unless `hold` holds it.
    */
-  place(
-    need: Need,
-    prefer?: string,
-    only = false,
-    huskId?: string,
-  ): string | undefined {
+  place(need: Need, options: PlaceOptions = {}): string | undefined {
+    const { prefer, only = false, huskId, vmOnly = false } = options;
     const candidates: Candidate[] = [];
     for (const connection of this.connections.values()) {
       const capacity =
         this.reserved.get(connection.hostId) ?? connection.capacity;
+      if (vmOnly && connection.instanceKind !== "vm") continue;
       if (connection.registered && capacity) {
         candidates.push({ hostId: connection.hostId, capacity });
       }
@@ -310,6 +319,15 @@ export class HostHub {
     const connection = this.connections.get(hostId);
     if (!connection?.registered || !connection.capacity) return undefined;
     return this.reserved.get(hostId) ?? connection.capacity;
+  }
+
+  /**
+   * The instance kind of a connected and registered host (#56 D7), or
+   * undefined if it is not connected.
+   */
+  instanceKindOf(hostId: string): InstanceKind | undefined {
+    const connection = this.connections.get(hostId);
+    return connection?.registered ? connection.instanceKind : undefined;
   }
 
   /** The hosts that are connected and registered. */
@@ -564,6 +582,7 @@ export class HostHub {
     // such as `templates.prune`, goes before `register.accepted`.
     connection.registered = true;
     connection.registeredAt = this.now();
+    connection.instanceKind = message.instanceKind;
     this.refusedProtocol.delete(connection.hostId);
     this.send(connection, {
       type: "register.accepted",

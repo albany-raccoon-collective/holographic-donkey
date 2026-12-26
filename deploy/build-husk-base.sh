@@ -90,7 +90,7 @@ check_free_disk() {
     return 1
   fi
   if ! read -r limit usage < <(jq -r '.resources.disk // {}
-      | [(.limit // .Limit), (.usage // .Usage)]
+      | [.limit, .usage]
       | if all(type == "number") then map(floor | tostring) | join(" ") else error("bad") end' <<<"$state" 2>/dev/null) ||
     [[ ! $limit =~ ^-?[0-9]+$ || ! $usage =~ ^[0-9]+$ ]]; then
     echo "The state of the project $INCUS_PROJECT has no disk limit and usage in the expected form, so the build stops."

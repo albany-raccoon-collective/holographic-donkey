@@ -374,10 +374,14 @@ It does not keep a pending or failed result, and it does not see a failed rerun 
 A check with nothing new makes no call.
 After the check that finds the approval, a check while the approved commit waits on CI makes 2 calls.
 If a newer commit without an approval is on top of it, a check makes 3 calls, because it reads the runs again.
-#### A failed husk-base rebuild
+A check while the approved commit waits only for turns makes no call.
+If it used its 30 calls, a check does nothing, and a later check goes on.
+
+### A failed husk-base rebuild
 
 A failed rebuild of `husk-base` after an update that worked does not roll back, and does not turn auto-update off (#769).
 Husks keep the old `husk-base`, which works.
+
 - `build-husk-base.sh` writes the commit that it builds from to the template, in the key `user.hd.base-commit`.
 - Auto-update compares that commit with the new commit, so a rebuild that a run missed is done by a later update too. A template without the key, from a build before #769, uses the commit before the update.
 - Before `incus launch`, `build-husk-base.sh` reads the free disk of the project `husks` (`limits.disk` minus the usage). If it is less than the 10 GiB that the build needs, it stops with a message that gives the free and the needed GiB.
@@ -389,9 +393,6 @@ Husks keep the old `husk-base`, which works.
 - After 6 failed tries, the check writes the reason to `auto-update.failed` and turns auto-update off, as for a failed update. Rebuild by hand, then run `auto-update on`.
 - `/var/lib/holographic-donkey/build-husk-base.log` holds the last 20 lines of the last build.
 - A second machine does the same in its own `hd-host`.
-
-A check while the approved commit waits only for turns makes no call.
-If it used its 30 calls, a check does nothing, and a later check goes on.
 
 ### Auto-update on a second machine
 

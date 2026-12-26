@@ -212,6 +212,17 @@ test("a project with too little free disk stops the build, with the free and the
   );
 });
 
+test("a project with limits.disk 0 has no free disk, and stops the build", () => {
+  const r = run(
+    `    *"query /1.0/projects/husks/state") printf '%s' '${projectState(0, 0)}' ;;`,
+    'INCUS_PROJECT=husks; check_free_disk; echo "done $?"',
+  );
+  expect(r.code).toBe(1);
+  expect(r.out).toBe(
+    "The project husks has 0.0 GiB of free disk (limit 0.0 GiB, used 0.0 GiB), but the build needs 10 GiB. Delete husks that are not used, or raise limits.disk of the project, then build again.\n",
+  );
+});
+
 test("a project with enough free disk, or with no disk limit, passes the disk check", () => {
   for (const [state, log] of [
     [
@@ -219,11 +230,6 @@ test("a project with enough free disk, or with no disk limit, passes the disk ch
       "The project husks has 10.0 GiB of free disk. The build needs 10 GiB.\n",
     ],
     [projectState(-1, 400 * GIB), ""],
-    // The upper-case keys of an older Incus.
-    [
-      JSON.stringify({ resources: { disk: { Limit: 80 * GIB, Usage: 0 } } }),
-      "The project husks has 80.0 GiB of free disk. The build needs 10 GiB.\n",
-    ],
   ] as const) {
     const r = run(
       `    *"query /1.0/projects/husks/state") printf '%s' '${state}' ;;`,

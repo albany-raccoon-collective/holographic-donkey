@@ -1919,6 +1919,7 @@ cmd_install() {
   ca_file=$state_dir/caddy-root.crt
 
   ensure_incus
+  ensure_needrestart
   ensure_networks
   ensure_ufw
   ensure_projects
@@ -1979,6 +1980,7 @@ cmd_add_host() {
   portal_settings "$PORTALS_OFF"
 
   ensure_incus
+  ensure_needrestart
   ensure_networks
   ensure_ufw
   ensure_projects
@@ -2017,6 +2019,11 @@ cmd_update() {
   ensure_base_vm
   # Before the template build, which needs room in the project husks.
   unset_husk_cpu
+  # needrestart does not restart incus and the hd-* units after a library
+  # update (#797). An update restarts them, before install.sh restarts the
+  # host agent.
+  ensure_needrestart
+  restart_held_units || die "incusd does not answer after its restart for a new library. No container was updated."
   for name in hd-control hd-host; do
     [[ $name == hd-control && $role != control ]] && continue
     step "Update $name"

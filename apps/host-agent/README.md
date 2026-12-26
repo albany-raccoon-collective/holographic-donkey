@@ -85,6 +85,12 @@ These containers share the host's kernel.
   So the control plane places no husk in that room, and evicts a stopped husk first when a spawn needs it.
   A project template build and a `husk-base` rebuild do not check the capacity, so they can use the reserve.
   0 keeps no reserve, and `run` does not start if the value is not a whole number from 0 to 1024.
+- With a project disk limit, `diskGiB.free` is the lower of `limit - usage` and the real free space of the root pool less a margin of 20 GiB (`POOL_MARGIN_GIB`), then less the build reserve (#779).
+  A thin pool (btrfs, ZFS, a sparse loop file) can have less real free space than the quota leaves.
+  `diskGiB.total` stays the limit.
+  The margin does not cover the growth of running husks to their full size.
+  If the pool read fails, the free disk is `limit - usage`, and the host agent logs the error at most once a minute.
+  The free space of the host file system that holds a loop file is not in the report (#864).
 
 ## Git author
 

@@ -17,7 +17,13 @@ import {
   spawnProcess,
   Tail,
 } from "./driver.ts";
-import { IncusDriver, reclaimWaitMs, vmName } from "./incus.ts";
+import {
+  IncusDriver,
+  POOL_ERROR_LOG_INTERVAL_MS,
+  POOL_MARGIN_GIB,
+  reclaimWaitMs,
+  vmName,
+} from "./incus.ts";
 
 // IncusDriver against a stub `incus` that logs its arguments and answers
 // `incus query` with fixed JSON. The real Incus test is incus.test.ts.
@@ -130,6 +136,135 @@ test("the scheduler places no husk that would leave less than the build reserve,
   // 21 GiB free fits the husk, but leaves only 1 GiB of the 12 GiB reserve.
   // No host fits, so the control plane fails with no-capacity and evicts.
   expect(await place(19 * GiB)).toBeUndefined();
+});
+
+/**
+ * A stub with a 100 GiB project disk limit and 10 GiB used, whose root pool
+ * has `poolFreeGiB` of real free space, or whose pool read fails (#779).
+ */
+function poolStub(
+  poolFreeGiB: number | "fail" | "empty",
+  diskLimit = 100 * GiB,
+): string {
+  const path = join(dir, `incus-pool-${poolFreeGiB}-${diskLimit}`);
+  const state = {
+    resources: {
+      cpu: { limit: 12, usage: 3 },
+      memory: { limit: 24 * GiB, usage: 2 * GiB },
+      disk: { limit: diskLimit, usage: 10 * GiB },
+    },
+  };
+  const pool =
+    poolFreeGiB === "fail"
+      ? "echo 'Error: storage pool not found' >&2; exit 1"
+      : poolFreeGiB === "empty"
+        ? `echo '{"space":{}}'`
+        : `echo '{"space":{"total":${500 * GiB},"used":${(500 - poolFreeGiB) * GiB}}}'`;
+  writeFileSync(
+    path,
+    `#!/bin/sh
+case "$*" in
+  *"/storage-pools/pool-a/resources"*) ${pool} ;;
+  *"/profiles/default"*) echo '{"devices":{"root":{"type":"disk","path":"/","pool":"pool-a"}}}' ;;
+  *"/projects/p/state"*) echo '${JSON.stringify(state)}' ;;
+  *"/1.0/resources"*) echo '{"cpu":{"total":16},"memory":{"total":${64 * GiB}}}' ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("with a disk limit, the free disk is never more than the pool's real free space less the 20 GiB margin, then the reserve (#779)", async () => {
+  // limit - usage is 90 GiB, but the thin pool has only 50 GiB free:
+  // 50 - 20 margin = 30, less the 12 GiB reserve = 18.
+  const driver = new IncusDriver({ project: "p", incus: poolStub(50) });
+  expect((await driver.capacity()).diskGiB).toEqual({
+    total: 100,
+    free: 50 - POOL_MARGIN_GIB - 12,
+  });
+  expect(POOL_MARGIN_GIB).toBe(20);
+  // A pool with less free space than the margin gives 0, not less.
+  const full = new IncusDriver({ project: "p", incus: poolStub(15) });
+  expect((await full.capacity()).diskGiB).toEqual({ total: 100, free: 0 });
+});
+
+test("with a disk limit and a pool with more real free space, the free disk is the limit less its usage, then the reserve (#779)", async () => {
+  // The pool has 200 GiB free: 200 - 20 = 180 is more than 90.
+  const driver = new IncusDriver({ project: "p", incus: poolStub(200) });
+  expect((await driver.capacity()).diskGiB).toEqual({
+    total: 100,
+    free: 90 - 12,
+  });
+  // At the edge: 110 - 20 = 90, the same as limit - usage.
+  const edge = new IncusDriver({ project: "p", incus: poolStub(110) });
+  expect((await edge.capacity()).diskGiB).toEqual({ total: 100, free: 78 });
+});
+
+test("with a disk limit and a pool read that fails, the free disk is the limit less its usage, and the error is logged once for each period (#779)", async () => {
+  const lines: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus: poolStub("fail"),
+    log: (line) => lines.push(line),
+  });
+  expect((await driver.capacity()).diskGiB).toEqual({
+    total: 100,
+    free: 90 - 12,
+  });
+  expect(await driver.capacity()).toMatchObject({
+    diskGiB: { total: 100, free: 78 },
+  });
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("cannot read the pool space");
+  expect(lines[0]).toContain("storage pool not found");
+});
+
+test("a failed pool read is logged again exactly one period after the last log (#779)", async () => {
+  const lines: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus: poolStub("fail"),
+    log: (line) => lines.push(line),
+  });
+  const now = spyOn(Date, "now").mockReturnValue(1_000_000);
+  try {
+    await driver.capacity();
+    now.mockReturnValue(1_000_000 + POOL_ERROR_LOG_INTERVAL_MS - 1);
+    await driver.capacity();
+    expect(lines).toHaveLength(1);
+    now.mockReturnValue(1_000_000 + POOL_ERROR_LOG_INTERVAL_MS);
+    await driver.capacity();
+    expect(lines).toHaveLength(2);
+  } finally {
+    now.mockRestore();
+  }
+});
+
+test("with a disk limit and a pool space that is not a number, the free disk is the limit less its usage, and the error is logged (#779)", async () => {
+  const lines: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus: poolStub("empty"),
+    log: (line) => lines.push(line),
+  });
+  expect((await driver.capacity()).diskGiB).toEqual({ total: 100, free: 78 });
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("cannot read the pool space");
+  expect(lines[0]).toContain("not a number");
+});
+
+test("without a disk limit, a pool space that is not a number fails the capacity read, and sends no NaN (#779)", async () => {
+  const driver = new IncusDriver({
+    project: "p",
+    incus: poolStub("empty", -1),
+  });
+  await expect(driver.capacity()).rejects.toThrow(
+    "the pool space is not a number",
+  );
+  // The same stub with a number gives the pool's size and free space.
+  const ok = new IncusDriver({ project: "p", incus: poolStub(50, -1) });
+  expect((await ok.capacity()).diskGiB).toEqual({ total: 500, free: 50 - 12 });
 });
 
 test("without a project CPU limit, CPU never blocks a placement (#565)", async () => {

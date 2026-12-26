@@ -133,6 +133,20 @@ export interface IncusDriverOptions {
   buildReserveGiB?: number;
 }
 
+/**
+ * The disk in GiB that `capacity()` keeps free in the storage pool when the
+ * project has a disk limit (#779). On a thin pool (btrfs, ZFS, a sparse
+ * loop file), the quota can be larger than the real free space. It does not
+ * cover the growth of running husks to their full size.
+ */
+export const POOL_MARGIN_GIB = 20;
+
+/**
+ * The shortest time between two logs of a failed pool read in `capacity()`:
+ * the capacity period of the host agent (#779).
+ */
+export const POOL_ERROR_LOG_INTERVAL_MS = 60_000;
+
 /** The time and the pause that the boot wait uses. */
 export interface BootClock {
   now(): number;
@@ -308,6 +322,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
   readonly kind: InstanceKind;
   private readonly copies = new TemplateCopies();
   private readonly log: (message: string) => void;
+  /** When `capacity()` last logged a failed pool read (#779). */
+  private poolErrorLoggedAt = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly options: IncusDriverOptions) {
     this.incus = options.incus ?? "incus";
@@ -390,6 +406,12 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    * control plane places no husk in the room of one build, and evicts a
    * stopped husk first when a spawn needs that room. The builds do not
    * check the capacity, so they can use the reserve.
+   *
+   * With a project disk limit, the free disk is also never more than the
+   * real free space of the pool less `POOL_MARGIN_GIB` (#779), because a
+   * thin pool can have less room than the quota. The reserve applies after
+   * that. If the pool read fails, the free disk is `limit - usage`, and the
+   * error is logged at most once in each `POOL_ERROR_LOG_INTERVAL_MS`.
    */
   async capacity(): Promise<Capacity> {
     const [state, host] = (await Promise.all([
@@ -409,12 +431,16 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     let diskGiB: Capacity["diskGiB"];
     if (disk.limit >= 0) {
       diskGiB = resource(disk, 0, GiB);
+      const poolFree = await this.poolFreeGiB();
+      if (poolFree !== undefined) {
+        diskGiB = {
+          ...diskGiB,
+          free: Math.max(0, Math.min(diskGiB.free, poolFree - POOL_MARGIN_GIB)),
+        };
+      }
     } else {
-      const space = await this.poolSpace();
-      diskGiB = {
-        total: Math.floor(space.total / GiB),
-        free: Math.max(0, Math.floor((space.total - space.used) / GiB)),
-      };
+      const pool = await this.poolGiB();
+      diskGiB = { total: pool.total, free: Math.max(0, pool.free) };
     }
     const reserve = this.options.buildReserveGiB ?? DEFAULT_BUILD_RESERVE_GIB;
     diskGiB = { ...diskGiB, free: Math.max(0, diskGiB.free - reserve) };
@@ -935,6 +961,43 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     );
     if (!root?.pool) throw new Error("the default profile has no root disk");
     return root.pool;
+  }
+
+  /**
+   * The real free space in GiB of the root pool, or undefined if the read
+   * fails. A failure is logged at most once in each
+   * `POOL_ERROR_LOG_INTERVAL_MS` (#779).
+   */
+  private async poolFreeGiB(): Promise<number | undefined> {
+    try {
+      return (await this.poolGiB()).free;
+    } catch (error) {
+      const now = Date.now();
+      if (now - this.poolErrorLoggedAt >= POOL_ERROR_LOG_INTERVAL_MS) {
+        this.poolErrorLoggedAt = now;
+        this.log(
+          `cannot read the pool space, so the free disk is the project limit less its usage: ${errorMessage(error)}`,
+        );
+      }
+      return undefined;
+    }
+  }
+
+  /**
+   * The size and the real free space in whole GiB of the root pool. Throws
+   * if Incus gives a pool space that is not a number (#779).
+   */
+  private async poolGiB(): Promise<{ total: number; free: number }> {
+    const space = await this.poolSpace();
+    const GiB = 1024 ** 3;
+    const total = Math.floor(space?.total / GiB);
+    const free = Math.floor((space?.total - space?.used) / GiB);
+    if (!Number.isFinite(free)) {
+      throw new Error(
+        `the pool space is not a number: ${JSON.stringify(space)}`,
+      );
+    }
+    return { total, free };
   }
 
   /** The size and use of the pool that the default profile's root disk is on. */

@@ -119,6 +119,7 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
 | `src/pages/store.tsx` | The project Store page, `/projects/:id/store` (#773): the keys of the project scope or of one thread's scope, with the project's usage; a value and its versions as text; and Delete, which asks first, for the project's owner only |
 | `src/pages/peers.tsx` | Settings › Peers (#709): each peer's mode, linked threads, allowed senders, token, and message log |
+| `src/SearchPicker.tsx` | A search field that adds items to a chosen list, an ARIA combobox with at most 20 options (#884); Settings › Peers uses it for the linked threads |
 | `src/peerNames.ts` | The names of the reader's own peers, for the "From peer" mark, from one `GET /api/peers` |
 | `src/thread/Pin.tsx` | The Pin / Unpin control of a sidebar row and of the thread page, and the groups in Pinned, newest pin first (#784) |
 | `src/thread/ThreadFamily.tsx` | "Started by" and "Started threads" of a thread, from the reader's own thread list (#372); the "Subthread" mark of a subthread, and its "Shares the husk of" line (#615) |

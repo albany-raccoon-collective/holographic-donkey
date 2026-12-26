@@ -110,6 +110,10 @@ const review = (
 });
 const approved = JSON.stringify([review()]);
 
+// The versioning.ts file of a commit with the host protocol version n.
+const proto = (n: string) =>
+  `/** The host protocol's version. */\nexport const PROTOCOL_VERSION = ${n};\n\nexport type VersionCheck = { ok: true };\n`;
+
 // Runs `body` in bash after the stubs. Each stub records its call in `calls`,
 // and in_ctl records its commands in `ctl`. FAIL_UPDATE and FAIL_HEALTH make
 // the update or the health check fail. DUMP_MADE says that the failed update
@@ -117,7 +121,9 @@ const approved = JSON.stringify([review()]);
 // github_api records each path in `api`. CANDIDATES are the commits after the
 // deployed one, newest first. GATE_RUNS are the runs of the approval
 // workflow, APPROVALS the review record of each run, and APPROVALS_<id> the
-// review record of the run <id>. ENV_JSON and WF_JSON are the environment
+// review record of the run <id>. PROTO_a, PROTO_b, and PROTO_c are the
+// versioning.ts files of OLD, NEW, and NEWER; without one, git show fails.
+// ENV_JSON and WF_JSON are the environment
 // and the workflow that `auto-update on` reads.
 //
 // With `cli`, the body runs in all of hd-setup instead of only in
@@ -157,6 +163,11 @@ call() { printf '%s\\n' "$*" >>"$state_dir/calls"; }
 git() {
   if [[ $1 == check-ref-format ]]; then printf '%s\\n' "$3"
   elif [[ $* == "-C \${src:-} ls-remote --exit-code origin refs/heads/main" ]]; then printf '%s\\trefs/heads/main\\n' "$HEAD"
+  # git show <sha>:<file> gives PROTO_<first letter of the sha>, or fails.
+  elif [[ $1 == -C && $3 == show ]]; then
+    local v=PROTO_\${4:0:1}
+    [[ -n \${!v:-} ]] || return 128
+    printf '%s\\n' "\${!v}"
   fi
 }
 in_ctl() {
@@ -194,6 +205,8 @@ update_containers() {
 services_healthy() { [[ -z \${FAIL_HEALTH:-} ]]; }
 rollback_containers() { call "rollback $1 $2"; }
 rebuild_template() { call "rebuild $1 $2"; }
+# BUILT_COMMIT is the commit that husk-base was built from.
+built_template_commit() { printf '%s\\n' "\${BUILT_COMMIT:-}"; }
 auto_update_off() { call "off $*"; }
 # Records each status that the command pushes into hd-control, one JSON line.
 push_status() { jq -c . "$1" >>"$state_dir/pushed"; }
@@ -1696,6 +1709,7 @@ test("the template rebuilds when husk/, the agent runner, the protocol, or bun.l
       `
 . ${lib}
 in_host() {
+  if [[ $* == *" --built-commit" ]]; then return 0; fi
   if [[ $1 == git ]]; then
     local a seen=0
     for a in "$@"; do
@@ -1726,6 +1740,236 @@ rebuild_template ${OLD} ${NEW}
   expect(rebuilt("bun.lock")).toBe(true);
   rmSync(join(dir, "calls"), { force: true });
   expect(rebuilt("apps/server/src/index.ts")).toBe(false);
+});
+
+// The real rebuild_template (#769), with an in_host stub. BUILT is the
+// commit that husk-base was built from, or nothing. CHANGED_FROM lists the
+// commits from which a path of auto_rebuild_paths changed to the target.
+// BUILD_OUT is the output of the build, and BUILD_FAIL makes it fail.
+const realRebuild = `
+. ${lib}
+in_host() {
+  if [[ $* == *" --built-commit" ]]; then call "built"; printf '%s\\n' "\${BUILT:-}"; return 0; fi
+  if [[ $1 == git && $4 == cat-file ]]; then [[ -z \${UNKNOWN_BUILT:-} ]]; return; fi
+  if [[ $1 == git && $4 == diff ]]; then [[ " \${CHANGED_FROM:-} " != *" $6 "* ]]; return; fi
+  call "host $*"
+  printf '%s\\n' "\${BUILD_OUT-Built husk-base in husks}"
+  [[ -z \${BUILD_FAIL:-} ]]
+}`;
+
+test("the template rebuilds from the commit that husk-base was built from, not only from the diff of the update", () => {
+  const BUILD =
+    "host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh";
+  const rebuild = (env: Record<string, string>) => {
+    rmSync(join(dir, "calls"), { force: true });
+    const r = sh(
+      `${realRebuild}
+rebuild_template ${OLD} ${NEW}; echo "code $?"`,
+      env,
+    );
+    return { out: r.out, calls: read("calls") };
+  };
+  // husk-base was built from OLDER, and a path changed after it. The update
+  // from OLD to NEW changes no such path, and the template still rebuilds.
+  const OLDER = "d".repeat(40);
+  let r = rebuild({ BUILT: OLDER, CHANGED_FROM: OLDER });
+  expect(r.calls).toBe(`built\n${BUILD}\n`);
+  expect(r.out).toContain(`changed since ${OLDER.slice(0, 12)}`);
+  // husk-base was built from NEW: no rebuild, although OLD..NEW changed.
+  r = rebuild({ BUILT: NEW, CHANGED_FROM: OLD });
+  expect(r.calls).toBe("built\n");
+  // husk-base was built from OLD: the same as the diff of the update.
+  expect(rebuild({ BUILT: OLD }).calls).toBe("built\n");
+  expect(rebuild({ BUILT: OLD, CHANGED_FROM: OLD }).calls).toBe(
+    `built\n${BUILD}\n`,
+  );
+  // No commit in husk-base, or one that the checkout does not have: the diff
+  // of the update decides.
+  expect(rebuild({ CHANGED_FROM: OLD }).calls).toBe(`built\n${BUILD}\n`);
+  expect(rebuild({ CHANGED_FROM: OLDER }).calls).toBe("built\n");
+  expect(
+    rebuild({ BUILT: OLDER, UNKNOWN_BUILT: "1", CHANGED_FROM: OLDER }).calls,
+  ).toBe("built\n");
+  // A failed build gives its last line as the reason.
+  const failed = sh(
+    `${realRebuild}
+if rebuild_template ${OLD} ${NEW}; then echo passed; else echo "reason: $rebuild_reason"; fi`,
+    {
+      CHANGED_FROM: OLD,
+      BUILD_FAIL: "1",
+      BUILD_OUT: "Launching\nThe project husks has 4.0 GiB of free disk\n\n",
+    },
+  );
+  expect(failed.out).toContain(
+    "reason: The project husks has 4.0 GiB of free disk\n",
+  );
+  expect(read("build-husk-base.log")).toContain("Launching");
+  const silent = sh(
+    `${realRebuild}
+if rebuild_template ${OLD} ${NEW}; then echo passed; else echo "reason: $rebuild_reason"; fi`,
+    { CHANGED_FROM: OLD, BUILD_FAIL: "1", BUILD_OUT: "" },
+  );
+  expect(silent.out).toContain(
+    "reason: build-husk-base.sh stopped with the status 1\n",
+  );
+});
+
+test("a failed build under set -e, as in hd-setup update, still writes the build log and fails", () => {
+  const r = sh(
+    `${realRebuild}
+rebuild_template ${OLD} ${NEW}
+echo after`,
+    { CHANGED_FROM: OLD, BUILD_FAIL: "1", BUILD_OUT: "No disk" },
+  );
+  expect(r.code).toBe(1);
+  expect(r.out).not.toContain("after");
+  expect(read("build-husk-base.log")).toBe("No disk\n");
+  expect(existsSync(join(dir, "build-husk-base.log.new"))).toBe(false);
+});
+
+// A rebuild_template stub that fails while the file rebuild-fails exists, with
+// the reason "no disk".
+const failingRebuild = `rebuild_template() {
+  call "rebuild $1 $2"
+  if [[ -f $state_dir/rebuild-fails ]]; then rebuild_reason="no disk"; return 1; fi
+}`;
+const pending = (n: number) =>
+  `husk-base rebuild pending: no disk (try ${n} of 6)`;
+
+test("a failed rebuild after an update keeps auto-update on, waits, and tries again each hour until it passes", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  const r = sh(`${failingRebuild}\nauto_run`);
+  expect(r.code).toBe(0);
+  expect(read("calls")).toBe(`update ${NEW}\nrebuild ${OLD} ${NEW}\n`);
+  // No rollback, and auto-update stays on.
+  expect(read("calls")).not.toContain("off");
+  expect(read("auto-update.failed")).toBe("");
+  expect(value("UPDATING")).toBeUndefined();
+  expect(value("REBUILD_PENDING")).toBe(NEW);
+  expect(value("REBUILD_FROM")).toBe(OLD);
+  expect(value("REBUILD_TRIES")).toBe("1");
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(1)}. updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  // The status JSON and hd-setup status show it.
+  const status = JSON.parse(sh("auto_status_json").out);
+  expect(status.lastResult).toStartWith(pending(1));
+  expect(status.failed).toBeNull();
+  const shown = sh("exists() { false; }\nauto_status").out;
+  expect(shown).toContain(`${pending(1)}, for the commit ${NEW}`);
+  expect(shown).toContain("The next try is after");
+
+  // Within the hour, a run does not try again, and still shows it.
+  rmSync(join(dir, "calls"));
+  sh(`${failingRebuild}\nauto_run`, { DEPLOYED: NEW });
+  expect(read("calls")).toBe("");
+  expect(value("REBUILD_TRIES")).toBe("1");
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(1)}. no update: up to date at ${NEW.slice(0, 12)}`,
+  );
+
+  // One hour later, the run tries again before it looks for a new commit,
+  // from the commit before the update.
+  const hourAgo = `aset REBUILD_AT $(( $(date +%s) - 3600 ))`;
+  const again = sh(`${failingRebuild}\n${hourAgo}\nauto_run`, {
+    DEPLOYED: NEW,
+  });
+  expect(again.code).toBe(0);
+  expect(read("calls")).toBe(`rebuild ${OLD} ${NEW}\n`);
+  expect(value("REBUILD_TRIES")).toBe("2");
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(2)}. no update: the husk-base rebuild for ${NEW.slice(0, 12)} failed again`,
+  );
+  // That run does not read the head of the branch.
+  expect(read("ctl")).not.toContain("ls-remote");
+
+  // A try that passes clears it, and the run goes on.
+  rmSync(join(dir, "rebuild-fails"));
+  rmSync(join(dir, "calls"));
+  sh(`${failingRebuild}\n${hourAgo}\nauto_run`, { DEPLOYED: NEW });
+  expect(read("calls")).toBe(`rebuild ${OLD} ${NEW}\n`);
+  for (const key of [
+    "REBUILD_PENDING",
+    "REBUILD_FROM",
+    "REBUILD_TRIES",
+    "REBUILD_AT",
+    "REBUILD_REASON",
+  ]) {
+    expect(value(key)).toBeUndefined();
+  }
+  expect(value("LAST_RESULT")).toBe(
+    `no update: up to date at ${NEW.slice(0, 12)}`,
+  );
+  expect(read("auto-update.failed")).toBe("");
+});
+
+test("an update while a rebuild waits tries it from the first commit before the failed rebuild", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  sh(`${failingRebuild}\nauto_run`);
+  rmSync(join(dir, "calls"));
+  // Within the hour, a new commit NEWER updates, and its rebuild compares
+  // with OLD, not with NEW.
+  sh(`${failingRebuild}\nauto_run`, {
+    DEPLOYED: NEW,
+    HEAD: NEWER,
+    GATE_RUNS: gateRuns([gateRun({ head_sha: NEWER })]),
+  });
+  expect(read("calls")).toBe(`update ${NEWER}\nrebuild ${OLD} ${NEWER}\n`);
+  expect(value("REBUILD_PENDING")).toBe(NEWER);
+  expect(value("REBUILD_FROM")).toBe(OLD);
+  // The tries are for each commit: the try at the update to NEWER is try 1.
+  expect(value("REBUILD_TRIES")).toBe("1");
+  expect(value("LAST_RESULT")).toStartWith(pending(1));
+});
+
+test("a rebuild by hand that works clears the wait at the next check, before the hour", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  sh(`${failingRebuild}\nauto_run`);
+  expect(value("REBUILD_PENDING")).toBe(NEW);
+  // hd-setup status already says that husk-base has the commit.
+  const shown = sh("exists() { false; }\nauto_status", {
+    BUILT_COMMIT: NEW,
+  }).out;
+  expect(shown).toContain(
+    `husk-base was built from ${NEW}, for example by hand.`,
+  );
+  expect(shown).not.toContain("The next try is after");
+  // Within the hour, the next check clears it without a try.
+  rmSync(join(dir, "calls"));
+  sh(`${failingRebuild}\nauto_run`, { DEPLOYED: NEW, BUILT_COMMIT: NEW });
+  expect(read("calls")).toBe("");
+  expect(value("REBUILD_PENDING")).toBeUndefined();
+  expect(value("REBUILD_FROM")).toBeUndefined();
+  expect(value("LAST_RESULT")).toBe(
+    `no update: up to date at ${NEW.slice(0, 12)}`,
+  );
+  // A husk-base from another commit does not clear it.
+  sh(`${failingRebuild}\nauto_run`);
+  sh(`${failingRebuild}\nauto_run`, { DEPLOYED: NEW, BUILT_COMMIT: OLD });
+  expect(value("REBUILD_PENDING")).toBe(NEW);
+});
+
+test("after 6 failed tries of a rebuild, the run turns auto-update off and writes the failure", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  sh(`${failingRebuild}\nauto_run`);
+  const hourAgo = `aset REBUILD_AT $(( $(date +%s) - 3600 ))`;
+  for (let n = 2; n <= 5; n++) {
+    sh(`${failingRebuild}\n${hourAgo}\nauto_run`, { DEPLOYED: NEW });
+    expect(value("REBUILD_TRIES")).toBe(String(n));
+    expect(read("calls")).not.toContain("off");
+  }
+  const r = sh(`${failingRebuild}\n${hourAgo}\nauto_run`, { DEPLOYED: NEW });
+  expect(r.code).toBe(1);
+  expect(read("calls")).toContain("off keep");
+  const failed = read("auto-update.failed");
+  expect(failed).toContain(
+    `The update to ${NEW.slice(0, 12)} worked, but the rebuild of husk-base failed 6 times. The last reason: no disk.`,
+  );
+  expect(value("LAST_RESULT")).toStartWith("failed: ");
+  expect(value("LAST_RESULT")).toEndWith("Auto-update is off.");
+  expect(value("REBUILD_PENDING")).toBeUndefined();
+  // The commit before the update stays, so a later update still rebuilds.
+  expect(value("REBUILD_FROM")).toBe(OLD);
 });
 
 test("install.sh makes a 0700 deploy/ 0755 with a root owner, and the files keep their modes (#531)", () => {
@@ -2118,6 +2362,28 @@ test("on a second machine, a failed install or health check rolls back hd-host, 
   }
 });
 
+test("on a second machine, a failed rebuild after an update keeps auto-update on and waits", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  const r = hostRun({}, failingRebuild);
+  expect(r.code).toBe(0);
+  expect(read("calls")).toBe(`update ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`);
+  expect(read("auto-update.failed")).toBe("");
+  expect(value("REBUILD_PENDING")).toBe(NEW);
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(1)}. updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  // One hour later, the next check tries again before it reads the release.
+  rmSync(join(dir, "calls"));
+  rmSync(join(dir, "route"), { force: true });
+  hostRun(
+    { HOST_DEPLOYED: NEW },
+    `${failingRebuild}\naset REBUILD_AT $(( $(date +%s) - 3600 ))`,
+  );
+  expect(read("calls")).toBe(`rebuild ${OLD} ${NEW}\n`);
+  expect(read("route")).toBe("");
+  expect(value("REBUILD_TRIES")).toBe("2");
+});
+
 test("on a second machine, a check after an update that stopped in the middle turns auto-update off", () => {
   hostRun({}, "update_containers() { exit 9; }");
   rmSync(join(dir, "calls"), { force: true });
@@ -2446,6 +2712,123 @@ test("HD_HOST_FREE_WARN_GIB sets the limit of the journal line", () => {
   expect(run("50", "1000000").out).not.toContain("host file system");
 });
 
+test("protocol_version reads the one PROTOCOL_VERSION line of a commit, and fails on any other file", () => {
+  const version = (file: string | undefined) =>
+    sh(`protocol_version ${OLD}`, file === undefined ? {} : { PROTO_a: file });
+  expect(version(proto("19"))).toEqual({ code: 0, out: "19\n" });
+  // The real file of this commit.
+  const real = readFileSync(
+    join(import.meta.dir, "../packages/protocol/src/versioning.ts"),
+    "utf8",
+  );
+  expect(version(real).out).toMatch(/^\d+\n$/);
+  for (const bad of [
+    undefined,
+    "",
+    proto("x"),
+    proto("19 "),
+    proto("1.5"),
+    `${proto("19")}${proto("20")}`,
+    "const PROTOCOL_VERSION = 19;\n",
+  ]) {
+    expect([bad, version(bad).code]).toEqual([bad, 1]);
+  }
+});
+
+test("an update that keeps the host protocol version does not wait for running turns", () => {
+  const same = { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") };
+  // An older wait for the same update ends.
+  const r = sh(`aset WAIT_SINCE $(date +%s); auto_run`, same);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toBe(`update ${NEW}\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("LAST_RESULT")).toBe(
+    `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  expect(value("WAIT_SINCE")).toBeUndefined();
+});
+
+test("an update waits for running turns as before if the protocol version changes, cannot be read, or HD_AUTO_RIDE_THROUGH is 0", () => {
+  const cases: [Record<string, string>, string][] = [
+    [
+      { PROTO_a: proto("19"), PROTO_b: proto("20") },
+      "The update changes the host protocol version from 19 to 20. It waits for idle.",
+    ],
+    [
+      { PROTO_a: proto("19") },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_b: proto("19") },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_a: proto("19"), PROTO_b: "not a versioning file\n" },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_a: proto("19"), PROTO_b: proto("19"), HD_AUTO_RIDE_THROUGH: "0" },
+      "",
+    ],
+  ];
+  for (const [env, line] of cases) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh("auto_run", { RUNNING: "2", ...env });
+    expect([env, r.code]).toEqual([env, 0]);
+    expect([env, r.out.includes(line)]).toEqual([env, true]);
+    expect([env, r.out.includes("No wait")]).toEqual([env, false]);
+    expect([env, value("LAST_RESULT")?.slice(0, 24)]).toEqual([
+      env,
+      "waiting: 2 turn(s) run. ",
+    ]);
+    expect([env, value("WAIT_SINCE")]).toEqual([
+      env,
+      expect.stringMatching(/^\d+$/),
+    ]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+    // With no turn running, the update still runs at once.
+    const idle = sh("auto_run", { RUNNING: "0", ...env });
+    expect([env, idle.out.includes("No turn runs.")]).toEqual([env, true]);
+    expect([env, read("calls")]).toEqual([
+      env,
+      `update ${NEW}\nrebuild ${OLD} ${NEW}\n`,
+    ]);
+  }
+});
+
+test("on a second machine, an update that keeps the host protocol version does not wait for the turns of the host, and else it waits", () => {
+  const busy = { RELEASE: release({ runningTurns: 2 }), PROTO_a: proto("19") };
+  const r = hostRun({ ...busy, PROTO_b: proto("19") });
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toBe(`update ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+
+  for (const env of [
+    { PROTO_b: proto("20") },
+    {},
+    { PROTO_b: proto("19"), HD_AUTO_RIDE_THROUGH: "0" },
+  ]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const w = hostRun({ ...busy, ...env });
+    expect([env, w.code]).toEqual([env, 0]);
+    expect([env, w.out.includes("No wait")]).toEqual([env, false]);
+    expect([env, value("LAST_RESULT")?.slice(0, 37)]).toEqual([
+      env,
+      "waiting: 2 turn(s) run on this host. ",
+    ]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+  }
+});
+
 // --- The report of a second machine (#704) ---------------------------------
 
 // Each report that the second machine sent, parsed with the schema of the
@@ -2653,4 +3036,86 @@ echo "done $?"`,
   ]) {
     expect(text).not.toContain(TOKEN);
   }
+});
+
+// heldIncus with another output of the fake needrestart.
+const heldUnits = (lines: string) =>
+  heldIncus.replace(
+    `printf '#!/bin/sh\\necho "NEEDRESTART-SVC: incus.service"\\n'`,
+    `printf '%s\\n' '#!/bin/sh' ${lines}`,
+  );
+
+test("an update that keeps the host protocol version waits for idle if needrestart lists an incus unit", () => {
+  const same = { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") };
+  for (const unit of ["incus.service", "incus.socket"]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const held = heldUnits(
+      `'echo "NEEDRESTART-SVC: hd-host-agent.service"' 'echo "NEEDRESTART-SVC: ${unit}"'`,
+    );
+    const r = sh(`${held}auto_run`, same);
+    expect([unit, r.code]).toEqual([unit, 0]);
+    expect([unit, r.out.includes("No wait")]).toEqual([unit, false]);
+    expect(r.out).toContain(
+      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+    );
+    expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
+    expect(read("calls")).toBe("");
+    // With no turn running, it restarts incusd, then updates.
+    sh(`${held}auto_run`, { ...same, RUNNING: "0" });
+    expect(read("calls")).toStartWith(`systemctl restart ${unit}\n`);
+    expect(read("calls")).toContain(`update ${NEW}\n`);
+  }
+
+  // Other held units, a failed needrestart, or none do not stop the ride
+  // through.
+  for (const lines of [
+    `'echo "NEEDRESTART-SVC: hd-host-agent.service"'`,
+    `'exit 1'`,
+    `'echo "NEEDRESTART-SVC: incus-user.service"'`,
+  ]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh(`${heldUnits(lines)}auto_run`, same);
+    expect([lines, r.out.includes("No wait")]).toEqual([lines, true]);
+    expect([lines, read("calls")]).toEqual([
+      lines,
+      expect.stringContaining(`update ${NEW}\n`),
+    ]);
+  }
+});
+
+test("on a second machine, an update that keeps the host protocol version waits for the turns of the host if needrestart lists an incus unit", () => {
+  const busy = {
+    RELEASE: release({ runningTurns: 2 }),
+    PROTO_a: proto("19"),
+    PROTO_b: proto("19"),
+  };
+  for (const unit of ["incus.service", "incus.socket"]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const w = hostRun(busy, heldUnits(`'echo "NEEDRESTART-SVC: ${unit}"'`));
+    expect([unit, w.code]).toEqual([unit, 0]);
+    expect([unit, w.out.includes("No wait")]).toEqual([unit, false]);
+    expect(w.out).toContain(
+      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+    );
+    expect(value("LAST_RESULT")).toStartWith(
+      "waiting: 2 turn(s) run on this host.",
+    );
+    expect(read("calls")).toBe("");
+  }
+  // A held hd-* unit only: the ride through.
+  rmSync(join(dir, "auto-update"), { force: true });
+  const r = hostRun(
+    busy,
+    heldUnits(`'echo "NEEDRESTART-SVC: hd-host-agent.service"'`),
+  );
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
 });

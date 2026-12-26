@@ -49,7 +49,8 @@ const QUOTA_ERROR = /Reached maximum aggregate value/;
 /** The husk user's UID. husk/build-base.sh creates the user with this UID. */
 export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
-const BOOT_TIMEOUT_MS = 120_000;
+/** How long a start waits for the guest's agent. A boot under load can take some minutes (#853). */
+export const BOOT_TIMEOUT_MS = 600_000;
 /** How long spawn, wake, and a build start wait for DNS in the guest, as `husk/build-base.sh` does (#445, #453). */
 const DNS_TIMEOUT_MS = 120_000;
 const DNS_INTERVAL_MS = 1_000;
@@ -121,7 +122,7 @@ export interface IncusDriverOptions {
   dnsTimeoutMs?: number;
   /** The pause between two DNS checks. Default 1 s. Tests shorten it. */
   dnsIntervalMs?: number;
-  /** How long a start waits for the guest's agent, and in a container for systemd. Default 120 s. Tests shorten it. */
+  /** How long a start waits for the guest's agent, and in a container for systemd. Default 600 s (#853). Tests shorten it. */
   bootTimeoutMs?: number;
   /** The clock of the boot wait. Default: the real time. Only tests change it. */
   bootClock?: BootClock;
@@ -859,9 +860,21 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    * the deadline, the state is read one time after it (#826).
    */
   private async waitForAgent(name: string): Promise<void> {
-    const timeoutMs = this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS;
     const clock = this.options.bootClock ?? REAL_BOOT_CLOCK;
-    const deadline = clock.now() + timeoutMs;
+    const started = clock.now();
+    await this.waitForBoot(name, clock, started);
+    // One line for each boot, so we can see the real boot times under load (#853).
+    const seconds = ((clock.now() - started) / 1000).toFixed(1);
+    this.log(`husk ${name} booted in ${seconds} s`);
+  }
+
+  private async waitForBoot(
+    name: string,
+    clock: BootClock,
+    started: number,
+  ): Promise<void> {
+    const timeoutMs = this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS;
+    const deadline = started + timeoutMs;
     const argv = [
       this.incus,
       ...this.execArgs(name, ["true"], { user: "root" }),

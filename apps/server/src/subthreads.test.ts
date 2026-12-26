@@ -895,8 +895,8 @@ const twoGithubUsers = (identity: "creator" | "bot") =>
     expect(set.status).toBe(200);
   });
 
-test("two running turns of two GitHub users in one husk: each named git request gets its own user's token, a cached token is never served to the other user, and an unnamed request is refused (#755)", async () => {
-  const { host, a, b, huskId } = await twoGithubUsers("creator");
+test("two running turns of two GitHub users in one husk: each named git request gets its own user's token, each user keeps a cached token of their own that is not revoked, and an unnamed request is refused (#755, #765)", async () => {
+  const { host, a, b, sub, s, huskId } = await twoGithubUsers("creator");
   const git = async (turnId: string | undefined) =>
     host.agent.requestGithubToken(
       huskId,
@@ -911,27 +911,38 @@ test("two running turns of two GitHub users in one husk: each named git request 
     expect(reply.identity).toEqual({ kind: "creator", login: user.login });
     return { login: user.login, token: reply.token };
   };
+  // The gh tokens of the turns recorded their logins; see that git tokens
+  // record them too (#764).
+  await h.db.query("DELETE FROM thread_github_logins");
   const a1 = await login(a.turnId);
   expect(a1.login).toBe("alice-gh");
   // alice's token is cached, but bob's turn gets a new token of his own.
   const b1 = await login(b);
   expect(b1.login).toBe("bob-gh");
   expect(b1.token).not.toBe(a1.token);
-  // And alice's turn never gets bob's cached token.
-  const a2 = await login(a.turnId);
-  expect(a2.login).toBe("alice-gh");
-  expect(a2.token).not.toBe(b1.token);
-  // A token of the other user replaces each cached one, and is revoked.
-  await until(() => h.github.revoked.length >= 2);
-  expect(h.github.revoked.map((r) => r.token)).toEqual(
-    expect.arrayContaining([a1.token, b1.token]),
-  );
-  // The cached row holds alice's user now.
+  // The users alternate: each gets their own cached token again, never the
+  // other user's (#765).
+  for (let i = 0; i < 3; i++) {
+    expect(await login(a.turnId)).toEqual(a1);
+    expect(await login(b)).toEqual(b1);
+  }
+  // No mint of one user revoked the token of the other.
+  await h.app.services.turns.idle();
+  expect(h.github.revoked.map((r) => r.token)).not.toContain(a1.token);
+  expect(h.github.revoked.map((r) => r.token)).not.toContain(b1.token);
   const rows = await h.db.query(
-    "SELECT user_id, login FROM husk_git_tokens WHERE husk_id = $1 AND permission = 'write'",
+    "SELECT login FROM husk_git_tokens WHERE husk_id = $1 AND permission = 'write' ORDER BY login",
     [huskId],
   );
-  expect(rows).toEqual([{ user_id: expect.any(String), login: "alice-gh" }]);
+  expect(rows).toEqual([{ login: "alice-gh" }, { login: "bob-gh" }]);
+  // The thread of each turn records the login of its token (#764).
+  const logins = await h.db.query(
+    "SELECT thread_id, login FROM thread_github_logins WHERE login IN ('alice-gh', 'bob-gh') ORDER BY login",
+  );
+  expect(logins).toEqual([
+    { thread_id: s, login: "alice-gh" },
+    { thread_id: sub, login: "bob-gh" },
+  ]);
   // With no turn named, the server cannot tell which user, so it refuses.
   expect(await git(undefined)).toEqual({
     ok: false,
@@ -942,6 +953,23 @@ test("two running turns of two GitHub users in one husk: each named git request 
       await host.agent.requestGithubToken(huskId, { repo: REPO, permission }),
     ).toMatchObject({ ok: false, error: { code: "unavailable" } });
   }
+  // A pause revokes the cached token of each user.
+  await h.app.services.turns.huskState("host-1", {
+    type: "husk.state",
+    huskId,
+    state: "paused",
+    at: new Date(h.clock.t).toISOString(),
+  });
+  await until(() =>
+    [a1.token, b1.token].every((t) =>
+      h.github.revoked.some((r) => r.token === t),
+    ),
+  );
+  expect(
+    await h.db.query("SELECT 1 FROM husk_git_tokens WHERE husk_id = $1", [
+      huskId,
+    ]),
+  ).toEqual([]);
 });
 
 test("two running turns of two senders in one husk of a bot project: an unnamed git request still gets the bot's token (#755)", async () => {

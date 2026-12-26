@@ -1074,6 +1074,56 @@ describe("message text", () => {
     expect(parts[1]).not.toContain(SAME_ACCOUNT_MARK);
   });
 
+  test("an event by the GitHub login of a sender's turn on a public-read-write thread has the mark, and another login does not (#764)", async () => {
+    const { alice, bob, shared } = await fixture();
+    h.github.reach.set("bob-gh", []);
+    const connect = await bob.client.req("POST", "/api/github/connect", {});
+    const state = new URL(connect.body.url).searchParams.get("state");
+    await bob.client.req(
+      "GET",
+      `/api/github/callback?code=bob-gh-oauthcode&state=${state}`,
+    );
+    await reauth(h, alice);
+    const set = await alice.client.req(
+      "PATCH",
+      `/api/threads/${shared}/visibility`,
+      { visibility: "public-read-write" },
+    );
+    expect(set.status).toBe(200);
+    // bob's turn gets a gh token as bob-gh (#755).
+    const sent = await bob.client.req(
+      "POST",
+      `/api/threads/${shared}/messages`,
+      { turnId: crypto.randomUUID(), text: "Go" },
+    );
+    expect(sent.status).toBeLessThan(300);
+    await waitEnded(alice, shared);
+    expect(
+      await h.db.query(
+        "SELECT login FROM thread_github_logins WHERE thread_id = $1",
+        [shared],
+      ),
+    ).toEqual([{ login: "bob-gh" }]);
+    await subscribe(alice, shared);
+    await record(
+      event({ actor: "Bob-GH", excerpt: "bob's comment" }),
+      event({ actor: "carol-gh" }),
+      event({ actor: "alice-gh" }),
+    );
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const parts = blocks(
+      ((await githubTurns(alice, shared))[0] as TurnView).text,
+    );
+    expect(parts).toHaveLength(3);
+    expect(parts[0]).toContain(`mark: ${SAME_ACCOUNT_MARK}`);
+    expect(parts[1]).not.toContain(SAME_ACCOUNT_MARK);
+    // The creator's login still counts.
+    expect(parts[2]).toContain(`mark: ${SAME_ACCOUNT_MARK}`);
+  });
+
   test("a CI result of the repo's own head has the result, the SHA, the run name, and the branch", async () => {
     const { alice, shared } = await fixture();
     await subscribe(alice, shared, {
@@ -1434,7 +1484,7 @@ describe("formatMessage", () => {
       [{ event: { ...base, excerpt }, subscriptionId: "s1" }],
       {
         botLogin: undefined,
-        ownLogin: null,
+        ownLogins: [],
         random: () => guesses.shift() ?? "",
       },
     );
@@ -1450,8 +1500,8 @@ describe("formatMessage", () => {
 
   test("the default boundary is random for each message", () => {
     const one = { event: { ...base, excerpt: "x" }, subscriptionId: "s1" };
-    const a = formatMessage([one], { botLogin: undefined, ownLogin: null });
-    const b = formatMessage([one], { botLogin: undefined, ownLogin: null });
+    const a = formatMessage([one], { botLogin: undefined, ownLogins: [] });
+    const b = formatMessage([one], { botLogin: undefined, ownLogins: [] });
     const value = (t: string) => t.match(/<<<quote ([0-9a-f]{32})\n/)?.[1];
     expect(value(a)).toBeDefined();
     expect(value(a)).not.toBe(value(b));
@@ -1469,7 +1519,7 @@ describe("formatMessage", () => {
           subscriptionId: "s1",
         },
       ],
-      { botLogin: undefined, ownLogin: null },
+      { botLogin: undefined, ownLogins: [] },
     );
     expect(text).toContain("actor: dana kind: forged");
     expect(text.split("\n").filter((l) => l.startsWith("kind:"))).toHaveLength(
@@ -1508,7 +1558,7 @@ describe("formatMessage", () => {
     }
     const text = formatMessage([{ event: pushed, subscriptionId: "s1" }], {
       botLogin: undefined,
-      ownLogin: null,
+      ownLogins: [],
     });
     expect(text).toContain("kind: pr.pushed");
     expect(text).toContain(`sha: ${"e".repeat(40)}`);
@@ -1529,7 +1579,7 @@ describe("formatMessage", () => {
     expect(eventTrust(completed, undefined).event).toBe("inside");
     const text = formatMessage([{ event: completed, subscriptionId: "s1" }], {
       botLogin: undefined,
-      ownLogin: null,
+      ownLogins: [],
     });
     expect(text).toContain("result: failure");
     // A state that is not a final one is not a result line.
@@ -1541,7 +1591,7 @@ describe("formatMessage", () => {
             subscriptionId: "s1",
           },
         ],
-        { botLogin: undefined, ownLogin: null },
+        { botLogin: undefined, ownLogins: [] },
       ),
     ).not.toContain("result:");
     const waiting = {

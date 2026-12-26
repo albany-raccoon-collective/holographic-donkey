@@ -2850,7 +2850,14 @@ describe("husk git tokens (#43)", () => {
     });
     let deletes = 0;
     h.db.query = async <T>(text: string, params?: unknown[]) => {
-      if (text.startsWith("DELETE FROM husk_git_tokens")) deletes++;
+      // The pause's DELETE; a mint's DELETE of stale rows (#765) has more.
+      if (
+        text.startsWith(
+          "DELETE FROM husk_git_tokens WHERE husk_id = $1 RETURNING",
+        )
+      ) {
+        deletes++;
+      }
       const rows = await query<T>(text, params);
       if (
         text.startsWith("INSERT INTO husk_git_tokens") &&
@@ -2909,8 +2916,9 @@ describe("husk git tokens (#43)", () => {
       const blocker = h.db
         .transaction(async (tx) => {
           await tx.query(
-            `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at)
-             VALUES ($1, 'write', 'blocker', 'creator', 'blocker', $2, $3)`,
+            `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at, user_id)
+             SELECT $1, 'write', 'blocker', 'creator', 'blocker', $2, $3, t.creator_user_id
+             FROM husks h JOIN threads t ON t.id = h.thread_id WHERE h.id = $1`,
             [huskId, REPO, new Date(h.clock.t + 3_600_000)],
           );
           blocking();

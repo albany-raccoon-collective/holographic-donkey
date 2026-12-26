@@ -609,7 +609,8 @@ A project belongs to the user who made it. Only the owner can see or change it.
 - `identity.kind` stays `creator` for a sender's token, and `identity.login` is the sender's login.
 - A sender with no GitHub connection gets no `gh` token, and each git request of the turn gets `unavailable`. The turn runs, and the thread gets the notice "This turn has no GitHub access. Connect GitHub in Settings to push and use gh as yourself." with `kind: "no-github-access"`.
 - A git request that names its turn gets a token of that turn's GitHub user. A git request that names no turn gets `unavailable` when the running turns of the husk have more than one GitHub user. The clone before the first turn, and the clone of a portal start, use the creator, read only.
-- The husk keeps one cached git token for each permission, with its user. A request of another user mints a new token, and the server revokes the old one.
+- The husk keeps one cached git token for each permission and GitHub user (#765). A request gets only the token of its own user. A mint for one user does not revoke the token of another user, so two users can run git at the same time in one husk.
+- A pause, stop, or delete of the husk, and a thread delete, revoke the cached tokens of all users of the husk.
 
 **Secrets in setup.** `.agents/setup` gets the project's secrets as environment variables, never personal secrets. Each add, replace, or delete of a project secret makes the project's templates out of date, and the server builds them again on each connected host that has one. A new husk never copies an out-of-date template: its turn stays `queued` with `waiting: "template"` until the new build is ready. While that build runs, `template.reason` is `secrets-changed`. If the build fails, the husk starts without setup. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437). A personal secret change rebuilds nothing.
 
@@ -871,7 +872,10 @@ So a fork's CI result and an outside author's close or merge make no turn by def
 With `includeOutsideAuthors`, the block of an outside event has only the kind, the number, the link, and `mark: outside author`.
 That block has no text, title, branch name, or login.
 An event by the GitHub account that the thread's husk uses has `mark: same GitHub account`.
-That account is the app's bot or the thread creator's login, by the project's `githubIdentity`.
+That account is one of these logins (#764):
+- The app's bot or the thread creator's login, by the project's `githubIdentity`.
+- Each GitHub login for which the server gave a user token (a `gh` token or a git token) to a turn of the thread, as for a sender's turn on a `public-read-write` thread (#755). The server records the login when it gives the token, and keeps it for the life of the thread, also when the project's `githubIdentity` or the thread's visibility changes.
+The match ignores case.
 The server does not drop that event.
 
 ### Wakes

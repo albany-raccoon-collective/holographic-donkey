@@ -374,10 +374,11 @@ After the deadline, the turn fails at once with the same reason.
 
 The git credential helper asks the relay for a token, and the relay gives one only while a turn runs, or to a creating husk that clones (#43).
 
-- The server keeps one git token for each husk and permission (read, write), sealed in `husk_git_tokens`, with the same identity as the `gh` token.
-  Later git commands in the same husk reuse it, across turns.
+- The server keeps one git token for each husk, permission (read, write), and GitHub user, sealed in `husk_git_tokens`, with the same identity as the `gh` token (#765).
+  Later git commands of the same user in the same husk reuse it, across turns.
+  A bot token has the user `''`. A mint for one user never replaces or revokes the current token of another user.
 - A token that expires within 5 minutes is not given out again: the next request gets a new one, and the server revokes the old one.
-  A token for an earlier repo name or identity of the project is replaced the same way.
+  A token for an earlier repo name or identity of the project is replaced the same way, and a mint also revokes such stale tokens of other users.
 - These paths revoke the husk's git tokens at once, with no grace period: the husk pauses, stops, fails, or is deleted (a `husk.state` report, a lifecycle job, or a host that no longer lists the husk), a spawn fails, and the thread is deleted.
 - A token that GitHub mints while the husk pauses or goes away is revoked and not given out.
 - These paths leave a token until it expires (1 hour for the bot, the scoped token's `expires_at` for the creator):

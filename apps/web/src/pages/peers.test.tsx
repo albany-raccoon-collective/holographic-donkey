@@ -304,6 +304,15 @@ describe("Peers page (#709)", () => {
     expect(threadOptions(form)).toEqual([]);
   });
 
+  test("with no threads, the form shows one empty state (#884)", async () => {
+    net.answer("GET /api/peers", listOf());
+    const page = await render(<PeersPage me={alice} threads={[]} />);
+    await settle();
+    const form = newPanel(page);
+    expect(form.textContent).toContain("You have no threads.");
+    expect(form.textContent).not.toContain("No linked threads.");
+  });
+
   test("a cancelled reauth sends nothing", async () => {
     const page = await openPage();
     api.onReauthRequired = async () => false;
@@ -481,6 +490,10 @@ describe("Peers page (#709)", () => {
     expect(peer.textContent).not.toContain("no longer available");
     expect(peer.textContent).toContain("You have no threads.");
     expect(linked(peer)).toEqual(["A thread you cannot see"]);
+    // The Remove button of a thread that the reader cannot see is named by its ID.
+    expect(
+      peer.querySelector('button[aria-label="Remove thread-1"]')?.textContent,
+    ).toBe("Remove");
     await step(() => typeInto(field(peer, "Description"), "The deploy agent."));
     await step(() => check(peer, "Open").click());
     net.answer("PATCH /api/peers/peer-1", {

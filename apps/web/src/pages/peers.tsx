@@ -247,7 +247,8 @@ function PeerFields({
               {thread.title} <span className="muted small">{thread.repo}</span>
             </>
           )}
-          noneChosen="No linked threads."
+          // With no threads, "You have no threads." is the one empty state.
+          noneChosen={choices.length > 0 ? "No linked threads." : undefined}
           unknownLabel={() => (
             <span className="muted">A thread you cannot see</span>
           )}

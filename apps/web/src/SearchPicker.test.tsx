@@ -254,7 +254,7 @@ describe("SearchPicker (#884)", () => {
     expect(options(page)).toContain("Orchestrator · alice-kim/notes");
     // An unknown ID can be removed too.
     const unknown = page.querySelector<HTMLButtonElement>(
-      'button[aria-label="Remove"]',
+      'button[aria-label="Remove thread-gone"]',
     );
     await step(() => unknown?.click());
     expect(changes.at(-1)).toEqual(["thread-3"]);

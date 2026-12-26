@@ -19,7 +19,7 @@ export const PICKER_LIMIT = 20;
  * list. A click adds an option too. After an add, the field clears and keeps
  * the focus. The chosen list shows above the field, each item with a Remove
  * button. An ID in `chosen` that is not in `items` shows as `unknownLabel`, so
- * that the user can still remove it.
+ * that the user can still remove it; its Remove button is named by the ID.
  */
 export function SearchPicker<T>({
   label,
@@ -50,8 +50,11 @@ export function SearchPicker<T>({
   searchText: (item: T) => string[];
   /** The content of an option and of a chosen row. */
   describe: (item: T) => ReactNode;
-  /** The text when nothing is chosen. */
-  noneChosen: string;
+  /**
+   * The text when nothing is chosen, or undefined for none, such as when the
+   * page shows its own empty state.
+   */
+  noneChosen?: string;
   /** The content of a chosen row whose ID is not in `items`. */
   unknownLabel: (id: string) => ReactNode;
 }) {
@@ -107,7 +110,7 @@ export function SearchPicker<T>({
   return (
     <div className="picker">
       {chosen.length === 0 ? (
-        <p className="muted small">{noneChosen}</p>
+        noneChosen !== undefined && <p className="muted small">{noneChosen}</p>
       ) : (
         <ul className="picker-chosen">
           {chosen.map((id) => {
@@ -120,9 +123,7 @@ export function SearchPicker<T>({
                 <button
                   type="button"
                   className="small"
-                  aria-label={
-                    item === undefined ? "Remove" : `Remove ${nameOf(item)}`
-                  }
+                  aria-label={`Remove ${item === undefined ? id : nameOf(item)}`}
                   onClick={() => remove(id)}
                 >
                   Remove

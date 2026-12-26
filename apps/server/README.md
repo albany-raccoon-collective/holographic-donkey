@@ -436,7 +436,7 @@ Repository permissions, each with the code that needs it (`repoPermissions` and 
 | Administration | Read | The server reads classic branch protection and ruleset bypass lists (#295). No husk token gets it, and the app cannot change a setting with it. |
 | Metadata | Read | GitHub adds it to every app. |
 
-The app has no permission to read CI results.
+The app can read commit statuses, because Commit statuses write includes read (#776), but it has no permission to read Actions runs.
 The GitHub event poller (see GitHub events) reads Actions runs and commit statuses with a token for Contents, Issues, and Pull requests read.
 GitHub lets any token read the CI results of a public repo, so this works for public repos.
 On a private repo, these two reads can answer 403 or 404: the poller logs `github event list read failed` or `github status read failed`, and still reads the other lists.

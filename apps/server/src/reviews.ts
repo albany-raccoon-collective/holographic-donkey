@@ -163,26 +163,26 @@ export async function headPushes(
       });
       if (item.activity_type === "branch_creation") return pushes;
     }
-    path = nextPath(read.headers.get("link"), repo);
+    path = nextPath(read.headers.get("link"));
   }
   return undefined;
 }
 
-/** The path after `/repos/<repo>` of the `next` link of a page, if any. */
-export function nextPath(
-  link: string | null,
-  repo: string,
-): string | undefined {
+/**
+ * The path of the `next` link of an activity page, if any: `/activity` with
+ * the link's query. GitHub gives the link as
+ * `/repositories/<id>/activity?...&after=<cursor>`, not with the repo name,
+ * so only its query is kept, and the read stays on the project's repo.
+ */
+export function nextPath(link: string | null): string | undefined {
   const next = link
     ?.split(",")
     .map((part) => /<([^>]+)>\s*;\s*rel="next"/.exec(part)?.[1])
     .find(Boolean);
   if (!next) return undefined;
   const url = new URL(next);
-  const prefix = `/repos/${repo}`.toLowerCase();
-  const at = url.pathname.toLowerCase().indexOf(prefix);
-  if (at < 0) return undefined;
-  return url.pathname.slice(at + prefix.length) + url.search;
+  if (!url.pathname.endsWith("/activity") || !url.search) return undefined;
+  return `/activity${url.search}`;
 }
 
 /** Checks that `commentUrl` is a comment or a review on the pull request. */

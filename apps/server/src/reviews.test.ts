@@ -104,19 +104,25 @@ describe("writerCheck", () => {
   });
 });
 
-test("nextPath takes the path after the repo of the next link", () => {
-  const link = `<https://api.github.com/repos/${REPO}/activity?ref=x&after=abc>; rel="next", <https://api.github.com/repos/${REPO}/activity?before=z>; rel="prev"`;
-  expect(nextPath(link, REPO)).toBe("/activity?ref=x&after=abc");
+test("nextPath keeps only the query of the next link, in GitHub's real form with the repository ID", () => {
+  // The form that GitHub sends for /activity (checked on this repo, #871 review).
+  const link = `<https://api.github.com/repositories/123456/activity?ref=refs%2Fheads%2Fx&per_page=100&after=Y3Vyc29y>; rel="next", <https://api.github.com/repositories/123456/activity?before=z>; rel="prev"`;
+  expect(nextPath(link)).toBe(
+    "/activity?ref=refs%2Fheads%2Fx&per_page=100&after=Y3Vyc29y",
+  );
   expect(
     nextPath(
       `<https://ghe.test/api/v3/repos/Scratch-Org/Scratch-Repo/activity?after=1>; rel="next"`,
-      REPO,
     ),
   ).toBe("/activity?after=1");
-  expect(nextPath(`<https://x/repos/${REPO}/activity>; rel="prev"`, REPO)).toBe(
+  expect(
+    nextPath(`<https://x/repositories/1/activity?after=2>; rel="prev"`),
+  ).toBe(undefined);
+  // A next link to another endpoint is not followed.
+  expect(nextPath(`<https://x/repositories/1/pulls?page=2>; rel="next"`)).toBe(
     undefined,
   );
-  expect(nextPath(null, REPO)).toBe(undefined);
+  expect(nextPath(null)).toBe(undefined);
 });
 
 // biome-ignore lint/suspicious/noExplicitAny: a JSON-RPC answer
@@ -149,7 +155,7 @@ const json = (body: unknown, status = 200, link?: string): GithubRead => ({
  * husk. The fake GitHub has pull request #7 of the repo, with head SHA on
  * branch REF, and one review comment. `pushes` sets the activity of REF.
  */
-async function fixture(identity: "bot" | "creator" = "bot") {
+async function fixture(identity: "bot" | "creator" = "bot", together = false) {
   h = await startServer();
   const alice = await activeUser(h, "alice");
   await alice.client.req("PUT", "/api/me/anthropic-credential", {
@@ -181,10 +187,13 @@ async function fixture(identity: "bot" | "creator" = "bot") {
     title: "Author",
   });
   const s = made.body.thread.id as string;
-  // The runner does not accept turnIdEnv: the turns of the husk run one at
-  // a time, as in subthreads.test.ts.
+  // Unless `together`, the runner does not accept turnIdEnv: the turns of
+  // the husk run one at a time, as in subthreads.test.ts.
   const host = await connectHost(h, "host-1", {
-    runner: { autoComplete: false, turnStartFields: ["effort"] },
+    runner: {
+      autoComplete: false,
+      ...(together ? {} : { turnStartFields: ["effort"] }),
+    },
   });
   const author = await runningTurn(alice, s);
 
@@ -209,18 +218,22 @@ async function fixture(identity: "bot" | "creator" = "bot") {
     }),
   );
   const activityPath = `/activity?ref=${encodeURIComponent(`refs/heads/${REF}`)}&per_page=100`;
-  /** The pushes to REF, newest first; the last one is the branch creation. */
+  /**
+   * The pushes to REF, newest first; the last one is the branch creation.
+   * `after` is the cursor of a later page, `timestamp` a raw time.
+   */
   const pushes = (
-    list: { at: number; login?: string; type?: string }[],
+    list: { at: number; login?: string; type?: string; timestamp?: string }[],
     link?: string,
+    after?: string,
   ) =>
     h.github.reads.set(
-      `${REPO} ${activityPath}`,
+      `${REPO} ${activityPath}${after ? `&after=${after}` : ""}`,
       json(
         list.map((p, i) => ({
           id: i + 1,
           ref: `refs/heads/${REF}`,
-          timestamp: new Date(p.at).toISOString(),
+          timestamp: p.timestamp ?? new Date(p.at).toISOString(),
           activity_type:
             p.type ?? (i === list.length - 1 ? "branch_creation" : "push"),
           actor: { login: p.login ?? BOT },
@@ -331,10 +344,8 @@ const reviewAudits = async () =>
   ).map((row) => ({ action: row.action, details: row.details }));
 
 describe("write grants", () => {
-  test("a served write token records one grant for the named turn's thread; the cached token again adds none; read tokens add none", async () => {
+  test("a read token records no grant; a served write token records one grant for the named turn's thread; the cached token again adds none", async () => {
     const f = await fixture();
-    expect(await f.gitWrite(f.author.turnId)).toMatchObject({ ok: true });
-    expect(await f.gitWrite(f.author.turnId)).toMatchObject({ ok: true });
     expect(
       await f.host.agent.requestGithubToken(
         f.author.huskId,
@@ -342,9 +353,39 @@ describe("write grants", () => {
         f.author.turnId,
       ),
     ).toMatchObject({ ok: true });
+    expect(await grants()).toEqual([]);
+    expect(await f.gitWrite(f.author.turnId)).toMatchObject({ ok: true });
+    expect(await f.gitWrite(f.author.turnId)).toMatchObject({ ok: true });
     expect(await grants()).toEqual([
       { thread_id: f.s, turn_id: f.author.turnId, repo: REPO },
     ]);
+  });
+
+  test("with two running turns in one husk, a named write request covers only its turn's thread, and an unnamed one covers both", async () => {
+    const f = await fixture("bot", true);
+    const started = await f.tool(f.author.turnId, "start_subthread", {
+      title: "Review",
+      turnId: crypto.randomUUID(),
+      text: "Review the pull request",
+    });
+    const r = started.result.thread.id as string;
+    const rTurn = started.result.turn.id as string;
+    await running(rTurn);
+    expect((await turnRow(f.author.turnId))?.status).toBe("running");
+    expect(await f.gitWrite(rTurn)).toMatchObject({ ok: true });
+    expect(await grants()).toEqual([
+      { thread_id: r, turn_id: rTurn, repo: REPO },
+    ]);
+    expect(await f.gitWrite()).toMatchObject({ ok: true });
+    const rows = await h.db.query<{ thread_id: string; turn_id: string }>(
+      "SELECT thread_id, turn_id FROM git_write_grants ORDER BY turn_id",
+    );
+    expect(rows).toEqual(
+      [
+        { thread_id: r, turn_id: rTurn },
+        { thread_id: f.s, turn_id: f.author.turnId },
+      ].sort((a, b) => a.turn_id.localeCompare(b.turn_id)),
+    );
   });
 
   test("a request that names no turn records a grant for the thread of each running turn", async () => {
@@ -468,6 +509,65 @@ describe("submit_review", () => {
     f.pushes([{ at: h.clock.t }, { at: h.clock.t - 2 * 3_600_000 }]);
     const result = await f.submit(r.turnId);
     expect(result.error.message).toStartWith("own-work:");
+  });
+
+  test("a force push in the caller's grant is own-work", async () => {
+    const f = await fixture();
+    await f.gitWrite(f.author.turnId);
+    f.pushes([
+      { at: h.clock.t + 1000, type: "force_push" },
+      { at: h.clock.t - 86_400_000, login: "cece" },
+    ]);
+    expect((await f.submit(f.author.turnId)).error.message).toStartWith(
+      "own-work:",
+    );
+  });
+
+  test("a push within the margin before the grant or after the token expiry is own-work", async () => {
+    const f = await fixture();
+    const granted = h.clock.t;
+    await f.gitWrite(f.author.turnId);
+    for (const at of [granted - 30_000, granted + 3_600_000 + 30_000]) {
+      f.pushes([{ at }, { at: granted - 86_400_000, login: "cece" }]);
+      expect((await f.submit(f.author.turnId)).error.message).toStartWith(
+        "own-work:",
+      );
+      // The only push, so that the time range of the grant read is that push.
+      f.pushes([{ at }]);
+      expect((await f.submit(f.author.turnId)).error.message).toStartWith(
+        "own-work:",
+      );
+    }
+  });
+
+  test("a push with a time that is not a date fails closed with unattributed", async () => {
+    const f = await fixture();
+    f.pushes([
+      { at: 0, login: "cece", timestamp: "not a time" },
+      { at: h.clock.t - 86_400_000, login: "cece" },
+    ]);
+    expect((await f.submit(f.author.turnId)).error.message).toStartWith(
+      "unattributed:",
+    );
+  });
+
+  test("the server follows GitHub's next link to the branch creation on a later page", async () => {
+    const f = await fixture();
+    await f.gitWrite(f.author.turnId);
+    const query = `ref=${encodeURIComponent(`refs/heads/${REF}`)}&per_page=100`;
+    f.pushes(
+      [{ at: h.clock.t - 3_600_000, login: "cece", type: "push" }],
+      `<https://api.github.com/repositories/123456/activity?${query}&after=Y3Vy>; rel="next"`,
+    );
+    // The second page has the author's push and the branch creation.
+    f.pushes(
+      [{ at: h.clock.t + 1000 }, { at: h.clock.t - 86_400_000, login: "cece" }],
+      undefined,
+      "Y3Vy",
+    );
+    expect((await f.submit(f.author.turnId)).error.message).toStartWith(
+      "own-work:",
+    );
   });
 
   test("a bot push that matches no grant gives unattributed", async () => {

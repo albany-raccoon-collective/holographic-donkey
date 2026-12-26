@@ -252,6 +252,16 @@ export const ThreadSchema = z
      */
     yourTurn: z.boolean().optional(),
     /**
+     * Only in `GET /api/threads`, for the user who asks (#784): true if this
+     * user pinned the thread. A pin is per user, and no other user sees it.
+     */
+    pinned: z.boolean().optional(),
+    /**
+     * Only where `pinned` is: when this user pinned the thread, or null if
+     * `pinned` is false. The Pinned section shows the newest pin first.
+     */
+    pinnedAt: TimestampSchema.nullable().optional(),
+    /**
      * Only in a read of one thread (`GET /api/threads/:id`, the stream's
      * `thread` frame, and `get_thread`): the thread's pending wakeups,
      * soonest first (#771).
@@ -366,6 +376,18 @@ export const SetThreadVisibilityRequestSchema = z.object({
 export type SetThreadVisibilityRequest = z.input<
   typeof SetThreadVisibilityRequestSchema
 >;
+
+/**
+ * The most threads that one user can pin (#784). A pin of a thread that is
+ * deleted, or that the user can no longer read, does not count.
+ */
+export const MAX_PINS = 20;
+
+/**
+ * The status of `PUT /api/threads/:id/pin` and `DELETE /api/threads/:id/pin`
+ * (#784). Neither has a body, in the request or in the response.
+ */
+export const PIN_THREAD_STATUS = 204;
 
 /** `POST /api/threads/:id/members`. */
 export const AddMemberRequestSchema = z.object({ username: UsernameSchema });

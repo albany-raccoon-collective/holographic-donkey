@@ -52,6 +52,8 @@ export const ErrorCodeSchema = z.enum([
   "repo-mismatch",
   "too-many-secrets",
   "portal-limit",
+  /** 409: the user has `MAX_PINS` pins, and pins one more thread (#784). */
+  "pin-limit",
   "not-blocked",
   "turn-active",
   "sender-at-cap",

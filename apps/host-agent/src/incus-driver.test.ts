@@ -1029,7 +1029,8 @@ for (const [kind, other] of [
 
 /**
  * A stub incus for a container whose systemd prints the given states, one
- * for each `systemctl is-system-running --wait`, then the last one again.
+ * for each `systemctl is-system-running`, with or without --wait, then the
+ * last one again.
  */
 function systemdStub(name: string, states: string[]): string {
   const path = join(dir, `incus-systemd-${name}`);
@@ -1047,7 +1048,7 @@ case "$*" in
   *"/1.0/instances/${husk}"*) echo '{"name":"${husk}","type":"container","status":"Stopped","config":{}}' ;;
   *"/instances/tpl-a"*) echo '{"name":"tpl-a","type":"container","config":{}}' ;;
   *"/instances/base"*) echo '{"name":"base","type":"container","config":{"volatile.uuid":"uuid-new"}}' ;;
-  *" systemctl is-system-running --wait")
+  *" systemctl is-system-running --wait" | *" systemctl is-system-running")
     echo x >> '${tries}'
     s=${states.at(-1)}
     case "$(wc -l < '${tries}')" in
@@ -1148,14 +1149,17 @@ test("a container reclaim runs nothing in the husk and does not wait, because a 
 /**
  * A stub incus for the boot wait of a wake (#56 D4). `incus exec -- true`
  * fails its first `agentFailures` tries, each after `failSleep` s, or always
- * with -1. `systemd` is what `systemctl is-system-running --wait` does:
- * print a state, or `hang` for 30 s. `exec sleep` so a kill ends it.
+ * with -1, and the try that answers takes `answerSleep` s. `systemd` is
+ * what `systemctl is-system-running --wait` does: print a state, or `hang`
+ * for 30 s. `exec sleep` so a kill ends it. Without --wait, it prints the
+ * state at once (`starting` for `hang`).
  */
 function bootStub(
   name: string,
   agentFailures: number,
   systemd: "running" | "maintenance" | "hang",
   failSleep = 0,
+  answerSleep = 0,
 ): string {
   const path = join(dir, `incus-boot-${name}`);
   const tries = join(dir, `boot-tries-${name}`);
@@ -1178,8 +1182,10 @@ case "$*" in
       echo 'Error: VM agent not running' >&2
       exit 1
     fi
+    sleep ${answerSleep}
     ;;
   *" -- systemctl is-system-running --wait") ${answer} ;;
+  *" -- systemctl is-system-running") echo ${systemd === "hang" ? "starting" : systemd}; [ ${systemd} = running ] ;;
 esac
 `,
   );
@@ -1214,7 +1220,52 @@ test("a container whose agent answers late and whose systemd never runs fails wi
   expect(elapsed).toBeLessThan(1600);
 });
 
-test("a container whose systemctl is-system-running --wait hangs is stopped at the boot deadline (#56 D4)", async () => {
+test("a container whose agent answers only after the whole boot time limit still names the last systemd state (#826)", async () => {
+  // The first `incus exec -- true` takes 0.5 s of the 0.3 s limit.
+  const incus = bootStub("agent-uses-deadline", 0, "maintenance", 0, 0.5);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    kind: "container",
+    bootTimeoutMs: 300,
+  });
+  writeFileSync(log, "");
+  const started = Date.now();
+  const error = await driver.wake("husk-1").catch((e) => e);
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(error.message).toContain(
+    "did not reach the systemd state running or degraded within 300 ms (last state: maintenance)",
+  );
+  // One check after the deadline, without --wait.
+  const checks = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.includes("is-system-running"));
+  expect(checks).toHaveLength(1);
+  expect(checks[0]).toEndWith(" -- systemctl is-system-running");
+  expect(Date.now() - started).toBeLessThan(5000);
+});
+
+test("a container whose agent answers only after the boot time limit and whose systemd runs wakes (#826)", async () => {
+  const incus = bootStub("agent-late-running", 0, "running", 0, 0.5);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    kind: "container",
+    bootTimeoutMs: 300,
+    dnsTimeoutMs: 100,
+  });
+  writeFileSync(log, "");
+  await driver.wake("husk-1");
+  const checks = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.includes("is-system-running") || l.includes("getent"));
+  // The state check passes, so the DNS wait starts.
+  expect(checks[0]).toEndWith(" -- systemctl is-system-running");
+  expect(checks.some((l) => l.includes("getent"))).toBe(true);
+});
+
+test("a container whose systemctl is-system-running --wait hangs is stopped at the boot deadline, and the error names the state of one check after it (#56 D4, #826)", async () => {
   const incus = bootStub("hang", 0, "hang");
   const driver = new IncusDriver({
     project: "p",
@@ -1222,14 +1273,22 @@ test("a container whose systemctl is-system-running --wait hangs is stopped at t
     kind: "container",
     bootTimeoutMs: 500,
   });
+  writeFileSync(log, "");
   const started = Date.now();
   const error = await driver.wake("husk-1").catch((e) => e);
   const elapsed = Date.now() - started;
   expect(error).toBeInstanceOf(JobFailure);
   expect(error.code).toBe("timeout");
+  // The --wait check was killed with no output, so one check without
+  // --wait read the state.
   expect(error.message).toContain(
-    "did not reach the systemd state running or degraded within 500 ms",
+    "did not reach the systemd state running or degraded within 500 ms (last state: starting)",
   );
+  const checks = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.includes("is-system-running"));
+  expect(checks.at(-1)).toEndWith(" -- systemctl is-system-running");
+  expect(checks.filter((l) => l.endsWith(" --wait")).length).toBeGreaterThan(0);
   // The 30 s hang was killed at the deadline.
   expect(elapsed).toBeGreaterThanOrEqual(500);
   expect(elapsed).toBeLessThan(2000);

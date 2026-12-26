@@ -48,6 +48,7 @@ const STATUS: Record<ErrorCode, number> = {
   "repo-mismatch": 409,
   "too-many-secrets": 409,
   "portal-limit": 409,
+  "pin-limit": 409,
   "not-blocked": 409,
   "turn-active": 409,
   "sender-at-cap": 409,

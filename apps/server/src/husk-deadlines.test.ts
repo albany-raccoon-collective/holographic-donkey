@@ -62,3 +62,42 @@ test("an archived husk is deleted archivedDeleteAfterMs after the later of its l
     deletesAt: null,
   });
 });
+
+test("a husk with a current backup is deleted stoppedDeleteAfterMs after its last use; without one, after deleteAfterMs; an archived one at the earlier time (#778)", () => {
+  const short = { ...settings, stoppedDeleteAfterMs: 40_000 };
+  expect(idleDeadlines(husk("stopped"), short)).toEqual({
+    stopsAt: null,
+    deletesAt: T + 40_000,
+  });
+  // A paused husk shows the early time: its stop writes the backup first.
+  expect(idleDeadlines(husk("paused", undefined, null), short)).toEqual({
+    stopsAt: T + 40_000,
+    deletesAt: T + 40_000,
+  });
+  expect(
+    idleDeadlines(husk("paused", undefined, null), {
+      ...short,
+      stoppedDeleteAfterMs: 80_000,
+    }),
+  ).toEqual({ stopsAt: T + 60_000, deletesAt: T + 80_000 });
+  // No backup newer than the last use: the normal deadline.
+  for (const backup of [null, -1]) {
+    expect(idleDeadlines(husk("stopped", undefined, backup), short)).toEqual({
+      stopsAt: null,
+      deletesAt: T + 100_000,
+    });
+  }
+  // An archived husk gets the earlier of the two times.
+  expect(idleDeadlines(husk("stopped", 20_000), short)).toEqual({
+    stopsAt: null,
+    deletesAt: T + 30_000,
+  });
+  expect(idleDeadlines(husk("stopped", 35_000), short)).toEqual({
+    stopsAt: null,
+    deletesAt: T + 40_000,
+  });
+  // The wake hold (#771) still keeps the husk.
+  expect(idleDeadlines({ ...husk("stopped"), wake_hold: true }, short)).toEqual(
+    { stopsAt: null, deletesAt: null },
+  );
+});

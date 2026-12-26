@@ -139,50 +139,52 @@ test("reserved names cover the bash names whose assignment runs code or ends the
   expect(isReservedEnvName("LD_LIBRARY_PATH")).toBe(false);
 });
 
-test("bash runs no code from a value and does not stop for any bash variable name that is not reserved", () => {
-  const dir = mkdtempSync(join(tmpdir(), "env-test-"));
-  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
-  try {
-    const names = Bun.spawnSync(["bash", "--norc", "-c", "compgen -v"], { env })
-      .stdout.toString()
-      .split("\n")
-      // compgen -v in a new shell does not list these names, because they are not set.
-      .concat([
-        "PROMPT_COMMAND",
-        "PS1",
-        "BASH_ENV",
-        "PS0",
-        "PS2",
-        "PS4",
-        "ENV",
-        "MAILPATH",
-        "BASH_COMPAT",
-        "BASH_XTRACEFD",
-      ])
-      .filter((name) => name !== "" && !isReservedEnvName(name));
-    expect(names).toContain("SECONDS");
-    const marker = join(dir, "ran");
-    const file = join(dir, "env");
-    // The second value is for MAILPATH: bash runs the message after "?" when
-    // the file "mail" in the current directory changes.
-    const values = [`a[$(touch ${marker})]`, `mail?$(touch ${marker})`];
-    // Source the file, then start these shells:
-    // - An interactive bash that reads a command (PS0, PS1, PROMPT_COMMAND),
-    //   a command on more than one line (PS2), and changes the mail file
-    //   (MAILPATH). Bash remembers the start time as the mail file's time, so
-    //   the new time is in the future.
-    // - An interactive bash in POSIX mode and an interactive sh (ENV).
-    // - A non-interactive bash with set -x (BASH_ENV, PS4).
-    const input =
-      "true\nif true\nthen true\nfi\necho x > mail; touch -m -d tomorrow mail\n";
-    const script = [
-      'set -a; . "$1"; set +a; rm -f mail',
-      `printf '${input}' | MAILCHECK=0 bash --norc -i >/dev/null 2>&1`,
-      "bash --norc --posix -i </dev/null >/dev/null 2>&1",
-      "sh -i </dev/null >/dev/null 2>&1",
-      "bash --norc -xc true 2>/dev/null",
-    ].join("\n");
-    for (const mode of ["normal", "posix"]) {
+for (const mode of ["normal", "posix"]) {
+  test(`bash runs no code from a value and does not stop for any bash variable name that is not reserved (${mode} mode)`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "env-test-"));
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+    try {
+      const names = Bun.spawnSync(["bash", "--norc", "-c", "compgen -v"], {
+        env,
+      })
+        .stdout.toString()
+        .split("\n")
+        // compgen -v in a new shell does not list these names, because they are not set.
+        .concat([
+          "PROMPT_COMMAND",
+          "PS1",
+          "BASH_ENV",
+          "PS0",
+          "PS2",
+          "PS4",
+          "ENV",
+          "MAILPATH",
+          "BASH_COMPAT",
+          "BASH_XTRACEFD",
+        ])
+        .filter((name) => name !== "" && !isReservedEnvName(name));
+      expect(names).toContain("SECONDS");
+      const marker = join(dir, "ran");
+      const file = join(dir, "env");
+      // The second value is for MAILPATH: bash runs the message after "?" when
+      // the file "mail" in the current directory changes.
+      const values = [`a[$(touch ${marker})]`, `mail?$(touch ${marker})`];
+      // Source the file, then start these shells:
+      // - An interactive bash that reads a command (PS0, PS1, PROMPT_COMMAND),
+      //   a command on more than one line (PS2), and changes the mail file
+      //   (MAILPATH). Bash remembers the start time as the mail file's time, so
+      //   the new time is in the future.
+      // - An interactive bash in POSIX mode and an interactive sh (ENV).
+      // - A non-interactive bash with set -x (BASH_ENV, PS4).
+      const input =
+        "true\nif true\nthen true\nfi\necho x > mail; touch -m -d tomorrow mail\n";
+      const script = [
+        'set -a; . "$1"; set +a; rm -f mail',
+        `printf '${input}' | MAILCHECK=0 bash --norc -i >/dev/null 2>&1`,
+        "bash --norc --posix -i </dev/null >/dev/null 2>&1",
+        "sh -i </dev/null >/dev/null 2>&1",
+        "bash --norc -xc true 2>/dev/null",
+      ].join("\n");
       for (const name of names) {
         for (const value of values) {
           writeFileSync(file, formatEnvFile([{ name, value }]));
@@ -218,13 +220,14 @@ test("bash runs no code from a value and does not stop for any bash variable nam
           });
         }
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  // The test runs bash once for each case and takes about 4 s alone. The default
-  // 5 s timeout is too short when `bun test --parallel` loads the machine.
-}, 20_000);
+    // The test runs bash once for each name and value, and each run starts about
+    // 4 more shells. It takes some seconds alone, but more than 20 s when
+    // `bun test --parallel` loads the machine (#838).
+  }, 120_000);
+}
 
 test("values are 1 to 65,536 UTF-8 bytes with no NUL", () => {
   expect(EnvValueSchema.safeParse("x").success).toBe(true);

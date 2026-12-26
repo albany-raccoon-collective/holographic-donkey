@@ -749,8 +749,10 @@ push_release() {
 
 # After a security update of a library, such as libexpat1, needrestart
 # restarts the services that use the old library. A restart of incusd cuts
-# each open event stream and exec of the host agent and of CI jobs. So
-# needrestart must not restart incus or the hd-* units (the "held" units).
+# each open event stream and exec of the host agent and of CI jobs. A
+# restart of lxcfs can break the FUSE files under /proc of each running
+# container until the container restarts (#860). So needrestart must not
+# restart incus, incus-lxcfs, or the hd-* units (the "held" units).
 # The library is still updated. restart_held_units restarts the held units
 # at the next update of HD, when no turn runs.
 needrestart_conf=/etc/needrestart/conf.d/50-holographic-donkey.conf
@@ -759,7 +761,9 @@ needrestart_bin=/usr/sbin/needrestart
 
 # True if needrestart must not restart the unit $1. needrestart_text holds
 # the same units as Perl regexes.
-held_unit() { [[ $1 == incus.service || $1 == incus.socket || $1 == hd-* ]]; }
+held_unit() {
+  [[ $1 == incus.service || $1 == incus.socket || $1 == incus-lxcfs.service || $1 == hd-* ]]
+}
 
 # The text of $needrestart_conf. needrestart reads it as Perl. A value of 0
 # in override_rc means: do not restart. \z, not $, because qr() puts a
@@ -769,10 +773,12 @@ needrestart_text() {
 # Written by hd-setup of Holographic Donkey (#797). Do not change it here:
 # hd-setup writes it again.
 # needrestart does not restart these units after a library update, because a
-# restart of incusd cuts the running husk turns and CI jobs. hd-setup
+# restart of incusd cuts the running husk turns and CI jobs, and a restart of
+# lxcfs can break /proc in the running containers (#860). hd-setup
 # restarts them at the next update of Holographic Donkey, when no turn runs.
 $nrconf{override_rc}->{qr(^incus\.service\z)} = 0;
 $nrconf{override_rc}->{qr(^incus\.socket\z)} = 0;
+$nrconf{override_rc}->{qr(^incus-lxcfs\.service\z)} = 0;
 $nrconf{override_rc}->{qr(^hd-)} = 0;
 EOF
 }
@@ -786,12 +792,13 @@ ensure_needrestart() {
 }
 
 # Prints the held units to restart, one on each line, from the output $1 of
-# `needrestart -b`: each held unit that uses an old library, incus first.
+# `needrestart -b`: each held unit that uses an old library, incus first,
+# then incus-lxcfs.service.
 # Not hd-auto-update.service, which runs this update, and not
 # hd-backup.service, a backup that its next start runs with the new
 # libraries.
 held_restarts() {
-  local line unit first=() rest=()
+  local line unit first=() lxcfs=() rest=()
   while IFS= read -r line; do
     [[ $line == 'NEEDRESTART-SVC: '* ]] || continue
     unit=${line#NEEDRESTART-SVC: }
@@ -800,10 +807,13 @@ held_restarts() {
     hd-auto-update.service | hd-backup.service) ;;
     incus.socket) first=(incus.socket "${first[@]}") ;;
     incus.service) first+=("$unit") ;;
+    incus-lxcfs.service) lxcfs=("$unit") ;;
     *) rest+=("$unit") ;;
     esac
   done <<<"$1"
-  if ((${#first[@]} + ${#rest[@]})); then printf '%s\n' "${first[@]}" "${rest[@]}"; fi
+  if ((${#first[@]} + ${#lxcfs[@]} + ${#rest[@]})); then
+    printf '%s\n' "${first[@]}" "${lxcfs[@]}" "${rest[@]}"
+  fi
 }
 
 # The step of an update after the wait for idle and before the install:

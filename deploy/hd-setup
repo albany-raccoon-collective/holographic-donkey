@@ -2019,9 +2019,9 @@ cmd_update() {
   ensure_base_vm
   # Before the template build, which needs room in the project husks.
   unset_husk_cpu
-  # needrestart does not restart incus and the hd-* units after a library
-  # update (#797). An update restarts them, before install.sh restarts the
-  # host agent.
+  # needrestart does not restart incus, incus-lxcfs, and the hd-* units after
+  # a library update (#797, #860). An update restarts them, before install.sh
+  # restarts the host agent.
   ensure_needrestart
   restart_held_units || die "incusd does not answer after its restart for a new library. No container was updated."
   for name in hd-control hd-host; do

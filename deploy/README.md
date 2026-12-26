@@ -268,6 +268,8 @@ Every 5 minutes, the timer does these steps:
    The wait start is in a file, so a reboot does not reset it.
 5. It updates the same way as `update`.
    Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
+6. It rebuilds `husk-base` if `husk/`, `packages/agent-runner/`, `packages/protocol/`, or `bun.lock` changed since the commit that `husk-base` was built from.
+   See [A failed husk-base rebuild](#a-failed-husk-base-rebuild).
 
 A lock stops two updates at the same time.
 `install`, `add-host`, `update`, `uninstall`, and `auto-update on` take the same lock, so they do not run during an auto-update.
@@ -374,6 +376,25 @@ After the check that finds the approval, a check while the approved commit waits
 If a newer commit without an approval is on top of it, a check makes 3 calls, because it reads the runs again.
 A check while the approved commit waits only for turns makes no call.
 If it used its 30 calls, a check does nothing, and a later check goes on.
+
+### A failed husk-base rebuild
+
+A failed rebuild of `husk-base` after an update that worked does not roll back, and does not turn auto-update off (#769).
+Husks keep the old `husk-base`, which works.
+
+- `build-husk-base.sh` writes the commit that it builds from to the template, in the key `user.hd.base-commit`.
+- Auto-update compares that commit with the new commit, so a rebuild that a run missed is done by a later update too. A template without the key, from a build before #769, uses the commit before the update.
+- Before `incus launch`, `build-husk-base.sh` reads the free disk of the project `husks` (`limits.disk` minus the usage). If it is less than the 10 GiB that the build needs, it stops with a message that gives the free and the needed GiB.
+- A failed rebuild records `REBUILD_PENDING=<commit>` in the auto-update state, and auto-update stays on.
+- While a rebuild waits, the last result starts with `husk-base rebuild pending: <reason> (try <n> of 6)`. The reason is the last line of the build output. `hd-setup status` and the Admin page show it.
+- Each check tries a waiting rebuild again before it looks for a new commit, at most once each hour. A check that tries it and fails again ends there.
+- An update to a new commit while a rebuild waits also tries the rebuild, from the commit before the first failed rebuild.
+- The 6 tries are for each commit. The try at the update to a new commit, such as a fix, is try 1 for that commit.
+- A rebuild that passes, or that is not necessary any more, clears the wait.
+- A rebuild by hand that works clears the wait at the next check, in at most 5 minutes, not after the hour: `sudo incus exec --project hd hd-host -- runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh`. Each check reads the commit of `husk-base` while a rebuild waits.
+- After 6 failed tries, the check writes the reason to `auto-update.failed` and turns auto-update off, as for a failed update. Rebuild by hand, then run `auto-update on`.
+- `/var/lib/holographic-donkey/build-husk-base.log` holds the last 20 lines of the last build.
+- A second machine does the same in its own `hd-host`.
 
 ### Auto-update on a second machine
 
@@ -585,7 +606,7 @@ The credential key is a file, so it is never in the database dumps.
 | `hd` | The server's CLI in `hd-control`: `hd migrate`, `hd host add <id>`, `hd admin create <name>`. It runs the command as the user `hd`. |
 | `Caddyfile` | The Caddy sites. `render_caddyfile` in `lib.sh` adds the portal site. |
 | `hd-server.service`, `hd-host-agent.service` | The two services in the containers |
-| `build-husk-base.sh` | Builds or rebuilds `husk-base` with `husk/build-base.sh`, and adds Caddy's root certificate. Running husks keep the old template until the new one is ready. |
+| `build-husk-base.sh` | Builds or rebuilds `husk-base` with `husk/build-base.sh`, and adds Caddy's root certificate. Running husks keep the old template until the new one is ready. It stops before the launch if the project `husks` has less free disk than the build needs, and records the commit of the build in `user.hd.base-commit`. |
 | `husks-acl.yaml`, `control-acl.yaml` | The two network ACLs |
 | `husk-input.nft`, `hd-husk-input.service` | The nftables rule that keeps husks away from the machine, except DHCP and DNS |
 | `lib.sh`, `bun.sha256` | Functions that both scripts use, with the Zabbly key fingerprint, and the checksums of the Bun releases. When `packageManager` in `package.json` moves to a new Bun version, add its lines to `bun.sha256`. |

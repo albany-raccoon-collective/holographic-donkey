@@ -11,8 +11,14 @@
 # the old template. While it runs, the new VM uses one husk slot: 2 CPU,
 # 2 GiB, and 10 GiB of disk in the project husks.
 #
-# deploy/build-husk-base.test.ts sources this file to test stop_next with a
-# fake incus. Only a run of the file runs main.
+# Before the build, it checks that the project has the free disk for the new
+# VM (#769). After the build, it writes the commit that it built from to the
+# template, in the key user.hd.base-commit. `build-husk-base.sh --built-commit`
+# prints that commit, or nothing for a template without it. Auto-update reads
+# it, so it rebuilds a template that is older than the deployed commit.
+#
+# deploy/build-husk-base.test.ts sources this file to test stop_next and the
+# disk check with a fake incus. Only a run of the file runs main.
 set -euo pipefail
 
 # How long the guest boot may take before the stop (#665).
@@ -21,6 +27,12 @@ BOOT_WAIT_S=300
 STOP_TIMEOUT_S=120
 # How long the sync before a forced stop may take.
 SYNC_TIMEOUT_S=30
+# The root disk of the new VM in GiB: root,size in husk/build-base.sh.
+BUILD_DISK_GIB=10
+# The key of the template that holds the commit of the build.
+BASE_COMMIT_KEY=user.hd.base-commit
+# The commit that install.sh installed in this container.
+INSTALLED_COMMIT_FILE=/opt/holographic-donkey/installed-commit
 
 # Waits for the boot of VM $1 to end. An ACPI power-button press that comes
 # before systemd-logind watches the button is lost, and the guest then never
@@ -62,6 +74,60 @@ stop_next() {
   echo "Forced the stop of $vm."
 }
 
+# GiB with one decimal, from bytes.
+gib() {
+  awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'
+}
+
+# Stops with a message if the project has less free disk than the new VM
+# needs (#769). Incus counts the root disk size of each VM in the project
+# against limits.disk, so a launch over the limit fails. A project without a
+# disk limit (-1) passes.
+check_free_disk() {
+  local state limit usage need free
+  if ! state=$(incus query "/1.0/projects/$INCUS_PROJECT/state"); then
+    echo "Cannot read the state of the project $INCUS_PROJECT, so the build stops."
+    return 1
+  fi
+  if ! read -r limit usage < <(jq -r '.resources.disk // {}
+      | [.limit, .usage]
+      | if all(type == "number") then map(floor | tostring) | join(" ") else error("bad") end' <<<"$state" 2>/dev/null) ||
+    [[ ! $limit =~ ^-?[0-9]+$ || ! $usage =~ ^[0-9]+$ ]]; then
+    echo "The state of the project $INCUS_PROJECT has no disk limit and usage in the expected form, so the build stops."
+    return 1
+  fi
+  ((limit >= 0)) || return 0
+  need=$((BUILD_DISK_GIB * 1073741824))
+  free=$((limit - usage))
+  if ((free < need)); then
+    echo "The project $INCUS_PROJECT has $(gib "$free") GiB of free disk (limit $(gib "$limit") GiB, used $(gib "$usage") GiB), but the build needs $BUILD_DISK_GIB GiB. Delete husks that are not used, or raise limits.disk of the project, then build again."
+    return 1
+  fi
+  echo "The project $INCUS_PROJECT has $(gib "$free") GiB of free disk. The build needs $BUILD_DISK_GIB GiB."
+}
+
+# Writes the commit that install.sh installed in this container to the VM $1,
+# so auto-update knows the commit of the template. A commit that it cannot
+# read is not written: the template then has no commit, and auto-update
+# compares the commits of the update.
+record_commit() {
+  local vm=$1 commit
+  commit=$(cat "$INSTALLED_COMMIT_FILE" 2>/dev/null) || commit=''
+  if [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
+    incus "${project[@]}" config set -- "$vm" "$BASE_COMMIT_KEY=$commit"
+    echo "Built from $commit"
+  else
+    echo "Cannot read the installed commit, so $vm records no commit."
+  fi
+}
+
+# Prints the commit that the template $1 was built from, or nothing.
+built_commit() {
+  local commit
+  commit=$(incus "${project[@]}" config get -- "$1" "$BASE_COMMIT_KEY") || return 0
+  if [[ $commit =~ ^[0-9a-f]{40}$ ]]; then printf '%s\n' "$commit"; fi
+}
+
 main() {
   set -a
   # shellcheck source=/dev/null
@@ -77,10 +143,17 @@ main() {
   # husk/build-base.sh gives it to Vite in the husk (#78, D9). hd-setup sets it.
   export HD_PORTAL_HOST_SUFFIX=${HD_PORTAL_HOST_SUFFIX:-}
 
+  if [[ ${1:-} == --built-commit ]]; then
+    built_commit "$template"
+    return 0
+  fi
+
   if incus "${project[@]}" info -- "$next" >/dev/null 2>&1; then
     echo "Deleting $next from a build that did not finish"
     incus "${project[@]}" delete --force -- "$next"
   fi
+  # After the delete: a VM from a build that did not finish uses disk too.
+  check_free_disk
   /opt/holographic-donkey/app/husk/build-base.sh "$next"
 
   incus "${project[@]}" start -- "$next"
@@ -97,6 +170,7 @@ main() {
     printf "[Service]\nEnvironment=NODE_EXTRA_CA_CERTS=/etc/holographic-donkey/control-plane-ca.crt\n" \
       > /etc/systemd/system/agent-runner.service.d/control-plane-ca.conf
   '
+  record_commit "$next"
   wait_for_boot "$next"
   stop_next "$next"
 

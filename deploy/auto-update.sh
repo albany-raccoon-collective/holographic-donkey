@@ -21,6 +21,10 @@
 #  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
+#  6. Rebuilds husk-base if the paths in auto_rebuild_paths changed since the
+#     commit that husk-base was built from. A failed rebuild after an update
+#     that worked keeps auto-update on, and is tried again (#769): see
+#     auto_retry_rebuild.
 #
 # Data from the GitHub API and from hd-control goes into git, paths, URLs,
 # and bash arithmetic as root, so each value is checked before it is used.
@@ -92,9 +96,12 @@ aget_number() {
 }
 
 # Records the result of a run for `hd-setup status`, and writes it to the
-# journal.
+# journal. While a husk-base rebuild waits, the result starts with that, so
+# the Admin page shows it after each check.
 auto_result() {
-  aset LAST_RESULT "$*"
+  local note
+  note=$(rebuild_note)
+  aset LAST_RESULT "${note:+$note. }$*"
   say "$*"
 }
 
@@ -551,12 +558,127 @@ rollback_containers() {
 # - bun.lock pins the dependencies that the runner and the template install.
 auto_rebuild_paths=(husk packages/agent-runner packages/protocol bun.lock)
 
-# Rebuilds husk-base if a path in $auto_rebuild_paths changed from $1 to $2.
+# The tries of a husk-base rebuild before the run turns auto-update off, and
+# the seconds between two tries (#769).
+auto_rebuild_tries=6
+auto_rebuild_interval=3600
+# The last lines of the last husk-base build, for the reason of a failure.
+auto_build_log=build-husk-base.log
+
+# The commit that husk-base was built from, from build-husk-base.sh, or
+# nothing for a template that a build before #769 made.
+built_template_commit() {
+  in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh --built-commit
+}
+
+# Rebuilds husk-base if a path in $auto_rebuild_paths changed from the commit
+# of husk-base to $2. $1 is the commit before the update: it counts only if
+# husk-base has no commit, or a commit that the app checkout does not have.
+# On a failure, it sets rebuild_reason.
 rebuild_template() {
-  if [[ $1 != "$2" ]] && ! in_host git -C /opt/holographic-donkey/app diff --quiet "$1" "$2" -- "${auto_rebuild_paths[@]}"; then
-    step "Rebuild husk-base: ${auto_rebuild_paths[*]} changed"
-    in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
+  local from=$1 to=$2 built code
+  rebuild_reason=''
+  if built=$(built_template_commit) && is_sha "$built" &&
+    in_host git -C /opt/holographic-donkey/app cat-file -e "$built^{commit}"; then
+    from=$built
   fi
+  if [[ $from == "$to" ]] || in_host git -C /opt/holographic-donkey/app diff --quiet "$from" "$to" -- "${auto_rebuild_paths[@]}"; then
+    return 0
+  fi
+  step "Rebuild husk-base: ${auto_rebuild_paths[*]} changed since ${from:0:12}"
+  # With pipefail, the status of the pipeline is that of the build, and the
+  # `||` keeps errexit off, so the log is written also for `hd-setup update`.
+  code=0
+  in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh 2>&1 |
+    tee "$state_dir/$auto_build_log.new" || code=$?
+  tail -n 20 "$state_dir/$auto_build_log.new" >"$state_dir/$auto_build_log" 2>/dev/null || true
+  rm -f "$state_dir/$auto_build_log.new"
+  ((code == 0)) && return 0
+  rebuild_reason=$(sed '/^[[:space:]]*$/d' "$state_dir/$auto_build_log" 2>/dev/null | tail -n 1 | cut -c 1-300) || true
+  rebuild_reason=${rebuild_reason:-build-husk-base.sh stopped with the status $code}
+  return 1
+}
+
+# The text for a husk-base rebuild that waits, or nothing.
+rebuild_note() {
+  local tries
+  [[ -n $(aget REBUILD_PENDING) ]] || return 0
+  tries=$(aget_number REBUILD_TRIES)
+  printf 'husk-base rebuild pending: %s (try %s of %s)\n' "$(aget REBUILD_REASON)" "${tries:-1}" "$auto_rebuild_tries"
+}
+
+# Forgets a rebuild that waits. With "keep", REBUILD_FROM stays.
+rebuild_clear() {
+  local key
+  for key in REBUILD_PENDING REBUILD_TRIES REBUILD_AT REBUILD_REASON; do aunset "$key"; done
+  [[ ${1:-} == keep ]] || aunset REBUILD_FROM
+}
+
+# Runs rebuild_template from $1 to $2 after an update that worked, or for a
+# rebuild that waits. A failure records the rebuild as pending, and keeps
+# auto-update on. After $auto_rebuild_tries failed tries, it turns
+# auto-update off with auto_fail. Returns 1 if the rebuild did not pass.
+rebuild_or_wait() {
+  local from=$1 to=$2 tries manual kept
+  # REBUILD_FROM is the commit before the first update whose rebuild failed.
+  # A later update must not hide the change of a path, so it stays until a
+  # rebuild passes. A commit in husk-base comes first, in rebuild_template.
+  kept=$(aget REBUILD_FROM)
+  if is_sha "$kept"; then from=$kept; fi
+  manual="sudo incus exec --project hd hd-host -- runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh"
+  if rebuild_template "$from" "$to"; then
+    if [[ -n $(aget REBUILD_PENDING) ]]; then say "The husk-base rebuild that waited passed."; fi
+    rebuild_clear
+    return 0
+  fi
+  # The tries are for each commit: a rebuild for a new commit, such as a
+  # fix, starts again at try 1.
+  tries=''
+  if [[ $(aget REBUILD_PENDING) == "$to" ]]; then tries=$(aget_number REBUILD_TRIES); fi
+  tries=$((${tries:-0} + 1))
+  if ((tries >= auto_rebuild_tries)); then
+    aset REBUILD_FROM "$from"
+    rebuild_clear keep
+    auto_fail "The update to ${to:0:12} worked, but the rebuild of husk-base failed $tries times. The last reason: $rebuild_reason. Husks keep the old husk-base. Rebuild it by hand: $manual"
+    return 1
+  fi
+  aset REBUILD_FROM "$from"
+  aset REBUILD_PENDING "$to"
+  aset REBUILD_TRIES "$tries"
+  aset REBUILD_AT "$(date +%s)"
+  aset REBUILD_REASON "$rebuild_reason"
+  say "The rebuild of husk-base failed: $rebuild_reason. Husks keep the old husk-base. Auto-update stays on, and tries again in $((auto_rebuild_interval / 60)) minutes. To rebuild by hand: $manual"
+  return 1
+}
+
+# True when husk-base was built from the commit of the rebuild that waits,
+# for example by a rebuild by hand.
+rebuild_done() {
+  local built pending
+  pending=$(aget REBUILD_PENDING)
+  is_sha "$pending" && built=$(built_template_commit) && [[ $built == "$pending" ]]
+}
+
+# Tries a rebuild that waits again, at most once each $auto_rebuild_interval
+# seconds, for the deployed commit $1. Each check first looks at the commit
+# of husk-base, so a rebuild by hand that worked clears the wait at the next
+# check. Returns 1 if this run tried it and the try failed, so the run ends
+# there.
+auto_retry_rebuild() {
+  local deployed=$1 at
+  [[ -n $(aget REBUILD_PENDING) ]] || return 0
+  if rebuild_done; then
+    say "husk-base was built from $(aget REBUILD_PENDING), for example by hand. The rebuild does not wait any more."
+    rebuild_clear
+    return 0
+  fi
+  at=$(aget_number REBUILD_AT)
+  if [[ -n $at ]] && (($(date +%s) - at < auto_rebuild_interval)); then
+    say "A husk-base rebuild waits. The next try is after $(date -u -d "@$((at + auto_rebuild_interval))" '+%F %T UTC')."
+    return 0
+  fi
+  say "Try the husk-base rebuild for ${deployed:0:12} again."
+  rebuild_or_wait "$deployed" "$deployed"
 }
 
 # Pushes the release file into hd-control: the commit in installed-commit,
@@ -624,6 +746,11 @@ auto_run() {
   if ! deployed=$(deployed_commit) || ! is_sha "$deployed"; then
     auto_result "error: cannot read the deployed commit in hd-control, or it is not a commit ID"
     return 1
+  fi
+  if ! auto_retry_rebuild "$deployed"; then
+    if [[ -f $state_dir/auto-update.failed ]]; then return 1; fi
+    auto_result "no update: the husk-base rebuild for ${deployed:0:12} failed again"
+    return 0
   fi
   if [[ -n $(gate_problem) ]] || ! is_number "$approval_workflow_id"; then
     auto_result "error: the approval gate is not set. Run: sudo deploy/hd-setup auto-update on --approvers <IDs>"
@@ -751,11 +878,12 @@ auto_apply() {
   publish_release
   # The next run uses the deploy/ files of the new commit.
   copy_deploy "$src/deploy" || say "Warning: cannot copy $src/deploy to $state_dir/deploy."
-  if ! rebuild_template "$old" "$new"; then
-    auto_fail "The update to ${new:0:12} worked, but the rebuild of husk-base failed. Rebuild it by hand: sudo incus exec --project hd hd-host -- runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh"
+  aunset UPDATING
+  # A failed rebuild does not roll back: the update worked, and husks keep
+  # the old husk-base. It waits, and a later run tries it again (#769).
+  if ! rebuild_or_wait "$old" "$new" && [[ -f $state_dir/auto-update.failed ]]; then
     return 1
   fi
-  aunset UPDATING
   # A successful update clears an old failure, so the Admin page stops
   # showing it.
   rm -f "$state_dir/auto-update.failed"
@@ -808,6 +936,11 @@ auto_run_host() {
   if ! deployed=$(host_deployed_commit) || ! is_sha "$deployed"; then
     auto_result "error: cannot read the deployed commit in hd-host, or it is not a commit ID"
     return 1
+  fi
+  if ! auto_retry_rebuild "$deployed"; then
+    if [[ -f $state_dir/auto-update.failed ]]; then return 1; fi
+    auto_result "no update: the husk-base rebuild for ${deployed:0:12} failed again"
+    return 0
   fi
   if [[ -n $(gate_problem) ]] || ! is_number "$approval_workflow_id"; then
     auto_result "error: the approval gate is not set. Run: sudo deploy/hd-setup auto-update on --approvers <IDs>"
@@ -927,11 +1060,10 @@ auto_apply_host() {
     return 1
   fi
   copy_deploy "$src/deploy" || say "Warning: cannot copy $src/deploy to $state_dir/deploy."
-  if ! rebuild_template "$old" "$new"; then
-    auto_fail "The update to ${new:0:12} worked, but the rebuild of husk-base failed. Rebuild it by hand: sudo incus exec --project hd hd-host -- runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh"
+  aunset UPDATING
+  if ! rebuild_or_wait "$old" "$new" && [[ -f $state_dir/auto-update.failed ]]; then
     return 1
   fi
-  aunset UPDATING
   rm -f "$state_dir/auto-update.failed"
   auto_result "updated from ${old:0:12} to ${new:0:12}"
 }
@@ -1162,6 +1294,14 @@ auto_status() {
   say "last result: ${last:-no check yet}"
   updating=$(aget UPDATING)
   if [[ -n $updating ]]; then say "an update runs now, or stopped in the middle: $updating"; fi
+  local note at
+  note=$(rebuild_note)
+  if [[ -n $note ]] && rebuild_done; then
+    say "husk-base was built from $(aget REBUILD_PENDING), for example by hand. The next check, in at most 5 minutes, clears the pending rebuild."
+  elif [[ -n $note ]]; then
+    at=$(aget_number REBUILD_AT)
+    say "$note, for the commit $(aget REBUILD_PENDING)${at:+. The next try is after $(date -u -d "@$((at + auto_rebuild_interval))" '+%F %T UTC')}. The last lines of the build are in $state_dir/$auto_build_log."
+  fi
   since=$(aget_number WAIT_SINCE)
   if [[ -n $since ]]; then
     say "waiting for idle since $(date -u -d "@$since" '+%F %T UTC'); updates at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')"

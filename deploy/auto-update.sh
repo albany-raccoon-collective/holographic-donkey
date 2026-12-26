@@ -63,6 +63,11 @@ auto_release_file=/etc/holographic-donkey/release.json
 # token, in hd-host. The dnsmasq of the bridge maps hd-control.internal to
 # the control plane, as for the host agent.
 host_release_url=https://hd-control.internal:8443/hosts/release
+# The route that takes the auto-update report of a second machine (#704).
+host_report_url=https://hd-control.internal:8443/hosts/auto-update
+# The longest lastResult and failed.reason of a report, in UTF-16 code units,
+# as AUTO_UPDATE_REPORT_TEXT_MAX in packages/protocol.
+host_report_text_max=1000
 host_ca_file=/etc/holographic-donkey/control-plane-ca.crt
 host_token_file=/etc/holographic-donkey/host-token
 # The API budget on a second machine, which can share a public IP with the
@@ -71,13 +76,34 @@ auto_host_api_budget=10
 
 # --- Auto-update state: key=value lines in $state_dir/auto-update -----------
 
+# aget and aunset read the file with bash builtins, not sed or grep: each
+# check of the timer calls them many times, and each process start is slow on
+# a loaded machine (#848).
+# The last value of the key $1, or nothing if the key is not set.
 aget() {
-  if [[ -f $state_dir/auto-update ]]; then sed -n "s/^$1=//p" "$state_dir/auto-update" | tail -n 1; fi
+  local line value='' found=''
+  if [[ -f $state_dir/auto-update ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line == "$1="* ]]; then value=${line#"$1="} found=1; fi
+    done <"$state_dir/auto-update"
+  fi
+  if [[ -n $found ]]; then printf '%s\n' "$value"; fi
 }
+# Removes the key $1, and the empty lines. Writes the file only if that
+# changes it.
 aunset() {
-  local rest
-  rest=$(grep -v "^$1=" "$state_dir/auto-update" 2>/dev/null || true)
-  printf '%s\n' "$rest" | sed '/^$/d' >"$state_dir/auto-update.new"
+  local line rest='' changed=''
+  if [[ -f $state_dir/auto-update ]]; then
+    # A last line without a newline is a change: it gets one, so a later
+    # aset does not join two keys.
+    while IFS= read -r line || { [[ -n $line ]] && changed=1; }; do
+      if [[ -n $line && $line != "$1="* ]]; then rest+=$line$'\n'; else changed=1; fi
+    done <"$state_dir/auto-update"
+  else
+    changed=1
+  fi
+  [[ -n $changed ]] || return 0
+  printf '%s' "$rest" >"$state_dir/auto-update.new"
   mv "$state_dir/auto-update.new" "$state_dir/auto-update"
 }
 # A value is one line, so it cannot add another key.
@@ -286,6 +312,7 @@ approval_state() {
 # run without an approval is not read again.
 find_approved() {
   local deployed=$1 candidates runs lines approvals cached reviewed c sha id attempt status
+  local -a kept
   auto_approved='' auto_pending='' auto_pending_run='' auto_reason='' auto_api_failed=''
   if ! candidates=$(commits_after "$deployed"); then
     auto_reason="cannot list the commits after ${deployed:0:12} in $src"
@@ -341,7 +368,9 @@ find_approved() {
     done <<<"$lines"
   done
   # Keep the newest 50, so the file does not grow.
-  aset REVIEWED "$(tr ' ' '\n' <<<"$reviewed" | sed '/^$/d' | tail -n 50 | tr '\n' ' ')"
+  read -ra kept <<<"$reviewed"
+  if ((${#kept[@]} > 50)); then kept=("${kept[@]: -50}"); fi
+  if ((${#kept[@]})); then aset REVIEWED "${kept[*]} "; else aset REVIEWED ""; fi
   if [[ -z $auto_approved ]]; then
     auto_reason="no commit after ${deployed:0:12} has an approval in the environment $approval_env"
     if [[ -n $auto_pending ]]; then
@@ -454,13 +483,25 @@ host_deployed_commit() {
   in_host cat /opt/holographic-donkey/installed-commit
 }
 
-# GET /hosts/release from hd-host. The host token goes to curl on stdin, as
-# a header, so it is never in a command argument, in the journal, or in the
-# output. curl -f fails on a status that is not 2xx.
-host_release() {
+# curl from hd-host to the URL $1 of the control plane, with the host token
+# and the control plane's CA. The other arguments go to curl before the URL.
+# The token goes to curl on stdin, as a header, so it is never in a command
+# argument, in the journal, or in the output. curl -f fails on a status that
+# is not 2xx.
+host_curl() {
+  local url=$1
+  shift
   # shellcheck disable=SC2016 # it expands in hd-host
-  in_host sh -c 'printf "Authorization: Bearer %s\n" "$(cat "$1")" |
-    curl -fsS --max-time 30 --cacert "$2" -H @- "$3"' sh "$host_token_file" "$host_ca_file" "$host_release_url"
+  in_host sh -c 'token=$1 ca=$2 url=$3
+    shift 3
+    printf "Authorization: Bearer %s\n" "$(cat "$token")" |
+      curl -fsS --max-time 30 --cacert "$ca" -H @- "$@" "$url"' \
+    sh "$host_token_file" "$host_ca_file" "$url" "$@"
+}
+
+# GET /hosts/release from hd-host, with the host token on curl's stdin.
+host_release() {
+  host_curl "$host_release_url"
 }
 
 # True when the route answers, in the expected form, that the host agent of
@@ -582,6 +623,105 @@ publish_release() {
 
 push_release() {
   incus file push --project hd --uid 0 --gid 0 --mode 0644 "$1" "hd-control$auto_release_file" >/dev/null
+}
+
+# --- needrestart (#797) ----------------------------------------------------
+
+# After a security update of a library, such as libexpat1, needrestart
+# restarts the services that use the old library. A restart of incusd cuts
+# each open event stream and exec of the host agent and of CI jobs. So
+# needrestart must not restart incus or the hd-* units (the "held" units).
+# The library is still updated. restart_held_units restarts the held units
+# at the next update of HD, when no turn runs.
+needrestart_conf=/etc/needrestart/conf.d/50-holographic-donkey.conf
+# The tests use another path.
+needrestart_bin=/usr/sbin/needrestart
+
+# True if needrestart must not restart the unit $1. needrestart_text holds
+# the same units as Perl regexes.
+held_unit() { [[ $1 == incus.service || $1 == incus.socket || $1 == hd-* ]]; }
+
+# The text of $needrestart_conf. needrestart reads it as Perl. A value of 0
+# in override_rc means: do not restart. \z, not $, because qr() puts a
+# variable such as $) into the regex.
+needrestart_text() {
+  cat <<'EOF'
+# Written by hd-setup of Holographic Donkey (#797). Do not change it here:
+# hd-setup writes it again.
+# needrestart does not restart these units after a library update, because a
+# restart of incusd cuts the running husk turns and CI jobs. hd-setup
+# restarts them at the next update of Holographic Donkey, when no turn runs.
+$nrconf{override_rc}->{qr(^incus\.service\z)} = 0;
+$nrconf{override_rc}->{qr(^incus\.socket\z)} = 0;
+$nrconf{override_rc}->{qr(^hd-)} = 0;
+EOF
+}
+
+# Writes $needrestart_conf if needrestart is installed. uninstall removes it.
+ensure_needrestart() {
+  if [[ ! -d ${needrestart_conf%/*} ]]; then
+    return 0
+  fi
+  put_text "$(needrestart_text)" "$needrestart_conf" 0644
+}
+
+# Prints the held units to restart, one on each line, from the output $1 of
+# `needrestart -b`: each held unit that uses an old library, incus first.
+# Not hd-auto-update.service, which runs this update, and not
+# hd-backup.service, a backup that its next start runs with the new
+# libraries.
+held_restarts() {
+  local line unit first=() rest=()
+  while IFS= read -r line; do
+    [[ $line == 'NEEDRESTART-SVC: '* ]] || continue
+    unit=${line#NEEDRESTART-SVC: }
+    [[ $unit =~ ^[A-Za-z0-9@._:-]+$ ]] && held_unit "$unit" || continue
+    case $unit in
+    hd-auto-update.service | hd-backup.service) ;;
+    incus.socket) first=(incus.socket "${first[@]}") ;;
+    incus.service) first+=("$unit") ;;
+    *) rest+=("$unit") ;;
+    esac
+  done <<<"$1"
+  if ((${#first[@]} + ${#rest[@]})); then printf '%s\n' "${first[@]}" "${rest[@]}"; fi
+}
+
+# The step of an update after the wait for idle and before the install:
+# writes $needrestart_conf, and restarts the held units that use an old
+# library. The install then restarts the host agent, so it connects to the
+# new incusd. Fails, with the result of the run, if incusd does not answer.
+held_restart() {
+  ensure_needrestart || say "Warning: cannot write $needrestart_conf."
+  if ! restart_held_units; then
+    auto_result "error: incusd does not answer after its restart for a new library. The update did not start. The next check tries again."
+    return 1
+  fi
+}
+
+# Restarts the held units that use an old library, and logs each one. Call
+# it only when the update has waited for idle. Fails only if incusd does not
+# answer after its restart.
+restart_held_units() {
+  local out unit units incus_restarted=''
+  [[ -x $needrestart_bin ]] || return 0
+  if ! out=$("$needrestart_bin" -b 2>/dev/null); then
+    say "Warning: needrestart -b failed, so this update restarts no unit for a new library."
+    return 0
+  fi
+  mapfile -t units < <(held_restarts "$out")
+  if ((${#units[@]} == 0)); then
+    say "needrestart: no incus or hd-* unit uses an old library."
+    return 0
+  fi
+  for unit in "${units[@]}"; do
+    say "Restart $unit: needrestart says that it uses an old library."
+    systemctl restart "$unit" || say "Warning: cannot restart $unit."
+    if [[ $unit == incus.* ]]; then incus_restarted=1; fi
+  done
+  if [[ -n $incus_restarted ]] && ! incus admin waitready --timeout=60 >/dev/null 2>&1; then
+    say "incusd does not answer 60 seconds after its restart."
+    return 1
+  fi
 }
 
 # --- Shared with hd-setup ---------------------------------------------------
@@ -720,6 +860,7 @@ auto_apply() {
   aunset WAIT_SINCE
   dump=$backups/pre-update-${old:0:12}-${new:0:12}.dump
   say "Update from ${old:0:12} to ${new:0:12}."
+  if ! held_restart; then return 1; fi
   if ! git -C "$src" checkout --quiet --detach "$new"; then
     auto_result "error: cannot check out ${new:0:12} in $src"
     return 1
@@ -914,6 +1055,7 @@ auto_apply_host() {
   aunset WAIT_SINCE
   aunset WAIT_TARGET
   say "Update hd-host from ${old:0:12} to ${new:0:12}."
+  if ! held_restart; then return 1; fi
   if ! git -C "$src" checkout --quiet --detach "$new"; then
     auto_result "error: cannot check out ${new:0:12} in $src"
     return 1
@@ -1113,6 +1255,50 @@ auto_publish() {
     return 0
   fi
   say "Warning: cannot write the auto-update status to $auto_status_file in hd-control."
+}
+
+# --- The report of a second machine (#704) ---------------------------------
+
+# Prints the body of PUT /hosts/auto-update: the status of auto_status_json,
+# plus deployedCommit, the commit in hd-host or null. A text longer than
+# $host_report_text_max UTF-16 code units, as JavaScript counts them, is cut
+# and ends with "…", so the server does not refuse the report.
+host_report_json() {
+  local deployed
+  deployed=$(host_deployed_commit 2>/dev/null) || deployed=''
+  is_sha "$deployed" || deployed=''
+  auto_status_json | jq -c --arg commit "$deployed" --argjson max "$host_report_text_max" '
+    def width: if . > 65535 then 2 else 1 end;
+    def units: explode | map(width) | add // 0;
+    def cap:
+      if units <= $max then .
+      else (explode | reduce .[] as $c ({ n: 0, out: [], full: false };
+          if .full or .n + ($c | width) > $max - 1 then .full = true
+          else .n += ($c | width) | .out += [$c] end)
+        | .out | implode) + "…"
+      end;
+    .lastResult |= (if . == null then null else cap end)
+    | .failed |= (if . == null then null else .reason |= cap end)
+    | .deployedCommit = (if $commit == "" then null else $commit end)'
+}
+
+# PUT /hosts/auto-update from hd-host, with the body $1, and the host token
+# on curl's stdin (host_curl). The body has no secret.
+host_report() {
+  host_curl "$host_report_url" -X PUT -H "Content-Type: application/json" \
+    --data-binary "$1" -o /dev/null
+}
+
+# Sends the status of this second machine to the control plane, for the
+# Admin page (#691, option A). Callers run it after each check, and after
+# on, off, and update. A failed send does not fail the command: it writes a
+# warning to the journal, and the Admin page then shows the older report.
+auto_report() {
+  local body
+  if body=$(host_report_json) && host_report "$body"; then
+    return 0
+  fi
+  say "Warning: cannot send the auto-update status to the control plane at ${control_address:-its address}."
 }
 
 # The EXIT trap of `auto-update on` on the control plane. If on failed, it

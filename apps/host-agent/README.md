@@ -61,9 +61,10 @@ These containers share the host's kernel.
 - A container runs `incus exec` about 0.25 s after `incus start`.
   At that time, systemd and the network are not ready.
   So for a container, `spawn`, `wake`, and a build start also wait until `systemctl is-system-running --wait` prints `running` or `degraded`.
-  This wait is inside the same 120 s limit as the wait for the agent.
+  This wait is inside the same 600 s limit as the wait for the agent (#853).
   If the agent answers only at the end of that limit, the host agent reads the state one time after it with `systemctl is-system-running` (no `--wait`, 5 s limit), so the timeout error always names the last state (#826).
   Then the DNS wait starts.
+- After the wait for the agent (and for a container, for systemd), the host agent logs one line with the boot time: `husk <instance> booted in <seconds> s` (#853).
 - `pause` is a freeze, as for a VM (#56 D2).
   For a container, the reclaim of the page cache before a pause (#156) does nothing, because a container has no guest kernel.
 - `stop`, the quota shrink, `exec`, and the channels work as for a VM.

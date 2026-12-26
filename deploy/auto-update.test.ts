@@ -20,6 +20,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  AUTO_UPDATE_REPORT_TEXT_MAX,
+  HostAutoUpdateReportSchema,
+} from "../packages/protocol/src/host-release.ts";
 
 const lib = join(import.meta.dir, "auto-update.sh");
 const hdSetup = join(import.meta.dir, "hd-setup");
@@ -122,10 +126,13 @@ const approved = JSON.stringify([review()]);
 function sh(body: string, env: Record<string, string> = {}, cli = false) {
   const vars = `state_dir=${dir} backups=/var/backups/holographic-donkey deploy=${dir}/deploy
 state=${dir}/setup-state`;
+  // No real needrestart: its config and its binary are in the test directory.
+  const noNeedrestart = `needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart`;
   const source = cli
     ? `
 . ${hdSetup}
 ${vars}
+${noNeedrestart}
 id() { echo 0; }
 cmp() { true; }
 put_unit() { say "unit $1"; }
@@ -139,6 +146,7 @@ step() { say "== $*"; }
 change() { say "+ $*"; }
 die() { say "die: $*"; exit 1; }
 . ${lib}
+${noNeedrestart}
 `;
   const prelude = `
 set -euo pipefail
@@ -203,6 +211,12 @@ host_release() {
 host_deployed_commit() { printf '%s\n' "\${HOST_DEPLOYED:-$DEPLOYED}"; }
 host_healthy() { [[ -z \${FAIL_HOST_HEALTH:-} ]]; }
 rollback_host() { call "rollback-host $1"; [[ -z \${FAIL_ROLLBACK:-} ]]; }
+# Records each auto-update report that a second machine sends (#704), one
+# JSON line. FAIL_REPORT makes the send fail.
+host_report() {
+  printf '%s\n' "$1" >>"$state_dir/reported"
+  [[ -z \${FAIL_REPORT:-} ]] || return 22
+}
 `;
   const r = Bun.spawnSync(["bash", "-c", prelude + body], {
     env: {
@@ -221,6 +235,15 @@ rollback_host() { call "rollback-host $1"; [[ -z \${FAIL_ROLLBACK:-} ]]; }
     out: r.stdout.toString() + r.stderr.toString(),
   };
 }
+
+// A clock 60 s after the real one, for a later check, in place of a sleep.
+// Each call adds a line to the file "later", so a test can check that the
+// script took its time from this clock.
+const later = `date() { if [[ $# == 1 && $1 == +%s ]]; then printf 'x\\n' >>"$state_dir/later"; printf '%s\\n' "$(( $(command date +%s) + 60 ))"; else command date "$@"; fi; }`;
+// True when the check took its time from the clock of `later`: the stub
+// ran, and LAST_CHECK is at least 60 s after the wait start.
+const tookLater = (since: string | undefined) =>
+  read("later") !== "" && Number(value("LAST_CHECK")) - Number(since) >= 60;
 
 const read = (name: string) => {
   try {
@@ -365,7 +388,12 @@ test("a run waits while turns run, keeps the wait start, and forces after 1 hour
   expect(read("calls")).toBe("");
 
   // A later run, such as after a reboot, keeps the first wait start.
-  sh("sleep 1; auto_run", { RUNNING: "2" });
+  sh(
+    `${later}
+auto_run`,
+    { RUNNING: "2" },
+  );
+  expect(tookLater(since)).toBe(true);
   expect(value("WAIT_SINCE")).toBe(since);
   expect(read("calls")).toBe("");
 
@@ -373,6 +401,58 @@ test("a run waits while turns run, keeps the wait start, and forces after 1 hour
   sh(`aset WAIT_SINCE $(( $(date +%s) - 3600 )); auto_run`, { RUNNING: "2" });
   expect(read("calls")).toContain(`update ${NEW}`);
   expect(value("WAIT_SINCE")).toBeUndefined();
+});
+
+// A fake needrestart that says incus.service uses an old library, and stubs
+// that record the restart and the wait for incusd in `calls` (#797).
+// FAIL_READY makes the wait fail.
+// The config goes to conf.d in the test directory, with the real made,
+// put_file, and put_text of hd-setup (the run without the cli has only
+// auto-update.sh).
+const heldIncus = `needrestart_bin=$state_dir/needrestart
+needrestart_conf=$state_dir/conf.d/50-holographic-donkey.conf
+mkdir -p "$state_dir/conf.d"
+eval "$(sed -n -e '/^made() /p' -e '/^put_file() {/,/^}/p' -e '/^put_text() {/,/^}/p' ${hdSetup})"
+printf '#!/bin/sh\\necho "NEEDRESTART-SVC: incus.service"\\n' >"$needrestart_bin"
+chmod +x "$needrestart_bin"
+systemctl() { call "systemctl $*"; }
+incus() { call "incus $*"; [[ -z \${FAIL_READY:-} ]]; }
+`;
+
+test("a run restarts the held units that use an old library only after the wait for idle, and before the update", () => {
+  sh(`${heldIncus}auto_run`, { RUNNING: "2" });
+  expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
+  expect(read("calls")).toBe("");
+  expect(read("conf.d/50-holographic-donkey.conf")).toBe("");
+
+  const r = sh(`${heldIncus}auto_run`);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "Restart incus.service: needrestart says that it uses an old library.",
+  );
+  expect(read("calls")).toBe(
+    `systemctl restart incus.service\nincus admin waitready --timeout=60\nupdate ${NEW}\nrebuild ${OLD} ${NEW}\n`,
+  );
+  expect(read("conf.d/50-holographic-donkey.conf")).toContain(
+    "$nrconf{override_rc}->{qr(^incus\\.service\\z)} = 0;\n",
+  );
+  expect(read("setup-state")).toContain(
+    `file ${dir}/conf.d/50-holographic-donkey.conf\n`,
+  );
+});
+
+test("a run that restarts incusd for a new library and gets no answer does not update, and the next check tries again", () => {
+  const r = sh(`${heldIncus}auto_run`, { FAIL_READY: "1" });
+  expect(r.code).toBe(1);
+  expect(read("calls")).toBe(
+    "systemctl restart incus.service\nincus admin waitready --timeout=60\n",
+  );
+  expect(value("LAST_RESULT")).toBe(
+    "error: incusd does not answer after its restart for a new library. The update did not start. The next check tries again.",
+  );
+  expect(value("UPDATING")).toBeUndefined();
+  expect(read("auto-update.failed")).toBe("");
+  expect(read("ctl")).not.toContain("mv");
 });
 
 test("a run updates when no turn runs, and records the result", () => {
@@ -1116,6 +1196,53 @@ test("a pending entry is a known state: it does not count, and a completed run i
   expect(both.calls).toContain(`update ${NEW}`);
 });
 
+test("the state keeps the last value of a key, and aunset removes each line of the key and the empty lines", () => {
+  const file = join(dir, "auto-update");
+  // No file: no value, and aset makes the file.
+  expect(sh(`aget A; printf '[%s]' "$(aget A)"`).out).toBe("[]");
+  expect(sh("aunset A; echo $?").out).toBe("0\n");
+  expect(read("auto-update")).toBe("");
+  // The last line of a key counts, also an empty value and a last line
+  // without a newline. A key is a full name: A is not AB.
+  writeFileSync(file, "A=1\nAB=x\n\nA=two words\nE=\nZ=end");
+  const get = (k: string) => sh(`printf '[%s]' "$(aget ${k})"`).out;
+  expect([get("A"), get("AB"), get("E"), get("Z"), get("B")]).toEqual([
+    "[two words]",
+    "[x]",
+    "[]",
+    "[end]",
+    "[]",
+  ]);
+  expect(sh("aget E | wc -l").out.trim()).toBe("1");
+  expect(sh("aget B | wc -l").out.trim()).toBe("0");
+  sh("aunset A");
+  expect(read("auto-update")).toBe("AB=x\nE=\nZ=end\n");
+  sh("aset E 'a\nb'; aset AB y");
+  expect(read("auto-update")).toBe("Z=end\nE=a b\nAB=y\n");
+  // An aunset that changes nothing does not write the file: the mv of a
+  // write gives it a new inode.
+  const ino = statSync(file).ino;
+  sh("aunset B");
+  expect(statSync(file).ino).toBe(ino);
+  sh("aunset Z");
+  expect(statSync(file).ino).not.toBe(ino);
+  // A last line without a newline gets one, so aset does not join two keys.
+  writeFileSync(file, "Z=end");
+  sh("aset B 1");
+  expect(read("auto-update")).toBe("Z=end\nB=1\n");
+});
+
+test("the timer keeps the newest 50 reviewed runs", () => {
+  const old = Array.from({ length: 55 }, (_, i) => `${i + 1}.1`);
+  writeFileSync(join(dir, "auto-update"), `REVIEWED=${old.join(" ")} \n`);
+  sh("auto_run", { APPROVALS: "[]" });
+  expect(value("REVIEWED")).toBe(`${[...old.slice(6), "900.1"].join(" ")} `);
+  // With no reviewed run, the value is empty.
+  rmSync(join(dir, "auto-update"));
+  sh("auto_run", { GATE_RUNS: gateRuns([gateRun({ status: "waiting" })]) });
+  expect(value("REVIEWED")).toBe("");
+});
+
 // The environment and the workflow of a complete gate, for `auto-update on`.
 const gateEnv = {
   ENV_JSON: JSON.stringify({
@@ -1279,7 +1406,7 @@ test("auto-update off stops the timer first, and waits for a check that runs, up
     for (const f of ["calls", "polls"]) rmSync(join(dir, f), { force: true });
     const r = sh(
       `. ${lib}
-auto_unit_dir=${units} auto_off_wait=2
+auto_unit_dir=${units} auto_off_wait=20
 systemctl() {
   call "systemctl $*"
   if [[ $1 == show ]]; then
@@ -1288,7 +1415,8 @@ systemctl() {
     if ((n <= ${active})); then echo activating; else echo inactive; fi
   fi
 }
-sleep() { call "sleep $*"; command sleep 0.1; }
+# A fake clock: each sleep moves the time of the wait limit.
+sleep() { call "sleep $*"; SECONDS=$((SECONDS + $1)); }
 auto_update_off ${args}`,
       {},
       true,
@@ -1335,6 +1463,12 @@ auto_update_off ${args}`,
     "When the check ends, run again: sudo deploy/hd-setup auto-update off",
   );
   expect(hung.out).not.toContain("Auto-update is off.");
+  // It polls every 5 s until the 20 s limit on the fake clock. Real seconds
+  // that go by in a slow run also count, so they can take polls off.
+  const sleeps = hung.calls.filter((c) => c.startsWith("sleep"));
+  expect(new Set(sleeps)).toEqual(new Set(["sleep 5"]));
+  expect(sleeps.length).toBeGreaterThanOrEqual(1);
+  expect(sleeps.length).toBeLessThanOrEqual(4);
 });
 
 // The status that the Admin page shows (#67), as auto_status_json makes it.
@@ -1555,9 +1689,23 @@ main update`,
   expect(read("auto-update.failed")).toContain("The update failed.");
   expect(pushed()).toEqual([]);
 
-  // A second machine has no Admin page to tell.
+  // A second machine pushes nothing into hd-control: it sends its report.
+  rmSync(join(dir, "reported"), { force: true });
   expect(update("host").code).toBe(0);
   expect(pushed()).toEqual([]);
+  expect(reported()).toEqual([
+    {
+      on: false,
+      lastCheck: null,
+      lastResult: null,
+      failed: null,
+      deployedCommit: OLD,
+    },
+  ]);
+  // On the control plane, it sends no report.
+  rmSync(join(dir, "reported"), { force: true });
+  expect(update("control").code).toBe(0);
+  expect(reported()).toEqual([]);
 });
 
 test("the template rebuilds when husk/, the agent runner, the protocol, or bun.lock changed", () => {
@@ -1753,6 +1901,25 @@ test("on a second machine, a check installs the control plane's commit in hd-hos
   expect(read("ctl")).toBe("");
 });
 
+test("on a second machine, a check restarts the held units that use an old library before it installs, and does not install if incusd does not answer", () => {
+  expect(hostRun({}, heldIncus).code).toBe(0);
+  expect(read("calls")).toBe(
+    `systemctl restart incus.service\nincus admin waitready --timeout=60\nupdate ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`,
+  );
+  expect(read("conf.d/50-holographic-donkey.conf")).toContain(
+    "$nrconf{override_rc}->{qr(^incus\\.service\\z)} = 0;\n",
+  );
+  expect(read("setup-state")).toContain(
+    `file ${dir}/conf.d/50-holographic-donkey.conf\n`,
+  );
+  rmSync(join(dir, "calls"));
+  expect(hostRun({ FAIL_READY: "1" }, heldIncus).code).toBe(1);
+  expect(read("calls")).toBe(
+    "systemctl restart incus.service\nincus admin waitready --timeout=60\n",
+  );
+  expect(value("UPDATING")).toBeUndefined();
+});
+
 test("on a second machine, a commit that is null, deployed, not on the branch, older, or without an approval does not update, and the check says why", () => {
   const cases: [Record<string, string>, string][] = [
     [
@@ -1860,7 +2027,8 @@ test("on a second machine, a check waits while turns run on the host, forces aft
   expect(read("calls")).toBe("");
 
   // A later check keeps the wait start.
-  hostRun(busy, "sleep 1");
+  hostRun(busy, later);
+  expect(tookLater(since)).toBe(true);
   expect(value("WAIT_SINCE")).toBe(since);
   expect(read("calls")).toBe("");
 
@@ -1997,8 +2165,8 @@ printf '%s' '${release()}'
   );
   chmodSync(join(bin, "curl"), 0o755);
   const r = sh(
-    `# Only the real host_release, so every other stub stays.
-eval "$(sed -n '/^host_release() {/,/^}/p' ${lib})"
+    `# Only the real host_curl and host_release, so every other stub stays.
+eval "$(sed -n '/^host_curl() {/,/^}/p;/^host_release() {/,/^}/p' ${lib})"
 ${order}
 host_token_file=${dir}/host-token host_ca_file=${dir}/ca.crt
 # in_host runs the command here, and records its arguments as incus would get them.
@@ -2206,4 +2374,213 @@ ${fn} >/dev/null && echo ok || echo failed`,
   expect(run(`rollback_host ${OLD}`, { ACTIVE: "0", REG: "accepted" })).toBe(
     "failed",
   );
+});
+
+// --- The report of a second machine (#704) ---------------------------------
+
+// Each report that the second machine sent, parsed with the schema of the
+// server, so a report that the server refuses fails the test.
+const reported = () =>
+  read("reported")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => HostAutoUpdateReportSchema.parse(JSON.parse(l)));
+const hostState = `set ROLE=host\nset CONTROL_ADDRESS=192.168.1.20\nset APPROVERS=${APPROVER_ID}\nset APPROVAL_WORKFLOW_ID=${WF_ID}\n`;
+
+test("the timer on a second machine sends its report after each check, and the control plane keeps push_status", () => {
+  writeFileSync(join(dir, "setup-state"), hostState);
+  mkdirSync(join(dir, "units"));
+  writeFileSync(join(dir, "units/hd-auto-update.timer"), "");
+  const run = (env: Record<string, string> = {}) =>
+    sh(
+      `${order}\nauto_unit_dir=${dir}/units\nmain auto-update run`,
+      { RELEASE: release(), ...env },
+      true,
+    );
+
+  const r = run();
+  expect(r.code).toBe(0);
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
+  expect(pushed()).toEqual([]);
+  const [first] = reported();
+  expect(first).toMatchObject({
+    on: true,
+    lastResult: `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+    failed: null,
+    deployedCommit: OLD,
+  });
+  expect(first?.lastCheck).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+
+  // A failed check sends its failure and reason, with the deployed commit.
+  const failed = run({ FAIL_UPDATE: "1" });
+  expect(failed.out).toContain("Auto-update is off.");
+  const second = reported()[1];
+  expect(second?.deployedCommit).toBe(OLD);
+  expect(second?.failed?.reason).toContain(
+    `The update of hd-host from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)} failed`,
+  );
+  expect(second?.failed?.at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  expect(reported()).toHaveLength(2);
+
+  // A check that the route does not answer sends a report too.
+  expect(run({ RELEASE_DOWN: "1" }).code).not.toBe(0);
+  expect(reported()).toHaveLength(3);
+
+  // A deployed commit that is not a commit ID is null.
+  rmSync(join(dir, "auto-update.failed"));
+  run({ HOST_DEPLOYED: "not-a-commit" });
+  expect(reported().at(-1)?.deployedCommit).toBeNull();
+
+  // On and off send a report too.
+  const count = reported().length;
+  sh(
+    `exists() { true; }; in_host() { [[ $1 == test ]]; }
+systemctl() { :; }; install() { :; }; auto_unit_dir=${dir}/units
+main auto-update on --approvers 42`,
+    { ...gateEnv, RELEASE: release() },
+    true,
+  );
+  expect(reported()).toHaveLength(count + 1);
+  expect(reported().at(-1)?.on).toBe(true);
+  sh("main auto-update off", {}, true);
+  expect(reported()).toHaveLength(count + 2);
+
+  // The control plane pushes its status into hd-control, and sends no report.
+  writeFileSync(
+    join(dir, "setup-state"),
+    `set ROLE=control\nset APPROVERS=${APPROVER_ID}\nset APPROVAL_WORKFLOW_ID=${WF_ID}\n`,
+  );
+  rmSync(join(dir, "reported"));
+  rmSync(join(dir, "pushed"), { force: true });
+  sh(`${order}\nmain auto-update run`, {}, true);
+  sh("main auto-update off", {}, true);
+  expect(read("reported")).toBe("");
+  expect(pushed()).toHaveLength(2);
+});
+
+test("on a second machine, a failed report does not fail the check, and is logged", () => {
+  writeFileSync(join(dir, "setup-state"), hostState);
+  const ok = sh(`${order}\nmain auto-update run`, { RELEASE: release() }, true);
+  const r = sh(
+    `${order}\nmain auto-update run`,
+    { RELEASE: release({ commit: OLD }), FAIL_REPORT: "1" },
+    true,
+  );
+  expect(ok.code).toBe(0);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "Warning: cannot send the auto-update status to the control plane at 192.168.1.20.",
+  );
+  expect(ok.out).not.toContain("Warning: cannot send");
+  expect(reported()).toHaveLength(2);
+  // The status of the check stays.
+  expect(value("LAST_RESULT")).toStartWith("no update");
+  // A status that does not build also only warns.
+  const bad = sh(
+    `${order}\nauto_status_json() { return 1; }\nmain auto-update run`,
+    { RELEASE: release({ commit: OLD }) },
+    true,
+  );
+  expect(bad.code).toBe(0);
+  expect(bad.out).toContain("Warning: cannot send the auto-update status");
+  expect(reported()).toHaveLength(2);
+});
+
+test("a report keeps each text under the server's limit, also with characters outside the BMP", () => {
+  expect(AUTO_UPDATE_REPORT_TEXT_MAX).toBe(1000);
+  const body = (result: string, failure: string) => {
+    writeFileSync(join(dir, "auto-update"), `LAST_RESULT=${result}\n`);
+    writeFileSync(
+      join(dir, "auto-update.failed"),
+      `2026-12-23 03:51:31 UTC ${failure}\n`,
+    );
+    const r = sh(`host_deployed_commit() { echo ${OLD}; }; host_report_json`);
+    expect(r.code).toBe(0);
+    return HostAutoUpdateReportSchema.parse(JSON.parse(r.out));
+  };
+  const exact = "x".repeat(1000);
+  const short = body(exact, "short");
+  expect(short.lastResult).toBe(exact);
+  expect(short.failed).toEqual({ at: "2026-12-23T03:51:31Z", reason: "short" });
+
+  const long = body("y".repeat(1500), "z".repeat(1001));
+  expect(long.lastResult).toBe(`${"y".repeat(999)}…`);
+  expect(long.failed?.reason).toBe(`${"z".repeat(999)}…`);
+
+  // 🚀 is 2 UTF-16 code units, as the server counts with zod.
+  const wide = body("🚀".repeat(600), `a${"🚀".repeat(600)}`);
+  expect(wide.lastResult?.length).toBeLessThanOrEqual(1000);
+  expect(wide.lastResult).toBe(`${"🚀".repeat(499)}…`);
+  expect(wide.failed?.reason).toBe(`a${"🚀".repeat(499)}…`);
+  expect(wide.deployedCommit).toBe(OLD);
+});
+
+test("the report sends the host token to curl on stdin, never in an argument, the journal, or the status", () => {
+  const TOKEN = "hdh_test-token-not-real";
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(dir, "host-token"), `${TOKEN}\n`);
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/usr/bin/env bash
+printf '%s\\n' "$@" >"${dir}/curl-args"
+cat >"${dir}/curl-stdin"
+exit \${CURL_EXIT:-0}
+`,
+  );
+  chmodSync(join(bin, "curl"), 0o755);
+  const run = (env: Record<string, string> = {}) =>
+    sh(
+      `# Only the real host_curl and host_report, so every other stub stays.
+eval "$(sed -n '/^host_curl() {/,/^}/p;/^host_report() {/,/^}/p' ${lib})"
+host_token_file=${dir}/host-token host_ca_file=${dir}/ca.crt
+in_host() { printf '%s\\n' "$*" >>"$state_dir/in-host"; PATH=${bin}:$PATH "$@"; }
+aset LAST_RESULT 'no update: it is deployed'
+auto_report
+echo "done $?"`,
+      env,
+    );
+  const r = run();
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("done 0\n");
+  expect(read("curl-stdin")).toBe(`Authorization: Bearer ${TOKEN}\n`);
+  const args = read("curl-args").split("\n");
+  expect(args).toEqual(
+    expect.arrayContaining([
+      "-fsS",
+      "--max-time",
+      "30",
+      "--cacert",
+      `${dir}/ca.crt`,
+      "-H",
+      "@-",
+      "-X",
+      "PUT",
+      "Content-Type: application/json",
+      "--data-binary",
+      "https://hd-control.internal:8443/hosts/auto-update",
+    ]),
+  );
+  const sent = HostAutoUpdateReportSchema.parse(
+    JSON.parse(args[args.indexOf("--data-binary") + 1] ?? ""),
+  );
+  expect(sent).toMatchObject({
+    lastResult: "no update: it is deployed",
+    deployedCommit: OLD,
+  });
+
+  // A status that is not 2xx: curl -f fails, and the report only warns.
+  const failed = run({ CURL_EXIT: "22" });
+  expect(failed.code).toBe(0);
+  expect(failed.out).toContain("Warning: cannot send the auto-update status");
+  expect(failed.out).toContain("done 0");
+  for (const text of [
+    read("curl-args"),
+    read("in-host"),
+    r.out,
+    failed.out,
+    read("auto-update"),
+  ]) {
+    expect(text).not.toContain(TOKEN);
+  }
 });

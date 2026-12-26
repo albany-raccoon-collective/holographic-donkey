@@ -28,7 +28,7 @@ exit 0
 chmodSync(join(bin, "systemctl"), 0o755);
 process.env.HOME = home;
 process.env.PATH = `${bin}:${process.env.PATH}`;
-const { apply, Monitor } = await import("./hd-services.ts");
+const { apply, applyOptions, Monitor } = await import("./hd-services.ts");
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
@@ -290,7 +290,8 @@ test("ensure of one service gives a port to the service that its env refers to, 
 
 // systemctl --no-block returns before systemd runs the job (#684). These
 // stubs give the unit's properties one poll after the other, and keep the
-// last one. The first entry is what the unit was before the command.
+// last one. For a restart, the first entry is the snapshot before the
+// command; for ensure, it is the first poll.
 function steps(...props: Record<string, string>[]) {
   let at = 0;
   const show = (names: string[]) => {
@@ -301,26 +302,29 @@ function steps(...props: Record<string, string>[]) {
   return { show, done: () => at >= props.length };
 }
 const fast = { names: ["web"], keepStopped: false, waitMs: 5_000 };
+const applySteps = (
+  options: Parameters<typeof apply>[0],
+  show: ReturnType<typeof steps>["show"],
+  services: ServicesConfig = config(spec()),
+) => apply(options, services, { portalUrl: null, threadId: null }, show);
 
 test("restart waits while the unit stops, so its report does not say stopped", async () => {
   const unit = steps(
     active(10, "inv-1"),
     { ...active(10, "inv-1"), ActiveState: "deactivating", Job: "7" },
-    { ActiveState: "inactive", InvocationID: "inv-1", Job: "7" },
+    // The start part of the job has begun: a new InvocationID, and the
+    // job is still queued. Only the Job check holds the wait here.
+    { ActiveState: "activating", InvocationID: "inv-2", Job: "7" },
     active(0, "inv-2"),
   );
-  const web = spec({ port: server.port });
-  expect(
-    await apply(
-      { ...fast, restart: true },
-      config(web),
-      { portalUrl: null, threadId: null },
-      unit.show,
-    ),
-  ).toBeNull();
+  // Without the wait, the first poll gives this report.
+  const deactivating = await new Monitor(
+    () => config(spec()),
+    () => new Map([["web", { ActiveState: "deactivating", Job: "7" }]]),
+  ).report();
+  expect(deactivating.services[0]?.state).toBe("stopped");
+  expect(await applySteps({ ...fast, restart: true }, unit.show)).toBeNull();
   expect(unit.done()).toBe(true);
-  const report = await new Monitor(() => config(web), unit.show).report();
-  expect(report.services[0]?.state).toBe("ready");
 });
 
 test("restart waits for a new InvocationID, so its report is not of the old process", async () => {
@@ -330,14 +334,7 @@ test("restart waits for a new InvocationID, so its report is not of the old proc
     active(10, "inv-1"),
     active(0, "inv-2"),
   );
-  expect(
-    await apply(
-      { ...fast, restart: true },
-      config(spec()),
-      { portalUrl: null, threadId: null },
-      unit.show,
-    ),
-  ).toBeNull();
+  expect(await applySteps({ ...fast, restart: true }, unit.show)).toBeNull();
   expect(unit.done()).toBe(true);
 });
 
@@ -347,14 +344,7 @@ test("ensure of a stopped service waits until its start job ran", async () => {
     { ActiveState: "inactive", InvocationID: "", Job: "5" },
     active(0, "inv-1"),
   );
-  expect(
-    await apply(
-      { ...fast, restart: false },
-      config(spec()),
-      { portalUrl: null, threadId: null },
-      unit.show,
-    ),
-  ).toBeNull();
+  expect(await applySteps({ ...fast, restart: false }, unit.show)).toBeNull();
   expect(unit.done()).toBe(true);
 });
 
@@ -362,12 +352,28 @@ test("restart gives an error, not a hang, when the unit gets no new InvocationID
   const unit = steps(active(10, "inv-1"));
   const started = Date.now();
   expect(
-    await apply(
-      { ...fast, restart: true, waitMs: 300 },
-      config(spec()),
-      { portalUrl: null, threadId: null },
-      unit.show,
-    ),
+    await applySteps({ ...fast, restart: true, waitMs: 300 }, unit.show),
   ).toBe("systemd did not restart web within 0.3 s");
   expect(Date.now() - started).toBeLessThan(2_000);
+});
+
+test("restart and ensure wait for their jobs, and ensure --boot does not wait", () => {
+  expect(applyOptions("restart", ["web"], false)).toEqual({
+    names: ["web"],
+    restart: true,
+    keepStopped: false,
+    waitMs: 30_000,
+  });
+  expect(applyOptions("ensure", [], false)).toEqual({
+    names: [],
+    restart: false,
+    keepStopped: false,
+    waitMs: 30_000,
+  });
+  expect(applyOptions("ensure", [], true)).toEqual({
+    names: [],
+    restart: false,
+    keepStopped: true,
+    waitMs: undefined,
+  });
 });

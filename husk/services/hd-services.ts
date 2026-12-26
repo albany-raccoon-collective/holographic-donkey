@@ -517,7 +517,7 @@ function selectServices(specs: ServiceSpec[], names: string[]): ServiceSpec[] {
     : specs.filter((s) => names.includes(s.name));
 }
 
-interface ApplyOptions {
+export interface ApplyOptions {
   names: string[];
   /** Restart each service, changed or not. */
   restart: boolean;
@@ -559,6 +559,27 @@ async function waitForJobs(
     }
     await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
   }
+}
+
+/**
+ * The apply options of a command. `ensure --boot` is the host agent's call
+ * at spawn and wake: it does not wait, and it keeps stopped services
+ * stopped. `ensure` and `restart` wait for their jobs (#684).
+ */
+export function applyOptions(
+  command: "ensure" | "restart",
+  names: string[],
+  boot: boolean,
+): ApplyOptions {
+  if (command === "restart") {
+    return { names, restart: true, keepStopped: false, waitMs: JOB_WAIT_MS };
+  }
+  return {
+    names,
+    restart: false,
+    keepStopped: boot,
+    waitMs: boot ? undefined : JOB_WAIT_MS,
+  };
 }
 
 /** Writes the units for the file, removes the units it no longer declares, and starts the services. */
@@ -757,21 +778,11 @@ export async function main(args: string[]): Promise<void> {
     case "status":
       return finish(null);
     case "ensure": {
-      const error = await apply({
-        names,
-        restart: false,
-        keepStopped: boot,
-        waitMs: boot ? undefined : JOB_WAIT_MS,
-      });
+      const error = await apply(applyOptions("ensure", names, boot));
       return finish(error, boot || error ? undefined : names);
     }
     case "restart": {
-      const error = await apply({
-        names,
-        restart: true,
-        keepStopped: false,
-        waitMs: JOB_WAIT_MS,
-      });
+      const error = await apply(applyOptions("restart", names, boot));
       return finish(error, error ? undefined : names);
     }
     case "stop":

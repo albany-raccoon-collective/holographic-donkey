@@ -555,7 +555,7 @@ async function waitForJobs(
     });
     if (pending.length === 0) return null;
     if (Date.now() >= deadline) {
-      return `systemd did not ${before ? "restart" : "start"} ${pending.join(", ")} within ${timeoutMs / 1000} s`;
+      return `systemd job wait time-out: systemd did not ${before ? "restart" : "start"} ${pending.join(", ")} within ${timeoutMs / 1000} s (not an error in ${SERVICES_FILE})`;
     }
     await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
   }

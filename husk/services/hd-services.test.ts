@@ -353,7 +353,9 @@ test("restart gives an error, not a hang, when the unit gets no new InvocationID
   const started = Date.now();
   expect(
     await applySteps({ ...fast, restart: true, waitMs: 300 }, unit.show),
-  ).toBe("systemd did not restart web within 0.3 s");
+  ).toBe(
+    "systemd job wait time-out: systemd did not restart web within 0.3 s (not an error in .amp/services.yaml)",
+  );
   expect(Date.now() - started).toBeLessThan(2_000);
 });
 

@@ -309,6 +309,14 @@ export function ProjectsPage({ me }: { me: User }) {
               onChanged={projects.reload}
             />
             <ProjectSecrets projectId={project.id} />
+            <p>
+              <Link to={`/projects/${encodeURIComponent(project.id)}/store`}>
+                Store
+              </Link>{" "}
+              <span className="muted">
+                · the keys that agents keep for this project
+              </span>
+            </p>
             {project.ownerUserId === me.id && (
               <EditHuskSize project={project} onChanged={projects.reload} />
             )}

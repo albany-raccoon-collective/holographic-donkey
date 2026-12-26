@@ -207,6 +207,14 @@ describe("project template", () => {
     return page;
   }
 
+  test("each project card links to its Store page (#773)", async () => {
+    const page = await openProjects(me.id);
+    const link = [...page.querySelectorAll("a")].find(
+      (a) => a.textContent === "Store",
+    );
+    expect(link?.getAttribute("href")).toBe("/projects/proj-1/store");
+  });
+
   test("shows a failed build with its reason, and the owner rebuilds", async () => {
     const page = await openProjects(me.id);
     expect(page.textContent).toContain("Failed at commit 9f3c2a1");

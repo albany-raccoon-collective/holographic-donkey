@@ -219,6 +219,14 @@ export type StreamData = {
   terminal: TerminalSize | null;
 };
 type Body = Record<string, unknown>;
+/** One kept version of a store key (#773). `value` is base64 for a file. */
+type StoreVersionRow = {
+  version: number;
+  kind: "text" | "file";
+  value: string;
+  createdAt: string;
+  writer: { userId: string; threadId: string | null; turnId: string | null };
+};
 type Ctx = {
   request: Request;
   url: URL;
@@ -515,6 +523,9 @@ export function createFakeApi({
   ]);
   const projects = new Map<string, FakeProject>();
   const secrets = new Map<string, Map<string, FakeSecret>>();
+  // The object store (#773): the versions of each key, newest first, by
+  // scope ("project:<id>" or "thread:<id>").
+  const store = new Map<string, Map<string, StoreVersionRow[]>>();
   const threads = new Map<string, FakeThread>();
   /** The visibility that a new thread takes (#718), as the admin sets it. */
   let defaultVisibility: ThreadVisibility = "private";
@@ -724,6 +735,68 @@ export function createFakeApi({
         ".agents/setup exited with code 1: npm error 404 Not Found - GET https://registry.npmjs.org/@alice-kim%2fprivate-theme",
     },
   });
+  // The Store page (#773): two keys in the project scope of proj-1, one
+  // with three versions and HTML in its text, and one file; and one key in
+  // the thread scope of "Codeword notes".
+  store.set(
+    "project:proj-1",
+    new Map<string, StoreVersionRow[]>([
+      [
+        "notes/plan.md",
+        [3, 2, 1].map((n) => ({
+          version: n,
+          kind: "text" as const,
+          value:
+            n === 3
+              ? "# Plan\n\n1. Split the parser.\n2. <b>Ship</b> it.\n"
+              : `# Plan, draft ${n}\n`,
+          createdAt: iso(Date.now() - (4 - n) * 60 * 60 * 1000),
+          writer: {
+            userId: "user-alice",
+            threadId: n === 1 ? null : "thread-1",
+            turnId: n === 1 ? null : `turn-${n}`,
+          },
+        })),
+      ],
+      [
+        "logo.bin",
+        [
+          {
+            version: 1,
+            kind: "file" as const,
+            value: "iVBORw0KGgo=",
+            createdAt: created,
+            writer: {
+              userId: "user-bob",
+              threadId: "thread-1",
+              turnId: "turn-9",
+            },
+          },
+        ],
+      ],
+    ]),
+  );
+  store.set(
+    "thread:thread-1",
+    new Map<string, StoreVersionRow[]>([
+      [
+        "state.json",
+        [
+          {
+            version: 1,
+            kind: "text" as const,
+            value: '{ "step": 4, "open": ["#773"] }',
+            createdAt: created,
+            writer: {
+              userId: "user-alice",
+              threadId: "thread-1",
+              turnId: "turn-2",
+            },
+          },
+        ],
+      ],
+    ]),
+  );
   secrets.set(
     secretScope("project", "proj-1"),
     new Map([
@@ -3169,6 +3242,118 @@ export function createFakeApi({
     },
     { reauth: true },
   );
+
+  // The object store (#773), with the server's access rules: the owner or a
+  // reader of a thread of the project reads the project scope, a reader of
+  // a thread reads its thread scope, and only the owner deletes.
+
+  /** The scope of a store request, or the error. */
+  const storeScope = (
+    c: Ctx,
+  ): { key: string; project: FakeProject } | Response => {
+    const project = c.params[0] ? projects.get(c.params[0]) : undefined;
+    if (!project) return notFound();
+    const threadId = c.url.searchParams.get("threadId");
+    const me = c.me().user.id;
+    if (threadId) {
+      const thread = readableThread(c, threadId);
+      if (!thread || thread.projectId !== project.id) return notFound();
+      return { key: `thread:${thread.id}`, project };
+    }
+    const reads =
+      project.ownerUserId === me ||
+      [...threads.values()].some(
+        (t) =>
+          t.projectId === project.id &&
+          (t.memberIds.includes(me) || canRead(t, me)),
+      );
+    return reads ? { key: `project:${project.id}`, project } : notFound();
+  };
+  const storeLocation = (key: string, projectId: string) => {
+    const [scope, id] = key.split(":") as ["project" | "thread", string];
+    return { scope, projectId, threadId: scope === "thread" ? id : null };
+  };
+  const storeVersionView = (row: StoreVersionRow) => ({
+    version: row.version,
+    kind: row.kind,
+    size:
+      row.kind === "file"
+        ? Buffer.from(row.value, "base64").length
+        : new TextEncoder().encode(row.value).length,
+    writer: row.writer,
+    createdAt: row.createdAt,
+  });
+  route("GET", "/api/projects/:id/store", active, (c) => {
+    const found = storeScope(c);
+    if (found instanceof Response) return found;
+    const prefix = c.url.searchParams.get("prefix") ?? "";
+    const keys = [...(store.get(found.key) ?? new Map()).entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, versions]) => ({
+        ...storeLocation(found.key, found.project.id),
+        key,
+        latest: storeVersionView(versions[0] as StoreVersionRow),
+      }));
+    const all = [...store.entries()].filter(
+      ([scope]) =>
+        scope === `project:${found.project.id}` ||
+        threads.get(scope.slice("thread:".length))?.projectId ===
+          found.project.id,
+    );
+    const bytes = all
+      .flatMap(([, keys]) => [...keys.values()].flat())
+      .reduce((sum, row) => sum + storeVersionView(row).size, 0);
+    return json(200, {
+      keys,
+      nextAfter: null,
+      usage: {
+        keys: all.reduce((sum, [, keys]) => sum + keys.size, 0),
+        bytes,
+        maxKeys: 1000,
+        maxBytes: 100 * 1024 * 1024,
+      },
+    });
+  });
+  route("GET", "/api/projects/:id/store/item", active, (c) => {
+    const found = storeScope(c);
+    if (found instanceof Response) return found;
+    const key = c.url.searchParams.get("key") ?? "";
+    const versions = store.get(found.key)?.get(key);
+    const wanted = Number(
+      c.url.searchParams.get("version") ?? versions?.[0]?.version,
+    );
+    const row = versions?.find((v) => v.version === wanted);
+    if (!versions || !row) return notFound();
+    return json(200, {
+      ...storeLocation(found.key, found.project.id),
+      key,
+      version: storeVersionView(row),
+      value: row.value,
+      versions: versions.map(storeVersionView),
+    });
+  });
+  route("DELETE", "/api/projects/:id/store/item", active, (c) => {
+    const found = storeScope(c);
+    if (found instanceof Response) return found;
+    if (found.project.ownerUserId !== c.me().user.id) {
+      return fail(403, "forbidden", "Only the project's owner can delete.");
+    }
+    const key = c.url.searchParams.get("key") ?? "";
+    const keys = store.get(found.key);
+    const latest = keys?.get(key)?.[0];
+    if (!keys || !latest) return notFound();
+    const ifVersion = c.url.searchParams.get("ifVersion");
+    if (ifVersion !== null && Number(ifVersion) !== latest.version) {
+      return fail(409, "conflict", "The latest version changed.");
+    }
+    keys.delete(key);
+    return json(200, {
+      ...storeLocation(found.key, found.project.id),
+      key,
+      deletedVersion: latest.version,
+    });
+  });
 
   // Threads.
 

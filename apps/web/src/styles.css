@@ -1492,3 +1492,21 @@ button.link:hover:not(:disabled) {
 .visibility-warning p {
   margin: 4px 0;
 }
+
+/* The project Store page (#773) */
+
+.store-value pre.store-text {
+  background: var(--code-bg);
+  border-radius: 4px;
+  padding: 8px;
+  max-height: 480px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 6px 0;
+}
+
+.store-keys code,
+.store-value h2 code {
+  overflow-wrap: anywhere;
+}

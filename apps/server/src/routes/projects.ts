@@ -1,6 +1,7 @@
 import {
   type BranchRules,
   type BranchRulesResponse,
+  type Capacity,
   CreateProjectRequestSchema,
   type CreateProjectResponse,
   type HuskSize,
@@ -169,34 +170,55 @@ const SIZE_PARTS = [
   { part: "diskGiB", unit: "GiB of disk" },
 ] as const;
 
+/** The parts of a size, as `2 CPUs, 4096 MiB of memory, 20 GiB of disk`. */
+const sizeText = (size: HuskSize) =>
+  SIZE_PARTS.map(({ part, unit }) => `${size[part]} ${unit}`).join(", ");
+
 /**
  * Refuses a husk size that no registered host can hold (#804): 409
- * `husk-size-too-large` when a part (CPUs, memory, or disk) is larger than
- * that part of the largest host. Each part uses the total capacity of each
- * host, not its free room, from the host's last capacity report, also for
- * a host that is not connected now. With no host that reported its
- * capacity, each size is accepted. A project keeps its size when a host
- * goes or a smaller host comes later.
+ * `husk-size-too-large` when no one host has totals that hold each part
+ * (CPUs, memory, and disk), because a husk runs on one host. The totals of
+ * a host come from its last capacity report, also for a host that is not
+ * connected now. Its free room does not count. For a `nestedIncus` project
+ * only hosts of kind `vm` count, as at placement. With no host that counts,
+ * each size is accepted. A project keeps its size when a host goes or a
+ * smaller host comes later.
  */
-async function checkHuskSize(s: Services, size: HuskSize): Promise<void> {
-  const largest = await one(
-    s.db,
-    `SELECT ${SIZE_PARTS.map(
-      ({ part }) =>
-        `max((capacity->'${part}'->>'total')::numeric) AS "${part}"`,
-    ).join(", ")}
-     FROM hosts WHERE capacity IS NOT NULL`,
-  );
+async function checkHuskSize(
+  s: Services,
+  size: HuskSize,
+  nestedIncus: boolean,
+): Promise<void> {
+  const hosts = (
+    await s.db.query<{ capacity: Capacity }>(
+      `SELECT capacity FROM hosts
+       WHERE capacity IS NOT NULL AND ($1 = false OR instance_kind = 'vm')`,
+      [nestedIncus],
+    )
+  ).map((row) => row.capacity);
+  if (hosts.length === 0) return;
+  const holds = (capacity: Capacity) =>
+    SIZE_PARTS.every(({ part }) => size[part] <= capacity[part].total);
+  if (hosts.some(holds)) return;
+  const kind = nestedIncus ? " vm" : "";
+  const largest = Object.fromEntries(
+    SIZE_PARTS.map(({ part }) => [
+      part,
+      Math.max(...hosts.map((capacity) => capacity[part].total)),
+    ]),
+  ) as HuskSize;
   for (const { part, unit } of SIZE_PARTS) {
-    const max = largest?.[part];
-    if (max === null || max === undefined) continue;
-    if (size[part] > Number(max)) {
+    if (size[part] > largest[part]) {
       throw new HttpError(
         "husk-size-too-large",
-        `huskSize.${part}: ${size[part]} is more than the largest host has (${Number(max)} ${unit}).`,
+        `huskSize.${part}: ${size[part]} is more than the largest${kind} host has (${largest[part]} ${unit}).`,
       );
     }
   }
+  throw new HttpError(
+    "husk-size-too-large",
+    `huskSize: no one${kind} host holds the whole size (${sizeText(size)}). The largest${kind} hosts have ${sizeText(largest)}, but not on one host.`,
+  );
 }
 
 /**
@@ -214,7 +236,6 @@ export async function updateProject(
   input: UpdateProjectRequest,
 ): Promise<ProjectView> {
   const row = await ownedProject(s, userId, id);
-  if (input.huskSize) await checkHuskSize(s, input.huskSize);
   // A re-point (#208): the same GitHub repo under a new name, or in a
   // new installation. A project from before repo IDs saves its ID here.
   const oldRepo = row.repo as string;
@@ -250,6 +271,10 @@ export async function updateProject(
           diskGiB: Math.max(old.diskGiB, NESTED_SIZE.diskGiB),
         }
       : old);
+  // A size that the request gives, or the raise for nestedIncus (#804).
+  if (input.huskSize || (nestedChanged && nested)) {
+    await checkHuskSize(s, size, nested);
+  }
   const updated = await one(
     s.db,
     `UPDATE projects SET base_branch = $2, husk_size = $3::text::jsonb, github_identity = $4,
@@ -298,8 +323,10 @@ export function projectRoutes(s: Services): Route[] {
       handler: async (ctx) => {
         const input = await body(ctx, CreateProjectRequestSchema);
         const found = await reachable(s, user(ctx).id, input.repo);
-        if (input.huskSize) await checkHuskSize(s, input.huskSize);
         const nested = input.nestedIncus ?? false;
+        const size = input.huskSize ?? (nested ? NESTED_SIZE : DEFAULT_SIZE);
+        // A size that the request gives, or the nestedIncus default (#804).
+        if (input.huskSize || nested) await checkHuskSize(s, size, nested);
         const row = await one(
           s.db,
           `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at, github_repo_id, nested_incus)
@@ -309,9 +336,7 @@ export function projectRoutes(s: Services): Route[] {
             user(ctx).id,
             found.repo,
             input.baseBranch ?? found.defaultBranch,
-            JSON.stringify(
-              input.huskSize ?? (nested ? NESTED_SIZE : DEFAULT_SIZE),
-            ),
+            JSON.stringify(size),
             input.githubIdentity ?? "creator",
             found.installationId,
             s.now(),

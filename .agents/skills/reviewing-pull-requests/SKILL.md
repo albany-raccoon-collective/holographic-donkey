@@ -19,14 +19,42 @@ The input is a pull request number or URL. If you got neither, ask for it.
 Follow the brief. Do not try to find out by yourself where you run.
 
 - **Amp path** (the default): you set `review/agent` in step 7 with the token in `statusTokenSecret`.
-- **HD path**: the brief says "Do not set review/agent". Skip `set-status.sh` in step 7. In the review comment, write "`review/agent`: not set, the orchestrator sets it". The orchestrator takes the verdict from your final answer, checks it against your comment and the head SHA, and sets the status with its own `GH_TOKEN`.
+- **HD path**: the brief says "Set review/agent with submit_review". You need no token. Skip `set-status.sh` in step 7, and do as "Set the status on the HD path" says.
+
+### Set the status on the HD path
+
+Do this after you post the review comment in step 7.
+
+- Call `submit_review` only if the verdict is "Approved" and "For the user to confirm" is "None.".
+- Give these arguments: `pr` (the pull request number), `sha` (the full reviewed SHA), and `verdict: "success"`.
+- Also give `commentUrl`: the URL of your review comment.
+- In the comment, write "`review/agent`: requested with `submit_review`. The result is in the final answer of this thread."
+- For "Changes needed", or for an item "For the user to confirm", do not call `submit_review`.
+- Then write "`review/agent`: not set, the orchestrator decides" in the comment. The head gets no status.
+- Call `submit_review` one time for each review. If the server refuses the call, do not try again.
+- After a refusal, do not change the arguments, and do not set the status in another way.
+- In your final answer, give the exact answer of `submit_review`: the status, or the error code and text.
+
+### Answers of submit_review
+
+The orchestrator skill and `CONTRIBUTING.md` link to this list. Keep the list of codes only here.
+
+| Answer | What the orchestrator does |
+| --- | --- |
+| The status (success) | It checks the status before the merge, as its skill says in section 6. |
+| No call ("Changes needed", or items for the user) | It sets no status. It decides the items, and the head gets a new review. |
+| `own-work` | The reviewer thread pushed to the pull request. It starts a new reviewer thread for the head. |
+| `pr-not-open`, `pr-not-found` | It sets no status. The reviewer reports the refusal. |
+| Every other refusal, such as `unattributed`, `status-not-allowed`, `stale-sha`, `bad-comment`, `no-app`, `fork`, or `github-unavailable` | It checks the review, then sets the status with its fallback. |
+
+A push from before the server recorded write grants gets `unattributed`.
 
 ## When no tool reaches the orchestrator
 
 If the brief says that you cannot reach the orchestrator or the author with a tool, as an HD brief does, these rules replace the `send_thread_message` steps in step 7:
 
 - Do not use `send_thread_message`.
-- End each turn with the report as your final answer: the verdict, the full reviewed SHA, the one-line reason, the comment URL, each blocking finding with its smallest fix, and any finding that needs a decision.
+- End each turn with the report as your final answer: the verdict, the full reviewed SHA, the one-line reason, the comment URL, the exact answer of `submit_review` if you called it, each blocking finding with its smallest fix, and any finding that needs a decision.
 - If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
 - The orchestrator relays the findings to the author, and relays the new head to you for a re-review. If the brief names the author thread, send the findings to it yourself (see "When you are a subthread of the author's husk").
 
@@ -102,7 +130,7 @@ Approve only when neither axis has a blocking finding. Non-blocking findings and
 
 Run `gh pr view <n> --json headRefOid` again. If the head moved past the reviewed SHA, set no status, say so in the comment, and ask for a new review.
 
-If the brief says not to set `review/agent`, skip the script and go to the comment (see "Who sets `review/agent`").
+On the HD path, skip the script, post the comment, and then do as "Set the status on the HD path" says.
 Otherwise set the status with the script in this skill's directory. Pass the name of the token variable from step 1, not its value:
 
 ```bash
@@ -118,7 +146,7 @@ Then post exactly one comment with `gh pr review <n> --comment --body-file <file
 
 <One or two sentences: the verdict and the worst blocking finding, if any.>
 
-`review/agent`: <success | failure: reason | not set, and why | not set, the orchestrator sets it>
+`review/agent`: <success | failure: reason | not set, and why | requested with `submit_review`. The result is in the final answer of this thread. | not set, the orchestrator decides>
 
 ### Spec (#<issue>)
 

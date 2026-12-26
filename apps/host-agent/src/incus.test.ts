@@ -1168,8 +1168,8 @@ test.if(inGroup("b"))(
     };
     try {
       output(await cp.sendJob("incus-test", spawnJob(stopId)));
-      // The five kinds of work, a resume script that sleeps 60 s, and a
-      // symlink out of the repo.
+      // The five kinds of work, a resume script that sleeps 60 s and then
+      // logs its end, and a symlink out of the repo.
       await sh(
         stopId,
         `set -e
@@ -1182,7 +1182,7 @@ mkdir -p .amp/in/orb-backup .agents
 echo orb > .amp/in/orb-backup/kept.txt
 ln -s /etc/shadow .amp/in/orb-backup/shadow
 ln -s /etc escape
-printf '#!/bin/sh\\necho resume ran as $(id -un)\\nsleep 60\\n' > .agents/resume
+printf '#!/bin/sh\\necho resume ran as $(id -un)\\nsleep 60\\necho resume ended\\n' > .agents/resume
 chmod 755 .agents/resume
 mkdir -p ~/.claude/projects/-workspace-repo
 echo '{"turn":1}' > ~/.claude/projects/-workspace-repo/session.jsonl
@@ -1227,17 +1227,21 @@ echo sub-untracked > sub-untracked.txt`,
       expect(configGet("limits.cpu")).toBe("1");
 
       // The wake sets the size back and runs .agents/resume, but waits for
-      // it only about 10 s.
+      // it only RESUME_WAIT_SECONDS (#836). The script sleeps 60 s, so it
+      // still runs when the wake returns: its log has the start line and not
+      // the end line. This does not depend on how fast the host boots a VM.
       const started = Date.now();
       output(await cp.sendJob("incus-test", { kind: "wake", huskId: stopId }));
+      const resumeLog = (
+        await driver.exec(stopId, ["cat", RESUME_LOG], { user: "root" })
+      ).stdout;
       const took = Date.now() - started;
       console.error(`wake took ${took} ms`);
-      expect(took).toBeLessThan(40_000);
+      expect(resumeLog).toContain("resume ran as husk");
+      expect(resumeLog).not.toContain("resume ended");
+      // Only a guard against a hang, not a time check of the boot.
+      expect(took).toBeLessThan(120_000);
       expect((await memoryUsageMiB()) - before).toBe(0);
-      expect(
-        (await driver.exec(stopId, ["cat", RESUME_LOG], { user: "root" }))
-          .stdout,
-      ).toContain("resume ran as husk");
       const owner = await driver.exec(
         stopId,
         ["stat", "-c", "%U", RESUME_LOG],

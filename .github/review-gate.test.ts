@@ -130,6 +130,26 @@ describe("review gate", () => {
     expect(r.code).toBe(1);
   });
 
+  test("does not match a login that only ends with an allowed login", async () => {
+    const r = await gate(pages([status("success", "xceceradio")]), "ceceradio");
+    expect(r.out).toContain("xceceradio is not in REVIEW_STATUS_CREATORS");
+    expect(r.code).toBe(1);
+  });
+
+  for (const [name, login] of [
+    ["no creator", null],
+    ["an empty login", ""],
+  ] as const) {
+    test(`an empty entry in the list does not match ${name}`, async () => {
+      const r = await gate(
+        pages([status("success", login)]),
+        `${BOT},,ceceradio`,
+      );
+      expect(r.out).toContain("set by nobody");
+      expect(r.code).toBe(1);
+    });
+  }
+
   test("fails a success that has no creator", async () => {
     const r = await gate(pages([status("success", null)]), ALLOWED);
     expect(r.code).toBe(1);

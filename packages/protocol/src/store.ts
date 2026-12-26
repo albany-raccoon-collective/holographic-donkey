@@ -6,15 +6,16 @@ import { IdSchema, TimestampSchema } from "./projects.ts";
 // than one husk. This module has the inputs and results of the MCP tools
 // `store_put`, `store_get`, `store_list`, and `store_delete` (husk MCP and
 // MCP tokens), the item and version views, the limits, and the bodies of the
-// web API of the project Store page. `apps/server/API.md` describes each tool
-// and route. As in `browser-api.ts`, the views are strict and the inputs are
+// web API of the project Store page. `apps/server/API.md` will describe each
+// tool and route, in part 2 of #773 (the server). As in `browser-api.ts`, the views are strict and the inputs are
 // `z.object`, so that the server drops a field that it does not know.
 //
 // The decided rules (cece, 2026-12-25):
 // - Scopes: `thread` and `project`. A `user` scope comes later.
 // - The `thread` scope of a thread follows that thread's access: a user who
-//   can read the thread can read the scope, and a member who can write the
-//   thread can write it.
+//   can read the thread can read the scope, and a user who can write the
+//   thread (a member, or any user on a `public-read-write` thread) can
+//   write it.
 // - The `project` scope: a user who can read a thread of the project (also
 //   `public-read`) can read it. Only a member of a thread of the project can
 //   write it. A user with neither gets `not-found`.
@@ -187,12 +188,15 @@ export const StoreListToolInputSchema = z
   .refine(scopeFieldsMatch, SCOPE_FIELDS_RULE);
 export type StoreListToolInput = z.input<typeof StoreListToolInputSchema>;
 
-/** `store_delete`: deletes `key` with each of its versions. */
+/**
+ * `store_delete`: deletes `key` with each of its versions. Its `ifVersion` is
+ * a version number: `0` (the key must not exist) has no use in a delete.
+ */
 export const StoreDeleteToolInputSchema = z
   .object({
     ...SCOPE_FIELDS,
     key: StoreKeySchema,
-    ifVersion: StoreIfVersionSchema.optional(),
+    ifVersion: StoreVersionNumberSchema.optional(),
   })
   .refine(scopeFieldsMatch, SCOPE_FIELDS_RULE);
 export type StoreDeleteToolInput = z.input<typeof StoreDeleteToolInputSchema>;
@@ -355,6 +359,12 @@ export type StoreTool = keyof typeof STORE_TOOL_ERROR_CODES;
 // with `threadId` the `thread` scope of that thread of the project. A key
 // is a query parameter, because a key can have `/`.
 
+// A number in a query string: only digits, so that `?version=` is not 0.
+const queryInt = z
+  .string()
+  .regex(/^\d{1,15}$/, { message: "Give a whole number." })
+  .transform(Number);
+
 /** The query of `GET /api/projects/:id/store`. */
 export const StoreListQuerySchema = z.object({
   threadId: IdSchema.optional(),
@@ -366,7 +376,7 @@ export type StoreListQuery = z.input<typeof StoreListQuerySchema>;
 export const StoreItemQuerySchema = z.object({
   threadId: IdSchema.optional(),
   key: StoreKeySchema,
-  version: z.coerce.number().pipe(StoreVersionNumberSchema).optional(),
+  version: queryInt.pipe(StoreVersionNumberSchema).optional(),
 });
 export type StoreItemQuery = z.input<typeof StoreItemQuerySchema>;
 
@@ -377,7 +387,7 @@ export type StoreItemQuery = z.input<typeof StoreItemQuerySchema>;
 export const StoreDeleteQuerySchema = z.object({
   threadId: IdSchema.optional(),
   key: StoreKeySchema,
-  ifVersion: z.coerce.number().pipe(StoreIfVersionSchema).optional(),
+  ifVersion: queryInt.pipe(StoreVersionNumberSchema).optional(),
 });
 export type StoreDeleteQuery = z.input<typeof StoreDeleteQuerySchema>;
 

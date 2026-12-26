@@ -22,6 +22,7 @@ import {
   StoreItemQuerySchema,
   type StoreItemView,
   StoreItemViewSchema,
+  StoreKeyInfoSchema,
   StoreKeySchema,
   StoreListQuerySchema,
   type StoreListResult,
@@ -32,6 +33,8 @@ import {
   StorePutResultSchema,
   StorePutToolInputSchema,
   StoreScopeSchema,
+  type StoreUsage,
+  StoreUsageSchema,
   type StoreVersion,
   StoreVersionSchema,
   StoreWriterSchema,
@@ -308,6 +311,7 @@ describe("store_get, store_list, and store_delete", () => {
     expect(del({})).toBe(true);
     expect(del({ ifVersion: 4 })).toBe(true);
     expect(del({ ifVersion: -1 })).toBe(false);
+    expect(del({ ifVersion: 0 })).toBe(false);
     expect(del({ key: undefined })).toBe(false);
   });
 });
@@ -452,16 +456,21 @@ describe("the web API of the project Store page", () => {
     expect(ok(StoreItemQuerySchema, { key: "a", version: "0" })).toBe(false);
     expect(ok(StoreItemQuerySchema, { key: "a", version: "x" })).toBe(false);
     expect(ok(StoreItemQuerySchema, { key: "a", version: "1.5" })).toBe(false);
+    expect(ok(StoreItemQuerySchema, { key: "a", version: "" })).toBe(false);
+    expect(ok(StoreItemQuerySchema, { key: "a", version: " 2" })).toBe(false);
+    expect(ok(StoreItemQuerySchema, { key: "a", version: "1e3" })).toBe(false);
+    expect(ok(StoreItemQuerySchema, { key: "/a" })).toBe(false);
   });
 
   test("the delete query takes the key and an ifVersion from the query string", () => {
-    expect(StoreDeleteQuerySchema.parse({ key: "a", ifVersion: "0" })).toEqual({
+    expect(StoreDeleteQuerySchema.parse({ key: "a", ifVersion: "3" })).toEqual({
       key: "a",
-      ifVersion: 0,
+      ifVersion: 3,
     });
-    expect(ok(StoreDeleteQuerySchema, { key: "a", ifVersion: "-1" })).toBe(
-      false,
-    );
+    expect(StoreDeleteQuerySchema.parse({ key: "a" })).toEqual({ key: "a" });
+    for (const ifVersion of ["", "0", "-1", "x"]) {
+      expect(ok(StoreDeleteQuerySchema, { key: "a", ifVersion })).toBe(false);
+    }
     expect(ok(StoreDeleteQuerySchema, { ifVersion: "1" })).toBe(false);
   });
 
@@ -477,5 +486,98 @@ describe("the web API of the project Store page", () => {
       false,
     );
     expect(ok(StoreItemViewSchema, { ...view, threadId: null })).toBe(false);
+    expect(ok(StoreItemViewSchema, { ...view, versions: [] })).toBe(false);
+    expect(
+      ok(StoreItemViewSchema, {
+        ...view,
+        versions: Array.from({ length: STORE_MAX_VERSIONS + 1 }, (_, i) =>
+          version(i + 1),
+        ),
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("each view refuses a bad field (#844 review)", () => {
+  const usage: StoreUsage = {
+    keys: 1,
+    bytes: 12,
+    maxKeys: STORE_MAX_KEYS_PER_PROJECT,
+    maxBytes: STORE_MAX_BYTES_PER_PROJECT,
+  };
+  const views = [
+    ["key info", StoreKeyInfoSchema, { ...projectKey, latest: version(1) }],
+    [
+      "put result",
+      StorePutResultSchema,
+      { ...projectKey, version: version(1) },
+    ],
+    [
+      "get result",
+      StoreGetResultSchema,
+      {
+        ...projectKey,
+        version: version(1),
+        value: "v",
+        offset: 0,
+        nextOffset: null,
+        versions: [version(1)],
+        note: STORE_DATA_NOTE,
+      },
+    ],
+    [
+      "delete result",
+      StoreDeleteResultSchema,
+      { ...projectKey, deletedVersion: 1 },
+    ],
+    [
+      "item view",
+      StoreItemViewSchema,
+      {
+        ...projectKey,
+        version: version(1),
+        value: "v",
+        versions: [version(1)],
+      },
+    ],
+  ] as const;
+
+  for (const [name, schema, view] of views) {
+    test(`the ${name} needs a good key, a matching threadId, and no extra field`, () => {
+      expect(ok(schema, view)).toBe(true);
+      expect(ok(schema, { ...view, key: "/etc/passwd" })).toBe(false);
+      expect(ok(schema, { ...view, key: "" })).toBe(false);
+      expect(ok(schema, { ...view, threadId: "thread-1" })).toBe(false);
+      expect(ok(schema, { ...view, scope: "thread" })).toBe(false);
+      expect(ok(schema, { ...view, scope: "user" })).toBe(false);
+      expect(ok(schema, { ...view, extra: 1 })).toBe(false);
+    });
+  }
+
+  test("the usage has the decided limits and no negative counts", () => {
+    expect(StoreUsageSchema.parse(usage)).toEqual(usage);
+    expect(ok(StoreUsageSchema, { ...usage, maxBytes: 1 })).toBe(false);
+    expect(ok(StoreUsageSchema, { ...usage, maxKeys: 1 })).toBe(false);
+    expect(ok(StoreUsageSchema, { ...usage, keys: -1 })).toBe(false);
+    expect(ok(StoreUsageSchema, { ...usage, bytes: -1 })).toBe(false);
+    expect(ok(StoreUsageSchema, { ...usage, extra: 1 })).toBe(false);
+  });
+
+  test("a store_get piece has no negative offset", () => {
+    const [, schema, view] = views[2];
+    expect(ok(schema, { ...view, offset: -1 })).toBe(false);
+    expect(ok(schema, { ...view, offset: 0.5 })).toBe(false);
+  });
+
+  test("a version and a writer have no extra field", () => {
+    expect(ok(StoreVersionSchema, { ...version(1), extra: 1 })).toBe(false);
+    expect(
+      ok(StoreWriterSchema, {
+        userId: "u",
+        threadId: null,
+        turnId: null,
+        extra: 1,
+      }),
+    ).toBe(false);
   });
 });

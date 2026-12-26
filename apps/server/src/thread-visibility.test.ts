@@ -1201,6 +1201,81 @@ describe("the thread stream", () => {
     on();
     off();
   });
+
+  /**
+   * On a thread with `visibility`, holds a read of the view from while bob
+   * is still a member, removes bob, and then subscribes bob as a non-member,
+   * as in the upgrade gap. `release` ends the held read.
+   */
+  async function staleRead(
+    visibility: ThreadVisibility,
+    socket: { send: boolean },
+  ) {
+    const { alice, bob, threadId } = await fixture();
+    expect((await setVisibility(alice, threadId, visibility)).status).toBe(200);
+    const { events } = h.app.services;
+    const view = async () =>
+      (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread;
+    // A slow read: bob is still a member when it reads.
+    const stale = await view();
+    expect(stale.members.map((m: { id: string }) => m.id)).toContain(bob.id);
+    let release: () => void = () => {};
+    const slow = events.publishThread(
+      threadId,
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(stale);
+        }),
+    );
+    // bob is removed. The removal publishes its view, before bob's new
+    // socket subscribes, as in the upgrade gap.
+    const removed = await alice.client.req(
+      "DELETE",
+      `/api/threads/${threadId}/members/${bob.id}`,
+    );
+    expect(removed.status).toBe(204);
+    const got: StreamMessage[] = [];
+    const closed: number[] = [];
+    const off = events.subscribe(threadId, {
+      userId: bob.id,
+      sessionId: "s-bob",
+      member: false,
+      ...(socket.send && { send: (message) => got.push(message) }),
+      close: (code) => closed.push(code),
+    });
+    return { alice, threadId, events, stale, slow, release, got, closed, off };
+  }
+
+  test("a view read before a member removal and published after the removal's view is dropped, so the removed user stays a non-member, and a change to private closes the stream (#847)", async () => {
+    const { alice, threadId, events, stale, slow, release, got, closed, off } =
+      await staleRead("public-read", { send: true });
+    // The slow read ends now: its view is older than the removal's, so it is
+    // not published, and bob stays a non-member.
+    release();
+    expect(await slow).toEqual(stale);
+    expect(got.filter((m) => m.type === "thread")).toEqual([]);
+    expect(events.watched()).toEqual([]);
+    // private closes the stream of the non-member bob. With no read in
+    // progress, the change's view publishes again.
+    expect((await setVisibility(alice, threadId, "private")).status).toBe(200);
+    expect(closed).toEqual([4403]);
+    const threads = got.flatMap((m) => (m.type === "thread" ? [m] : []));
+    expect(threads.map((m) => m.thread.member)).toEqual([false]);
+    off();
+  });
+
+  test("a stale view does not keep the terminal or portal socket of a removed member open after a change from public-read-write to public-read (#847)", async () => {
+    const { alice, threadId, stale, slow, release, closed, off } =
+      await staleRead("public-read-write", { send: false });
+    release();
+    expect(await slow).toEqual(stale);
+    // public-read closes the sockets with no send of each non-member.
+    expect((await setVisibility(alice, threadId, "public-read")).status).toBe(
+      200,
+    );
+    expect(closed).toEqual([4403]);
+    off();
+  });
 });
 
 describe("the upgrade gap (#753)", () => {

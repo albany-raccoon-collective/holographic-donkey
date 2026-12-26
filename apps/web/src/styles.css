@@ -281,6 +281,16 @@ details[open] > summary > .tool-summary {
   min-width: 0;
 }
 
+/* The auto-update banner for admins, at the top of every page (#770) */
+.auto-update-banner {
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid #f0c38e;
+  background: #fff8ec;
+  font-size: 14px;
+}
+
 .sidebar {
   position: sticky;
   top: 0;

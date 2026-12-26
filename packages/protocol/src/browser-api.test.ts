@@ -24,7 +24,10 @@ import {
 } from "./browser-api.ts";
 import {
   AdminThreadVisibilityResponseSchema,
+  AUTO_UPDATE_STALE_MS,
+  AutoUpdateAlertSchema,
   ErrorCodeSchema,
+  SessionSchema,
   SetAdminThreadVisibilityRequestSchema,
   UsageResponseSchema,
   UsageThreadStateSchema,
@@ -458,5 +461,50 @@ describe("thread pins (#784)", () => {
     expect(MAX_PINS).toBe(20);
     expect(PIN_THREAD_STATUS).toBe(204);
     expect(ErrorCodeSchema.parse("pin-limit")).toBe("pin-limit");
+  });
+});
+
+describe("the auto-update alert in the session (#770)", () => {
+  const base = {
+    user: {
+      id: "user-1",
+      username: "admin",
+      displayName: "Admin",
+      isAdmin: true,
+    },
+    stage: "active",
+    csrfToken: "test-csrf",
+    expiresAt: "2026-12-10T12:00:00.000Z",
+    reauthUntil: null,
+  };
+  const alert = {
+    on: true,
+    failed: false,
+    stale: false,
+    failedHostIds: ["host-a"],
+  };
+
+  test("a session parses with and without the alert", () => {
+    expect(SessionSchema.parse(base).autoUpdate).toBeUndefined();
+    expect(
+      SessionSchema.parse({ ...base, autoUpdate: alert }).autoUpdate,
+    ).toEqual(alert);
+    expect(AUTO_UPDATE_STALE_MS).toBe(30 * 60_000);
+  });
+
+  test("the alert is strict and holds no failure details", () => {
+    for (const bad of [
+      { ...alert, reason: "the install failed" },
+      { ...alert, lastCheck: "2026-12-10T12:00:00.000Z" },
+      { ...alert, on: "yes" },
+      { on: true, failed: false, stale: false },
+      { ...alert, failedHostIds: [""] },
+      null,
+    ]) {
+      expect(AutoUpdateAlertSchema.safeParse(bad).success).toBe(false);
+      expect(
+        SessionSchema.safeParse({ ...base, autoUpdate: bad }).success,
+      ).toBe(false);
+    }
   });
 });

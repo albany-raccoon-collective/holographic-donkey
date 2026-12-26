@@ -1,8 +1,12 @@
 import {
+  AUTO_UPDATE_STALE_MS,
+  type AutoUpdateAlert,
+  type AutoUpdateInfo,
   type HostAutoUpdateReport,
   HostAutoUpdateReportSchema,
   type HostInfo,
 } from "@holographic-donkey/protocol";
+import { z } from "zod";
 import type { Db } from "./db.ts";
 import type { Logger } from "./log.ts";
 
@@ -87,4 +91,74 @@ export function autoUpdateInfo(
   }
   log.warn("stored auto-update report does not parse", { hostId });
   return null;
+}
+
+// The status file that deploy/auto-update.sh writes (#67). It is `z.object`,
+// not the strict `AutoUpdateInfoSchema`, so a field that a newer script adds
+// does not make the state unknown. The parse drops such a field.
+const AUTO_UPDATE_STATUS = z.object({
+  on: z.boolean(),
+  lastCheck: z.iso.datetime().nullable(),
+  lastResult: z.string().nullable(),
+  failed: z
+    .object({ at: z.iso.datetime().nullable(), reason: z.string() })
+    .nullable(),
+});
+
+/**
+ * The auto-update status that hd-setup on the machine pushes to `path` after
+ * each auto-update command (#67). A missing or bad file is an unknown state,
+ * null, not an error.
+ */
+export async function readAutoUpdateStatus(
+  path: string | undefined,
+): Promise<AutoUpdateInfo | null> {
+  if (!path) return null;
+  try {
+    const parsed = AUTO_UPDATE_STATUS.safeParse(await Bun.file(path).json());
+    if (parsed.success) return parsed.data;
+  } catch {
+    // Missing, unreadable, or not JSON.
+  }
+  return null;
+}
+
+/**
+ * The auto-update alert of `GET /api/session` for an admin (#770), from the
+ * status of the control plane and the stored reports of the hosts. A stored
+ * report that does not parse does not count as a failure: `GET
+ * /api/admin/hosts` logs it.
+ */
+export async function autoUpdateAlert(deps: {
+  db: Db;
+  now: () => Date;
+  statusFile: string | undefined;
+}): Promise<AutoUpdateAlert> {
+  const status = await readAutoUpdateStatus(deps.statusFile);
+  const rows = await deps.db.query<{ host_id: string; report: unknown }>(
+    "SELECT host_id, report FROM host_auto_updates ORDER BY host_id",
+  );
+  const failedHostIds = rows
+    .filter((row) => {
+      try {
+        const parsed = HostAutoUpdateReportSchema.safeParse(
+          typeof row.report === "string" ? JSON.parse(row.report) : row.report,
+        );
+        return parsed.success && parsed.data.failed !== null;
+      } catch {
+        return false;
+      }
+    })
+    .map((row) => row.host_id);
+  const on = status?.on ?? false;
+  const lastCheck = status?.lastCheck ? Date.parse(status.lastCheck) : null;
+  return {
+    on,
+    failed: status?.failed != null,
+    stale:
+      on &&
+      (lastCheck === null ||
+        deps.now().getTime() - lastCheck > AUTO_UPDATE_STALE_MS),
+    failedHostIds,
+  };
 }

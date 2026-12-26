@@ -34,6 +34,7 @@ import {
 } from "../auth/sessions.ts";
 import { randomToken, sha256 } from "../crypto.ts";
 import { one } from "../db.ts";
+import { autoUpdateAlert } from "../host-auto-update.ts";
 import {
   type AuthedCtx,
   body,
@@ -163,7 +164,7 @@ export function authRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/session",
       access: ALL_STAGES,
-      handler: (ctx) => {
+      handler: async (ctx) => {
         const { session, user } = (ctx as AuthedCtx).auth;
         const expiresAt = new Date(
           Math.min(
@@ -180,6 +181,17 @@ export function authRoutes(s: Services): Route[] {
           reauthUntil: s.sessions.hasRecentAuth(session)
             ? (session.reauthUntil?.toISOString() ?? null)
             : null,
+          // Only for an admin, with no recent authentication, for the
+          // banner on every page (#770).
+          ...(user.isAdmin && session.stage === "active"
+            ? {
+                autoUpdate: await autoUpdateAlert({
+                  db: s.db,
+                  now,
+                  statusFile: s.config.autoUpdateStatusFile,
+                }),
+              }
+            : {}),
         } satisfies SessionResponse);
       },
     },

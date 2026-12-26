@@ -79,6 +79,8 @@ export type Stage = SessionStage;
 export type { AuthResult, User };
 /** `GET /api/session`. */
 export type SessionResponse = ProtocolSession;
+/** The auto-update alert of an admin's session (#770). */
+export type AutoUpdateAlert = ProtocolSession["autoUpdate"];
 /** Who is logged in, and how far login got. */
 export type Session = Pick<ProtocolSession, "user" | "stage">;
 

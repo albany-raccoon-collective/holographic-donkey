@@ -154,7 +154,7 @@ Usernames match `^[a-z0-9][a-z0-9_-]{1,31}$`, compared in lowercase.
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
 | `GET /api/auth/csrf` | | `{ csrfToken }` | Sets `__Host-hd_csrf`. Call it before any request made with no session. |
-| `GET /api/session` | | `{ user, stage, csrfToken, expiresAt, reauthUntil }` | Any stage. 401 with no session. `reauthUntil` is when the recent authentication ends, or null. |
+| `GET /api/session` | | `{ user, stage, csrfToken, expiresAt, reauthUntil, autoUpdate? }` | Any stage. 401 with no session. `reauthUntil` is when the recent authentication ends, or null. `autoUpdate` is only for an admin in stage `active`, and needs no recent authentication (#770). See "Auto-update alert" below. |
 | `POST /api/auth/login` | `{ username, password }` | `{ user, stage, csrfToken }` | Sets a new session cookie. `stage` is `second-factor`, or `enroll` if the account has no second factor. 401 `invalid-credentials` for a wrong password and for an unknown user alike. 429 after repeated failures. |
 | `POST /api/auth/second-factor/totp` | `{ code }` | `{ user, stage: "active", csrfToken }` | Stage `second-factor`. Makes a new session ID. |
 | `POST /api/auth/second-factor/recovery` | `{ code }` | `{ user, stage: "active", csrfToken, recoveryCodesLeft }` | Stage `second-factor`. Each code works one time. |
@@ -162,6 +162,13 @@ Usernames match `^[a-z0-9][a-z0-9_-]{1,31}$`, compared in lowercase.
 | `POST /api/auth/passkey` | `{ response }` | `{ user, stage: "active", csrfToken }` | `response` is the result of `startAuthentication()`. The authenticator must have verified the user with a PIN or biometric. Makes a new session ID. 401 `invalid-credentials` on failure. |
 | `POST /api/auth/reauth` | `{ password }`, `{ totpCode }`, or `{ passkey: response }` | `{ reauthUntil }` | Stage `active`. Marks the session as recently authenticated for 10 minutes. For a passkey, get options from `POST /api/auth/passkey/options` first. 401 `invalid-credentials`. |
 | `POST /api/auth/logout` | `{}` | 204 | Revokes the session and clears the cookie. |
+
+**Auto-update alert** (#770). `autoUpdate` in `GET /api/session` is `{ on: boolean, failed: boolean, stale: boolean, failedHostIds: string[] }` (`AutoUpdateAlertSchema` in `packages/protocol`). The web UI shows a banner on every page from it.
+- `on` and `failed` come from the status of `GET /api/admin/auto-update`: `failed` is true when that status has a `failed` object.
+- `stale` is true when `on` is true and `lastCheck` is null or more than 30 minutes old (`AUTO_UPDATE_STALE_MS`).
+- `failedHostIds` lists, by host ID, the hosts whose last report from `PUT /hosts/auto-update` has a `failed` object. A stored report that does not parse does not count.
+- If the server cannot read the status file, `on`, `failed`, and `stale` are false.
+- It holds no reason, time, or result text: these stay on the Admin page.
 
 The login, second-factor, passkey, and reauth routes count failures for each account and for each IP address. Each failure after the fifth doubles the wait, up to 15 minutes. The wait is a 429 response; the account is never locked for good. A success clears the account's count.
 

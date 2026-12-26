@@ -1543,6 +1543,7 @@ test("the template rebuilds when husk/, the agent runner, the protocol, or bun.l
       `
 . ${lib}
 in_host() {
+  if [[ $* == *" --built-commit" ]]; then return 0; fi
   if [[ $1 == git ]]; then
     local a seen=0
     for a in "$@"; do
@@ -1573,6 +1574,194 @@ rebuild_template ${OLD} ${NEW}
   expect(rebuilt("bun.lock")).toBe(true);
   rmSync(join(dir, "calls"), { force: true });
   expect(rebuilt("apps/server/src/index.ts")).toBe(false);
+});
+
+// The real rebuild_template (#769), with an in_host stub. BUILT is the
+// commit that husk-base was built from, or nothing. CHANGED_FROM lists the
+// commits from which a path of auto_rebuild_paths changed to the target.
+// BUILD_OUT is the output of the build, and BUILD_FAIL makes it fail.
+const realRebuild = `
+. ${lib}
+in_host() {
+  if [[ $* == *" --built-commit" ]]; then call "built"; printf '%s\\n' "\${BUILT:-}"; return 0; fi
+  if [[ $1 == git && $4 == cat-file ]]; then [[ -z \${UNKNOWN_BUILT:-} ]]; return; fi
+  if [[ $1 == git && $4 == diff ]]; then [[ " \${CHANGED_FROM:-} " != *" $6 "* ]]; return; fi
+  call "host $*"
+  printf '%s\\n' "\${BUILD_OUT-Built husk-base in husks}"
+  [[ -z \${BUILD_FAIL:-} ]]
+}`;
+
+test("the template rebuilds from the commit that husk-base was built from, not only from the diff of the update", () => {
+  const BUILD =
+    "host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh";
+  const rebuild = (env: Record<string, string>) => {
+    rmSync(join(dir, "calls"), { force: true });
+    const r = sh(
+      `${realRebuild}
+rebuild_template ${OLD} ${NEW}; echo "code $?"`,
+      env,
+    );
+    return { out: r.out, calls: read("calls") };
+  };
+  // husk-base was built from OLDER, and a path changed after it. The update
+  // from OLD to NEW changes no such path, and the template still rebuilds.
+  const OLDER = "d".repeat(40);
+  let r = rebuild({ BUILT: OLDER, CHANGED_FROM: OLDER });
+  expect(r.calls).toBe(`built\n${BUILD}\n`);
+  expect(r.out).toContain(`changed since ${OLDER.slice(0, 12)}`);
+  // husk-base was built from NEW: no rebuild, although OLD..NEW changed.
+  r = rebuild({ BUILT: NEW, CHANGED_FROM: OLD });
+  expect(r.calls).toBe("built\n");
+  // husk-base was built from OLD: the same as the diff of the update.
+  expect(rebuild({ BUILT: OLD }).calls).toBe("built\n");
+  expect(rebuild({ BUILT: OLD, CHANGED_FROM: OLD }).calls).toBe(
+    `built\n${BUILD}\n`,
+  );
+  // No commit in husk-base, or one that the checkout does not have: the diff
+  // of the update decides.
+  expect(rebuild({ CHANGED_FROM: OLD }).calls).toBe(`built\n${BUILD}\n`);
+  expect(rebuild({ CHANGED_FROM: OLDER }).calls).toBe("built\n");
+  expect(
+    rebuild({ BUILT: OLDER, UNKNOWN_BUILT: "1", CHANGED_FROM: OLDER }).calls,
+  ).toBe("built\n");
+  // A failed build gives its last line as the reason.
+  const failed = sh(
+    `${realRebuild}
+if rebuild_template ${OLD} ${NEW}; then echo passed; else echo "reason: $rebuild_reason"; fi`,
+    {
+      CHANGED_FROM: OLD,
+      BUILD_FAIL: "1",
+      BUILD_OUT: "Launching\nThe project husks has 4.0 GiB of free disk\n\n",
+    },
+  );
+  expect(failed.out).toContain(
+    "reason: The project husks has 4.0 GiB of free disk\n",
+  );
+  expect(read("build-husk-base.log")).toContain("Launching");
+  const silent = sh(
+    `${realRebuild}
+if rebuild_template ${OLD} ${NEW}; then echo passed; else echo "reason: $rebuild_reason"; fi`,
+    { CHANGED_FROM: OLD, BUILD_FAIL: "1", BUILD_OUT: "" },
+  );
+  expect(silent.out).toContain(
+    "reason: build-husk-base.sh stopped with the status 1\n",
+  );
+});
+
+// A rebuild_template stub that fails while the file rebuild-fails exists, with
+// the reason "no disk".
+const failingRebuild = `rebuild_template() {
+  call "rebuild $1 $2"
+  if [[ -f $state_dir/rebuild-fails ]]; then rebuild_reason="no disk"; return 1; fi
+}`;
+const pending = (n: number) =>
+  `husk-base rebuild pending: no disk (try ${n} of 6)`;
+
+test("a failed rebuild after an update keeps auto-update on, waits, and tries again each hour until it passes", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  const r = sh(`${failingRebuild}\nauto_run`);
+  expect(r.code).toBe(0);
+  expect(read("calls")).toBe(`update ${NEW}\nrebuild ${OLD} ${NEW}\n`);
+  // No rollback, and auto-update stays on.
+  expect(read("calls")).not.toContain("off");
+  expect(read("auto-update.failed")).toBe("");
+  expect(value("UPDATING")).toBeUndefined();
+  expect(value("REBUILD_PENDING")).toBe(NEW);
+  expect(value("REBUILD_FROM")).toBe(OLD);
+  expect(value("REBUILD_TRIES")).toBe("1");
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(1)}. updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  // The status JSON and hd-setup status show it.
+  const status = JSON.parse(sh("auto_status_json").out);
+  expect(status.lastResult).toStartWith(pending(1));
+  expect(status.failed).toBeNull();
+  const shown = sh("exists() { false; }\nauto_status").out;
+  expect(shown).toContain(`${pending(1)}, for the commit ${NEW}`);
+  expect(shown).toContain("The next try is after");
+
+  // Within the hour, a run does not try again, and still shows it.
+  rmSync(join(dir, "calls"));
+  sh(`${failingRebuild}\nauto_run`, { DEPLOYED: NEW });
+  expect(read("calls")).toBe("");
+  expect(value("REBUILD_TRIES")).toBe("1");
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(1)}. no update: up to date at ${NEW.slice(0, 12)}`,
+  );
+
+  // One hour later, the run tries again before it looks for a new commit,
+  // from the commit before the update.
+  const hourAgo = `aset REBUILD_AT $(( $(date +%s) - 3600 ))`;
+  const again = sh(`${failingRebuild}\n${hourAgo}\nauto_run`, {
+    DEPLOYED: NEW,
+  });
+  expect(again.code).toBe(0);
+  expect(read("calls")).toBe(`rebuild ${OLD} ${NEW}\n`);
+  expect(value("REBUILD_TRIES")).toBe("2");
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(2)}. no update: the husk-base rebuild for ${NEW.slice(0, 12)} failed again`,
+  );
+  // That run does not read the head of the branch.
+  expect(read("ctl")).not.toContain("ls-remote");
+
+  // A try that passes clears it, and the run goes on.
+  rmSync(join(dir, "rebuild-fails"));
+  rmSync(join(dir, "calls"));
+  sh(`${failingRebuild}\n${hourAgo}\nauto_run`, { DEPLOYED: NEW });
+  expect(read("calls")).toBe(`rebuild ${OLD} ${NEW}\n`);
+  for (const key of [
+    "REBUILD_PENDING",
+    "REBUILD_FROM",
+    "REBUILD_TRIES",
+    "REBUILD_AT",
+    "REBUILD_REASON",
+  ]) {
+    expect(value(key)).toBeUndefined();
+  }
+  expect(value("LAST_RESULT")).toBe(
+    `no update: up to date at ${NEW.slice(0, 12)}`,
+  );
+  expect(read("auto-update.failed")).toBe("");
+});
+
+test("an update while a rebuild waits tries it from the first commit before the failed rebuild", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  sh(`${failingRebuild}\nauto_run`);
+  rmSync(join(dir, "calls"));
+  // Within the hour, a new commit NEWER updates, and its rebuild compares
+  // with OLD, not with NEW.
+  sh(`${failingRebuild}\nauto_run`, {
+    DEPLOYED: NEW,
+    HEAD: NEWER,
+    GATE_RUNS: gateRuns([gateRun({ head_sha: NEWER })]),
+  });
+  expect(read("calls")).toBe(`update ${NEWER}\nrebuild ${OLD} ${NEWER}\n`);
+  expect(value("REBUILD_PENDING")).toBe(NEWER);
+  expect(value("REBUILD_FROM")).toBe(OLD);
+  expect(value("REBUILD_TRIES")).toBe("2");
+});
+
+test("after 6 failed tries of a rebuild, the run turns auto-update off and writes the failure", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  sh(`${failingRebuild}\nauto_run`);
+  const hourAgo = `aset REBUILD_AT $(( $(date +%s) - 3600 ))`;
+  for (let n = 2; n <= 5; n++) {
+    sh(`${failingRebuild}\n${hourAgo}\nauto_run`, { DEPLOYED: NEW });
+    expect(value("REBUILD_TRIES")).toBe(String(n));
+    expect(read("calls")).not.toContain("off");
+  }
+  const r = sh(`${failingRebuild}\n${hourAgo}\nauto_run`, { DEPLOYED: NEW });
+  expect(r.code).toBe(1);
+  expect(read("calls")).toContain("off keep");
+  const failed = read("auto-update.failed");
+  expect(failed).toContain(
+    `The update to ${NEW.slice(0, 12)} worked, but the rebuild of husk-base failed 6 times. The last reason: no disk.`,
+  );
+  expect(value("LAST_RESULT")).toStartWith("failed: ");
+  expect(value("LAST_RESULT")).toEndWith("Auto-update is off.");
+  expect(value("REBUILD_PENDING")).toBeUndefined();
+  // The commit before the update stays, so a later update still rebuilds.
+  expect(value("REBUILD_FROM")).toBe(OLD);
 });
 
 test("install.sh makes a 0700 deploy/ 0755 with a root owner, and the files keep their modes (#531)", () => {
@@ -1943,6 +2132,28 @@ test("on a second machine, a failed install or health check rolls back hd-host, 
     expect(read("deploy/hd-setup")).toBe("");
     expect(released()).toEqual([]);
   }
+});
+
+test("on a second machine, a failed rebuild after an update keeps auto-update on and waits", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  const r = hostRun({}, failingRebuild);
+  expect(r.code).toBe(0);
+  expect(read("calls")).toBe(`update ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`);
+  expect(read("auto-update.failed")).toBe("");
+  expect(value("REBUILD_PENDING")).toBe(NEW);
+  expect(value("LAST_RESULT")).toBe(
+    `${pending(1)}. updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  // One hour later, the next check tries again before it reads the release.
+  rmSync(join(dir, "calls"));
+  rmSync(join(dir, "route"), { force: true });
+  hostRun(
+    { HOST_DEPLOYED: NEW },
+    `${failingRebuild}\naset REBUILD_AT $(( $(date +%s) - 3600 ))`,
+  );
+  expect(read("calls")).toBe(`rebuild ${OLD} ${NEW}\n`);
+  expect(read("route")).toBe("");
+  expect(value("REBUILD_TRIES")).toBe("2");
 });
 
 test("on a second machine, a check after an update that stopped in the middle turns auto-update off", () => {

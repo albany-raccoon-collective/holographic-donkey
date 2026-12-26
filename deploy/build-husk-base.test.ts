@@ -188,3 +188,127 @@ test("a run of the script runs main", () => {
     rmSync(bin, { recursive: true, force: true });
   }
 });
+
+// The state of the project, as GET /1.0/projects/{name}/state gives it.
+const GIB = 1024 ** 3;
+const projectState = (limit: number, usage: number) =>
+  JSON.stringify({
+    resources: {
+      disk: { limit, usage },
+      instances: { limit: 10, usage: 3 },
+    },
+  });
+const QUERY = "incus query /1.0/projects/husks/state";
+
+test("a project with too little free disk stops the build, with the free and the needed GiB (#769)", () => {
+  const r = run(
+    `    *"query /1.0/projects/husks/state") printf '%s' '${projectState(50 * GIB, 46 * GIB)}' ;;`,
+    'INCUS_PROJECT=husks; check_free_disk; echo "done $?"',
+  );
+  expect(r.code).toBe(1);
+  expect(r.calls).toEqual([QUERY]);
+  expect(r.out).toBe(
+    "The project husks has 4.0 GiB of free disk (limit 50.0 GiB, used 46.0 GiB), but the build needs 10 GiB. Delete husks that are not used, or raise limits.disk of the project, then build again.\n",
+  );
+});
+
+test("a project with enough free disk, or with no disk limit, passes the disk check", () => {
+  for (const [state, log] of [
+    [
+      projectState(50 * GIB, 40 * GIB),
+      "The project husks has 10.0 GiB of free disk. The build needs 10 GiB.\n",
+    ],
+    [projectState(-1, 400 * GIB), ""],
+    // The upper-case keys of an older Incus.
+    [
+      JSON.stringify({ resources: { disk: { Limit: 80 * GIB, Usage: 0 } } }),
+      "The project husks has 80.0 GiB of free disk. The build needs 10 GiB.\n",
+    ],
+  ] as const) {
+    const r = run(
+      `    *"query /1.0/projects/husks/state") printf '%s' '${state}' ;;`,
+      'INCUS_PROJECT=husks; check_free_disk; echo "done $?"',
+    );
+    expect(r.out).toBe(`${log}done 0\n`);
+  }
+});
+
+test("a project state that cannot be read, or is not in the expected form, stops the build", () => {
+  for (const answer of [
+    "return 1",
+    "printf '%s' 'not json'",
+    `printf '%s' '${JSON.stringify({ resources: {} })}'`,
+    `printf '%s' '${JSON.stringify({ resources: { disk: { limit: "x", usage: 1 } } })}'`,
+  ]) {
+    const r = run(
+      `    *"query /1.0/projects/husks/state") ${answer} ;;`,
+      'INCUS_PROJECT=husks; check_free_disk; echo "done $?"',
+    );
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("the build stops.");
+    expect(r.out).not.toContain("done");
+  }
+});
+
+test("the build needs the root disk size of husk/build-base.sh", async () => {
+  const base = await Bun.file(
+    join(import.meta.dir, "../husk/build-base.sh"),
+  ).text();
+  const text = await Bun.file(script).text();
+  const size = text.match(/^BUILD_DISK_GIB=(\d+)$/m)?.[1];
+  expect(size).toBeDefined();
+  expect(base).toContain(`root,size=${size}GiB`);
+});
+
+test("main checks the disk after the delete of an old next VM and before build-base.sh, and records the commit before the stop", async () => {
+  const text = await Bun.file(script).text();
+  const body = text.slice(text.indexOf("main() {"));
+  const at = (s: string) => {
+    const i = body.indexOf(s);
+    expect(i).toBeGreaterThan(-1);
+    return i;
+  };
+  expect(at('delete --force -- "$next"')).toBeLessThan(at("check_free_disk"));
+  expect(at("check_free_disk")).toBeLessThan(at("app/husk/build-base.sh"));
+  expect(at('record_commit "$next"')).toBeLessThan(at('stop_next "$next"'));
+  // --built-commit returns before any change.
+  expect(at("--built-commit")).toBeLessThan(at("delete --force"));
+});
+
+test("the template records the installed commit, and --built-commit reads only a commit ID back", () => {
+  const SHA = "e".repeat(40);
+  const dir = mkdtempSync(join(tmpdir(), "hd-build-husk-base-"));
+  try {
+    const file = join(dir, "installed-commit");
+    const body = (commit: string) => {
+      writeFileSync(file, commit);
+      return `INSTALLED_COMMIT_FILE='${file}'; record_commit husk-base-next`;
+    };
+    let r = run("", body(`${SHA}\n`));
+    expect(r.calls).toEqual([
+      `incus --project husks config set -- husk-base-next user.hd.base-commit=${SHA}`,
+    ]);
+    expect(r.out).toBe(`Built from ${SHA}\n`);
+    r = run("", body("not a commit\n"));
+    expect(r.calls).toEqual([]);
+    expect(r.out).toBe(
+      "Cannot read the installed commit, so husk-base-next records no commit.\n",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  for (const [value, out] of [
+    [SHA, `${SHA}\n`],
+    ["", ""],
+    ["$(reboot)", ""],
+  ]) {
+    const r = run(
+      `    *"config get"*) printf '%s\\n' '${value}' ;;`,
+      'built_commit husk-base; echo "done $?"',
+    );
+    expect(r.calls).toEqual([
+      "incus --project husks config get -- husk-base user.hd.base-commit",
+    ]);
+    expect(r.out).toBe(`${out}done 0\n`);
+  }
+});

@@ -23,6 +23,7 @@ export const PICKER_LIMIT = 20;
  */
 export function SearchPicker<T>({
   label,
+  placeholder,
   items,
   chosen,
   onChange,
@@ -35,6 +36,8 @@ export function SearchPicker<T>({
 }: {
   /** The accessible name of the search field. */
   label: string;
+  /** The hint in the empty search field. */
+  placeholder?: string;
   /** All the choices, in the order of the options. */
   items: T[];
   /** The IDs of the chosen items, in the order of the chosen list. */
@@ -139,7 +142,7 @@ export function SearchPicker<T>({
         aria-controls={listId}
         aria-activedescendant={shown ? optionId(at) : undefined}
         autoComplete="off"
-        placeholder="Search by title, repo, or ID"
+        placeholder={placeholder}
         value={query}
         onChange={(event) => {
           setQuery(event.target.value);

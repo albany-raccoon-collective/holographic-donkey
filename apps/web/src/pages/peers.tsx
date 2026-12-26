@@ -235,6 +235,7 @@ function PeerFields({
         {choices.length === 0 && <p className="muted">You have no threads.</p>}
         <SearchPicker
           label="Search threads to link"
+          placeholder="Search by title, repo, or ID"
           items={newestFirst(choices)}
           chosen={form.threadIds}
           onChange={(threadIds) => setForm({ ...form, threadIds })}

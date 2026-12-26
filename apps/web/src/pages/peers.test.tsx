@@ -266,12 +266,15 @@ describe("Peers page (#709)", () => {
         new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
       ),
     );
-    await step(() =>
-      threadSearch(form).dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
-      ),
-    );
-    // Enter added the thread and did not submit the form.
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    await step(() => threadSearch(form).dispatchEvent(enter));
+    // Enter added the thread, and the field took the default, so a browser
+    // does not submit the form.
+    expect(enter.defaultPrevented).toBe(true);
     expect(changesSent()).toBe(0);
     expect(linked(form)).toEqual(["Orchestrator alice-kim/notes"]);
     expect(threadSearch(form).value).toBe("");
@@ -287,6 +290,18 @@ describe("Peers page (#709)", () => {
         .sent("POST /api/peers")
         .map((c) => (c.body as { threadIds: string[] }).threadIds),
     ).toEqual([["thread-1"]]);
+  });
+
+  test("the thread search matches a thread ID (#884)", async () => {
+    const form = newPanel(await openPage());
+    await step(() => {
+      threadSearch(form).focus();
+      typeInto(threadSearch(form), "THREAD-2");
+    });
+    expect(threadOptions(form)).toEqual(["Smoke test alice-kim/notes"]);
+    await step(() => typeInto(threadSearch(form), "thread-3"));
+    // thread-3 is deleted, so it is not a choice.
+    expect(threadOptions(form)).toEqual([]);
   });
 
   test("a cancelled reauth sends nothing", async () => {

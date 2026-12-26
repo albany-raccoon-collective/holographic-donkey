@@ -17,6 +17,7 @@ import { type FormEvent, type ReactNode, useState } from "react";
 import { ApiError, api, errorText, type Thread } from "../api.ts";
 import { forgetPeerNames } from "../peerNames.ts";
 import { Link } from "../router.tsx";
+import { SearchPicker } from "../SearchPicker.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 
 /** The lifetimes that the server takes for a peer token. */
@@ -149,6 +150,10 @@ type PeerForm = {
   threadIds: string[];
 };
 
+/** The threads, the newest first (#884). */
+const newestFirst = (threads: Thread[]) =>
+  [...threads].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
 /** The fields of a peer form, for create and for edit. */
 function PeerFields({
   form,
@@ -165,9 +170,6 @@ function PeerFields({
 }) {
   const toggle = (list: string[], id: string, on: boolean) =>
     on ? [...list, id] : list.filter((item) => item !== id);
-  // Only the choices: the Edit form drops a linked thread that is not a
-  // choice now, and says so (#709).
-  const threadIds = choices.map((thread) => thread.id);
   // Keep a sender that is not a choice now, so that a save does not drop it.
   const senderIds = [
     ...people.map((user) => user.id),
@@ -230,24 +232,25 @@ function PeerFields({
           A linked thread can send to the peer first in each mode except Off,
           and the peer can send to it. You must be a member of the thread.
         </p>
-        {threadIds.length === 0 && (
-          <p className="muted">You have no threads.</p>
-        )}
-        {threadIds.map((id) => (
-          <label key={id} className="check">
-            <input
-              type="checkbox"
-              checked={form.threadIds.includes(id)}
-              onChange={(event) =>
-                setForm({
-                  ...form,
-                  threadIds: toggle(form.threadIds, id, event.target.checked),
-                })
-              }
-            />
-            {choices.find((t) => t.id === id)?.title}
-          </label>
-        ))}
+        {choices.length === 0 && <p className="muted">You have no threads.</p>}
+        <SearchPicker
+          label="Search threads to link"
+          items={newestFirst(choices)}
+          chosen={form.threadIds}
+          onChange={(threadIds) => setForm({ ...form, threadIds })}
+          idOf={(thread) => thread.id}
+          nameOf={(thread) => thread.title}
+          searchText={(thread) => [thread.title, thread.repo, thread.id]}
+          describe={(thread) => (
+            <>
+              {thread.title} <span className="muted small">{thread.repo}</span>
+            </>
+          )}
+          noneChosen="No linked threads."
+          unknownLabel={() => (
+            <span className="muted">A thread you cannot see</span>
+          )}
+        />
       </fieldset>
       <fieldset className="radios">
         <legend>Allowed senders</legend>

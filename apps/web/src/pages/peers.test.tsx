@@ -34,16 +34,23 @@ const bob: User = {
 };
 const value = "hd_peer_test-token-not-real";
 
-const thread = (id: string, title: string, members = [alice]): Thread =>
+const thread = (
+  id: string,
+  title: string,
+  members = [alice],
+  createdAt = "2026-12-01T10:00:00Z",
+): Thread =>
   ({
     id,
     title,
+    repo: "alice-kim/notes",
     members,
     deletedAt: null,
+    createdAt,
   }) as Thread;
 const threads = [
-  thread("thread-1", "Orchestrator", [alice, bob]),
-  thread("thread-2", "Smoke test"),
+  thread("thread-1", "Orchestrator", [alice, bob], "2026-12-02T10:00:00Z"),
+  thread("thread-2", "Smoke test", [alice], "2026-12-03T10:00:00Z"),
   { ...thread("thread-3", "Deleted one"), deletedAt: "2026-12-20T10:00:00Z" },
 ];
 
@@ -135,6 +142,33 @@ const field = <T extends Element>(scope: Element, label: string) => {
   if (!control) throw new Error(`no field ${label}`);
   return control as T;
 };
+/** The thread search field of a peer form (#884). */
+const threadSearch = (scope: Element) => {
+  const found = scope.querySelector<HTMLInputElement>(
+    'input[role="combobox"][aria-label="Search threads to link"]',
+  );
+  if (!found) throw new Error("no thread search");
+  return found;
+};
+/** The texts of the thread options that show now. */
+const threadOptions = (scope: Element) =>
+  [...scope.querySelectorAll('[role="option"]')].map((o) => o.textContent);
+/** The texts of the chosen threads, without their Remove buttons. */
+const linked = (scope: Element) =>
+  [...scope.querySelectorAll(".picker-chosen li")].map(
+    (li) => li.querySelector(".grow")?.textContent,
+  );
+/** Types `text` in the thread search and clicks the first option. */
+async function link(scope: Element, text: string) {
+  await step(() => {
+    threadSearch(scope).focus();
+    typeInto(threadSearch(scope), text);
+  });
+  const option = scope.querySelector<HTMLElement>('[role="option"]');
+  if (!option) throw new Error(`no option for ${text}`);
+  await step(() => option.click());
+}
+
 /** The checkbox or radio whose label holds `text`. */
 const check = (scope: Element, text: string) => {
   const found = [...scope.querySelectorAll("label.check")].find((l) =>
@@ -161,9 +195,13 @@ describe("Peers page (#709)", () => {
     expect(check(form, "Off").checked).toBe(true);
     expect(check(form, "Reply only").checked).toBe(false);
     expect(form.textContent).not.toContain(OPEN_WARNING);
-    // A deleted thread is not a choice for a link.
-    expect(form.textContent).toContain("Orchestrator");
-    expect(form.textContent).not.toContain("Deleted one");
+    // A deleted thread is not a choice for a link. The newest is first.
+    expect(form.textContent).toContain("No linked threads.");
+    await step(() => threadSearch(form).focus());
+    expect(threadOptions(form)).toEqual([
+      "Smoke test alice-kim/notes",
+      "Orchestrator alice-kim/notes",
+    ]);
     // The owner is an allowed sender by default, and Bob is a choice.
     expect(check(form, "Alice (you)").checked).toBe(true);
     expect(check(form, "Bob (bob)").checked).toBe(false);
@@ -176,9 +214,9 @@ describe("Peers page (#709)", () => {
       typeInto(field(form, "Name"), "chocolate-deploy");
       typeInto(field(form, "Description"), "  The deploy agent.  ");
       check(form, "Reply only").click();
-      check(form, "Orchestrator").click();
       choose(field(form, "Token expires after"), "7");
     });
+    await link(form, "orch");
     net.answer("POST /api/peers", { status: 201, body: { peer: deploy } });
     net.answer("POST /api/peers/peer-1/token", tokenAnswer);
     net.answer("GET /api/peers", listOf({ ...deploy, token: null }));
@@ -211,6 +249,44 @@ describe("Peers page (#709)", () => {
     await step(() => button(newPanel(page), "Done").click());
     expect(tokenShown(page)).toBeUndefined();
     expect(page.textContent).not.toContain(value);
+  });
+
+  test("Enter in the thread search links the active thread, and Create sends it (#884)", async () => {
+    await reauthenticated();
+    const page = await openPage();
+    const form = newPanel(page);
+    await step(() => typeInto(field(form, "Name"), "notes-helper"));
+    await step(() => {
+      threadSearch(form).focus();
+      typeInto(threadSearch(form), "notes");
+    });
+    // Both threads match the repo; the newest is first, so Down picks the older.
+    await step(() =>
+      threadSearch(form).dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+      ),
+    );
+    await step(() =>
+      threadSearch(form).dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      ),
+    );
+    // Enter added the thread and did not submit the form.
+    expect(changesSent()).toBe(0);
+    expect(linked(form)).toEqual(["Orchestrator alice-kim/notes"]);
+    expect(threadSearch(form).value).toBe("");
+    expect(threadOptions(form)).toEqual(["Smoke test alice-kim/notes"]);
+    net.answer("POST /api/peers", { status: 201, body: { peer: deploy } });
+    net.answer("POST /api/peers/peer-1/token", tokenAnswer);
+    net.answer("GET /api/peers", listOf(deploy));
+    net.answer("GET /api/peers", listOf(deploy));
+    await step(() => button(form, "Create peer").click());
+    await settle();
+    expect(
+      net
+        .sent("POST /api/peers")
+        .map((c) => (c.body as { threadIds: string[] }).threadIds),
+    ).toEqual([["thread-1"]]);
   });
 
   test("a cancelled reauth sends nothing", async () => {
@@ -348,7 +424,7 @@ describe("Peers page (#709)", () => {
     expect(peer.querySelector("form")?.textContent).not.toContain(
       "Deleted one",
     );
-    expect(check(peer, "Orchestrator").checked).toBe(true);
+    expect(linked(peer)).toEqual(["Orchestrator alice-kim/notes"]);
     await step(() =>
       typeInto(field(peer, "Description"), "The deploy agent on chocolate."),
     );
@@ -388,6 +464,8 @@ describe("Peers page (#709)", () => {
     await step(() => button(card(page, "chocolate-deploy"), "Edit").click());
     const peer = card(page, "chocolate-deploy");
     expect(peer.textContent).not.toContain("no longer available");
+    expect(peer.textContent).toContain("You have no threads.");
+    expect(linked(peer)).toEqual(["A thread you cannot see"]);
     await step(() => typeInto(field(peer, "Description"), "The deploy agent."));
     await step(() => check(peer, "Open").click());
     net.answer("PATCH /api/peers/peer-1", {
@@ -414,11 +492,12 @@ describe("Peers page (#709)", () => {
     );
     await step(() => button(card(page, "chocolate-deploy"), "Edit").click());
     const peer = card(page, "chocolate-deploy");
-    await step(() => {
-      check(peer, "Orchestrator").click();
-      check(peer, "Smoke test").click();
-      check(peer, "Bob (bob)").click();
-    });
+    await step(() => button(peer, "Remove").click());
+    expect(linked(peer)).toEqual([]);
+    expect(peer.textContent).toContain("No linked threads.");
+    await link(peer, "smoke");
+    expect(linked(peer)).toEqual(["Smoke test alice-kim/notes"]);
+    await step(() => check(peer, "Bob (bob)").click());
     const next = {
       ...deploy,
       threadIds: ["thread-2"],

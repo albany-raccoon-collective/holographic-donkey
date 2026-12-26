@@ -159,6 +159,44 @@ test("#667: HUSK_ARCHIVED_DELETE_AFTER_SECONDS sets the delete time of an archiv
   ).rejects.toThrow(ConfigError);
 });
 
+test("#778: HUSK_STOPPED_DELETE_AFTER_SECONDS sets the delete time of a stopped husk with a current backup, default 24 hours, not more than HUSK_DELETE_AFTER_SECONDS", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+  };
+  expect((await loadConfig(base)).lifecycle.stoppedDeleteAfterMs).toBe(
+    86_400_000,
+  );
+  expect(
+    (await loadConfig({ ...base, HUSK_STOPPED_DELETE_AFTER_SECONDS: "7200" }))
+      .lifecycle.stoppedDeleteAfterMs,
+  ).toBe(7_200_000);
+  // The default follows a shorter HUSK_DELETE_AFTER_SECONDS.
+  expect(
+    (await loadConfig({ ...base, HUSK_DELETE_AFTER_SECONDS: "3600" })).lifecycle
+      .stoppedDeleteAfterMs,
+  ).toBe(3_600_000);
+  expect(
+    (
+      await loadConfig({
+        ...base,
+        HUSK_DELETE_AFTER_SECONDS: "600",
+        HUSK_STOPPED_DELETE_AFTER_SECONDS: "600",
+      })
+    ).lifecycle.stoppedDeleteAfterMs,
+  ).toBe(600_000);
+  await expect(
+    loadConfig({
+      ...base,
+      HUSK_DELETE_AFTER_SECONDS: "600",
+      HUSK_STOPPED_DELETE_AFTER_SECONDS: "601",
+    }),
+  ).rejects.toThrow("HUSK_STOPPED_DELETE_AFTER_SECONDS");
+  await expect(
+    loadConfig({ ...base, HUSK_STOPPED_DELETE_AFTER_SECONDS: "0" }),
+  ).rejects.toThrow(ConfigError);
+});
+
 test("#786: MAX_TURNS_PER_HUSK sets the running turns of one husk, from 1 to 16; with no value, the husk size gives it", async () => {
   const base = {
     WEB_ORIGIN: "https://hd.example.lan",

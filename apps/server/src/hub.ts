@@ -111,6 +111,11 @@ interface Connection {
   queue: Promise<void>;
 }
 
+/** The rule of `HostHub.isVmHost`, for one connection. */
+function runsVms(connection: Connection): boolean {
+  return connection.registered && connection.instanceKind === "vm";
+}
+
 /** The options of `HostHub.place`. */
 export interface PlaceOptions {
   /** This host gets the husk if it has room, such as the host with a backup. */
@@ -233,7 +238,7 @@ export class HostHub {
     for (const connection of this.connections.values()) {
       const capacity =
         this.reserved.get(connection.hostId) ?? connection.capacity;
-      if (vmOnly && connection.instanceKind !== "vm") continue;
+      if (vmOnly && !runsVms(connection)) continue;
       if (connection.registered && capacity) {
         candidates.push({ hostId: connection.hostId, capacity });
       }
@@ -322,12 +327,14 @@ export class HostHub {
   }
 
   /**
-   * The instance kind of a connected and registered host (#56 D7), or
-   * undefined if it is not connected.
+   * True for a connected and registered host of kind `vm` (#56 D7): the
+   * only hosts that take a project with nested Incus, for its husks (#809)
+   * and its template builds (#822). `place` with `vmOnly` uses the same
+   * rule.
    */
-  instanceKindOf(hostId: string): InstanceKind | undefined {
+  isVmHost(hostId: string): boolean {
     const connection = this.connections.get(hostId);
-    return connection?.registered ? connection.instanceKind : undefined;
+    return connection !== undefined && runsVms(connection);
   }
 
   /** The hosts that are connected and registered. */

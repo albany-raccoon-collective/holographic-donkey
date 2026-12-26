@@ -2945,11 +2945,12 @@ export class Turns {
       const hub = this.deps.hub;
       const placeable = hub
         .connectedHostIds()
-        .filter((id) => !vmOnly || hub.instanceKindOf(id) === "vm");
+        .filter((id) => !vmOnly || hub.isVmHost(id));
       if (
         vmOnly &&
         ((retryHost !== undefined &&
-          hub.instanceKindOf(retryHost) === "container") ||
+          hub.isConnected(retryHost) &&
+          !hub.isVmHost(retryHost)) ||
           (placeable.length === 0 && hub.connectedHostIds().length > 0))
       ) {
         this.deps.log.info("no VM host for a nested Incus project", {

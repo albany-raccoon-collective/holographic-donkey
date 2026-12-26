@@ -128,6 +128,8 @@ type FakeHusk = {
   /** Milliseconds, as `Date.now()`. */
   lastUsedAt: number;
   restored: boolean | null;
+  /** The kind of the husk's host (#56 D8). The default is `vm`. */
+  kind?: "vm" | "container";
 };
 type FakeThread = {
   id: string;
@@ -1062,7 +1064,14 @@ export function createFakeApi({
     "thread-6",
     "Bob's long refactor",
     2 * MIN,
-    { state: "running", lastUsedAt: Date.now() - 2 * MIN, restored: null },
+    // Its husk is on a container host, so the thread page shows the note
+    // of #56 D8 (#759).
+    {
+      state: "running",
+      lastUsedAt: Date.now() - 2 * MIN,
+      restored: null,
+      kind: "container",
+    },
     {
       memberIds: ["user-alice", "user-bob"],
       activeTurnId: "turn-6",
@@ -1424,8 +1433,8 @@ export function createFakeApi({
             ? iso(husk.lastUsedAt + DELETE_AFTER_MS)
             : null,
         restored: husk.restored,
-        // The fake has VM hosts only, as the server until #758.
-        kind: "vm",
+        // The kind of the host of the husk (#56 D8, #759).
+        kind: husk.kind ?? "vm",
       },
       activeTurnId: t.activeTurnId,
       turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),
@@ -1749,6 +1758,7 @@ export function createFakeApi({
       state: "running",
       lastUsedAt: Date.now(),
       restored: owner.husk?.restored ?? null,
+      kind: owner.husk?.kind,
     };
     broadcast(thread, { type: "turn", turn: next });
     touch(thread);
@@ -3997,6 +4007,7 @@ export function createFakeApi({
         state: "running",
         lastUsedAt: Date.now(),
         restored: thread.husk?.restored ?? null,
+        kind: thread.husk?.kind,
       };
       touch(thread);
     },

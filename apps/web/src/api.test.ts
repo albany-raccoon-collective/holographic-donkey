@@ -77,15 +77,22 @@ const putCredential = (api: Api, value: string) =>
     value,
   });
 
-test("each husk view of the fake API parses with the strict schema (#814)", async () => {
+test("each husk view of the fake API parses with the strict schema, and the fake has both kinds (#814, #759)", async () => {
   const { api } = setup();
   await logIn(api);
-  const { threads } = await api.get<{ threads: { husk: unknown }[] }>(
-    "/api/threads",
+  const { threads } = await api.get<{
+    threads: { title: string; husk: unknown }[];
+  }>("/api/threads");
+  const kinds = new Map(
+    threads
+      .filter((t) => t.husk !== null)
+      .map((t) => [t.title, HuskViewSchema.parse(t.husk).kind]),
   );
-  const husks = threads.map((t) => t.husk).filter((h) => h !== null);
-  expect(husks.length).toBeGreaterThan(0);
-  for (const husk of husks) expect(HuskViewSchema.parse(husk).kind).toBe("vm");
+  expect(kinds.size).toBeGreaterThan(1);
+  // One husk is on a container host, for the note of #56 D8. The others are
+  // on VM hosts.
+  for (const [title, kind] of kinds)
+    expect(kind).toBe(title === "Bob's long refactor" ? "container" : "vm");
 });
 
 describe("Api", () => {

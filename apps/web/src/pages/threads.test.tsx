@@ -2852,3 +2852,86 @@ describe("Pin control (#784)", () => {
     expect(button(page, "Pin")).toBeTruthy();
   });
 });
+
+describe("husk kind (#56 D8, #759)", () => {
+  const husk = (change: Partial<NonNullable<Thread["husk"]>>) => ({
+    ...(thread().husk as NonNullable<Thread["husk"]>),
+    ...change,
+  });
+  const note =
+    "This husk shares the host's kernel with other husks. Untrusted code in any husk on this host can reach this one.";
+  const kindText = (page: Element) =>
+    page.querySelector(".thread-head .husk-kind")?.textContent ?? null;
+  const notes = (page: Element) =>
+    [...page.querySelectorAll('[role="note"]')].map((n) => n.textContent);
+
+  test("a husk on a VM host shows VM and no note", async () => {
+    const { page } = await openThread(thread({ husk: husk({ kind: "vm" }) }));
+    expect(kindText(page)).toBe("VM");
+    expect(page.textContent).not.toContain("shares the host's kernel");
+  });
+
+  test("a husk on a container host shows Container and the note", async () => {
+    const { page } = await openThread(
+      thread({ husk: husk({ kind: "container" }) }),
+    );
+    expect(kindText(page)).toBe("Container");
+    expect(notes(page)).toContain(note);
+  });
+
+  test("a reader who cannot write also sees the kind and the note", async () => {
+    const { page } = await openThread(
+      thread({
+        husk: husk({ kind: "container" }),
+        member: false,
+        visibility: "public-read",
+      }),
+    );
+    expect(kindText(page)).toBe("Container");
+    expect(notes(page)).toContain(note);
+  });
+
+  test("a change of kind in the stream updates the header and the note", async () => {
+    const { page, socket } = await openThread(
+      thread({ husk: husk({ kind: "vm" }) }),
+    );
+    expect(page.textContent).not.toContain("shares the host's kernel");
+    await step(() =>
+      socket.send({
+        type: "thread",
+        thread: thread({ husk: husk({ kind: "container" }) }),
+      }),
+    );
+    expect(kindText(page)).toBe("Container");
+    expect(notes(page)).toContain(note);
+  });
+
+  test("no husk, a deleted husk, or a deleted thread shows no kind and no note", async () => {
+    const pages = [
+      await openThread(thread({ husk: null })),
+      await openThread(
+        thread({ husk: husk({ state: "deleted", kind: "container" }) }),
+      ),
+      await openThread(
+        thread({
+          husk: husk({ kind: "container" }),
+          deletedAt: "2026-12-11T00:00:00Z",
+        }),
+      ),
+    ];
+    for (const { page } of pages) {
+      expect(kindText(page)).toBeNull();
+      expect(page.textContent).not.toContain("shares the host's kernel");
+    }
+  });
+
+  test("a kind that a newer server adds shows a fallback text and no note (#38)", async () => {
+    const { page } = await openThread(
+      thread({ husk: husk({ kind: `${IMG} microvm` }) }),
+    );
+    expect(kindText(page)).toBe("Husk kind unknown");
+    expect(page.textContent).not.toContain("microvm");
+    expect(page.textContent).not.toContain("shares the host's kernel");
+    expectNoInjectedMarkup(page);
+  });
+});

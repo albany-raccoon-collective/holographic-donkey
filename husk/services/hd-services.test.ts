@@ -287,3 +287,87 @@ test("ensure of one service gives a port to the service that its env refers to, 
     `export FRONTEND_URL='https://${threadId}-p${sitePort}.local/api'`,
   );
 });
+
+// systemctl --no-block returns before systemd runs the job (#684). These
+// stubs give the unit's properties one poll after the other, and keep the
+// last one. The first entry is what the unit was before the command.
+function steps(...props: Record<string, string>[]) {
+  let at = 0;
+  const show = (names: string[]) => {
+    const value = props[Math.min(at, props.length - 1)] ?? {};
+    at++;
+    return new Map(names.map((name) => [name, value]));
+  };
+  return { show, done: () => at >= props.length };
+}
+const fast = { names: ["web"], keepStopped: false, waitMs: 5_000 };
+
+test("restart waits while the unit stops, so its report does not say stopped", async () => {
+  const unit = steps(
+    active(10, "inv-1"),
+    { ...active(10, "inv-1"), ActiveState: "deactivating", Job: "7" },
+    { ActiveState: "inactive", InvocationID: "inv-1", Job: "7" },
+    active(0, "inv-2"),
+  );
+  const web = spec({ port: server.port });
+  expect(
+    await apply(
+      { ...fast, restart: true },
+      config(web),
+      { portalUrl: null, threadId: null },
+      unit.show,
+    ),
+  ).toBeNull();
+  expect(unit.done()).toBe(true);
+  const report = await new Monitor(() => config(web), unit.show).report();
+  expect(report.services[0]?.state).toBe("ready");
+});
+
+test("restart waits for a new InvocationID, so its report is not of the old process", async () => {
+  const unit = steps(
+    active(10, "inv-1"),
+    active(10, "inv-1"),
+    active(10, "inv-1"),
+    active(0, "inv-2"),
+  );
+  expect(
+    await apply(
+      { ...fast, restart: true },
+      config(spec()),
+      { portalUrl: null, threadId: null },
+      unit.show,
+    ),
+  ).toBeNull();
+  expect(unit.done()).toBe(true);
+});
+
+test("ensure of a stopped service waits until its start job ran", async () => {
+  const unit = steps(
+    { ActiveState: "inactive", InvocationID: "", Job: "5" },
+    { ActiveState: "inactive", InvocationID: "", Job: "5" },
+    active(0, "inv-1"),
+  );
+  expect(
+    await apply(
+      { ...fast, restart: false },
+      config(spec()),
+      { portalUrl: null, threadId: null },
+      unit.show,
+    ),
+  ).toBeNull();
+  expect(unit.done()).toBe(true);
+});
+
+test("restart gives an error, not a hang, when the unit gets no new InvocationID", async () => {
+  const unit = steps(active(10, "inv-1"));
+  const started = Date.now();
+  expect(
+    await apply(
+      { ...fast, restart: true, waitMs: 300 },
+      config(spec()),
+      { portalUrl: null, threadId: null },
+      unit.show,
+    ),
+  ).toBe("systemd did not restart web within 0.3 s");
+  expect(Date.now() - started).toBeLessThan(2_000);
+});

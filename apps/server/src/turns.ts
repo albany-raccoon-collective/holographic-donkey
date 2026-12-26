@@ -1946,14 +1946,19 @@ export class Turns {
     // request that names no turn is served only when all running turns of
     // the husk have one GitHub user, so a turn never gets the token of
     // another user.
-    const users = await this.deps.db.query<{ github_user: string }>(
-      `SELECT DISTINCT coalesce(tt.github_user_id, th.creator_user_id) AS github_user
+    const turnUsers = await this.deps.db.query<{
+      github_user: string;
+      thread_id: string;
+    }>(
+      `SELECT DISTINCT coalesce(tt.github_user_id, th.creator_user_id) AS github_user,
+         t.thread_id
        FROM turns t JOIN threads th ON th.id = t.thread_id
          LEFT JOIN turn_tokens tt ON tt.turn_id = t.id
        WHERE t.husk_id = $1 AND t.status = 'running'
          AND ($2::text IS NULL OR t.id = $2)`,
       [request.huskId, named ?? null],
     );
+    const users = [...new Set(turnUsers.map((row) => row.github_user))];
     const running = users.length > 0;
     // A husk that a portal starts has no turn, so it clones the same way.
     // The clone names no turn.
@@ -1981,12 +1986,17 @@ export class Turns {
     if (users.length > 1)
       return refuse("unavailable", MIXED_GITHUB_USERS_MESSAGE);
     // The clone before the first turn uses the creator, read only.
-    const user = users[0]?.github_user ?? (husk.creator_user_id as string);
+    const user = users[0] ?? (husk.creator_user_id as string);
     const minted = await this.gitToken(request.huskId, husk, permission, user);
     if ("gone" in minted) {
       return refuse("no-active-turn", "This husk is not running.");
     }
     if ("refused" in minted) return refuse("unavailable", minted.refused);
+    // The threads of the running turns that get this token (#764).
+    await this.recordGithubLogin(
+      turnUsers.map((row) => row.thread_id),
+      minted.identity,
+    );
     return {
       ok: true,
       kind: "github",
@@ -2081,10 +2091,12 @@ export class Turns {
 
   /**
    * The husk's git token for `permission` (#43), as the GitHub user `user`
-   * (#755). It is the sealed one if that is for the project's current repo,
-   * identity, and user, and does not expire within GIT_TOKEN_REFRESH_MS.
-   * Else it is a new one, which replaces the old one, and the old one is
-   * revoked. The server keeps a new token only
+   * (#755). Each user of the husk has a cached token of their own (#765).
+   * It is the user's sealed one if that is for the project's current repo
+   * and identity, and does not expire within GIT_TOKEN_REFRESH_MS. Else it
+   * is a new one, which replaces the user's old one, and the old one is
+   * revoked. The current tokens of other users stay; their stale ones, for
+   * another repo or identity, are revoked. The server keeps a new token only
    * while the husk is creating or running and its thread is not deleted;
    * else it revokes it and returns `gone`.
    */
@@ -2104,18 +2116,17 @@ export class Turns {
   > {
     return withKeyLock(this.gitLocks, huskId, async () => {
       const context = gitContext(huskId, permission);
-      // A bot token has no user.
-      const userId = project.github_identity === "bot" ? null : user;
+      // A bot token has no user: its key is ''.
+      const userId = project.github_identity === "bot" ? "" : user;
       const old = await one(
         this.deps.db,
-        "SELECT * FROM husk_git_tokens WHERE husk_id = $1 AND permission = $2",
-        [huskId, permission],
+        "SELECT * FROM husk_git_tokens WHERE husk_id = $1 AND permission = $2 AND user_id = $3",
+        [huskId, permission, userId],
       );
       if (
         old &&
         old.repo === project.repo &&
         old.identity === project.github_identity &&
-        (old.user_id ?? null) === userId &&
         new Date(old.expires_at as string).getTime() -
           this.deps.now().getTime() >
           GIT_TOKEN_REFRESH_MS
@@ -2136,8 +2147,8 @@ export class Turns {
          SELECT $1, $2, $3, $4, $5, $6, $7, $8 WHERE EXISTS (
            SELECT 1 FROM husks h JOIN threads t ON t.id = h.thread_id
            WHERE h.id = $1 AND h.state IN ('creating', 'running') AND t.deleted_at IS NULL)
-         ON CONFLICT (husk_id, permission) DO UPDATE SET token_sealed = $3,
-           identity = $4, login = $5, repo = $6, expires_at = $7, user_id = $8
+         ON CONFLICT (husk_id, permission, user_id) DO UPDATE SET token_sealed = $3,
+           identity = $4, login = $5, repo = $6, expires_at = $7
          RETURNING husk_id`,
         [
           huskId,
@@ -2156,8 +2167,38 @@ export class Turns {
         return { gone: true as const };
       }
       if (old) await this.revokeStored(huskId, old);
+      // The rows of other users that no request can use any more: for
+      // another repo or identity, or a creator row with no user from before
+      // #765. A current row of another user stays (#765).
+      const stale = await this.deps.db.query(
+        `DELETE FROM husk_git_tokens
+         WHERE husk_id = $1 AND permission = $2 AND user_id <> $3
+           AND (repo <> $4 OR identity <> $5 OR (identity = 'bot') <> (user_id = ''))
+         RETURNING *`,
+        [huskId, permission, userId, project.repo, project.github_identity],
+      );
+      for (const row of stale) await this.revokeStored(huskId, row);
       return minted;
     });
+  }
+
+  /**
+   * Records `identity`'s login as an own login of each thread in
+   * `threadIds` (#764), if it is a user token: a GitHub event by that login
+   * then gets the mark `same GitHub account`. A bot login needs no record.
+   */
+  private async recordGithubLogin(
+    threadIds: string[],
+    identity: { kind: GithubIdentityKind; login: string },
+  ): Promise<void> {
+    if (identity.kind !== "creator" || threadIds.length === 0) return;
+    await this.deps.db.query(
+      `INSERT INTO thread_github_logins (thread_id, login)
+       SELECT id, lower($2) FROM threads
+       WHERE id IN (SELECT jsonb_array_elements_text($1::text::jsonb))
+       ON CONFLICT DO NOTHING`,
+      [JSON.stringify(threadIds), identity.login],
+    );
   }
 
   /**
@@ -2240,7 +2281,9 @@ export class Turns {
     // The turn ended while GitHub answered.
     if (saved.length === 0) {
       this.revokeToken(minted.token, minted.identity.kind, "gh", { turnId });
+      return;
     }
+    await this.recordGithubLogin([thread.id as string], minted.identity);
   }
 
   /**

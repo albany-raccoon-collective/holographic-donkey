@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createTestDb, type Db, one } from "./db.ts";
+import { createTestDb, type Db, MIGRATIONS, one } from "./db.ts";
 import { startServer } from "./test/harness.ts";
 
 async function currentSchema(db: Db): Promise<string> {
@@ -219,5 +219,71 @@ test("close() with concurrent FK writes and an active transaction does not deadl
     expect(await schemaExists(check, schema)).toBe(false);
   } finally {
     await check.close();
+  }
+});
+
+test("the migration to one git token for each user keeps the rows from before it valid (#765)", async () => {
+  const db = await createTestDb();
+  try {
+    const step = MIGRATIONS.findIndex((m) =>
+      m.includes("PRIMARY KEY (husk_id, permission, user_id)"),
+    );
+    expect(step).toBeGreaterThan(0);
+    // A schema of its own, in one transaction, so it has one connection.
+    const schema = `m765_${crypto.randomUUID().replaceAll("-", "")}`;
+    const rows = await db.transaction(async (tx) => {
+      await tx.exec(
+        `CREATE SCHEMA ${schema}; SET LOCAL search_path TO ${schema}`,
+      );
+      for (const migration of MIGRATIONS.slice(0, step))
+        await tx.exec(migration);
+      const expires = new Date(Date.now() + 3_600_000);
+      for (const [husk, permission, identity, user] of [
+        ["husk-1", "write", "bot", null],
+        ["husk-1", "read", "creator", null],
+        ["husk-2", "write", "creator", "user-1"],
+      ]) {
+        await tx.query(
+          `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at, user_id)
+           VALUES ($1, $2, 'sealed', $3, 'login', 'org/repo', $4, $5)`,
+          [husk, permission, identity, expires, user],
+        );
+      }
+      await tx.exec(MIGRATIONS[step] as string);
+      // Each user of a husk and permission now has a row of their own.
+      await tx.query(
+        `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at, user_id)
+         VALUES ('husk-2', 'write', 'sealed', 'creator', 'other', 'org/repo', $1, 'user-2')`,
+        [expires],
+      );
+      const after = await tx.query(
+        "SELECT husk_id, permission, identity, user_id FROM husk_git_tokens ORDER BY husk_id, permission, user_id",
+      );
+      await tx.exec(`DROP SCHEMA ${schema} CASCADE`);
+      return after;
+    });
+    expect(rows).toEqual([
+      {
+        husk_id: "husk-1",
+        permission: "read",
+        identity: "creator",
+        user_id: "",
+      },
+      { husk_id: "husk-1", permission: "write", identity: "bot", user_id: "" },
+      {
+        husk_id: "husk-2",
+        permission: "write",
+        identity: "creator",
+        user_id: "user-1",
+      },
+      {
+        husk_id: "husk-2",
+        permission: "write",
+        identity: "creator",
+        user_id: "user-2",
+      },
+    ]);
+  } finally {
+    await db.close();
   }
 });

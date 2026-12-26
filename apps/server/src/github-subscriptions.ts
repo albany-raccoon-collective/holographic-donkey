@@ -269,7 +269,7 @@ export function formatMessage(
   events: MessageEvent[],
   options: {
     botLogin: string | undefined;
-    ownLogin: string | null;
+    ownLogins: readonly string[];
     random?: () => string;
   },
 ): string {
@@ -290,9 +290,10 @@ export function formatMessage(
     const trust = trusted.event;
     const marks: string[] = [];
     if (trust === "outside") marks.push(OUTSIDE_MARK);
+    const actor = event.actor?.toLowerCase();
     if (
-      options.ownLogin &&
-      event.actor?.toLowerCase() === options.ownLogin.toLowerCase()
+      actor &&
+      options.ownLogins.some((login) => login.toLowerCase() === actor)
     ) {
       marks.push(SAME_ACCOUNT_MARK);
     }
@@ -791,13 +792,17 @@ export class GithubSubscriptions {
       const mine = rows
         .filter((row) => row.subscriber_user_id === sender)
         .slice(0, MAX_EVENTS_PER_MESSAGE);
-      const ownLogin = await this.ownLogin(tx, threadId);
+      const ownLogins = await this.ownLogins(tx, threadId);
       const text = formatMessage(
         mine.map((row) => ({
           event: eventRow(row),
           subscriptionId: row.subscription_id as string,
         })),
-        { botLogin: this.deps.botLogin(), ownLogin, random: this.deps.random },
+        {
+          botLogin: this.deps.botLogin(),
+          ownLogins,
+          random: this.deps.random,
+        },
       );
       await tx.query(
         `UPDATE github_deliveries SET turn_id = $2, delivered_at = $3
@@ -819,8 +824,12 @@ export class GithubSubscriptions {
     });
   }
 
-  /** The GitHub login that the thread's husk uses: the bot or the creator. */
-  private async ownLogin(tx: Db, threadId: string): Promise<string | null> {
+  /**
+   * The GitHub logins that count as the thread's own account: the bot or
+   * the creator, by the project's identity, and each login for which the
+   * server gave a user token to a turn of the thread (#764).
+   */
+  private async ownLogins(tx: Db, threadId: string): Promise<string[]> {
     const row = await one(
       tx,
       `SELECT p.github_identity, c.login FROM threads t
@@ -829,8 +838,18 @@ export class GithubSubscriptions {
        WHERE t.id = $1`,
       [threadId],
     );
-    if (!row) return null;
-    if (row.github_identity === "bot") return this.deps.botLogin() ?? null;
-    return (row.login as string | null) ?? null;
+    if (!row) return [];
+    const logins = (
+      await tx.query<{ login: string }>(
+        "SELECT login FROM thread_github_logins WHERE thread_id = $1",
+        [threadId],
+      )
+    ).map((r) => r.login);
+    const own =
+      row.github_identity === "bot"
+        ? this.deps.botLogin()
+        : (row.login as string | null);
+    if (own) logins.push(own);
+    return logins;
   }
 }

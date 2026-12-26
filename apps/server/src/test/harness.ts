@@ -21,11 +21,13 @@ import { createTestDb, type Db, prepareTestDb } from "../db.ts";
 import type { SocketHooks } from "../events.ts";
 import {
   type BranchProtection,
+  type CommitStatus,
   type GithubApp,
   GithubError,
   type GithubRead,
   type ReachableRepo,
   type RepoAccess,
+  STATUS_PERMISSIONS,
   type UserTokens,
 } from "../github.ts";
 import { SESSION_COOKIE } from "../http.ts";
@@ -76,13 +78,70 @@ export class FakeGithub implements GithubApp {
     await this.hold;
   }
 
-  /** The event poller's reads (#578). Its tests use a fake GitHub server. */
-  async repoRead(): Promise<GithubRead> {
-    return {
-      status: 404,
-      headers: new Headers(),
-      body: { message: "Not Found" },
-    };
+  /**
+   * The answers of `repoRead`, by repo and path, such as
+   * `o/r /pulls/7` (#776). Any other read is a 404. The event poller's
+   * tests use a fake GitHub server.
+   */
+  readonly reads = new Map<string, GithubRead>();
+  /** Every `repoRead` path, with its repo. */
+  readonly readCalls: string[] = [];
+
+  async repoRead(
+    _installationId: number,
+    repo: string,
+    path: string,
+  ): Promise<GithubRead> {
+    const key = `${repo} ${path}`;
+    this.readCalls.push(key);
+    return (
+      this.reads.get(key) ?? {
+        status: 404,
+        headers: new Headers(),
+        body: { message: "Not Found" },
+      }
+    );
+  }
+
+  /**
+   * Every commit status set (#776), with the token that set it and its
+   * permissions. The token is revoked in `revoked`.
+   */
+  readonly statuses: {
+    installationId: number;
+    repo: string;
+    sha: string;
+    status: CommitStatus;
+    token: string;
+    permissions: Record<string, string>;
+  }[] = [];
+  /** When set, the status mint fails with this status: 403 or 422 as for an app with no Commit statuses permission. */
+  refuseStatus?: number;
+
+  async setCommitStatus(
+    installationId: number,
+    repo: string,
+    sha: string,
+    status: CommitStatus,
+  ) {
+    if (this.refuseStatus) {
+      throw new GithubError(
+        `GitHub refused the status token: ${this.refuseStatus}`,
+        this.refuseStatus,
+        "mint",
+      );
+    }
+    const token = `ghs_${crypto.randomUUID().replaceAll("-", "")}`;
+    this.statuses.push({
+      installationId,
+      repo,
+      sha,
+      status,
+      token,
+      permissions: { ...STATUS_PERMISSIONS },
+    });
+    await this.revokeToken(token, "bot");
+    return { revoked: true };
   }
 
   authorizeUrl(state: string): string {

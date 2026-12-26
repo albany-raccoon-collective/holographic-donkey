@@ -26,6 +26,8 @@ export type AuditAction =
   | "mcp.wakeup-cancelled"
   | "mcp.store-put"
   | "mcp.store-deleted"
+  | "mcp.review-submitted"
+  | "mcp.review-refused"
   | "store.deleted"
   | "mcp.peer-message-sent"
   | "mcp.peer-message-received"

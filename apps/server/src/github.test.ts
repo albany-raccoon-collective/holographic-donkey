@@ -1,6 +1,6 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { RealGithubApp } from "./github.ts";
+import { RealGithubApp, repoPermissions } from "./github.ts";
 
 // RealGithubApp against a local fake of the GitHub REST API, with the
 // response fields that GitHub's docs give for each endpoint (#295).
@@ -18,6 +18,16 @@ const revoked = new Set<string>();
 let classic: { status: number; body: unknown } = { status: 200, body: {} };
 let rulesets: Record<string, unknown> = {};
 const asked: string[] = [];
+/** The body of each mint, and each status write and token revoke (#776). */
+const mintBodies: {
+  repositories: string[];
+  permissions: Record<string, string>;
+}[] = [];
+const statusWrites: { token: string | null; path: string; body: unknown }[] =
+  [];
+const revokes: string[] = [];
+let statusesGranted = true;
+let statusAnswer = 201;
 
 const server = Bun.serve({
   port: 0,
@@ -26,11 +36,23 @@ const server = Bun.serve({
     const token = request.headers.get("authorization");
     asked.push(pathname);
     if (pathname === "/app/installations/1/access_tokens") {
-      const { permissions } = (await request.json()) as {
+      const body = (await request.json()) as {
+        repositories: string[];
         permissions: Record<string, string>;
       };
+      const { permissions } = body;
+      mintBodies.push(body);
       if (permissions.administration && !adminGranted) {
         return Response.json({ message: "permissions" }, { status: 403 });
+      }
+      if (permissions.statuses) {
+        if (!statusesGranted) {
+          return Response.json({ message: "permissions" }, { status: 422 });
+        }
+        return Response.json({
+          token: `status-token-${mintBodies.length}`,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
       }
       return Response.json({
         token: permissions.administration
@@ -41,6 +63,14 @@ const server = Bun.serve({
             (permissions.administration ? 3_600_000 : readLifetimeMs),
         ).toISOString(),
       });
+    }
+    if (pathname.startsWith("/repos/o/r/statuses/")) {
+      statusWrites.push({ token, path: pathname, body: await request.json() });
+      return Response.json({ id: 1 }, { status: statusAnswer });
+    }
+    if (pathname === "/installation/token" && request.method === "DELETE") {
+      revokes.push(token ?? "");
+      return new Response(null, { status: 204 });
     }
     if (pathname === "/repos/o/r/commits/main") {
       return revoked.has(token ?? "")
@@ -103,6 +133,11 @@ beforeEach(() => {
   readLifetimeMs = 3_600_000;
   revoked.clear();
   asked.length = 0;
+  mintBodies.length = 0;
+  statusWrites.length = 0;
+  revokes.length = 0;
+  statusesGranted = true;
+  statusAnswer = 201;
   classic = {
     status: 200,
     body: {
@@ -221,4 +256,67 @@ describe("branchHead installation token", () => {
     });
     expect(mints).toBe(2);
   });
+});
+
+describe("setCommitStatus (#776)", () => {
+  const sha = "b".repeat(40);
+  const status = {
+    state: "success" as const,
+    context: "review/agent",
+    description: "x".repeat(200),
+    targetUrl: "https://github.com/o/r/pull/7#issuecomment-1",
+  };
+
+  test("mints a token with only statuses: write for the one repo, sets the status with it, and revokes it", async () => {
+    expect(await app.setCommitStatus(1, "o/r", sha, status)).toEqual({
+      revoked: true,
+    });
+    expect(mintBodies).toEqual([
+      { repositories: ["r"], permissions: { statuses: "write" } },
+    ]);
+    expect(statusWrites).toEqual([
+      {
+        token: "Bearer status-token-1",
+        path: `/repos/o/r/statuses/${sha}`,
+        body: {
+          state: "success",
+          context: "review/agent",
+          description: "x".repeat(140),
+          target_url: status.targetUrl,
+        },
+      },
+    ]);
+    expect(revokes).toEqual(["Bearer status-token-1"]);
+  });
+
+  test("revokes the token also when GitHub refuses the status", async () => {
+    statusAnswer = 422;
+    await expect(
+      app.setCommitStatus(1, "o/r", sha, status),
+    ).rejects.toMatchObject({ status: 422 });
+    expect(revokes).toEqual(["Bearer status-token-1"]);
+  });
+
+  test("an app without Commit statuses gets a mint error with GitHub's status, and sets nothing", async () => {
+    statusesGranted = false;
+    await expect(
+      app.setCommitStatus(1, "o/r", sha, status),
+    ).rejects.toMatchObject({ status: 422, step: "mint" });
+    expect(statusWrites).toEqual([]);
+  });
+
+  test("a refused status write is not a mint error", async () => {
+    statusAnswer = 403;
+    const error = await app
+      .setCommitStatus(1, "o/r", sha, status)
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 403 });
+    expect((error as { step?: string }).step).toBeUndefined();
+  });
+});
+
+test("no husk token kind has the statuses permission (#776)", () => {
+  for (const kind of ["read", "write", "gh"] as const) {
+    expect(Object.keys(repoPermissions(kind))).not.toContain("statuses");
+  }
 });

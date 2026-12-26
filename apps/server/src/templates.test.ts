@@ -1704,6 +1704,109 @@ describe("nested Incus (#422)", () => {
   });
 });
 
+describe("nested Incus template builds only on VM hosts (#822)", () => {
+  const both = async () => ({
+    vm: await connectHost(h, "host-v", { host: { instanceKind: "vm" } }),
+    container: await connectHost(h, "host-c", {
+      host: { instanceKind: "container" },
+    }),
+  });
+  const create = async (user: ActiveUser, nestedIncus: boolean) => {
+    const reply = await user.client.req("POST", "/api/projects", {
+      repo: REPO,
+      nestedIncus,
+    });
+    expect(reply.status).toBe(201);
+    return reply.body.project.id as string;
+  };
+  /** Waits until no build of the project runs, and gives each template's host and state. */
+  const settled = async (projectId: string) => {
+    const rows = async () =>
+      await h.db.query(
+        "SELECT host_id, state FROM templates WHERE project_id = $1 ORDER BY host_id, created_at",
+        [projectId],
+      );
+    await until(async () =>
+      (await rows()).every((row) => row.state !== "building"),
+    );
+    return rows();
+  };
+
+  test("a new nested project builds only on the VM host", async () => {
+    const alice = await owner();
+    const { vm, container } = await both();
+    const projectId = await create(alice, true);
+    await until(() => builds(vm.agent).length === 1);
+    await delivered("host-c", container.agent);
+    await delivered("host-v", vm.agent);
+    expect(builds(container.agent)).toEqual([]);
+    expect(builds(vm.agent)).toHaveLength(1);
+    expect(await settled(projectId)).toEqual([
+      { host_id: "host-v", state: "ready" },
+    ]);
+  });
+
+  test("a new plain project builds on the VM host and on the container host", async () => {
+    const alice = await owner();
+    const { vm, container } = await both();
+    const projectId = await create(alice, false);
+    await until(
+      () =>
+        builds(vm.agent).length === 1 && builds(container.agent).length === 1,
+    );
+    expect(await settled(projectId)).toEqual([
+      { host_id: "host-c", state: "ready" },
+      { host_id: "host-v", state: "ready" },
+    ]);
+  });
+
+  test("turning nested Incus on rebuilds only on the VM host", async () => {
+    const alice = await owner();
+    const { vm, container } = await both();
+    const projectId = await create(alice, false);
+    await until(
+      () =>
+        builds(vm.agent).length === 1 && builds(container.agent).length === 1,
+    );
+    await settled(projectId);
+    const changed = await alice.client.req(
+      "PATCH",
+      `/api/projects/${projectId}`,
+      { nestedIncus: true },
+    );
+    expect(changed.status).toBe(200);
+    await until(() => builds(vm.agent).length === 2);
+    await settled(projectId);
+    await delivered("host-c", container.agent);
+    expect(builds(container.agent)).toHaveLength(1);
+    expect(builds(vm.agent)).toHaveLength(2);
+    // The rebuild on the VM host has nested Incus on.
+    expect(await job(builds(vm.agent)[1] as string)).toMatchObject({
+      project: { nestedIncus: true },
+    });
+  });
+
+  test("a secret change of a nested project rebuilds only on the VM host", async () => {
+    const alice = await owner();
+    const { vm, container } = await both();
+    const projectId = await create(alice, false);
+    await until(
+      () =>
+        builds(vm.agent).length === 1 && builds(container.agent).length === 1,
+    );
+    await settled(projectId);
+    // Turned on with the old templates on both hosts, then a secret change.
+    await h.db.query("UPDATE projects SET nested_incus = true WHERE id = $1", [
+      projectId,
+    ]);
+    await h.app.services.templates.secretsChanged(projectId);
+    await until(() => builds(vm.agent).length === 2);
+    await settled(projectId);
+    await delivered("host-c", container.agent);
+    expect(builds(container.agent)).toHaveLength(1);
+  });
+});
+
 describe("nested Incus only on VM hosts (#809)", () => {
   /** A capacity report with this much free memory. */
   const room = (memoryFree: number) => ({

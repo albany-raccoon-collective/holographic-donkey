@@ -458,6 +458,11 @@ export class Templates {
       [projectId],
     );
     if (!project) return;
+    // A project with nested Incus builds only on VM hosts (#822, #56 D4),
+    // by the rule of the scheduler (#809). With no VM host online, it builds
+    // nowhere now: the spawn path builds when a placed husk finds no
+    // template on its host.
+    if (project.nested_incus && !this.deps.hub.isVmHost(hostId)) return;
     const busy = await one(
       this.deps.db,
       "SELECT 1 FROM templates WHERE project_id = $1 AND host_id = $2 AND state = 'building'",

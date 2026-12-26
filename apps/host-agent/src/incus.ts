@@ -439,11 +439,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
         };
       }
     } else {
-      const space = await this.poolSpace();
-      diskGiB = {
-        total: Math.floor(space.total / GiB),
-        free: Math.max(0, Math.floor((space.total - space.used) / GiB)),
-      };
+      const pool = await this.poolGiB();
+      diskGiB = { total: pool.total, free: Math.max(0, pool.free) };
     }
     const reserve = this.options.buildReserveGiB ?? DEFAULT_BUILD_RESERVE_GIB;
     diskGiB = { ...diskGiB, free: Math.max(0, diskGiB.free - reserve) };
@@ -973,14 +970,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    */
   private async poolFreeGiB(): Promise<number | undefined> {
     try {
-      const space = await this.poolSpace();
-      const free = Math.floor((space.total - space.used) / 1024 ** 3);
-      if (!Number.isFinite(free)) {
-        throw new Error(
-          `the pool space is not a number: ${JSON.stringify(space)}`,
-        );
-      }
-      return free;
+      return (await this.poolGiB()).free;
     } catch (error) {
       const now = Date.now();
       if (now - this.poolErrorLoggedAt >= POOL_ERROR_LOG_INTERVAL_MS) {
@@ -991,6 +981,23 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       }
       return undefined;
     }
+  }
+
+  /**
+   * The size and the real free space in whole GiB of the root pool. Throws
+   * if Incus gives a pool space that is not a number (#779).
+   */
+  private async poolGiB(): Promise<{ total: number; free: number }> {
+    const space = await this.poolSpace();
+    const GiB = 1024 ** 3;
+    const total = Math.floor(space?.total / GiB);
+    const free = Math.floor((space?.total - space?.used) / GiB);
+    if (!Number.isFinite(free)) {
+      throw new Error(
+        `the pool space is not a number: ${JSON.stringify(space)}`,
+      );
+    }
+    return { total, free };
   }
 
   /** The size and use of the pool that the default profile's root disk is on. */

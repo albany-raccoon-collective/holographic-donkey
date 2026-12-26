@@ -142,13 +142,16 @@ test("the scheduler places no husk that would leave less than the build reserve,
  * A stub with a 100 GiB project disk limit and 10 GiB used, whose root pool
  * has `poolFreeGiB` of real free space, or whose pool read fails (#779).
  */
-function poolStub(poolFreeGiB: number | "fail" | "empty"): string {
-  const path = join(dir, `incus-pool-${poolFreeGiB}`);
+function poolStub(
+  poolFreeGiB: number | "fail" | "empty",
+  diskLimit = 100 * GiB,
+): string {
+  const path = join(dir, `incus-pool-${poolFreeGiB}-${diskLimit}`);
   const state = {
     resources: {
       cpu: { limit: 12, usage: 3 },
       memory: { limit: 24 * GiB, usage: 2 * GiB },
-      disk: { limit: 100 * GiB, usage: 10 * GiB },
+      disk: { limit: diskLimit, usage: 10 * GiB },
     },
   };
   const pool =
@@ -249,6 +252,19 @@ test("with a disk limit and a pool space that is not a number, the free disk is 
   expect(lines).toHaveLength(1);
   expect(lines[0]).toContain("cannot read the pool space");
   expect(lines[0]).toContain("not a number");
+});
+
+test("without a disk limit, a pool space that is not a number fails the capacity read, and sends no NaN (#779)", async () => {
+  const driver = new IncusDriver({
+    project: "p",
+    incus: poolStub("empty", -1),
+  });
+  await expect(driver.capacity()).rejects.toThrow(
+    "the pool space is not a number",
+  );
+  // The same stub with a number gives the pool's size and free space.
+  const ok = new IncusDriver({ project: "p", incus: poolStub(50, -1) });
+  expect((await ok.capacity()).diskGiB).toEqual({ total: 500, free: 50 - 12 });
 });
 
 test("without a project CPU limit, CPU never blocks a placement (#565)", async () => {

@@ -67,7 +67,7 @@ function fakeNeedrestart(out: string, code = 0) {
   chmodSync(file, 0o755);
 }
 
-// A made-up output of `needrestart -b` in the format of needrestart 3.11,
+// An example output of `needrestart -b` in the format of needrestart 3.11,
 // with the units that needrestart restarted on chocolate on 2026-12-25 (TASK
 // s7), and some more units.
 const BATCH = `NEEDRESTART-VER: 3.11

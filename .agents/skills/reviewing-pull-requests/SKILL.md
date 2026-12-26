@@ -25,11 +25,29 @@ Follow the brief. Do not try to find out by yourself where you run.
 
 Do this after you post the review comment in step 7.
 
-- If the verdict is "Approved" and "For the user to confirm" is "None.", call the `hd` tool `submit_review` one time: `pr` is the pull request number, `sha` is the full reviewed SHA, `verdict` is `"success"`, and `commentUrl` is the URL of your review comment.
-- If the verdict is "Changes needed", or "For the user to confirm" has an item, do not call `submit_review`. The orchestrator decides, and the head gets a new review.
-- Call `submit_review` only one time for each review. If the server refuses the call, do not try again, do not change the arguments, and do not set the status in another way.
-- In the review comment, write "`review/agent`: success, set with submit_review" before the call. If you do not call it, write "`review/agent`: not set, the orchestrator decides".
-- Give the exact answer of `submit_review` in your final answer: the status that it returns, or the error code and text, such as `own-work` or `unattributed`. The orchestrator acts on a refusal, as its skill says.
+- Call `submit_review` only if the verdict is "Approved" and "For the user to confirm" is "None.".
+- Give these arguments: `pr` (the pull request number), `sha` (the full reviewed SHA), and `verdict: "success"`.
+- Also give `commentUrl`: the URL of your review comment.
+- In the comment, write "`review/agent`: requested with `submit_review`. The result is in the final answer of this thread."
+- For "Changes needed", or for an item "For the user to confirm", do not call `submit_review`.
+- Then write "`review/agent`: not set, the orchestrator decides" in the comment. The head gets no status.
+- Call `submit_review` one time for each review. If the server refuses the call, do not try again.
+- After a refusal, do not change the arguments, and do not set the status in another way.
+- In your final answer, give the exact answer of `submit_review`: the status, or the error code and text.
+
+### Answers of submit_review
+
+The orchestrator skill and `CONTRIBUTING.md` link to this list. Keep the list of codes only here.
+
+| Answer | What the orchestrator does |
+| --- | --- |
+| The status (success) | It checks the status before the merge, as its skill says in section 6. |
+| No call ("Changes needed", or items for the user) | It sets no status. It decides the items, and the head gets a new review. |
+| `own-work` | The reviewer thread pushed to the pull request. It starts a new reviewer thread for the head. |
+| `pr-not-open`, `pr-not-found` | It sets no status. The reviewer reports the refusal. |
+| Every other refusal, such as `unattributed`, `status-not-allowed`, `stale-sha`, `bad-comment`, `no-app`, `fork`, or `github-unavailable` | It checks the review, then sets the status with its fallback. |
+
+A push from before the server recorded write grants gets `unattributed`.
 
 ## When no tool reaches the orchestrator
 
@@ -128,7 +146,7 @@ Then post exactly one comment with `gh pr review <n> --comment --body-file <file
 
 <One or two sentences: the verdict and the worst blocking finding, if any.>
 
-`review/agent`: <success | failure: reason | not set, and why | success, set with submit_review | not set, the orchestrator decides>
+`review/agent`: <success | failure: reason | not set, and why | requested with `submit_review`. The result is in the final answer of this thread. | not set, the orchestrator decides>
 
 ### Spec (#<issue>)
 

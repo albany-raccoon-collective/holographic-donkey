@@ -53,6 +53,11 @@ ctl_etc=/etc/holographic-donkey
 health_tries=60
 health_settle=10
 host_env=/etc/holographic-donkey/host-agent.env
+# The risk text of a container host (#56), which add-host --husk-kind
+# container prints. README.md has the same text, word for word.
+container_risk=$deploy/container-risk.txt
+# The terminal that the typed confirmation of a container host reads.
+tty=/dev/tty
 # shellcheck source=auto-update.sh
 . "$deploy/auto-update.sh"
 
@@ -146,6 +151,19 @@ Options:
   --approval-workflow <path>
                          auto-update on: the workflow file of the approval.
                          Default: .github/workflows/deploy-approval.yml.
+  --husk-kind <kind>     add-host: vm (default) or container. A container host
+                         runs husks as unprivileged Incus system containers,
+                         which share this machine's kernel. hd-setup prints the
+                         risk and asks you to type containers. install takes
+                         only vm: the control plane's machine runs no
+                         container husks.
+  --accept-container-risk
+                         add-host --husk-kind container: accept the risk
+                         without the typed confirmation. --yes does not.
+  --memory-overcommit <n>
+                         add-host --husk-kind container: the factor, from 1 to
+                         10, that the planned memory limit of the project husks
+                         is multiplied by. Default: 2.
   --purge                uninstall: also delete the database dumps and the key.
 EOF
   exit 2
@@ -370,20 +388,76 @@ ensure_incus() {
   say "Incus $version"
   warn_old_incus "$version"
 
+  pool=$(find_pool)
+  if [[ -z $pool ]]; then
+    pool=hd
+    if [[ ${husk_kind:-vm} == container ]]; then
+      make_btrfs_pool "$pool"
+    else
+      made "pool $pool"
+      incus storage create "$pool" dir
+      change "storage pool $pool (dir)"
+    fi
+  fi
+  exists storage show "$pool" || die "the storage pool $pool is missing."
+  if [[ ${husk_kind:-vm} == container ]]; then
+    local why
+    why=$(container_pool_problem "$pool") || die "$why"
+  fi
+  save_setting POOL "$pool"
+  say "Storage pool: $pool"
+}
+
+# Prints the pool that hd-setup uses: the saved one, the pool of the root disk
+# of the default profile, or the first pool. Prints nothing if Incus has no
+# pool.
+find_pool() {
+  local pool
   pool=$(setting POOL)
   if [[ -z $pool ]]; then
     pool=$(incus profile device get default root pool 2>/dev/null || true)
     pool=${pool:-$(incus storage list -f csv -c n | sed -n 1p)}
   fi
-  if [[ -z $pool ]]; then
-    pool=hd
-    made "pool $pool"
-    incus storage create "$pool" dir
-    change "storage pool $pool (dir)"
+  printf '%s' "$pool"
+}
+
+# Prints the driver of the storage pool $1, such as btrfs or dir.
+pool_driver() {
+  incus storage list -f csv -c nD | awk -F, -v p="$1" '$1 == p { print $2 }'
+}
+
+# A container host needs a pool that limits the disk of each container
+# (#56 D5). The dir driver does not, so one husk could fill the disk of this
+# machine. Prints the reason and fails for a dir pool.
+container_pool_problem() {
+  local driver
+  driver=$(pool_driver "$1")
+  if [[ $driver == dir ]]; then
+    echo "the storage pool $1 uses the dir driver, which does not limit the disk of a container, so one husk could fill the disk of this machine. Container husks need a pool with disk quotas, such as btrfs, zfs, or lvm. On a new host, make one (incus storage create <name> btrfs size=<n>GiB), put it in the root disk of the default profile, and run add-host again. If hd-setup made this pool on an earlier run, run uninstall first. Nothing was changed."
+    return 1
   fi
-  exists storage show "$pool" || die "the storage pool $pool is missing."
-  save_setting POOL "$pool"
-  say "Storage pool: $pool"
+}
+
+# Makes the btrfs pool $1 on a loop file, for a container host with no pool
+# (#56 D5). Its size is the husk disk limit, 20 GiB for hd-host, and 10 GiB
+# for the images. The loop file grows as the pool fills, so the file system
+# under /var/lib/incus must have that much free space.
+make_btrfs_pool() {
+  local name=$1 size_mib gib free
+  size_ok husk-disk "$husk_disk"
+  gib=$((size_mib / 1024 + 30))
+  free=$(df -BG --output=avail /var/lib/incus 2>/dev/null | sed -n '2s/[^0-9]//gp' || true)
+  if [[ -n $free ]] && ((free < gib)); then
+    die "the btrfs pool for the container husks needs ${gib} GiB (the husk disk limit $husk_disk, 20 GiB for hd-host, and 10 GiB for images), but /var/lib/incus has only ${free} GiB free. Free some disk, or give a smaller --husk-disk."
+  fi
+  if ! command -v mkfs.btrfs >/dev/null; then
+    apt-get install -yq btrfs-progs
+    made "package btrfs-progs"
+    change "installed btrfs-progs"
+  fi
+  made "pool $name"
+  incus storage create "$name" btrfs "size=${gib}GiB"
+  change "storage pool $name (btrfs, ${gib} GiB on a loop file)"
 }
 
 ensure_api() {
@@ -611,6 +685,13 @@ ensure_projects() {
   ensure_project husks hdhusk0 10GiB limits.memory="$husk_memory" \
     limits.instances="$husk_instances" limits.disk="$husk_disk"
   unset_husk_cpu
+  # Incus forbids privileged containers and nesting in a restricted project.
+  # A container host sets this again, so a manual change does not stay
+  # (#56 D4). The host agent also refuses to start without it.
+  if [[ ${husk_kind:-vm} == container ]]; then
+    converge project husks -- restricted.containers.privilege=unprivileged \
+      restricted.containers.nesting=block
+  fi
   # Bridge ACLs do not filter traffic inside one bridge, so port isolation
   # keeps the husks of different people away from each other.
   ensure_device husks profile default eth0 nic network=hdhusk0 name=eth0 security.port_isolation=true
@@ -892,6 +973,25 @@ ensure_base_vm() {
     change "hd-host: HD_BASE_VM=$template"
     restart_agent=1
   fi
+  ensure_instance_kind
+}
+
+# Writes the husk kind of the install state as HD_INSTANCE_KIND in
+# host-agent.env in hd-host (#56 D1), and sets restart_agent=1 if the value
+# changed. The host agent and build-husk-base.sh read it, so update and
+# auto-update build husk-base as the same kind. A VM host with no line keeps
+# no line, because the host agent's default is vm.
+ensure_instance_kind() {
+  local kind current
+  kind=${husk_kind:-$(setting HUSK_KIND)}
+  kind=${kind:-vm}
+  current=$(in_host bash -c 'set -a; . "$1"; printf %s "${HD_INSTANCE_KIND:-}"' _ "$host_env") ||
+    die "hd-host: cannot read HD_INSTANCE_KIND in $host_env."
+  [[ $current == "$kind" || ($kind == vm && -z $current) ]] && return 0
+  if host_env_set HD_INSTANCE_KIND="$kind"; then
+    change "hd-host: HD_INSTANCE_KIND=$kind"
+    restart_agent=1
+  fi
 }
 
 # Restarts hd-host-agent one time if a step set restart_agent=1, or starts
@@ -1075,18 +1175,24 @@ ensure_docker_forward() {
 
 ensure_template() {
   step "Husk template"
-  # A template from a run with another portal suffix is built again. The
-  # build makes husk-base-next first, so running husks keep the old one.
-  if exists --project husks info husk-base && [[ $(setting TEMPLATE_PORTAL_SUFFIX) == "$(portal_host_suffix)" ]]; then
+  # A template from a run with another portal suffix or another husk kind is
+  # built again (#56 D9). The build makes husk-base-next first, so running
+  # husks keep the old one. A template from before the kind setting is a VM.
+  local kind=${husk_kind:-vm} built
+  built=$(setting TEMPLATE_KIND)
+  if exists --project husks info husk-base && [[ $(setting TEMPLATE_PORTAL_SUFFIX) == "$(portal_host_suffix)" &&
+    ${built:-vm} == "$kind" ]]; then
     say "husk-base exists."
     return
   fi
-  if [[ $(incus query /1.0 | jq -r .environment.driver) != *qemu* ]]; then
+  # A container host needs no KVM.
+  if [[ $kind == vm && $(incus query /1.0 | jq -r .environment.driver) != *qemu* ]]; then
     die "this machine cannot run VMs (no QEMU driver in Incus), so husks cannot run here."
   fi
   in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh
   save_setting TEMPLATE_PORTAL_SUFFIX "$(portal_host_suffix)"
-  change "built husk-base"
+  save_setting TEMPLATE_KIND "$kind"
+  change "built husk-base ($kind)"
 }
 
 # The shapes in the project husks. Incus counts stopped VMs in each limit.
@@ -1199,7 +1305,17 @@ plan_limits() {
     local plan_running=${husk_running:-$husks}
     husk_need "$projects" "$plan_running" "$husks" "$husk_paused" "$husk_nested"
     say "Limits for the project husks, for husk-base, $projects project template(s), $plan_running running husk(s) $running_real, $husk_paused paused husk(s), $husks stopped husk(s), and one template build:"
-    ask husk_memory "Memory for all husks, also the paused and stopped VMs" "$(mib_text $((1024 * real + 2048 + 256 * projects + 256 * husks + 3072 * husk_paused)))"
+    local planned_memory=$((1024 * real + 2048 + 256 * projects + 256 * husks + 3072 * husk_paused))
+    # A container uses only the memory that its processes use, but Incus
+    # counts the configured memory of each container in the limit. So a
+    # container host multiplies the planned limit (#56 D6). Each husk keeps
+    # its own memory limit.
+    if [[ ${husk_kind:-vm} == container && -z $husk_memory ]]; then
+      overcommit_ok
+      planned_memory=$((planned_memory * overcommit))
+      say "Memory overcommit: the planned memory limit is $overcommit times $(mib_text $((planned_memory / overcommit)))."
+    fi
+    ask husk_memory "Memory for all husks, also the paused and stopped VMs" "$(mib_text "$planned_memory")"
     ask husk_instances "Instances in husks" "$need_instances"
     ask husk_disk "Disk for all husks" "${need_disk}GiB"
   fi
@@ -1239,8 +1355,18 @@ plan_limits() {
   say "Husks planned: ${husk_running:-not given} running$nested_text, $husk_paused paused."
 }
 
+# Sets overcommit, the memory overcommit factor of a container host, from
+# --memory-overcommit, an earlier run, or the question (default 2).
+overcommit_ok() {
+  overcommit=${overcommit:-$(setting HUSK_OVERCOMMIT)}
+  ask overcommit "Memory overcommit factor for the container husks (1 for none)" 2
+  [[ $overcommit =~ ^([1-9]|10)$ ]] ||
+    die "--memory-overcommit must be a whole number from 1 to 10, not '$overcommit'. Nothing was changed."
+}
+
 save_limits() {
   sed -i '/^set HUSK_CPU=/d' "$state"
+  if [[ -n ${overcommit:-} ]]; then save_setting HUSK_OVERCOMMIT "$overcommit"; fi
   save_setting HUSK_PROJECTS "$projects"
   save_setting HUSK_MEMORY "$husk_memory"
   save_setting HUSK_INSTANCES "$husk_instances"
@@ -1896,18 +2022,89 @@ upgrade_host_undo() {
   upgrade_host_back || die "the rollback did not end. Read the messages above, and run undo again."
 }
 
+# --- Husk kind -----------------------------------------------------------
+
+# Sets husk_kind from --husk-kind, an earlier run, or vm, for the command $1
+# (install or add-host), and checks it before any change (#56 D1, D5, D9).
+# A container host must confirm the risk one time. The install state keeps
+# the kind as HUSK_KIND.
+kind_settings() {
+  local command=$1 saved why
+  saved=$(setting HUSK_KIND)
+  husk_kind=${husk_kind:-$saved}
+  husk_kind=${husk_kind:-vm}
+  case $husk_kind in
+  vm | container) ;;
+  *) die "--husk-kind must be vm or container, not '$husk_kind'. Nothing was changed." ;;
+  esac
+  if [[ $husk_kind == vm ]]; then
+    [[ -z $overcommit ]] || die "--memory-overcommit is only for --husk-kind container. Nothing was changed."
+    [[ $accept_container_risk == 0 ]] || die "--accept-container-risk is only for --husk-kind container. Nothing was changed."
+  fi
+  # A container escape on the control plane's machine reaches every stored
+  # credential, so only a host added with add-host runs container husks (3B).
+  if [[ $husk_kind == container && $command == install ]]; then
+    die "install does not take --husk-kind container. Container husks share the kernel of their machine, and on the control plane's machine an escape from one husk reaches the database and the credential key, so every user's credentials. Containers are allowed only on a host added with add-host. Install with VM husks here, and run add-host --husk-kind container on another machine. Nothing was changed."
+  fi
+  if [[ $husk_kind != "${saved:-vm}" ]]; then
+    why=$(kind_change_problem "${saved:-vm}") || die "$why"
+  fi
+  if [[ $husk_kind == container ]]; then
+    ((${husk_nested:-0} == 0)) && [[ $(setting HUSK_NESTED) =~ ^0?$ ]] ||
+      die "a container host cannot run nested husks: its containers do not allow nesting (#809). Give --nested-husks 0. Nothing was changed."
+    if command -v incus >/dev/null && incus info >/dev/null 2>&1; then
+      local pool
+      pool=$(find_pool)
+      if [[ -n $pool ]]; then why=$(container_pool_problem "$pool") || die "$why"; fi
+    fi
+    [[ $saved == container ]] || confirm_container_risk
+  fi
+}
+
+# Fails with the reason if the project husks has husks, so the kind of this
+# host cannot change from $1 now (#56 D9). husk-base and the project
+# templates (tpl-*) do not count: hd-setup builds husk-base again as the new
+# kind, and the host agent finds a template of the other kind stale.
+kind_change_problem() {
+  command -v incus >/dev/null && exists project show husks || return 0
+  local husks
+  husks=$(incus list --project husks -f csv -c n | grep -vxE 'husk-base(-next)?|tpl-.*' | paste -sd ' ' || true)
+  [[ -z $husks ]] && return 0
+  echo "the husks on this host are ${1}s, and the project husks still has husks: $husks. hd-setup does not change the kind while husks exist. Wait until they are deleted, or delete them, then run hd-setup again. Nothing was changed."
+  return 1
+}
+
+# Prints the risk of a container host, and goes on only after the admin types
+# containers, or with --accept-container-risk. --yes does not skip it.
+confirm_container_risk() {
+  local answer=''
+  say ""
+  cat "$container_risk" || die "cannot read $container_risk. Nothing was changed."
+  say ""
+  if [[ $accept_container_risk == 1 ]]; then
+    say "--accept-container-risk: you accept this risk."
+    return
+  fi
+  if ! (: <"$tty") 2>/dev/null || ! read -rp "Type containers to run husks as containers on this machine: " answer <"$tty"; then
+    die "no answer. Type containers at the prompt, or give --accept-container-risk. Nothing was changed."
+  fi
+  [[ $answer == containers ]] || die "you did not type containers. Nothing was changed."
+}
+
 # --- Commands ------------------------------------------------------------
 
 cmd_install() {
   role=control
   [[ $(id -u) == 0 ]] || die "run hd-setup as root."
   check_no_open_upgrade
+  kind_settings install
   backup_limit_ok
   plan_limits
   preflight control
   take_lock
   common_settings
   save_limits
+  save_setting HUSK_KIND "$husk_kind"
   web_host=${web_host:-$(setting WEB_HOST)}
   ask web_host "Host name of the web UI" "hd-$(hostname -s).local"
   save_setting WEB_HOST "$web_host"
@@ -1960,12 +2157,14 @@ cmd_add_host() {
     HD_HOST_TOKEN=$(cat)
     exec </dev/null
   fi
+  kind_settings add-host
   backup_limit_ok
   plan_limits
   preflight host
   take_lock
   common_settings
   save_limits
+  save_setting HUSK_KIND "$husk_kind"
   control_ip=${control_address:-$(setting CONTROL_ADDRESS)}
   ask control_ip "LAN address of the control plane" ""
   [[ $control_ip =~ ^[0-9.]+$ ]] || die "give the control plane's LAN address with --control-address."
@@ -2138,6 +2337,9 @@ cmd_status() {
     ufw) ufw_has "$name" && say "ok  UFW rule $name" || say "MISSING UFW rule $name" ;;
     esac
   done <"$state"
+  local kind
+  kind=$(setting HUSK_KIND)
+  say "Husk kind: ${kind:-vm}"
   step "Instances"
   incus list --project hd -f compact -c nsN4
   incus list --project husks -f compact -c nstN
@@ -2300,7 +2502,7 @@ main() {
     action=$1
     shift
   fi
-  assume_yes=0 remote_hosts=0 purge=0
+  assume_yes=0 remote_hosts=0 purge=0 accept_container_risk=0 husk_kind='' overcommit=''
   commit='' branch='' web_host='' portal_domain='' lan_address='' lan_subnet='' net='' host_id='' control_address='' ca_file=''
   projects='' husk_cpu='' husk_memory='' husk_instances='' husk_disk='' backup_limit_mib='' husk_paused='' husk_running='' husk_nested=''
   approvers='' approval_env='' approval_workflow=''
@@ -2309,6 +2511,9 @@ main() {
     --yes) assume_yes=1 ;;
     --remote-hosts) remote_hosts=1 ;;
     --purge) purge=1 ;;
+    --accept-container-risk) accept_container_risk=1 ;;
+    --husk-kind) husk_kind=${2:?} && shift ;;
+    --memory-overcommit) overcommit=${2:?} && shift ;;
     --commit) commit=${2:?} && shift ;;
     --branch) branch=${2:?} && shift ;;
     --web-host) web_host=${2:?} && shift ;;

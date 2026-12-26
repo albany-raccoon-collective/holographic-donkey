@@ -867,7 +867,13 @@ test("--backup-limit-mib adds the setting on a new line when host-agent.env has 
 // hd-host-agent records the HD_BACKUP_LIMIT_MIB line at that time, so the
 // test sees whether the restart came after the write. host-agent.env starts
 // as `env`.
-function hostAgent(token: boolean, flag: string, env = ENV, running = "") {
+function hostAgent(
+  token: boolean,
+  flag: string,
+  env = ENV,
+  running = "",
+  vars = "",
+) {
   writeFileSync(join(dir, "host-agent.env"), env);
   writeFileSync(join(dir, "ca.crt"), "ca\n");
   return bash(`
@@ -895,6 +901,7 @@ in_host() {
   *) ;;
   esac
 }
+${vars}
 ensure_host_agent
 `);
 }
@@ -2442,3 +2449,443 @@ test.each([
     expect(upgradeState()).not.toContain("OLD_HOST_MAC");
   },
 );
+
+// --- Container hosts (#56 part 5, #760) -------------------------------------
+
+// Runs the command `cmd` (cmd_install or cmd_add_host) of hd-setup as root,
+// with the flags in `vars`, up to backup_limit_ok, the step after the kind
+// checks. An Incus stub has the storage pools in `pools` ("<name>,<driver>"
+// lines) and the instances of the project husks in `husks`, or no project
+// husks if `husks` is undefined. The terminal is the file `tty`. Prints
+// "reached" when the kind checks pass.
+function kindRun(
+  cmd: string,
+  vars: string,
+  opts: { pools?: string; husks?: string; tty?: string; state?: string } = {},
+) {
+  writeFileSync(join(dir, "setup-state"), opts.state ?? "");
+  const tty = join(dir, "tty");
+  if (opts.tty !== undefined) writeFileSync(tty, opts.tty);
+  else rmSync(tty, { force: true });
+  writeFileSync(join(dir, "pools"), opts.pools ?? "");
+  const husks = opts.husks;
+  const body = `
+. ${hdSetup}
+state_dir=${dir} state=${dir}/setup-state tty=${tty}
+assume_yes=0 accept_container_risk=0 husk_kind='' overcommit='' husk_nested=''
+${vars}
+id() { echo 0; }
+check_no_open_upgrade() { :; }
+backup_limit_ok() { echo reached; echo "kind=$husk_kind"; exit 0; }
+incus() {
+  case "$*" in
+  info) ;;
+  "profile device get default root pool") return 1 ;;
+  "storage list -f csv -c n") cut -d, -f1 ${dir}/pools ;;
+  "storage list -f csv -c nD") cat ${dir}/pools ;;
+  "project show husks") ${husks === undefined ? "return 1" : ":"} ;;
+  "list --project husks -f csv -c n") printf '%s' '${husks ?? ""}' | tr ' ' '\\n' ;;
+  *) echo "incus stub: $*" >&2; return 1 ;;
+  esac
+}
+${cmd}
+`;
+  return bash(body);
+}
+const stateText = () => readFileSync(join(dir, "setup-state"), "utf8");
+const risk = readFileSync(join(import.meta.dir, "container-risk.txt"), "utf8");
+
+test("install --husk-kind container stops before any change: containers are only for hosts added with add-host (3B)", () => {
+  for (const vars of [
+    "husk_kind=container",
+    "husk_kind=container accept_container_risk=1",
+  ]) {
+    const r = kindRun("cmd_install", vars, { tty: "containers\n" });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("install does not take --husk-kind container.");
+    expect(r.out).toContain("only on a host added with add-host");
+    expect(r.out).not.toContain("reached");
+    expect(r.out).not.toContain("Type containers");
+    expect(stateText()).toBe("");
+  }
+  // install with VMs passes the checks.
+  const vm = kindRun("cmd_install", "");
+  expect(vm.code).toBe(0);
+  expect(vm.out).toContain("reached\nkind=vm\n");
+  expect(vm.out).not.toContain("A container shares the kernel");
+});
+
+test("add-host --husk-kind container prints the risk and changes nothing without the typed confirmation, also with --yes", () => {
+  for (const [vars, tty] of [
+    ["husk_kind=container", undefined],
+    ["husk_kind=container assume_yes=1", undefined],
+    ["husk_kind=container", "yes\n"],
+    ["husk_kind=container assume_yes=1", "\n"],
+    ["husk_kind=container", "Containers\n"],
+  ] as const) {
+    const r = kindRun("cmd_add_host", vars, { tty });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(risk);
+    expect(r.out).toContain("Nothing was changed.");
+    expect(r.out).not.toContain("reached");
+    expect(stateText()).toBe("");
+  }
+});
+
+test("add-host --husk-kind container goes on after the typed confirmation or with --accept-container-risk, and asks only one time", () => {
+  const typed = kindRun("cmd_add_host", "husk_kind=container", {
+    tty: "containers\n",
+  });
+  expect(typed.code).toBe(0);
+  expect(typed.out).toContain(risk);
+  expect(typed.out).toContain("reached\nkind=container\n");
+
+  const flag = kindRun(
+    "cmd_add_host",
+    "husk_kind=container accept_container_risk=1",
+  );
+  expect(flag.code).toBe(0);
+  expect(flag.out).toContain(risk);
+  expect(flag.out).toContain("--accept-container-risk: you accept this risk.");
+  expect(flag.out).toContain("kind=container");
+
+  // A later run of a container host: the kind comes from the install state,
+  // and no question comes.
+  const again = kindRun("cmd_add_host", "", {
+    state: "set ROLE=host\nset HUSK_KIND=container\n",
+  });
+  expect(again.code).toBe(0);
+  expect(again.out).not.toContain("A container shares the kernel");
+  expect(again.out).toContain("kind=container");
+});
+
+test("--husk-kind refuses another kind, and the container flags refuse a VM host, before any change", () => {
+  for (const [vars, message] of [
+    ["husk_kind=lxc", "--husk-kind must be vm or container, not 'lxc'."],
+    ["overcommit=2", "--memory-overcommit is only for --husk-kind container."],
+    [
+      "accept_container_risk=1",
+      "--accept-container-risk is only for --husk-kind container.",
+    ],
+  ] as const) {
+    const r = kindRun("cmd_add_host", vars);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(message);
+    expect(stateText()).toBe("");
+  }
+});
+
+test("on a machine with a dir pool, add-host --husk-kind container stops before it asks or changes anything (D5)", () => {
+  const r = kindRun("cmd_add_host", "husk_kind=container", {
+    pools: "default,dir\n",
+    tty: "containers\n",
+  });
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(
+    "the storage pool default uses the dir driver, which does not limit the disk of a container",
+  );
+  expect(r.out).toContain("Nothing was changed.");
+  expect(r.out).not.toContain("Type containers");
+  expect(stateText()).toBe("");
+
+  // A btrfs pool passes, and so does a machine with no pool: hd-setup makes
+  // a btrfs pool there.
+  for (const pools of ["default,btrfs\n", ""]) {
+    const ok = kindRun("cmd_add_host", "husk_kind=container", {
+      pools,
+      tty: "containers\n",
+    });
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain("kind=container");
+  }
+});
+
+test("a change of kind while the project husks has husks stops with a message and changes nothing; husk-base and templates do not count (D9)", () => {
+  const state = "set ROLE=host\nset POOL=hd\n";
+  const pools = "hd,btrfs\n";
+  const busy = kindRun("cmd_add_host", "husk_kind=container", {
+    state,
+    pools,
+    husks: "husk-base tpl-0123abcd-0123456789ab-s1 husk-abc-123",
+    tty: "containers\n",
+  });
+  expect(busy.code).toBe(1);
+  expect(busy.out).toContain(
+    "the husks on this host are vms, and the project husks still has husks: husk-abc-123.",
+  );
+  expect(busy.out).toContain("does not change the kind while husks exist");
+  expect(busy.out).not.toContain("reached");
+  expect(stateText()).toBe(state);
+
+  // Back from container to vm, the same.
+  const back = kindRun("cmd_add_host", "husk_kind=vm", {
+    state: `${state}set HUSK_KIND=container\n`,
+    pools,
+    husks: "husk-abc-123",
+  });
+  expect(back.code).toBe(1);
+  expect(back.out).toContain("the husks on this host are containers");
+
+  // Without husks, the change goes on.
+  const free = kindRun("cmd_add_host", "husk_kind=container", {
+    state,
+    pools,
+    husks: "husk-base husk-base-next tpl-0123abcd-0123456789ab-s1",
+    tty: "containers\n",
+  });
+  expect(free.code).toBe(0);
+  expect(free.out).toContain("kind=container");
+
+  // The same kind as before needs no check.
+  const same = kindRun("cmd_add_host", "", {
+    state: `${state}set HUSK_KIND=container\n`,
+    pools,
+    husks: "husk-abc-123",
+  });
+  expect(same.code).toBe(0);
+});
+
+test("a container host refuses nested husks, because its containers do not allow nesting (#809)", () => {
+  for (const [vars, state] of [
+    ["husk_kind=container husk_nested=1", ""],
+    ["husk_kind=container", "set HUSK_NESTED=2\n"],
+  ] as const) {
+    const r = kindRun("cmd_add_host", vars, { state, tty: "containers\n" });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("a container host cannot run nested husks");
+    expect(stateText()).toBe(state);
+  }
+  expect(
+    kindRun("cmd_add_host", "husk_kind=container husk_nested=0", {
+      tty: "containers\n",
+    }).code,
+  ).toBe(0);
+});
+
+test("README.md has the risk text of a container host word for word", () => {
+  const readme = readFileSync(join(import.meta.dir, "README.md"), "utf8");
+  expect(risk.length).toBeGreaterThan(500);
+  expect(readme).toContain(risk.trimEnd());
+});
+
+test("a container host multiplies the planned memory limit by the overcommit factor, default 2, and a VM host does not (D6)", () => {
+  // 10 GiB free on a second machine: the VM plan is 11GiB (see above).
+  expect(plan(10, "projects=3", "host").code).toBe(0);
+  expect(saved().HUSK_MEMORY).toBe("11GiB");
+  expect(saved().HUSK_OVERCOMMIT).toBeUndefined();
+
+  writeFileSync(join(dir, "setup-state"), "");
+  const two = plan(10, "projects=3 husk_kind=container", "host");
+  expect(two.code).toBe(0);
+  expect(two.out).toContain(
+    "Memory overcommit: the planned memory limit is 2 times 11GiB.",
+  );
+  const limits = saved();
+  expect(limits.HUSK_MEMORY).toBe("22GiB");
+  expect(limits.HUSK_OVERCOMMIT).toBe("2");
+  // The other limits and the running count stay as for a VM host.
+  expect(limits.HUSK_RUNNING).toBe("1");
+
+  // A second run keeps the limit, and does not multiply it again.
+  const again = plan(10, "husk_kind=container", "host");
+  expect(again.code).toBe(0);
+  expect(saved()).toEqual(limits);
+
+  writeFileSync(join(dir, "setup-state"), "");
+  expect(
+    plan(10, "projects=3 husk_kind=container overcommit=3", "host").code,
+  ).toBe(0);
+  expect(saved()).toMatchObject({ HUSK_MEMORY: "33GiB", HUSK_OVERCOMMIT: "3" });
+
+  // --husk-memory is the limit as given.
+  writeFileSync(join(dir, "setup-state"), "");
+  expect(
+    plan(10, "projects=3 husk_kind=container husk_memory=12GiB", "host").code,
+  ).toBe(0);
+  expect(saved().HUSK_MEMORY).toBe("12GiB");
+});
+
+test("--memory-overcommit refuses 0, 11, and a value that is not a number, and changes nothing", () => {
+  for (const value of ["0", "11", "02", "x"]) {
+    writeFileSync(join(dir, "setup-state"), "");
+    const r = plan(10, `husk_kind=container overcommit='${value}'`, "host");
+    expect(r.code).toBe(1);
+    expect(r.out).toContain(
+      `--memory-overcommit must be a whole number from 1 to 10, not '${value}'.`,
+    );
+    expect(readFileSync(join(dir, "setup-state"), "utf8")).toBe("");
+  }
+});
+
+// Runs ensure_incus for a container host with the pools in `pools`. The
+// stub records each `storage create`, and df gives `freeGiB` free.
+function containerPool(pools: string, freeGiB = 500, state = "") {
+  writeFileSync(join(dir, "setup-state"), state);
+  writeFileSync(join(dir, "pools"), pools);
+  return bash(`. ${hdSetup}
+state=${dir}/setup-state husk_kind=container husk_disk=120GiB changes=0
+apt-get() { echo "apt-get $*" >>${dir}/calls; }
+wait_for() { :; }
+df() { printf 'Avail\\n %sG\\n' ${freeGiB}; }
+mkfs.btrfs() { :; }
+incus() {
+  case "$*" in
+  version) echo "Server version: 7.6" ;;
+  "profile device get default root pool") return 1 ;;
+  "storage list -f csv -c n") cut -d, -f1 ${dir}/pools ;;
+  "storage list -f csv -c nD") cat ${dir}/pools ;;
+  "storage create "*) echo "incus $*" >>${dir}/calls; echo "$3,$4" >>${dir}/pools ;;
+  "storage show "*) grep -q "^$3," ${dir}/pools ;;
+  *) return 1 ;;
+  esac
+}
+ensure_incus
+echo "changes=$changes"`);
+}
+const calls = () => {
+  try {
+    return readFileSync(join(dir, "calls"), "utf8");
+  } catch {
+    return "";
+  }
+};
+
+test("a container host with no pool gets a btrfs pool on a loop file, sized for the husk disk, and a second run changes nothing (D5)", () => {
+  const r = containerPool("");
+  expect(r.code).toBe(0);
+  // 120 GiB for husks, 20 GiB for hd-host, 10 GiB for images.
+  expect(calls()).toBe("incus storage create hd btrfs size=150GiB\n");
+  expect(r.out).toContain("storage pool hd (btrfs, 150 GiB on a loop file)");
+  expect(r.out).toContain("Storage pool: hd\n");
+  expect(stateText()).toContain("pool hd\n");
+  expect(stateText()).toContain("set POOL=hd\n");
+
+  rmSync(join(dir, "calls"));
+  const again = containerPool("hd,btrfs\n", 500, stateText());
+  expect(again.code).toBe(0);
+  expect(again.out).toContain("changes=0");
+  expect(calls()).toBe("");
+});
+
+test("a container host stops when the disk has no room for the btrfs pool, or when the pool uses dir", () => {
+  const small = containerPool("", 100);
+  expect(small.code).toBe(1);
+  expect(small.out).toContain(
+    "the btrfs pool for the container husks needs 150 GiB",
+  );
+  expect(calls()).toBe("");
+
+  const dirPool = containerPool("default,dir\n");
+  expect(dirPool.code).toBe(1);
+  expect(dirPool.out).toContain("uses the dir driver");
+  expect(stateText()).not.toContain("set POOL=");
+});
+
+test("uninstall removes the btrfs pool that it made", () => {
+  writeFileSync(join(dir, "setup-state"), "set ROLE=host\npool hd\n");
+  const r = bash(`. ${hdSetup}
+state_dir=${dir}/sd state=${dir}/setup-state assume_yes=1 purge=1
+backups=${dir}/backups key_keep=${dir}/key
+id() { echo 0; }
+take_lock() { :; }
+check_no_open_upgrade() { :; }
+systemctl() { :; }
+incus() {
+  case "$*" in
+  "storage show hd") ;;
+  "storage delete hd") echo "incus $*" >>${dir}/calls ;;
+  *) return 1 ;;
+  esac
+}
+cmd_uninstall`);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("  - storage pool hd");
+  expect(calls()).toBe("incus storage delete hd\n");
+});
+
+test("ensure_projects on a container host forbids privileged containers and nesting in the project husks again, and a VM host keeps its settings", () => {
+  const container = projects("husk_kind=container; ensure_projects");
+  expect(container.code).toBe(0);
+  const husks = project("husks");
+  expect(husks).toContain("restricted.containers.privilege=unprivileged\n");
+  expect(husks).toContain("restricted.containers.nesting=block\n");
+  expect(project("hd")).not.toContain("restricted.containers");
+
+  rmSync(join(dir, "projects"), { recursive: true });
+  const vm = projects("ensure_projects");
+  expect(vm.code).toBe(0);
+  expect(project("husks")).not.toContain("restricted.containers");
+});
+
+test("ensure_host_agent writes HD_INSTANCE_KIND=container before its one restart, and a second run changes nothing (D1)", () => {
+  const first = hostAgent(true, "", ENV, "", "husk_kind=container");
+  expect(first.code).toBe(0);
+  expect(first.out).toContain("hd-host: HD_INSTANCE_KIND=container\n");
+  const env = readFileSync(join(dir, "host-agent.env"), "utf8");
+  expect(env).toStartWith(`${ENV}HD_INSTANCE_KIND=container\n`);
+  expect(restarts()).toBe("restart HD_BACKUP_LIMIT_MIB=100\n");
+  expect(readFileSync(join(dir, "base-restarts"), "utf8")).toBe(
+    "HD_BASE_VM=husk-base\n",
+  );
+
+  rmSync(join(dir, "restarts"));
+  // The kind from the install state, as update and auto-update run it.
+  writeFileSync(join(dir, "setup-state"), "set HUSK_KIND=container\n");
+  const again = hostAgent(true, "", env);
+  expect(again.code).toBe(0);
+  expect(again.out).not.toContain("HD_INSTANCE_KIND");
+  expect(restarts()).toBe("");
+
+  // Back to vm: the line changes.
+  writeFileSync(join(dir, "setup-state"), "");
+  const vm = hostAgent(true, "", env, "", "husk_kind=vm");
+  expect(vm.code).toBe(0);
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).toStartWith(
+    `${ENV}HD_INSTANCE_KIND=vm\n`,
+  );
+  expect(restarts()).toBe("restart HD_BACKUP_LIMIT_MIB=100\n");
+});
+
+test("a VM host from before the kind setting gets no HD_INSTANCE_KIND line and no restart", () => {
+  const r = hostAgent(true, "", ENV);
+  expect(r.code).toBe(0);
+  expect(r.out).not.toContain("HD_INSTANCE_KIND");
+  expect(readFileSync(join(dir, "host-agent.env"), "utf8")).not.toContain(
+    "HD_INSTANCE_KIND",
+  );
+  expect(restarts()).toBe("");
+});
+
+test("ensure_template builds husk-base as a container without the KVM check, and builds it again only when the kind changes (D9)", () => {
+  oldInstall();
+  // A VM husk-base from before the kind setting, on a machine without QEMU.
+  writeFileSync(join(dir, "husk-base"), "");
+  const noQemu = `incus_real=$(declare -f incus)
+eval "\${incus_real/'"qemu"'/'""'}"`;
+  const tpl = (kind: string) => `portal_domain=local
+save_setting TEMPLATE_PORTAL_SUFFIX .local
+${noQemu}
+husk_kind=${kind}
+ensure_template
+echo "changes=$changes"`;
+  const same = hostSteps(tpl("vm"));
+  expect(same.code).toBe(0);
+  expect(same.out).toContain("husk-base exists.");
+
+  const container = hostSteps(tpl("container"));
+  expect(container.code).toBe(0);
+  expect(container.out).toContain("built husk-base (container)");
+  expect(log().match(/build husk-base/g)).toHaveLength(1);
+  expect(recorded()).toContain("set TEMPLATE_KIND=container\n");
+
+  clearLog();
+  const again = hostSteps(tpl("container"));
+  expect(again.out).toContain("husk-base exists.");
+  expect(again.out).toContain("changes=0");
+  expect(log()).not.toContain("build");
+
+  // Back to vm on this machine: the KVM check stops it.
+  const vm = hostSteps(tpl("vm"));
+  expect(vm.code).toBe(1);
+  expect(vm.out).toContain("this machine cannot run VMs");
+});

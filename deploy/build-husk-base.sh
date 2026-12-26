@@ -8,8 +8,9 @@
 # keep the old one until the new one is ready. It then adds the control
 # plane's CA certificate: Claude Code in a husk connects to the model proxy
 # with TLS, and Caddy's certificate comes from its own CA. Last, it replaces
-# the old template. While it runs, the new VM uses one husk slot: 2 CPU,
-# 2 GiB, and 10 GiB of disk in the project husks.
+# the old template. While it runs, the new instance uses one husk slot:
+# 2 CPU, 2 GiB, and 10 GiB of disk in the project husks. It builds a VM, or a
+# container on a container host (HD_INSTANCE_KIND=container).
 #
 # deploy/build-husk-base.test.ts sources this file to test stop_next with a
 # fake incus. Only a run of the file runs main.
@@ -62,6 +63,20 @@ stop_next() {
   echo "Forced the stop of $vm."
 }
 
+# Prints the kind of the template: HD_INSTANCE_KIND from host-agent.env,
+# which hd-setup writes on a container host (#56), else vm. Fails for any
+# other value.
+base_kind() {
+  local kind=${HD_INSTANCE_KIND:-vm}
+  case $kind in
+    vm | container) printf '%s\n' "$kind" ;;
+    *)
+      echo "HD_INSTANCE_KIND in host-agent.env must be vm or container, not '$kind'." >&2
+      return 1
+      ;;
+  esac
+}
+
 main() {
   set -a
   # shellcheck source=/dev/null
@@ -81,7 +96,9 @@ main() {
     echo "Deleting $next from a build that did not finish"
     incus "${project[@]}" delete --force -- "$next"
   fi
-  /opt/holographic-donkey/app/husk/build-base.sh "$next"
+  local kind
+  kind=$(base_kind) || exit 2
+  /opt/holographic-donkey/app/husk/build-base.sh --kind "$kind" "$next"
 
   incus "${project[@]}" start -- "$next"
   for _ in $(seq 1200); do

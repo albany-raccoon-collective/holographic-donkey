@@ -249,9 +249,34 @@ test("the update takes a newer head only when each check it needs passed", () =>
   expect(
     decide({
       RUNS: incusRun,
-      CHECKS: checkRuns([ok("check"), ok("test-incus")]),
+      CHECKS: checkRuns([
+        ok("check"),
+        ok("test-incus"),
+        ok("test-incus-container"),
+      ]),
     }),
   ).toBe(`${NEW}|`);
+  // The container job of incus.yml counts too (#56).
+  expect(
+    decide({
+      RUNS: incusRun,
+      CHECKS: checkRuns([ok("check"), ok("test-incus")]),
+    }),
+  ).toBe(`|${NEW.slice(0, 12)}: the check test-incus-container is pending`);
+  expect(
+    decide({
+      RUNS: incusRun,
+      CHECKS: checkRuns([
+        ok("check"),
+        ok("test-incus"),
+        {
+          name: "test-incus-container",
+          status: "completed",
+          conclusion: "failure",
+        },
+      ]),
+    }),
+  ).toBe(`|${NEW.slice(0, 12)}: the check test-incus-container is failure`);
   const testIncus = (status: string, conclusion: string | null): Run[] => [
     ok("check"),
     { name: "test-incus", status, conclusion },

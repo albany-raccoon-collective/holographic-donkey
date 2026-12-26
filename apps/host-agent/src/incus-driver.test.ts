@@ -1194,11 +1194,13 @@ esac
 }
 
 test("a container whose agent answers late and whose systemd never runs fails within the one boot time limit, not a second one (#56 D4)", async () => {
-  // The boot clock moves only with the driver's pauses of 200 ms, so a slow
-  // stub under load does not move the deadline (#851). The agent fails at
-  // 0 and 200 ms and answers at 400 ms of the 1000 ms limit. The --wait
-  // checks then run at 400, 600, and 800 ms. A second limit for systemd
-  // would end at 1400 ms, after two more checks.
+  // The boot clock moves only with the driver's pauses, 10 times each
+  // 200 ms pause, so a slow stub under load does not move the deadline
+  // (#851). The agent fails at 0 and 2000 ms and answers at 4000 ms of the
+  // 10000 ms limit. The --wait checks then run at 4000, 6000, and 8000 ms.
+  // Each --wait check gets the rest of the limit as its real kill timeout,
+  // at least 2000 ms, so a slow stub start is not killed. A second limit
+  // for systemd would end at 14000 ms, after two more checks.
   const incus = bootStub("late-agent", 2, "maintenance");
   let now = 0;
   const sleeps: number[] = [];
@@ -1206,12 +1208,12 @@ test("a container whose agent answers late and whose systemd never runs fails wi
     project: "p",
     incus,
     kind: "container",
-    bootTimeoutMs: 1000,
+    bootTimeoutMs: 10_000,
     bootClock: {
       now: () => now,
       sleep: async (ms) => {
         sleeps.push(ms);
-        now += ms;
+        now += ms * 10;
       },
     },
   });
@@ -1220,7 +1222,7 @@ test("a container whose agent answers late and whose systemd never runs fails wi
   expect(error).toBeInstanceOf(JobFailure);
   expect(error.code).toBe("timeout");
   expect(error.message).toContain(
-    "did not reach the systemd state running or degraded within 1000 ms (last state: maintenance)",
+    "did not reach the systemd state running or degraded within 10000 ms (last state: maintenance)",
   );
   const lines = readFileSync(log, "utf8").split("\n");
   expect(lines.filter((l) => l.endsWith(" -- true"))).toHaveLength(3);
@@ -1232,7 +1234,7 @@ test("a container whose agent answers late and whose systemd never runs fails wi
     lines.filter((l) => l.endsWith(" -- systemctl is-system-running")),
   ).toHaveLength(0);
   expect(sleeps).toEqual([200, 200, 200, 200, 200]);
-  expect(now).toBe(1000);
+  expect(now).toBe(10_000);
 });
 
 test("a container whose agent answers only after the whole boot time limit still names the last systemd state (#826)", async () => {

@@ -421,11 +421,11 @@ This applies to every pull request from an author or investigator thread, includ
 ```bash
 sha=$(gh pr view <n> --json headRefOid --jq .headRefOid)
 gh pr checks <n>
-gh api repos/<owner>/<repo>/commits/$sha/status --jq '.statuses[] | select(.context=="review/agent") | [.state, .creator.login] | @tsv'
+gh api repos/<owner>/<repo>/commits/$sha/statuses --jq '[.[] | select(.context=="review/agent")][0] | [.state, .creator.login] | @tsv'
 gh pr merge <n> --squash --match-head-commit $sha
 ```
 
-On the HD path, also check the creator of `review/agent` on the head. It must be the HD App bot (the status from `submit_review`) or your own login (your fallback). If it is another account, do not merge, and find the cause.
+On the HD path, also check the creator of `review/agent` on the head. The `statuses` endpoint gives the newest status first, and only it gives the creator. It must be the HD App bot (the status from `submit_review`) or your own login (your fallback). If it is another account, do not merge, and find the cause.
 If the head moved after the review, ask the reviewer for a new review first. After the merge, subscribe this thread to CI on the merge commit with `amp.create_github_subscription` (`filter_kind: 'ci'`, the merge commit SHA, `branch` set to the base branch). On the HD path, write the pull request and its head SHA to the state file, and check CI on the merge commit at each wake (step 4 of "Wake and poll"). If CI fails on the merge commit, open an issue for the fix.
 
 - **Merge queue.** If the base branch uses a merge queue, the same `gh pr merge` command adds the pull request to the queue. Add it only when every check that ran on the exact head is green. A check that runs but is not yet required still blocks, even though GitHub lets the pull request pass. If the queue removes the pull request, find the cause before you add it again. The merge commit exists only after the queue merges it: subscribe to CI then, or on the HD path, poll for it.

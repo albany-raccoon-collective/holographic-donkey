@@ -582,6 +582,105 @@ push_release() {
   incus file push --project hd --uid 0 --gid 0 --mode 0644 "$1" "hd-control$auto_release_file" >/dev/null
 }
 
+# --- needrestart (#797) ----------------------------------------------------
+
+# After a security update of a library, such as libexpat1, needrestart
+# restarts the services that use the old library. A restart of incusd cuts
+# each open event stream and exec of the host agent and of CI jobs. So
+# needrestart must not restart incus or the hd-* units (the "held" units).
+# The library is still updated. restart_held_units restarts the held units
+# at the next update of HD, when no turn runs.
+needrestart_conf=/etc/needrestart/conf.d/50-holographic-donkey.conf
+# The tests use another path.
+needrestart_bin=/usr/sbin/needrestart
+
+# True if needrestart must not restart the unit $1. needrestart_text holds
+# the same units as Perl regexes.
+held_unit() { [[ $1 == incus.service || $1 == incus.socket || $1 == hd-* ]]; }
+
+# The text of $needrestart_conf. needrestart reads it as Perl. A value of 0
+# in override_rc means: do not restart. \z, not $, because qr() puts a
+# variable such as $) into the regex.
+needrestart_text() {
+  cat <<'EOF'
+# Written by hd-setup of Holographic Donkey (#797). Do not change it here:
+# hd-setup writes it again.
+# needrestart does not restart these units after a library update, because a
+# restart of incusd cuts the running husk turns and CI jobs. hd-setup
+# restarts them at the next update of Holographic Donkey, when no turn runs.
+$nrconf{override_rc}->{qr(^incus\.service\z)} = 0;
+$nrconf{override_rc}->{qr(^incus\.socket\z)} = 0;
+$nrconf{override_rc}->{qr(^hd-)} = 0;
+EOF
+}
+
+# Writes $needrestart_conf if needrestart is installed. uninstall removes it.
+ensure_needrestart() {
+  if [[ ! -d ${needrestart_conf%/*} ]]; then
+    return 0
+  fi
+  put_text "$(needrestart_text)" "$needrestart_conf" 0644
+}
+
+# Prints the held units to restart, one on each line, from the output $1 of
+# `needrestart -b`: each held unit that uses an old library, incus first.
+# Not hd-auto-update.service, which runs this update, and not
+# hd-backup.service, a backup that its next start runs with the new
+# libraries.
+held_restarts() {
+  local line unit first=() rest=()
+  while IFS= read -r line; do
+    [[ $line == 'NEEDRESTART-SVC: '* ]] || continue
+    unit=${line#NEEDRESTART-SVC: }
+    [[ $unit =~ ^[A-Za-z0-9@._:-]+$ ]] && held_unit "$unit" || continue
+    case $unit in
+    hd-auto-update.service | hd-backup.service) ;;
+    incus.socket) first=(incus.socket "${first[@]}") ;;
+    incus.service) first+=("$unit") ;;
+    *) rest+=("$unit") ;;
+    esac
+  done <<<"$1"
+  if ((${#first[@]} + ${#rest[@]})); then printf '%s\n' "${first[@]}" "${rest[@]}"; fi
+}
+
+# The step of an update after the wait for idle and before the install:
+# writes $needrestart_conf, and restarts the held units that use an old
+# library. The install then restarts the host agent, so it connects to the
+# new incusd. Fails, with the result of the run, if incusd does not answer.
+held_restart() {
+  ensure_needrestart || say "Warning: cannot write $needrestart_conf."
+  if ! restart_held_units; then
+    auto_result "error: incusd does not answer after its restart for a new library. The update did not start. The next check tries again."
+    return 1
+  fi
+}
+
+# Restarts the held units that use an old library, and logs each one. Call
+# it only when the update has waited for idle. Fails only if incusd does not
+# answer after its restart.
+restart_held_units() {
+  local out unit units incus_restarted=''
+  [[ -x $needrestart_bin ]] || return 0
+  if ! out=$("$needrestart_bin" -b 2>/dev/null); then
+    say "Warning: needrestart -b failed, so this update restarts no unit for a new library."
+    return 0
+  fi
+  mapfile -t units < <(held_restarts "$out")
+  if ((${#units[@]} == 0)); then
+    say "needrestart: no incus or hd-* unit uses an old library."
+    return 0
+  fi
+  for unit in "${units[@]}"; do
+    say "Restart $unit: needrestart says that it uses an old library."
+    systemctl restart "$unit" || say "Warning: cannot restart $unit."
+    if [[ $unit == incus.* ]]; then incus_restarted=1; fi
+  done
+  if [[ -n $incus_restarted ]] && ! incus admin waitready --timeout=60 >/dev/null 2>&1; then
+    say "incusd does not answer 60 seconds after its restart."
+    return 1
+  fi
+}
+
 # --- Shared with hd-setup ---------------------------------------------------
 
 # Takes the lock that install, add-host, update, uninstall, auto-update on,
@@ -718,6 +817,7 @@ auto_apply() {
   aunset WAIT_SINCE
   dump=$backups/pre-update-${old:0:12}-${new:0:12}.dump
   say "Update from ${old:0:12} to ${new:0:12}."
+  if ! held_restart; then return 1; fi
   if ! git -C "$src" checkout --quiet --detach "$new"; then
     auto_result "error: cannot check out ${new:0:12} in $src"
     return 1
@@ -912,6 +1012,7 @@ auto_apply_host() {
   aunset WAIT_SINCE
   aunset WAIT_TARGET
   say "Update hd-host from ${old:0:12} to ${new:0:12}."
+  if ! held_restart; then return 1; fi
   if ! git -C "$src" checkout --quiet --detach "$new"; then
     auto_result "error: cannot check out ${new:0:12} in $src"
     return 1

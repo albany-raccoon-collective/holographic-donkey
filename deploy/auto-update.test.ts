@@ -122,10 +122,13 @@ const approved = JSON.stringify([review()]);
 function sh(body: string, env: Record<string, string> = {}, cli = false) {
   const vars = `state_dir=${dir} backups=/var/backups/holographic-donkey deploy=${dir}/deploy
 state=${dir}/setup-state`;
+  // No real needrestart: its config and its binary are in the test directory.
+  const noNeedrestart = `needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart`;
   const source = cli
     ? `
 . ${hdSetup}
 ${vars}
+${noNeedrestart}
 id() { echo 0; }
 cmp() { true; }
 put_unit() { say "unit $1"; }
@@ -139,6 +142,7 @@ step() { say "== $*"; }
 change() { say "+ $*"; }
 die() { say "die: $*"; exit 1; }
 . ${lib}
+${noNeedrestart}
 `;
   const prelude = `
 set -euo pipefail
@@ -348,6 +352,45 @@ test("a run waits while turns run, keeps the wait start, and forces after 1 hour
   sh(`aset WAIT_SINCE $(( $(date +%s) - 3600 )); auto_run`, { RUNNING: "2" });
   expect(read("calls")).toContain(`update ${NEW}`);
   expect(value("WAIT_SINCE")).toBeUndefined();
+});
+
+// A fake needrestart that says incus.service uses an old library, and stubs
+// that record the restart and the wait for incusd in `calls` (#797).
+// FAIL_READY makes the wait fail.
+const heldIncus = `needrestart_bin=$state_dir/needrestart
+printf '#!/bin/sh\\necho "NEEDRESTART-SVC: incus.service"\\n' >"$needrestart_bin"
+chmod +x "$needrestart_bin"
+systemctl() { call "systemctl $*"; }
+incus() { call "incus $*"; [[ -z \${FAIL_READY:-} ]]; }
+`;
+
+test("a run restarts the held units that use an old library only after the wait for idle, and before the update", () => {
+  sh(`${heldIncus}auto_run`, { RUNNING: "2" });
+  expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
+  expect(read("calls")).toBe("");
+
+  const r = sh(`${heldIncus}auto_run`);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "Restart incus.service: needrestart says that it uses an old library.",
+  );
+  expect(read("calls")).toBe(
+    `systemctl restart incus.service\nincus admin waitready --timeout=60\nupdate ${NEW}\nrebuild ${OLD} ${NEW}\n`,
+  );
+});
+
+test("a run that restarts incusd for a new library and gets no answer does not update, and the next check tries again", () => {
+  const r = sh(`${heldIncus}auto_run`, { FAIL_READY: "1" });
+  expect(r.code).toBe(1);
+  expect(read("calls")).toBe(
+    "systemctl restart incus.service\nincus admin waitready --timeout=60\n",
+  );
+  expect(value("LAST_RESULT")).toBe(
+    "error: incusd does not answer after its restart for a new library. The update did not start. The next check tries again.",
+  );
+  expect(value("UPDATING")).toBeUndefined();
+  expect(read("auto-update.failed")).toBe("");
+  expect(read("ctl")).not.toContain("mv");
 });
 
 test("a run updates when no turn runs, and records the result", () => {
@@ -1726,6 +1769,19 @@ test("on a second machine, a check installs the control plane's commit in hd-hos
   expect(released()).toEqual([]);
   // It never reads the head of the branch: it follows the control plane.
   expect(read("ctl")).toBe("");
+});
+
+test("on a second machine, a check restarts the held units that use an old library before it installs, and does not install if incusd does not answer", () => {
+  expect(hostRun({}, heldIncus).code).toBe(0);
+  expect(read("calls")).toBe(
+    `systemctl restart incus.service\nincus admin waitready --timeout=60\nupdate ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`,
+  );
+  rmSync(join(dir, "calls"));
+  expect(hostRun({ FAIL_READY: "1" }, heldIncus).code).toBe(1);
+  expect(read("calls")).toBe(
+    "systemctl restart incus.service\nincus admin waitready --timeout=60\n",
+  );
+  expect(value("UPDATING")).toBeUndefined();
 });
 
 test("on a second machine, a commit that is null, deployed, not on the branch, older, or without an approval does not update, and the check says why", () => {

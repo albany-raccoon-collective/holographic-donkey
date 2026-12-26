@@ -33,6 +33,7 @@ function plan(freeGiB: number, vars = "", role = "control") {
   const body = `
 set -euo pipefail
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state_dir=${dir} state=${dir}/setup-state meminfo=${dir}/meminfo
 role=${role} assume_yes=1
 projects='' husk_cpu='' husk_memory='' husk_instances='' husk_disk=''
@@ -551,6 +552,7 @@ function projects(body: string) {
   );
   return bash(`
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state=${dir}/setup-state P=${p} role=control pool=hd
 husk_cpu='' husk_memory=15GiB husk_instances=8 husk_disk=120GiB backup_limit_mib=''
 incus() {
@@ -634,6 +636,7 @@ test("hd-setup warns about an Incus older than 7.6, and does not stop", () => {
 // the stub fail with SIGPIPE, and pipefail fails the step (#397).
 test("install takes the first storage pool when the machine has more than one", () => {
   const r = bash(`. ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state=${dir}/setup-state
 apt-get() { :; }
 wait_for() { :; }
@@ -656,6 +659,7 @@ ensure_incus`);
 test("proxy_device stops when a program listens on the port on all addresses, and not on another address", () => {
   const run = (first: string) =>
     bash(`. ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 lan_address=192.168.1.20 control_ip=10.77.0.10
 exists() { return 1; }
 ensure_device() { echo "device $*"; }
@@ -768,6 +772,7 @@ function backupLimit(flag: string, running = "") {
   const body = `
 set -euo pipefail
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 host_env=${dir}/host-agent.env
 in_host() {
   if [[ $1 == systemctl ]]; then
@@ -872,6 +877,7 @@ function hostAgent(token: boolean, flag: string, env = ENV, running = "") {
   writeFileSync(join(dir, "ca.crt"), "ca\n");
   return bash(`
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state=${dir}/setup-state host_env=${dir}/host-agent.env ca_file=${dir}/ca.crt
 role=control host_id=chocolate portal_domain=local api_url=https://10.77.0.1:8443
 repo_url=https://example.invalid/repo.git branch=main
@@ -974,6 +980,7 @@ test("update writes HD_BASE_VM before it changes a container, and a failed write
   const update = (base: string, release = "24.04") =>
     bash(`
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 calls=${dir}/calls
 backup_limit_mib='' commit='' branch=main deploy=${dir}/deploy
 id() { echo 0; }
@@ -1035,6 +1042,7 @@ test("update on a second machine installs the control plane's commit by default,
     rmSync(join(dir, "calls"), { force: true });
     return bash(`
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 calls=${dir}/calls state_dir=${dir} state=${dir}/setup-state
 backup_limit_mib='' commit='' branch=main deploy=${dir}/deploy ${flags}
 id() { echo 0; }
@@ -1137,6 +1145,7 @@ test("ensure_networks stops before it writes the husk rules if husk-input.nft ca
       "-c",
       `set -euo pipefail
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 deploy=${dir} net=10.77 changes=0 state=${dir}/setup-state
 control_ip=10.77.0.10 lan_subnet=192.168.1.0/24 remote_hosts=0
 ip() { :; }; ensure_acl() { :; }; ensure_bridge() { :; }; ensure_api() { :; }
@@ -1168,6 +1177,7 @@ function lanRun(vars = "") {
       "-c",
       `set -euo pipefail
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 deploy=${import.meta.dir} net='' changes=0 state=${dir}/setup-state
 lan_address='' lan_subnet='' host_id=hd-test commit='' branch=main remote_hosts=0
 control_ip=10.77.0.10
@@ -1370,6 +1380,7 @@ function ufwRun(vars: string) {
       "-c",
       `set -euo pipefail
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state=${dir}/setup-state changes=0 net=10.77 role=control
 api_host=10.77.0.1 api_port=8443 control_ip=10.77.0.10 remote_hosts=0
 ${vars}
@@ -1576,6 +1587,7 @@ function hostSteps(body: string) {
 # These steps delete files. Never run them as the real root.
 if ((EUID == 0)); then echo "refusing to run as root" >&2; exit 3; fi
 . ${join(deployDir, "hd-setup")}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state_dir=${state} state=${state}/setup-state deploy=${deployDir}
 backups=${dir}/backups key_keep=${dir}/backups-key
 unit_dir=${dir}/units portal_mdns_bin=${dir}/sbin/hd-portal-mdns
@@ -1956,6 +1968,7 @@ test("hd-portal-mdns announces portal names up to its cap, and stops the ones th
 
 test("ensure_api sets core.https_address as key=value, as Incus asks", () => {
   const r = bash(`. ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state=${dir}/setup-state gateway=10.77.0.1
 incus() {
   case "$*" in
@@ -1992,6 +2005,7 @@ function upgrade(body: string, install = ":") {
   return bash(`
 if ((EUID == 0)); then echo "refusing to run as root" >&2; exit 3; fi
 . ${hdSetup}
+needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart
 state_dir=${state} state=${state}/setup-state backups=${dir}/backups
 health_tries=1 health_settle=0 assume_yes=1 remote_hosts=0
 I=${dir}/inst N=${dir}/dns P=${dir}/project

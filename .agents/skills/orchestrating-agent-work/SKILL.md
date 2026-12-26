@@ -84,7 +84,11 @@ So use a subthread in a running husk first:
 - **Investigator or probe:** start it as a subthread of a husk of the same track or of a related issue, when one is running.
 - **Second author:** start it as a subthread of a running author husk only for a small or light issue. It works in its own worktree and on its own branch.
 - **New husk:** use `start_thread` only when no husk that fits is running, or when the husks that fit are full.
-  Until #786 gives a limit, a husk of 4 CPU and 8 GiB is full when two of its subthreads have a queued or running turn. The turn of the owner thread does not count.
+  The server runs at most `max(2, huskSize.cpus)` turns at one time in one husk, or the `MAX_TURNS_PER_HUSK` limit (1 to 16) if an admin set it (#786).
+  A turn over the limit waits with `waiting: "husk"`, and starts when a turn of the husk ends.
+  A husk is full when a turn of one of its threads waits with `waiting: "husk"`.
+  Start no new subthread in a full husk. Use another husk that fits, or `start_thread`.
+  The limit does not replace the husk lock: each brief for a subthread still says to run one full check at a time with `flock /tmp/hd-check.lock` (#785).
 - Each brief for a subthread says this, with real values:
 
 ```text

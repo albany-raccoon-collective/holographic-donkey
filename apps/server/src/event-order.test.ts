@@ -247,6 +247,9 @@ test("end() publishes its turn.ended before a later event of the thread (#568)",
   });
   const running = await runningTurn(alice, threadId);
   const queued = await queuedTurn(alice, threadId);
+  // The message's pump runs after its reply. Under load it can run after the
+  // commit of end() below, and start the queued turn before the cancel (#824).
+  await h.app.services.turns.idle();
   const live = openStream(alice, threadId);
   await live.ready;
   // Hold end() on its gh token open, after its commit.
@@ -277,8 +280,13 @@ test("end() publishes its turn.ended before a later event of the thread (#568)",
     {},
   );
   expect(cancel.status).toBe(202);
+  expect(cancel.body.turn.status).toBe("cancelled");
   release();
-  const all = (await storedEvents(alice, threadId)).events;
+  let all: Stored[] = [];
+  await until(async () => {
+    all = (await storedEvents(alice, threadId)).events;
+    return all.length >= 3;
+  });
   expect(all.map((e) => [e.event.type, e.event.turnId])).toEqual([
     ["turn.started", running.turnId],
     ["turn.ended", running.turnId],

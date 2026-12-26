@@ -35,11 +35,22 @@ const SHORT: Partial<LifecycleSettings> = {
 let h: Harness;
 let huskServer: http.Server | undefined;
 afterEach(async () => {
+  slowGate.until = 0;
+  slowGate.held = [];
   huskServer?.closeAllConnections();
   huskServer?.close();
   huskServer = undefined;
   await h?.close();
 });
+
+/**
+ * The husk holds each `/slow` reply until `until` `/slow` requests have
+ * arrived, then answers all of them, and answers later ones at once (#825).
+ */
+const slowGate: { until: number; held: (() => void)[] } = {
+  until: 0,
+  held: [],
+};
 
 interface Seen {
   url: string;
@@ -54,9 +65,13 @@ async function startHuskServer(seen: Seen[]): Promise<number> {
       "__Host-hd_portal=from-husk; Path=/; Secure",
       "app=2; Path=/",
     ]);
-    // A slow page keeps its connection busy for a while.
-    const delay = req.url?.startsWith("/slow") ? 200 : 0;
-    setTimeout(() => res.end(`hello ${req.url}`), delay);
+    const reply = () => res.end(`hello ${req.url}`);
+    // A slow page keeps its connection busy until `slowGate` opens.
+    if (!req.url?.startsWith("/slow")) return reply();
+    slowGate.held.push(reply);
+    if (slowGate.held.length < slowGate.until) return;
+    for (const held of slowGate.held.splice(0)) held();
+    slowGate.until = 0;
   });
   server.on("upgrade", (req, socket) => {
     seen.push({ url: req.url ?? "", headers: req.headers });
@@ -736,6 +751,10 @@ test("33 requests at the same time reuse the 32 channels of a husk, and an idle 
   await register(alice, threadId, 3001);
   const host = hostOf(threadId, 3000);
   const cookie = await login(alice, host);
+  // The husk answers when 32 requests are in it, so every channel is busy at
+  // the same time. The 33rd can arrive only after a reply, on a reused
+  // channel: a gate of 33 would never open.
+  slowGate.until = 32;
   const started = Date.now();
   const replies = await Promise.all(
     Array.from({ length: 33 }, (_, i) => portal(`/slow${i}`, { host, cookie })),

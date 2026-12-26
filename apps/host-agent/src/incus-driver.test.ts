@@ -18,6 +18,7 @@ import {
   Tail,
 } from "./driver.ts";
 import {
+  BOOT_TIMEOUT_MS,
   IncusDriver,
   POOL_ERROR_LOG_INTERVAL_MS,
   POOL_MARGIN_GIB,
@@ -1469,6 +1470,98 @@ for (const kind of ["vm", "container"] as const) {
     expect(calls.includes("getent")).toBe(false);
   });
 }
+
+/** A boot clock that moves only with the driver's pauses, `step` ms for each pause. */
+function steppedClock(step: number) {
+  const clock = {
+    now: 0,
+    sleeps: 0,
+    boot: {
+      now: () => clock.now,
+      sleep: async () => {
+        clock.sleeps++;
+        clock.now += step;
+      },
+    },
+  };
+  return clock;
+}
+
+test("the boot time limit is 600 s by default (#853)", async () => {
+  expect(BOOT_TIMEOUT_MS).toBe(600_000);
+  const incus = bootStub("never-default", -1, "running");
+  // Each pause moves the clock 60 s, so the wait ends after 10 checks.
+  const clock = steppedClock(60_000);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    bootClock: clock.boot,
+    log: () => {},
+  });
+  writeFileSync(log, "");
+  const error = await driver.wake("husk-1").catch((e) => e);
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(error.message).toBe(
+    `VM ${vmName("husk-1")} did not answer incus exec within 600000 ms`,
+  );
+  expect(clock.now).toBe(600_000);
+  expect(
+    readFileSync(log, "utf8")
+      .split("\n")
+      .filter((l) => l.endsWith(" -- true")),
+  ).toHaveLength(10);
+});
+
+test("the bootTimeoutMs option replaces the 600 s default (#853)", async () => {
+  const incus = bootStub("never-option", -1, "running");
+  const clock = steppedClock(60_000);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    bootTimeoutMs: 120_000,
+    bootClock: clock.boot,
+    log: () => {},
+  });
+  const error = await driver.wake("husk-1").catch((e) => e);
+  expect(error.message).toBe(
+    `VM ${vmName("husk-1")} did not answer incus exec within 120000 ms`,
+  );
+  expect(clock.now).toBe(120_000);
+});
+
+for (const kind of ["vm", "container"] as const) {
+  test(`a ${kind} boot logs one line with the instance name and the seconds (#853)`, async () => {
+    // The agent fails 3 times, so the boot takes 3 pauses of 1.5 s.
+    const incus = bootStub(`log-${kind}`, 3, "running");
+    const clock = steppedClock(1_500);
+    const logged: string[] = [];
+    const driver = new IncusDriver({
+      project: "p",
+      incus,
+      kind,
+      bootClock: clock.boot,
+      dnsTimeoutMs: 100,
+      log: (message) => logged.push(message),
+    });
+    await driver.wake("husk-1").catch(() => {});
+    const boots = logged.filter((m) => m.includes("booted"));
+    expect(boots).toEqual([`husk ${vmName("husk-1")} booted in 4.5 s`]);
+  });
+}
+
+test("a boot that times out logs no boot time (#853)", async () => {
+  const incus = bootStub("never-log", -1, "running");
+  const logged: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    bootClock: steppedClock(60_000).boot,
+    log: (message) => logged.push(message),
+  });
+  await driver.wake("husk-1").catch(() => {});
+  expect(logged.filter((m) => m.includes("booted"))).toEqual([]);
+});
 
 /** A stub `incus` that writes `stderr` to stderr and exits with `code`. */
 function failing(name: string, code: number, stderr: string): string {

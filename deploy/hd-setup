@@ -667,6 +667,17 @@ unset_husk_cpu() {
   sed -i '/^set HUSK_CPU=/d' "$state"
 }
 
+# Incus forbids privileged containers and nesting in a restricted project.
+# A container host sets this again on each install, add-host, and update, so
+# a manual change does not stay (#56 D4). The host agent also refuses to
+# start without it. The kind comes from husk_kind or the install state.
+ensure_container_restrictions() {
+  local kind=${husk_kind:-$(setting HUSK_KIND)}
+  [[ $kind == container ]] || return 0
+  converge project husks -- restricted.containers.privilege=unprivileged \
+    restricted.containers.nesting=block
+}
+
 # Says one time that --husk-cpu or a saved HUSK_CPU has no effect now.
 warn_husk_cpu() {
   local value=${husk_cpu:-}
@@ -685,13 +696,7 @@ ensure_projects() {
   ensure_project husks hdhusk0 10GiB limits.memory="$husk_memory" \
     limits.instances="$husk_instances" limits.disk="$husk_disk"
   unset_husk_cpu
-  # Incus forbids privileged containers and nesting in a restricted project.
-  # A container host sets this again, so a manual change does not stay
-  # (#56 D4). The host agent also refuses to start without it.
-  if [[ ${husk_kind:-vm} == container ]]; then
-    converge project husks -- restricted.containers.privilege=unprivileged \
-      restricted.containers.nesting=block
-  fi
+  ensure_container_restrictions
   # Bridge ACLs do not filter traffic inside one bridge, so port isolation
   # keeps the husks of different people away from each other.
   ensure_device husks profile default eth0 nic network=hdhusk0 name=eth0 security.port_isolation=true
@@ -2220,6 +2225,7 @@ cmd_update() {
   ensure_base_vm
   # Before the template build, which needs room in the project husks.
   unset_husk_cpu
+  ensure_container_restrictions
   for name in hd-control hd-host; do
     [[ $name == hd-control && $role != control ]] && continue
     step "Update $name"

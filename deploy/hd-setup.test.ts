@@ -2948,3 +2948,33 @@ cmd_status`);
   expect(vm.code).toBe(0);
   expect(vm.out).toContain("Husk kind: vm\n");
 });
+
+test("update sets the container restrictions of the project husks again on a container host, a second update changes nothing, and a VM host gets none", () => {
+  // Stops each update at its first container, after the project steps.
+  const update = `id() { echo 0; }; take_lock() { :; }; repo_settings() { :; }
+ensure_base_vm() { :; }; step() { exit 0; }
+commit='' branch=main`;
+  const container = projects(`${update}
+echo "set HUSK_KIND=container" >>"$state"
+incus project set husks restricted.containers.nesting=allow
+(cmd_update)
+echo SECOND
+(cmd_update)`);
+  expect(container.code).toBe(0);
+  const [first, second] = container.out.split("SECOND");
+  expect(first).toContain(
+    "project husks: restricted.containers.privilege=unprivileged",
+  );
+  expect(first).toContain("project husks: restricted.containers.nesting=block");
+  expect(second).not.toContain("restricted.containers");
+  const husks = project("husks");
+  expect(husks).toContain("restricted.containers.privilege=unprivileged\n");
+  expect(husks).toContain("restricted.containers.nesting=block\n");
+  expect(husks).not.toContain("nesting=allow");
+
+  rmSync(join(dir, "projects"), { recursive: true });
+  const vm = projects(`${update}
+cmd_update`);
+  expect(vm.code).toBe(0);
+  expect(project("husks")).not.toContain("restricted.containers");
+});

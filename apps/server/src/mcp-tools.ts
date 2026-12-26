@@ -252,7 +252,7 @@ export function mcpTools(s: Services): McpTool[] {
     {
       name: "update_project",
       description:
-        "Change the husk size of a project that you created: huskSize { cpus, memoryMiB, diskGiB }. It changes the project as PATCH /api/projects/:id does, with its errors: a project that is not yours, or that does not exist, gets not-found, and a size under 1 CPU, 256 MiB memory, or 1 GiB disk, or a part that is not an integer, gets invalid-request. The server does not check the size against the hosts: a husk that no host has room for waits for room. New husks get the new size. Running husks keep their size until they are made again, such as after delete_husk. Without huskSize, nothing changes. Returns the project.",
+        "Change the husk size of a project that you created: huskSize { cpus, memoryMiB, diskGiB }. It changes the project as PATCH /api/projects/:id does, with its errors: a project that is not yours, or that does not exist, gets not-found, and a size under 1 CPU, 256 MiB memory, or 1 GiB disk, or a part that is not an integer, gets invalid-request. A size that no one registered host can hold in all parts (CPUs, memory, and disk; only vm hosts for a nestedIncus project) gets husk-size-too-large, with the part and the largest host value; with no such host, each size is taken. New husks get the new size. Running husks keep their size until they are made again, such as after delete_husk. Without huskSize, nothing changes. Returns the project.",
       input: UpdateProjectToolInputSchema,
       scope: "send",
       handler: async (caller, args) => {

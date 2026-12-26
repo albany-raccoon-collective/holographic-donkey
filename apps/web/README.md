@@ -97,6 +97,8 @@ It is in the sidebar's Deleted section, which starts collapsed and loads its thr
 Its page shows the history read-only, with no composer and no husk actions, and only Alice sees Undelete.
 Like the server, the fake keeps a deleted thread, and each write to it gets 409 `thread-deleted`.
 A deleted subthread cannot be undeleted, so the fake answers its Undelete with the server's message.
+The Store page of `ceceradio/holographic-donkey` (#773), from Store on its Projects card, has two keys in the project scope: `notes/plan.md` with three versions and HTML in its text, which shows as text, and the file `logo.bin`, which shows as base64. The scope "Thread: Codeword notes" has `state.json`.
+Bob is a member of "Codeword notes", so he reads the store at `/projects/proj-1/store`, but he gets no Delete, and the fake answers his delete with 403, as the server does.
 Alice left "Bob's old spike" after she sent a turn there, so her Usage panel names it with the mark "Left" and no link.
 
 `bun run build` writes the production files to `dist/`.
@@ -114,6 +116,7 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 | `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
 | `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
+| `src/pages/store.tsx` | The project Store page, `/projects/:id/store` (#773): the keys of the project scope or of one thread's scope, with the project's usage; a value and its versions as text; and Delete, which asks first, for the project's owner only |
 | `src/pages/peers.tsx` | Settings › Peers (#709): each peer's mode, linked threads, allowed senders, token, and message log |
 | `src/peerNames.ts` | The names of the reader's own peers, for the "From peer" mark, from one `GET /api/peers` |
 | `src/thread/Pin.tsx` | The Pin / Unpin control of a sidebar row and of the thread page, and the groups in Pinned, newest pin first (#784) |

@@ -115,6 +115,75 @@ describe("next after login", () => {
   });
 });
 
+describe("the Store page route (#773)", () => {
+  test("/projects/:id/store opens the Store page with the sidebar's threads of the project", async () => {
+    const thread = (id: string, projectId: string, title: string) =>
+      ({
+        id,
+        projectId,
+        repo: "owner/repo",
+        title,
+        creatorUserId: alice.id,
+        members: [alice],
+        husk: null,
+        activeTurnId: null,
+        turnQueued: false,
+        archivedAt: null,
+        deletedAt: null,
+        visibility: "private",
+        member: true,
+        parentThreadId: null,
+        depth: 0,
+        kind: "thread",
+        huskThreadId: null,
+        restoreFailed: null,
+        notices: [],
+        createdAt: "2026-12-10T00:00:00Z",
+        updatedAt: "2026-12-10T00:00:00Z",
+      }) as Thread;
+    history.replaceState(null, "", "/projects/proj%2F1/store");
+    net.answer("GET /api/session", {
+      status: 200,
+      body: { user: alice, stage: "active", csrfToken: "t" },
+    });
+    net.answer("GET /api/threads", {
+      status: 200,
+      body: {
+        threads: [
+          thread("t-1", "proj/1", "In the project"),
+          thread("t-2", "proj-2", "Not in it"),
+        ],
+      },
+    });
+    net.answer("GET /api/projects/proj%2F1", {
+      status: 200,
+      body: {
+        project: { id: "proj/1", repo: "owner/repo", ownerUserId: alice.id },
+      },
+    });
+    net.answer("GET /api/projects/proj%2F1/store", {
+      status: 200,
+      body: {
+        keys: [],
+        nextAfter: null,
+        usage: { keys: 0, bytes: 0, maxKeys: 1000, maxBytes: 104857600 },
+      },
+    });
+    const page = await render(<App />);
+    await settle();
+    expect(page.querySelector("main h1")?.textContent).toBe(
+      "Store of owner/repo",
+    );
+    const options = [...page.querySelectorAll("main select option")].map(
+      (o) => o.textContent,
+    );
+    expect(options).toEqual([
+      "The project (each thread)",
+      "Thread: In the project",
+    ]);
+  });
+});
+
 describe("logout (#709)", () => {
   test("drops the peer names, so the next user gets a new GET /api/peers", async () => {
     forgetPeerNames();

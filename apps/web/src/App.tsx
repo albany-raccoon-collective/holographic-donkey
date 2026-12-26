@@ -18,6 +18,7 @@ import {
 import { PeersPage } from "./pages/peers.tsx";
 import { GithubPage, ProjectsPage } from "./pages/projects.tsx";
 import { ReauthDialog, SecurityPage } from "./pages/security.tsx";
+import { StorePage } from "./pages/store.tsx";
 import { NewThreadPage, ThreadPage } from "./pages/threads.tsx";
 import { forgetPeerNames } from "./peerNames.ts";
 import { Link, navigate, useLocation } from "./router.tsx";
@@ -191,6 +192,17 @@ function ActivePage({
         me={user}
         onSessionEnded={onLoggedOut}
         onChanged={onThreadChanged}
+        threads={threads}
+      />
+    );
+  }
+  const storeProject = segment(path.match(/^\/projects\/([^/]+)\/store$/)?.[1]);
+  if (storeProject) {
+    return (
+      <StorePage
+        key={storeProject}
+        projectId={storeProject}
+        me={user}
         threads={threads}
       />
     );

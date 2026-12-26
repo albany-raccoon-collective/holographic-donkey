@@ -41,6 +41,10 @@ import {
   type ProjectView,
   type AutoUpdateInfo as ProtocolAutoUpdateInfo,
   type Session as ProtocolSession,
+  type StoreItemView as ProtocolStoreItemView,
+  type StoreKeyInfo as ProtocolStoreKeyInfo,
+  type StoreListResult as ProtocolStoreListResult,
+  type StoreVersion as ProtocolStoreVersion,
   type StreamFrame as ProtocolStreamFrame,
   type Thread as ProtocolThread,
   type TurnSource as ProtocolTurnSource,
@@ -56,6 +60,7 @@ import {
   type ServicesView,
   type SessionInfo,
   type SessionStage,
+  type StoreDeleteResult,
   type TemplateView,
   type ThreadNotice,
   type Turn,
@@ -148,6 +153,14 @@ export type { AnthropicCredential };
  * the secret; the server never sends such a secret to a husk.
  */
 export type SecretInfo = SecretListItem;
+/**
+ * The object store of a project (#773): `GET /api/projects/:id/store` and
+ * `GET /api/projects/:id/store/item`. A newer server can add a value kind.
+ */
+export type StoreVersion = Open<ProtocolStoreVersion>;
+export type StoreKeyInfo = Open<ProtocolStoreKeyInfo>;
+export type StoreListResult = Open<ProtocolStoreListResult>;
+export type StoreItemView = Open<ProtocolStoreItemView>;
 export type {
   AdminUser,
   HostInfo,
@@ -155,6 +168,7 @@ export type {
   PutSecretRequest,
   SecretListResponse,
   SecretResponse,
+  StoreDeleteResult,
 };
 /**
  * The auto-update state that `hd-setup` pushes into hd-control, as

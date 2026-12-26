@@ -199,11 +199,12 @@ const CURRENT_BACKUP = `(h.backup_host_id IS NOT NULL
 /**
  * When the sweeper stops and deletes an idle husk, in epoch milliseconds, if
  * nobody uses it first. Each is null while the husk is in another state.
- * `husk.husk_archived_at` is the `huskArchivedAt` of the husk. An archived
- * husk with a backup newer than its last use is deleted
- * `archivedDeleteAfterMs` after its last use and its archive, if that is
- * earlier than the normal deadline. A paused archived husk stops no later
- * than that, so the stop writes the backup first (#667). A husk with the
+ * `husk.husk_archived_at` is the `huskArchivedAt` of the husk. A husk with
+ * a backup newer than its last use is deleted `stoppedDeleteAfterMs` after
+ * its last use (#778). An archived one is deleted `archivedDeleteAfterMs`
+ * after its last use and its archive, if that is earlier (#667). Neither is
+ * later than the normal deadline. A paused husk stops no later than its
+ * delete time, so the stop writes the backup first. A husk with the
  * wake hold (`WAKE_HOLD` as `wake_hold`, #771) has no delete time.
  */
 export function idleDeadlines(
@@ -226,9 +227,15 @@ export function idleDeadlines(
   // keeps its work for `deleteAfterMs`. A paused husk shows the early time:
   // its stop comes first and writes the backup.
   const backedUp = husk.state === "paused" || hasCurrentBackup(husk);
-  if (husk.husk_archived_at != null && backedUp) {
-    const archived = Math.max(used, ms(husk.husk_archived_at));
-    deletesAt = Math.min(deletesAt, archived + settings.archivedDeleteAfterMs);
+  if (backedUp) {
+    deletesAt = Math.min(deletesAt, used + settings.stoppedDeleteAfterMs);
+    if (husk.husk_archived_at != null) {
+      const archived = Math.max(used, ms(husk.husk_archived_at));
+      deletesAt = Math.min(
+        deletesAt,
+        archived + settings.archivedDeleteAfterMs,
+      );
+    }
   }
   return {
     stopsAt:

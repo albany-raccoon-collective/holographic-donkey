@@ -136,6 +136,13 @@ export interface LifecycleSettings {
    * (#667). Not more than `deleteAfterMs`.
    */
   archivedDeleteAfterMs: number;
+  /**
+   * A stopped husk with a backup newer than its last use is deleted, with
+   * the backup kept, after this long without use (#778). A paused husk gets
+   * the same time, because its stop writes the backup first. Not more than
+   * `deleteAfterMs`.
+   */
+  stoppedDeleteAfterMs: number;
   /** Eviction skips a husk with an interaction in this window. */
   evictionWindowMs: number;
   /** How often the sweeper looks for idle husks. */
@@ -159,6 +166,7 @@ export const DEFAULT_LIFECYCLE: LifecycleSettings = {
   stopAfterMs: 60 * 60_000,
   deleteAfterMs: 7 * 24 * 60 * 60_000,
   archivedDeleteAfterMs: 60 * 60_000,
+  stoppedDeleteAfterMs: 24 * 60 * 60_000,
   evictionWindowMs: 20 * 60_000,
   sweepIntervalMs: 60_000,
   maxConcurrentTurns: 2,
@@ -193,6 +201,15 @@ function lifecycle(env: Record<string, string | undefined>): LifecycleSettings {
       "HUSK_ARCHIVED_DELETE_AFTER_SECONDS must not be more than HUSK_DELETE_AFTER_SECONDS.",
     );
   }
+  const stoppedDeleteAfterMs = seconds(
+    "HUSK_STOPPED_DELETE_AFTER_SECONDS",
+    Math.min(d.stoppedDeleteAfterMs, deleteAfterMs),
+  );
+  if (stoppedDeleteAfterMs > deleteAfterMs) {
+    throw new ConfigError(
+      "HUSK_STOPPED_DELETE_AFTER_SECONDS must not be more than HUSK_DELETE_AFTER_SECONDS.",
+    );
+  }
   return {
     pauseAfterWorkMs: seconds(
       "HUSK_PAUSE_AFTER_WORK_SECONDS",
@@ -205,6 +222,7 @@ function lifecycle(env: Record<string, string | undefined>): LifecycleSettings {
     stopAfterMs: seconds("HUSK_STOP_AFTER_SECONDS", d.stopAfterMs),
     deleteAfterMs,
     archivedDeleteAfterMs,
+    stoppedDeleteAfterMs,
     evictionWindowMs: seconds(
       "HUSK_EVICTION_WINDOW_SECONDS",
       d.evictionWindowMs,

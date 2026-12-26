@@ -1898,6 +1898,89 @@ test("an archived husk that a host reports as stopped, with no stop job, keeps t
   expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause", "delete"]);
 });
 
+// #778: a stopped husk with a backup newer than its last use is deleted
+// after `stoppedDeleteAfterMs`, archived or not. With these timers, such a
+// husk stops at 30 s and is deleted at 45 s; a husk with no current backup
+// is deleted at 60 s.
+const STOPPED: Partial<LifecycleSettings> = {
+  ...SHORT,
+  stoppedDeleteAfterMs: 45_000,
+};
+
+test("a stopped husk with a current backup is deleted after stoppedDeleteAfterMs with its backup kept (#778)", async () => {
+  const { alice, newThread } = await setup(STOPPED);
+  const fake = await host();
+  const threadId = await newThread();
+  const first = await workedThread(alice, threadId, fake);
+  const start = h.app.services.now().getTime();
+  h.advance(2_500);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("paused");
+  // A paused husk shows the early time: its stop writes the backup first.
+  const paused = (await threadOf(alice, threadId)).husk;
+  expect(paused.stopsAt).toBe(iso(start + 30_000));
+  expect(paused.deletesAt).toBe(iso(start + 45_000));
+  h.advance(27_500);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  expect(fake.agent.backups.has(first)).toBe(true);
+  expect((await threadOf(alice, threadId)).husk.deletesAt).toBe(
+    iso(start + 45_000),
+  );
+  h.advance(14_999);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(1);
+  await sweep();
+  expect(fake.agent.husks.get(first)).toBe("deleted");
+  expect(fake.jobs.filter((job) => job.kind === "delete")).toEqual([
+    { kind: "delete", huskId: first, keepBackup: true },
+  ]);
+  expect(fake.agent.backups.has(first)).toBe(true);
+
+  // The next message spawns a new husk from the backup.
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  const { id: second } = await huskOf(threadId);
+  expect(second).not.toBe(first);
+  expect(
+    fake.jobs.find((job) => job.kind === "spawn" && job.huskId === second),
+  ).toMatchObject({ restoreFrom: first });
+});
+
+test("a stopped husk with no current backup keeps the deleteAfterMs deadline (#778)", async () => {
+  const { alice, newThread } = await setup(STOPPED);
+  const fake = await host();
+  const threadId = await newThread();
+  const first = await workedThread(alice, threadId, fake);
+  const start = h.app.services.now().getTime();
+  h.advance(2_500);
+  await sweep();
+  expect((await huskOf(threadId)).state).toBe("paused");
+  await lockFree(threadId);
+  // The host reports the VM as stopped, as its reconcile after a restart
+  // does. No stop job ran, so no backup was written.
+  (
+    fake.agent as unknown as {
+      setState(huskId: string, state: string): void;
+    }
+  ).setState(first, "stopped");
+  await until(async () => (await huskOf(threadId)).state === "stopped");
+  expect(fake.agent.backups.has(first)).toBe(false);
+  expect((await threadOf(alice, threadId)).husk.deletesAt).toBe(
+    iso(start + 60_000),
+  );
+  h.advance(57_499);
+  await sweep();
+  expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause"]);
+  expect((await huskOf(threadId)).state).toBe("stopped");
+  h.advance(1);
+  await sweep();
+  expect(kinds(fake.jobs, first)).toEqual(["spawn", "pause", "delete"]);
+});
+
 // #668: a spawn that has no disk room deletes an idle husk, archived first.
 // Each husk uses 20 GiB, so a 50 GiB host has room for two.
 const SPAWN_NEED = {

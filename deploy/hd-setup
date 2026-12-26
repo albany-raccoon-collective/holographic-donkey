@@ -2001,8 +2001,8 @@ cmd_update() {
   local name old new answer
   # A second machine follows the control plane (#674): by default it
   # installs the commit that the control plane published.
+  if [[ $role == host ]]; then control_address=$(setting CONTROL_ADDRESS); fi
   if [[ -z $commit && $role == host ]]; then
-    control_address=$(setting CONTROL_ADDRESS)
     if answer=$(host_release) && parse_release "$answer" && [[ -n $rel_commit ]]; then
       commit=$rel_commit
       say "The control plane at $control_address runs ${commit:0:12}. Install that commit."
@@ -2039,6 +2039,8 @@ cmd_update() {
   # failed auto-update, also on a second machine, and the Admin page shows
   # that (#67).
   rm -f "$state_dir/auto-update.failed"
+  # A second machine sends its status to the control plane (#704).
+  if [[ $role == host ]]; then auto_report; fi
   if [[ $role == control ]]; then
     auto_publish
     # install.sh ended, so the new commit runs: the hosts follow it (#674).
@@ -2097,9 +2099,10 @@ cmd_auto_update() {
   # When the command ends, also on an error, it pushes the status into
   # hd-control for the Admin page. A trap, so that errexit still works in
   # the command. A failed on also records its failure; a busy lock does not
-  # count, because the trap starts after the lock.
-  local publish=: on_exit=:
-  if [[ $(setting ROLE) == control ]]; then publish=auto_publish on_exit=auto_on_exit; fi
+  # count, because the trap starts after the lock. On a second machine, the
+  # trap sends the status to the control plane with the host token (#704).
+  local publish=auto_report on_exit=auto_report
+  if [[ $role == control ]]; then publish=auto_publish on_exit=auto_on_exit; fi
   case "$1" in
   on)
     take_lock

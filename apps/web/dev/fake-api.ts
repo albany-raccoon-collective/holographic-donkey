@@ -26,6 +26,7 @@ import {
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import {
   type GithubSubscription,
+  MAX_PINS,
   MAX_PORT,
   MAX_PORTALS,
   MIN_PORT,
@@ -152,6 +153,8 @@ type FakeThread = {
   huskThreadId?: string | null;
   /** When each member last opened the thread page (#460). */
   seenAt?: Record<string, string>;
+  /** When each user pinned the thread (#784). A pin is for its user only. */
+  pinnedAt?: Record<string, string>;
   /**
    * Who can use the thread (#718). Absent means `private`. A subthread uses
    * the visibility of its owner, as on the server.
@@ -3178,19 +3181,27 @@ export function createFakeApi({
     const me = c.me().user.id;
     // With `public=true` (#718): the public threads that are not deleted and
     // that the user is not a member of, archived or not.
+    // The default list also has the pinned public threads that the user is
+    // not a member of (#784).
+    const publicOther = (t: FakeThread) =>
+      !t.memberIds.includes(me) &&
+      !t.deletedAt &&
+      visibilityOf(t) !== "private";
     const listed = (t: FakeThread) =>
       listPublic
-        ? !t.memberIds.includes(me) &&
-          !t.deletedAt &&
-          visibilityOf(t) !== "private"
-        : t.memberIds.includes(me) && Boolean(t.deletedAt) === deleted;
+        ? publicOther(t)
+        : (t.memberIds.includes(me) && Boolean(t.deletedAt) === deleted) ||
+          (!deleted && publicOther(t) && Boolean(t.pinnedAt?.[me]));
     return json(200, {
       threads: [...threads.values()]
         .filter(listed)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         .map((t) => ({
           ...threadView(t, me),
-          yourTurn: listPublic ? false : yourTurn(t, me),
+          yourTurn:
+            listPublic || !t.memberIds.includes(me) ? false : yourTurn(t, me),
+          pinned: Boolean(t.pinnedAt?.[me]),
+          pinnedAt: t.pinnedAt?.[me] ?? null,
         })),
     });
   });
@@ -3626,6 +3637,30 @@ export function createFakeApi({
       return fail(409, "turn-ended", "Turn ended.");
     }
     return json(202, { turn });
+  });
+  // Like the server (#784): a pin is for the user only, at most MAX_PINS of
+  // threads that are not deleted.
+  route("PUT", "/api/threads/:id/pin", active, (c) => {
+    const thread = readableThread(c, c.params[0]);
+    if (!thread) return notFound();
+    if (thread.deletedAt) return fail(409, "thread-deleted", "Deleted.");
+    const me = c.me().user.id;
+    if (thread.pinnedAt?.[me]) return json(204, null);
+    const pins = [...threads.values()].filter(
+      (t) => t.pinnedAt?.[me] && !t.deletedAt && canRead(t, me),
+    ).length;
+    if (pins >= MAX_PINS) {
+      return fail(409, "pin-limit", `At most ${MAX_PINS} pins.`);
+    }
+    thread.pinnedAt = { ...thread.pinnedAt, [me]: iso() };
+    return json(204, null);
+  });
+  route("DELETE", "/api/threads/:id/pin", active, (c) => {
+    const thread = readableThread(c, c.params[0]);
+    if (!thread) return notFound();
+    const { [c.me().user.id]: _, ...rest } = thread.pinnedAt ?? {};
+    thread.pinnedAt = rest;
+    return json(204, null);
   });
   route("POST", "/api/threads/:id/seen", active, (c) => {
     const thread = readableThread(c, c.params[0]);

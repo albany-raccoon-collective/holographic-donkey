@@ -4221,7 +4221,8 @@ describe("API shapes (#38)", () => {
       .body.thread;
     expect(Object.keys(thread).sort()).toEqual(
       Object.keys(ThreadSchema.shape)
-        .filter((key) => key !== "yourTurn")
+        // Only the list sends yourTurn, pinned, and pinnedAt (#784).
+        .filter((key) => !["yourTurn", "pinned", "pinnedAt"].includes(key))
         .sort(),
     );
     // A read of one thread has the wakes (#771). They are optional fields,

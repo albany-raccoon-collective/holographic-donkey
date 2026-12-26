@@ -6,6 +6,7 @@ import {
   setSystemTime,
   test,
 } from "bun:test";
+import { useState } from "react";
 import type { ApiTurn, Portal, Thread, User } from "../api.ts";
 import {
   button,
@@ -2753,5 +2754,101 @@ describe("input limits (#625)", () => {
   test("the message box stops at the server's 100,000 characters", async () => {
     const { page } = await openThread();
     expect(page.querySelector("textarea")?.maxLength).toBe(100_000);
+  });
+});
+
+/** A thread page whose thread list the test changes (#784). */
+let setThreads: (threads: Thread[]) => void = () => {};
+function PinPage({ t }: { t: Thread }) {
+  const [threads, set] = useState<Thread[]>([t]);
+  setThreads = set;
+  return (
+    <ThreadView
+      thread={t}
+      initialTurns={[]}
+      me={alice}
+      onSessionEnded={() => {}}
+      threads={threads}
+    />
+  );
+}
+
+describe("Pin control (#784)", () => {
+  test("waits for the thread list, then pins and unpins, and loads the sidebar again", async () => {
+    let changed = 0;
+    const t = thread({ title: "Work" });
+    const { page } = await openThread(t, [], alice, [], () => changed++);
+    // Without the list, the page does not know the pin, so it shows no control.
+    expect(
+      [...page.querySelectorAll("button")].some((b) =>
+        ["Pin", "Unpin"].includes(b.textContent ?? ""),
+      ),
+    ).toBe(false);
+    await unmount();
+
+    const listed = await openThread(t, [], alice, [], () => changed++, [
+      { ...t, pinned: false, pinnedAt: null },
+    ]);
+    net.answer(`PUT /api/threads/${t.id}/pin`, { status: 204 });
+    await step(() => button(listed.page, "Pin").click());
+    await settle();
+    expect(net.sent(`PUT /api/threads/${t.id}/pin`)).toHaveLength(1);
+    expect(changed).toBe(1);
+    // The new state shows before the sidebar list comes back.
+    net.answer(`DELETE /api/threads/${t.id}/pin`, { status: 204 });
+    await step(() => button(listed.page, "Unpin").click());
+    await settle();
+    expect(net.sent(`DELETE /api/threads/${t.id}/pin`)).toHaveLength(1);
+    expect(changed).toBe(2);
+    expect(button(listed.page, "Pin")).toBeTruthy();
+  });
+
+  test("shows Unpin for a pinned thread, also for a reader who is not a member, and no control on a deleted thread", async () => {
+    const t = thread({ member: false, visibility: "public-read" });
+    const { page } = await openThread(t, [], alice, [], undefined, [
+      { ...t, pinned: true, pinnedAt: "2026-12-20T00:00:00Z" },
+    ]);
+    expect(button(page, "Unpin")).toBeTruthy();
+    await unmount();
+    const gone = thread({ deletedAt: "2026-12-12T00:00:00Z" });
+    const deleted = await openThread(gone, [], alice, [], undefined, [gone]);
+    expect(
+      [...deleted.page.querySelectorAll("button")].some((b) =>
+        ["Pin", "Unpin"].includes(b.textContent ?? ""),
+      ),
+    ).toBe(false);
+  });
+
+  test("follows a new thread list, as when the sidebar pins the open thread", async () => {
+    const t = thread();
+    net.answer(`GET /api/threads/${t.id}/portals`, {
+      status: 200,
+      body: { portals: [] },
+    });
+    net.answer(`GET /api/threads/${t.id}/github-subscriptions`, {
+      status: 200,
+      body: { subscriptions: [] },
+    });
+    const page = await render(<PinPage t={t} />);
+    expect(button(page, "Pin")).toBeTruthy();
+    await step(() =>
+      setThreads([{ ...t, pinned: true, pinnedAt: "2026-12-20T00:00:00Z" }]),
+    );
+    expect(button(page, "Unpin")).toBeTruthy();
+  });
+
+  test("shows the limit error", async () => {
+    const t = thread();
+    const { page } = await openThread(t, [], alice, [], undefined, [t]);
+    net.answer(`PUT /api/threads/${t.id}/pin`, {
+      status: 409,
+      body: { error: { code: "pin-limit", message: "limit" } },
+    });
+    await step(() => button(page, "Pin").click());
+    await settle();
+    expect(page.textContent).toContain(
+      "You have 20 pinned threads, the maximum. Unpin one first.",
+    );
+    expect(button(page, "Pin")).toBeTruthy();
   });
 });

@@ -3,6 +3,7 @@ import { api, type Thread, type User } from "./api.ts";
 import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
+import { PinButton, pinnedFamilies } from "./thread/Pin.tsx";
 import { isSubthread, SubthreadBadge } from "./thread/ThreadFamily.tsx";
 import { PublicBadge } from "./thread/Visibility.tsx";
 import {
@@ -81,17 +82,25 @@ export function Shell({
   const all = threads.data?.threads ?? [];
   // Each subthread is in the group of its parent, and each group is in one
   // section by the state of all its threads (#782). The server sends the
-  // newest thread first, and the groups keep that order.
+  // newest thread first, and the groups keep that order. A group with a
+  // pinned thread is only in Pinned, first, newest pin first (#784).
   const allFamilies = families(all);
-  const groups: [Section, Family[]][] = SECTIONS.map((name) => [
-    name,
-    allFamilies.filter((f) => f.section === name),
-  ]);
+  const pinnedGroups = pinnedFamilies(allFamilies);
+  const sectionOf = (f: Family): string =>
+    pinnedGroups.includes(f) ? PINNED : f.section;
+  const groups: [string, Family[]][] = [
+    [PINNED, pinnedGroups],
+    ...SECTIONS.map((name): [string, Family[]] => [
+      name,
+      allFamilies.filter((f) => sectionOf(f) === name),
+    ]),
+  ];
   // The group of the open thread opens, so the open thread is always in view.
   // This does not change the stored choice, so the group closes again after
   // a reload on another page.
   const isOpen = (t: Thread) => path === `/threads/${encodeURIComponent(t.id)}`;
-  const openGroup = allFamilies.find((f) => hasThread(f.top, isOpen))?.section;
+  const openFamily = allFamilies.find((f) => hasThread(f.top, isOpen));
+  const openGroup = openFamily ? sectionOf(openFamily) : undefined;
   useEffect(() => {
     if (openGroup)
       setCollapsed((was) =>
@@ -114,6 +123,35 @@ export function Shell({
     ["/settings/github", "GitHub"],
     ["/settings/peers", "Peers"],
   ];
+  // A pinned public thread is in Pinned, from the default list, and not again
+  // in Public (#784).
+  const publicShown = publicThreads.data && {
+    threads: publicThreads.data.threads.filter((t) => !t.pinned),
+  };
+  // A row, with its pin control unless `noPin` (#784), and the mark of its
+  // own state if `mark` (#782).
+  const row = (
+    thread: Thread,
+    { noPin = false, mark = false }: { noPin?: boolean; mark?: boolean } = {},
+  ) => (
+    <div className="sidebar-row">
+      <ThreadLink
+        thread={thread}
+        me={user}
+        path={path}
+        mark={mark}
+        onNavigate={close}
+      />
+      {!noPin && (
+        <PinButton
+          thread={thread}
+          pinned={thread.pinned === true}
+          onChanged={reload}
+          compact
+        />
+      )}
+    </div>
+  );
   const navLink = (to: string, label: string) => (
     <Link
       key={to}
@@ -164,7 +202,11 @@ export function Shell({
           {groups.map(
             ([name, list]) =>
               list.length > 0 && (
-                <section key={name} aria-label={name}>
+                <section
+                  key={name}
+                  aria-label={name}
+                  className={name === PINNED ? "sidebar-pinned" : undefined}
+                >
                   <h2 className="sidebar-label">
                     <button
                       type="button"
@@ -186,17 +228,10 @@ export function Shell({
                         node={family.top}
                         // A thread alone is in the section of its own
                         // state, so only the rows of a larger group get
-                        // the mark of their state.
-                        marks={family.size > 1}
-                        renderThread={(thread, mark) => (
-                          <ThreadLink
-                            thread={thread}
-                            me={user}
-                            path={path}
-                            mark={mark}
-                            onNavigate={close}
-                          />
-                        )}
+                        // the mark of their state. Pinned is not a state,
+                        // so each row there has its mark (#784).
+                        marks={name === PINNED || family.size > 1}
+                        renderThread={(thread, mark) => row(thread, { mark })}
                       />
                     ))}
                   </ul>
@@ -209,17 +244,10 @@ export function Shell({
           <LazySection
             name={PUBLIC}
             open={publicOpen}
-            loaded={publicThreads}
+            loaded={{ data: publicShown, error: publicThreads.error }}
             empty="No public threads of other users."
             onToggle={() => toggle(PUBLIC)}
-            renderThread={(thread) => (
-              <ThreadLink
-                thread={thread}
-                me={user}
-                path={path}
-                onNavigate={close}
-              />
-            )}
+            renderThread={(thread) => row(thread)}
           />
           <LazySection
             name={DELETED}
@@ -227,14 +255,7 @@ export function Shell({
             loaded={deleted}
             empty="No deleted threads."
             onToggle={() => toggle(DELETED)}
-            renderThread={(thread) => (
-              <ThreadLink
-                thread={thread}
-                me={user}
-                path={path}
-                onNavigate={close}
-              />
-            )}
+            renderThread={(thread) => row(thread, { noPin: true })}
           />
         </nav>
         <nav className="sidebar-foot" aria-label="Pages">
@@ -257,6 +278,8 @@ export function Shell({
 
 /** The stored map of group name to true when the group is collapsed (#609). */
 export const COLLAPSED_PREF = "sidebar.collapsed";
+/** The sidebar section of the reader's pinned threads, at the top (#784). */
+const PINNED = "Pinned";
 /** The sidebar section of the deleted threads (#717). */
 const DELETED = "Deleted";
 /** The sidebar section of other users' public threads (#718). */

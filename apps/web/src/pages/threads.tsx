@@ -22,6 +22,7 @@ import {
 import { MESSAGE_TEXT_MAX, THREAD_TITLE_MAX } from "../limits.ts";
 import { Link, navigate } from "../router.tsx";
 import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx";
+import { PinButton } from "../thread/Pin.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
 import { type MemberThread, SourceMark } from "../thread/SourceMark.tsx";
 import { TerminalTab } from "../thread/TerminalTab.tsx";
@@ -433,6 +434,15 @@ export function ThreadView({
           )}
           <ErrorText error={archive.error} />
         </div>
+        {/* Each reader can pin a thread for themself (#784). The pin state
+            comes from the thread list, so the control waits for it. */}
+        {!deleted && threads !== undefined && (
+          <PinButton
+            thread={thread}
+            pinned={threads.find((t) => t.id === thread.id)?.pinned === true}
+            onChanged={() => onChanged?.()}
+          />
+        )}
         {writable && (
           <button
             type="button"

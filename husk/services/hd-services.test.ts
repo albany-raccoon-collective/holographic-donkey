@@ -1,6 +1,7 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import {
   chmodSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -12,7 +13,13 @@ import type { ServiceSpec, ServicesConfig } from "./config.ts";
 
 // hd-services keeps its files under $HOME, so the test sets HOME before it
 // loads the module. A fake `systemctl` on PATH logs each call.
-const root = mkdtempSync(join(tmpdir(), "hd-services-"));
+// --rerun-each runs this top level again, but the import of hd-services.ts
+// stays cached with the HOME of the first run. So the root path stays the
+// same for the whole process, and each run makes its folders again (#845).
+process.env.HD_SERVICES_TEST_ROOT ||= mkdtempSync(
+  join(tmpdir(), "hd-services-"),
+);
+const root = process.env.HD_SERVICES_TEST_ROOT;
 const home = join(root, "home");
 const bin = join(root, "bin");
 const calls = join(root, "systemctl.log");
@@ -31,6 +38,15 @@ process.env.PATH = `${bin}:${process.env.PATH}`;
 const { apply, applyOptions, Monitor } = await import("./hd-services.ts");
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+// hd-services reads $HOME when it loads, so the path stays the same. Each
+// test, and each rerun, starts with an empty $HOME (no units, scripts, or
+// ports.json) and an empty systemctl call log (#845).
+beforeEach(() => {
+  rmSync(home, { recursive: true, force: true });
+  mkdirSync(home, { recursive: true });
+  writeFileSync(calls, "");
+});
 
 function spec(fields: Partial<ServiceSpec> = {}): ServiceSpec {
   return {

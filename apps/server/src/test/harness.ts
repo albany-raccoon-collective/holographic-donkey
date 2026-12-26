@@ -271,6 +271,8 @@ export interface Harness {
   /** The app's socket hooks. A test sets `afterCheck` to make the gap of #753. */
   socketHooks: SocketHooks;
   db: Db;
+  /** The server's secret box, for a test that writes a sealed row. */
+  box: SecretBox;
   clock: { t: number };
   /** Every log line the server wrote. */
   lines: string[];
@@ -414,6 +416,7 @@ export async function startServer(
     app,
     socketHooks,
     db,
+    box,
     clock,
     lines,
     kvWrites,

@@ -914,8 +914,29 @@ test("two running turns of two GitHub users in one husk: each named git request 
   // The gh tokens of the turns recorded their logins; see that git tokens
   // record them too (#764).
   await h.db.query("DELETE FROM thread_github_logins");
+  // A creator row with no user, from before #765, that no request can use:
+  // the first mint revokes it.
+  await h.db.query(
+    `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at, user_id)
+     VALUES ($1, 'write', $2, 'creator', 'old-gh', $3, $4, '')`,
+    [
+      huskId,
+      await h.box.seal("old-token-not-real", `git:${huskId}:write`),
+      REPO,
+      new Date(h.clock.t + 3_600_000),
+    ],
+  );
   const a1 = await login(a.turnId);
   expect(a1.login).toBe("alice-gh");
+  await until(() =>
+    h.github.revoked.some((r) => r.token === "old-token-not-real"),
+  );
+  // A cached token also records its login (#764).
+  await h.db.query("DELETE FROM thread_github_logins");
+  expect(await login(a.turnId)).toEqual(a1);
+  expect(
+    await h.db.query("SELECT thread_id, login FROM thread_github_logins"),
+  ).toEqual([{ thread_id: s, login: "alice-gh" }]);
   // alice's token is cached, but bob's turn gets a new token of his own.
   const b1 = await login(b);
   expect(b1.login).toBe("bob-gh");

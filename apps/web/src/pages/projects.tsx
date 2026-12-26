@@ -196,8 +196,9 @@ export function githubAppSetupPrompt(origin: string): string {
    - Webhook: clear "Active". The server has no webhook URL. GitHub cannot reach it on the LAN, so it polls GitHub.
    - Where can this GitHub App be installed: select "Any account". With "Only on this account", step 5 fails for other accounts and organizations.
    - Expire user authorization tokens: on or off. The server accepts both.
-   - Repository permissions: Contents: Read and write. Issues: Read and write. Pull requests: Read and write. Administration: Read-only. GitHub adds Metadata: Read-only.
+   - Repository permissions: Contents: Read and write. Issues: Read and write. Pull requests: Read and write. Commit statuses: Read and write. Administration: Read-only. GitHub adds Metadata: Read-only.
    - Issues: Read and write lets husks use gh for issues and comments.
+   - Commit statuses: Read and write lets the server set review/agent for submit_review, with a token that has only this permission, for one repo, minted for one call and revoked after it. No husk token gets it. The installation owner must approve this permission on GitHub after it is added. Until then, submit_review gets status-not-allowed.
    - Administration: Read-only lets the server read classic branch protection and ruleset bypass lists, to check that GitHub blocks force-push and deletion of each project's base branch. The app cannot change any setting with it.
 2. Generate a client secret and a private key for the app. Do not print them, and do not commit them.
 3. Set these environment variables for the server:

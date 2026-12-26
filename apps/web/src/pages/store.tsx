@@ -7,7 +7,6 @@ import { useState } from "react";
 import {
   ApiError,
   api,
-  errorText,
   type ProjectResponse,
   type StoreItemView,
   type StoreKeyInfo,
@@ -70,9 +69,13 @@ export function StorePage({
   // "" is the project scope; else the ID of a thread of the project.
   const [threadId, setThreadId] = useState("");
   const [prefix, setPrefix] = useState("");
-  const [open, setOpen] = useState<{ key: string; version?: number } | null>(
-    null,
-  );
+  // `conflict` is true after a delete got 409 `conflict`: the panel then
+  // shows the latest version again, with the conflict text.
+  const [open, setOpen] = useState<{
+    key: string;
+    version?: number;
+    conflict?: boolean;
+  } | null>(null);
   const scopeQuery = threadId ? `threadId=${encodeURIComponent(threadId)}` : "";
   const list = useLoad(() => {
     const query = new URLSearchParams();
@@ -166,7 +169,12 @@ export function StorePage({
           me={me}
           isOwner={isOwner}
           threadTitle={threadTitle}
+          conflict={open.conflict === true}
           onVersion={(version) => setOpen({ key: open.key, version })}
+          onConflict={() => {
+            setOpen({ key: open.key, conflict: true });
+            list.reload();
+          }}
           onDeleted={() => {
             setOpen(null);
             list.reload();
@@ -221,6 +229,9 @@ function versionLine(
   return `Version ${version.version} · ${kind}, ${formatBytes(version.size)} · by ${who}${where} · ${formatTime(version.createdAt)}`;
 }
 
+const CONFLICT_TEXT =
+  "An agent wrote a new version since this page read the key, so nothing was deleted. The page now shows the latest version. To delete the key, click Delete again.";
+
 function ValuePanel({
   base,
   scopeQuery,
@@ -229,7 +240,9 @@ function ValuePanel({
   me,
   isOwner,
   threadTitle,
+  conflict,
   onVersion,
+  onConflict,
   onDeleted,
 }: {
   base: string;
@@ -239,7 +252,9 @@ function ValuePanel({
   me: User;
   isOwner: boolean;
   threadTitle: (id: string | null) => string | null;
+  conflict: boolean;
   onVersion: (version: number) => void;
+  onConflict: () => void;
   onDeleted: () => void;
 }) {
   const item = useLoad(() => {
@@ -262,19 +277,25 @@ function ValuePanel({
     ) {
       return;
     }
-    action.run(
-      async () => {
-        const query = new URLSearchParams(scopeQuery);
-        query.set("key", name);
-        query.set("ifVersion", String(latest.version));
+    action.run(async () => {
+      const query = new URLSearchParams(scopeQuery);
+      query.set("key", name);
+      query.set("ifVersion", String(latest.version));
+      try {
         await api.delete(`${base}/item?${query}`);
-        onDeleted();
-      },
-      (cause) =>
-        cause instanceof ApiError && cause.code === "conflict"
-          ? "An agent wrote a new version since this page read the key, so nothing was deleted. Show the key again, then delete."
-          : errorText(cause),
-    );
+      } catch (cause) {
+        if (!(cause instanceof ApiError && cause.code === "conflict")) {
+          throw cause;
+        }
+        // Read the key again and show its latest version. If this panel
+        // already shows the latest version, its key in the parent does not
+        // change, so it must reload itself.
+        item.reload();
+        onConflict();
+        return;
+      }
+      onDeleted();
+    });
   };
 
   return (
@@ -294,7 +315,9 @@ function ValuePanel({
           </button>
         )}
       </div>
-      <ErrorText error={item.error ?? action.error} />
+      <ErrorText
+        error={item.error ?? action.error ?? (conflict ? CONFLICT_TEXT : null)}
+      />
       {data && (
         <>
           <p className="muted">{versionLine(data.version, me, threadTitle)}</p>

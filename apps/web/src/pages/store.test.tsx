@@ -403,7 +403,19 @@ describe("the project Store page (#773)", () => {
     expect(net.sent(`DELETE ${BASE}/item?key=k&ifVersion=3`)).toHaveLength(1);
   });
 
-  test("a delete after an agent wrote a new version says so, and keeps the key", async () => {
+  const conflictText =
+    "An agent wrote a new version since this page read the key, so nothing was deleted. The page now shows the latest version. To delete the key, click Delete again.";
+  const conflict = {
+    status: 409,
+    body: {
+      error: {
+        code: "conflict",
+        message: "ifVersion is 1, but the latest version is 2.",
+      },
+    },
+  };
+
+  test("a delete after an agent wrote a new version says so, shows the new value, and a second Delete deletes it", async () => {
     project(true);
     net.answer(`GET ${BASE}`, { status: 200, body: listed(keyInfo("k")) });
     const page = await open(alice);
@@ -413,21 +425,81 @@ describe("the project Store page (#773)", () => {
     });
     await step(() => button(rowOf(page, "k"), "Show").click());
     await settle();
-    net.answer(`DELETE ${BASE}/item?key=k&ifVersion=1`, {
-      status: 409,
-      body: {
-        error: {
-          code: "conflict",
-          message: "ifVersion is 1, but the latest version is 2.",
-        },
-      },
+    net.answer(`DELETE ${BASE}/item?key=k&ifVersion=1`, conflict);
+    net.answer(`GET ${BASE}/item?key=k`, {
+      status: 200,
+      body: item("k", "v2 from an agent", [version(2), version(1)]),
+    });
+    net.answer(`GET ${BASE}`, {
+      status: 200,
+      body: listed(keyInfo("k", version(2))),
     });
     await step(() => button(page, "Delete").click());
     await settle();
     expect(page.querySelector('[role="alert"]')?.textContent).toBe(
-      "An agent wrote a new version since this page read the key, so nothing was deleted. Show the key again, then delete.",
+      conflictText,
     );
-    expect(page.querySelector(".store-value pre")?.textContent).toBe("v1");
+    // One click: the page read the key and the list again by itself.
+    expect(net.sent(`GET ${BASE}/item?key=k`)).toHaveLength(2);
+    expect(net.sent(`GET ${BASE}`)).toHaveLength(2);
+    expect(page.querySelector(".store-value pre")?.textContent).toBe(
+      "v2 from an agent",
+    );
+    expect(rowOf(page, "k").textContent).toContain("Version 2");
+    net.answer(`DELETE ${BASE}/item?key=k&ifVersion=2`, {
+      status: 200,
+      body: { ...where, key: "k", deletedVersion: 2 },
+    });
+    net.answer(`GET ${BASE}`, { status: 200, body: listed() });
+    await step(() => button(page, "Delete").click());
+    await settle();
+    expect(net.sent(`DELETE ${BASE}/item?key=k&ifVersion=2`)).toHaveLength(1);
+    expect(page.querySelector(".store-value")).toBeNull();
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  test("a conflict while an older version shows goes to the latest version", async () => {
+    project(true);
+    net.answer(`GET ${BASE}`, {
+      status: 200,
+      body: listed(keyInfo("k", version(2))),
+    });
+    const page = await open(alice);
+    net.answer(`GET ${BASE}/item?key=k`, {
+      status: 200,
+      body: item("k", "v2", [version(2), version(1)]),
+    });
+    await step(() => button(rowOf(page, "k"), "Show").click());
+    await settle();
+    net.answer(`GET ${BASE}/item?key=k&version=1`, {
+      status: 200,
+      body: item("k", "v1", [version(2), version(1)], version(1)),
+    });
+    await step(() => button(page, "Show version 1").click());
+    await settle();
+    net.answer(`DELETE ${BASE}/item?key=k&ifVersion=2`, conflict);
+    net.answer(`GET ${BASE}/item?key=k`, {
+      status: 200,
+      body: item("k", "v3", [version(3), version(2), version(1)]),
+    });
+    net.answer(`GET ${BASE}`, {
+      status: 200,
+      body: listed(keyInfo("k", version(3))),
+    });
+    await step(() => button(page, "Delete").click());
+    await settle();
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(
+      conflictText,
+    );
+    expect(page.querySelector(".store-value pre")?.textContent).toBe("v3");
+    // Another version clears the conflict text.
+    net.answer(`GET ${BASE}/item?key=k&version=1`, {
+      status: 200,
+      body: item("k", "v1", [version(3), version(2), version(1)], version(1)),
+    });
+    await step(() => button(page, "Show version 1").click());
+    await settle();
+    expect(page.querySelector('[role="alert"]')).toBeNull();
   });
 
   test("a reader who is not the owner sees the keys and values, and no Delete", async () => {

@@ -415,6 +415,11 @@ The order of updates:
 5. It waits until no turn runs on this host, for 1 hour at most, as on the control plane.
 6. The health check: `hd-host-agent` runs, and within 60 seconds the control plane accepts its connection.
 7. On a failure, it installs the old commit again, writes the reason to `auto-update.failed`, and turns auto-update off. `hd-setup status` shows `FAILED` and the reason.
+8. After each check, and after `auto-update on`, `auto-update off`, and `update`, it sends its status to `PUT /hosts/auto-update` from `hd-host`, for the Admin page (#704).
+   The body is the status of this second machine, in the same form as the control plane's status file, plus `deployedCommit`, the commit in `hd-host`.
+   The host token goes to curl on stdin, never on the command line.
+   A text longer than 1000 characters is cut and ends with `…`.
+   If the send fails, the command goes on and writes a warning to the journal. The Admin page then shows the older report.
 
 After a change of the protocol version, the control plane refuses the old host agent until the second machine updates.
 In that gap, the second machine takes no work, and its turns cannot start.
@@ -621,6 +626,7 @@ The credential key is a file, so it is never in the database dumps.
 | `hd-setup.test.ts` | Tests the husk limits, the checks of the LAN subnets and their ACL rules, the portal steps, and the steps of `upgrade-control` and `upgrade-host` without Incus. It also tests the check of the Zabbly key with real gpg. |
 | `testdata/` | Key files for the tests of the Zabbly key: the real Zabbly key, and two test-only keys without secret material |
 | `hd-docker-forward.service` | Only on a machine with Docker; see below |
+| `needrestart.test.ts` | Tests the needrestart config and the restart step of an update; see [Security updates](#security-updates-needrestart) |
 
 ## Names on the LAN
 
@@ -697,6 +703,27 @@ Before you upgrade Caddy, change the `Caddyfile` to the `permission http` module
 Docker sets the iptables `FORWARD` policy to `DROP`, which stops the traffic of the Incus bridges.
 If Docker runs on the machine, `hd-setup` installs `hd-docker-forward.service`, which lets `hdctl0` and `hdhusk0` through Docker's `DOCKER-USER` chain.
 The network ACLs still filter that traffic.
+
+## Security updates (needrestart)
+
+On Ubuntu, `apt-daily-upgrade.service` installs security updates, and `needrestart` then restarts each service that uses an old library ([#797](https://github.com/albany-raccoon-collective/holographic-donkey/issues/797)).
+A restart of `incus.service` stops the Incus API for some seconds, which cuts each open event stream and exec of the host agent and of CI jobs.
+So `install`, `add-host`, `update`, and auto-update write `/etc/needrestart/conf.d/50-holographic-donkey.conf`, if needrestart is installed.
+It tells needrestart not to restart `incus.service`, `incus.socket`, and the `hd-*` units.
+apt still installs the new library, and these units use it after their next restart, the next update of HD, or a reboot.
+`uninstall` removes the file.
+
+Each update runs `needrestart -b` before it installs the new commit.
+This is true for `update`, and for auto-update on the control plane's machine and on a second machine.
+Auto-update does this after its wait for idle.
+It restarts each of these units that needrestart lists, `incus.service` first.
+It writes a line for each restart to its output, which for auto-update is the journal of `hd-auto-update`.
+It does not restart `hd-auto-update.service`, which runs the update, or `hd-backup.service`, which uses the new libraries at its next start.
+After a restart of Incus, the update waits 60 seconds at most for the Incus API.
+If the API does not answer, the update stops before it changes a container, and auto-update tries again at its next check.
+The first auto-update to a commit with this change runs the earlier `deploy/` copy, so it does not write the file.
+The next update writes it.
+To write it at once, run `sudo ~/holographic-donkey/deploy/hd-setup update`.
 
 ## UFW
 

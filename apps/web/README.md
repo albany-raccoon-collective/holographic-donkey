@@ -99,6 +99,7 @@ Like the server, the fake keeps a deleted thread, and each write to it gets 409 
 A deleted subthread cannot be undeleted, so the fake answers its Undelete with the server's message.
 The Store page of `ceceradio/holographic-donkey` (#773), from Store on its Projects card, has two keys in the project scope: `notes/plan.md` with three versions and HTML in its text, which shows as text, and the file `logo.bin`, which shows as base64. The scope "Thread: Codeword notes" has `state.json`.
 Bob is a member of "Codeword notes", so he reads the store at `/projects/proj-1/store`, but he gets no Delete, and the fake answers his delete with 403, as the server does.
+Each thread page has a link "Store" next to the repo name (#859), so Bob gets to the page from "Codeword notes", and the page takes the repo name from that thread.
 Alice left "Bob's old spike" after she sent a turn there, so her Usage panel names it with the mark "Left" and no link.
 
 `bun run build` writes the production files to `dist/`.

@@ -50,19 +50,27 @@ export function StorePage({
 }) {
   const base = `/api/projects/${encodeURIComponent(projectId)}/store`;
   // Only the owner can read the project itself. Another reader gets 404,
-  // which this page does not show: it shows the store with no repo name and
-  // no Delete.
+  // which this page does not show: it shows the store with no Delete, and
+  // takes the repo name from a thread of the project in the sidebar list, if
+  // there is one (#859).
   const project = useLoad(
     () =>
-      api.get<ProjectResponse>(
-        `/api/projects/${encodeURIComponent(projectId)}`,
-      ),
+      api
+        .get<ProjectResponse>(`/api/projects/${encodeURIComponent(projectId)}`)
+        .catch((cause: unknown) => {
+          if (cause instanceof ApiError && cause.status === 404) return null;
+          throw cause;
+        }),
     [projectId],
   );
   const isOwner = project.data?.project.ownerUserId === me.id;
   const projectThreads = (threads ?? []).filter(
     (thread) => thread.projectId === projectId,
   );
+  const repo =
+    project.data === null
+      ? projectThreads[0]?.repo
+      : project.data?.project.repo;
   const threadTitle = (id: string | null) =>
     projectThreads.find((thread) => thread.id === id)?.title ?? null;
 
@@ -90,10 +98,10 @@ export function StorePage({
     <>
       <h1>
         Store
-        {project.data && (
+        {repo && (
           <>
             {" "}
-            of <code>{project.data.project.repo}</code>
+            of <code>{repo}</code>
           </>
         )}
       </h1>

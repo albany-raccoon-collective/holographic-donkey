@@ -521,6 +521,65 @@ describe("the project Store page (#773)", () => {
     ).not.toContain("Delete");
   });
 
+  test("a reader who is not the owner sees the repo of a thread of the project (#859)", async () => {
+    project(false);
+    net.answer(`GET ${BASE}`, { status: 200, body: listed() });
+    const page = await render(
+      <StorePage
+        projectId={P}
+        me={dave}
+        threads={
+          [
+            { id: "thread-x", projectId: "proj-other", repo: "other/repo" },
+            { id: "thread-a", projectId: P, repo: "alice-kim/notes" },
+          ] as unknown as Thread[]
+        }
+      />,
+    );
+    await settle();
+    expect(page.querySelector("h1")?.textContent).toBe(
+      "Store of alice-kim/notes",
+    );
+  });
+
+  test("with no thread of the project in the list, a reader who is not the owner sees no repo name (#859)", async () => {
+    project(false);
+    net.answer(`GET ${BASE}`, { status: 200, body: listed() });
+    const page = await render(
+      <StorePage
+        projectId={P}
+        me={dave}
+        threads={
+          [
+            { id: "thread-x", projectId: "proj-other", repo: "other/repo" },
+          ] as unknown as Thread[]
+        }
+      />,
+    );
+    await settle();
+    expect(page.querySelector("h1")?.textContent).toBe("Store");
+  });
+
+  test("the owner sees the project's repo, not a thread's (#859)", async () => {
+    project(true);
+    net.answer(`GET ${BASE}`, { status: 200, body: listed() });
+    const page = await render(
+      <StorePage
+        projectId={P}
+        me={alice}
+        threads={
+          [
+            { id: "thread-a", projectId: P, repo: "old-name/notes" },
+          ] as unknown as Thread[]
+        }
+      />,
+    );
+    await settle();
+    expect(page.querySelector("h1")?.textContent).toBe(
+      "Store of alice-kim/notes",
+    );
+  });
+
   test("a user with no access sees the server's error", async () => {
     project(false);
     net.answer(`GET ${BASE}`, {

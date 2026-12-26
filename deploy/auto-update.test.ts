@@ -106,6 +106,10 @@ const review = (
 });
 const approved = JSON.stringify([review()]);
 
+// The versioning.ts file of a commit with the host protocol version n.
+const proto = (n: string) =>
+  `/** The host protocol's version. */\nexport const PROTOCOL_VERSION = ${n};\n\nexport type VersionCheck = { ok: true };\n`;
+
 // Runs `body` in bash after the stubs. Each stub records its call in `calls`,
 // and in_ctl records its commands in `ctl`. FAIL_UPDATE and FAIL_HEALTH make
 // the update or the health check fail. DUMP_MADE says that the failed update
@@ -113,7 +117,9 @@ const approved = JSON.stringify([review()]);
 // github_api records each path in `api`. CANDIDATES are the commits after the
 // deployed one, newest first. GATE_RUNS are the runs of the approval
 // workflow, APPROVALS the review record of each run, and APPROVALS_<id> the
-// review record of the run <id>. ENV_JSON and WF_JSON are the environment
+// review record of the run <id>. PROTO_a, PROTO_b, and PROTO_c are the
+// versioning.ts files of OLD, NEW, and NEWER; without one, git show fails.
+// ENV_JSON and WF_JSON are the environment
 // and the workflow that `auto-update on` reads.
 //
 // With `cli`, the body runs in all of hd-setup instead of only in
@@ -149,6 +155,11 @@ call() { printf '%s\\n' "$*" >>"$state_dir/calls"; }
 git() {
   if [[ $1 == check-ref-format ]]; then printf '%s\\n' "$3"
   elif [[ $* == "-C \${src:-} ls-remote --exit-code origin refs/heads/main" ]]; then printf '%s\\trefs/heads/main\\n' "$HEAD"
+  # git show <sha>:<file> gives PROTO_<first letter of the sha>, or fails.
+  elif [[ $1 == -C && $3 == show ]]; then
+    local v=PROTO_\${4:0:1}
+    [[ -n \${!v:-} ]] || return 128
+    printf '%s\\n' "\${!v}"
   fi
 }
 in_ctl() {
@@ -2181,4 +2192,121 @@ ${fn} >/dev/null && echo ok || echo failed`,
   expect(run(`rollback_host ${OLD}`, { ACTIVE: "0", REG: "accepted" })).toBe(
     "failed",
   );
+});
+
+test("protocol_version reads the one PROTOCOL_VERSION line of a commit, and fails on any other file", () => {
+  const version = (file: string | undefined) =>
+    sh(`protocol_version ${OLD}`, file === undefined ? {} : { PROTO_a: file });
+  expect(version(proto("19"))).toEqual({ code: 0, out: "19\n" });
+  // The real file of this commit.
+  const real = readFileSync(
+    join(import.meta.dir, "../packages/protocol/src/versioning.ts"),
+    "utf8",
+  );
+  expect(version(real).out).toMatch(/^\d+\n$/);
+  for (const bad of [
+    undefined,
+    "",
+    proto("x"),
+    proto("19 "),
+    proto("1.5"),
+    `${proto("19")}${proto("20")}`,
+    "const PROTOCOL_VERSION = 19;\n",
+  ]) {
+    expect([bad, version(bad).code]).toEqual([bad, 1]);
+  }
+});
+
+test("an update that keeps the host protocol version does not wait for running turns", () => {
+  const same = { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") };
+  // An older wait for the same update ends.
+  const r = sh(`aset WAIT_SINCE $(date +%s); auto_run`, same);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toBe(`update ${NEW}\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("LAST_RESULT")).toBe(
+    `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  expect(value("WAIT_SINCE")).toBeUndefined();
+});
+
+test("an update waits for running turns as before if the protocol version changes, cannot be read, or HD_AUTO_RIDE_THROUGH is 0", () => {
+  const cases: [Record<string, string>, string][] = [
+    [
+      { PROTO_a: proto("19"), PROTO_b: proto("20") },
+      "The update changes the host protocol version from 19 to 20. It waits for idle.",
+    ],
+    [
+      { PROTO_a: proto("19") },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_b: proto("19") },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_a: proto("19"), PROTO_b: "not a versioning file\n" },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_a: proto("19"), PROTO_b: proto("19"), HD_AUTO_RIDE_THROUGH: "0" },
+      "",
+    ],
+  ];
+  for (const [env, line] of cases) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh("auto_run", { RUNNING: "2", ...env });
+    expect([env, r.code]).toEqual([env, 0]);
+    expect([env, r.out.includes(line)]).toEqual([env, true]);
+    expect([env, r.out.includes("No wait")]).toEqual([env, false]);
+    expect([env, value("LAST_RESULT")?.slice(0, 24)]).toEqual([
+      env,
+      "waiting: 2 turn(s) run. ",
+    ]);
+    expect([env, value("WAIT_SINCE")]).toEqual([
+      env,
+      expect.stringMatching(/^\d+$/),
+    ]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+    // With no turn running, the update still runs at once.
+    const idle = sh("auto_run", { RUNNING: "0", ...env });
+    expect([env, idle.out.includes("No turn runs.")]).toEqual([env, true]);
+    expect([env, read("calls")]).toEqual([
+      env,
+      `update ${NEW}\nrebuild ${OLD} ${NEW}\n`,
+    ]);
+  }
+});
+
+test("on a second machine, an update that keeps the host protocol version does not wait for the turns of the host, and else it waits", () => {
+  const busy = { RELEASE: release({ runningTurns: 2 }), PROTO_a: proto("19") };
+  const r = hostRun({ ...busy, PROTO_b: proto("19") });
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toBe(`update ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+
+  for (const env of [
+    { PROTO_b: proto("20") },
+    {},
+    { PROTO_b: proto("19"), HD_AUTO_RIDE_THROUGH: "0" },
+  ]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const w = hostRun({ ...busy, ...env });
+    expect([env, w.code]).toEqual([env, 0]);
+    expect([env, w.out.includes("No wait")]).toEqual([env, false]);
+    expect([env, value("LAST_RESULT")?.slice(0, 37)]).toEqual([
+      env,
+      "waiting: 2 turn(s) run on this host. ",
+    ]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+  }
 });

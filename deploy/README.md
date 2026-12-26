@@ -100,7 +100,7 @@ At the end, it prints the next steps:
    ```
 
 3. **Make a GitHub App** on GitHub, under Settings, Developer settings, GitHub Apps.
-   Set the callback URL to `https://<web host>/api/github/callback`, turn off the webhook, select "Any account" for where the app can be installed, and give it these repository permissions: Contents read and write, Issues read and write, Pull requests read and write, Administration read-only, Metadata read.
+   Set the callback URL to `https://<web host>/api/github/callback`, turn off the webhook, select "Any account" for where the app can be installed, and give it these repository permissions: Contents read and write, Issues read and write, Pull requests read and write, Commit statuses read and write, Administration read-only, Metadata read.
    Issues read and write is for `gh` in husks (#264).
    An App made before #264 does not have it: add it in the App's settings, and accept the new permission on each installation.
    Until then, turns run without `gh`, and the server logs `the turn runs without a gh token`.
@@ -108,6 +108,11 @@ At the end, it prints the next steps:
    The app cannot change a setting with it, and husk tokens never get it.
    An App made before #295 does not have it: add it the same way.
    Until then, the Projects page says that the server could not check classic protection and bypass lists.
+   Commit statuses read and write lets the server set `review/agent` for `submit_review` (#776), with a token that has only this permission, for one repo, minted for one call and revoked after it.
+   No husk token gets it.
+   An App made before #776 does not have it: add it the same way.
+   The installation owner must approve this permission on GitHub after it is added, on each installation.
+   Until then, `submit_review` gets `status-not-allowed`.
    Put its private key in `/etc/holographic-donkey/github-app.pem` in `hd-control` (owner `hd`, mode 600), set the `GITHUB_APP_*` lines in `/etc/holographic-donkey/server.env` there, and restart the server:
 
    ```sh

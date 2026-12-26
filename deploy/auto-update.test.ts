@@ -2250,7 +2250,25 @@ test("HD_HOST_FREE_WARN_GIB sets the limit of the journal line", () => {
   const bad = run("49", "lots");
   expect(bad.code).toBe(0);
   expect(bad.out).toContain(
-    "Warning: HD_HOST_FREE_WARN_GIB=lots is not a whole number of GiB. The check uses 50.",
+    "Warning: HD_HOST_FREE_WARN_GIB=lots is not a whole number of GiB with at most 6 digits. The check uses 50.",
   );
   expect(bad.out).toContain(lowFree(49, 50));
+  // 08 is 8 in decimal. Bash arithmetic would read it as a bad octal number.
+  const eight = run("7", "08");
+  expect(eight.code).toBe(0);
+  expect(eight.out).toContain(lowFree(7, 8));
+  expect(eight.out).not.toContain("is not a whole number");
+  expect(run("8", "08").out).toBe("");
+  // 6 digits is the largest limit.
+  expect(run("999998", "999999").out).toContain(lowFree(999998, 999999));
+  // More than 6 digits could overflow the limit in bytes: it uses 50.
+  for (const big of ["1000000", "99999999999999999999"]) {
+    const r = run("49", big);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(
+      `Warning: HD_HOST_FREE_WARN_GIB=${big} is not a whole number of GiB with at most 6 digits. The check uses 50.`,
+    );
+    expect(r.out).toContain(lowFree(49, 50));
+  }
+  expect(run("50", "1000000").out).not.toContain("host file system");
 });

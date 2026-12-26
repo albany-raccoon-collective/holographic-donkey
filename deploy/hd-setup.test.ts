@@ -2447,7 +2447,7 @@ test.each([
 // file, one on a block device, and one on a directory. The stubs of stat and
 // df give the file 450 GiB of size limit, 129 GiB in use, and `free` GiB
 // free on its host file system.
-function poolStatus(free: number) {
+function poolStatus(free: number, stubs = "") {
   mkdirSync(join(dir, "disks"));
   mkdirSync(join(dir, "pooldir"));
   writeFileSync(join(dir, "disks", "incus-pool.img"), "");
@@ -2479,6 +2479,7 @@ df() {
   printf '      Avail\\n%s\\n' "$((${free} * ${G}))"
 }
 repo_settings() { :; }; gate_settings() { :; }; auto_status() { :; }
+${stubs}
 cmd_status
 `);
 }
@@ -2513,4 +2514,19 @@ host_free_status
 `);
   expect(r.code).toBe(0);
   expect(r.out).toBe("no storage pool on a file\n");
+});
+
+test.each([
+  ["the size of the file", "stat() { return 1; }"],
+  ["the free space of its host file system", "df() { return 1; }"],
+])("status says so when it cannot read %s, and goes on", (_, stubs) => {
+  const r = poolStatus(199, stubs);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    `pool incus-pool: file ${dir}/disks/incus-pool.img. Cannot read its size or the free space of its host file system.\n`,
+  );
+  expect(r.out).not.toContain("WARNING");
+  expect(r.out).not.toContain("no storage pool on a file");
+  // The status goes on after the line.
+  expect(r.out).toContain("== Instances");
 });

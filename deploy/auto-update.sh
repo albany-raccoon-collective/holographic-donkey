@@ -132,7 +132,9 @@ host_free_bytes() {
   printf '%s\n' "$avail"
 }
 
-gib() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1073741824 }'; }
+# The bytes of one GiB.
+gib_bytes=1073741824
+gib() { awk -v b="$1" -v g="$gib_bytes" 'BEGIN { printf "%.1f GiB", b / g }'; }
 
 # The status lines: for each pool on a file, its size limit, use, and the
 # host free space, and a warning if the pool can grow more than that space.
@@ -158,13 +160,17 @@ host_free_status() {
 # than HD_HOST_FREE_WARN_GIB (default 50) GiB free. It never stops the run.
 host_free_check() {
   local limit=${HD_HOST_FREE_WARN_GIB:-50} pool file free
-  if ! is_number "$limit"; then
-    say "Warning: HD_HOST_FREE_WARN_GIB=$limit is not a whole number of GiB. The check uses 50."
+  # At most 6 digits, so the limit in bytes cannot overflow. 10# reads a
+  # value such as 08 as decimal, not as octal.
+  if [[ $limit =~ ^[0-9]{1,6}$ ]]; then
+    limit=$((10#$limit))
+  else
+    say "Warning: HD_HOST_FREE_WARN_GIB=$limit is not a whole number of GiB with at most 6 digits. The check uses 50."
     limit=50
   fi
   while IFS=$'\t' read -r pool file; do
     free=$(host_free_bytes "$(dirname -- "$file")") || continue
-    if ((free < limit * 1073741824)); then
+    if ((free < limit * gib_bytes)); then
       say "Warning: the host file system of $(dirname -- "$file"), which holds the storage pool $pool, has only $(gib "$free") free, less than $limit GiB. If it fills, writes into the pool fail. See \"Host free space\" in deploy/README.md."
     fi
   done < <(file_pools)

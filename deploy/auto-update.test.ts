@@ -223,7 +223,13 @@ rollback_host() { call "rollback-host $1"; [[ -z \${FAIL_ROLLBACK:-} ]]; }
 }
 
 // A clock 60 s after the real one, for a later check, in place of a sleep.
-const later = `date() { if [[ $# == 1 && $1 == +%s ]]; then printf '%s\\n' "$(( $(command date +%s) + 60 ))"; else command date "$@"; fi; }`;
+// Each call adds a line to the file "later", so a test can check that the
+// script took its time from this clock.
+const later = `date() { if [[ $# == 1 && $1 == +%s ]]; then printf 'x\\n' >>"$state_dir/later"; printf '%s\\n' "$(( $(command date +%s) + 60 ))"; else command date "$@"; fi; }`;
+// True when the check took its time from the clock of `later`: the stub
+// ran, and LAST_CHECK is at least 60 s after the wait start.
+const tookLater = (since: string | undefined) =>
+  read("later") !== "" && Number(value("LAST_CHECK")) - Number(since) >= 60;
 
 const read = (name: string) => {
   try {
@@ -348,6 +354,7 @@ test("a run waits while turns run, keeps the wait start, and forces after 1 hour
 auto_run`,
     { RUNNING: "2" },
   );
+  expect(tookLater(since)).toBe(true);
   expect(value("WAIT_SINCE")).toBe(since);
   expect(read("calls")).toBe("");
 
@@ -1897,6 +1904,7 @@ test("on a second machine, a check waits while turns run on the host, forces aft
 
   // A later check keeps the wait start.
   hostRun(busy, later);
+  expect(tookLater(since)).toBe(true);
   expect(value("WAIT_SINCE")).toBe(since);
   expect(read("calls")).toBe("");
 

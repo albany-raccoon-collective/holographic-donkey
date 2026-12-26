@@ -683,13 +683,17 @@ It tells needrestart not to restart `incus.service`, `incus.socket`, and the `hd
 apt still installs the new library, and these units use it after their next restart, the next update of HD, or a reboot.
 `uninstall` removes the file.
 
-Each update (`update`, and auto-update on the control plane's machine and on a second machine) runs `needrestart -b` before it installs the new commit.
+Each update runs `needrestart -b` before it installs the new commit.
+This is true for `update`, and for auto-update on the control plane's machine and on a second machine.
 Auto-update does this after its wait for idle.
-It restarts each of these units that needrestart lists, `incus.service` first, and writes a line for each one to the output (the journal of `hd-auto-update`).
+It restarts each of these units that needrestart lists, `incus.service` first.
+It writes a line for each restart to its output, which for auto-update is the journal of `hd-auto-update`.
 It does not restart `hd-auto-update.service`, which runs the update, or `hd-backup.service`, which uses the new libraries at its next start.
 After a restart of Incus, the update waits 60 seconds at most for the Incus API.
 If the API does not answer, the update stops before it changes a container, and auto-update tries again at its next check.
-The first auto-update to a commit with this change still runs the earlier `deploy/` copy, so it writes the file at the next update; run `sudo ~/holographic-donkey/deploy/hd-setup update` to write it at once.
+The first auto-update to a commit with this change runs the earlier `deploy/` copy, so it does not write the file.
+The next update writes it.
+To write it at once, run `sudo ~/holographic-donkey/deploy/hd-setup update`.
 
 ## UFW
 

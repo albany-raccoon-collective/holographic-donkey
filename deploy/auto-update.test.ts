@@ -357,7 +357,13 @@ test("a run waits while turns run, keeps the wait start, and forces after 1 hour
 // A fake needrestart that says incus.service uses an old library, and stubs
 // that record the restart and the wait for incusd in `calls` (#797).
 // FAIL_READY makes the wait fail.
+// The config goes to conf.d in the test directory, with the real made,
+// put_file, and put_text of hd-setup (the run without the cli has only
+// auto-update.sh).
 const heldIncus = `needrestart_bin=$state_dir/needrestart
+needrestart_conf=$state_dir/conf.d/50-holographic-donkey.conf
+mkdir -p "$state_dir/conf.d"
+eval "$(sed -n -e '/^made() /p' -e '/^put_file() {/,/^}/p' -e '/^put_text() {/,/^}/p' ${hdSetup})"
 printf '#!/bin/sh\\necho "NEEDRESTART-SVC: incus.service"\\n' >"$needrestart_bin"
 chmod +x "$needrestart_bin"
 systemctl() { call "systemctl $*"; }
@@ -368,6 +374,7 @@ test("a run restarts the held units that use an old library only after the wait 
   sh(`${heldIncus}auto_run`, { RUNNING: "2" });
   expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
   expect(read("calls")).toBe("");
+  expect(read("conf.d/50-holographic-donkey.conf")).toBe("");
 
   const r = sh(`${heldIncus}auto_run`);
   expect(r.code).toBe(0);
@@ -376,6 +383,12 @@ test("a run restarts the held units that use an old library only after the wait 
   );
   expect(read("calls")).toBe(
     `systemctl restart incus.service\nincus admin waitready --timeout=60\nupdate ${NEW}\nrebuild ${OLD} ${NEW}\n`,
+  );
+  expect(read("conf.d/50-holographic-donkey.conf")).toContain(
+    "$nrconf{override_rc}->{qr(^incus\\.service\\z)} = 0;\n",
+  );
+  expect(read("setup-state")).toContain(
+    `file ${dir}/conf.d/50-holographic-donkey.conf\n`,
   );
 });
 
@@ -1775,6 +1788,12 @@ test("on a second machine, a check restarts the held units that use an old libra
   expect(hostRun({}, heldIncus).code).toBe(0);
   expect(read("calls")).toBe(
     `systemctl restart incus.service\nincus admin waitready --timeout=60\nupdate ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`,
+  );
+  expect(read("conf.d/50-holographic-donkey.conf")).toContain(
+    "$nrconf{override_rc}->{qr(^incus\\.service\\z)} = 0;\n",
+  );
+  expect(read("setup-state")).toContain(
+    `file ${dir}/conf.d/50-holographic-donkey.conf\n`,
   );
   rmSync(join(dir, "calls"));
   expect(hostRun({ FAIL_READY: "1" }, heldIncus).code).toBe(1);

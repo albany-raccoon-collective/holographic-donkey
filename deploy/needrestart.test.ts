@@ -67,9 +67,10 @@ function fakeNeedrestart(out: string, code = 0) {
   chmodSync(file, 0o755);
 }
 
-// The output of `needrestart -b` on chocolate after the libexpat1 update of
-// 2026-12-25 (TASK s7), with a few more units.
-const BATCH = `NEEDRESTART-VER: 3.6
+// A made-up output of `needrestart -b` in the format of needrestart 3.11,
+// with the units that needrestart restarted on chocolate on 2026-12-25 (TASK
+// s7), and some more units.
+const BATCH = `NEEDRESTART-VER: 3.11
 NEEDRESTART-KCUR: 6.8.0-90-generic
 NEEDRESTART-KEXP: 6.8.0-90-generic
 NEEDRESTART-KSTA: 1

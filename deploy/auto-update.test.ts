@@ -20,6 +20,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  AUTO_UPDATE_REPORT_TEXT_MAX,
+  HostAutoUpdateReportSchema,
+} from "../packages/protocol/src/host-release.ts";
 
 const lib = join(import.meta.dir, "auto-update.sh");
 const hdSetup = join(import.meta.dir, "hd-setup");
@@ -203,6 +207,12 @@ host_release() {
 host_deployed_commit() { printf '%s\n' "\${HOST_DEPLOYED:-$DEPLOYED}"; }
 host_healthy() { [[ -z \${FAIL_HOST_HEALTH:-} ]]; }
 rollback_host() { call "rollback-host $1"; [[ -z \${FAIL_ROLLBACK:-} ]]; }
+# Records each auto-update report that a second machine sends (#704), one
+# JSON line. FAIL_REPORT makes the send fail.
+host_report() {
+  printf '%s\n' "$1" >>"$state_dir/reported"
+  [[ -z \${FAIL_REPORT:-} ]] || return 22
+}
 `;
   const r = Bun.spawnSync(["bash", "-c", prelude + body], {
     env: {
@@ -1530,9 +1540,23 @@ main update`,
   expect(read("auto-update.failed")).toContain("The update failed.");
   expect(pushed()).toEqual([]);
 
-  // A second machine has no Admin page to tell.
+  // A second machine pushes nothing into hd-control: it sends its report.
+  rmSync(join(dir, "reported"), { force: true });
   expect(update("host").code).toBe(0);
   expect(pushed()).toEqual([]);
+  expect(reported()).toEqual([
+    {
+      on: false,
+      lastCheck: null,
+      lastResult: null,
+      failed: null,
+      deployedCommit: OLD,
+    },
+  ]);
+  // On the control plane, it sends no report.
+  rmSync(join(dir, "reported"), { force: true });
+  expect(update("control").code).toBe(0);
+  expect(reported()).toEqual([]);
 });
 
 test("the template rebuilds when husk/, the agent runner, the protocol, or bun.lock changed", () => {
@@ -2181,4 +2205,213 @@ ${fn} >/dev/null && echo ok || echo failed`,
   expect(run(`rollback_host ${OLD}`, { ACTIVE: "0", REG: "accepted" })).toBe(
     "failed",
   );
+});
+
+// --- The report of a second machine (#704) ---------------------------------
+
+// Each report that the second machine sent, parsed with the schema of the
+// server, so a report that the server refuses fails the test.
+const reported = () =>
+  read("reported")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => HostAutoUpdateReportSchema.parse(JSON.parse(l)));
+const hostState = `set ROLE=host\nset CONTROL_ADDRESS=192.168.1.20\nset APPROVERS=${APPROVER_ID}\nset APPROVAL_WORKFLOW_ID=${WF_ID}\n`;
+
+test("the timer on a second machine sends its report after each check, and the control plane keeps push_status", () => {
+  writeFileSync(join(dir, "setup-state"), hostState);
+  mkdirSync(join(dir, "units"));
+  writeFileSync(join(dir, "units/hd-auto-update.timer"), "");
+  const run = (env: Record<string, string> = {}) =>
+    sh(
+      `${order}\nauto_unit_dir=${dir}/units\nmain auto-update run`,
+      { RELEASE: release(), ...env },
+      true,
+    );
+
+  const r = run();
+  expect(r.code).toBe(0);
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
+  expect(pushed()).toEqual([]);
+  const [first] = reported();
+  expect(first).toMatchObject({
+    on: true,
+    lastResult: `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+    failed: null,
+    deployedCommit: OLD,
+  });
+  expect(first?.lastCheck).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+
+  // A failed check sends its failure and reason, with the deployed commit.
+  const failed = run({ FAIL_UPDATE: "1" });
+  expect(failed.out).toContain("Auto-update is off.");
+  const second = reported()[1];
+  expect(second?.deployedCommit).toBe(OLD);
+  expect(second?.failed?.reason).toContain(
+    `The update of hd-host from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)} failed`,
+  );
+  expect(second?.failed?.at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  expect(reported()).toHaveLength(2);
+
+  // A check that the route does not answer sends a report too.
+  expect(run({ RELEASE_DOWN: "1" }).code).not.toBe(0);
+  expect(reported()).toHaveLength(3);
+
+  // A deployed commit that is not a commit ID is null.
+  rmSync(join(dir, "auto-update.failed"));
+  run({ HOST_DEPLOYED: "not-a-commit" });
+  expect(reported().at(-1)?.deployedCommit).toBeNull();
+
+  // On and off send a report too.
+  const count = reported().length;
+  sh(
+    `exists() { true; }; in_host() { [[ $1 == test ]]; }
+systemctl() { :; }; install() { :; }; auto_unit_dir=${dir}/units
+main auto-update on --approvers 42`,
+    { ...gateEnv, RELEASE: release() },
+    true,
+  );
+  expect(reported()).toHaveLength(count + 1);
+  expect(reported().at(-1)?.on).toBe(true);
+  sh("main auto-update off", {}, true);
+  expect(reported()).toHaveLength(count + 2);
+
+  // The control plane pushes its status into hd-control, and sends no report.
+  writeFileSync(
+    join(dir, "setup-state"),
+    `set ROLE=control\nset APPROVERS=${APPROVER_ID}\nset APPROVAL_WORKFLOW_ID=${WF_ID}\n`,
+  );
+  rmSync(join(dir, "reported"));
+  rmSync(join(dir, "pushed"), { force: true });
+  sh(`${order}\nmain auto-update run`, {}, true);
+  sh("main auto-update off", {}, true);
+  expect(read("reported")).toBe("");
+  expect(pushed()).toHaveLength(2);
+});
+
+test("on a second machine, a failed report does not fail the check, and is logged", () => {
+  writeFileSync(join(dir, "setup-state"), hostState);
+  const ok = sh(`${order}\nmain auto-update run`, { RELEASE: release() }, true);
+  const r = sh(
+    `${order}\nmain auto-update run`,
+    { RELEASE: release({ commit: OLD }), FAIL_REPORT: "1" },
+    true,
+  );
+  expect(ok.code).toBe(0);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "Warning: cannot send the auto-update status to the control plane at 192.168.1.20.",
+  );
+  expect(ok.out).not.toContain("Warning: cannot send");
+  expect(reported()).toHaveLength(2);
+  // The status of the check stays.
+  expect(value("LAST_RESULT")).toStartWith("no update");
+  // A status that does not build also only warns.
+  const bad = sh(
+    `${order}\nauto_status_json() { return 1; }\nmain auto-update run`,
+    { RELEASE: release({ commit: OLD }) },
+    true,
+  );
+  expect(bad.code).toBe(0);
+  expect(bad.out).toContain("Warning: cannot send the auto-update status");
+  expect(reported()).toHaveLength(2);
+});
+
+test("a report keeps each text under the server's limit, also with characters outside the BMP", () => {
+  expect(AUTO_UPDATE_REPORT_TEXT_MAX).toBe(1000);
+  const body = (result: string, failure: string) => {
+    writeFileSync(join(dir, "auto-update"), `LAST_RESULT=${result}\n`);
+    writeFileSync(
+      join(dir, "auto-update.failed"),
+      `2026-12-23 03:51:31 UTC ${failure}\n`,
+    );
+    const r = sh(`host_deployed_commit() { echo ${OLD}; }; host_report_json`);
+    expect(r.code).toBe(0);
+    return HostAutoUpdateReportSchema.parse(JSON.parse(r.out));
+  };
+  const exact = "x".repeat(1000);
+  const short = body(exact, "short");
+  expect(short.lastResult).toBe(exact);
+  expect(short.failed).toEqual({ at: "2026-12-23T03:51:31Z", reason: "short" });
+
+  const long = body("y".repeat(1500), "z".repeat(1001));
+  expect(long.lastResult).toBe(`${"y".repeat(999)}…`);
+  expect(long.failed?.reason).toBe(`${"z".repeat(999)}…`);
+
+  // 🚀 is 2 UTF-16 code units, as the server counts with zod.
+  const wide = body("🚀".repeat(600), `a${"🚀".repeat(600)}`);
+  expect(wide.lastResult?.length).toBeLessThanOrEqual(1000);
+  expect(wide.lastResult).toBe(`${"🚀".repeat(499)}…`);
+  expect(wide.failed?.reason).toBe(`a${"🚀".repeat(499)}…`);
+  expect(wide.deployedCommit).toBe(OLD);
+});
+
+test("the report sends the host token to curl on stdin, never in an argument, the journal, or the status", () => {
+  const TOKEN = "hdh_test-token-not-real";
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(dir, "host-token"), `${TOKEN}\n`);
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/usr/bin/env bash
+printf '%s\\n' "$@" >"${dir}/curl-args"
+cat >"${dir}/curl-stdin"
+exit \${CURL_EXIT:-0}
+`,
+  );
+  chmodSync(join(bin, "curl"), 0o755);
+  const run = (env: Record<string, string> = {}) =>
+    sh(
+      `# Only the real host_report, so every other stub stays.
+eval "$(sed -n '/^host_report() {/,/^}/p' ${lib})"
+host_token_file=${dir}/host-token host_ca_file=${dir}/ca.crt
+in_host() { printf '%s\\n' "$*" >>"$state_dir/in-host"; PATH=${bin}:$PATH "$@"; }
+aset LAST_RESULT 'no update: it is deployed'
+auto_report
+echo "done $?"`,
+      env,
+    );
+  const r = run();
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("done 0\n");
+  expect(read("curl-stdin")).toBe(`Authorization: Bearer ${TOKEN}\n`);
+  const args = read("curl-args").split("\n");
+  expect(args).toEqual(
+    expect.arrayContaining([
+      "-fsS",
+      "--max-time",
+      "30",
+      "--cacert",
+      `${dir}/ca.crt`,
+      "-H",
+      "@-",
+      "-X",
+      "PUT",
+      "Content-Type: application/json",
+      "--data-binary",
+      "https://hd-control.internal:8443/hosts/auto-update",
+    ]),
+  );
+  const sent = HostAutoUpdateReportSchema.parse(
+    JSON.parse(args[args.indexOf("--data-binary") + 1] ?? ""),
+  );
+  expect(sent).toMatchObject({
+    lastResult: "no update: it is deployed",
+    deployedCommit: OLD,
+  });
+
+  // A status that is not 2xx: curl -f fails, and the report only warns.
+  const failed = run({ CURL_EXIT: "22" });
+  expect(failed.code).toBe(0);
+  expect(failed.out).toContain("Warning: cannot send the auto-update status");
+  expect(failed.out).toContain("done 0");
+  for (const text of [
+    read("curl-args"),
+    read("in-host"),
+    r.out,
+    failed.out,
+    read("auto-update"),
+  ]) {
+    expect(text).not.toContain(TOKEN);
+  }
 });

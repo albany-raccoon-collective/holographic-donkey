@@ -62,6 +62,11 @@ auto_release_file=/etc/holographic-donkey/release.json
 # token, in hd-host. The dnsmasq of the bridge maps hd-control.internal to
 # the control plane, as for the host agent.
 host_release_url=https://hd-control.internal:8443/hosts/release
+# The route that takes the auto-update report of a second machine (#704).
+host_report_url=https://hd-control.internal:8443/hosts/auto-update
+# The longest lastResult and failed.reason of a report, in UTF-16 code units,
+# as AUTO_UPDATE_REPORT_TEXT_MAX in packages/protocol.
+host_report_text_max=1000
 host_ca_file=/etc/holographic-donkey/control-plane-ca.crt
 host_token_file=/etc/holographic-donkey/host-token
 # The API budget on a second machine, which can share a public IP with the
@@ -1111,6 +1116,54 @@ auto_publish() {
     return 0
   fi
   say "Warning: cannot write the auto-update status to $auto_status_file in hd-control."
+}
+
+# --- The report of a second machine (#704) ---------------------------------
+
+# Prints the body of PUT /hosts/auto-update: the status of auto_status_json,
+# plus deployedCommit, the commit in hd-host or null. A text longer than
+# $host_report_text_max UTF-16 code units, as JavaScript counts them, is cut
+# and ends with "…", so the server does not refuse the report.
+host_report_json() {
+  local deployed
+  deployed=$(host_deployed_commit 2>/dev/null) || deployed=''
+  is_sha "$deployed" || deployed=''
+  auto_status_json | jq -c --arg commit "$deployed" --argjson max "$host_report_text_max" '
+    def width: if . > 65535 then 2 else 1 end;
+    def units: explode | map(width) | add // 0;
+    def cap:
+      if units <= $max then .
+      else (explode | reduce .[] as $c ({ n: 0, out: [], full: false };
+          if .full or .n + ($c | width) > $max - 1 then .full = true
+          else .n += ($c | width) | .out += [$c] end)
+        | .out | implode) + "…"
+      end;
+    .lastResult |= (if . == null then null else cap end)
+    | .failed |= (if . == null then null else .reason |= cap end)
+    | .deployedCommit = (if $commit == "" then null else $commit end)'
+}
+
+# PUT /hosts/auto-update from hd-host, with the body $1. The host token goes
+# to curl on stdin, as in host_release, so it is never in a command argument,
+# in the journal, or in the output. The body has no secret.
+host_report() {
+  # shellcheck disable=SC2016 # it expands in hd-host
+  in_host sh -c 'printf "Authorization: Bearer %s\n" "$(cat "$1")" |
+    curl -fsS --max-time 30 --cacert "$2" -H @- -X PUT \
+      -H "Content-Type: application/json" --data-binary "$4" -o /dev/null "$3"' \
+    sh "$host_token_file" "$host_ca_file" "$host_report_url" "$1"
+}
+
+# Sends the status of this second machine to the control plane, for the
+# Admin page (#691, option A). Callers run it after each check, and after
+# on, off, and update. A failed send does not fail the command: it writes a
+# warning to the journal, and the Admin page then shows the older report.
+auto_report() {
+  local body
+  if body=$(host_report_json) && host_report "$body"; then
+    return 0
+  fi
+  say "Warning: cannot send the auto-update status to the control plane at ${control_address:-its address}."
 }
 
 # The EXIT trap of `auto-update on` on the control plane. If on failed, it

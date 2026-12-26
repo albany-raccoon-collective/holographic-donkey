@@ -142,7 +142,16 @@ export interface LifecycleSettings {
   sweepIntervalMs: number;
   /** The running turns a sender may have at one time, unless an admin sets another cap. */
   maxConcurrentTurns: number;
+  /**
+   * The running turns of one husk at one time (#786), from 1 to
+   * `MAX_TURNS_PER_HUSK_LIMIT`. Null gives `max(2, huskSize.cpus)` of the
+   * husk's project.
+   */
+  maxTurnsPerHusk: number | null;
 }
+
+/** The highest value of `MAX_TURNS_PER_HUSK` (#786). */
+export const MAX_TURNS_PER_HUSK_LIMIT = 16;
 
 export const DEFAULT_LIFECYCLE: LifecycleSettings = {
   pauseAfterWorkMs: 5 * 60_000,
@@ -153,6 +162,7 @@ export const DEFAULT_LIFECYCLE: LifecycleSettings = {
   evictionWindowMs: 20 * 60_000,
   sweepIntervalMs: 60_000,
   maxConcurrentTurns: 2,
+  maxTurnsPerHusk: null,
 };
 
 function positiveInt(
@@ -205,7 +215,25 @@ function lifecycle(env: Record<string, string | undefined>): LifecycleSettings {
       "MAX_CONCURRENT_TURNS",
       d.maxConcurrentTurns,
     ),
+    maxTurnsPerHusk: turnsPerHusk(env),
   };
+}
+
+function turnsPerHusk(env: Record<string, string | undefined>): number | null {
+  const name = "MAX_TURNS_PER_HUSK";
+  const text = env[name];
+  if (text === undefined || text === "") return null;
+  const value = Number(text);
+  if (
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > MAX_TURNS_PER_HUSK_LIMIT
+  ) {
+    throw new ConfigError(
+      `${name} must be a whole number from 1 to ${MAX_TURNS_PER_HUSK_LIMIT}.`,
+    );
+  }
+  return value;
 }
 
 export class ConfigError extends Error {

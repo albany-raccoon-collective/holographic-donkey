@@ -141,7 +141,11 @@ The stored text of each turn does not change.
 - `room`: no host has room. It starts when room comes back.
 - `template`: the project's setup template builds.
 - `husk`: a turn of another thread in the same husk runs, for a husk whose runner does not accept `turnIdEnv` (#613). The turns of one husk run one at a time. When that turn ends, the first queued turn of the husk's threads starts: a send-now turn first, then the oldest.
-  A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time, and its turns do not wait with `husk` (#617).
+  A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time (#617), up to the husk's limit of running turns (#786).
+  The limit is `MAX_TURNS_PER_HUSK` if an admin set it (1 to 16), else `max(2, huskSize.cpus)` of the project.
+  A turn of another thread over the limit waits with `husk`, and holds no cap slot of its sender.
+  When a turn of the husk ends, the first queued turn of the husk's threads starts, in the same order as above.
+  A turn that waits with `husk` and then finds its sender at their cap waits with `cap`.
 
 Usernames match `^[a-z0-9][a-z0-9_-]{1,31}$`, compared in lowercase.
 
@@ -500,6 +504,7 @@ It makes no husk, and the scheduler reserves no host room for it.
 - Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads.
   A turn waits with `waiting: "husk"` while a turn of another thread of the husk runs.
 - A husk whose runner accepts `turnIdEnv` runs the turns of its threads at the same time (#617), one turn at a time for each thread.
+  The husk runs at most its limit of turns at one time (#786): `MAX_TURNS_PER_HUSK`, else `max(2, huskSize.cpus)`. Other turns wait with `waiting: "husk"`.
   The server then sends `turnIdEnv: true` in `turn.start`, and the runner sets `HD_TURN_ID` for the turn.
   The husk runs a turn beside other turns only while each of its running turns got `turnIdEnv`.
   A husk whose runner does not accept it runs one turn at a time, as above.

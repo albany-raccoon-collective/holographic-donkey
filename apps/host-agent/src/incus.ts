@@ -123,6 +123,8 @@ export interface IncusDriverOptions {
   dnsIntervalMs?: number;
   /** How long a start waits for the guest's agent, and in a container for systemd. Default 120 s. Tests shorten it. */
   bootTimeoutMs?: number;
+  /** The clock of the boot wait. Default: the real time. Only tests change it. */
+  bootClock?: BootClock;
   /**
    * The disk in GiB that `capacity()` keeps out of the free disk, so a
    * template build or a `husk-base` rebuild has room (#768). Default
@@ -130,6 +132,17 @@ export interface IncusDriverOptions {
    */
   buildReserveGiB?: number;
 }
+
+/** The time and the pause that the boot wait uses. */
+export interface BootClock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+const REAL_BOOT_CLOCK: BootClock = {
+  now: () => Date.now(),
+  sleep: (ms) => Bun.sleep(ms),
+};
 
 type Instance = {
   name: string;
@@ -821,18 +834,19 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    */
   private async waitForAgent(name: string): Promise<void> {
     const timeoutMs = this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS;
-    const deadline = Date.now() + timeoutMs;
+    const clock = this.options.bootClock ?? REAL_BOOT_CLOCK;
+    const deadline = clock.now() + timeoutMs;
     const argv = [
       this.incus,
       ...this.execArgs(name, ["true"], { user: "root" }),
     ];
     let answered = false;
-    while (Date.now() < deadline) {
+    while (clock.now() < deadline) {
       if ((await collect(argv)).exitCode === 0) {
         answered = true;
         break;
       }
-      await Bun.sleep(200);
+      await clock.sleep(200);
     }
     if (!answered) {
       throw new JobFailure(
@@ -848,14 +862,14 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       }),
     ];
     let state = "";
-    while (Date.now() < deadline) {
+    while (clock.now() < deadline) {
       // It exits 1 for degraded, so read what it prints.
       const output = await collect(wait, {
-        timeoutMs: Math.max(1, deadline - Date.now()),
+        timeoutMs: Math.max(1, deadline - clock.now()),
       });
       state = output.stdout.trim();
       if (SYSTEMD_STATES.has(state)) return;
-      await Bun.sleep(200);
+      await clock.sleep(200);
     }
     // No check gave a state (#826): the agent answered at or near the
     // deadline, or each --wait check was killed at the deadline with no

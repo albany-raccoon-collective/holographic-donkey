@@ -220,6 +220,8 @@ export interface HostAgentOptions {
   capacityIntervalMs?: number;
   /** The clock of the relay and watcher restarts. Only tests change it. */
   restartClock?: RestartClock;
+  /** The clock of the heartbeat check. Only tests change it. */
+  heartbeatClock?: HeartbeatClock;
   log?: (message: string) => void;
 }
 
@@ -227,6 +229,13 @@ export interface HostAgentOptions {
 export interface RestartClock {
   now(): number;
   setTimeout(callback: () => void, ms: number): void;
+}
+
+/** The time and the interval timer that the heartbeat check uses. */
+export interface HeartbeatClock {
+  now(): number;
+  setInterval(callback: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
 }
 
 /**
@@ -294,6 +303,7 @@ export class HostAgent {
   private readonly relayRestarts = new Map<string, number>();
   private readonly watcherRestarts = new Map<string, number>();
   private readonly clock: RestartClock;
+  private readonly heartbeatClock: HeartbeatClock;
   /**
    * The turn that runs in each husk (#592), from the `agent-events` channel:
    * set by the `turn.start` that the control plane sends, or by the turn in
@@ -314,7 +324,7 @@ export class HostAgent {
     }
   >();
   private readonly locks = new Map<string, Promise<unknown>>();
-  private heartbeat?: ReturnType<typeof setInterval>;
+  private heartbeat?: unknown;
   private capacityTimer?: ReturnType<typeof setInterval>;
   private lastFrameAt = 0;
   private lastCapacity?: string;
@@ -335,6 +345,12 @@ export class HostAgent {
       setTimeout: (callback, ms) => {
         setTimeout(callback, ms);
       },
+    };
+    this.heartbeatClock = options.heartbeatClock ?? {
+      now: () => Date.now(),
+      setInterval: (callback, ms) => setInterval(callback, ms),
+      clearInterval: (handle) =>
+        clearInterval(handle as ReturnType<typeof setInterval>),
     };
   }
 
@@ -415,7 +431,7 @@ export class HostAgent {
     if (this.transport !== transport) return;
     this.transport = undefined;
     this.accepted = false;
-    clearInterval(this.heartbeat);
+    this.heartbeatClock.clearInterval(this.heartbeat);
     clearInterval(this.capacityTimer);
     const channels = [...this.channels.values()];
     this.channels = new Map();
@@ -424,7 +440,7 @@ export class HostAgent {
 
   private receive(transport: Transport, frame: Frame): void {
     if (transport !== this.transport) return;
-    this.lastFrameAt = Date.now();
+    this.lastFrameAt = this.heartbeatClock.now();
     try {
       if (frame instanceof Uint8Array) {
         const { channelId, payload } = decodeStreamFrame(frame);
@@ -518,12 +534,12 @@ export class HostAgent {
 
   /** Sends a heartbeat every interval, and drops a connection silent for three. */
   private startHeartbeat(intervalMs: number): void {
-    clearInterval(this.heartbeat);
+    this.heartbeatClock.clearInterval(this.heartbeat);
     const transport = this.transport;
-    this.lastFrameAt = Date.now();
-    this.heartbeat = setInterval(() => {
+    this.lastFrameAt = this.heartbeatClock.now();
+    this.heartbeat = this.heartbeatClock.setInterval(() => {
       if (!transport || transport !== this.transport) return;
-      if (Date.now() - this.lastFrameAt > 3 * intervalMs) {
+      if (this.heartbeatClock.now() - this.lastFrameAt > 3 * intervalMs) {
         this.log("the control plane missed three heartbeats; reconnecting");
         transport.close();
         return;

@@ -48,6 +48,7 @@ import {
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import {
   AWAKE_LIMIT_MESSAGE,
+  type HeartbeatClock,
   HostAgent,
   HUSK_DELETED_CHANNEL_REASON,
   HUSK_WAKE_FAILED_CHANNEL_REASON,
@@ -236,6 +237,7 @@ async function setup(
     capacityIntervalMs?: number;
     instanceKind?: "vm" | "container";
     restartClock?: RestartClock;
+    heartbeatClock?: HeartbeatClock;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -251,6 +253,7 @@ async function setup(
     runningHusks: options.runningHusks,
     capacityIntervalMs: options.capacityIntervalMs,
     restartClock: options.restartClock,
+    heartbeatClock: options.heartbeatClock,
   });
   agents.push(agent);
   await agent.init();
@@ -4855,23 +4858,57 @@ test("POST /token sends the turn of the x-hd-turn-id header in token.request, th
   expect(wire.invalid).toEqual([]);
 });
 
+/**
+ * A heartbeat clock whose time moves only with `tick`, so a slow event loop
+ * under load cannot miss intervals (#850).
+ */
+function fakeIntervalClock() {
+  let now = 0;
+  let next = 0;
+  const intervals = new Map<number, { ms: number; callback: () => void }>();
+  return {
+    now: () => now,
+    setInterval(callback: () => void, ms: number) {
+      next += 1;
+      intervals.set(next, { ms, callback });
+      return next;
+    },
+    clearInterval(handle: unknown) {
+      intervals.delete(handle as number);
+    },
+    /** Moves the time on by one interval of each timer, and runs them. */
+    async tick() {
+      const due = [...intervals.values()];
+      now += Math.max(0, ...due.map((i) => i.ms));
+      for (const interval of due) interval.callback();
+      await settle();
+    },
+  };
+}
+
 test("the host agent drops a connection after three missed heartbeats", async () => {
   // This control plane accepts with this interval but never sends a heartbeat.
   const cp = new FakeControlPlane({
     heartbeatIntervalMs: 100,
     heartbeats: false,
   });
-  const { wire } = await setup({ cp });
+  const clock = fakeIntervalClock();
+  const { wire } = await setup({ cp, heartbeatClock: clock });
   expect(cp.isConnected("chocolate")).toBe(true);
-  await Bun.sleep(250);
-  // Two intervals of silence: still connected, and sending heartbeats.
-  expect(cp.isConnected("chocolate")).toBe(true);
-  const sent = wire.state.framesFromHost.filter(
-    (f) => typeof f === "string" && f.includes('"heartbeat"'),
-  );
-  expect(sent.length).toBeGreaterThan(0);
-  await Bun.sleep(300);
+  const heartbeats = () =>
+    wire.state.framesFromHost.filter(
+      (f) => typeof f === "string" && f.includes('"heartbeat"'),
+    ).length;
+  // Three intervals of silence: still connected, and sending heartbeats.
+  for (let i = 1; i <= 3; i++) {
+    await clock.tick();
+    expect([i, cp.isConnected("chocolate")]).toEqual([i, true]);
+    expect(heartbeats()).toBe(i);
+  }
+  // More than three intervals: the host agent drops the connection.
+  await clock.tick();
   expect(cp.isConnected("chocolate")).toBe(false);
+  expect(heartbeats()).toBe(3);
   expect(wire.invalid).toEqual([]);
 });
 

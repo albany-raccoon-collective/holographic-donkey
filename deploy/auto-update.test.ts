@@ -1996,8 +1996,8 @@ printf '%s' '${release()}'
   );
   chmodSync(join(bin, "curl"), 0o755);
   const r = sh(
-    `# Only the real host_release, so every other stub stays.
-eval "$(sed -n '/^host_release() {/,/^}/p' ${lib})"
+    `# Only the real host_curl and host_release, so every other stub stays.
+eval "$(sed -n '/^host_curl() {/,/^}/p;/^host_release() {/,/^}/p' ${lib})"
 ${order}
 host_token_file=${dir}/host-token host_ca_file=${dir}/ca.crt
 # in_host runs the command here, and records its arguments as incus would get them.
@@ -2362,8 +2362,8 @@ exit \${CURL_EXIT:-0}
   chmodSync(join(bin, "curl"), 0o755);
   const run = (env: Record<string, string> = {}) =>
     sh(
-      `# Only the real host_report, so every other stub stays.
-eval "$(sed -n '/^host_report() {/,/^}/p' ${lib})"
+      `# Only the real host_curl and host_report, so every other stub stays.
+eval "$(sed -n '/^host_curl() {/,/^}/p;/^host_report() {/,/^}/p' ${lib})"
 host_token_file=${dir}/host-token host_ca_file=${dir}/ca.crt
 in_host() { printf '%s\\n' "$*" >>"$state_dir/in-host"; PATH=${bin}:$PATH "$@"; }
 aset LAST_RESULT 'no update: it is deployed'

@@ -457,13 +457,25 @@ host_deployed_commit() {
   in_host cat /opt/holographic-donkey/installed-commit
 }
 
-# GET /hosts/release from hd-host. The host token goes to curl on stdin, as
-# a header, so it is never in a command argument, in the journal, or in the
-# output. curl -f fails on a status that is not 2xx.
-host_release() {
+# curl from hd-host to the URL $1 of the control plane, with the host token
+# and the control plane's CA. The other arguments go to curl before the URL.
+# The token goes to curl on stdin, as a header, so it is never in a command
+# argument, in the journal, or in the output. curl -f fails on a status that
+# is not 2xx.
+host_curl() {
+  local url=$1
+  shift
   # shellcheck disable=SC2016 # it expands in hd-host
-  in_host sh -c 'printf "Authorization: Bearer %s\n" "$(cat "$1")" |
-    curl -fsS --max-time 30 --cacert "$2" -H @- "$3"' sh "$host_token_file" "$host_ca_file" "$host_release_url"
+  in_host sh -c 'token=$1 ca=$2 url=$3
+    shift 3
+    printf "Authorization: Bearer %s\n" "$(cat "$token")" |
+      curl -fsS --max-time 30 --cacert "$ca" -H @- "$@" "$url"' \
+    sh "$host_token_file" "$host_ca_file" "$url" "$@"
+}
+
+# GET /hosts/release from hd-host, with the host token on curl's stdin.
+host_release() {
+  host_curl "$host_release_url"
 }
 
 # True when the route answers, in the expected form, that the host agent of
@@ -1143,15 +1155,11 @@ host_report_json() {
     | .deployedCommit = (if $commit == "" then null else $commit end)'
 }
 
-# PUT /hosts/auto-update from hd-host, with the body $1. The host token goes
-# to curl on stdin, as in host_release, so it is never in a command argument,
-# in the journal, or in the output. The body has no secret.
+# PUT /hosts/auto-update from hd-host, with the body $1, and the host token
+# on curl's stdin (host_curl). The body has no secret.
 host_report() {
-  # shellcheck disable=SC2016 # it expands in hd-host
-  in_host sh -c 'printf "Authorization: Bearer %s\n" "$(cat "$1")" |
-    curl -fsS --max-time 30 --cacert "$2" -H @- -X PUT \
-      -H "Content-Type: application/json" --data-binary "$4" -o /dev/null "$3"' \
-    sh "$host_token_file" "$host_ca_file" "$host_report_url" "$1"
+  host_curl "$host_report_url" -X PUT -H "Content-Type: application/json" \
+    --data-binary "$1" -o /dev/null
 }
 
 # Sends the status of this second machine to the control plane, for the

@@ -402,6 +402,11 @@ The order of updates:
    It does not wait if the commit keeps the host protocol version of the commit in `hd-host`, as on the control plane.
 6. The health check: `hd-host-agent` runs, and within 60 seconds the control plane accepts its connection.
 7. On a failure, it installs the old commit again, writes the reason to `auto-update.failed`, and turns auto-update off. `hd-setup status` shows `FAILED` and the reason.
+8. After each check, and after `auto-update on`, `auto-update off`, and `update`, it sends its status to `PUT /hosts/auto-update` from `hd-host`, for the Admin page (#704).
+   The body is the status of this second machine, in the same form as the control plane's status file, plus `deployedCommit`, the commit in `hd-host`.
+   The host token goes to curl on stdin, never on the command line.
+   A text longer than 1000 characters is cut and ends with `…`.
+   If the send fails, the command goes on and writes a warning to the journal. The Admin page then shows the older report.
 
 After a change of the protocol version, the control plane refuses the old host agent until the second machine updates.
 In that gap, the second machine takes no work, and its turns cannot start.

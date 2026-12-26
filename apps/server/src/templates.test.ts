@@ -1786,6 +1786,53 @@ describe("nested Incus template builds only on VM hosts (#822)", () => {
     });
   });
 
+  test("a turn that waits for its template on a container host fails when nested Incus turns on, and does not stay queued", async () => {
+    const alice = await owner();
+    // The builds run until the test ends them.
+    const container = await connectHost(h, "host-c", {
+      host: {
+        instanceKind: "container",
+        hold: (job) => job.kind === "build-template",
+      },
+    });
+    const projectId = await create(alice, false);
+    const threadId = await thread(alice, projectId);
+    expect((await send(alice, threadId)).status).toBe(202);
+    await until(
+      async () => (await turns(alice, threadId))[0]?.waiting === "template",
+    );
+    const [creating] = await h.db.query(
+      "SELECT id, host_id, state FROM husks WHERE thread_id = $1",
+      [threadId],
+    );
+    expect(creating).toMatchObject({ host_id: "host-c", state: "creating" });
+    const changed = await alice.client.req(
+      "PATCH",
+      `/api/projects/${projectId}`,
+      { nestedIncus: true },
+    );
+    expect(changed.status).toBe(200);
+    // The plain build ends. Its template does not fit the nested project,
+    // and no nested build can start on the container host.
+    container.agent.completeJobs();
+    let turn: { status: string; reason: string | null } | undefined;
+    await until(async () => {
+      [turn] = await turns(alice, threadId);
+      return turn?.status !== "queued";
+    });
+    expect(turn).toMatchObject({
+      status: "failed",
+      reason: NESTED_INCUS_NO_VM_HOST_REASON,
+    });
+    // The creating husk is gone, and no spawn went to the host.
+    expect(
+      await h.db.query("SELECT id FROM husks WHERE id = $1", [creating?.id]),
+    ).toEqual([]);
+    await delivered("host-c", container.agent);
+    expect(spawns(container.agent)).toEqual([]);
+    expect(builds(container.agent)).toHaveLength(1);
+  });
+
   test("a secret change of a nested project rebuilds only on the VM host", async () => {
     const alice = await owner();
     const { vm, container } = await both();

@@ -16,6 +16,7 @@ import { type Db, one, type Row } from "./db.ts";
 import { type GithubApp, repoAllowed } from "./github.ts";
 import type { HostHub } from "./hub.ts";
 import type { Logger } from "./log.ts";
+import { NESTED_INCUS_NO_VM_HOST_REASON } from "./turns.ts";
 
 // Setup templates (#81 part E). Each host keeps one template for each project
 // that has husks on it: a stopped VM made by a `build-template` job, which a
@@ -153,6 +154,18 @@ export class Templates {
     }
     if (newest?.state === "failed") {
       return { template: this.deps.huskTemplate, templateId: null };
+    }
+    // A husk placed on a container host before nested Incus turned on can
+    // get no build there (#822), so a wait never ends: fail the turn. The
+    // caller deletes the creating husk, and a new message places a new husk
+    // on a VM host.
+    const project = await one(
+      this.deps.db,
+      "SELECT nested_incus FROM projects WHERE id = $1",
+      [projectId],
+    );
+    if (project?.nested_incus && !this.deps.hub.isVmHost(hostId)) {
+      return { failed: NESTED_INCUS_NO_VM_HOST_REASON };
     }
     // No build, or only an out-of-date template: build one.
     if (newest?.state !== "building") this.start(projectId, hostId);

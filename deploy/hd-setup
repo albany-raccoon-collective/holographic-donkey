@@ -2138,6 +2138,8 @@ cmd_status() {
     ufw) ufw_has "$name" && say "ok  UFW rule $name" || say "MISSING UFW rule $name" ;;
     esac
   done <"$state"
+  step "Host free space under storage pools on a file"
+  host_free_status
   step "Instances"
   incus list --project hd -f compact -c nsN4
   incus list --project husks -f compact -c nstN

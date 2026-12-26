@@ -230,6 +230,26 @@ With 0, the plan is the same as without the flag.
 - With the `--husk-*` limits, `install` needs `--running-husks`, because it cannot find the count from the limits.
 - The stopped husks stay planned at the plain size.
 
+### Host free space
+
+A storage pool on a file, such as a loop file of btrfs, can be sparse: the file takes space on the host file system only as the pool fills ([#864](https://github.com/albany-raccoon-collective/holographic-donkey/issues/864)).
+The pool then says that it has its full size free, but the host file system that holds the file can have less.
+If that file system fills, writes into the pool fail in each VM and container on it.
+The host agent runs in a container and cannot see the host file system, so `hd-setup` checks it on the host.
+
+- `hd-setup status` shows a line for each storage pool whose source is a file: the file, its size limit, the space that it uses now, and the free space of the host file system that holds it.
+- A pool on a block device or on a directory gets no line.
+- If the host free space is less than the space that the pool can still grow (its size limit minus its use), `status` shows a `WARNING` line.
+- Each auto-update check writes a journal line `Warning: the host file system of ... has only ... free` when that file system has less than 50 GiB free. The line does not stop the check or the update.
+- To change the limit, set `HD_HOST_FREE_WARN_GIB` (whole GiB) for the check: `sudo systemctl edit hd-auto-update.service`, then add `[Service]` and `Environment=HD_HOST_FREE_WARN_GIB=100`.
+- `journalctl -u hd-auto-update | grep 'host file system'` shows these lines.
+
+When you see the warning or the line, do one of these:
+
+1. Make more free space on the host file system: delete files that you do not need, or grow the host disk and its file system.
+2. Shrink the room of the pool to grow: give the pool a smaller size limit if its file system can shrink, or move its file to a file system with more free space.
+3. Do not let the pool grow more than the host free space: keep fewer husks and images in it.
+
 ## Auto-update
 
 Auto-update updates the control plane's machine by itself when a person approves a new commit on the branch on GitHub and the commit passes CI.

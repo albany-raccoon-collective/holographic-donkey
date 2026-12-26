@@ -98,6 +98,85 @@ auto_result() {
   say "$*"
 }
 
+# --- Host free space under a storage pool on a file (#864) -----------------
+
+# A pool on a sparse file says it has its full size, but the file takes space
+# on the host file system only as the pool fills. If that file system fills
+# first, writes into the pool fail in each instance on it. The host agent
+# runs in a container and cannot see it, so hd-setup checks it on the host.
+
+# Prints "<pool><TAB><file>" for each storage pool whose source is a file. A
+# pool on a block device or a directory gets no line.
+file_pools() {
+  local pool source
+  for pool in $(incus storage list -f csv -c n 2>/dev/null); do
+    source=$(incus storage get "$pool" source 2>/dev/null) || continue
+    if [[ $source == /* && -f $source ]]; then printf '%s\t%s\n' "$pool" "$source"; fi
+  done
+}
+
+# Prints "<size limit> <used>" in bytes for the file $1: its apparent size,
+# and the space that its blocks take on the host.
+file_bytes() {
+  local size blocks unit
+  read -r size blocks unit < <(stat -c '%s %b %B' -- "$1") || return 1
+  is_number "$size" && is_number "$blocks" && is_number "$unit" || return 1
+  printf '%s %s\n' "$size" "$((blocks * unit))"
+}
+
+# Prints the free bytes of the file system that holds the directory $1.
+host_free_bytes() {
+  local avail
+  avail=$(df --output=avail -B1 -- "$1" 2>/dev/null | tail -n 1 | tr -d ' ')
+  is_number "$avail" || return 1
+  printf '%s\n' "$avail"
+}
+
+# The bytes of one GiB.
+gib_bytes=1073741824
+gib() { awk -v b="$1" -v g="$gib_bytes" 'BEGIN { printf "%.1f GiB", b / g }'; }
+
+# The status lines: for each pool on a file, its size limit, use, and the
+# host free space, and a warning if the pool can grow more than that space.
+host_free_status() {
+  local pool file size used free room found=''
+  while IFS=$'\t' read -r pool file; do
+    if ! read -r size used < <(file_bytes "$file") || ! free=$(host_free_bytes "$(dirname -- "$file")"); then
+      found=1
+      say "pool $pool: file $file. Cannot read its size or the free space of its host file system."
+      continue
+    fi
+    found=1
+    room=$((size > used ? size - used : 0))
+    say "pool $pool: file $file, size limit $(gib "$size"), used $(gib "$used"), host free $(gib "$free")"
+    if ((free < room)); then
+      say "WARNING: pool $pool can still grow $(gib "$room"), but the host file system of $(dirname -- "$file") has only $(gib "$free") free. If it fills, writes into the pool fail. See \"Host free space\" in deploy/README.md."
+    fi
+  done < <(file_pools)
+  if [[ -z $found ]]; then say "no storage pool on a file"; fi
+}
+
+# One journal line for each pool on a file whose host file system has less
+# than HD_HOST_FREE_WARN_GIB (default 50) GiB free. It never stops the run.
+host_free_check() {
+  local limit=${HD_HOST_FREE_WARN_GIB:-50} pool file free
+  # At most 6 digits, so the limit in bytes cannot overflow. 10# reads a
+  # value such as 08 as decimal, not as octal.
+  if [[ $limit =~ ^[0-9]{1,6}$ ]]; then
+    limit=$((10#$limit))
+  else
+    say "Warning: HD_HOST_FREE_WARN_GIB=$limit is not a whole number of GiB with at most 6 digits. The check uses 50."
+    limit=50
+  fi
+  while IFS=$'\t' read -r pool file; do
+    free=$(host_free_bytes "$(dirname -- "$file")") || continue
+    if ((free < limit * gib_bytes)); then
+      say "Warning: the host file system of $(dirname -- "$file"), which holds the storage pool $pool, has only $(gib "$free") free, less than $limit GiB. If it fills, writes into the pool fail. See \"Host free space\" in deploy/README.md."
+    fi
+  done < <(file_pools)
+  return 0
+}
+
 # --- Checks of data from outside ------------------------------------------
 
 is_sha() { [[ $1 =~ ^[0-9a-f]{40}$ ]]; }
@@ -611,6 +690,7 @@ auto_run() {
   local now deployed remote head checks='' runs='' passed='' running since updating
   now=$(date +%s)
   aset LAST_CHECK "$now"
+  host_free_check
 
   # An update that a reboot or a kill stopped in the middle can have run
   # migrate. A new try would dump that database, and a rollback would
@@ -799,6 +879,7 @@ auto_run_host() {
   local now deployed answer target running since updating refused=''
   now=$(date +%s)
   aset LAST_CHECK "$now"
+  host_free_check
 
   updating=$(aget UPDATING)
   if [[ -n $updating ]]; then

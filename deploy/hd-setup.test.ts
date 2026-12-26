@@ -2442,3 +2442,91 @@ test.each([
     expect(upgradeState()).not.toContain("OLD_HOST_MAC");
   },
 );
+
+// `status` on a machine with three storage pools (#864): one on a sparse
+// file, one on a block device, and one on a directory. The stubs of stat and
+// df give the file 450 GiB of size limit, 129 GiB in use, and `free` GiB
+// free on its host file system.
+function poolStatus(free: number, stubs = "") {
+  mkdirSync(join(dir, "disks"));
+  mkdirSync(join(dir, "pooldir"));
+  writeFileSync(join(dir, "disks", "incus-pool.img"), "");
+  writeFileSync(
+    join(dir, "setup-state"),
+    "set ROLE=control\npool incus-pool\n",
+  );
+  const G = 1073741824;
+  return bash(`
+. ${hdSetup}
+state=${dir}/setup-state D=${dir}
+incus() {
+  case "$*" in
+  "storage list -f csv -c n") printf '%s\\n' incus-pool block dirpool ;;
+  "storage get incus-pool source") echo "$D/disks/incus-pool.img" ;;
+  "storage get block source") echo /dev/sdb ;;
+  "storage get dirpool source") echo "$D/pooldir" ;;
+  "storage show incus-pool") ;;
+  "list "*) ;;
+  *) return 1 ;;
+  esac
+}
+stat() {
+  [[ $* == "-c %s %b %B -- $D/disks/incus-pool.img" ]] || return 1
+  echo "$((450 * ${G})) $((129 * ${G} / 512)) 512"
+}
+df() {
+  [[ $* == "--output=avail -B1 -- $D/disks" ]] || return 1
+  printf '      Avail\\n%s\\n' "$((${free} * ${G}))"
+}
+repo_settings() { :; }; gate_settings() { :; }; auto_status() { :; }
+${stubs}
+cmd_status
+`);
+}
+
+test("status shows each storage pool on a file and warns when the host has less free space than the pool can still grow", () => {
+  const r = poolStatus(199);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    `pool incus-pool: file ${dir}/disks/incus-pool.img, size limit 450.0 GiB, used 129.0 GiB, host free 199.0 GiB\n`,
+  );
+  expect(r.out).toContain(
+    `WARNING: pool incus-pool can still grow 321.0 GiB, but the host file system of ${dir}/disks has only 199.0 GiB free.`,
+  );
+  // A pool on a block device or a directory gets no line.
+  expect(r.out).not.toContain("pool block");
+  expect(r.out).not.toContain("pool dirpool");
+  expect(r.out).not.toContain("no storage pool on a file");
+});
+
+test("status gives no warning when the host has the free space that the pool can still grow", () => {
+  const r = poolStatus(321);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("used 129.0 GiB, host free 321.0 GiB\n");
+  expect(r.out).not.toContain("WARNING");
+});
+
+test("status says so when no storage pool is on a file", () => {
+  const r = bash(`
+. ${hdSetup}
+incus() { [[ $* == "storage list -f csv -c n" ]] && echo default; [[ $* == "storage get default source" ]] && echo /dev/sdb; return 0; }
+host_free_status
+`);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("no storage pool on a file\n");
+});
+
+test.each([
+  ["the size of the file", "stat() { return 1; }"],
+  ["the free space of its host file system", "df() { return 1; }"],
+])("status says so when it cannot read %s, and goes on", (_, stubs) => {
+  const r = poolStatus(199, stubs);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    `pool incus-pool: file ${dir}/disks/incus-pool.img. Cannot read its size or the free space of its host file system.\n`,
+  );
+  expect(r.out).not.toContain("WARNING");
+  expect(r.out).not.toContain("no storage pool on a file");
+  // The status goes on after the line.
+  expect(r.out).toContain("== Instances");
+});

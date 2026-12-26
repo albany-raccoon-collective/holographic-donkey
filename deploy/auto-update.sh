@@ -88,7 +88,9 @@ aget() {
 aunset() {
   local line rest='' changed=''
   if [[ -f $state_dir/auto-update ]]; then
-    while IFS= read -r line || [[ -n $line ]]; do
+    # A last line without a newline is a change: it gets one, so a later
+    # aset does not join two keys.
+    while IFS= read -r line || { [[ -n $line ]] && changed=1; }; do
       if [[ -n $line && $line != "$1="* ]]; then rest+=$line$'\n'; else changed=1; fi
     done <"$state_dir/auto-update"
   else

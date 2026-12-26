@@ -9,6 +9,7 @@ import {
   PendingWakeupSchema,
   ThreadSubscriptionSchema,
   type TurnStart,
+  timerWakeHeader,
   turnEndedWakeHeader,
   WAKE_MAX_LINES,
   WAKE_TEXT_MAX_CHARS,
@@ -29,7 +30,6 @@ import {
   WEB_ORIGIN,
 } from "./test/harness.ts";
 import { turnViews } from "./turns.ts";
-import { timerWakeHeader } from "./wakes.ts";
 
 // Wakes (#771): turn-end notify and thread subscriptions (W1), timers (W2),
 // coalescing and the hop limit (W4), archived and deleted threads (W5), and

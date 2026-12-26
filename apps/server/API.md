@@ -332,6 +332,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `store_get` | `read` | `{ scope, threadId?, projectId?, key, version?, offset? }` | `StoreGetResult`: one piece of the value, with `nextOffset` and the kept versions. See "Object store" below. |
 | `store_list` | `read` | `{ scope, threadId?, projectId?, prefix?, after? }` | `StoreListResult`: one page of keys, with `nextAfter` and the project's usage. See "Object store" below. |
 | `store_delete` | `send` | `{ scope, threadId?, projectId?, key, ifVersion? }` | `StoreDeleteResult`: the latest version that it deleted. See "Object store" below. |
+| `submit_review` | `send` | `{ pr, sha, verdict: "success" \| "failure", commentUrl }` | `{ status: { context: "review/agent", state, pr, sha, targetUrl } }`: the server sets the `review/agent` commit status of pull request `pr` of the project's repo on `sha`, for a thread that pushed no commit of it. Only a husk call. See "Reviews" below (#776). |
 | `list_peers` | `read` | none | `{ peers: PeerItem[] }`: the peers that the caller may send to now, by name. See "Peer messages" below. |
 | `send_to_peer` | `send` | `{ peerId, text, messageId, inReplyTo?, threadId? }` | `{ message: PeerMessageView }`: a `to-peer` message, queued for the peer. See "Peer messages" below. |
 
@@ -384,6 +385,7 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - `subscribe_threads` writes `mcp.threads-subscribed`, and `unsubscribe_threads` writes `mcp.threads-unsubscribed` when a subscription ended, with `{ tokenId, threadId }` of the notify thread (#771).
 - `schedule_wakeup` writes `mcp.wakeup-scheduled`, also for a retry, and `cancel_wakeup` writes `mcp.wakeup-cancelled`, with `{ tokenId, threadId }` (#771).
 - `store_put` writes `mcp.store-put` and `store_delete` writes `mcp.store-deleted`, with `{ tokenId, scope, projectId, threadId, key, version }` (#773). It never holds the value. A refused call gets no row.
+- `submit_review` writes `mcp.review-submitted` for a status that it set, and `mcp.review-refused` with `reason` for each refused or failed call, with `{ huskId, sourceThreadId, sourceTurnId, pr, sha, verdict, repo }` (#776). It never holds the status token.
 - The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 - A husk call (see "Husk calls" below) writes the same rows, with `{ huskId, sourceThreadId, sourceTurnId }` in place of `tokenId`: the calling husk, its thread, and its running turn.
 
@@ -528,6 +530,24 @@ It makes no husk, and the scheduler reserves no host room for it.
   A spawn that does not restore it clears the Claude Code session of every thread in the husk.
   Start fresh on the owner or on a subthread clears the owner's block and the session of every thread in the husk.
   Retry restore on the owner or on a subthread clears the owner's block and keeps the sessions (#739).
+
+**Reviews** (#776).
+`submit_review` sets the `review/agent` commit status for a reviewer thread, so that no person's token sets it.
+The caller is the thread of the calling turn, never an argument. A call with an MCP token gets `forbidden` with `not-in-husk`.
+The server never sees a push. It sees each write git token that it serves: after it serves one, it stores one row in `git_write_grants` for each thread that the request covers, before the husk gets the token.
+A request that names a turn covers the thread of that turn. A request that names no turn covers the threads of all running turns of the husk.
+The server checks, in this order, and refuses with a message that starts with the reason:
+- The pull request is in the project's repo, and its head branch is in the same repo. A fork pull request gets `forbidden` with `fork`, because the decider reviews outside work. A pull request that is not open gets `conflict` with `pr-not-open`.
+- `sha` is the current head of the pull request. Else `conflict` with `stale-sha`.
+- The pushes to the head branch, from GitHub's `GET /repos/{repo}/activity` (types `push`, `force_push`, and `branch_creation`), back to the newest `branch_creation`. If the server cannot read back that far (at most 10 pages of 100), it gets `forbidden` with `unattributed`.
+- A push is by each thread that has a grant for the repo from 60 s before the grant to 60 s after the token expiry. A push by the calling thread gets `forbidden` with `own-work`, also for `failure`, so that an author cannot block or clear its own pull request.
+- A push by the app's bot login that matches no grant gets `forbidden` with `unattributed`. A push by another login with no grant is a person's push, and makes no thread a writer.
+- `commentUrl` is `https://<host>/<repo>/pull/<pr>#issuecomment-<id>` or `#pullrequestreview-<id>`, and GitHub has that comment or review on the pull request with that `html_url`. Else `invalid-request` with `bad-comment`.
+Then the server mints an app installation token with only Commit statuses write for the one repo, sets the status with the description `Approved by HD thread <id>` or `Changes requested by HD thread <id>` and the comment as its link, and revokes the token. The token never goes into a husk answer, an audit row, or a log.
+If the app has no Commit statuses permission yet, the call gets `github-unavailable` with `status-not-allowed`. Until the installation owner approves it, the orchestrator sets `review/agent` as before.
+A reviewer subthread in the author's husk counts as independent (#785): it has no grant of its own unless it pushes.
+A reviewer that holds a write token of its own at the time of a push to the branch, also for work on another branch, gets `own-work`. This fails closed: use another reviewer.
+The token sweep deletes a grant 90 days after its token expires.
 
 **Husk call limits** (#371, #367 D3 Q2).
 Each limit is a server setting ([README](README.md#settings)).

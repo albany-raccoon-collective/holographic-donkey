@@ -386,6 +386,7 @@ The git credential helper asks the relay for a token, and the relay gives one on
   - GitHub refuses the revoke, or the server cannot reach it. The server logs `git token not revoked`.
   - The server restarts while a mint is in flight.
 - The token sweep wipes expired rows; they need no revoke.
+- Each served write token is also a grant in `git_write_grants`, for the thread of each turn that the request covers, stored before the husk gets the token (#776). `submit_review` reads these rows (API.md, "Reviews"). The sweep deletes a grant 90 days after its token expires.
 
 ## Base branch rules
 
@@ -428,17 +429,18 @@ Repository permissions, each with the code that needs it (`repoPermissions` and 
 
 | Permission | Access | Why |
 | --- | --- | --- |
-| Contents | Read and write | Write is for `git push` from husks. Read is for `git clone` and `git fetch`, for the `gh` token, and for the base branch poll (`GET /repos/{repo}/commits/{branch}`, in Setup templates). |
+| Contents | Read and write | Write is for `git push` from husks. Read is for `git clone` and `git fetch`, for the `gh` token, for the base branch poll (`GET /repos/{repo}/commits/{branch}`, in Setup templates), and for the push history of `submit_review` (`GET /repos/{repo}/activity`, #776). |
 | Issues | Read and write | The `gh` token (#264) reads and writes issues and comments. |
 | Pull requests | Read and write | Husks push pull request branches, and the `gh` token opens and changes pull requests. |
+| Commit statuses | Write | The server sets `review/agent` for `submit_review` (#776), with a token that has only this permission, for one repo, minted for one call and revoked after it. No husk token gets it. The installation owner must approve this permission on GitHub after it is added. Until then, `submit_review` gets `status-not-allowed`. |
 | Administration | Read | The server reads classic branch protection and ruleset bypass lists (#295). No husk token gets it, and the app cannot change a setting with it. |
 | Metadata | Read | GitHub adds it to every app. |
 
-The app has no permission for CI results.
-The GitHub event poller (see GitHub events) reads Actions runs and commit statuses with a token for Issues and Pull requests read.
+The app has no permission to read CI results.
+The GitHub event poller (see GitHub events) reads Actions runs and commit statuses with a token for Contents, Issues, and Pull requests read.
 GitHub lets any token read the CI results of a public repo, so this works for public repos.
 On a private repo, these two reads can answer 403 or 404: the poller logs `github event list read failed` or `github status read failed`, and still reads the other lists.
-To read CI on private repos, add Actions read and Commit statuses read to the app, and update this section, `deploy/README.md`, and the setup prompt.
+To read CI on private repos, add Actions read to the app (it has Commit statuses write since #776), add Actions read and Commit statuses read to the event token, and update this section, `deploy/README.md`, and the setup prompt.
 
 ## GitHub events
 

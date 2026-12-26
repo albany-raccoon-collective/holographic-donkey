@@ -34,6 +34,12 @@ import type { McpScope } from "./auth/mcp-tokens.ts";
 import { SUBSCRIBE_FIELDS } from "./github-subscriptions.ts";
 import { HttpError } from "./http.ts";
 import * as peers from "./peers.ts";
+import {
+  PUSH_MARGIN_MS,
+  REVIEW_CONTEXT,
+  SubmitReviewInputSchema,
+  submitReview,
+} from "./reviews.ts";
 import { listProjects, updateProject } from "./routes/projects.ts";
 import {
   archiveThread,
@@ -694,6 +700,18 @@ export function mcpTools(s: Services): McpTool[] {
         );
         return deleted;
       },
+    },
+    {
+      name: "submit_review",
+      description: `Set the ${REVIEW_CONTEXT} commit status of a pull request in your project's repo, as the reviewer of it: verdict success or failure, on sha, the current head commit, with commentUrl, the URL of your review comment or review on that pull request. Only a turn in a husk can call it, and the server checks the calling thread, never an argument: if this thread had a write git token within ${PUSH_MARGIN_MS / 1000} s of a push to the head branch, the call gets forbidden with "own-work". A push by the app's bot that matches no write token, or a push history that the server cannot read back to the branch creation, gets "unattributed". A pull request from a fork gets "fork", a sha that is not the head gets conflict with "stale-sha", and a commentUrl that is not on the pull request gets "bad-comment". The status token has only Commit statuses write, and the server revokes it after the call. Returns the status.`,
+      input: SubmitReviewInputSchema,
+      scope: "send",
+      handler: (caller, args) =>
+        submitReview(
+          s,
+          caller,
+          args as z.infer<typeof SubmitReviewInputSchema>,
+        ),
     },
     {
       name: "set_thread_visibility",

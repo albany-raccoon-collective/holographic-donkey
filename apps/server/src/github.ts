@@ -87,6 +87,19 @@ export interface GithubApp {
     etag?: string,
   ): Promise<GithubRead>;
   /**
+   * Sets one commit status (#776) with an installation token that has only
+   * `statuses: write` for the one repo. The token is minted for this call,
+   * used once, and revoked, also when the status write fails. It never
+   * leaves this method. `revoked` is false if GitHub refused the revoke: the
+   * token then expires after its hour on GitHub.
+   */
+  setCommitStatus(
+    installationId: number,
+    repo: string,
+    sha: string,
+    status: CommitStatus,
+  ): Promise<{ revoked: boolean }>;
+  /**
    * What GitHub says about a branch's protection (#43, #295). It throws only
    * if the active ruleset rules cannot be read.
    */
@@ -104,11 +117,27 @@ export interface GithubRead {
   body: unknown;
 }
 
-/** The token permissions of `repoRead`. */
+/** A commit status for `setCommitStatus` (#776). */
+export interface CommitStatus {
+  state: "success" | "failure";
+  context: string;
+  /** At most 140 characters, as GitHub allows. */
+  description: string;
+  targetUrl: string;
+}
+
+/**
+ * The token permissions of `repoRead`. Contents read is for the push
+ * timeline of `submit_review` (`GET /activity`, #776).
+ */
 const EVENT_READ_PERMISSIONS = {
+  contents: "read",
   issues: "read",
   pull_requests: "read",
 };
+
+/** The only permission of the `setCommitStatus` token (#776). */
+export const STATUS_PERMISSIONS = { statuses: "write" } as const;
 
 /** The rule types that block force-push and deletion of a branch. */
 export const GUARD_RULES = ["non_fast_forward", "deletion"] as const;
@@ -380,6 +409,31 @@ export class RealGithubApp implements GithubApp {
       throw new GithubError("GitHub did not answer with a commit SHA.");
     }
     return { commit, etag: response.headers.get("etag") };
+  }
+
+  async setCommitStatus(
+    installationId: number,
+    repo: string,
+    sha: string,
+    status: CommitStatus,
+  ): Promise<{ revoked: boolean }> {
+    const { token } = await this.mint(installationId, repo, {
+      ...STATUS_PERMISSIONS,
+    });
+    let revoked = true;
+    try {
+      await this.call("POST", `/repos/${repo}/statuses/${sha}`, token, {
+        state: status.state,
+        context: status.context,
+        description: status.description.slice(0, 140),
+        target_url: status.targetUrl,
+      });
+    } finally {
+      await this.revokeToken(token, "bot").catch(() => {
+        revoked = false;
+      });
+    }
+    return { revoked };
   }
 
   async branchProtection(

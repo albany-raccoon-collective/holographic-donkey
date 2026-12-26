@@ -296,6 +296,9 @@ const gitContext = (huskId: string, permission: string) =>
  */
 export const GIT_TOKEN_REFRESH_MS = 5 * 60 * 1000;
 
+/** How long a write grant stays after its token expires (#776). */
+export const WRITE_GRANT_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
+
 /** Husk states that end the husk's git tokens at once (#43). */
 const GIT_TOKEN_END_STATES = new Set([
   "paused",
@@ -1949,9 +1952,10 @@ export class Turns {
     const turnUsers = await this.deps.db.query<{
       github_user: string;
       thread_id: string;
+      turn_id: string;
     }>(
       `SELECT DISTINCT coalesce(tt.github_user_id, th.creator_user_id) AS github_user,
-         t.thread_id
+         t.thread_id, t.id AS turn_id
        FROM turns t JOIN threads th ON th.id = t.thread_id
          LEFT JOIN turn_tokens tt ON tt.turn_id = t.id
        WHERE t.husk_id = $1 AND t.status = 'running'
@@ -1997,6 +2001,17 @@ export class Turns {
       turnUsers.map((row) => row.thread_id),
       minted.identity,
     );
+    // A write token is a grant to each thread that the request covers
+    // (#776). The row is stored before the husk gets the token, so a push
+    // never has a token with no grant.
+    if (permission === "write") {
+      await this.recordWriteGrants(
+        request.huskId,
+        husk.repo as string,
+        turnUsers,
+        minted.expiresAt,
+      );
+    }
     return {
       ok: true,
       kind: "github",
@@ -2202,6 +2217,36 @@ export class Turns {
   }
 
   /**
+   * Records a write git token for `repo`, served at this time and valid
+   * until `expiresAt`, as a grant to the thread of each turn in `turns`
+   * (#776). `submit_review` reads these rows. The same token served again
+   * to the same turn adds no row.
+   */
+  private async recordWriteGrants(
+    huskId: string,
+    repo: string,
+    turns: { thread_id: string; turn_id: string }[],
+    expiresAt: Date,
+  ): Promise<void> {
+    if (turns.length === 0) return;
+    await this.deps.db.query(
+      `INSERT INTO git_write_grants (husk_id, thread_id, turn_id, repo, granted_at, expires_at)
+       SELECT $1, g.thread_id, g.turn_id, lower($2), $3, $4
+       FROM jsonb_to_recordset($5::text::jsonb) AS g(thread_id text, turn_id text)
+       ON CONFLICT DO NOTHING`,
+      [
+        huskId,
+        repo,
+        this.deps.now(),
+        expiresAt,
+        JSON.stringify(
+          turns.map((t) => ({ thread_id: t.thread_id, turn_id: t.turn_id })),
+        ),
+      ],
+    );
+  }
+
+  /**
    * Wipes the husk's git tokens and revokes them on GitHub, with no grace
    * period (#43). Call it when the husk pauses, stops, fails, or is
    * deleted, and when its thread is deleted. It waits for a mint in flight.
@@ -2317,6 +2362,11 @@ export class Turns {
     await this.deps.db.query(
       "DELETE FROM husk_git_tokens WHERE expires_at <= $1",
       [this.deps.now()],
+    );
+    // Write grants stay for 90 days after their token expires (#776).
+    await this.deps.db.query(
+      "DELETE FROM git_write_grants WHERE expires_at <= $1",
+      [new Date(this.deps.now().getTime() - WRITE_GRANT_KEEP_MS)],
     );
     return rows.length;
   }

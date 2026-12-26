@@ -73,6 +73,9 @@ These containers share the host's kernel.
 - A build fails before the copy if the base VM is not the host's kind.
   The error says to build the base again with `husk/build-base.sh --kind <kind>`.
 - To build a container base, run `husk/build-base.sh --kind container`.
+- A container host refuses a `build-template` or `spawn` job of a project with `nestedIncus: true` before the copy (#809 part 2).
+  The job fails with `internal`, and the error says that the project has nested Incus on, that container husks cannot run it, and that only a VM host can build or run its husks.
+  The scheduler places such a project only on a VM host (#809 part 1), so this is a second guard.
 
 ## Disk capacity
 

@@ -117,6 +117,9 @@ export const HUSK_WAKE_FAILED_CHANNEL_REASON = "The husk's wake failed.";
  * The control plane has a lower limit; this one is a second line of defense.
  */
 export const MAX_HUSK_CHANNELS = 64;
+/** The error of a nested Incus job on a container host (#809 part 2). */
+export const nestedIncusMessage = (repo: string): string =>
+  `Project ${repo} has nested Incus on, and this host runs container husks, which cannot run nested Incus. Only a VM host can build or run its husks.`;
 export const TOO_MANY_CHANNELS_REASON = `The husk has too many open channels (limit ${MAX_HUSK_CHANNELS}).`;
 export const NO_TERMINAL_REASON =
   "This husk was made from a template without the terminal. Start a new thread to get a husk with a terminal.";
@@ -598,8 +601,22 @@ export class HostAgent {
     }
   }
 
+  /**
+   * A container host refuses a `build-template` or `spawn` of a project
+   * with nested Incus (#809 part 2, #56 D4): its containers do not allow
+   * nesting, so the Incus install in the build would fail late. The
+   * scheduler places such a project only on a VM host; this is the second
+   * guard. It throws before the copy, so no instance is made.
+   */
+  private refuseNestedIncus(job: Extract<Job, { project: unknown }>): void {
+    if (!job.project.nestedIncus) return;
+    if ((this.options.instanceKind ?? "vm") !== "container") return;
+    throw new JobFailure("internal", nestedIncusMessage(job.project.repo));
+  }
+
   private runJob(jobId: string, job: Job): Promise<JobOutput> {
     if (job.kind === "build-template") {
+      this.refuseNestedIncus(job);
       // One build at a time on this host; the others wait here.
       return this.withLock(BUILD_LOCK, async () => {
         this.building = true;
@@ -771,6 +788,7 @@ export class HostAgent {
     if (this.husks.has(huskId)) {
       throw new JobFailure("invalid-state", `husk ${huskId} already exists`);
     }
+    this.refuseNestedIncus(job);
     if (job.gpus > 0) {
       throw new JobFailure(
         "no-capacity",

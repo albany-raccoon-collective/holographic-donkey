@@ -53,6 +53,7 @@ import {
   HUSK_WAKE_FAILED_CHANNEL_REASON,
   MCP_TIMEOUT_MS,
   NO_TERMINAL_REASON,
+  nestedIncusMessage,
   type RestartClock,
   TERMINAL_DOWN_REASON,
   TERMINAL_STALLED_REASON,
@@ -1928,6 +1929,54 @@ test("a build-template job builds a template with a read token for the build job
   expect(readFileSync(storePath, "utf8").includes(token)).toBe(false);
   expect(log.join("\n").includes(token)).toBe(false);
   expect(wire.invalid).toEqual([]);
+});
+
+test("a container host refuses a build-template and a spawn of a nested Incus project before the copy, and a VM host takes them (#809 part 2)", async () => {
+  const nestedProject = { ...project, nestedIncus: true };
+  const nestedBuild = { ...build(COMMIT_A), project: nestedProject };
+  const nestedSpawn: Job = { ...spawn, project: nestedProject };
+  const message = nestedIncusMessage(project.repo);
+  expect(message).toContain("nested Incus");
+  expect(message).toContain("container husks");
+  expect(message).toContain("VM host");
+
+  // A container host: both jobs fail at once, and the driver does nothing.
+  const actions: string[] = [];
+  const container = buildDriver({
+    before: (action) => void actions.push(action),
+  });
+  const onContainer = await setup({
+    driver: container,
+    instanceKind: "container",
+  });
+  const refused: JobResult = {
+    ok: false,
+    error: { code: "internal", message },
+  };
+  expect(await onContainer.cp.sendJob("chocolate", nestedBuild, "b1")).toEqual(
+    refused,
+  );
+  expect(await onContainer.cp.sendJob("chocolate", nestedSpawn)).toEqual(
+    refused,
+  );
+  expect(actions).toEqual([]);
+  expect(container.execs).toEqual([]);
+  expect(container.husks.size).toBe(0);
+  // The same jobs without nested Incus run on the container host.
+  expect(
+    (await onContainer.cp.sendJob("chocolate", build(COMMIT_A), "b2")).ok,
+  ).toBe(true);
+  expect((await onContainer.cp.sendJob("chocolate", spawn)).ok).toBe(true);
+
+  // A VM host takes both jobs.
+  const vm = buildDriver();
+  const onVm = await setup({ driver: vm, instanceKind: "vm" });
+  expect(await onVm.cp.sendJob("chocolate", nestedBuild, "b3")).toEqual({
+    ok: true,
+    output: { kind: "build-template", template: templateName(nestedBuild) },
+  });
+  expect((await onVm.cp.sendJob("chocolate", nestedSpawn)).ok).toBe(true);
+  expect(vm.husks.get("husk-1")?.state).toBe("running");
 });
 
 test("a build with nested Incus on installs Incus as root before setup, and a failed install fails the build", async () => {

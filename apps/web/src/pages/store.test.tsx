@@ -70,7 +70,8 @@ const listed = (...keys: StoreKeyInfo[]): StoreListResult => ({
   keys,
   nextAfter: null,
   usage: {
-    keys: keys.length,
+    // The project's keys in all its scopes: more than this list.
+    keys: keys.length + 5,
     bytes: 1536,
     maxKeys: STORE_MAX_KEYS_PER_PROJECT,
     maxBytes: STORE_MAX_BYTES_PER_PROJECT,
@@ -150,7 +151,7 @@ describe("the project Store page (#773)", () => {
     );
     expect(page.textContent).toContain(STORE_DATA_NOTE);
     expect(page.querySelector('[role="status"]')?.textContent).toBe(
-      "The project uses 2 of 1000 keys and 1.5 KiB of 100 MiB, in all its scopes.",
+      "The project uses 7 of 1000 keys and 1.5 KiB of 100 MiB, in all its scopes.",
     );
     expect(
       [...page.querySelectorAll(".store-keys li code")].map(
@@ -255,6 +256,73 @@ describe("the project Store page (#773)", () => {
     expect(page.querySelector(".store-value pre")?.textContent).toBe(
       "thread value",
     );
+  });
+
+  test("a delete in a thread scope names the thread, and a new scope closes the open value", async () => {
+    project(true);
+    net.answer(`GET ${BASE}`, { status: 200, body: listed(keyInfo("k")) });
+    const page = await open(alice);
+    const select = page.querySelector("select") as HTMLSelectElement;
+    const pick = (value: string) =>
+      step(() => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    const inThread = {
+      ...keyInfo("k", version(2)),
+      scope: "thread" as const,
+      threadId: "thread-a",
+    };
+    net.answer(`GET ${BASE}?threadId=thread-a`, {
+      status: 200,
+      body: { ...listed(), keys: [inThread] },
+    });
+    await pick("thread-a");
+    await settle();
+    net.answer(`GET ${BASE}/item?threadId=thread-a&key=k`, {
+      status: 200,
+      body: {
+        ...item("k", "thread value", [version(2), version(1)]),
+        scope: "thread",
+        threadId: "thread-a",
+      },
+    });
+    await step(() => button(rowOf(page, "k"), "Show").click());
+    await settle();
+    net.answer(`DELETE ${BASE}/item?threadId=thread-a&key=k&ifVersion=2`, {
+      status: 200,
+      body: { ...inThread, deletedVersion: 2 },
+    });
+    net.answer(`GET ${BASE}?threadId=thread-a`, {
+      status: 200,
+      body: listed(),
+    });
+    await step(() => button(page, "Delete").click());
+    await settle();
+    expect(
+      net.calls.filter((c) => c.method === "DELETE").map((c) => c.path),
+    ).toEqual([`${BASE}/item?threadId=thread-a&key=k&ifVersion=2`]);
+
+    // Back to the project scope, with its key open; then a new scope closes it.
+    net.answer(`GET ${BASE}`, { status: 200, body: listed(keyInfo("k")) });
+    await pick("");
+    await settle();
+    net.answer(`GET ${BASE}/item?key=k`, {
+      status: 200,
+      body: item("k", "project value", [version(1)]),
+    });
+    await step(() => button(rowOf(page, "k"), "Show").click());
+    await settle();
+    expect(page.querySelector(".store-value pre")?.textContent).toBe(
+      "project value",
+    );
+    net.answer(`GET ${BASE}?threadId=thread-a`, {
+      status: 200,
+      body: listed(),
+    });
+    await pick("thread-a");
+    await settle();
+    expect(page.querySelector(".store-value")).toBeNull();
   });
 
   test("the prefix filter asks the server for the keys that start with it", async () => {
@@ -471,6 +539,13 @@ describe("the fake API's store (#773)", () => {
     await expect(
       api.delete(`${BASE}/item?key=logo.bin&ifVersion=2`),
     ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      api.get(`${BASE}/item?key=notes%2Fplan.md&version=abc`),
+    ).rejects.toMatchObject({ status: 400 });
+    // A delete is a write: a deleted thread gets 409, also for the owner.
+    await expect(
+      api.delete(`${BASE}/item?threadId=thread-16&key=k`),
+    ).rejects.toMatchObject({ status: 409, code: "thread-deleted" });
     StoreDeleteResultSchema.parse(
       await api.delete(`${BASE}/item?key=logo.bin&ifVersion=1`),
     );

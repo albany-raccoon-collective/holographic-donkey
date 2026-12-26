@@ -17,6 +17,8 @@ import {
   type ServicesReport,
   SetAdminThreadVisibilityRequestSchema,
   SetThreadVisibilityRequestSchema,
+  STORE_MAX_BYTES_PER_PROJECT,
+  STORE_MAX_KEYS_PER_PROJECT,
   servicesReportExamples,
   streamJsonExamples,
   type ThreadVisibility,
@@ -3310,8 +3312,8 @@ export function createFakeApi({
       usage: {
         keys: all.reduce((sum, [, keys]) => sum + keys.size, 0),
         bytes,
-        maxKeys: 1000,
-        maxBytes: 100 * 1024 * 1024,
+        maxKeys: STORE_MAX_KEYS_PER_PROJECT,
+        maxBytes: STORE_MAX_BYTES_PER_PROJECT,
       },
     });
   });
@@ -3320,9 +3322,12 @@ export function createFakeApi({
     if (found instanceof Response) return found;
     const key = c.url.searchParams.get("key") ?? "";
     const versions = store.get(found.key)?.get(key);
-    const wanted = Number(
-      c.url.searchParams.get("version") ?? versions?.[0]?.version,
-    );
+    const asked = c.url.searchParams.get("version");
+    // As the server: a query number is digits only.
+    if (asked !== null && !/^\d+$/.test(asked)) {
+      return fail(400, "invalid-request", "version: Give a whole number.");
+    }
+    const wanted = Number(asked ?? versions?.[0]?.version);
     const row = versions?.find((v) => v.version === wanted);
     if (!versions || !row) return notFound();
     return json(200, {
@@ -3338,6 +3343,15 @@ export function createFakeApi({
     if (found instanceof Response) return found;
     if (found.project.ownerUserId !== c.me().user.id) {
       return fail(403, "forbidden", "Only the project's owner can delete.");
+    }
+    // A delete is a write: the owner must also be able to write the thread.
+    const threadId = c.url.searchParams.get("threadId");
+    if (threadId) {
+      const thread = writableThread(c, threadId);
+      if (thread instanceof Response) return thread;
+      if (thread.deletedAt) {
+        return fail(409, "thread-deleted", "This thread is deleted.");
+      }
     }
     const key = c.url.searchParams.get("key") ?? "";
     const keys = store.get(found.key);

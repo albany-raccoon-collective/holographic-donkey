@@ -104,9 +104,12 @@ describe("the decided limits and texts (#773)", () => {
 });
 
 describe("the error codes of the store tools (#773)", () => {
-  test("too-large and store-full are API error codes", () => {
-    expect(ErrorCodeSchema.parse("too-large")).toBe("too-large");
+  test("store-value-too-large and store-full are API error codes", () => {
+    expect(ErrorCodeSchema.parse("store-value-too-large")).toBe(
+      "store-value-too-large",
+    );
     expect(ErrorCodeSchema.parse("store-full")).toBe("store-full");
+    expect(ErrorCodeSchema.safeParse("too-large").success).toBe(false);
   });
 
   test("name each store tool, and each code is an API error code", () => {
@@ -122,13 +125,13 @@ describe("the error codes of the store tools (#773)", () => {
     }
   });
 
-  test("only a put gives too-large and store-full, and only writes give conflict and forbidden", () => {
+  test("only a put gives store-value-too-large and store-full, and only writes give conflict and forbidden", () => {
     const withCode = (code: string) =>
       Object.entries(STORE_TOOL_ERROR_CODES)
         .filter(([, codes]) => (codes as readonly string[]).includes(code))
         .map(([tool]) => tool)
         .sort();
-    expect(withCode("too-large")).toEqual(["store_put"]);
+    expect(withCode("store-value-too-large")).toEqual(["store_put"]);
     expect(withCode("store-full")).toEqual(["store_put"]);
     expect(withCode("conflict")).toEqual(["store_delete", "store_put"]);
     expect(withCode("forbidden")).toEqual(["store_delete", "store_put"]);
@@ -167,6 +170,43 @@ describe("keys and prefixes", () => {
     ]) {
       expect(ok(StoreKeySchema, key)).toBe(false);
     }
+  });
+
+  test("a key is not empty, does not end with /, and does not contain // (#773, decision 6)", () => {
+    for (const key of ["a/b", "a/b/c", "notes/2026/12/25.md", "a/b.c/d"]) {
+      expect(ok(StoreKeySchema, key)).toBe(true);
+    }
+    for (const key of ["", "a/", "notes/", "a/b/", "a//b", "a//", "a/b//c"]) {
+      expect(ok(StoreKeySchema, key)).toBe(false);
+    }
+    expect(
+      StorePutToolInputSchema.safeParse({
+        scope: "project",
+        key: "notes/",
+        value: "v",
+      }).success,
+    ).toBe(false);
+    expect(
+      StoreGetToolInputSchema.safeParse({ scope: "thread", key: "a//b" })
+        .success,
+    ).toBe(false);
+    expect(
+      StoreDeleteToolInputSchema.safeParse({ scope: "project", key: "" })
+        .success,
+    ).toBe(false);
+    expect(ok(StoreItemQuerySchema, { key: "a/" })).toBe(false);
+    expect(ok(StoreDeleteQuerySchema, { key: "a//b" })).toBe(false);
+  });
+
+  test("a prefix can end with / but does not contain //", () => {
+    expect(ok(StorePrefixSchema, "notes/2026/")).toBe(true);
+    expect(ok(StorePrefixSchema, "notes//")).toBe(false);
+    expect(ok(StorePrefixSchema, "a//b")).toBe(false);
+    expect(
+      StoreListToolInputSchema.safeParse({ scope: "project", prefix: "a//" })
+        .success,
+    ).toBe(false);
+    expect(ok(StoreListQuerySchema, { prefix: "a//" })).toBe(false);
   });
 
   test("a prefix is empty or starts as a key does", () => {
@@ -247,7 +287,7 @@ describe("store_put", () => {
     expect(put({ file: "" }).success).toBe(true);
   });
 
-  test("the schema does not check the size, so that the server gives too-large", () => {
+  test("the schema does not check the size, so that the server gives store-value-too-large", () => {
     expect(put({ value: "x".repeat(STORE_MAX_VALUE_BYTES + 1) }).success).toBe(
       true,
     );

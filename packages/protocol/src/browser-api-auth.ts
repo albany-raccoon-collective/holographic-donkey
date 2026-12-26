@@ -68,7 +68,7 @@ export const ErrorCodeSchema = z.enum([
   "unsupported-media-type",
   "result-too-large",
   /** 413: a store value of more than `STORE_MAX_VALUE_BYTES` bytes (#773). */
-  "too-large",
+  "store-value-too-large",
   /** 409: a store put over the key or byte limit of the project (#773). */
   "store-full",
   "rate-limited",

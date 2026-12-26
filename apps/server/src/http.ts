@@ -60,7 +60,7 @@ const STATUS: Record<ErrorCode, number> = {
   "husk-size-too-large": 409,
   "unsupported-media-type": 415,
   "result-too-large": 413,
-  "too-large": 413,
+  "store-value-too-large": 413,
   "store-full": 409,
   "rate-limited": 429,
   "turn-start-limit": 429,

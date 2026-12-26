@@ -21,7 +21,7 @@ import { IdSchema, TimestampSchema } from "./projects.ts";
 //   write it. A user with neither gets `not-found`.
 // - The limits below. The store is not for secrets: it is not sealed at rest.
 
-/** The most bytes of one value: 1 MiB. A larger value gets 413 `too-large`. */
+/** The most bytes of one value: 1 MiB. A larger value gets 413 `store-value-too-large`. */
 export const STORE_MAX_VALUE_BYTES = 1024 * 1024;
 
 /**
@@ -63,7 +63,9 @@ export const STORE_DATA_NOTE =
 
 /**
  * The scope of a key.
- * - `thread`: one thread and its subthreads. The purge of the thread deletes it.
+ * - `thread`: one thread. The purge of the thread deletes it. Another
+ *   thread, such as a subthread, uses it with its `threadId`, with the
+ *   access of the thread.
  * - `project`: every thread of one project.
  */
 export const StoreScopeSchema = z.enum(["thread", "project"]);
@@ -71,7 +73,9 @@ export type StoreScope = z.infer<typeof StoreScopeSchema>;
 
 // A key starts with a letter or a digit. Then it has letters, digits, and
 // `.`, `_`, `-`, `/`, `:`, and `@`. A `/` makes no folder: it only helps
-// `prefix`.
+// `prefix`. A key does not end with `/` and does not contain `//`, so that
+// a prefix list has one meaning (#773, decision 6). A prefix can end with
+// `/`.
 const KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/:@]*$/;
 
 /** A key, such as `notes/2026-12-25.md`. Keys are case-sensitive. */
@@ -82,6 +86,12 @@ export const StoreKeySchema = z
   .regex(KEY_PATTERN, {
     message:
       "A key starts with a letter or a digit, and has only letters, digits, and . _ - / : @.",
+  })
+  .refine((key) => !key.endsWith("/"), {
+    message: "A key does not end with /.",
+  })
+  .refine((key) => !key.includes("//"), {
+    message: "A key does not contain //.",
   });
 export type StoreKey = z.infer<typeof StoreKeySchema>;
 
@@ -92,24 +102,29 @@ export const StorePrefixSchema = z
   .refine((prefix) => prefix === "" || KEY_PATTERN.test(prefix), {
     message:
       "A prefix is empty, or starts as a key does: a letter or a digit, then letters, digits, and . _ - / : @.",
+  })
+  .refine((prefix) => !prefix.includes("//"), {
+    message: "A prefix does not contain //.",
   });
 
 /** The number of a version of a key. The first put of a key makes version 1. */
 export const StoreVersionNumberSchema = z.int().min(1);
 
 /**
- * `ifVersion` of `store_put` and `store_delete`: the call works only if the
- * latest version of the key is this number, else it gets 409 `conflict`.
- * `0` means that the key must not exist (a put that only creates).
+ * `ifVersion` of `store_put`: the put works only if the latest version of
+ * the key is this number, else it gets 409 `conflict`. `0` means that the
+ * key must not exist (a put that only creates). The `ifVersion` of a delete
+ * is a `StoreVersionNumberSchema`.
  */
 export const StoreIfVersionSchema = z.int().min(0);
 
 /**
  * The fields that name the scope of a tool call.
  * - `scope: "thread"`: `threadId` names the thread. From a husk call, it
- *   defaults to the thread that owns the husk: the calling thread, or the
- *   `huskThreadId` of a subthread. Thus a thread and its subthreads share
- *   one thread scope. From an MCP token, it is required.
+ *   defaults to the calling thread, also for a subthread, as for the wake
+ *   tools. A subthread that wants the data of another thread, such as the
+ *   thread that owns its husk, gives that `threadId`. From an MCP token, it
+ *   is required.
  * - `scope: "project"`: `projectId` names the project. From a husk call, it
  *   defaults to the project of the calling thread. From an MCP token, it is
  *   required.
@@ -140,7 +155,7 @@ const SCOPE_FIELDS_RULE = {
 /**
  * `store_put`: writes a new version of `key`. Give `value` (UTF-8 text) or
  * `file` (base64 bytes), not both. The server checks the size and gives 413
- * `too-large` for more than `STORE_MAX_VALUE_BYTES` bytes (of the text, or
+ * `store-value-too-large` for more than `STORE_MAX_VALUE_BYTES` bytes (of the text, or
  * of the bytes after base64), so that the schema does not refuse it with
  * `invalid-request`. The empty value is a value. A husk call is also limited
  * by the relay body (`RELAY_MCP_MAX_BODY_BYTES`, with the JSON-RPC frame).
@@ -328,7 +343,7 @@ export type StoreDeleteResult = z.infer<typeof StoreDeleteResultSchema>;
  * - `forbidden`: a scope that the user can read but not write.
  * - `thread-deleted`: a write to the thread scope of a deleted thread.
  * - `conflict` (409): an `ifVersion` that is not the latest version.
- * - `too-large` (413): a value of more than `STORE_MAX_VALUE_BYTES` bytes.
+ * - `store-value-too-large` (413): a value of more than `STORE_MAX_VALUE_BYTES` bytes.
  * - `store-full` (409): a put over `STORE_MAX_KEYS_PER_PROJECT` or
  *   `STORE_MAX_BYTES_PER_PROJECT`.
  */
@@ -339,7 +354,7 @@ export const STORE_TOOL_ERROR_CODES = {
     "forbidden",
     "thread-deleted",
     "conflict",
-    "too-large",
+    "store-value-too-large",
     "store-full",
   ],
   store_get: ["invalid-request", "not-found"],

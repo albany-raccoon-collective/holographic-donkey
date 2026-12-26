@@ -848,21 +848,21 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       }),
     ];
     let state = "";
-    let checked = false;
     while (Date.now() < deadline) {
       // It exits 1 for degraded, so read what it prints.
       const output = await collect(wait, {
         timeoutMs: Math.max(1, deadline - Date.now()),
       });
-      checked = true;
       state = output.stdout.trim();
       if (SYSTEMD_STATES.has(state)) return;
       await Bun.sleep(200);
     }
-    // The agent answered at or after the deadline, so no check ran (#826).
-    // Read the state one time without --wait, which answers at once, so the
-    // error names the last state, or the boot ends if systemd is up.
-    if (!checked) {
+    // No check gave a state (#826): the agent answered at or near the
+    // deadline, or each --wait check was killed at the deadline with no
+    // output, as when systemd hangs in `starting`. Read the state one time
+    // without --wait, which answers at once, so the error names the last
+    // state, or the boot ends if systemd is up.
+    if (!state) {
       const output = await collect(
         [
           this.incus,

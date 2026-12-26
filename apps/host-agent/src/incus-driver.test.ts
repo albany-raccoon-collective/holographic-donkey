@@ -1265,7 +1265,7 @@ test("a container whose agent answers only after the boot time limit and whose s
   expect(checks.some((l) => l.includes("getent"))).toBe(true);
 });
 
-test("a container whose systemctl is-system-running --wait hangs is stopped at the boot deadline (#56 D4)", async () => {
+test("a container whose systemctl is-system-running --wait hangs is stopped at the boot deadline, and the error names the state of one check after it (#56 D4, #826)", async () => {
   const incus = bootStub("hang", 0, "hang");
   const driver = new IncusDriver({
     project: "p",
@@ -1273,14 +1273,22 @@ test("a container whose systemctl is-system-running --wait hangs is stopped at t
     kind: "container",
     bootTimeoutMs: 500,
   });
+  writeFileSync(log, "");
   const started = Date.now();
   const error = await driver.wake("husk-1").catch((e) => e);
   const elapsed = Date.now() - started;
   expect(error).toBeInstanceOf(JobFailure);
   expect(error.code).toBe("timeout");
+  // The --wait check was killed with no output, so one check without
+  // --wait read the state.
   expect(error.message).toContain(
-    "did not reach the systemd state running or degraded within 500 ms",
+    "did not reach the systemd state running or degraded within 500 ms (last state: starting)",
   );
+  const checks = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.includes("is-system-running"));
+  expect(checks.at(-1)).toEndWith(" -- systemctl is-system-running");
+  expect(checks.filter((l) => l.endsWith(" --wait")).length).toBeGreaterThan(0);
   // The 30 s hang was killed at the deadline.
   expect(elapsed).toBeGreaterThanOrEqual(500);
   expect(elapsed).toBeLessThan(2000);

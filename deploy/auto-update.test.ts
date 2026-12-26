@@ -2687,3 +2687,85 @@ echo "done $?"`,
     expect(text).not.toContain(TOKEN);
   }
 });
+
+// heldIncus with another output of the fake needrestart.
+const heldUnits = (lines: string) =>
+  heldIncus.replace(
+    `printf '#!/bin/sh\\necho "NEEDRESTART-SVC: incus.service"\\n'`,
+    `printf '%s\\n' '#!/bin/sh' ${lines}`,
+  );
+
+test("an update that keeps the host protocol version waits for idle if needrestart lists an incus unit", () => {
+  const same = { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") };
+  for (const unit of ["incus.service", "incus.socket"]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const held = heldUnits(
+      `'echo "NEEDRESTART-SVC: hd-host-agent.service"' 'echo "NEEDRESTART-SVC: ${unit}"'`,
+    );
+    const r = sh(`${held}auto_run`, same);
+    expect([unit, r.code]).toEqual([unit, 0]);
+    expect([unit, r.out.includes("No wait")]).toEqual([unit, false]);
+    expect(r.out).toContain(
+      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+    );
+    expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
+    expect(read("calls")).toBe("");
+    // With no turn running, it restarts incusd, then updates.
+    sh(`${held}auto_run`, { ...same, RUNNING: "0" });
+    expect(read("calls")).toStartWith(`systemctl restart ${unit}\n`);
+    expect(read("calls")).toContain(`update ${NEW}\n`);
+  }
+
+  // Other held units, a failed needrestart, or none do not stop the ride
+  // through.
+  for (const lines of [
+    `'echo "NEEDRESTART-SVC: hd-host-agent.service"'`,
+    `'exit 1'`,
+    `'echo "NEEDRESTART-SVC: incus-user.service"'`,
+  ]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh(`${heldUnits(lines)}auto_run`, same);
+    expect([lines, r.out.includes("No wait")]).toEqual([lines, true]);
+    expect([lines, read("calls")]).toEqual([
+      lines,
+      expect.stringContaining(`update ${NEW}\n`),
+    ]);
+  }
+});
+
+test("on a second machine, an update that keeps the host protocol version waits for the turns of the host if needrestart lists an incus unit", () => {
+  const busy = {
+    RELEASE: release({ runningTurns: 2 }),
+    PROTO_a: proto("19"),
+    PROTO_b: proto("19"),
+  };
+  for (const unit of ["incus.service", "incus.socket"]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const w = hostRun(busy, heldUnits(`'echo "NEEDRESTART-SVC: ${unit}"'`));
+    expect([unit, w.code]).toEqual([unit, 0]);
+    expect([unit, w.out.includes("No wait")]).toEqual([unit, false]);
+    expect(w.out).toContain(
+      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+    );
+    expect(value("LAST_RESULT")).toStartWith(
+      "waiting: 2 turn(s) run on this host.",
+    );
+    expect(read("calls")).toBe("");
+  }
+  // A held hd-* unit only: the ride through.
+  rmSync(join(dir, "auto-update"), { force: true });
+  const r = hostRun(
+    busy,
+    heldUnits(`'echo "NEEDRESTART-SVC: hd-host-agent.service"'`),
+  );
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
+});

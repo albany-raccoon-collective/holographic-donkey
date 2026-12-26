@@ -18,8 +18,9 @@
 #     that workflow. Only check runs from GitHub Actions count.
 #  4. Waits until no turn is running, for 1 hour at most. The wait start is in
 #     a file, so a reboot does not reset it. It does not wait if the target
-#     keeps the host protocol version of the deployed commit: running turns
-#     ride through the restart (#772, see rides_through).
+#     keeps the host protocol version of the deployed commit and needrestart
+#     lists no incus unit: running turns ride through the restart (#772, see
+#     rides_through).
 #  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
@@ -413,9 +414,11 @@ protocol_version() {
 # A restart takes some seconds, and a running turn survives it (#305), if the
 # host protocol stays the same. Sets auto_version to the version. Returns 1,
 # and the update waits for idle, if HD_AUTO_RIDE_THROUGH is 0, if a version
-# cannot be read, or if the versions differ.
+# cannot be read, if the versions differ, or if the update restarts incusd
+# for a new library (held_restart, #797): that restart cuts the running husk
+# turns.
 rides_through() {
-  local old new
+  local old new unit
   auto_version=''
   [[ $auto_ride_through != 0 ]] || return 1
   if ! old=$(protocol_version "$1") || ! new=$(protocol_version "$2"); then
@@ -426,7 +429,27 @@ rides_through() {
     say "The update changes the host protocol version from $old to $new. It waits for idle."
     return 1
   fi
+  if unit=$(held_incus); then
+    say "needrestart says that $unit uses an old library, so the update restarts incusd. It waits for idle."
+    return 1
+  fi
   auto_version=$new
+}
+
+# Prints the first incus unit that restart_held_units would restart now, and
+# fails if it would restart none. It reads `needrestart -b` as
+# restart_held_units does: no needrestart, or a failed run, restarts nothing.
+held_incus() {
+  local out unit
+  [[ -x $needrestart_bin ]] || return 1
+  out=$("$needrestart_bin" -b 2>/dev/null) || return 1
+  while IFS= read -r unit; do
+    if [[ $unit == incus.service || $unit == incus.socket ]]; then
+      printf '%s\n' "$unit"
+      return 0
+    fi
+  done < <(held_restarts "$out")
+  return 1
 }
 
 # Checks the answer $1 of GET /hosts/release. Sets rel_commit to the commit,

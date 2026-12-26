@@ -276,6 +276,7 @@ Every 5 minutes, the timer does these steps:
    If both are numbers and equal, the update starts at once, and the journal says "No wait: the update keeps host protocol version <n>."
    The restart takes some seconds, and running turns continue through it (#305).
    If the versions differ, or a read fails, it waits as above.
+   It also waits as above if `needrestart -b` lists `incus.service` or `incus.socket`, because the update then restarts incusd, and that restart cuts the running husk turns (#797).
    To always wait, set `HD_AUTO_RIDE_THROUGH=0`: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_AUTO_RIDE_THROUGH=0`.
 5. It updates the same way as `update`.
    Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.

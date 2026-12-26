@@ -222,6 +222,15 @@ rollback_host() { call "rollback-host $1"; [[ -z \${FAIL_ROLLBACK:-} ]]; }
   };
 }
 
+// A clock 60 s after the real one, for a later check, in place of a sleep.
+// Each call adds a line to the file "later", so a test can check that the
+// script took its time from this clock.
+const later = `date() { if [[ $# == 1 && $1 == +%s ]]; then printf 'x\\n' >>"$state_dir/later"; printf '%s\\n' "$(( $(command date +%s) + 60 ))"; else command date "$@"; fi; }`;
+// True when the check took its time from the clock of `later`: the stub
+// ran, and LAST_CHECK is at least 60 s after the wait start.
+const tookLater = (since: string | undefined) =>
+  read("later") !== "" && Number(value("LAST_CHECK")) - Number(since) >= 60;
+
 const read = (name: string) => {
   try {
     return readFileSync(join(dir, name), "utf8");
@@ -340,7 +349,12 @@ test("a run waits while turns run, keeps the wait start, and forces after 1 hour
   expect(read("calls")).toBe("");
 
   // A later run, such as after a reboot, keeps the first wait start.
-  sh("sleep 1; auto_run", { RUNNING: "2" });
+  sh(
+    `${later}
+auto_run`,
+    { RUNNING: "2" },
+  );
+  expect(tookLater(since)).toBe(true);
   expect(value("WAIT_SINCE")).toBe(since);
   expect(read("calls")).toBe("");
 
@@ -1091,6 +1105,53 @@ test("a pending entry is a known state: it does not count, and a completed run i
   expect(both.calls).toContain(`update ${NEW}`);
 });
 
+test("the state keeps the last value of a key, and aunset removes each line of the key and the empty lines", () => {
+  const file = join(dir, "auto-update");
+  // No file: no value, and aset makes the file.
+  expect(sh(`aget A; printf '[%s]' "$(aget A)"`).out).toBe("[]");
+  expect(sh("aunset A; echo $?").out).toBe("0\n");
+  expect(read("auto-update")).toBe("");
+  // The last line of a key counts, also an empty value and a last line
+  // without a newline. A key is a full name: A is not AB.
+  writeFileSync(file, "A=1\nAB=x\n\nA=two words\nE=\nZ=end");
+  const get = (k: string) => sh(`printf '[%s]' "$(aget ${k})"`).out;
+  expect([get("A"), get("AB"), get("E"), get("Z"), get("B")]).toEqual([
+    "[two words]",
+    "[x]",
+    "[]",
+    "[end]",
+    "[]",
+  ]);
+  expect(sh("aget E | wc -l").out.trim()).toBe("1");
+  expect(sh("aget B | wc -l").out.trim()).toBe("0");
+  sh("aunset A");
+  expect(read("auto-update")).toBe("AB=x\nE=\nZ=end\n");
+  sh("aset E 'a\nb'; aset AB y");
+  expect(read("auto-update")).toBe("Z=end\nE=a b\nAB=y\n");
+  // An aunset that changes nothing does not write the file: the mv of a
+  // write gives it a new inode.
+  const ino = statSync(file).ino;
+  sh("aunset B");
+  expect(statSync(file).ino).toBe(ino);
+  sh("aunset Z");
+  expect(statSync(file).ino).not.toBe(ino);
+  // A last line without a newline gets one, so aset does not join two keys.
+  writeFileSync(file, "Z=end");
+  sh("aset B 1");
+  expect(read("auto-update")).toBe("Z=end\nB=1\n");
+});
+
+test("the timer keeps the newest 50 reviewed runs", () => {
+  const old = Array.from({ length: 55 }, (_, i) => `${i + 1}.1`);
+  writeFileSync(join(dir, "auto-update"), `REVIEWED=${old.join(" ")} \n`);
+  sh("auto_run", { APPROVALS: "[]" });
+  expect(value("REVIEWED")).toBe(`${[...old.slice(6), "900.1"].join(" ")} `);
+  // With no reviewed run, the value is empty.
+  rmSync(join(dir, "auto-update"));
+  sh("auto_run", { GATE_RUNS: gateRuns([gateRun({ status: "waiting" })]) });
+  expect(value("REVIEWED")).toBe("");
+});
+
 // The environment and the workflow of a complete gate, for `auto-update on`.
 const gateEnv = {
   ENV_JSON: JSON.stringify({
@@ -1254,7 +1315,7 @@ test("auto-update off stops the timer first, and waits for a check that runs, up
     for (const f of ["calls", "polls"]) rmSync(join(dir, f), { force: true });
     const r = sh(
       `. ${lib}
-auto_unit_dir=${units} auto_off_wait=2
+auto_unit_dir=${units} auto_off_wait=20
 systemctl() {
   call "systemctl $*"
   if [[ $1 == show ]]; then
@@ -1263,7 +1324,8 @@ systemctl() {
     if ((n <= ${active})); then echo activating; else echo inactive; fi
   fi
 }
-sleep() { call "sleep $*"; command sleep 0.1; }
+# A fake clock: each sleep moves the time of the wait limit.
+sleep() { call "sleep $*"; SECONDS=$((SECONDS + $1)); }
 auto_update_off ${args}`,
       {},
       true,
@@ -1310,6 +1372,12 @@ auto_update_off ${args}`,
     "When the check ends, run again: sudo deploy/hd-setup auto-update off",
   );
   expect(hung.out).not.toContain("Auto-update is off.");
+  // It polls every 5 s until the 20 s limit on the fake clock. Real seconds
+  // that go by in a slow run also count, so they can take polls off.
+  const sleeps = hung.calls.filter((c) => c.startsWith("sleep"));
+  expect(new Set(sleeps)).toEqual(new Set(["sleep 5"]));
+  expect(sleeps.length).toBeGreaterThanOrEqual(1);
+  expect(sleeps.length).toBeLessThanOrEqual(4);
 });
 
 // The status that the Admin page shows (#67), as auto_status_json makes it.
@@ -1835,7 +1903,8 @@ test("on a second machine, a check waits while turns run on the host, forces aft
   expect(read("calls")).toBe("");
 
   // A later check keeps the wait start.
-  hostRun(busy, "sleep 1");
+  hostRun(busy, later);
+  expect(tookLater(since)).toBe(true);
   expect(value("WAIT_SINCE")).toBe(since);
   expect(read("calls")).toBe("");
 

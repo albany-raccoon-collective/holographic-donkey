@@ -70,13 +70,34 @@ auto_host_api_budget=10
 
 # --- Auto-update state: key=value lines in $state_dir/auto-update -----------
 
+# aget and aunset read the file with bash builtins, not sed or grep: each
+# check of the timer calls them many times, and each process start is slow on
+# a loaded machine (#848).
+# The last value of the key $1, or nothing if the key is not set.
 aget() {
-  if [[ -f $state_dir/auto-update ]]; then sed -n "s/^$1=//p" "$state_dir/auto-update" | tail -n 1; fi
+  local line value='' found=''
+  if [[ -f $state_dir/auto-update ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line == "$1="* ]]; then value=${line#"$1="} found=1; fi
+    done <"$state_dir/auto-update"
+  fi
+  if [[ -n $found ]]; then printf '%s\n' "$value"; fi
 }
+# Removes the key $1, and the empty lines. Writes the file only if that
+# changes it.
 aunset() {
-  local rest
-  rest=$(grep -v "^$1=" "$state_dir/auto-update" 2>/dev/null || true)
-  printf '%s\n' "$rest" | sed '/^$/d' >"$state_dir/auto-update.new"
+  local line rest='' changed=''
+  if [[ -f $state_dir/auto-update ]]; then
+    # A last line without a newline is a change: it gets one, so a later
+    # aset does not join two keys.
+    while IFS= read -r line || { [[ -n $line ]] && changed=1; }; do
+      if [[ -n $line && $line != "$1="* ]]; then rest+=$line$'\n'; else changed=1; fi
+    done <"$state_dir/auto-update"
+  else
+    changed=1
+  fi
+  [[ -n $changed ]] || return 0
+  printf '%s' "$rest" >"$state_dir/auto-update.new"
   mv "$state_dir/auto-update.new" "$state_dir/auto-update"
 }
 # A value is one line, so it cannot add another key.
@@ -284,6 +305,7 @@ approval_state() {
 # run without an approval is not read again.
 find_approved() {
   local deployed=$1 candidates runs lines approvals cached reviewed c sha id attempt status
+  local -a kept
   auto_approved='' auto_pending='' auto_pending_run='' auto_reason='' auto_api_failed=''
   if ! candidates=$(commits_after "$deployed"); then
     auto_reason="cannot list the commits after ${deployed:0:12} in $src"
@@ -339,7 +361,9 @@ find_approved() {
     done <<<"$lines"
   done
   # Keep the newest 50, so the file does not grow.
-  aset REVIEWED "$(tr ' ' '\n' <<<"$reviewed" | sed '/^$/d' | tail -n 50 | tr '\n' ' ')"
+  read -ra kept <<<"$reviewed"
+  if ((${#kept[@]} > 50)); then kept=("${kept[@]: -50}"); fi
+  if ((${#kept[@]})); then aset REVIEWED "${kept[*]} "; else aset REVIEWED ""; fi
   if [[ -z $auto_approved ]]; then
     auto_reason="no commit after ${deployed:0:12} has an approval in the environment $approval_env"
     if [[ -n $auto_pending ]]; then

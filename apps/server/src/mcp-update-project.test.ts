@@ -12,7 +12,9 @@ import {
 } from "./test/harness.ts";
 
 // The MCP tool update_project (#790): it changes a project's husk size with
-// the code, rules, and errors of PATCH /api/projects/:id.
+// the code, rules, and errors of PATCH /api/projects/:id. A size that no
+// registered host can hold gets husk-size-too-large at POST, PATCH, and the
+// tool (#804).
 
 let h: Harness;
 beforeEach(async () => {
@@ -141,7 +143,7 @@ describe("update_project (#790)", () => {
     expect(await sizeOf(projectId)).toEqual(before);
   });
 
-  test("a size outside the limits gets invalid-request, as from PATCH; a size above every host is taken by both", async () => {
+  test("a size outside the limits gets invalid-request, as from PATCH; with no host, a very large size is taken by both", async () => {
     const alice = await owner();
     const projectId = await project(alice);
     const before = await sizeOf(projectId);
@@ -158,7 +160,7 @@ describe("update_project (#790)", () => {
       expect(got.error.code).toBe("invalid-request");
     }
     expect(await sizeOf(projectId)).toEqual(before);
-    // PATCH has no check against the hosts, so the tool has none either.
+    // No host reported its capacity, so there is no limit to check (#804).
     const huge = { cpus: 512, memoryMiB: 4_194_304, diskGiB: 100_000 };
     expect((await patch(alice, projectId, { huskSize: huge })).status).toBe(
       200,
@@ -212,5 +214,148 @@ describe("update_project (#790)", () => {
     expect(runs().filter((id) => id.startsWith("build:"))).toHaveLength(
       buildsBefore,
     );
+  });
+});
+
+describe("a husk size that no host can hold (#804)", () => {
+  // The largest host value of each part comes from a different host.
+  const HOSTS = [
+    { id: "host-a", cpus: 16, memoryMiB: 32_768, diskGiB: 100 },
+    { id: "host-b", cpus: 8, memoryMiB: 65_536, diskGiB: 50 },
+  ];
+  const LARGEST = { cpus: 16, memoryMiB: 65_536, diskGiB: 100 };
+
+  /** A host row with the totals of its last capacity report, and less free room. */
+  async function host(id: string, total: typeof LARGEST | null) {
+    const capacity = total && {
+      cpus: { total: total.cpus, free: 1 },
+      memoryMiB: { total: total.memoryMiB, free: 256 },
+      diskGiB: { total: total.diskGiB, free: 1 },
+      gpus: [],
+    };
+    await h.db.query(
+      "INSERT INTO hosts (id, token_hash, capacity) VALUES ($1, $2, $3::text::jsonb)",
+      [id, `hash-${id}`, capacity && JSON.stringify(capacity)],
+    );
+  }
+
+  const over = [
+    {
+      size: { ...BIG, cpus: LARGEST.cpus + 1 },
+      message: "huskSize.cpus: 17 is more than the largest host has (16 CPUs).",
+    },
+    {
+      size: { ...BIG, memoryMiB: LARGEST.memoryMiB + 1 },
+      message:
+        "huskSize.memoryMiB: 65537 is more than the largest host has (65536 MiB of memory).",
+    },
+    {
+      size: { ...BIG, diskGiB: LARGEST.diskGiB + 1 },
+      message:
+        "huskSize.diskGiB: 101 is more than the largest host has (100 GiB of disk).",
+    },
+  ];
+
+  test("PATCH and update_project refuse each part over the largest host's total with 409, and take a size at it", async () => {
+    for (const { id, ...total } of HOSTS) await host(id, total);
+    // A host that never reported its capacity has no limit to give.
+    await host("host-new", null);
+    const alice = await owner();
+    const projectId = await project(alice);
+    const before = await sizeOf(projectId);
+    for (const { size, message } of over) {
+      const refused = await patch(alice, projectId, { huskSize: size });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toEqual({
+        code: "husk-size-too-large",
+        message,
+      });
+      const got = await tool(caller(alice.id), {
+        projectId,
+        huskSize: size,
+      });
+      expect(got.error).toEqual({ code: "husk-size-too-large", message });
+    }
+    expect(await sizeOf(projectId)).toEqual(before);
+    expect(await auditRows()).toEqual([]);
+    // The total counts, not the free room.
+    const patched = await patch(alice, projectId, { huskSize: LARGEST });
+    expect(patched.status).toBe(200);
+    expect(patched.body.project.huskSize).toEqual(LARGEST);
+    expect(
+      (await tool(caller(alice.id), { projectId, huskSize: BIG })).project
+        .huskSize,
+    ).toEqual(BIG);
+  });
+
+  test("POST /api/projects refuses each part over the largest host's total with 409, and takes a size at it", async () => {
+    for (const { id, ...total } of HOSTS) await host(id, total);
+    const alice = await owner();
+    for (const { size, message } of over) {
+      const refused = await alice.client.req("POST", "/api/projects", {
+        repo: REPO,
+        huskSize: size,
+      });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toEqual({
+        code: "husk-size-too-large",
+        message,
+      });
+    }
+    expect(await h.db.query("SELECT 1 FROM projects")).toEqual([]);
+    const made = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+      huskSize: LARGEST,
+    });
+    expect(made.status).toBe(201);
+    expect(made.body.project.huskSize).toEqual(LARGEST);
+  });
+
+  test("with no host, POST takes a very large size; a smaller host later changes no project, and a change of another field still works", async () => {
+    const alice = await owner();
+    const huge = { cpus: 512, memoryMiB: 4_194_304, diskGiB: 100_000 };
+    const made = await alice.client.req("POST", "/api/projects", {
+      repo: REPO,
+      huskSize: huge,
+    });
+    expect(made.status).toBe(201);
+    const projectId = made.body.project.id as string;
+    await host("host-small", { cpus: 2, memoryMiB: 4096, diskGiB: 20 });
+    expect(await sizeOf(projectId)).toEqual(huge);
+    // Only a size in the request is checked.
+    const renamed = await patch(alice, projectId, { baseBranch: "other" });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.project.huskSize).toEqual(huge);
+    expect(
+      (await patch(alice, projectId, { huskSize: huge })).body.error.code,
+    ).toBe("husk-size-too-large");
+  });
+
+  test("a connected host's capacity report sets the limit", async () => {
+    await connectHost(h, "host-1");
+    await until(
+      async () =>
+        (
+          await h.db.query(
+            "SELECT 1 FROM hosts WHERE id = 'host-1' AND capacity IS NOT NULL",
+          )
+        ).length === 1,
+    );
+    const alice = await owner();
+    const projectId = await project(alice);
+    // The fake host has 16 CPUs.
+    const got = await tool(caller(alice.id), {
+      projectId,
+      huskSize: { ...BIG, cpus: 17 },
+    });
+    expect(got.error.code).toBe("husk-size-too-large");
+    expect(
+      (
+        await tool(caller(alice.id), {
+          projectId,
+          huskSize: { ...BIG, cpus: 16 },
+        })
+      ).project.huskSize,
+    ).toEqual({ ...BIG, cpus: 16 });
   });
 });

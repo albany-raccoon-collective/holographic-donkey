@@ -61,6 +61,8 @@ export const ErrorCodeSchema = z.enum([
   /** 409: a write to a deleted thread (#717). */
   "thread-deleted",
   "husk-is-shared",
+  /** 409: a husk size that is larger than each registered host (#804). */
+  "husk-size-too-large",
   "unsupported-media-type",
   "result-too-large",
   "rate-limited",

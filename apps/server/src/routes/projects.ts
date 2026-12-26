@@ -163,6 +163,42 @@ async function reachable(s: Services, userId: string, repo: string) {
   return found;
 }
 
+const SIZE_PARTS = [
+  { part: "cpus", unit: "CPUs" },
+  { part: "memoryMiB", unit: "MiB of memory" },
+  { part: "diskGiB", unit: "GiB of disk" },
+] as const;
+
+/**
+ * Refuses a husk size that no registered host can hold (#804): 409
+ * `husk-size-too-large` when a part (CPUs, memory, or disk) is larger than
+ * that part of the largest host. Each part uses the total capacity of each
+ * host, not its free room, from the host's last capacity report, also for
+ * a host that is not connected now. With no host that reported its
+ * capacity, each size is accepted. A project keeps its size when a host
+ * goes or a smaller host comes later.
+ */
+async function checkHuskSize(s: Services, size: HuskSize): Promise<void> {
+  const largest = await one(
+    s.db,
+    `SELECT ${SIZE_PARTS.map(
+      ({ part }) =>
+        `max((capacity->'${part}'->>'total')::numeric) AS "${part}"`,
+    ).join(", ")}
+     FROM hosts WHERE capacity IS NOT NULL`,
+  );
+  for (const { part, unit } of SIZE_PARTS) {
+    const max = largest?.[part];
+    if (max === null || max === undefined) continue;
+    if (size[part] > Number(max)) {
+      throw new HttpError(
+        "husk-size-too-large",
+        `huskSize.${part}: ${size[part]} is more than the largest host has (${Number(max)} ${unit}).`,
+      );
+    }
+  }
+}
+
 /**
  * Changes a project (#790): `PATCH /api/projects/:id` and the MCP tool
  * `update_project`. Only the owner can change it; another user gets 404,
@@ -178,6 +214,7 @@ export async function updateProject(
   input: UpdateProjectRequest,
 ): Promise<ProjectView> {
   const row = await ownedProject(s, userId, id);
+  if (input.huskSize) await checkHuskSize(s, input.huskSize);
   // A re-point (#208): the same GitHub repo under a new name, or in a
   // new installation. A project from before repo IDs saves its ID here.
   const oldRepo = row.repo as string;
@@ -261,6 +298,7 @@ export function projectRoutes(s: Services): Route[] {
       handler: async (ctx) => {
         const input = await body(ctx, CreateProjectRequestSchema);
         const found = await reachable(s, user(ctx).id, input.repo);
+        if (input.huskSize) await checkHuskSize(s, input.huskSize);
         const nested = input.nestedIncus ?? false;
         const row = await one(
           s.db,

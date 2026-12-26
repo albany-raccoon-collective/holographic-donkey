@@ -2182,3 +2182,75 @@ ${fn} >/dev/null && echo ok || echo failed`,
     "failed",
   );
 });
+
+// A storage pool on a sparse file (#864), and a pool on a block device. The
+// stub of df gives the host file system of the file $HOST_FREE_GIB GiB free.
+const pools = `
+mkdir -p "$state_dir/disks"; : >"$state_dir/disks/incus-pool.img"
+incus() {
+  case "$*" in
+  "storage list -f csv -c n") printf '%s\\n' incus-pool block ;;
+  "storage get incus-pool source") echo "$state_dir/disks/incus-pool.img" ;;
+  "storage get block source") echo /dev/sdb ;;
+  *) call "incus $*" ;;
+  esac
+}
+df() {
+  [[ $* == "--output=avail -B1 -- $state_dir/disks" ]] || return 1
+  printf '      Avail\\n%s\\n' "$((HOST_FREE_GIB * 1073741824))"
+}
+`;
+const lowFree = (gib: number, limit: number) =>
+  `Warning: the host file system of ${dir}/disks, which holds the storage pool incus-pool, has only ${gib.toFixed(1)} GiB free, less than ${limit} GiB.`;
+
+test.each([
+  ["the control plane", "auto_run", `update ${NEW}\n`],
+  ["a second machine", `${order}\nauto_run_host`, `update ${NEW} hd-host\n`],
+])(
+  "on %s, a check writes one journal line when the host free space under a pool on a file is below 50 GiB, and still updates",
+  (_, run, update) => {
+    const low = sh(`${pools}\n${run}`, {
+      HOST_FREE_GIB: "49",
+      RELEASE: release(),
+    });
+    expect(low.code).toBe(0);
+    expect(low.out.split(lowFree(49, 50)).length).toBe(2);
+    expect(low.out).not.toContain("pool block");
+    expect(read("calls")).toStartWith(update);
+    // The update result stays the last result.
+    expect(value("LAST_RESULT")).toBe(
+      `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+    );
+
+    rmSync(join(dir, "auto-update"));
+    rmSync(join(dir, "calls"));
+    const ok = sh(`${pools}\n${run}`, {
+      HOST_FREE_GIB: "50",
+      RELEASE: release(),
+    });
+    expect(ok.code).toBe(0);
+    expect(ok.out).not.toContain("host file system");
+    expect(read("calls")).toStartWith(update);
+  },
+);
+
+test("HD_HOST_FREE_WARN_GIB sets the limit of the journal line", () => {
+  const run = (free: string, limit: string) =>
+    sh(`${pools}\nhost_free_check`, {
+      HOST_FREE_GIB: free,
+      HD_HOST_FREE_WARN_GIB: limit,
+    });
+  expect(run("99", "100").out).toBe(
+    `${lowFree(99, 100)} If it fills, writes into the pool fail. See "Host free space" in deploy/README.md.\n`,
+  );
+  expect(run("100", "100").out).toBe("");
+  expect(run("9", "10").out).toContain(lowFree(9, 10));
+  expect(run("10", "10").out).toBe("");
+  // A value that is not a number does not stop the check: it uses 50.
+  const bad = run("49", "lots");
+  expect(bad.code).toBe(0);
+  expect(bad.out).toContain(
+    "Warning: HD_HOST_FREE_WARN_GIB=lots is not a whole number of GiB. The check uses 50.",
+  );
+  expect(bad.out).toContain(lowFree(49, 50));
+});

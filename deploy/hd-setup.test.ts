@@ -2889,3 +2889,62 @@ echo "changes=$changes"`;
   expect(vm.code).toBe(1);
   expect(vm.out).toContain("this machine cannot run VMs");
 });
+
+test("a VM host that changes to containers gets the risk question, and --yes without the typed answer changes nothing", () => {
+  const state = "set ROLE=host\nset HUSK_KIND=vm\n";
+  const r = kindRun("cmd_add_host", "husk_kind=container assume_yes=1", {
+    state,
+    pools: "hd,btrfs\n",
+  });
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(risk);
+  expect(r.out).toContain("Nothing was changed.");
+  expect(r.out).not.toContain("reached");
+  expect(stateText()).toBe(state);
+});
+
+test("the nested check of a container host lets --nested-husks 0 win over a saved count, and refuses a bad value", () => {
+  const ok = kindRun("cmd_add_host", "husk_kind=container husk_nested=0", {
+    state: "set HUSK_NESTED=2\n",
+    tty: "containers\n",
+  });
+  expect(ok.code).toBe(0);
+  const bad = kindRun("cmd_add_host", "husk_kind=container husk_nested=abc", {
+    tty: "containers\n",
+  });
+  expect(bad.code).toBe(1);
+  expect(bad.out).toContain("a container host cannot run nested husks");
+  expect(bad.out).not.toContain("unbound variable");
+});
+
+test("--memory-overcommit is checked also with --husk-memory, before any change", () => {
+  const r = kindRun(
+    "cmd_add_host",
+    "husk_kind=container overcommit=11 husk_memory=12GiB accept_container_risk=1",
+  );
+  expect(r.code).toBe(1);
+  expect(r.out).toContain(
+    "--memory-overcommit must be a whole number from 1 to 10",
+  );
+  expect(stateText()).toBe("");
+});
+
+test("status shows the husk kind, and vm when no kind is saved", () => {
+  const status = (state: string) => {
+    writeFileSync(join(dir, "setup-state"), state);
+    return bash(`. ${hdSetup}
+state=${dir}/setup-state
+incus() { :; }
+exists() { return 1; }
+repo_settings() { :; }
+gate_settings() { :; }
+auto_status() { :; }
+cmd_status`);
+  };
+  const container = status("set ROLE=host\nset HUSK_KIND=container\n");
+  expect(container.code).toBe(0);
+  expect(container.out).toContain("Husk kind: container\n");
+  const vm = status("set ROLE=control\n");
+  expect(vm.code).toBe(0);
+  expect(vm.out).toContain("Husk kind: vm\n");
+});

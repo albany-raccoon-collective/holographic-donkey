@@ -2050,8 +2050,12 @@ kind_settings() {
     why=$(kind_change_problem "${saved:-vm}") || die "$why"
   fi
   if [[ $husk_kind == container ]]; then
-    ((${husk_nested:-0} == 0)) && [[ $(setting HUSK_NESTED) =~ ^0?$ ]] ||
+    # The flag wins over the saved count, as in plan_limits. A saved '' is 0.
+    local nested=${husk_nested:-$(setting HUSK_NESTED)}
+    [[ ${nested:-0} == 0 ]] ||
       die "a container host cannot run nested husks: its containers do not allow nesting (#809). Give --nested-husks 0. Nothing was changed."
+    # --husk-memory skips the plan, so check the factor here too.
+    if [[ -n $overcommit ]]; then overcommit_ok; fi
     if command -v incus >/dev/null && incus info >/dev/null 2>&1; then
       local pool
       pool=$(find_pool)

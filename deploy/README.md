@@ -586,7 +586,7 @@ On the control plane's machine, an escape from one container reaches the databas
   `update` and auto-update build `husk-base` again with the same kind.
 - It refuses `--nested-husks` above 0: containers do not allow nesting, so a project with nested Incus runs only on a VM host ([#809](https://github.com/albany-raccoon-collective/holographic-donkey/issues/809)).
 - The husks use the same bridge `hdhusk0`, the same ACL `hd-husks`, the same port isolation, and the same `hd-husk-input` nftables rules as VM husks.
-  So a container husk reaches the LAN and this machine no more than a VM husk does.
+  The rules are the same for both kinds, but no test with real container husks has checked them yet.
 
 To change the kind of a host, run `add-host` again with the other `--husk-kind`.
 `hd-setup` refuses while the project `husks` has husks, and says which ones.

@@ -33,6 +33,7 @@ The fake also archives "Try a Bun upgrade", so the sidebar shows it under Archiv
 No thread is pinned at the start. To see Pinned (#784), use a row's pin icon (it shows on hover) or Pin on the thread page; the fake keeps each user's pins until the dev server stops.
 A pin of the subthread "Review the parser split" brings its whole group into Pinned (#782).
 The creator of a thread can rename it from the thread header (#473).
+The husk of "Bob's long refactor" is on a container host, so its thread page shows "Container" and the note about the shared kernel (#56 D8, #759); every other husk is on a VM host.
 Each sidebar group collapses from its heading, and Archived starts collapsed (#609).
 The sidebar shows each subthread under its parent, and puts the whole group in one section by the state of all its threads (#782), so "Review the parser split" is under "Codeword notes".
 Like the server, the fake trims the new title and refuses one that is empty or over 200 characters.

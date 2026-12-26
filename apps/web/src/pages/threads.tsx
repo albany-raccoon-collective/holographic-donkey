@@ -385,6 +385,9 @@ export function ThreadView({
   // A deleted thread is read-only (#717): every write gets 409
   // `thread-deleted`, so the page has no composer and no husk actions.
   const deleted = thread.deletedAt !== null;
+  // The kind belongs to a husk that exists, so a deleted husk or thread does
+  // not show it (#56 D8).
+  const showKind = !deleted && husk !== null && husk.state !== "deleted";
   const isCreator = thread.creatorUserId === me.id;
   // A user who is not a member of a public-read thread only reads it (#718):
   // no composer, no husk actions, no terminal, and no portals. On a
@@ -417,10 +420,21 @@ export function ThreadView({
                 {huskLabel(husk, preparing)}
               </span>
             )}
+            {showKind && husk && (
+              <>
+                {" · "}
+                <span className="husk-kind">{huskKindLabel(husk.kind)}</span>
+              </>
+            )}
             <PublicBadge visibility={thread.visibility} />
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
           {writable && <HuskNote husk={husk} preparing={preparing} />}
+          {showKind && husk?.kind === "container" && (
+            <p className="husk-note muted small" role="note">
+              {CONTAINER_NOTE}
+            </p>
+          )}
           <ThreadFamily
             thread={thread}
             threads={threads}
@@ -873,6 +887,20 @@ function ThreadTitle({
     </form>
   );
 }
+
+/**
+ * What the thread header says about the kind of the husk's host (#56 D8). A
+ * kind that a newer server adds gets a fallback text (#38).
+ */
+export function huskKindLabel(kind: Husk["kind"]): string {
+  if (kind === "vm") return "VM";
+  if (kind === "container") return "Container";
+  return "Husk kind unknown";
+}
+
+/** The note under the header of a thread on a container host (#56 D8). */
+export const CONTAINER_NOTE =
+  "This husk shares the host's kernel with other husks. Untrusted code in any husk on this host can reach this one.";
 
 /** What a paused, stopped, or preparing husk means for the next message. */
 function HuskNote({

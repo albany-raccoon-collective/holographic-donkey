@@ -1060,6 +1060,7 @@ const MIGRATIONS: string[] = [
   );
   CREATE UNIQUE INDEX store_keys_project ON store_keys(project_id, key) WHERE thread_id IS NULL;
   CREATE UNIQUE INDEX store_keys_thread ON store_keys(thread_id, key) WHERE thread_id IS NOT NULL;
+  CREATE INDEX store_keys_project_all ON store_keys(project_id);
   CREATE TABLE store_versions (
     key_id bigint NOT NULL REFERENCES store_keys(id) ON DELETE CASCADE,
     version int NOT NULL CHECK (version >= 1),

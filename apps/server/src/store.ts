@@ -454,7 +454,9 @@ export class ObjectStore {
       usage,
     });
     if (maxChars === undefined) return page(keys);
-    // Room for the longest nextAfter, and for the cut field of the cap.
+    // Not `fitPage`: it keeps 32 characters of room, and `nextAfter` can
+    // be a key of STORE_KEY_MAX_CHARS. Room for the longest nextAfter, and
+    // for the cut field of the cap.
     let room =
       maxChars - JSON.stringify(page([])).length - STORE_KEY_MAX_CHARS - 32;
     const kept: StoreKeyInfo[] = [];
@@ -493,9 +495,11 @@ export class ObjectStore {
       "SELECT data FROM store_versions WHERE key_id = $1 AND version = $2",
       [keyRowFound.id, wanted],
     );
+    // A delete or a put that pushed the version out between the two reads.
+    if (!data) throw noKey();
     return {
       version: versionView(found),
-      data: Buffer.from(data?.data ?? "", "base64"),
+      data: Buffer.from(data.data, "base64"),
       versions: rows.map(versionView),
     };
   }

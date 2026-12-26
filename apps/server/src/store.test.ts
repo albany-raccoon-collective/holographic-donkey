@@ -12,12 +12,14 @@ import {
   StoreListResultSchema,
   StorePutResultSchema,
 } from "@holographic-donkey/protocol";
+import type { Db } from "./db.ts";
 import {
   callTool,
   MAX_RESULT_CHARS,
   type McpCaller,
   mcpTools,
 } from "./mcp-tools.ts";
+import { ObjectStore } from "./store.ts";
 import {
   type ActiveUser,
   activeUser,
@@ -632,6 +634,23 @@ describe("the access rules (#773)", () => {
     ).toEqual(READ_ONLY);
   });
 
+  test("a deleted public thread gives no read access to the project scope", async () => {
+    const { alice, dave, projectId, a } = await fixture();
+    await seed(alice, a);
+    await setVisibility(alice, a, "public-read");
+    expect((await alice.client.req("DELETE", `/api/threads/${a}`)).status).toBe(
+      204,
+    );
+    expect(
+      await tryAll({ caller: token(dave), scope: "project" }, { projectId }),
+    ).toEqual(NONE);
+    const web = await dave.client.req(
+      "GET",
+      `/api/projects/${projectId}/store`,
+    );
+    expect(web.status).toBe(404);
+  });
+
   test("a private thread again: the reader loses access", async () => {
     const { alice, dave, projectId, a } = await fixture();
     await seed(alice, a);
@@ -1090,6 +1109,40 @@ describe("a delete between the access check and the write (#773)", () => {
       code: "not-found",
     });
     expect(await h.db.query("SELECT 1 FROM store_keys")).toHaveLength(0);
+  });
+});
+
+describe("a delete between the two reads of store_get (#773)", () => {
+  test("gets not-found, not an empty value", async () => {
+    const { alice, a } = await fixture();
+    await ok(husk(alice, a), "store_put", {
+      scope: "thread",
+      key: "k",
+      value: "abc",
+    });
+    // A database that deletes the key just before the read of the value.
+    const db = h.db;
+    const racing: Db = {
+      ...db,
+      query: async (text, params) => {
+        if (text.startsWith("SELECT data FROM store_versions")) {
+          await db.query("DELETE FROM store_keys");
+        }
+        return db.query(text, params);
+      },
+    };
+    const store = new ObjectStore({
+      db: racing,
+      now: () => new Date(h.clock.t),
+    });
+    const where = await store.locate(
+      { userId: alice.id, husk: { threadId: a, turnId: "t" } },
+      { scope: "thread" },
+      "read",
+    );
+    await expect(
+      store.get(where, { key: "k", offset: 0 }, MAX_RESULT_CHARS),
+    ).rejects.toMatchObject({ code: "not-found" });
   });
 });
 

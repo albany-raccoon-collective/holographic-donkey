@@ -4,7 +4,6 @@ import {
   type AdminInviteListResponse,
   type AdminThreadVisibilityResponse,
   type AdminUserListResponse,
-  type AutoUpdateInfo,
   type Capacity,
   type CreateInviteResponse,
   EmptyRequestSchema,
@@ -13,9 +12,8 @@ import {
   type SetMaxConcurrentTurnsResponse,
   type ThreadVisibility,
 } from "@holographic-donkey/protocol";
-import { z } from "zod";
 import { one } from "../db.ts";
-import { autoUpdateInfo } from "../host-auto-update.ts";
+import { autoUpdateInfo, readAutoUpdateStatus } from "../host-auto-update.ts";
 import {
   type AuthedCtx,
   body,
@@ -29,18 +27,6 @@ import { createInvite } from "./auth.ts";
 
 // Every admin route needs an active admin session with a recent authentication.
 const admin = { access: ["active" as const], admin: true, reauth: true };
-
-// The status file that deploy/auto-update.sh writes (#67). It is `z.object`,
-// not the strict `AutoUpdateInfoSchema`, so a field that a newer script adds
-// does not make the state unknown. The parse drops such a field.
-const AUTO_UPDATE_STATUS = z.object({
-  on: z.boolean(),
-  lastCheck: z.iso.datetime().nullable(),
-  lastResult: z.string().nullable(),
-  failed: z
-    .object({ at: z.iso.datetime().nullable(), reason: z.string() })
-    .nullable(),
-});
 
 export function adminRoutes(s: Services): Route[] {
   const actor = (ctx: unknown) => (ctx as AuthedCtx).auth.user.id;
@@ -126,20 +112,9 @@ export function adminRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/admin/auto-update",
       handler: async () => {
-        // hd-setup on the machine pushes this file after each auto-update
-        // command. A missing or bad file is an unknown state, not an error.
-        const path = s.config.autoUpdateStatusFile;
-        let autoUpdate: AutoUpdateInfo | null = null;
-        try {
-          if (path) {
-            const parsed = AUTO_UPDATE_STATUS.safeParse(
-              await Bun.file(path).json(),
-            );
-            if (parsed.success) autoUpdate = parsed.data;
-          }
-        } catch {
-          // Missing, unreadable, or not JSON.
-        }
+        const autoUpdate = await readAutoUpdateStatus(
+          s.config.autoUpdateStatusFile,
+        );
         return json({ autoUpdate } satisfies AdminAutoUpdateResponse);
       },
     },

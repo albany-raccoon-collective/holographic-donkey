@@ -1014,3 +1014,82 @@ describe("Pinned section (#784)", () => {
     expect(page.querySelector("section.sidebar-pinned")).toBeNull();
   });
 });
+
+describe("auto-update banner (#770)", () => {
+  const admin: User = { ...alice, isAdmin: true };
+  const good = { on: true, failed: false, stale: false, failedHostIds: [] };
+  const session = (autoUpdate?: Record<string, unknown>) => ({
+    status: 200,
+    body: {
+      user: admin,
+      stage: "active",
+      csrfToken: "test-csrf",
+      expiresAt: "2026-12-11T00:00:00Z",
+      reauthUntil: null,
+      ...(autoUpdate ? { autoUpdate } : {}),
+    },
+  });
+  const banner = (page: Element) =>
+    page.querySelector(".auto-update-banner") as HTMLElement | null;
+
+  test("an admin sees the banner for each state, with a link to the Admin page", async () => {
+    const cases: [Record<string, unknown>, string | null][] = [
+      [good, null],
+      [{ ...good, failed: true }, "Auto-update failed"],
+      [
+        { ...good, on: false, failed: true },
+        "Auto-update is off after a failure",
+      ],
+      [{ ...good, stale: true }, "Auto-update has not run for 30 minutes"],
+      [{ ...good, failedHostIds: ["host-b"] }, "Auto-update failed"],
+    ];
+    for (const [alert, text] of cases) {
+      net.answer("GET /api/session", session(alert));
+      const page = await open([], admin);
+      expect(banner(page)?.querySelector("span")?.textContent ?? null).toBe(
+        text,
+      );
+      if (text) {
+        const link = banner(page)?.querySelector("a");
+        expect(link?.textContent).toBe("Open Admin");
+        expect(link?.getAttribute("href")).toBe("/admin");
+      }
+      await unmount();
+    }
+  });
+
+  test("the banner reads the session again on each new path", async () => {
+    net.answer("GET /api/session", session(good));
+    const page = await open([], admin);
+    expect(banner(page)).toBeNull();
+    net.answer("GET /api/session", session({ ...good, stale: true }));
+    answerThreads([]);
+    await step(() => navigate("/projects"));
+    await settle();
+    expect(banner(page)?.textContent).toContain(
+      "Auto-update has not run for 30 minutes",
+    );
+    expect(net.sent("GET /api/session")).toHaveLength(2);
+  });
+
+  test("the banner shows the text as text", async () => {
+    net.answer("GET /api/session", session({ ...good, failed: true }));
+    const page = await open([], admin);
+    expect(banner(page)?.querySelector("img")).toBeNull();
+    expect(banner(page)?.textContent).toBe("Auto-update failed Open Admin");
+  });
+
+  test("a user who is not an admin sees no banner and does not read the alert", async () => {
+    net.answer("GET /api/session", session({ ...good, failed: true }));
+    const page = await open([]);
+    expect(banner(page)).toBeNull();
+    expect(page.textContent).not.toContain("Auto-update");
+    expect(net.sent("GET /api/session")).toHaveLength(0);
+  });
+
+  test("an admin with no alert in the session, as from an older server, sees no banner", async () => {
+    net.answer("GET /api/session", session());
+    const page = await open([], admin);
+    expect(banner(page)).toBeNull();
+  });
+});

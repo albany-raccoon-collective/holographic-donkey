@@ -135,6 +135,28 @@ export type SessionStage = z.infer<typeof SessionStageSchema>;
 export const CsrfResponseSchema = z.strictObject({ csrfToken: z.string() });
 export type CsrfResponse = z.infer<typeof CsrfResponseSchema>;
 
+/**
+ * The auto-update alert in `GET /api/session` for an admin (#770). It holds
+ * no failure details: those stay on the Admin page.
+ * - `on`: the auto-update timer of the control plane is on.
+ * - `failed`: the control plane has a failed auto-update.
+ * - `stale`: auto-update is on, and its last check is missing or older than
+ *   `AUTO_UPDATE_STALE_MS`.
+ * - `failedHostIds`: the hosts whose last auto-update report has a failure.
+ * A status that the server cannot read gives `on`, `failed`, and `stale`
+ * false.
+ */
+export const AutoUpdateAlertSchema = z.strictObject({
+  on: z.boolean(),
+  failed: z.boolean(),
+  stale: z.boolean(),
+  failedHostIds: z.array(IdSchema),
+});
+export type AutoUpdateAlert = z.infer<typeof AutoUpdateAlertSchema>;
+
+/** The age of the last check at which `AutoUpdateAlert.stale` is true. */
+export const AUTO_UPDATE_STALE_MS = 30 * 60_000;
+
 /** `GET /api/session`. */
 export const SessionSchema = z.strictObject({
   user: UserSchema,
@@ -144,6 +166,11 @@ export const SessionSchema = z.strictObject({
   expiresAt: TimestampSchema,
   /** When the recent authentication ends, or null. */
   reauthUntil: TimestampSchema.nullable(),
+  /**
+   * The auto-update alert for the banner on every page (#770). Present only
+   * for an admin in stage `active`, so it needs no recent authentication.
+   */
+  autoUpdate: AutoUpdateAlertSchema.optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 

@@ -1,5 +1,11 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
-import { api, type Thread, type User } from "./api.ts";
+import {
+  type AutoUpdateAlert,
+  api,
+  type SessionResponse,
+  type Thread,
+  type User,
+} from "./api.ts";
 import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
@@ -37,6 +43,15 @@ export function Shell({
   const threads = useLoad(
     () => api.get<{ threads: Thread[] }>("/api/threads"),
     [path],
+  );
+  // An admin's session has the auto-update alert (#770). Each new path reads
+  // it again, as for the threads.
+  const alert = useLoad(
+    () =>
+      user.isAdmin
+        ? api.get<SessionResponse>("/api/session")
+        : Promise.resolve(undefined),
+    [path, user.isAdmin],
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const close = () => setMenuOpen(false);
@@ -271,8 +286,49 @@ export function Shell({
           </div>
         </nav>
       </aside>
-      <main className="page">{children(reload, threads.data?.threads)}</main>
+      <main className="page">
+        {user.isAdmin && (
+          <AutoUpdateBanner alert={alert.data?.autoUpdate} onNavigate={close} />
+        )}
+        {children(reload, threads.data?.threads)}
+      </main>
     </div>
+  );
+}
+
+/**
+ * The text of the auto-update banner (#770), or null when all is good. A
+ * failure that turned auto-update off comes first, then a failure of the
+ * control plane or of a host, then a last check older than 30 minutes.
+ */
+export function autoUpdateBannerText(
+  alert: AutoUpdateAlert | undefined,
+): string | null {
+  if (!alert) return null;
+  if (alert.failed && !alert.on) return "Auto-update is off after a failure";
+  if (alert.failed || (alert.failedHostIds?.length ?? 0) > 0)
+    return "Auto-update failed";
+  if (alert.stale) return "Auto-update has not run for 30 minutes";
+  return null;
+}
+
+/** The auto-update banner on every page, for an admin only (#770). */
+function AutoUpdateBanner({
+  alert,
+  onNavigate,
+}: {
+  alert: AutoUpdateAlert | undefined;
+  onNavigate: () => void;
+}) {
+  const text = autoUpdateBannerText(alert);
+  if (!text) return null;
+  return (
+    <p className="auto-update-banner" role="status">
+      <span>{text}</span>{" "}
+      <Link to="/admin" onNavigate={onNavigate}>
+        Open Admin
+      </Link>
+    </p>
   );
 }
 

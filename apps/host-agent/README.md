@@ -62,6 +62,7 @@ These containers share the host's kernel.
   At that time, systemd and the network are not ready.
   So for a container, `spawn`, `wake`, and a build start also wait until `systemctl is-system-running --wait` prints `running` or `degraded`.
   This wait is inside the same 120 s limit as the wait for the agent.
+  If the agent answers only at the end of that limit, the host agent reads the state one time after it with `systemctl is-system-running` (no `--wait`, 5 s limit), so the timeout error always names the last state (#826).
   Then the DNS wait starts.
 - `pause` is a freeze, as for a VM (#56 D2).
   For a container, the reclaim of the page cache before a pause (#156) does nothing, because a container has no guest kernel.

@@ -151,6 +151,11 @@ type PoolInfo = { driver?: string };
 
 /** The states of `systemctl is-system-running` that end a container's boot wait (#56 D4). */
 const SYSTEMD_STATES = new Set(["running", "degraded"]);
+/**
+ * The time limit of the one systemd state check after the boot deadline,
+ * when the agent answered too late for a check inside it (#826).
+ */
+const SYSTEMD_LAST_CHECK_TIMEOUT_MS = 5000;
 
 /**
  * Counts the copies of each template that run now. A delete waits until no
@@ -811,7 +816,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    * A container runs `incus exec` about 0.25 s after the start, before
    * systemd and the network are up (#56 D4). So for a container, also wait
    * until `systemctl is-system-running --wait` prints `running` or
-   * `degraded`, inside the same time limit.
+   * `degraded`, inside the same time limit. If the agent answers only at
+   * the deadline, the state is read one time after it (#826).
    */
   private async waitForAgent(name: string): Promise<void> {
     const timeoutMs = this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS;
@@ -850,6 +856,24 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       state = output.stdout.trim();
       if (SYSTEMD_STATES.has(state)) return;
       await Bun.sleep(200);
+    }
+    // No check gave a state (#826): the agent answered at or near the
+    // deadline, or each --wait check was killed at the deadline with no
+    // output, as when systemd hangs in `starting`. Read the state one time
+    // without --wait, which answers at once, so the error names the last
+    // state, or the boot ends if systemd is up.
+    if (!state) {
+      const output = await collect(
+        [
+          this.incus,
+          ...this.execArgs(name, ["systemctl", "is-system-running"], {
+            user: "root",
+          }),
+        ],
+        { timeoutMs: SYSTEMD_LAST_CHECK_TIMEOUT_MS },
+      );
+      state = output.stdout.trim();
+      if (SYSTEMD_STATES.has(state)) return;
     }
     throw new JobFailure(
       "timeout",

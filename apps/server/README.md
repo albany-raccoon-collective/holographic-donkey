@@ -77,6 +77,7 @@ The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the sa
 `start_subthread` (#613) makes a subthread, a thread with `threads.husk_thread_id` set to the thread that owns the husk.
 A husk call can omit its `parentThreadId`, and a call to `/mcp` must give it (#788).
 The husk lookups, the idle checks, and the lock of the turn pump (`Turns.withThread`) go to that owner, so the turns of one husk run one at a time.
+A husk whose runner accepts `turnIdEnv` runs turns of its threads at the same time (#617), up to its limit of running turns (`MAX_TURNS_PER_HUSK`, #786).
 [API.md](API.md#mcp-endpoint) has the checks, the tools, and the error codes.
 `husk-mcp.ts` answers `husk.mcp`, the MCP calls of the agent in a husk (#370).
 It runs each JSON-RPC message with `call` of `mcp.ts`, the handler of `/mcp`, as the sender of the turn that the call names, with scope `send` (#617).
@@ -318,6 +319,7 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `HUSK_EVICTION_WINDOW_SECONDS` | When a husk needs room, the server stops or deletes an idle husk, but not one with an interaction in this window. Default 1200. |
 | `HUSK_SWEEP_INTERVAL_SECONDS` | How often the server looks for idle husks. Default 60. |
 | `MAX_CONCURRENT_TURNS` | How many turns a user can have running at one time, as the sender. An admin can set another cap for each user. Default 2. |
+| `MAX_TURNS_PER_HUSK` | How many turns can run at one time in one husk, over the owner thread and its subthreads (#786). A whole number from 1 to 16. With no value, the limit is `max(2, huskSize.cpus)` of the husk's project; the server reads the project's size now, also for a running husk made before a size change. A turn over the limit waits with `waiting: "husk"`. `1` runs the turns of a husk one at a time. A husk whose runner does not accept `turnIdEnv` always runs one turn at a time. |
 | `AGENT_STARTS_PER_TURN` | The threads that the husk calls of one turn can start (#371). Default 5. |
 | `AGENT_OPEN_THREADS_PER_SENDER` | The open agent-started threads that a sender can have when a husk call starts one (#371). API.md says which threads are open. Default 8. |
 | `AGENT_MESSAGES_PER_TURN` | The messages, starts included, that the husk calls of one turn can send (#371). Default 20. |

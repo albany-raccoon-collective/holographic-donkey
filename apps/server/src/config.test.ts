@@ -158,3 +158,28 @@ test("#667: HUSK_ARCHIVED_DELETE_AFTER_SECONDS sets the delete time of an archiv
     loadConfig({ ...base, HUSK_ARCHIVED_DELETE_AFTER_SECONDS: "0" }),
   ).rejects.toThrow(ConfigError);
 });
+
+test("#786: MAX_TURNS_PER_HUSK sets the running turns of one husk, from 1 to 16; with no value, the husk size gives it", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+  };
+  expect((await loadConfig(base)).lifecycle.maxTurnsPerHusk).toBeNull();
+  expect(
+    (await loadConfig({ ...base, MAX_TURNS_PER_HUSK: "" })).lifecycle
+      .maxTurnsPerHusk,
+  ).toBeNull();
+  for (const value of [1, 3, 16]) {
+    expect(
+      (await loadConfig({ ...base, MAX_TURNS_PER_HUSK: String(value) }))
+        .lifecycle.maxTurnsPerHusk,
+    ).toBe(value);
+  }
+  for (const value of ["0", "17", "2.5", "two", "-1"]) {
+    await expect(
+      loadConfig({ ...base, MAX_TURNS_PER_HUSK: value }),
+    ).rejects.toThrow(
+      "MAX_TURNS_PER_HUSK must be a whole number from 1 to 16.",
+    );
+  }
+});

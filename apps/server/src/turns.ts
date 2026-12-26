@@ -2445,9 +2445,10 @@ export class Turns {
    * order of one thread's queue: send now first, then the oldest.
    *
    * A husk whose runner accepts `turnIdEnv` runs turns of its threads at the
-   * same time (#617), at most one for each thread: the next turn is then
-   * the first queued turn of a thread with no running turn. After it
-   * starts, the pump runs again for the next thread.
+   * same time (#617), at most one for each thread and at most
+   * `turnsPerHusk` in all (#786): the next turn is then the first queued
+   * turn of a thread with no running turn. After it starts, the pump runs
+   * again for the next thread.
    */
   private async pump(threadId: string): Promise<void> {
     const ownerId = await this.huskOwner(threadId);
@@ -2468,7 +2469,10 @@ export class Turns {
       // the read of the running turns, so it never acts on an old read.
       await this.reopen(running);
       together = this.runsTogether(running);
-      if (!together) {
+      // At its limit, the husk starts no turn: the turns of its other
+      // threads wait with `husk`, and the first one starts when a turn ends
+      // (#786).
+      if (!together || running.length >= this.turnsPerHusk(owner)) {
         await this.markHuskWaiting(ownerId, busy);
         return;
       }
@@ -2539,6 +2543,17 @@ export class Turns {
       return false;
     }
     return this.acceptsTurnIdEnv(huskId);
+  }
+
+  /**
+   * The running turns that the husk of `owner` may have at one time (#786):
+   * `maxTurnsPerHusk` if an admin set it, else `max(2, huskSize.cpus)` of
+   * the owner's project.
+   */
+  private turnsPerHusk(owner: Row): number {
+    const set = this.deps.settings.maxTurnsPerHusk;
+    if (set !== null) return set;
+    return Math.max(2, (owner.husk_size as HuskSize).cpus);
   }
 
   /** True when the open channel of the husk has a runner that accepted `turnIdEnv`. */

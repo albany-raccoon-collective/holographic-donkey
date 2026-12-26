@@ -1529,3 +1529,226 @@ test("a retry of a start_subthread from /mcp after the parent's archive gets its
   });
   expect(fresh.error.code).toBe("thread-archived");
 });
+
+// The limit on running turns in one husk (#786): `MAX_TURNS_PER_HUSK`, else
+// max(2, huskSize.cpus). The fixture's project has 2 CPUs.
+
+/** A fixture whose runner accepts turnIdEnv, with `lifecycle` settings. */
+const limitFixture = (lifecycle: Partial<LifecycleSettings> = {}) =>
+  fixture(
+    { lifecycle: { ...SHORT, maxConcurrentTurns: 10, ...lifecycle } },
+    true,
+  );
+
+type Tool = Awaited<ReturnType<typeof fixture>>["tool"];
+
+/** Starts one subthread from the running turn `from`. Returns its first turn. */
+async function subTurn(
+  tool: Tool,
+  from: { turnId: string; huskId: string },
+  text = "Sub",
+) {
+  // The call names its turn, as a husk with more than one running turn needs.
+  const started = await tool(
+    from.huskId,
+    from.turnId,
+    "start_subthread",
+    { turnId: crypto.randomUUID(), text },
+    "husk",
+  );
+  return {
+    sub: started.thread.id as string,
+    turnId: started.turn.id as string,
+  };
+}
+
+const waitsForHusk = (turnId: string) =>
+  until(async () => (await turnRow(turnId))?.waiting === "husk", 10_000);
+
+/** Cancels a turn as `user`, and waits until it is cancelled. */
+async function cancel(user: ActiveUser, threadId: string, turnId: string) {
+  const cancelled = await user.client.req(
+    "POST",
+    `/api/threads/${threadId}/turns/${turnId}/cancel`,
+  );
+  expect(cancelled.status).toBeLessThan(300);
+  await until(async () => (await turnRow(turnId))?.status === "cancelled");
+}
+
+const runningInHusk = (huskId: string) =>
+  count(
+    "SELECT count(*) AS n FROM turns WHERE husk_id = $1 AND status = 'running'",
+    [huskId],
+  );
+
+test("a husk of 2 CPUs runs 2 turns: a third turn waits with husk, and the first waiting turn starts when one ends (#786)", async () => {
+  const { alice, s, host, tool } = await limitFixture();
+  const a = await runningTurn(alice, s);
+  const b = await subTurn(tool, a, "B");
+  await running(b.turnId);
+  const c = await subTurn(tool, a, "C");
+  const d = await subTurn(tool, a, "D");
+  await waitsForHusk(c.turnId);
+  await waitsForHusk(d.turnId);
+  await h.app.services.turns.idle();
+  expect((await turnRow(c.turnId))?.status).toBe("queued");
+  expect((await turnRow(d.turnId))?.status).toBe("queued");
+  expect(await runningInHusk(a.huskId)).toBe(2);
+  const view = (
+    await alice.client.req("GET", `/api/threads/${c.sub}/turns`)
+  ).body.turns.find((t: { id: string }) => t.id === c.turnId);
+  expect(view.waiting).toBe("husk");
+
+  // B ends: C, the oldest waiting turn, starts. D still waits.
+  await cancel(alice, b.sub, b.turnId);
+  await running(c.turnId);
+  expect((await turnRow(c.turnId))?.waiting).toBeNull();
+  await h.app.services.turns.idle();
+  expect(await turnRow(d.turnId)).toMatchObject({
+    status: "queued",
+    waiting: "husk",
+  });
+  expect(host.runners.get(a.huskId)?.running.has(d.turnId)).toBe(false);
+  expect(await runningInHusk(a.huskId)).toBe(2);
+
+  // A ends: D starts.
+  await cancel(alice, s, a.turnId);
+  await running(d.turnId);
+  expect(await runningInHusk(a.huskId)).toBe(2);
+});
+
+test("a husk of 4 CPUs runs 4 turns at the same time, and the fifth waits with husk (#786)", async () => {
+  const f = await limitFixture();
+  const { alice, s, p, tool } = f;
+  await h.db.query(
+    `UPDATE projects SET husk_size = '{"cpus":4,"memoryMiB":4096,"diskGiB":20}' WHERE id = $1`,
+    [p],
+  );
+  const a = await runningTurn(alice, s);
+  for (const text of ["B", "C", "D"]) {
+    await running((await subTurn(tool, a, text)).turnId);
+  }
+  const e = await subTurn(tool, a, "E");
+  await waitsForHusk(e.turnId);
+  await h.app.services.turns.idle();
+  expect((await turnRow(e.turnId))?.status).toBe("queued");
+  expect(await runningInHusk(a.huskId)).toBe(4);
+});
+
+test("a husk of 1 CPU still runs 2 turns at the same time (#786)", async () => {
+  const { alice, s, p, tool } = await limitFixture();
+  await h.db.query(
+    `UPDATE projects SET husk_size = '{"cpus":1,"memoryMiB":4096,"diskGiB":20}' WHERE id = $1`,
+    [p],
+  );
+  const a = await runningTurn(alice, s);
+  await running((await subTurn(tool, a, "B")).turnId);
+  const c = await subTurn(tool, a, "C");
+  await waitsForHusk(c.turnId);
+  expect(await runningInHusk(a.huskId)).toBe(2);
+});
+
+test("MAX_TURNS_PER_HUSK overrides the husk size: with 3, a husk of 2 CPUs runs 3 turns (#786)", async () => {
+  const { alice, s, tool } = await limitFixture({ maxTurnsPerHusk: 3 });
+  const a = await runningTurn(alice, s);
+  for (const text of ["B", "C"]) {
+    await running((await subTurn(tool, a, text)).turnId);
+  }
+  const d = await subTurn(tool, a, "D");
+  await waitsForHusk(d.turnId);
+  await h.app.services.turns.idle();
+  expect((await turnRow(d.turnId))?.status).toBe("queued");
+  expect(await runningInHusk(a.huskId)).toBe(3);
+});
+
+test("MAX_TURNS_PER_HUSK=1 runs the turns of a turnIdEnv husk one at a time, as an old runner does (#786)", async () => {
+  const { alice, s, host, tool } = await limitFixture({ maxTurnsPerHusk: 1 });
+  const a = await runningTurn(alice, s);
+  const b = await subTurn(tool, a, "B");
+  await waitsForHusk(b.turnId);
+  // A second turn of the owner waits for its own thread, not for the husk.
+  const ownerNext = await send(alice, s);
+  await h.app.services.turns.idle();
+  expect(await turnRow(ownerNext)).toMatchObject({
+    status: "queued",
+    waiting: null,
+  });
+  expect((await turnRow(b.turnId))?.status).toBe("queued");
+
+  // A ends: B, the oldest queued turn of the husk, starts. The owner's next
+  // turn now waits for the husk.
+  await finish(host, a.huskId, a.turnId);
+  await running(b.turnId);
+  await waitsForHusk(ownerNext);
+  expect(host.runners.get(a.huskId)?.running.has(ownerNext)).toBe(false);
+  expect(await runningInHusk(a.huskId)).toBe(1);
+
+  await finish(host, a.huskId, b.turnId);
+  await running(ownerNext);
+});
+
+test("a cancel of a turn that waits with husk: it never reaches the runner, and the next waiting turn starts when a turn ends (#786)", async () => {
+  const { alice, s, host, tool } = await limitFixture();
+  const a = await runningTurn(alice, s);
+  const b = await subTurn(tool, a, "B");
+  await running(b.turnId);
+  const c = await subTurn(tool, a, "C");
+  const d = await subTurn(tool, a, "D");
+  await waitsForHusk(c.turnId);
+  await waitsForHusk(d.turnId);
+
+  await cancel(alice, c.sub, c.turnId);
+  await h.app.services.turns.idle();
+  // The cancel frees no running slot, so D still waits.
+  expect(await turnRow(d.turnId)).toMatchObject({
+    status: "queued",
+    waiting: "husk",
+  });
+  expect(await runningInHusk(a.huskId)).toBe(2);
+
+  await cancel(alice, b.sub, b.turnId);
+  await running(d.turnId);
+  await h.app.services.turns.idle();
+  expect((await turnRow(c.turnId))?.status).toBe("cancelled");
+  expect(host.runners.get(a.huskId)?.running.has(c.turnId)).toBe(false);
+  expect(await runningInHusk(a.huskId)).toBe(2);
+});
+
+test("the sender's cap and the husk limit together: a turn under the husk limit waits with cap; a turn over it waits with husk and holds no cap slot (#786)", async () => {
+  // alice and bob each have a cap of 2 running turns; the husk runs 2.
+  const { alice, bob, s, p, tool } = await limitFixture({
+    maxConcurrentTurns: 2,
+  });
+  const a = await runningTurn(alice, s);
+  const x = await subTurn(tool, a, "X");
+  await running(x.turnId);
+  await cancel(alice, x.sub, x.turnId);
+  // bob's turn in X runs beside alice's turn A: the husk is full.
+  const b = await send(bob, x.sub);
+  await running(b);
+  const y = await subTurn(tool, a, "Y");
+  await waitsForHusk(y.turnId);
+
+  // Y holds no cap slot of alice: her turn in a thread of another husk runs.
+  const other = await alice.client.req("POST", "/api/threads", {
+    projectId: p,
+    title: "Other husk",
+  });
+  const t = other.body.thread.id as string;
+  const tTurn = await runningTurn(alice, t);
+  expect(tTurn.huskId).not.toBe(a.huskId);
+  expect((await turnRow(y.turnId))?.waiting).toBe("husk");
+
+  // bob's turn ends: the husk has room, but alice runs A and T, her cap, so
+  // Y now waits for the cap.
+  await cancel(bob, x.sub, b);
+  await until(async () => (await turnRow(y.turnId))?.waiting === "cap");
+  await h.app.services.turns.idle();
+  expect((await turnRow(y.turnId))?.status).toBe("queued");
+  expect(await runningInHusk(a.huskId)).toBe(1);
+
+  // T ends: Y starts on alice's free cap slot.
+  await cancel(alice, t, tTurn.turnId);
+  await running(y.turnId);
+  expect((await turnRow(y.turnId))?.husk_id).toBe(a.huskId);
+});

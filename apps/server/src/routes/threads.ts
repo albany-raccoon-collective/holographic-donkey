@@ -640,16 +640,17 @@ async function publishThread(
   threadId: string,
   viewerId: string | null = null,
 ) {
-  const thread = await threadView(
-    s.db,
-    threadId,
-    s.config.lifecycle,
-    null,
-    (huskId) => s.turns.husks.isDeleting(huskId),
-    s.now(),
+  const thread = await s.events.publishThread(threadId, () =>
+    threadView(
+      s.db,
+      threadId,
+      s.config.lifecycle,
+      null,
+      (huskId) => s.turns.husks.isDeleting(huskId),
+      s.now(),
+    ),
   );
   if (!thread) return undefined;
-  s.events.publish(threadId, { type: "thread", thread });
   // The wakes are only in a read of one thread and in the stream (#771).
   const { pendingWakeups: _w, threadSubscriptions: _s, ...view } = thread;
   return {

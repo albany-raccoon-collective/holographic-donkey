@@ -1201,6 +1201,53 @@ describe("the thread stream", () => {
     on();
     off();
   });
+
+  test("a view read before a member removal and published after the removal's view is dropped, so the removed user stays a non-member (#847)", async () => {
+    const { alice, bob, threadId } = await fixture();
+    expect((await setVisibility(alice, threadId, "public-read")).status).toBe(
+      200,
+    );
+    const { events } = h.app.services;
+    const view = async () =>
+      (await alice.client.req("GET", `/api/threads/${threadId}`)).body.thread;
+    // A slow read: bob is still a member when it reads.
+    const stale = await view();
+    expect(stale.members.map((m: { id: string }) => m.id)).toContain(bob.id);
+    let release: () => void = () => {};
+    const slow = events.publishThread(
+      threadId,
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(stale);
+        }),
+    );
+    // bob is removed. The removal publishes its view, before bob's new
+    // stream subscribes, as in the upgrade gap.
+    const removed = await alice.client.req(
+      "DELETE",
+      `/api/threads/${threadId}/members/${bob.id}`,
+    );
+    expect(removed.status).toBe(204);
+    const got: StreamMessage[] = [];
+    const off = events.subscribe(threadId, {
+      userId: bob.id,
+      sessionId: "s-bob",
+      member: false,
+      send: (message) => got.push(message),
+      close: () => {},
+    });
+    // The slow read ends now: its view is older than the removal's, so it is
+    // not published, and bob stays a non-member.
+    release();
+    expect(await slow).toEqual(stale);
+    expect(got.filter((m) => m.type === "thread")).toEqual([]);
+    expect(events.watched()).toEqual([]);
+    // With no read in progress, the next view publishes again.
+    await events.publishThread(threadId, view);
+    const threads = got.flatMap((m) => (m.type === "thread" ? [m] : []));
+    expect(threads.map((m) => m.thread.member)).toEqual([false]);
+    off();
+  });
 });
 
 describe("the upgrade gap (#753)", () => {

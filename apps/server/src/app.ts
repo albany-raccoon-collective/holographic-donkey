@@ -335,17 +335,17 @@ export function createApp(deps: AppDeps): App {
     .startAwayDeadlines()
     .catch((error) => log.error("host away deadlines not started", { error }));
   turns.onThreadChanged = (threadId) => {
-    void threadView(
-      db,
-      threadId,
-      config.lifecycle,
-      null,
-      (huskId) => turns.husks.isDeleting(huskId),
-      now(),
-    )
-      .then((thread) => {
-        if (thread) events.publish(threadId, { type: "thread", thread });
-      })
+    void events
+      .publishThread(threadId, () =>
+        threadView(
+          db,
+          threadId,
+          config.lifecycle,
+          null,
+          (huskId) => turns.husks.isDeleting(huskId),
+          now(),
+        ),
+      )
       .catch((error) =>
         log.error("thread publish failed", { threadId, error }),
       );

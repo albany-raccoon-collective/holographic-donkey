@@ -10,6 +10,9 @@ export type { ServicesView };
 /** One message on the browser's thread WebSocket (see API.md). */
 export type StreamMessage = StreamFrame;
 
+/** The thread view of a `thread` message. */
+type ThreadView = Extract<StreamMessage, { type: "thread" }>["thread"];
+
 /** A browser watching a thread. */
 export interface Subscriber {
   userId: string;
@@ -50,6 +53,44 @@ export interface SocketHooks {
  */
 export class ThreadEvents {
   private readonly subscribers = new Map<string, Set<Subscriber>>();
+  /** The number of thread view reads that started, for their order. */
+  private reads = 0;
+  /**
+   * For each thread with a view read in progress: the number of reads in
+   * progress, and the order number of the newest view that was published.
+   */
+  private readonly views = new Map<
+    string,
+    { reading: number; published: number }
+  >();
+
+  /**
+   * Reads the thread's view and publishes it, unless a view whose read
+   * started later was already published (#847). A read can take long, and
+   * a stale view would give `member` true again to a user whom a member
+   * removal made a non-member. Returns the view that `read` gave.
+   */
+  async publishThread<T extends ThreadView>(
+    threadId: string,
+    read: () => Promise<T | undefined>,
+  ): Promise<T | undefined> {
+    const order = ++this.reads;
+    const state = this.views.get(threadId) ?? { reading: 0, published: 0 };
+    this.views.set(threadId, state);
+    state.reading += 1;
+    try {
+      const thread = await read();
+      if (thread && order > state.published) {
+        state.published = order;
+        this.publish(threadId, { type: "thread", thread });
+      }
+      return thread;
+    } finally {
+      state.reading -= 1;
+      // With no read in progress, no view can be stale.
+      if (state.reading === 0) this.views.delete(threadId);
+    }
+  }
 
   subscribe(threadId: string, subscriber: Subscriber): () => void {
     const set = this.subscribers.get(threadId) ?? new Set<Subscriber>();

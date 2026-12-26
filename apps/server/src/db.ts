@@ -1060,7 +1060,6 @@ const MIGRATIONS: string[] = [
   );
   CREATE UNIQUE INDEX store_keys_project ON store_keys(project_id, key) WHERE thread_id IS NULL;
   CREATE UNIQUE INDEX store_keys_thread ON store_keys(thread_id, key) WHERE thread_id IS NOT NULL;
-  CREATE INDEX store_keys_project_all ON store_keys(project_id);
   CREATE TABLE store_versions (
     key_id bigint NOT NULL REFERENCES store_keys(id) ON DELETE CASCADE,
     version int NOT NULL CHECK (version >= 1),
@@ -1073,6 +1072,11 @@ const MIGRATIONS: string[] = [
     created_at timestamptz NOT NULL,
     PRIMARY KEY (key_id, version)
   );
+  `,
+  // The keys of a project in all its scopes (#854 review): the usage count
+  // of each store write, and the purge with a project delete.
+  `
+  CREATE INDEX store_keys_project_all ON store_keys(project_id);
   `,
 ];
 

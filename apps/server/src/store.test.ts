@@ -1146,6 +1146,16 @@ describe("a delete between the two reads of store_get (#773)", () => {
   });
 });
 
+describe("the store tables (#854 review)", () => {
+  test("store_keys has an index on project_id, for the usage count and the purge", async () => {
+    const rows = await h.db.query<{ indexdef: string }>(
+      "SELECT indexdef FROM pg_indexes WHERE tablename = 'store_keys' AND indexname = 'store_keys_project_all' AND schemaname = current_schema()",
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.indexdef).toContain("(project_id)");
+  });
+});
+
 describe("the audit rows (#773)", () => {
   test("a put and a delete write one row each, with no value; reads write none", async () => {
     const { alice, projectId, a } = await fixture();

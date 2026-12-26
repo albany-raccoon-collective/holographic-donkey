@@ -115,7 +115,7 @@ export class FakeGithub implements GithubApp {
     token: string;
     permissions: Record<string, string>;
   }[] = [];
-  /** When set, the status mint fails with this status, as for an app with no Commit statuses permission. */
+  /** When set, the status mint fails with this status: 403 or 422 as for an app with no Commit statuses permission. */
   refuseStatus?: number;
 
   async setCommitStatus(
@@ -126,8 +126,9 @@ export class FakeGithub implements GithubApp {
   ) {
     if (this.refuseStatus) {
       throw new GithubError(
-        `GitHub POST /app/installations/:id/access_tokens returned ${this.refuseStatus}`,
+        `GitHub refused the status token: ${this.refuseStatus}`,
         this.refuseStatus,
+        "mint",
       );
     }
     const token = `ghs_${crypto.randomUUID().replaceAll("-", "")}`;

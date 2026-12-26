@@ -84,16 +84,20 @@ export interface Grant {
  * The matching rule (#776). A push is by each thread that had a grant from
  * `PUSH_MARGIN_MS` before its start to `PUSH_MARGIN_MS` after its expiry.
  * The caller may not review if a push is by the caller (`own-work`), or if
- * a push by the bot login matches no grant (`unattributed`): the server
- * cannot know which thread made it. A push by another login with no grant is
- * a person's push, and makes no thread a writer.
+ * a push with no grant has a login of `threadLogins` or no actor
+ * (`unattributed`): the server cannot know which thread made it.
+ * `threadLogins` are the logins that threads push as: the app's bot, and
+ * the logins of the project's `thread_github_logins` (#871 review, decision
+ * 1). A push by another login with no grant is a person's push, and makes no
+ * thread a writer.
  */
 export function writerCheck(
   pushes: Push[],
   grants: Grant[],
   callerThreadId: string,
-  botLogin: string,
+  threadLogins: string[],
 ): { ok: true } | { refused: "own-work" | "unattributed"; push: Push } {
+  const logins = new Set(threadLogins.map((login) => login.toLowerCase()));
   let unattributed: Push | undefined;
   for (const push of pushes) {
     const at = push.at.getTime();
@@ -107,7 +111,7 @@ export function writerCheck(
     }
     if (
       matching.length === 0 &&
-      push.login?.toLowerCase() === botLogin.toLowerCase()
+      (push.login === null || logins.has(push.login.toLowerCase()))
     ) {
       unattributed ??= push;
     }
@@ -291,11 +295,12 @@ async function run(
   }
   const threadId = caller.husk.threadId;
   const project = await one<{
+    id: string;
     repo: string;
     installation_id: number | string | null;
   }>(
     s.db,
-    `SELECT p.repo, p.installation_id FROM threads t JOIN projects p ON p.id = t.project_id
+    `SELECT p.id, p.repo, p.installation_id FROM threads t JOIN projects p ON p.id = t.project_id
      WHERE t.id = $1 AND t.deleted_at IS NULL`,
     [threadId],
   );
@@ -383,7 +388,17 @@ async function run(
     grantedAt: new Date(row.granted_at),
     expiresAt: new Date(row.expires_at),
   }));
-  const check = writerCheck(pushes, grants, threadId, github.botLogin);
+  // The logins that threads of the project push as (#764): a push by one of
+  // them with no grant fails closed, also in a `creator` project.
+  const ownLogins = await s.db.query<{ login: string }>(
+    `SELECT DISTINCT l.login FROM thread_github_logins l
+     JOIN threads t ON t.id = l.thread_id WHERE t.project_id = $1`,
+    [project.id],
+  );
+  const check = writerCheck(pushes, grants, threadId, [
+    github.botLogin,
+    ...ownLogins.map((row) => row.login),
+  ]);
   if ("refused" in check) {
     throw check.refused === "own-work"
       ? refuse(
@@ -394,7 +409,7 @@ async function run(
       : refuse(
           "forbidden",
           "unattributed",
-          `The push of ${check.push.at.toISOString()} by ${check.push.login} matches no write token that the server gave, so the server cannot check who pushed it. Ask the orchestrator to set the status.`,
+          `The push of ${check.push.at.toISOString()} by ${check.push.login ?? "an unknown actor"} matches no write token that the server gave, so the server cannot check who pushed it. Ask the orchestrator to set the status.`,
         );
   }
   await checkComment(github, installationId, repo, input.pr, input.commentUrl);
@@ -421,7 +436,10 @@ async function run(
   } catch (error) {
     if (!(error instanceof GithubError)) throw error;
     s.log.warn("review status not set", { repo, sha: input.sha, error });
-    throw error.message.includes("access_tokens")
+    // GitHub refuses the mint of a token with a permission that the app
+    // does not have with 403 or 422.
+    throw error.step === "mint" &&
+      (error.status === 403 || error.status === 422)
       ? refuse(
           "github-unavailable",
           "status-not-allowed",

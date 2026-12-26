@@ -57,7 +57,7 @@ describe("writerCheck", () => {
       t0 + hour + PUSH_MARGIN_MS,
     ]) {
       expect(
-        writerCheck([push(at)], [grant("me", t0, t0 + hour)], "me", BOT),
+        writerCheck([push(at)], [grant("me", t0, t0 + hour)], "me", [BOT]),
       ).toMatchObject({ refused: "own-work" });
     }
   });
@@ -65,14 +65,14 @@ describe("writerCheck", () => {
   test("own-work wins over unattributed, in any order", () => {
     const grants = [grant("me", t0, t0 + hour)];
     const pushes = [push(t0 - 10 * hour), push(t0 + 1000)];
-    expect(writerCheck(pushes, grants, "me", BOT)).toMatchObject({
+    expect(writerCheck(pushes, grants, "me", [BOT])).toMatchObject({
       refused: "own-work",
     });
   });
 
   test("a push in another thread's grant only is accepted", () => {
     expect(
-      writerCheck([push(t0)], [grant("author", t0, t0 + hour)], "me", BOT),
+      writerCheck([push(t0)], [grant("author", t0, t0 + hour)], "me", [BOT]),
     ).toEqual({ ok: true });
   });
 
@@ -82,25 +82,42 @@ describe("writerCheck", () => {
       t0 - PUSH_MARGIN_MS - 1,
       t0 + hour + PUSH_MARGIN_MS + 1,
     ]) {
-      expect(writerCheck([push(at)], grants, "me", BOT)).toEqual({ ok: true });
+      expect(writerCheck([push(at)], grants, "me", [BOT])).toEqual({
+        ok: true,
+      });
     }
   });
 
   test("a bot push with no grant is unattributed, in any letter case", () => {
     for (const login of [BOT, BOT.toUpperCase()]) {
-      expect(writerCheck([push(t0, login)], [], "me", BOT)).toMatchObject({
+      expect(writerCheck([push(t0, login)], [], "me", [BOT])).toMatchObject({
         refused: "unattributed",
       });
     }
   });
 
   test("a person's push with no grant makes no thread a writer", () => {
-    expect(writerCheck([push(t0, "cece")], [], "me", BOT)).toEqual({
+    expect(writerCheck([push(t0, "cece")], [], "me", [BOT])).toEqual({
       ok: true,
     });
-    expect(writerCheck([push(t0, null)], [], "me", BOT)).toEqual({
-      ok: true,
+  });
+
+  test("a push with no grant by a login that threads push as is unattributed, in any letter case", () => {
+    expect(
+      writerCheck([push(t0, "Alice-GH")], [], "me", [BOT, "alice-gh"]),
+    ).toMatchObject({ refused: "unattributed" });
+  });
+
+  test("a push with no actor and no grant is unattributed (#871 review, decision 2)", () => {
+    expect(writerCheck([push(t0, null)], [], "me", [BOT])).toMatchObject({
+      refused: "unattributed",
     });
+    // With a grant of another thread, it is that thread's push.
+    expect(
+      writerCheck([push(t0, null)], [grant("author", t0, t0 + hour)], "me", [
+        BOT,
+      ]),
+    ).toEqual({ ok: true });
   });
 });
 
@@ -223,7 +240,13 @@ async function fixture(identity: "bot" | "creator" = "bot", together = false) {
    * `after` is the cursor of a later page, `timestamp` a raw time.
    */
   const pushes = (
-    list: { at: number; login?: string; type?: string; timestamp?: string }[],
+    list: {
+      at: number;
+      /** null: GitHub gives no actor. */
+      login?: string | null;
+      type?: string;
+      timestamp?: string;
+    }[],
     link?: string,
     after?: string,
   ) =>
@@ -236,7 +259,7 @@ async function fixture(identity: "bot" | "creator" = "bot", together = false) {
           timestamp: p.timestamp ?? new Date(p.at).toISOString(),
           activity_type:
             p.type ?? (i === list.length - 1 ? "branch_creation" : "push"),
-          actor: { login: p.login ?? BOT },
+          actor: p.login === null ? null : { login: p.login ?? BOT },
         })),
         200,
         link,
@@ -588,6 +611,48 @@ describe("submit_review", () => {
     expect((await f.submit(f.author.turnId)).status.state).toBe("success");
   });
 
+  test("a push with no actor and no grant gives unattributed", async () => {
+    const f = await fixture();
+    f.pushes([
+      { at: h.clock.t - 3_600_000, login: null },
+      { at: h.clock.t - 86_400_000, login: "cece" },
+    ]);
+    expect((await f.submit(f.author.turnId)).error.message).toStartWith(
+      "unattributed:",
+    );
+  });
+
+  test("in a creator project, a push with no grant by a login of the project's threads gives unattributed; another login is a person's push", async () => {
+    const f = await fixture("creator");
+    // A served user token records its login for the thread (#764). A read
+    // token gives no write grant.
+    expect(
+      await f.host.agent.requestGithubToken(
+        f.author.huskId,
+        { repo: REPO, permission: "read" },
+        f.author.turnId,
+      ),
+    ).toMatchObject({ ok: true, identity: { kind: "creator" } });
+    expect(
+      await h.db.query(
+        "SELECT login FROM thread_github_logins WHERE thread_id = $1",
+        [f.s],
+      ),
+    ).toEqual([{ login: "alice-gh" }]);
+    f.pushes([
+      { at: h.clock.t - 3_600_000, login: "Alice-GH" },
+      { at: h.clock.t - 86_400_000, login: "cece" },
+    ]);
+    const refused = await f.submit(f.author.turnId);
+    expect(refused.error.message).toStartWith("unattributed:");
+    expect(refused.error.message).toContain("Alice-GH");
+    f.pushes([
+      { at: h.clock.t - 3_600_000, login: "cece" },
+      { at: h.clock.t - 86_400_000, login: "cece" },
+    ]);
+    expect((await f.submit(f.author.turnId)).status.state).toBe("success");
+  });
+
   test("a push history that does not reach the branch creation gives unattributed", async () => {
     const f = await fixture();
     // One page with no creation and no next link.
@@ -686,17 +751,25 @@ describe("submit_review", () => {
     );
   });
 
-  test("an app without Commit statuses gets a clear error", async () => {
+  test("an app without Commit statuses (a mint refused with 403 or 422) gets status-not-allowed; another mint failure gets github-unavailable", async () => {
     const f = await fixture();
     f.pushes([{ at: h.clock.t, login: "cece" }]);
-    h.github.refuseStatus = 422;
-    const result = await f.submit(f.author.turnId);
-    expect(result.error.code).toBe("github-unavailable");
-    expect(result.error.message).toStartWith("status-not-allowed:");
-    expect(result.error.message).toContain("Commit statuses: write");
-    expect((await reviewAudits()).at(-1)?.details.reason).toBe(
+    for (const status of [403, 422]) {
+      h.github.refuseStatus = status;
+      const result = await f.submit(f.author.turnId);
+      expect(result.error.code).toBe("github-unavailable");
+      expect(result.error.message).toStartWith("status-not-allowed:");
+      expect(result.error.message).toContain("Commit statuses: write");
+    }
+    h.github.refuseStatus = 500;
+    const other = await f.submit(f.author.turnId);
+    expect(other.error.code).toBe("github-unavailable");
+    expect(other.error.message).toStartWith("github-unavailable:");
+    expect((await reviewAudits()).map((a) => a.details.reason)).toEqual([
       "status-not-allowed",
-    );
+      "status-not-allowed",
+      "github-unavailable",
+    ]);
   });
 
   test("an MCP token caller, which has no thread, is refused", async () => {

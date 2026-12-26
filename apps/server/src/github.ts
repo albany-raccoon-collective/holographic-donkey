@@ -204,6 +204,8 @@ export class GithubError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    /** `mint`: GitHub refused the token mint, not the call (#776). */
+    readonly step?: "mint",
   ) {
     super(message);
   }
@@ -419,6 +421,10 @@ export class RealGithubApp implements GithubApp {
   ): Promise<{ revoked: boolean }> {
     const { token } = await this.mint(installationId, repo, {
       ...STATUS_PERMISSIONS,
+    }).catch((error) => {
+      throw error instanceof GithubError
+        ? new GithubError(error.message, error.status, "mint")
+        : error;
     });
     let revoked = true;
     try {

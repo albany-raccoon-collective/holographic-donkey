@@ -297,12 +297,21 @@ describe("setCommitStatus (#776)", () => {
     expect(revokes).toEqual(["Bearer status-token-1"]);
   });
 
-  test("an app without Commit statuses gets an error from the mint, and sets nothing", async () => {
+  test("an app without Commit statuses gets a mint error with GitHub's status, and sets nothing", async () => {
     statusesGranted = false;
-    await expect(app.setCommitStatus(1, "o/r", sha, status)).rejects.toThrow(
-      "access_tokens",
-    );
+    await expect(
+      app.setCommitStatus(1, "o/r", sha, status),
+    ).rejects.toMatchObject({ status: 422, step: "mint" });
     expect(statusWrites).toEqual([]);
+  });
+
+  test("a refused status write is not a mint error", async () => {
+    statusAnswer = 403;
+    const error = await app
+      .setCommitStatus(1, "o/r", sha, status)
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 403 });
+    expect((error as { step?: string }).step).toBeUndefined();
   });
 });
 

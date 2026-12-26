@@ -51,7 +51,7 @@ Runs the services in ${REPO_DIR}/${SERVICES_FILE} as systemd user units.
   logs <name> [...]  The log of a service. Other options go to journalctl, such as -f.
   ensure             Start every service, and apply changes to the file.
                      It waits up to 60 s for the services to be ready.
-  restart [name...]  Restart services (default: all).
+  restart [name...]  Restart services (default: all), and wait as ensure does.
   stop [name...]     Stop services (default: all). They stay stopped when the husk starts again.
   watch              Print a JSON report line each time the health changes.
 
@@ -71,6 +71,12 @@ const START_LIMIT_MS = 60_000;
 const NO_CHECK_READY_MS = 5_000;
 const CHECK_TIMEOUT_MS = 2_000;
 const WATCH_INTERVAL_MS = 5_000;
+/**
+ * How long restart and ensure wait for systemd to run their jobs (#684). A
+ * stop can take TimeoutStopSec (10 s) and then the start.
+ */
+const JOB_WAIT_MS = 30_000;
+const JOB_POLL_MS = 100;
 
 const unitName = (name: string) => `hd-svc-${name}.service`;
 /** Matches a unit name of unitName(), and takes the service name. */
@@ -109,6 +115,7 @@ const PROPERTIES = [
   "InvocationID",
   "ActiveEnterTimestamp",
   "StateChangeTimestamp",
+  "Job",
 ];
 
 type UnitProps = Record<string, string>;
@@ -510,12 +517,69 @@ function selectServices(specs: ServiceSpec[], names: string[]): ServiceSpec[] {
     : specs.filter((s) => names.includes(s.name));
 }
 
-interface ApplyOptions {
+export interface ApplyOptions {
   names: string[];
   /** Restart each service, changed or not. */
   restart: boolean;
   /** Leave a service that `stop` stopped (its unit is disabled) stopped. */
   keepStopped: boolean;
+  /**
+   * If set, wait up to this long until systemd ran the jobs: no unit has a
+   * queued job, and after a restart each unit has a new InvocationID (#684).
+   */
+  waitMs?: number;
+}
+
+/**
+ * Waits until no unit has a queued job and, if `before` is given, each unit
+ * has another InvocationID than in `before`. systemctl --no-block returns
+ * before the job runs, so without this wait a report can show the unit
+ * while it stops (`stopped`) or the old process (`ready`).
+ */
+async function waitForJobs(
+  names: string[],
+  before: Map<string, UnitProps> | null,
+  show: typeof showUnits,
+  timeoutMs: number,
+): Promise<string | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const units = show(names);
+    const pending = names.filter((name) => {
+      const props = units.get(name) ?? {};
+      if (props.Job) return true;
+      return (
+        before !== null &&
+        (props.InvocationID ?? "") === (before.get(name)?.InvocationID ?? "")
+      );
+    });
+    if (pending.length === 0) return null;
+    if (Date.now() >= deadline) {
+      return `systemd job wait time-out: systemd did not ${before ? "restart" : "start"} ${pending.join(", ")} within ${timeoutMs / 1000} s (not an error in ${SERVICES_FILE})`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
+  }
+}
+
+/**
+ * The apply options of a command. `ensure --boot` is the host agent's call
+ * at spawn and wake: it does not wait, and it keeps stopped services
+ * stopped. `ensure` and `restart` wait for their jobs (#684).
+ */
+export function applyOptions(
+  command: "ensure" | "restart",
+  names: string[],
+  boot: boolean,
+): ApplyOptions {
+  if (command === "restart") {
+    return { names, restart: true, keepStopped: false, waitMs: JOB_WAIT_MS };
+  }
+  return {
+    names,
+    restart: false,
+    keepStopped: boot,
+    waitMs: boot ? undefined : JOB_WAIT_MS,
+  };
 }
 
 /** Writes the units for the file, removes the units it no longer declares, and starts the services. */
@@ -523,6 +587,7 @@ export async function apply(
   options: ApplyOptions,
   config: ServicesConfig = loadConfig(),
   identity: HuskIdentity = loadIdentity(),
+  show: typeof showUnits = showUnits,
 ): Promise<string | null> {
   if (!config.ok) return config.error;
   const specs = selectServices(config.services, options.names);
@@ -542,6 +607,7 @@ export async function apply(
     }
   }
   const start: string[] = [];
+  const startNames: string[] = [];
   const changed: string[] = [];
   for (const spec of specs) {
     if (spec.needsPublicUrl.length > 0 && !identity.portalUrl) {
@@ -565,6 +631,7 @@ export async function apply(
     reload ||= unitChanged;
     if (stopped) continue;
     start.push(unitName(spec.name));
+    startNames.push(spec.name);
     if (existed && (scriptChanged || unitChanged)) {
       changed.push(unitName(spec.name));
     }
@@ -574,7 +641,9 @@ export async function apply(
   // A unit at its start limit stays failed until reset-failed.
   systemctl(["reset-failed", "--", ...start], false);
   systemctl(["enable", "--quiet", "--", ...start]);
+  let before: Map<string, UnitProps> | null = null;
   if (options.restart) {
+    if (options.waitMs !== undefined) before = show(startNames);
     systemctl(["restart", "--no-block", "--", ...start]);
   } else {
     if (changed.length > 0) {
@@ -582,7 +651,8 @@ export async function apply(
     }
     systemctl(["start", "--no-block", "--", ...start]);
   }
-  return null;
+  if (options.waitMs === undefined) return null;
+  return waitForJobs(startNames, before, show, options.waitMs);
 }
 
 function stop(names: string[]): string | null {
@@ -708,11 +778,11 @@ export async function main(args: string[]): Promise<void> {
     case "status":
       return finish(null);
     case "ensure": {
-      const error = await apply({ names, restart: false, keepStopped: boot });
+      const error = await apply(applyOptions("ensure", names, boot));
       return finish(error, boot || error ? undefined : names);
     }
     case "restart": {
-      const error = await apply({ names, restart: true, keepStopped: false });
+      const error = await apply(applyOptions("restart", names, boot));
       return finish(error, error ? undefined : names);
     }
     case "stop":

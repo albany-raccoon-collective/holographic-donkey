@@ -6,9 +6,10 @@ import { IdSchema, TimestampSchema } from "./projects.ts";
 // than one husk. This module has the inputs and results of the MCP tools
 // `store_put`, `store_get`, `store_list`, and `store_delete` (husk MCP and
 // MCP tokens), the item and version views, the limits, and the bodies of the
-// web API of the project Store page. `apps/server/API.md` will describe each
-// tool and route, in part 2 of #773 (the server). As in `browser-api.ts`, the views are strict and the inputs are
-// `z.object`, so that the server drops a field that it does not know.
+// web API of the project Store page. `apps/server/API.md` describes each
+// tool and route. As in `browser-api.ts`, the views are strict and the
+// inputs are `z.object`, so that the server drops a field that it does not
+// know.
 //
 // The decided rules (cece, 2026-12-25):
 // - Scopes: `thread` and `project`. A `user` scope comes later.
@@ -194,11 +195,16 @@ export const StoreGetToolInputSchema = z
   .refine(scopeFieldsMatch, SCOPE_FIELDS_RULE);
 export type StoreGetToolInput = z.input<typeof StoreGetToolInputSchema>;
 
-/** `store_list`: the keys of one scope that start with `prefix`, in code point order of the key. */
+/**
+ * `store_list`: the keys of one scope that start with `prefix`, in code
+ * point order of the key. `after` gives only the keys after that key: the
+ * `nextAfter` of the page before (#773, part 2).
+ */
 export const StoreListToolInputSchema = z
   .object({
     ...SCOPE_FIELDS,
     prefix: StorePrefixSchema.default(""),
+    after: StoreKeySchema.optional(),
   })
   .refine(scopeFieldsMatch, SCOPE_FIELDS_RULE);
 export type StoreListToolInput = z.input<typeof StoreListToolInputSchema>;
@@ -287,12 +293,16 @@ export const StoreUsageSchema = z.strictObject({
 export type StoreUsage = z.infer<typeof StoreUsageSchema>;
 
 /**
- * The result of `store_list`, and of `GET /api/projects/:id/store`: each key
- * of the scope that starts with the prefix, in code point order. A project
- * has at most `STORE_MAX_KEYS_PER_PROJECT` keys, so a list has no pages.
+ * The result of `store_list`, and of `GET /api/projects/:id/store`: the keys
+ * of the scope that start with the prefix, in code point order. An MCP tool
+ * result is at most 20,000 characters, so `store_list` gives the keys in
+ * pages (#773, part 2): `nextAfter` is the last key of the page when more
+ * keys follow, else null. Call again with `after: nextAfter`. The web route
+ * gives each key, and `nextAfter` is null.
  */
 export const StoreListResultSchema = z.strictObject({
   keys: z.array(StoreKeyInfoSchema).max(STORE_MAX_KEYS_PER_PROJECT),
+  nextAfter: StoreKeySchema.nullable(),
   usage: StoreUsageSchema,
 });
 export type StoreListResult = z.infer<typeof StoreListResultSchema>;

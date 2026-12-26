@@ -61,9 +61,11 @@ import { meRoutes } from "./routes/me.ts";
 import { peerRoutes } from "./routes/peers.ts";
 import { projectRoutes } from "./routes/projects.ts";
 import { secretRoutes } from "./routes/secrets.ts";
+import { storeRoutes } from "./routes/store.ts";
 import { storedEvents, threadRoutes, threadView } from "./routes/threads.ts";
 import { Secrets } from "./secrets.ts";
 import type { Services } from "./services.ts";
+import { ObjectStore } from "./store.ts";
 import { Templates } from "./templates.ts";
 import { parseSize, type TerminalData, Terminals } from "./terminals.ts";
 import { usableThread } from "./thread-access.ts";
@@ -304,6 +306,7 @@ export function createApp(deps: AppDeps): App {
   const services: Services = {
     ...partial,
     wakes,
+    store: new ObjectStore({ db, now }),
     githubEvents,
     githubPoller,
     githubSubscriptions,
@@ -401,6 +404,7 @@ export function createApp(deps: AppDeps): App {
     ...githubRoutes(services),
     ...projectRoutes(services),
     ...secretRoutes(services),
+    ...storeRoutes(services),
     ...threadRoutes(services),
     ...githubSubscriptionRoutes(services),
     ...peerRoutes(services),

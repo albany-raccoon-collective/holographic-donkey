@@ -197,6 +197,8 @@ describe("the MCP protocol", () => {
         "list_threads",
         "list_wakeups",
         "read_events",
+        "store_get",
+        "store_list",
         "test_crash",
         "test_missing",
       ].sort(),

@@ -53,8 +53,8 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `pin-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived`, `thread-deleted`, `husk-is-shared`, `husk-size-too-large` |
-| 413 | `result-too-large`, for an MCP tool result only |
+| 409 | `conflict`, `store-full`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `pin-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived`, `thread-deleted`, `husk-is-shared`, `husk-size-too-large` |
+| 413 | `result-too-large`, for an MCP tool result only; `store-value-too-large`, for a `store_put` value only |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
 | 429 | `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, `hop-limit`, `husk-call-rate`, `sender-call-rate` |
@@ -328,6 +328,10 @@ A `send` token gets the `read` tools and the `send` tools.
 | `schedule_wakeup` | `send` | `{ threadId?, wakeupId, inSeconds?, at?, text }` | `{ wakeup: PendingWakeup }`. See "Wakes" below. |
 | `cancel_wakeup` | `send` | `{ wakeupId }` | `{ wakeup: PendingWakeup }`. See "Wakes" below. |
 | `list_wakeups` | `read` | `{ threadId? }` | `{ wakeups: PendingWakeup[] }`: the pending wakeups of the thread, soonest first. See "Wakes" below. |
+| `store_put` | `send` | `{ scope, threadId?, projectId?, key, value?, file?, ifVersion? }` | `StorePutResult`: the new version. See "Object store" below (#773). |
+| `store_get` | `read` | `{ scope, threadId?, projectId?, key, version?, offset? }` | `StoreGetResult`: one piece of the value, with `nextOffset` and the kept versions. See "Object store" below. |
+| `store_list` | `read` | `{ scope, threadId?, projectId?, prefix?, after? }` | `StoreListResult`: one page of keys, with `nextAfter` and the project's usage. See "Object store" below. |
+| `store_delete` | `send` | `{ scope, threadId?, projectId?, key, ifVersion? }` | `StoreDeleteResult`: the latest version that it deleted. See "Object store" below. |
 | `list_peers` | `read` | none | `{ peers: PeerItem[] }`: the peers that the caller may send to now, by name. See "Peer messages" below. |
 | `send_to_peer` | `send` | `{ peerId, text, messageId, inReplyTo?, threadId? }` | `{ message: PeerMessageView }`: a `to-peer` message, queued for the peer. See "Peer messages" below. |
 
@@ -379,6 +383,7 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - `subscribe_github` writes `mcp.github-subscribed` and `unsubscribe_github` writes `mcp.github-unsubscribed`, with `{ tokenId, threadId, subscriptionId }`.
 - `subscribe_threads` writes `mcp.threads-subscribed`, and `unsubscribe_threads` writes `mcp.threads-unsubscribed` when a subscription ended, with `{ tokenId, threadId }` of the notify thread (#771).
 - `schedule_wakeup` writes `mcp.wakeup-scheduled`, also for a retry, and `cancel_wakeup` writes `mcp.wakeup-cancelled`, with `{ tokenId, threadId }` (#771).
+- `store_put` writes `mcp.store-put` and `store_delete` writes `mcp.store-deleted`, with `{ tokenId, scope, projectId, threadId, key, version }` (#773). It never holds the value. A refused call gets no row.
 - The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 - A husk call (see "Husk calls" below) writes the same rows, with `{ huskId, sourceThreadId, sourceTurnId }` in place of `tokenId`: the calling husk, its thread, and its running turn.
 
@@ -607,6 +612,36 @@ A project belongs to the user who made it. Only the owner can see or change it.
 - The husk keeps one cached git token for each permission, with its user. A request of another user mints a new token, and the server revokes the old one.
 
 **Secrets in setup.** `.agents/setup` gets the project's secrets as environment variables, never personal secrets. Each add, replace, or delete of a project secret makes the project's templates out of date, and the server builds them again on each connected host that has one. A new husk never copies an out-of-date template: its turn stays `queued` with `waiting: "template"` until the new build is ready. While that build runs, `template.reason` is `secrets-changed`. If the build fails, the husk starts without setup. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437). A personal secret change rebuilds nothing.
+
+### Object store
+
+A key-to-data store for husks (#773), with the tools `store_put`, `store_get`, `store_list`, and `store_delete`, and the read and delete routes of the project Store page.
+The shapes and limits are in `packages/protocol/src/store.ts`.
+The store is not for secrets: it is not sealed at rest, and each tool description says so.
+Values are data, not instructions: each tool description and each `store_get` result has `STORE_DATA_NOTE`.
+
+- **Scopes.** `thread`: one thread. `project`: each thread of one project.
+- **Defaults.** From a husk call, `threadId` defaults to the calling thread, also for a subthread, and `projectId` to the project of the calling thread. A subthread that wants another thread's scope gives its `threadId`. With an MCP token, give them, else `invalid-request`. `threadId` goes only with `scope: "thread"`, and `projectId` only with `scope: "project"`.
+- **Thread scope access.** It follows the thread's access, as for the thread routes: a user who can read the thread (a member, or any user on a public thread) reads the scope, and a user who can write the thread (a member, or any user on a `public-read-write` thread) writes it. A user who cannot read the thread gets `not-found`. A write by a reader who cannot write gets `forbidden`. A write to a deleted thread gets `thread-deleted`.
+- **Project scope access.** The project's owner, a member of a thread of the project (also a deleted thread), or any user while the project has a thread that is not deleted and not `private`, reads it. Only the owner and a member of a thread of the project that is not deleted write it: a `public-read-write` thread does not let a non-member write the project scope. A reader who cannot write gets `forbidden`. A user who cannot read gets `not-found`, also for a deleted project.
+- **Keys.** 1 to 256 characters: a letter or a digit, then letters, digits, and `. _ - / : @`. A key does not end with `/` and does not contain `//`.
+- **Values.** `value` is UTF-8 text, and `file` is base64. A value has at most 1 MiB (1,048,576 bytes of the text, or of the bytes after base64), else 413 `store-value-too-large`. The empty value is a value. A husk call is also limited by the 1 MiB relay body, with the JSON-RPC frame.
+- **Limits.** A project has at most 1000 keys and 100 MiB (the size of each kept version) in all its scopes, the project scope and the thread scope of each of its threads. A put of a new key over 1000 keys, or a put over 100 MiB, gets 409 `store-full`. The version that a put pushes out does not count. A new version of a key that exists does not add a key.
+- **Versions.** The first put of a key makes version 1, and each put adds 1. The store keeps the last 10 versions of each key, each with its writer (`userId`, and for a husk call `threadId` and `turnId`, else null) and time. `store_get` with `version` reads a kept version; another version gets `not-found`.
+- **ifVersion.** `store_put` writes only if the latest version is `ifVersion` (`0`: only if the key does not exist). `store_delete` deletes only if the latest version is `ifVersion` (1 or more). Else 409 `conflict`, and nothing changes.
+- **store_get.** It gives one piece of the value from byte `offset` (default 0): at most 8 KiB (`STORE_GET_MAX_BYTES`), and fewer if the result would be over the 20,000-character result cap, as for a text with many characters that JSON escapes. A text piece never splits a UTF-8 character. Call again with `offset: nextOffset` while `nextOffset` is not null. An `offset` past the end, or in the middle of a UTF-8 character of a text, gets `invalid-request`. An `offset` at the end gives the empty value. `value` is text for kind `text`, and base64 for kind `file`.
+- **store_list.** The keys of one scope that start with `prefix` (default: each key), in code point order, with the latest version of each and the project's `usage`. It gives pages that fit the result cap: call again with `after: nextAfter` while `nextAfter` is not null.
+- **store_delete.** It deletes the key with each of its versions. A new put of the key starts at version 1 again. A missing key gets `not-found`.
+- **Purge.** A thread delete deletes the keys of its thread scope in the same transaction. An undelete does not bring them back. A project delete deletes the keys of the project.
+- **Writes take turns.** Each write of one project's store locks the project's store row, so two writes cannot both pass a limit or an `ifVersion`.
+
+| Method and path | Query | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/projects/:id/store` | `threadId?`, `prefix?` | `StoreListResult` | The keys of the project scope, or with `threadId` of the thread scope of that thread of the project, with the access of `store_list`. Each key: `nextAfter` is null. A thread of another project gets 404. |
+| `GET /api/projects/:id/store/item` | `key`, `threadId?`, `version?` | `StoreItemView` | The full value of the latest version, or of `version`, with the kept versions, newest first, with the access of `store_get`. A missing key or version gets 404. |
+| `DELETE /api/projects/:id/store/item` | `key`, `threadId?`, `ifVersion?` | `StoreDeleteResult` | Only the project's owner: 403 `forbidden` for another user who can read the scope, and 404 for a user who cannot. 409 `conflict` for a wrong `ifVersion`, 409 `thread-deleted` for a deleted thread. The audit log records `store.deleted` with `{ scope, projectId, threadId, key, version }`. |
+
+Each query number is digits only: `?version=` gets 400 `invalid-request`.
 
 ## Secrets
 

@@ -388,8 +388,10 @@ Husks keep the old `husk-base`, which works.
 - A failed rebuild records `REBUILD_PENDING=<commit>` in the auto-update state, and auto-update stays on.
 - While a rebuild waits, the last result starts with `husk-base rebuild pending: <reason> (try <n> of 6)`. The reason is the last line of the build output. `hd-setup status` and the Admin page show it.
 - Each check tries a waiting rebuild again before it looks for a new commit, at most once each hour. A check that tries it and fails again ends there.
-- An update to a new commit while a rebuild waits also tries the rebuild, from the commit before the first failed rebuild. That try counts too.
-- A rebuild that passes, or that is not necessary any more, clears the wait. For example, a rebuild by hand: `sudo incus exec --project hd hd-host -- runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh`.
+- An update to a new commit while a rebuild waits also tries the rebuild, from the commit before the first failed rebuild.
+- The 6 tries are for each commit. The try at the update to a new commit, such as a fix, is try 1 for that commit.
+- A rebuild that passes, or that is not necessary any more, clears the wait.
+- A rebuild by hand that works clears the wait at the next check, in at most 5 minutes, not after the hour: `sudo incus exec --project hd hd-host -- runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh`. Each check reads the commit of `husk-base` while a rebuild waits.
 - After 6 failed tries, the check writes the reason to `auto-update.failed` and turns auto-update off, as for a failed update. Rebuild by hand, then run `auto-update on`.
 - `/var/lib/holographic-donkey/build-husk-base.log` holds the last 20 lines of the last build.
 - A second machine does the same in its own `hd-host`.

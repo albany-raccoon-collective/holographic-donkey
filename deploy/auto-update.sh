@@ -586,9 +586,11 @@ rebuild_template() {
     return 0
   fi
   step "Rebuild husk-base: ${auto_rebuild_paths[*]} changed since ${from:0:12}"
+  # With pipefail, the status of the pipeline is that of the build, and the
+  # `||` keeps errexit off, so the log is written also for `hd-setup update`.
+  code=0
   in_host runuser -u hdhost -- /opt/holographic-donkey/deploy/build-husk-base.sh 2>&1 |
-    tee "$state_dir/$auto_build_log.new"
-  code=${PIPESTATUS[0]}
+    tee "$state_dir/$auto_build_log.new" || code=$?
   tail -n 20 "$state_dir/$auto_build_log.new" >"$state_dir/$auto_build_log" 2>/dev/null || true
   rm -f "$state_dir/$auto_build_log.new"
   ((code == 0)) && return 0
@@ -629,7 +631,10 @@ rebuild_or_wait() {
     rebuild_clear
     return 0
   fi
-  tries=$(aget_number REBUILD_TRIES)
+  # The tries are for each commit: a rebuild for a new commit, such as a
+  # fix, starts again at try 1.
+  tries=''
+  if [[ $(aget REBUILD_PENDING) == "$to" ]]; then tries=$(aget_number REBUILD_TRIES); fi
   tries=$((${tries:-0} + 1))
   if ((tries >= auto_rebuild_tries)); then
     aset REBUILD_FROM "$from"
@@ -646,12 +651,27 @@ rebuild_or_wait() {
   return 1
 }
 
+# True when husk-base was built from the commit of the rebuild that waits,
+# for example by a rebuild by hand.
+rebuild_done() {
+  local built pending
+  pending=$(aget REBUILD_PENDING)
+  is_sha "$pending" && built=$(built_template_commit) && [[ $built == "$pending" ]]
+}
+
 # Tries a rebuild that waits again, at most once each $auto_rebuild_interval
-# seconds, for the deployed commit $1. Returns 1 if this run tried it and
-# the try failed, so the run ends there.
+# seconds, for the deployed commit $1. Each check first looks at the commit
+# of husk-base, so a rebuild by hand that worked clears the wait at the next
+# check. Returns 1 if this run tried it and the try failed, so the run ends
+# there.
 auto_retry_rebuild() {
   local deployed=$1 at
   [[ -n $(aget REBUILD_PENDING) ]] || return 0
+  if rebuild_done; then
+    say "husk-base was built from $(aget REBUILD_PENDING), for example by hand. The rebuild does not wait any more."
+    rebuild_clear
+    return 0
+  fi
   at=$(aget_number REBUILD_AT)
   if [[ -n $at ]] && (($(date +%s) - at < auto_rebuild_interval)); then
     say "A husk-base rebuild waits. The next try is after $(date -u -d "@$((at + auto_rebuild_interval))" '+%F %T UTC')."
@@ -1276,7 +1296,9 @@ auto_status() {
   if [[ -n $updating ]]; then say "an update runs now, or stopped in the middle: $updating"; fi
   local note at
   note=$(rebuild_note)
-  if [[ -n $note ]]; then
+  if [[ -n $note ]] && rebuild_done; then
+    say "husk-base was built from $(aget REBUILD_PENDING), for example by hand. The next check, in at most 5 minutes, clears the pending rebuild."
+  elif [[ -n $note ]]; then
     at=$(aget_number REBUILD_AT)
     say "$note, for the commit $(aget REBUILD_PENDING)${at:+. The next try is after $(date -u -d "@$((at + auto_rebuild_interval))" '+%F %T UTC')}. The last lines of the build are in $state_dir/$auto_build_log."
   fi

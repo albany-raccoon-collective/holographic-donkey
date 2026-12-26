@@ -186,6 +186,8 @@ update_containers() {
 services_healthy() { [[ -z \${FAIL_HEALTH:-} ]]; }
 rollback_containers() { call "rollback $1 $2"; }
 rebuild_template() { call "rebuild $1 $2"; }
+# BUILT_COMMIT is the commit that husk-base was built from.
+built_template_commit() { printf '%s\\n' "\${BUILT_COMMIT:-}"; }
 auto_update_off() { call "off $*"; }
 # Records each status that the command pushes into hd-control, one JSON line.
 push_status() { jq -c . "$1" >>"$state_dir/pushed"; }
@@ -1648,6 +1650,19 @@ if rebuild_template ${OLD} ${NEW}; then echo passed; else echo "reason: $rebuild
   );
 });
 
+test("a failed build under set -e, as in hd-setup update, still writes the build log and fails", () => {
+  const r = sh(
+    `${realRebuild}
+rebuild_template ${OLD} ${NEW}
+echo after`,
+    { CHANGED_FROM: OLD, BUILD_FAIL: "1", BUILD_OUT: "No disk" },
+  );
+  expect(r.code).toBe(1);
+  expect(r.out).not.toContain("after");
+  expect(read("build-husk-base.log")).toBe("No disk\n");
+  expect(existsSync(join(dir, "build-husk-base.log.new"))).toBe(false);
+});
+
 // A rebuild_template stub that fails while the file rebuild-fails exists, with
 // the reason "no disk".
 const failingRebuild = `rebuild_template() {
@@ -1738,7 +1753,36 @@ test("an update while a rebuild waits tries it from the first commit before the 
   expect(read("calls")).toBe(`update ${NEWER}\nrebuild ${OLD} ${NEWER}\n`);
   expect(value("REBUILD_PENDING")).toBe(NEWER);
   expect(value("REBUILD_FROM")).toBe(OLD);
-  expect(value("REBUILD_TRIES")).toBe("2");
+  // The tries are for each commit: the try at the update to NEWER is try 1.
+  expect(value("REBUILD_TRIES")).toBe("1");
+  expect(value("LAST_RESULT")).toStartWith(pending(1));
+});
+
+test("a rebuild by hand that works clears the wait at the next check, before the hour", () => {
+  writeFileSync(join(dir, "rebuild-fails"), "");
+  sh(`${failingRebuild}\nauto_run`);
+  expect(value("REBUILD_PENDING")).toBe(NEW);
+  // hd-setup status already says that husk-base has the commit.
+  const shown = sh("exists() { false; }\nauto_status", {
+    BUILT_COMMIT: NEW,
+  }).out;
+  expect(shown).toContain(
+    `husk-base was built from ${NEW}, for example by hand.`,
+  );
+  expect(shown).not.toContain("The next try is after");
+  // Within the hour, the next check clears it without a try.
+  rmSync(join(dir, "calls"));
+  sh(`${failingRebuild}\nauto_run`, { DEPLOYED: NEW, BUILT_COMMIT: NEW });
+  expect(read("calls")).toBe("");
+  expect(value("REBUILD_PENDING")).toBeUndefined();
+  expect(value("REBUILD_FROM")).toBeUndefined();
+  expect(value("LAST_RESULT")).toBe(
+    `no update: up to date at ${NEW.slice(0, 12)}`,
+  );
+  // A husk-base from another commit does not clear it.
+  sh(`${failingRebuild}\nauto_run`);
+  sh(`${failingRebuild}\nauto_run`, { DEPLOYED: NEW, BUILT_COMMIT: OLD });
+  expect(value("REBUILD_PENDING")).toBe(NEW);
 });
 
 test("after 6 failed tries of a rebuild, the run turns auto-update off and writes the failure", () => {

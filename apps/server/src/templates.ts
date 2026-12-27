@@ -98,6 +98,19 @@ export async function templateView(
   };
 }
 
+/**
+ * Whether a failed nested build is the host's current build, so that its
+ * error fails the turn (#875): it is the newest row, also counting gone
+ * rows, and it was built at the project's head commit. A row with no commit,
+ * or a project with no known head, counts as current.
+ */
+function currentFailure(failed: Row, latest: Row | undefined): boolean {
+  if (!latest || latest.id !== failed.id) return false;
+  const head = latest.head_commit as string | null;
+  const built = failed.base_commit as string | null;
+  return head === null || built === null || head === built;
+}
+
 export class Templates {
   /** Starts a thread's waiting turns again, such as after a build ends. */
   kick?: (threadId: string) => void;
@@ -123,19 +136,29 @@ export class Templates {
     hostId: string,
   ): Promise<TemplateChoice | "wait" | { failed: string }> {
     await this.expireBuilds();
-    // One statement, so both rows come from one snapshot. With two, a build
+    // One statement, so all rows come from one snapshot. With two, a build
     // that ends between them looks like an out-of-date template (#276).
+    // `latest` also counts gone rows: a failed build older than a gone
+    // template is not the host's current build (#875).
     const rows = await this.deps.db.query(
-      `(SELECT 'ready' AS pick, tp.id, tp.name, tp.state, tp.reason, p.nested_incus
+      `(SELECT 'ready' AS pick, tp.id, tp.name, tp.state, tp.reason, p.nested_incus, tp.base_commit,
+          NULL::text AS head_commit
         FROM templates tp JOIN projects p ON p.id = tp.project_id
         WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state = 'ready'
           AND tp.secrets_version >= p.secrets_version
           AND tp.nested_incus = p.nested_incus
         ORDER BY tp.created_at DESC LIMIT 1)
        UNION ALL
-       (SELECT 'newest', tp.id, tp.name, tp.state, tp.reason, p.nested_incus
+       (SELECT 'newest', tp.id, tp.name, tp.state, tp.reason, p.nested_incus, tp.base_commit,
+          NULL::text AS head_commit
         FROM templates tp JOIN projects p ON p.id = tp.project_id
         WHERE tp.project_id = $1 AND tp.host_id = $2 AND tp.state <> 'gone'
+        ORDER BY tp.created_at DESC LIMIT 1)
+       UNION ALL
+       (SELECT 'latest', tp.id, tp.name, tp.state, tp.reason, p.nested_incus, tp.base_commit,
+          CASE WHEN p.head_branch = p.base_branch THEN p.head_commit END
+        FROM templates tp JOIN projects p ON p.id = tp.project_id
+        WHERE tp.project_id = $1 AND tp.host_id = $2
         ORDER BY tp.created_at DESC LIMIT 1)`,
       [projectId, hostId],
     );
@@ -144,7 +167,12 @@ export class Templates {
       return { template: ready.name as string, templateId: ready.id as string };
     }
     const newest = rows.find((row) => row.pick === "newest");
-    if (newest?.state === "failed" && newest.nested_incus) {
+    const latest = rows.find((row) => row.pick === "latest");
+    if (
+      newest?.state === "failed" &&
+      newest.nested_incus &&
+      currentFailure(newest, latest)
+    ) {
       return {
         failed: nestedBuildFailedReason(
           (newest.reason as string | null) ?? "no reason given",
@@ -152,7 +180,7 @@ export class Templates {
         ),
       };
     }
-    if (newest?.state === "failed") {
+    if (newest?.state === "failed" && !newest.nested_incus) {
       return { template: this.deps.huskTemplate, templateId: null };
     }
     // A husk placed on a container host before nested Incus turned on can
@@ -167,14 +195,16 @@ export class Templates {
     if (project?.nested_incus && !this.deps.hub.isVmHost(hostId)) {
       return { failed: NESTED_INCUS_NO_VM_HOST_REASON };
     }
-    // No build, or only an out-of-date template: build one.
+    // No build, only an out-of-date template, or a nested build that failed
+    // before the newest template or at an older commit: build one.
     if (newest?.state !== "building") this.start(projectId, hostId);
     return "wait";
   }
 
   /**
    * A spawn found that the host no longer has this template: mark it gone
-   * and build a new one.
+   * and build a new one. This waits until the build has its row, so that a
+   * turn that comes after it sees the build (#875).
    */
   async missing(templateId: string): Promise<void> {
     const row = await one(
@@ -182,7 +212,25 @@ export class Templates {
       "UPDATE templates SET state = 'gone' WHERE id = $1 RETURNING project_id, host_id",
       [templateId],
     );
-    if (row) this.start(row.project_id as string, row.host_id as string);
+    if (!row) return;
+    const projectId = row.project_id as string;
+    const hostId = row.host_id as string;
+    let added = false;
+    try {
+      added = await this.build(projectId, hostId);
+    } catch (error) {
+      this.deps.log.error("template build failed to start", {
+        projectId,
+        hostId,
+        error,
+      });
+    }
+    if (!added) {
+      this.deps.log.warn("no template build after a missing template", {
+        projectId,
+        hostId,
+      });
+    }
   }
 
   /** A new project: build its template on each connected host. */
@@ -458,30 +506,33 @@ export class Templates {
    * Builds the project's template on a host at `commit`, or at the base
    * branch's head. Does nothing while a build of the project runs on the
    * host: when that build ends, it builds the head again if it moved. If the
-   * control plane cannot read the head, it records a failed build.
+   * control plane cannot read the head, it records a failed build. True
+   * when the host has a row for the build: a new building or failed row, or
+   * a build that runs. False when the project is deleted or the host cannot
+   * build it.
    */
   async build(
     projectId: string,
     hostId: string,
     commit?: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const project = await one(
       this.deps.db,
       "SELECT * FROM projects WHERE id = $1 AND deleted_at IS NULL",
       [projectId],
     );
-    if (!project) return;
+    if (!project) return false;
     // A project with nested Incus builds only on VM hosts (#822, #56 D4),
     // by the rule of the scheduler (#809). With no VM host online, it builds
     // nowhere now: the spawn path builds when a placed husk finds no
     // template on its host.
-    if (project.nested_incus && !this.deps.hub.isVmHost(hostId)) return;
+    if (project.nested_incus && !this.deps.hub.isVmHost(hostId)) return false;
     const busy = await one(
       this.deps.db,
       "SELECT 1 FROM templates WHERE project_id = $1 AND host_id = $2 AND state = 'building'",
       [projectId, hostId],
     );
-    if (busy) return;
+    if (busy) return true;
     let reason: string | undefined;
     if (!commit) {
       try {
@@ -499,7 +550,7 @@ export class Templates {
       );
       this.deps.log.warn("template build failed", { projectId, hostId });
       await this.kickProject(projectId);
-      return;
+      return true;
     }
     // The build replaces a template that a secret change made out of date.
     const outdated = await one(
@@ -527,13 +578,15 @@ export class Templates {
         project.nested_incus,
       ],
     );
-    if (!row) return;
+    // No row: a concurrent build added its building row first.
+    if (!row) return true;
     this.deps.log.info("template build started", {
       projectId,
       hostId,
       commit,
     });
     this.watch({ ...project, ...row });
+    return true;
   }
 
   /** Waits for a build job's result. `row` is a template row with its project's fields. */

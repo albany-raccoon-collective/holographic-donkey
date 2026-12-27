@@ -14,8 +14,9 @@
 #     see decide_approval.
 #  3. Takes that commit only if it is on the branch, newer than the deployed
 #     commit, its check run `check` has the conclusion success, and its check
-#     run `test-incus` has the conclusion success or the commit has no run of
-#     that workflow. Only check runs from GitHub Actions count.
+#     runs `test-incus` and `test-incus-container` have the conclusion
+#     success or the commit has no run of that workflow. Only check runs from
+#     GitHub Actions count.
 #  4. Waits until no turn is running, for 1 hour at most. The wait start is in
 #     a file, so a reboot does not reset it. It does not wait if the target
 #     keeps the host protocol version of the deployed commit and needrestart
@@ -300,16 +301,17 @@ check_state() {
 }
 
 # The check runs that a commit needs, from the runs $1 (JSON) of the workflow
-# incus.yml for the commit. check runs for each commit. test-incus runs only
-# when the commit changes the paths in .github/workflows/incus.yml, so the
-# commit needs it only when the workflow has a run. Fails if the runs are not
+# incus.yml for the commit. check runs for each commit. incus.yml runs only
+# when the commit changes its paths, so the commit needs its check runs only
+# when the workflow has a run: test-incus for VM husks, and
+# test-incus-container for container husks (#56). Fails if the runs are not
 # a list.
 required_checks() {
   local count
   count=$(jq -e '.workflow_runs | if type == "array" then length else error("not a list") end' <<<"$1" 2>/dev/null) ||
     return 1
   printf 'check\n'
-  if ((count > 0)); then printf 'test-incus\n'; fi
+  if ((count > 0)); then printf 'test-incus\ntest-incus-container\n'; fi
 }
 
 # Decides which commit to update to. Sets auto_target to the head commit, or
@@ -344,7 +346,7 @@ decide_commit() {
   for name in $names; do
     state=$(check_state "$checks" "$name") || state=unknown
     # The workflow has a run, but its job has not started yet.
-    [[ $state == missing && $name == test-incus ]] && state=pending
+    [[ $state == missing && $name == test-incus* ]] && state=pending
     if [[ $state != success ]]; then
       auto_reason="${head:0:12}: the check $name is $state"
       return 0

@@ -1,0 +1,13 @@
+**A container shares the kernel of the host machine. A VM has its own kernel.**
+
+Public repos bring untrusted code into each husk: dependency install scripts, build scripts, and prompt injection through issues and files that makes the agent run commands. In a container, that code calls the host's kernel directly. Seccomp, AppArmor, and the user namespace block many calls, but they do not block a bug in the kernel itself. If the code uses one kernel bug to get out of its container, it is root on the host machine. Then it can:
+
+- read and change every other husk on that host: their repos, their `~/.env` files with personal and project secrets, their Claude Code sessions, and their turn tokens while turns run;
+- read the backups and the project templates on the host, which can hold project secrets that `.agents/setup` wrote;
+- use the host agent's Incus certificate and host token, and ask the control plane for GitHub tokens for the husks on that host;
+- if the control plane runs on the same machine (as on `chocolate`): read the database and the credential key, so every user's Anthropic credential, GitHub token, and secret;
+- reach every device on the LAN from the host.
+
+In a VM, the same kernel bug stays inside that husk. To get out, the code needs a second bug in QEMU or KVM.
+
+So a container host is safe only if everyone who can start a thread on it trusts every repo that runs on it, and the host's kernel gets security updates quickly.

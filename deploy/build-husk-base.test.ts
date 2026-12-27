@@ -189,6 +189,35 @@ test("a run of the script runs main", () => {
   }
 });
 
+test("base_kind gives the husk kind from HD_INSTANCE_KIND, vm by default, and refuses another value (#56)", () => {
+  const kind = (value: string | undefined) => {
+    const r = Bun.spawnSync(
+      ["bash", "-c", `. "$1"; base_kind`, "bash", script],
+      {
+        env: {
+          PATH: process.env.PATH ?? "",
+          ...(value === undefined ? {} : { HD_INSTANCE_KIND: value }),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    return {
+      code: r.exitCode,
+      out: r.stdout.toString(),
+      err: r.stderr.toString(),
+    };
+  };
+  expect(kind(undefined)).toMatchObject({ code: 0, out: "vm\n" });
+  expect(kind("")).toMatchObject({ code: 0, out: "vm\n" });
+  expect(kind("vm")).toMatchObject({ code: 0, out: "vm\n" });
+  expect(kind("container")).toMatchObject({ code: 0, out: "container\n" });
+  const bad = kind("lxc");
+  expect(bad.code).toBe(1);
+  expect(bad.out).toBe("");
+  expect(bad.err).toContain("must be vm or container, not 'lxc'");
+});
+
 // The state of the project, as GET /1.0/projects/{name}/state gives it.
 const GIB = 1024 ** 3;
 const projectState = (limit: number, usage: number) =>

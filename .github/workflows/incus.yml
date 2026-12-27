@@ -56,6 +56,22 @@ concurrency:
 
 jobs:
   test-incus:
+    # One job for each husk kind (#56): VM husks, and the unprivileged system
+    # containers of a container host. Each job builds its own base of that
+    # kind. One failed kind does not cancel the other.
+    # The auto-update gate (required_checks in deploy/auto-update.sh) needs
+    # both check runs by these names. The VM job keeps the name test-incus,
+    # so a host with an older deploy/ copy, which needs only test-incus, can
+    # still update to a commit with this matrix.
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: vm
+            check: test-incus
+          - kind: container
+            check: test-incus-container
     # The repo is public. Run only for pushes and for pull requests from a
     # branch in this repo. Do not remove or weaken this.
     # This `if:` is not the guard against fork code. A pull_request run uses
@@ -77,6 +93,9 @@ jobs:
       contents: write
     env:
       HD_INCUS_TEMPLATE: husk-base
+      # test:incus runs every test with husks of this kind, and the base must
+      # be of the same kind.
+      HD_INCUS_KIND: ${{ matrix.kind }}
       # The test does not call the model, so the proxy URL is unreachable.
       HD_MODEL_PROXY_URL: http://127.0.0.1:9
     steps:
@@ -101,11 +120,12 @@ jobs:
       # 1.4.4. Print the version, so a gap is easy to see.
       - run: bun --version
       - run: bun install --frozen-lockfile
-      - run: husk/build-base.sh "$HD_INCUS_TEMPLATE"
+      - run: husk/build-base.sh --kind "$HD_INCUS_KIND" "$HD_INCUS_TEMPLATE"
       # Build once, then copy (#433). Chocolate's pool is btrfs, so a copy of
       # a stopped VM is a snapshot: 0.14 s in one project in an orb. A build
-      # is about 50 s, and a published image of 2 GiB took 26 s.
-      - name: Copy the base VM to the second Incus project
+      # is about 50 s, and a published image of 2 GiB took 26 s. A container
+      # base is copied the same way.
+      - name: Copy the base to the second Incus project
         run: |
           incus copy "$HD_INCUS_TEMPLATE" "$HD_INCUS_TEMPLATE" \
             --project "$HD_INCUS_PROJECT" --target-project "$HD_INCUS_PROJECT_B"
@@ -116,7 +136,7 @@ jobs:
           HD_TEST_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # This step goes on after an error in one project, so it cleans both.
       # It fails if a VM is left in either project.
-      - name: Delete every VM in this runner's Incus projects
+      - name: Delete every instance in this runner's Incus projects
         if: always()
         run: |
           set -uo pipefail

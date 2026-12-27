@@ -87,7 +87,7 @@ export interface AppDeps {
   anthropic?: { upstream?: string; fetch?: typeof fetch };
   now?: () => Date;
   heartbeatIntervalMs?: number;
-  /** How long a turn waits for a host's job result. */
+  /** How long a turn waits for a host's job result. Default: `defaultJobTimeoutMs`. */
   jobTimeoutMs?: number;
   /** How long a turn waits for `turn.started` after each `turn.start`. */
   turnStartTimeoutMs?: number;

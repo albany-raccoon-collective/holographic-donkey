@@ -22,6 +22,20 @@ import type { Need } from "./scheduler.ts";
 // as the husk's turn pump.
 
 export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * How long to wait for a spawn or a wake job result (#883). It must be
+ * longer than the host agent's budgets for the job: the boot wait
+ * (`BOOT_TIMEOUT_MS`, 600 s), the DNS wait (`DNS_TIMEOUT_MS`, 120 s), the
+ * restore of the backup, and `hd-services ensure`. 15 minutes covers them
+ * with a margin, so the server does not give up while the host still works.
+ */
+export const SPAWN_JOB_TIMEOUT_MS = 15 * 60 * 1000;
+
+/** The default wait for a job result of this kind. */
+export const defaultJobTimeoutMs = (job: Job): number =>
+  job.kind === "spawn" || job.kind === "wake"
+    ? SPAWN_JOB_TIMEOUT_MS
+    : JOB_TIMEOUT_MS;
 /** An eviction that got no `capacity` report in this time stops blocking the next one. */
 const EVICTION_SETTLE_MS = 60 * 1000;
 /**
@@ -39,7 +53,10 @@ export interface HusksDeps {
   events: ThreadEvents;
   log: Logger;
   settings: LifecycleSettings;
-  /** How long to wait for a job result. Default 10 minutes. */
+  /**
+   * How long to wait for a job result, for all job kinds. Default:
+   * `SPAWN_JOB_TIMEOUT_MS` for a spawn or a wake, else `JOB_TIMEOUT_MS`.
+   */
   jobTimeoutMs?: number;
   now: () => Date;
   /** Runs `fn` after every pump and action already queued for the thread. */
@@ -68,7 +85,10 @@ export type DeleteHuskOutcome =
 /** What a wake did: the husk runs, it waits for room, or it failed. */
 export type WakeOutcome = "running" | "no-room" | "timeout" | { error: string };
 
-/** Runs a job, or gives up waiting after `timeoutMs`. The job stays queued. */
+/**
+ * Runs a job, or gives up waiting after `timeoutMs`. The job stays queued.
+ * Without `timeoutMs`, the wait is `defaultJobTimeoutMs(job)`.
+ */
 export async function runJob(
   hub: HostHub,
   timeoutMs: number | undefined,
@@ -78,7 +98,10 @@ export async function runJob(
 ): Promise<JobResult | "timeout"> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), timeoutMs ?? JOB_TIMEOUT_MS);
+    timer = setTimeout(
+      () => resolve("timeout"),
+      timeoutMs ?? defaultJobTimeoutMs(job),
+    );
   });
   try {
     return await Promise.race([hub.jobs.run(hostId, jobId, job), timeout]);

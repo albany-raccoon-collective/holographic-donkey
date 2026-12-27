@@ -236,7 +236,10 @@ export interface TurnsDeps {
   templates: Templates;
   /** The secrets that a husk of the thread can have, to mask in its events (#91) and in host error text (#299). */
   secretValues: (threadId: string) => Promise<SecretMaskEntry[]>;
-  /** How long a turn waits for a job result before it fails. Default 10 minutes. */
+  /**
+   * How long a turn waits for a job result before it fails, for all job
+   * kinds. Default: `defaultJobTimeoutMs` of the job (#883).
+   */
   jobTimeoutMs?: number;
   /**
    * How long a turn waits for `turn.started` after each `turn.start` before

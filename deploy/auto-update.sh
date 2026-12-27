@@ -21,7 +21,9 @@
 #     a file, so a reboot does not reset it. It does not wait if the target
 #     keeps the host protocol version of the deployed commit and needrestart
 #     lists no incus unit: running turns ride through the restart (#772, see
-#     rides_through).
+#     rides_through). If the update restarts incusd for a new library, it
+#     also waits for the CI jobs on the runners of this host, in the same
+#     wait (#862, see running_ci_jobs).
 #  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
@@ -59,6 +61,11 @@ auto_ride_through=${HD_AUTO_RIDE_THROUGH:-1}
 # The file in the repo that gives the host protocol version.
 auto_protocol_file=packages/protocol/src/versioning.ts
 auto_api_budget=30
+# The Incus projects of the self-hosted CI runners on this host (#862), a
+# list separated by spaces. An empty value turns off the count of CI jobs.
+ci_runner_projects=${HD_CI_RUNNER_PROJECTS-ci-runners}
+# The proc file system that running_ci_jobs reads. The tests use a folder.
+proc_root=/proc
 auto_units=(hd-auto-update.timer hd-auto-update.service)
 # The directory of the units. The tests use another directory.
 auto_unit_dir=/etc/systemd/system
@@ -487,6 +494,33 @@ decide_idle() {
   fi
 }
 
+# The text of the wait for $1 running turns and $auto_ci CI jobs (#862),
+# such as "2 turn(s) run." or "0 turn(s) and 1 CI job(s) run on this host.".
+# $2 is the place, such as " on this host", or nothing.
+idle_text() {
+  if [[ -n $auto_ci ]]; then
+    printf '%s turn(s) and %s CI job(s) run%s.' "$1" "$auto_ci" "$2"
+  else
+    printf '%s turn(s) run%s.' "$1" "$2"
+  fi
+}
+
+# The end condition of the wait: "no turn runs", or "no turn and no CI job
+# run" when the wait counts CI jobs.
+idle_none() {
+  if [[ -n $auto_ci ]]; then printf 'no turn and no CI job run'; else printf 'no turn runs'; fi
+}
+
+# Logs the start after the maximum wait while $1 turns and $auto_ci CI jobs
+# still run, with the number of CI jobs that the restart of incusd can cut.
+idle_forced() {
+  if [[ -n $auto_ci ]]; then
+    say "$1 turn(s) and $auto_ci CI job(s) still run after the maximum wait. The update starts now. The restart of incusd can cut $auto_ci CI job(s)."
+  else
+    say "$1 turn(s) still run after the maximum wait. The update starts now."
+  fi
+}
+
 # The host protocol version at the commit $1 in $src. Fails if git cannot
 # read the file, or if the file does not have exactly one line
 # `export const PROTOCOL_VERSION = <n>;`.
@@ -538,6 +572,52 @@ held_incus() {
     fi
   done < <(held_restarts "$out")
   return 1
+}
+
+# Prints the number of running CI jobs on this host (#862). The GitHub
+# runner starts one Runner.Worker process for each job, and the process stops
+# when the job ends. The runners are Incus containers, so the cgroup of the
+# worker is lxc.payload.<project>_<container>. The function counts each PID
+# in $proc_root whose comm is Runner.Worker and whose cgroup has a path
+# segment that starts with lxc.payload.<project>_ for a project in
+# $ci_runner_projects. It skips a PID that exits while it reads it. It uses
+# no Incus API, no GitHub API, and no token, and only bash builtins (#848).
+running_ci_jobs() {
+  local count=0 dir comm line path seg project found
+  local -a projects segs
+  read -ra projects <<<"$ci_runner_projects"
+  if ((${#projects[@]} == 0)); then
+    printf '0\n'
+    return 0
+  fi
+  for dir in "$proc_root"/[0-9]*; do
+    comm=''
+    { IFS= read -r comm <"$dir/comm"; } 2>/dev/null || [[ -n $comm ]] || continue
+    [[ $comm == Runner.Worker ]] || continue
+    found=''
+    while IFS= read -r line || [[ -n $line ]]; do
+      # cgroup v2 gives 0::<path>, v1 gives <id>:<controllers>:<path>.
+      [[ $line == *:*:* ]] || continue
+      path=${line#*:*:}
+      IFS=/ read -ra segs <<<"$path"
+      for seg in "${segs[@]}"; do
+        for project in "${projects[@]}"; do
+          if [[ $seg == "lxc.payload.${project}_"* ]]; then found=1; fi
+        done
+      done
+    done 2>/dev/null <"$dir/cgroup" || true
+    if [[ -n $found ]]; then count=$((count + 1)); fi
+  done
+  printf '%s\n' "$count"
+}
+
+# Sets auto_ci to the number of running CI jobs if the update restarts
+# incusd for a new library (held_incus), because that restart cuts the jobs
+# in the runner containers (#862). Else it sets auto_ci to nothing, and the
+# wait counts only the turns.
+ci_jobs_to_wait_for() {
+  auto_ci=''
+  if held_incus >/dev/null; then auto_ci=$(running_ci_jobs); fi
 }
 
 # Checks the answer $1 of GET /hosts/release. Sets rel_commit to the commit,
@@ -1109,19 +1189,20 @@ auto_run() {
     auto_result "error: cannot count the running turns"
     return 1
   fi
+  ci_jobs_to_wait_for
   since=$(aget_number WAIT_SINCE)
-  decide_idle "$running" "$since" "$now"
+  decide_idle "$((running + ${auto_ci:-0}))" "$since" "$now"
   case $auto_idle in
   wait)
     if [[ -z $since ]]; then
       since=$now
       aset WAIT_SINCE "$now"
     fi
-    auto_result "waiting: $running turn(s) run. The update to ${auto_target:0:12} starts when no turn runs, at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')."
+    auto_result "waiting: $(idle_text "$running" '') The update to ${auto_target:0:12} starts when $(idle_none), at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')."
     return 0
     ;;
-  force) say "$running turn(s) still run after the maximum wait. The update starts now." ;;
-  go) say "No turn runs." ;;
+  force) idle_forced "$running" ;;
+  go) say "No turn runs${auto_ci:+ and no CI job runs}." ;;
   esac
   auto_apply "$deployed" "$auto_target"
 }
@@ -1309,8 +1390,9 @@ auto_run_host() {
   else
     # A wait start belongs to one target. A new target starts a new wait.
     if [[ $(aget WAIT_TARGET) != "$target" ]]; then aunset WAIT_SINCE; fi
+    ci_jobs_to_wait_for
     since=$(aget_number WAIT_SINCE)
-    decide_idle "$running" "$since" "$now"
+    decide_idle "$((running + ${auto_ci:-0}))" "$since" "$now"
     case $auto_idle in
     wait)
       if [[ -z $since ]]; then
@@ -1318,11 +1400,11 @@ auto_run_host() {
         aset WAIT_SINCE "$now"
         aset WAIT_TARGET "$target"
       fi
-      auto_result "waiting: $running turn(s) run on this host. The update to ${target:0:12} starts when no turn runs, at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')."
+      auto_result "waiting: $(idle_text "$running" ' on this host') The update to ${target:0:12} starts when $(idle_none), at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')."
       return 0
       ;;
-    force) say "$running turn(s) still run after the maximum wait. The update starts now." ;;
-    go) say "No turn runs on this host." ;;
+    force) idle_forced "$running" ;;
+    go) say "No turn runs on this host${auto_ci:+ and no CI job runs}." ;;
     esac
   fi
   auto_apply_host "$deployed" "$target" "$refused"

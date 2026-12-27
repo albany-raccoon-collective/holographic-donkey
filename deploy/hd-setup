@@ -2360,6 +2360,8 @@ cmd_status() {
   local kind
   kind=$(setting HUSK_KIND)
   say "Husk kind: ${kind:-vm}"
+  step "Host free space under storage pools on a file"
+  host_free_status
   step "Instances"
   incus list --project hd -f compact -c nsN4
   incus list --project husks -f compact -c nstN

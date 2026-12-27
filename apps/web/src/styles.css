@@ -1510,3 +1510,47 @@ button.link:hover:not(:disabled) {
 .store-value h2 code {
   overflow-wrap: anywhere;
 }
+
+/* The search picker (#884) */
+
+.picker {
+  position: relative;
+  margin-top: 8px;
+}
+
+.picker > input {
+  width: 100%;
+}
+
+.picker-chosen {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+}
+
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.picker-options {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px 0;
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.picker-options [role="option"] {
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.picker-options [role="option"].active {
+  background: var(--code-bg);
+}

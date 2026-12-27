@@ -110,6 +110,10 @@ const review = (
 });
 const approved = JSON.stringify([review()]);
 
+// The versioning.ts file of a commit with the host protocol version n.
+const proto = (n: string) =>
+  `/** The host protocol's version. */\nexport const PROTOCOL_VERSION = ${n};\n\nexport type VersionCheck = { ok: true };\n`;
+
 // Runs `body` in bash after the stubs. Each stub records its call in `calls`,
 // and in_ctl records its commands in `ctl`. FAIL_UPDATE and FAIL_HEALTH make
 // the update or the health check fail. DUMP_MADE says that the failed update
@@ -117,7 +121,9 @@ const approved = JSON.stringify([review()]);
 // github_api records each path in `api`. CANDIDATES are the commits after the
 // deployed one, newest first. GATE_RUNS are the runs of the approval
 // workflow, APPROVALS the review record of each run, and APPROVALS_<id> the
-// review record of the run <id>. ENV_JSON and WF_JSON are the environment
+// review record of the run <id>. PROTO_a, PROTO_b, and PROTO_c are the
+// versioning.ts files of OLD, NEW, and NEWER; without one, git show fails.
+// ENV_JSON and WF_JSON are the environment
 // and the workflow that `auto-update on` reads.
 //
 // With `cli`, the body runs in all of hd-setup instead of only in
@@ -157,6 +163,11 @@ call() { printf '%s\\n' "$*" >>"$state_dir/calls"; }
 git() {
   if [[ $1 == check-ref-format ]]; then printf '%s\\n' "$3"
   elif [[ $* == "-C \${src:-} ls-remote --exit-code origin refs/heads/main" ]]; then printf '%s\\trefs/heads/main\\n' "$HEAD"
+  # git show <sha>:<file> gives PROTO_<first letter of the sha>, or fails.
+  elif [[ $1 == -C && $3 == show ]]; then
+    local v=PROTO_\${4:0:1}
+    [[ -n \${!v:-} ]] || return 128
+    printf '%s\\n' "\${!v}"
   fi
 }
 in_ctl() {
@@ -418,7 +429,12 @@ eval "$(sed -n -e '/^made() /p' -e '/^put_file() {/,/^}/p' -e '/^put_text() {/,/
 printf '#!/bin/sh\\necho "NEEDRESTART-SVC: incus.service"\\n' >"$needrestart_bin"
 chmod +x "$needrestart_bin"
 systemctl() { call "systemctl $*"; }
-incus() { call "incus $*"; [[ -z \${FAIL_READY:-} ]]; }
+# No storage pool on a file (#864): the check of the host free space adds no
+# call.
+incus() {
+  [[ $* != "storage list -f csv -c n" ]] || return 0
+  call "incus $*"; [[ -z \${FAIL_READY:-} ]]
+}
 `;
 
 test("a run restarts the held units that use an old library only after the wait for idle, and before the update", () => {
@@ -2631,6 +2647,213 @@ ${fn} >/dev/null && echo ok || echo failed`,
   );
 });
 
+// A storage pool on a sparse file (#864), and a pool on a block device. The
+// stub of df gives the host file system of the file $HOST_FREE_GIB GiB free.
+const pools = `
+mkdir -p "$state_dir/disks"; : >"$state_dir/disks/incus-pool.img"
+incus() {
+  case "$*" in
+  "storage list -f csv -c n") printf '%s\\n' incus-pool block ;;
+  "storage get incus-pool source") echo "$state_dir/disks/incus-pool.img" ;;
+  "storage get block source") echo /dev/sdb ;;
+  *) call "incus $*" ;;
+  esac
+}
+df() {
+  [[ $* == "--output=avail -B1 -- $state_dir/disks" ]] || return 1
+  printf '      Avail\\n%s\\n' "$((HOST_FREE_GIB * 1073741824))"
+}
+`;
+const lowFree = (gib: number, limit: number) =>
+  `Warning: the host file system of ${dir}/disks, which holds the storage pool incus-pool, has only ${gib.toFixed(1)} GiB free, less than ${limit} GiB.`;
+
+test.each([
+  ["the control plane", "auto_run", `update ${NEW}\n`],
+  ["a second machine", `${order}\nauto_run_host`, `update ${NEW} hd-host\n`],
+])(
+  "on %s, a check writes one journal line when the host free space under a pool on a file is below 50 GiB, and still updates",
+  (_, run, update) => {
+    const low = sh(`${pools}\n${run}`, {
+      HOST_FREE_GIB: "49",
+      RELEASE: release(),
+    });
+    expect(low.code).toBe(0);
+    expect(low.out.split(lowFree(49, 50)).length).toBe(2);
+    expect(low.out).not.toContain("pool block");
+    expect(read("calls")).toStartWith(update);
+    // The update result stays the last result.
+    expect(value("LAST_RESULT")).toBe(
+      `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+    );
+
+    rmSync(join(dir, "auto-update"));
+    rmSync(join(dir, "calls"));
+    const ok = sh(`${pools}\n${run}`, {
+      HOST_FREE_GIB: "50",
+      RELEASE: release(),
+    });
+    expect(ok.code).toBe(0);
+    expect(ok.out).not.toContain("host file system");
+    expect(read("calls")).toStartWith(update);
+  },
+);
+
+test("HD_HOST_FREE_WARN_GIB sets the limit of the journal line", () => {
+  const run = (free: string, limit: string) =>
+    sh(`${pools}\nhost_free_check`, {
+      HOST_FREE_GIB: free,
+      HD_HOST_FREE_WARN_GIB: limit,
+    });
+  expect(run("99", "100").out).toBe(
+    `${lowFree(99, 100)} If it fills, writes into the pool fail. See "Host free space" in deploy/README.md.\n`,
+  );
+  expect(run("100", "100").out).toBe("");
+  expect(run("9", "10").out).toContain(lowFree(9, 10));
+  expect(run("10", "10").out).toBe("");
+  // A value that is not a number does not stop the check: it uses 50.
+  const bad = run("49", "lots");
+  expect(bad.code).toBe(0);
+  expect(bad.out).toContain(
+    "Warning: HD_HOST_FREE_WARN_GIB=lots is not a whole number of GiB with at most 6 digits. The check uses 50.",
+  );
+  expect(bad.out).toContain(lowFree(49, 50));
+  // 08 is 8 in decimal. Bash arithmetic would read it as a bad octal number.
+  const eight = run("7", "08");
+  expect(eight.code).toBe(0);
+  expect(eight.out).toContain(lowFree(7, 8));
+  expect(eight.out).not.toContain("is not a whole number");
+  expect(run("8", "08").out).toBe("");
+  // 6 digits is the largest limit.
+  expect(run("999998", "999999").out).toContain(lowFree(999998, 999999));
+  // More than 6 digits could overflow the limit in bytes: it uses 50.
+  for (const big of ["1000000", "99999999999999999999"]) {
+    const r = run("49", big);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(
+      `Warning: HD_HOST_FREE_WARN_GIB=${big} is not a whole number of GiB with at most 6 digits. The check uses 50.`,
+    );
+    expect(r.out).toContain(lowFree(49, 50));
+  }
+  expect(run("50", "1000000").out).not.toContain("host file system");
+});
+
+test("protocol_version reads the one PROTOCOL_VERSION line of a commit, and fails on any other file", () => {
+  const version = (file: string | undefined) =>
+    sh(`protocol_version ${OLD}`, file === undefined ? {} : { PROTO_a: file });
+  expect(version(proto("19"))).toEqual({ code: 0, out: "19\n" });
+  // The real file of this commit.
+  const real = readFileSync(
+    join(import.meta.dir, "../packages/protocol/src/versioning.ts"),
+    "utf8",
+  );
+  expect(version(real).out).toMatch(/^\d+\n$/);
+  for (const bad of [
+    undefined,
+    "",
+    proto("x"),
+    proto("19 "),
+    proto("1.5"),
+    `${proto("19")}${proto("20")}`,
+    "const PROTOCOL_VERSION = 19;\n",
+  ]) {
+    expect([bad, version(bad).code]).toEqual([bad, 1]);
+  }
+});
+
+test("an update that keeps the host protocol version does not wait for running turns", () => {
+  const same = { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") };
+  // An older wait for the same update ends.
+  const r = sh(`aset WAIT_SINCE $(date +%s); auto_run`, same);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toBe(`update ${NEW}\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("LAST_RESULT")).toBe(
+    `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+  );
+  expect(value("WAIT_SINCE")).toBeUndefined();
+});
+
+test("an update waits for running turns as before if the protocol version changes, cannot be read, or HD_AUTO_RIDE_THROUGH is 0", () => {
+  const cases: [Record<string, string>, string][] = [
+    [
+      { PROTO_a: proto("19"), PROTO_b: proto("20") },
+      "The update changes the host protocol version from 19 to 20. It waits for idle.",
+    ],
+    [
+      { PROTO_a: proto("19") },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_b: proto("19") },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_a: proto("19"), PROTO_b: "not a versioning file\n" },
+      `Cannot read the host protocol version of ${OLD.slice(0, 12)} or ${NEW.slice(0, 12)}. The update waits for idle.`,
+    ],
+    [
+      { PROTO_a: proto("19"), PROTO_b: proto("19"), HD_AUTO_RIDE_THROUGH: "0" },
+      "",
+    ],
+  ];
+  for (const [env, line] of cases) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh("auto_run", { RUNNING: "2", ...env });
+    expect([env, r.code]).toEqual([env, 0]);
+    expect([env, r.out.includes(line)]).toEqual([env, true]);
+    expect([env, r.out.includes("No wait")]).toEqual([env, false]);
+    expect([env, value("LAST_RESULT")?.slice(0, 24)]).toEqual([
+      env,
+      "waiting: 2 turn(s) run. ",
+    ]);
+    expect([env, value("WAIT_SINCE")]).toEqual([
+      env,
+      expect.stringMatching(/^\d+$/),
+    ]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+    // With no turn running, the update still runs at once.
+    const idle = sh("auto_run", { RUNNING: "0", ...env });
+    expect([env, idle.out.includes("No turn runs.")]).toEqual([env, true]);
+    expect([env, read("calls")]).toEqual([
+      env,
+      `update ${NEW}\nrebuild ${OLD} ${NEW}\n`,
+    ]);
+  }
+});
+
+test("on a second machine, an update that keeps the host protocol version does not wait for the turns of the host, and else it waits", () => {
+  const busy = { RELEASE: release({ runningTurns: 2 }), PROTO_a: proto("19") };
+  const r = hostRun({ ...busy, PROTO_b: proto("19") });
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toBe(`update ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+
+  for (const env of [
+    { PROTO_b: proto("20") },
+    {},
+    { PROTO_b: proto("19"), HD_AUTO_RIDE_THROUGH: "0" },
+  ]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const w = hostRun({ ...busy, ...env });
+    expect([env, w.code]).toEqual([env, 0]);
+    expect([env, w.out.includes("No wait")]).toEqual([env, false]);
+    expect([env, value("LAST_RESULT")?.slice(0, 37)]).toEqual([
+      env,
+      "waiting: 2 turn(s) run on this host. ",
+    ]);
+    expect([env, read("calls")]).toEqual([env, ""]);
+  }
+});
+
 // --- The report of a second machine (#704) ---------------------------------
 
 // Each report that the second machine sent, parsed with the schema of the
@@ -2838,4 +3061,86 @@ echo "done $?"`,
   ]) {
     expect(text).not.toContain(TOKEN);
   }
+});
+
+// heldIncus with another output of the fake needrestart.
+const heldUnits = (lines: string) =>
+  heldIncus.replace(
+    `printf '#!/bin/sh\\necho "NEEDRESTART-SVC: incus.service"\\n'`,
+    `printf '%s\\n' '#!/bin/sh' ${lines}`,
+  );
+
+test("an update that keeps the host protocol version waits for idle if needrestart lists an incus unit", () => {
+  const same = { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") };
+  for (const unit of ["incus.service", "incus.socket"]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const held = heldUnits(
+      `'echo "NEEDRESTART-SVC: hd-host-agent.service"' 'echo "NEEDRESTART-SVC: ${unit}"'`,
+    );
+    const r = sh(`${held}auto_run`, same);
+    expect([unit, r.code]).toEqual([unit, 0]);
+    expect([unit, r.out.includes("No wait")]).toEqual([unit, false]);
+    expect(r.out).toContain(
+      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+    );
+    expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
+    expect(read("calls")).toBe("");
+    // With no turn running, it restarts incusd, then updates.
+    sh(`${held}auto_run`, { ...same, RUNNING: "0" });
+    expect(read("calls")).toStartWith(`systemctl restart ${unit}\n`);
+    expect(read("calls")).toContain(`update ${NEW}\n`);
+  }
+
+  // Other held units, a failed needrestart, or none do not stop the ride
+  // through.
+  for (const lines of [
+    `'echo "NEEDRESTART-SVC: hd-host-agent.service"'`,
+    `'exit 1'`,
+    `'echo "NEEDRESTART-SVC: incus-user.service"'`,
+  ]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh(`${heldUnits(lines)}auto_run`, same);
+    expect([lines, r.out.includes("No wait")]).toEqual([lines, true]);
+    expect([lines, read("calls")]).toEqual([
+      lines,
+      expect.stringContaining(`update ${NEW}\n`),
+    ]);
+  }
+});
+
+test("on a second machine, an update that keeps the host protocol version waits for the turns of the host if needrestart lists an incus unit", () => {
+  const busy = {
+    RELEASE: release({ runningTurns: 2 }),
+    PROTO_a: proto("19"),
+    PROTO_b: proto("19"),
+  };
+  for (const unit of ["incus.service", "incus.socket"]) {
+    for (const f of ["calls", "auto-update"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const w = hostRun(busy, heldUnits(`'echo "NEEDRESTART-SVC: ${unit}"'`));
+    expect([unit, w.code]).toEqual([unit, 0]);
+    expect([unit, w.out.includes("No wait")]).toEqual([unit, false]);
+    expect(w.out).toContain(
+      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+    );
+    expect(value("LAST_RESULT")).toStartWith(
+      "waiting: 2 turn(s) run on this host.",
+    );
+    expect(read("calls")).toBe("");
+  }
+  // A held hd-* unit only: the ride through.
+  rmSync(join(dir, "auto-update"), { force: true });
+  const r = hostRun(
+    busy,
+    heldUnits(`'echo "NEEDRESTART-SVC: hd-host-agent.service"'`),
+  );
+  expect(r.out).toContain(
+    "No wait: the update keeps host protocol version 19.",
+  );
+  expect(read("calls")).toContain(`update ${NEW} hd-host`);
 });

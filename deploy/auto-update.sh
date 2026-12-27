@@ -18,7 +18,10 @@
 #     success or the commit has no run of that workflow. Only check runs from
 #     GitHub Actions count.
 #  4. Waits until no turn is running, for 1 hour at most. The wait start is in
-#     a file, so a reboot does not reset it.
+#     a file, so a reboot does not reset it. It does not wait if the target
+#     keeps the host protocol version of the deployed commit and needrestart
+#     lists no incus unit: running turns ride through the restart (#772, see
+#     rides_through).
 #  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
@@ -47,10 +50,14 @@
 # and the registration of its host agent. The run installs that commit in
 # hd-host only if it is on the branch, newer than the deployed commit, and a
 # person approved it or a commit after it (the same gate). It waits for idle
-# as on the control plane, and on a failure it rolls back hd-host and turns
+# as on the control plane, also with the ride through, and on a failure it rolls back hd-host and turns
 # auto-update off.
 
 auto_max_wait=${HD_AUTO_MAX_WAIT:-3600}
+# 0 turns off the ride through (#772): the update then always waits for idle.
+auto_ride_through=${HD_AUTO_RIDE_THROUGH:-1}
+# The file in the repo that gives the host protocol version.
+auto_protocol_file=packages/protocol/src/versioning.ts
 auto_api_budget=30
 auto_units=(hd-auto-update.timer hd-auto-update.service)
 # The directory of the units. The tests use another directory.
@@ -130,6 +137,85 @@ auto_result() {
   note=$(rebuild_note)
   aset LAST_RESULT "${note:+$note. }$*"
   say "$*"
+}
+
+# --- Host free space under a storage pool on a file (#864) -----------------
+
+# A pool on a sparse file says it has its full size, but the file takes space
+# on the host file system only as the pool fills. If that file system fills
+# first, writes into the pool fail in each instance on it. The host agent
+# runs in a container and cannot see it, so hd-setup checks it on the host.
+
+# Prints "<pool><TAB><file>" for each storage pool whose source is a file. A
+# pool on a block device or a directory gets no line.
+file_pools() {
+  local pool source
+  for pool in $(incus storage list -f csv -c n 2>/dev/null); do
+    source=$(incus storage get "$pool" source 2>/dev/null) || continue
+    if [[ $source == /* && -f $source ]]; then printf '%s\t%s\n' "$pool" "$source"; fi
+  done
+}
+
+# Prints "<size limit> <used>" in bytes for the file $1: its apparent size,
+# and the space that its blocks take on the host.
+file_bytes() {
+  local size blocks unit
+  read -r size blocks unit < <(stat -c '%s %b %B' -- "$1") || return 1
+  is_number "$size" && is_number "$blocks" && is_number "$unit" || return 1
+  printf '%s %s\n' "$size" "$((blocks * unit))"
+}
+
+# Prints the free bytes of the file system that holds the directory $1.
+host_free_bytes() {
+  local avail
+  avail=$(df --output=avail -B1 -- "$1" 2>/dev/null | tail -n 1 | tr -d ' ')
+  is_number "$avail" || return 1
+  printf '%s\n' "$avail"
+}
+
+# The bytes of one GiB.
+gib_bytes=1073741824
+gib() { awk -v b="$1" -v g="$gib_bytes" 'BEGIN { printf "%.1f GiB", b / g }'; }
+
+# The status lines: for each pool on a file, its size limit, use, and the
+# host free space, and a warning if the pool can grow more than that space.
+host_free_status() {
+  local pool file size used free room found=''
+  while IFS=$'\t' read -r pool file; do
+    if ! read -r size used < <(file_bytes "$file") || ! free=$(host_free_bytes "$(dirname -- "$file")"); then
+      found=1
+      say "pool $pool: file $file. Cannot read its size or the free space of its host file system."
+      continue
+    fi
+    found=1
+    room=$((size > used ? size - used : 0))
+    say "pool $pool: file $file, size limit $(gib "$size"), used $(gib "$used"), host free $(gib "$free")"
+    if ((free < room)); then
+      say "WARNING: pool $pool can still grow $(gib "$room"), but the host file system of $(dirname -- "$file") has only $(gib "$free") free. If it fills, writes into the pool fail. See \"Host free space\" in deploy/README.md."
+    fi
+  done < <(file_pools)
+  if [[ -z $found ]]; then say "no storage pool on a file"; fi
+}
+
+# One journal line for each pool on a file whose host file system has less
+# than HD_HOST_FREE_WARN_GIB (default 50) GiB free. It never stops the run.
+host_free_check() {
+  local limit=${HD_HOST_FREE_WARN_GIB:-50} pool file free
+  # At most 6 digits, so the limit in bytes cannot overflow. 10# reads a
+  # value such as 08 as decimal, not as octal.
+  if [[ $limit =~ ^[0-9]{1,6}$ ]]; then
+    limit=$((10#$limit))
+  else
+    say "Warning: HD_HOST_FREE_WARN_GIB=$limit is not a whole number of GiB with at most 6 digits. The check uses 50."
+    limit=50
+  fi
+  while IFS=$'\t' read -r pool file; do
+    free=$(host_free_bytes "$(dirname -- "$file")") || continue
+    if ((free < limit * gib_bytes)); then
+      say "Warning: the host file system of $(dirname -- "$file"), which holds the storage pool $pool, has only $(gib "$free") free, less than $limit GiB. If it fills, writes into the pool fail. See \"Host free space\" in deploy/README.md."
+    fi
+  done < <(file_pools)
+  return 0
 }
 
 # --- Checks of data from outside ------------------------------------------
@@ -399,6 +485,59 @@ decide_idle() {
   else
     auto_idle='wait'
   fi
+}
+
+# The host protocol version at the commit $1 in $src. Fails if git cannot
+# read the file, or if the file does not have exactly one line
+# `export const PROTOCOL_VERSION = <n>;`.
+protocol_version() {
+  local text lines
+  text=$(git -C "$src" show "$1:$auto_protocol_file") || return 1
+  lines=$(sed -n 's/^export const PROTOCOL_VERSION = \([0-9][0-9]*\);$/\1/p' <<<"$text")
+  [[ $lines =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$lines"
+}
+
+# Decides if the update from $1 to $2 rides through running turns (#772).
+# A restart takes some seconds, and a running turn survives it (#305), if the
+# host protocol stays the same. Sets auto_version to the version. Returns 1,
+# and the update waits for idle, if HD_AUTO_RIDE_THROUGH is 0, if a version
+# cannot be read, if the versions differ, or if the update restarts incusd
+# for a new library (held_restart, #797): that restart cuts the running husk
+# turns.
+rides_through() {
+  local old new unit
+  auto_version=''
+  [[ $auto_ride_through != 0 ]] || return 1
+  if ! old=$(protocol_version "$1") || ! new=$(protocol_version "$2"); then
+    say "Cannot read the host protocol version of ${1:0:12} or ${2:0:12}. The update waits for idle."
+    return 1
+  fi
+  if [[ $old != "$new" ]]; then
+    say "The update changes the host protocol version from $old to $new. It waits for idle."
+    return 1
+  fi
+  if unit=$(held_incus); then
+    say "needrestart says that $unit uses an old library, so the update restarts incusd. It waits for idle."
+    return 1
+  fi
+  auto_version=$new
+}
+
+# Prints the first incus unit that restart_held_units would restart now, and
+# fails if it would restart none. It reads `needrestart -b` as
+# restart_held_units does: no needrestart, or a failed run, restarts nothing.
+held_incus() {
+  local out unit
+  [[ -x $needrestart_bin ]] || return 1
+  out=$("$needrestart_bin" -b 2>/dev/null) || return 1
+  while IFS= read -r unit; do
+    if [[ $unit == incus.service || $unit == incus.socket ]]; then
+      printf '%s\n' "$unit"
+      return 0
+    fi
+  done < <(held_restarts "$out")
+  return 1
 }
 
 # Checks the answer $1 of GET /hosts/release. Sets rel_commit to the commit,
@@ -875,6 +1014,7 @@ auto_run() {
   local now deployed remote head checks='' runs='' passed='' running since updating
   now=$(date +%s)
   aset LAST_CHECK "$now"
+  host_free_check
 
   # An update that a reboot or a kill stopped in the middle can have run
   # migrate. A new try would dump that database, and a rollback would
@@ -960,6 +1100,11 @@ auto_run() {
   aset CHECKED "$auto_target"
   say "${auto_target:0:12} passed its checks."
 
+  if rides_through "$deployed" "$auto_target"; then
+    say "No wait: the update keeps host protocol version $auto_version."
+    auto_apply "$deployed" "$auto_target"
+    return
+  fi
   if ! running=$(running_turns) || ! is_number "$running"; then
     auto_result "error: cannot count the running turns"
     return 1
@@ -1070,6 +1215,7 @@ auto_run_host() {
   local now deployed answer target running since updating refused=''
   now=$(date +%s)
   aset LAST_CHECK "$now"
+  host_free_check
 
   updating=$(aget UPDATING)
   if [[ -n $updating ]]; then
@@ -1158,6 +1304,8 @@ auto_run_host() {
   if [[ -n $refused ]]; then
     # The control plane gives this host no work, so no turn waits for it.
     say "$(refused_text "$deployed") The update does not wait for idle."
+  elif rides_through "$deployed" "$target"; then
+    say "No wait: the update keeps host protocol version $auto_version."
   else
     # A wait start belongs to one target. A new target starts a new wait.
     if [[ $(aget WAIT_TARGET) != "$target" ]]; then aunset WAIT_SINCE; fi

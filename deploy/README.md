@@ -231,6 +231,26 @@ With 0, the plan is the same as without the flag.
 - With the `--husk-*` limits, `install` needs `--running-husks`, because it cannot find the count from the limits.
 - The stopped husks stay planned at the plain size.
 
+### Host free space
+
+A storage pool on a file, such as a loop file of btrfs, can be sparse: the file takes space on the host file system only as the pool fills ([#864](https://github.com/albany-raccoon-collective/holographic-donkey/issues/864)).
+The pool then says that it has its full size free, but the host file system that holds the file can have less.
+If that file system fills, writes into the pool fail in each VM and container on it.
+The host agent runs in a container and cannot see the host file system, so `hd-setup` checks it on the host.
+
+- `hd-setup status` shows a line for each storage pool whose source is a file: the file, its size limit, the space that it uses now, and the free space of the host file system that holds it.
+- A pool on a block device or on a directory gets no line.
+- If the host free space is less than the space that the pool can still grow (its size limit minus its use), `status` shows a `WARNING` line.
+- Each auto-update check writes a journal line `Warning: the host file system of ... has only ... free` when that file system has less than 50 GiB free. The line does not stop the check or the update.
+- To change the limit, set `HD_HOST_FREE_WARN_GIB` (whole GiB) for the check: `sudo systemctl edit hd-auto-update.service`, then add `[Service]` and `Environment=HD_HOST_FREE_WARN_GIB=100`.
+- `journalctl -u hd-auto-update | grep 'host file system'` shows these lines.
+
+When you see the warning or the line, do one of these:
+
+1. Make more free space on the host file system: delete files that you do not need, or grow the host disk and its file system.
+2. Shrink the room of the pool to grow: give the pool a smaller size limit if its file system can shrink, or move its file to a file system with more free space.
+3. Do not let the pool grow more than the host free space: keep fewer husks and images in it.
+
 ## Auto-update
 
 Auto-update updates the control plane's machine by itself when a person approves a new commit on the branch on GitHub and the commit passes CI.
@@ -272,6 +292,13 @@ Every 5 minutes, the timer does these steps:
 4. It waits until no turn is `running`.
    If turns still run 1 hour after the first wait started, it updates anyway.
    The wait start is in a file, so a reboot does not reset it.
+   It does not wait if the target commit keeps the host protocol version (#772).
+   It reads `PROTOCOL_VERSION` in `packages/protocol/src/versioning.ts` at the deployed commit and at the target commit.
+   If both are numbers and equal, the update starts at once, and the journal says "No wait: the update keeps host protocol version <n>."
+   The restart takes some seconds, and running turns continue through it (#305).
+   If the versions differ, or a read fails, it waits as above.
+   It also waits as above if `needrestart -b` lists `incus.service` or `incus.socket`, because the update then restarts incusd, and that restart cuts the running husk turns (#797).
+   To always wait, set `HD_AUTO_RIDE_THROUGH=0`: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_AUTO_RIDE_THROUGH=0`.
 5. It updates the same way as `update`.
    Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
 6. It rebuilds `husk-base` if `husk/`, `packages/agent-runner/`, `packages/protocol/`, or `bun.lock` changed since the commit that `husk-base` was built from.
@@ -415,6 +442,7 @@ The order of updates:
 3. Every 5 minutes, the timer on the second machine reads `GET /hosts/release` from `hd-host`, with the host token and the control plane's CA.
 4. It installs that commit in `hd-host` only if the commit is on the branch, newer than the commit in `hd-host`, and a person approved it or a commit after it in the environment of the gate.
 5. It waits until no turn runs on this host, for 1 hour at most, as on the control plane.
+   It does not wait if the commit keeps the host protocol version of the commit in `hd-host`, as on the control plane.
 6. The health check: `hd-host-agent` runs, and within 60 seconds the control plane accepts its connection.
 7. On a failure, it installs the old commit again, writes the reason to `auto-update.failed`, and turns auto-update off. `hd-setup status` shows `FAILED` and the reason.
 8. After each check, and after `auto-update on`, `auto-update off`, and `update`, it sends its status to `PUT /hosts/auto-update` from `hd-host`, for the Admin page (#704).

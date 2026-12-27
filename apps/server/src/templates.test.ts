@@ -2368,22 +2368,48 @@ describe("a failed nested Incus build (#437)", () => {
         await held;
         return read(...args);
       };
+      // Count the build() calls that run and the calls that ended.
+      const templates = h.app.services.templates;
+      const build = templates.build.bind(templates);
+      let running = 0;
+      let built = 0;
+      templates.build = async (...args) => {
+        running++;
+        try {
+          return await build(...args);
+        } finally {
+          running--;
+          built++;
+        }
+      };
       const first = await thread(alice, projectId);
       await send(alice, first);
       // The spawn got no-template, and the build waits on the head.
       await until(() => reads === 1);
       expect(spawns(host.agent)).toHaveLength(1);
+      // Jobs now wait for completeJobs(). The fake host completes a build in
+      // some milliseconds, so the first build must not become ready before
+      // the second build() call tries its insert (#906). A real build takes
+      // minutes.
+      (
+        host.agent as unknown as { options: { autoComplete?: boolean } }
+      ).options.autoComplete = false;
       const second = await thread(alice, projectId);
       await send(alice, second);
       await until(
         async () => (await turns(alice, second))[0]?.waiting === "template",
       );
       expect((await turns(alice, second))[0].status).toBe("queued");
+      // The second turn's build() also waits on the head.
+      await until(() => reads === 2);
       release();
-      await until(
-        async () =>
-          (await completed(alice, first)) && (await completed(alice, second)),
-      );
+      await until(() => built >= 2 && running === 0);
+      await until(async () => {
+        host.agent.completeJobs();
+        return (
+          (await completed(alice, first)) && (await completed(alice, second))
+        );
+      });
       expect(builds(host.agent)).toHaveLength(1);
     });
 

@@ -664,8 +664,9 @@ test("a member at the cap gets the waiting page with the reason, and no spawn", 
     alice.id,
   ]);
   const busy = await newThread();
+  const busyTurn = crypto.randomUUID();
   await alice.client.req("POST", `/api/threads/${busy}/messages`, {
-    turnId: crypto.randomUUID(),
+    turnId: busyTurn,
     text: "Go",
   });
   await until(async () => {
@@ -686,8 +687,12 @@ test("a member at the cap gets the waiting page with the reason, and no spawn", 
   expect(spawns()).toBe(1);
   expect(await huskOf(threadId)).toBeUndefined();
 
-  // When the turn ends, the slot is free, and the page loads.
-  for (const runner of agent?.runners.values() ?? []) runner.finishTurns();
+  // When the turn ends, the slot is free, and the page loads. The turn is
+  // running before turn.start reaches the runner, and finishTurns() ends only
+  // the turns that the runner has (#894).
+  const runners = () => [...(agent?.runners.values() ?? [])];
+  await until(() => runners().some((runner) => runner.running.has(busyTurn)));
+  for (const runner of runners()) runner.finishTurns();
   await until(async () => (await portal("/", { host, cookie })).status === 200);
   expect(spawns()).toBe(2);
 });

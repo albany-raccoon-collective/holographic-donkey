@@ -3842,8 +3842,12 @@ describe("model proxy", () => {
       headers: { "x-api-key": reply.token },
     });
     expect(onWeb.status).toBe(404);
-    // After the turn ends, the token is refused.
-    host.runnerFor(huskId as string).finishTurns();
+    // After the turn ends, the token is refused. The server sets the turn to
+    // running before turn.start reaches the runner, and finishTurns() ends
+    // only the turns that the runner has (#891).
+    const runner = host.runnerFor(huskId as string);
+    await until(() => runner.running.has(turnId));
+    runner.finishTurns();
     await until(
       async () => (await turns(bob, threadId))[0]?.status === "completed",
     );

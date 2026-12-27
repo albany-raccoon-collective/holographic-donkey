@@ -65,7 +65,7 @@ Who sets `review/agent` depends on the path that runs the review:
 
 The orchestrator merges with a squash merge once CI passes and `review/agent` is green. Branch protection on `main` requires both, so nothing merges without them.
 
-Merges go through the GitHub merge queue, so a pull request does not have to be up to date with `main`. The orchestrator adds a pull request to the queue with `gh pr merge <n> --squash --match-head-commit <sha>`, after `test-incus` (if it ran) passed on that head. The queue merges the pull request onto the newest `main` and runs `check` on the result. In the queue, the [review gate](.github/workflows/review-gate.yml) job passes only if the pull request's head has `review/agent` = success. A push to the pull request takes it out of the queue.
+Merges go through the GitHub merge queue, so a pull request does not have to be up to date with `main`. The orchestrator adds a pull request to the queue with `gh pr merge <n> --squash --match-head-commit <sha>`, after `test-incus` and `test-incus-container` (each one that ran) passed on that head. The queue merges the pull request onto the newest `main` and runs `check` on the result. In the queue, the [review gate](.github/workflows/review-gate.yml) job passes only if the pull request's head has `review/agent` = success. A push to the pull request takes it out of the queue.
 
 Who may set `review/agent`:
 - The review gate accepts only the newest `review/agent` status on the head, and only when its creator is in the repo variable `REVIEW_STATUS_CREATORS`.

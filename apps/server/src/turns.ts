@@ -3024,12 +3024,9 @@ export class Turns {
     // session files. A husk that failed before any turn ran had none, so
     // the new husk lost nothing from it. The newest backup of the thread
     // goes into the new husk. A failed husk between them does not hide it.
-    const earlier = await one(
-      this.deps.db,
-      `SELECT 1 FROM husks h WHERE h.thread_id = $1 AND h.id <> $2
-         AND EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
-       LIMIT 1`,
-      [threadId, husk?.id ?? ""],
+    const earlier = await this.earlierHusk(
+      threadId,
+      (husk?.id as string | undefined) ?? "",
     );
     const previous = await one(
       this.deps.db,
@@ -3175,7 +3172,7 @@ export class Turns {
         hostId,
         size,
         restoreFrom,
-        earlier: earlier !== undefined,
+        earlier,
         templateId: choice.templateId,
       },
       result,
@@ -3226,9 +3223,11 @@ export class Turns {
         threadId,
         huskId,
       });
+      // restored is null for a husk that had nothing to restore.
+      const ran = await this.earlierHusk(threadId, huskId);
       await this.deps.db.query(
-        "UPDATE husks SET restored = false, spawn_timed_out_at = NULL WHERE id = $1",
-        [huskId],
+        "UPDATE husks SET restored = $2, spawn_timed_out_at = NULL WHERE id = $1",
+        [huskId, ran ? false : null],
       );
       await this.deps.db.query(
         "UPDATE threads SET claude_session_id = NULL WHERE id = $1 OR husk_thread_id = $1",
@@ -3244,6 +3243,13 @@ export class Turns {
     // the column when the result comes.
     if (!result && husk.state === "creating") return null;
     if (!result) {
+      // A host that is not connected gets no wait, as for a running husk
+      // (#763). The turn waits for the host, or fails after its deadline.
+      if (!this.deps.hub.isConnected(hostId)) {
+        return this.hostAwayExpired(hostId)
+          ? { failed: HOST_AWAY_REASON }
+          : { away: true };
+      }
       // The spawn still runs on the host: wait for it as for a new spawn.
       this.deps.hub.hold(hostId, huskId, { size: job.size, gpus: job.gpus });
       const waited = await runJob(
@@ -3259,13 +3265,7 @@ export class Turns {
     // Clear the column first, so the retry after a restore failure and the
     // turns after this one do not apply the same result again.
     await clear();
-    const earlier = await one(
-      this.deps.db,
-      `SELECT 1 FROM husks h WHERE h.thread_id = $1 AND h.id <> $2
-         AND EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
-       LIMIT 1`,
-      [threadId, huskId],
-    );
+    const earlier = await this.earlierHusk(threadId, huskId);
     const outcome = await this.spawnResult(
       thread,
       key,
@@ -3274,7 +3274,7 @@ export class Turns {
         hostId,
         size: job.size,
         restoreFrom: job.restoreFrom,
-        earlier: earlier !== undefined,
+        earlier,
         // The server does not know the template row of a stored job. A late
         // no-template result fails the husk, and the next spawn finds the
         // missing template in time.
@@ -3282,7 +3282,34 @@ export class Turns {
       },
       result,
     );
-    return outcome ?? this.ensureHusk(thread, key);
+    // A husk that failed with another error is not the current husk any
+    // more, so the turn spawns a new one, as before #902. Only the block
+    // after a failed restore retry and the waits end the turn here.
+    if (
+      outcome === null ||
+      ("failed" in outcome &&
+        !result.ok &&
+        result.error.code !== "restore-failed")
+    ) {
+      return this.ensureHusk(thread, key);
+    }
+    return outcome;
+  }
+
+  /**
+   * True when a husk of the thread other than `huskId` ran a turn. That husk
+   * had the Claude Code session files, so a new husk without its backup
+   * lost them.
+   */
+  private async earlierHusk(threadId: string, huskId: string) {
+    const row = await one(
+      this.deps.db,
+      `SELECT 1 FROM husks h WHERE h.thread_id = $1 AND h.id <> $2
+         AND EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
+       LIMIT 1`,
+      [threadId, huskId],
+    );
+    return row !== undefined;
   }
 
   /**
@@ -3343,7 +3370,7 @@ export class Turns {
         result.error.message,
       );
       await this.deps.db.query(
-        "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1 AND state <> 'deleted'",
+        "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
         [huskId, errorText],
       );
       // The spawn may have cloned with a read token.

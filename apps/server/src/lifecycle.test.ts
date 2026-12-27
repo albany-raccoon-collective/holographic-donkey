@@ -3091,6 +3091,8 @@ async function lateSpawnThread(
     dropBackup?: boolean;
     /** Keeps the late result back, for the test to give with `release`. */
     keepHeld?: boolean;
+    /** Fails the late spawn with an `internal` error. */
+    failSpawn?: boolean;
   } = {},
 ) {
   const { alice, newThread } = await setup(SHORT, {
@@ -3098,8 +3100,13 @@ async function lateSpawnThread(
     jobTimeoutMs: options.keepHeld ? 1_000 : 300,
   });
   let restoreBroken = false;
+  let spawnBroken = false;
   const fake = await host({
     failRestore: () => (restoreBroken ? RESTORE_ERROR : undefined),
+    fail: (job) =>
+      spawnBroken && job.kind === "spawn"
+        ? { code: "internal", message: "test clone broke" }
+        : undefined,
   });
   const threadId = await newThread();
   await pausedThread(alice, threadId, fake);
@@ -3112,6 +3119,7 @@ async function lateSpawnThread(
   expect(fake.agent.backups.has(first)).toBe(true);
   if (options.dropBackup) fake.agent.backups.delete(first);
   restoreBroken = options.failRestore === true;
+  spawnBroken = options.failSpawn === true;
   // The host sends husk.state before the job result, as the real host agent
   // does. The server gets the spawn result only after its job timeout.
   const jobs = h.app.services.hub.jobs;
@@ -3141,7 +3149,14 @@ async function lateSpawnThread(
     [late],
   );
   expect(marked?.spawn_timed_out_at).not.toBeNull();
-  expect(marked?.state).toBe(options.failRestore ? "failed" : "running");
+  // The fake host sends no state for a job that `fail` fails.
+  expect(marked?.state).toBe(
+    options.failRestore ? "failed" : options.failSpawn ? "creating" : "running",
+  );
+  if (options.failSpawn) {
+    // As the real host agent does, it reports the failed husk first.
+    await h.db.query("UPDATE husks SET state = 'failed' WHERE id = $1", [late]);
+  }
   if (!options.keepHeld) {
     // The late result comes.
     release();
@@ -3150,7 +3165,11 @@ async function lateSpawnThread(
     );
   }
   restoreBroken = false;
-  return { alice, fake, threadId, first, late, release };
+  spawnBroken = false;
+  const breakRestore = () => {
+    restoreBroken = true;
+  };
+  return { alice, fake, threadId, first, late, release, breakRestore };
 }
 
 /** Sends a message and waits for its turn.start on the host. */
@@ -3338,4 +3357,96 @@ test("a turn on a husk that is still creating after a spawn timeout joins the sa
   });
   expect((await huskRow(first))?.backup_host_id).toBeNull();
   expect(fake.resumed.at(-1)).toBe("session-abc");
+});
+
+test("a late spawn that failed with another error fails its husk, and the next turn spawns a new husk (#902)", async () => {
+  const { alice, fake, threadId, first, late } = await lateSpawnThread({
+    failSpawn: true,
+  });
+  const spawns = fake.jobs.filter((job) => job.kind === "spawn").length;
+  await started(alice, fake, threadId);
+  const spawned = fake.jobs.filter((job) => job.kind === "spawn");
+  expect(spawned).toHaveLength(spawns + 1);
+  const retry = spawned.at(-1) as Extract<Job, { kind: "spawn" }>;
+  expect(retry.huskId).not.toBe(late);
+  expect(retry).toMatchObject({ restoreFrom: first });
+  expect(await huskRow(late)).toMatchObject({
+    state: "failed",
+    spawn_timed_out_at: null,
+  });
+  expect(await huskRow(retry.huskId)).toMatchObject({
+    state: "running",
+    restored: true,
+  });
+  expect(fake.resumed.at(-1)).toBe("session-abc");
+});
+
+test("a turn on a late spawn whose host is away waits for the host, not for the job timeout (#902)", async () => {
+  const { alice, fake, threadId, late } = await lateSpawnThread({
+    keepHeld: true,
+  });
+  fake.agent.disconnect();
+  await until(() => !h.app.services.hub.isConnected("host-1"));
+  await send(alice, threadId);
+  // Longer than the job timeout of 1 s.
+  await Bun.sleep(1_500);
+  const turn = await lastTurn(alice, threadId);
+  expect(turn.status).toBe("queued");
+  expect(turn.waiting).toBeNull();
+  expect((await huskRow(late))?.spawn_timed_out_at).not.toBeNull();
+});
+
+test("a first husk whose late spawn has no stored result keeps restored null (#902)", async () => {
+  const { alice, newThread } = await setup(SHORT, { jobTimeoutMs: 300 });
+  const fake = await host();
+  const threadId = await newThread();
+  const jobs = h.app.services.hub.jobs;
+  const complete = jobs.complete.bind(jobs);
+  let release = () => {};
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  jobs.complete = async (jobId, result) => {
+    if (jobId.startsWith("spawn:")) await released;
+    return complete(jobId, result);
+  };
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  const { id: husk } = await huskOf(threadId);
+  release();
+  await until(
+    async () => (await jobs.stored(`spawn:${husk}`))?.result !== undefined,
+  );
+  h.advance(JOB_ID_RETENTION_MS + 1_000);
+  await started(alice, fake, threadId);
+  expect(await huskRow(husk)).toMatchObject({
+    state: "running",
+    restored: null,
+    spawn_timed_out_at: null,
+  });
+});
+
+test("a late restore-failed result whose one retry also fails blocks the thread, with no third spawn (#902)", async () => {
+  const { alice, fake, threadId, late, breakRestore } = await lateSpawnThread({
+    failRestore: true,
+  });
+  breakRestore();
+  const spawns = fake.jobs.filter((job) => job.kind === "spawn").length;
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  expect((await lastTurn(alice, threadId)).reason).toBe(
+    restoreFailedReason(STORED_ERROR),
+  );
+  // Only the one retry: the late failure was the first try.
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(
+    spawns + 1,
+  );
+  expect(fake.jobs).toContainEqual({ kind: "delete", huskId: late });
+  expect((await threadOf(alice, threadId)).restoreFailed).toMatchObject({
+    message: STORED_ERROR,
+  });
 });

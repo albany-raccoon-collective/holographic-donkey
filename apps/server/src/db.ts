@@ -1118,6 +1118,12 @@ export const MIGRATIONS: string[] = [
   );
   CREATE INDEX git_write_grants_repo ON git_write_grants(repo, expires_at);
   `,
+  // A spawn whose job timed out on the server (#902). The host job goes on,
+  // so the next turn reads the stored result of the same job ID and applies
+  // the spawn steps, then clears the column. Null for all other husks.
+  `
+  ALTER TABLE husks ADD COLUMN spawn_timed_out_at timestamptz;
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

@@ -16,6 +16,7 @@ import {
   reauth,
   startServer,
   until,
+  untilRunnerHas,
   WEB_ORIGIN,
 } from "./test/harness.ts";
 
@@ -579,6 +580,8 @@ describe("cancel_turn", () => {
     // The runner holds each turn.stop, so the turn still runs at the
     // repeat cancel. Only the first cancel writes a row.
     const [huskId] = [...host.agent.husks.keys()] as string[];
+    // The runner must have the turn, or it ignores the turn.stop (#895).
+    await untilRunnerHas(host, huskId as string, running);
     const runner = host.runnerFor(huskId as string) as unknown as {
       receive: (message: { type: string }) => void;
     };

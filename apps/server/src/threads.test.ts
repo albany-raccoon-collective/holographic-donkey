@@ -32,6 +32,7 @@ import {
   readyTemplate,
   startServer,
   until,
+  untilRunnerHas,
   WEB_ORIGIN,
 } from "./test/harness.ts";
 import {
@@ -1709,7 +1710,9 @@ describe("GitHub tokens", () => {
       await h.db.query("SELECT * FROM github_connections"),
     );
     expect(stored).not.toContain(scoped?.from as string);
-    // After the turn ends, the husk gets no GitHub token.
+    // After the turn ends, the husk gets no GitHub token. The runner must
+    // have the turn, or it ignores the turn.stop of the cancel (#895).
+    await untilRunnerHas(host, huskId as string, turnId);
     await bob.client.req(
       "POST",
       `/api/threads/${threadId}/turns/${turnId}/cancel`,
@@ -2729,6 +2732,9 @@ describe("husk git tokens (#43)", () => {
     const { alice, threadId, turnId, huskId, host, write } =
       await runningTurn();
     await write();
+    // The runner must have the turn, or it ignores the turn.stop of the
+    // cancel (#895).
+    await untilRunnerHas(host, huskId, turnId);
     await alice.client.req(
       "POST",
       `/api/threads/${threadId}/turns/${turnId}/cancel`,
@@ -3859,8 +3865,9 @@ describe("model proxy", () => {
     const host = await connectHost(h, "host-1", {
       runner: { autoComplete: false },
     });
+    const turnId = crypto.randomUUID();
     await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
-      turnId: crypto.randomUUID(),
+      turnId,
       text: "Hi",
     });
     await until(
@@ -3869,6 +3876,9 @@ describe("model proxy", () => {
     const [huskId] = [...host.agent.husks.keys()] as string[];
     const reply = await host.agent.requestTurnToken(huskId as string);
     if (!reply.ok || reply.kind !== "turn") throw new Error("no token");
+    // The reject fails the turn with a turn.stop. The runner must have the
+    // turn, or it ignores the stop (#895).
+    await untilRunnerHas(host, huskId as string, turnId);
     h.anthropic.answer = "reject";
     expect((await call(reply.token)).status).toBe(401);
     await until(

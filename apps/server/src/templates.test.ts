@@ -2255,4 +2255,261 @@ describe("a failed nested Incus build (#437)", () => {
     ]);
     expect(row?.reason).toContain("no token to clone");
   });
+
+  describe("an old failed build (#875)", () => {
+    const OLD_ERROR = "Failed to create volume: disk is larger than 400GiB";
+
+    /** A failed nested build row, `daysAgo` days old. */
+    async function failedRow(
+      projectId: string,
+      commit: string | null,
+      daysAgo: number,
+    ): Promise<string> {
+      const id = crypto.randomUUID();
+      await h.db.query(
+        `INSERT INTO templates (id, project_id, host_id, base_commit, build_job_id, state, reason, built_at, nested_incus, created_at)
+         VALUES ($1, $2, 'host-1', $3, $4, 'failed', $5, $6, true, now() - make_interval(days => $7))`,
+        [
+          id,
+          projectId,
+          commit,
+          `build:${id}`,
+          OLD_ERROR,
+          new Date(h.clock.t),
+          daysAgo,
+        ],
+      );
+      return id;
+    }
+
+    /** A nested ready template row `tpl-old`, 1 day old, in `state`. */
+    async function oldTemplate(
+      projectId: string,
+      state: "ready" | "gone",
+    ): Promise<string> {
+      const id = await readyTemplate(h, projectId, "host-1", "tpl-old");
+      await h.db.query(
+        "UPDATE templates SET nested_incus = true, state = $2, created_at = now() - interval '1 day' WHERE id = $1",
+        [id, state],
+      );
+      return id;
+    }
+
+    /** The project's known base branch head, as a poll records it. */
+    const knownHead = (projectId: string, commit: string) =>
+      h.db.query(
+        "UPDATE projects SET head_branch = base_branch, head_commit = $2 WHERE id = $1",
+        [projectId, commit],
+      );
+
+    const completed = async (user: ActiveUser, threadId: string) =>
+      (await turns(user, threadId)).every(
+        (turn: { status: string }) => turn.status === "completed",
+      );
+
+    test("a gone template and an older failed row: the turn waits, one build starts, and the turn completes", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      // The host connects after the project, so only the turn builds.
+      const host = await connectHost(h, "host-1", {
+        host: { autoComplete: false, templates: [] },
+      });
+      await failedRow(projectId, DEFAULT_HEAD, 3);
+      await oldTemplate(projectId, "gone");
+      const threadId = await thread(alice, projectId);
+      await send(alice, threadId);
+      await until(
+        async () => (await turns(alice, threadId))[0]?.waiting === "template",
+      );
+      await until(() => builds(host.agent).length === 1);
+      host.agent.completeJobs();
+      await until(async () => {
+        host.agent.completeJobs();
+        return completed(alice, threadId);
+      });
+      expect(builds(host.agent)).toHaveLength(1);
+      const [built] = await h.db.query(
+        "SELECT name FROM templates WHERE project_id = $1 AND state = 'ready'",
+        [projectId],
+      );
+      expect(await spawnJob(host.agent)).toMatchObject({
+        template: built?.name,
+      });
+    });
+
+    test("a turn that comes while the build after a missing template reads the head waits, and does not fail", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      // The host has no templates, as after husk-base changed.
+      const host = await connectHost(h, "host-1", {
+        host: {
+          templates: [],
+          // Room for both husks.
+          capacity: {
+            cpus: { total: 32, free: 32 },
+            memoryMiB: { total: 64000, free: 64000 },
+            diskGiB: { total: 500, free: 500 },
+            gpus: [],
+          },
+        },
+      });
+      await failedRow(projectId, DEFAULT_HEAD, 3);
+      await oldTemplate(projectId, "ready");
+      // Hold each head read until `release`.
+      const github = h.github;
+      const read = github.branchHead.bind(github);
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      github.branchHead = async (...args) => {
+        reads++;
+        await held;
+        return read(...args);
+      };
+      const first = await thread(alice, projectId);
+      await send(alice, first);
+      // The spawn got no-template, and the build waits on the head.
+      await until(() => reads === 1);
+      expect(spawns(host.agent)).toHaveLength(1);
+      const second = await thread(alice, projectId);
+      await send(alice, second);
+      await until(
+        async () => (await turns(alice, second))[0]?.waiting === "template",
+      );
+      expect((await turns(alice, second))[0].status).toBe("queued");
+      release();
+      await until(
+        async () =>
+          (await completed(alice, first)) && (await completed(alice, second)),
+      );
+      expect(builds(host.agent)).toHaveLength(1);
+    });
+
+    test("a missing template returns only after its new build has a row", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      await connectHost(h, "host-1", { host: { autoComplete: false } });
+      const old = await oldTemplate(projectId, "ready");
+      await h.app.services.templates.missing(old);
+      const rows = await h.db.query(
+        "SELECT state FROM templates WHERE project_id = $1 AND host_id = 'host-1' AND state = 'building'",
+        [projectId],
+      );
+      expect(rows).toHaveLength(1);
+    });
+
+    test("a missing template on a host that cannot build it logs a warning with the project and host", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      await connectHost(h, "host-1", {
+        host: { autoComplete: false, instanceKind: "container" },
+      });
+      const old = await oldTemplate(projectId, "ready");
+      await h.app.services.templates.missing(old);
+      const warned = h.lines
+        .map((line) => JSON.parse(line))
+        .find(
+          (line) =>
+            line.message === "no template build after a missing template",
+        );
+      expect(warned).toMatchObject({
+        level: "warn",
+        projectId,
+        hostId: "host-1",
+      });
+    });
+
+    test("a failed row at an older commit than the head builds the head, and the turn waits and completes", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      const host = await connectHost(h, "host-1", {
+        host: { autoComplete: false },
+      });
+      h.github.heads.set(REPO, NEW_HEAD);
+      await knownHead(projectId, NEW_HEAD);
+      await failedRow(projectId, DEFAULT_HEAD, 3);
+      const threadId = await thread(alice, projectId);
+      await send(alice, threadId);
+      await until(
+        async () => (await turns(alice, threadId))[0]?.waiting === "template",
+      );
+      await until(() => builds(host.agent).length === 1);
+      expect(await job(builds(host.agent)[0] as string)).toMatchObject({
+        baseCommit: NEW_HEAD,
+      });
+      await until(async () => {
+        host.agent.completeJobs();
+        return completed(alice, threadId);
+      });
+    });
+
+    test("a failed row with no known head fails the turn with its error, and builds nothing", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      const host = await connectHost(h, "host-1", {
+        host: { autoComplete: false },
+      });
+      const [known] = await h.db.query(
+        "SELECT head_commit FROM projects WHERE id = $1",
+        [projectId],
+      );
+      expect(known?.head_commit).toBeNull();
+      await failedRow(projectId, DEFAULT_HEAD, 3);
+      const threadId = await thread(alice, projectId);
+      await send(alice, threadId);
+      await until(
+        async () => (await turns(alice, threadId))[0]?.status === "failed",
+      );
+      expect((await turns(alice, threadId))[0].reason).toBe(
+        failedText(OLD_ERROR),
+      );
+      await delivered("host-1", host.agent);
+      expect(builds(host.agent)).toHaveLength(0);
+    });
+
+    test("a failed row with no commit fails the turn with its error, also with a known head", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      const host = await connectHost(h, "host-1", {
+        host: { autoComplete: false },
+      });
+      await knownHead(projectId, NEW_HEAD);
+      // As when the control plane could not read the head.
+      await failedRow(projectId, null, 3);
+      const threadId = await thread(alice, projectId);
+      await send(alice, threadId);
+      await until(
+        async () => (await turns(alice, threadId))[0]?.status === "failed",
+      );
+      expect((await turns(alice, threadId))[0].reason).toBe(
+        failedText(OLD_ERROR),
+      );
+      await delivered("host-1", host.agent);
+      expect(builds(host.agent)).toHaveLength(0);
+    });
+
+    test("a failed row at the head fails the turn with its error, and builds nothing", async () => {
+      const alice = await owner();
+      const projectId = await nestedProject(alice);
+      const host = await connectHost(h, "host-1", {
+        host: { autoComplete: false },
+      });
+      h.github.heads.set(REPO, NEW_HEAD);
+      await knownHead(projectId, NEW_HEAD);
+      await failedRow(projectId, NEW_HEAD, 3);
+      const threadId = await thread(alice, projectId);
+      await send(alice, threadId);
+      await until(
+        async () => (await turns(alice, threadId))[0]?.status === "failed",
+      );
+      expect((await turns(alice, threadId))[0].reason).toBe(
+        failedText(OLD_ERROR),
+      );
+      await delivered("host-1", host.agent);
+      expect(builds(host.agent)).toHaveLength(0);
+      expect(spawns(host.agent)).toHaveLength(0);
+    });
+  });
 });

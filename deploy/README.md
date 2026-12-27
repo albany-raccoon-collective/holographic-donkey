@@ -8,6 +8,7 @@ Owned by the **tooling** track (`track:tooling`).
 
 - A machine with Ubuntu 24.04 or Debian 12, root access, and a LAN address.
   Husks are VMs, so the CPU must support virtualization (KVM).
+  A second machine can run husks as containers in place of VMs, and then needs no KVM; see [Container hosts](#container-hosts).
   The containers and the husks run Ubuntu 26.04 on either machine OS.
 - At least 16 GiB of free memory: 6 GiB for the control plane, 2 GiB for the host agent and the system, 4 GiB for one husk, and 4 GiB for a template build.
   Each 4 GiB more gives room for one more running husk.
@@ -139,7 +140,7 @@ At the end, it prints the next steps:
 | `auto-update on --approvers <ids>` \| `off` | Turns on or off the timer that updates by itself to the newest commit on the branch that a person approved on GitHub and that passes CI. Off by default; see [Auto-update](#auto-update). |
 | `upgrade-control` \| `upgrade-control finish` \| `upgrade-control undo` | Moves an older `hd-control` to a new Ubuntu 26.04 container with Postgres 18 and keeps the old one, stopped, as `hd-control-old`; see [Upgrade hd-control to Ubuntu 26.04](#upgrade-hd-control-to-ubuntu-2604). `finish` deletes the old container, and `undo` goes back to it. |
 | `upgrade-host` \| `upgrade-host finish` \| `upgrade-host undo` | Moves an older `hd-host` to a new Ubuntu 26.04 container with its host token, Incus client key, settings, and state, and keeps the old one, stopped, as `hd-host-old`; see [Upgrade hd-host to Ubuntu 26.04](#upgrade-hd-host-to-ubuntu-2604). `finish` deletes the old container, and `undo` goes back to it. |
-| `status` | Shows the objects that `hd-setup` made, the containers, the services, for each host agent its last connect or disconnect and its last capacity report, and the state of auto-update |
+| `status` | Shows the husk kind (`vm` or `container`), the objects that `hd-setup` made, the containers, the services, for each host agent its last connect or disconnect and its last capacity report, and the state of auto-update |
 | `uninstall` | Removes every container, project, network, ACL, trusted certificate, UFW rule, and service that `hd-setup` made, and nothing else. It keeps a final database dump in `/var/backups/holographic-donkey` and the credential key in `/var/backups/holographic-donkey-key`. Give `--purge` to delete those too. Incus stays installed. |
 
 Run `hd-setup` with no command to see every option.
@@ -230,6 +231,26 @@ With 0, the plan is the same as without the flag.
 - With the `--husk-*` limits, `install` needs `--running-husks`, because it cannot find the count from the limits.
 - The stopped husks stay planned at the plain size.
 
+### Host free space
+
+A storage pool on a file, such as a loop file of btrfs, can be sparse: the file takes space on the host file system only as the pool fills ([#864](https://github.com/albany-raccoon-collective/holographic-donkey/issues/864)).
+The pool then says that it has its full size free, but the host file system that holds the file can have less.
+If that file system fills, writes into the pool fail in each VM and container on it.
+The host agent runs in a container and cannot see the host file system, so `hd-setup` checks it on the host.
+
+- `hd-setup status` shows a line for each storage pool whose source is a file: the file, its size limit, the space that it uses now, and the free space of the host file system that holds it.
+- A pool on a block device or on a directory gets no line.
+- If the host free space is less than the space that the pool can still grow (its size limit minus its use), `status` shows a `WARNING` line.
+- Each auto-update check writes a journal line `Warning: the host file system of ... has only ... free` when that file system has less than 50 GiB free. The line does not stop the check or the update.
+- To change the limit, set `HD_HOST_FREE_WARN_GIB` (whole GiB) for the check: `sudo systemctl edit hd-auto-update.service`, then add `[Service]` and `Environment=HD_HOST_FREE_WARN_GIB=100`.
+- `journalctl -u hd-auto-update | grep 'host file system'` shows these lines.
+
+When you see the warning or the line, do one of these:
+
+1. Make more free space on the host file system: delete files that you do not need, or grow the host disk and its file system.
+2. Shrink the room of the pool to grow: give the pool a smaller size limit if its file system can shrink, or move its file to a file system with more free space.
+3. Do not let the pool grow more than the host free space: keep fewer husks and images in it.
+
 ## Auto-update
 
 Auto-update updates the control plane's machine by itself when a person approves a new commit on the branch on GitHub and the commit passes CI.
@@ -265,12 +286,19 @@ Every 5 minutes, the timer does these steps:
    If that commit is deployed, the check stops here.
 2. It finds the newest commit after the deployed commit that a person approved.
    See [The approval gate](#the-approval-gate).
-3. It takes that commit only if the commit is newer than the deployed commit, its check run `check` has the conclusion `success`, and its check run `test-incus` has the conclusion `success` or has no run.
-   `test-incus` runs only for a commit that changes the paths in `.github/workflows/incus.yml`.
+3. It takes that commit only if the commit is newer than the deployed commit, its check run `check` has the conclusion `success`, and its check runs `test-incus` and `test-incus-container` have the conclusion `success` or have no run.
+   `test-incus` (VM husks) and `test-incus-container` (container husks) run only for a commit that changes the paths in `.github/workflows/incus.yml`.
    Any other state, such as pending, failure, or cancelled, means no update, and the timer checks again later.
 4. It waits until no turn is `running`.
    If turns still run 1 hour after the first wait started, it updates anyway.
    The wait start is in a file, so a reboot does not reset it.
+   It does not wait if the target commit keeps the host protocol version (#772).
+   It reads `PROTOCOL_VERSION` in `packages/protocol/src/versioning.ts` at the deployed commit and at the target commit.
+   If both are numbers and equal, the update starts at once, and the journal says "No wait: the update keeps host protocol version <n>."
+   The restart takes some seconds, and running turns continue through it (#305).
+   If the versions differ, or a read fails, it waits as above.
+   It also waits as above if `needrestart -b` lists `incus.service` or `incus.socket`, because the update then restarts incusd, and that restart cuts the running husk turns (#797).
+   To always wait, set `HD_AUTO_RIDE_THROUGH=0`: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_AUTO_RIDE_THROUGH=0`.
 5. It updates the same way as `update`.
    Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
 6. It rebuilds `husk-base` if `husk/`, `packages/agent-runner/`, `packages/protocol/`, or `bun.lock` changed since the commit that `husk-base` was built from.
@@ -414,6 +442,7 @@ The order of updates:
 3. Every 5 minutes, the timer on the second machine reads `GET /hosts/release` from `hd-host`, with the host token and the control plane's CA.
 4. It installs that commit in `hd-host` only if the commit is on the branch, newer than the commit in `hd-host`, and a person approved it or a commit after it in the environment of the gate.
 5. It waits until no turn runs on this host, for 1 hour at most, as on the control plane.
+   It does not wait if the commit keeps the host protocol version of the commit in `hd-host`, as on the control plane.
 6. The health check: `hd-host-agent` runs, and within 60 seconds the control plane accepts its connection.
 7. On a failure, it installs the old commit again, writes the reason to `auto-update.failed`, and turns auto-update off. `hd-setup status` shows `FAILED` and the reason.
 8. After each check, and after `auto-update on`, `auto-update off`, and `update`, it sends its status to `PUT /hosts/auto-update` from `hd-host`, for the Admin page (#704).
@@ -553,6 +582,86 @@ sudo ~/holographic-donkey/deploy/hd-setup add-host --control-address <control pl
 ```
 
 It asks for the token without an echo.
+
+## Container hosts
+
+A host added with `add-host` can run its husks as unprivileged Incus system containers in place of VMs ([#56](https://github.com/albany-raccoon-collective/holographic-donkey/issues/56)).
+VMs stay the default.
+The kind is one setting for each host, and the person who owns the host chooses it.
+
+```sh
+sudo ~/holographic-donkey/deploy/hd-setup add-host --husk-kind container --control-address <control plane LAN address> --ca-file caddy-root.crt
+```
+
+### The risk that a container host takes on
+
+**A container shares the kernel of the host machine. A VM has its own kernel.**
+
+Public repos bring untrusted code into each husk: dependency install scripts, build scripts, and prompt injection through issues and files that makes the agent run commands. In a container, that code calls the host's kernel directly. Seccomp, AppArmor, and the user namespace block many calls, but they do not block a bug in the kernel itself. If the code uses one kernel bug to get out of its container, it is root on the host machine. Then it can:
+
+- read and change every other husk on that host: their repos, their `~/.env` files with personal and project secrets, their Claude Code sessions, and their turn tokens while turns run;
+- read the backups and the project templates on the host, which can hold project secrets that `.agents/setup` wrote;
+- use the host agent's Incus certificate and host token, and ask the control plane for GitHub tokens for the husks on that host;
+- if the control plane runs on the same machine (as on `chocolate`): read the database and the credential key, so every user's Anthropic credential, GitHub token, and secret;
+- reach every device on the LAN from the host.
+
+In a VM, the same kernel bug stays inside that husk. To get out, the code needs a second bug in QEMU or KVM.
+
+So a container host is safe only if everyone who can start a thread on it trusts every repo that runs on it, and the host's kernel gets security updates quickly.
+
+`add-host --husk-kind container` prints this text, and goes on only after you type `containers`.
+`--yes` does not skip this question.
+`--accept-container-risk` accepts the risk without the question, for a script.
+A later run of a container host does not ask again.
+
+`install` refuses `--husk-kind container` and changes nothing.
+On the control plane's machine, an escape from one container reaches the database and the credential key, so the credentials of every user.
+
+### What a container host does
+
+- It skips the KVM check.
+- If Incus has no storage pool, it makes the btrfs pool `hd` on a loop file in `/var/lib/incus`.
+  Its size is the husk disk limit, 20 GiB for `hd-host`, and 10 GiB for images.
+  If the file system has less free space, it stops.
+  `uninstall` deletes this pool.
+- If the pool uses the `dir` driver, it stops before it changes anything.
+  `dir` does not limit the disk of a container, so one husk could fill the disk of the machine.
+  Use a pool with disk quotas, such as btrfs, zfs, or lvm.
+- It asks for a memory overcommit factor, from 1 to 10, default 2, or takes it from `--memory-overcommit <n>`.
+  The planned memory limit of the project `husks` is this factor times the plan of a VM host.
+  Incus counts the configured memory of each container in the limit, also of a stopped or frozen one, but a container uses only the memory that its processes use.
+  Each husk keeps its own memory limit, so one husk cannot take more than its size.
+  If many husks use their full size at the same time, the kernel stops processes in husks.
+  The factor applies only when `hd-setup` plans the limit; `--husk-memory` gives the limit as it is, and a later run keeps the limit of the earlier run.
+  The running count (`HD_RUNNING_HUSKS`), the instances, and the disk limit stay as for a VM host.
+- It sets `restricted.containers.privilege=unprivileged` and `restricted.containers.nesting=block` on the project `husks`.
+  The host agent refuses to start as `container` if the project allows privileged containers or nesting, or if the pool uses `dir`.
+- It writes `HD_INSTANCE_KIND=container` in `/etc/holographic-donkey/host-agent.env` in `hd-host`, and builds `husk-base` as a container.
+  `update` and auto-update build `husk-base` again with the same kind.
+- It refuses `--nested-husks` above 0: containers do not allow nesting, so a project with nested Incus runs only on a VM host ([#809](https://github.com/albany-raccoon-collective/holographic-donkey/issues/809)).
+- The husks use the same bridge `hdhusk0`, the same ACL `hd-husks`, the same port isolation, and the same `hd-husk-input` nftables rules as VM husks.
+  The rules are the same for both kinds, but no test with real container husks has checked them yet.
+
+To change the kind of a host, run `add-host` again with the other `--husk-kind`.
+`hd-setup` refuses while the project `husks` has husks, and says which ones.
+`husk-base` and the project templates do not count.
+Wait until the husks are deleted, or delete them, then run `add-host` again.
+It then builds `husk-base` again as the new kind, and the host agent finds the old templates stale and builds new ones.
+
+### Container numbers
+
+Measured on an Incus host for #56:
+
+| | Container | VM |
+| --- | --- | --- |
+| Memory of an idle husk | 61 MiB | The memory that its guest touched, up to its size |
+| Start to a running service | 2.5 to 2.8 s | 8.5 to 8.8 s to the first `incus exec` |
+| Pause (freeze) | 41 to 46 ms | |
+| Resume to the first `incus exec` | 99 to 117 ms | |
+| Copy of a husk with its own UID map | 0.1 to 1.0 s | |
+
+In a container, `df /` shows the size of the whole pool, not the husk's disk limit.
+The limit still applies.
 
 ## How it fits together
 

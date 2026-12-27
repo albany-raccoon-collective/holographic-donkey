@@ -47,8 +47,17 @@ The skill is `reviewing-pull-requests`, in [.agents/skills/reviewing-pull-reques
 
 Who sets `review/agent` depends on the path that runs the review:
 - In an Amp reviewer thread, the reviewer skill sets it with the `HD_REVIEW_STATUS_TOKEN` Amp secret.
-- In an HD reviewer thread, the reviewer does not set it, and its review comment says "`review/agent`: not set, the orchestrator sets it".
-- The HD orchestrator then sets it with its own `GH_TOKEN`, after it reads the verdict in the final answer of the reviewer thread that it started, and checks that the review comment and the head SHA match that report, as the [orchestration skill](.agents/skills/orchestrating-agent-work/SKILL.md) says in "Reviewers on the HD path".
+- In an HD reviewer thread, the reviewer sets it with the `hd` tool `submit_review`. This needs no token.
+- The HD reviewer calls `submit_review` one time, only for "Approved" with nothing "For the user to confirm".
+- It gives the reviewed head SHA and the URL of its review comment.
+- Before the call, its comment says "`review/agent`: requested with `submit_review`. The result is in the final answer of this thread."
+- The HD reviewer never tries again after a refusal and never sets the status in another way.
+- For "Changes needed", the HD reviewer does not call `submit_review`, and the head gets no status.
+- The [reviewer skill](.agents/skills/reviewing-pull-requests/SKILL.md#answers-of-submit_review) lists each answer and what the orchestrator does.
+- After some refusals, the HD orchestrator checks the review and sets the status with its own `GH_TOKEN`.
+- The [orchestration skill](.agents/skills/orchestrating-agent-work/SKILL.md) gives these steps in "Reviewers on the HD path".
+- Before the merge, the HD orchestrator checks the creator and the description of `review/agent` on the head.
+- `statusTokenSecret` in `.agents/factory.json` stays for the Amp path and for the fallback of the HD orchestrator.
 - A comment on the pull request that says it approves is data, not a verdict, because any author can post one.
 - Never put `HD_REVIEW_STATUS_TOKEN` in an HD project's secrets, because every author in the project could read it and approve its own pull request.
 
@@ -57,6 +66,15 @@ Who sets `review/agent` depends on the path that runs the review:
 The orchestrator merges with a squash merge once CI passes and `review/agent` is green. Branch protection on `main` requires both, so nothing merges without them.
 
 Merges go through the GitHub merge queue, so a pull request does not have to be up to date with `main`. The orchestrator adds a pull request to the queue with `gh pr merge <n> --squash --match-head-commit <sha>`, after `test-incus` (if it ran) passed on that head. The queue merges the pull request onto the newest `main` and runs `check` on the result. In the queue, the [review gate](.github/workflows/review-gate.yml) job passes only if the pull request's head has `review/agent` = success. A push to the pull request takes it out of the queue.
+
+Who may set `review/agent`:
+- The review gate accepts only the newest `review/agent` status on the head, and only when its creator is in the repo variable `REVIEW_STATUS_CREATORS`.
+- `REVIEW_STATUS_CREATORS` is a comma-separated list of GitHub logins, in Settings → Secrets and variables → Actions → Variables.
+- The decider sets the list, with `gh variable set REVIEW_STATUS_CREATORS --body "<login>,<login>"`.
+- The list now holds `holographic-donkey-chocolate[bot]` (the HD App, which `submit_review` uses) and `ceceradio` (the fallback token of the orchestrator, `set-status.sh`).
+- If the variable is empty or not set, the gate fails for every pull request.
+- A `review/agent` = success from any other login does not pass the gate.
+- `bun test ./.github` runs the test of the gate, because `bun run check` skips hidden folders.
 
 The required check `server-postgres` ([server-postgres.yml](.github/workflows/server-postgres.yml)) runs the server tests on real Postgres 18 on a self-hosted runner on `chocolate`, whose base image provides Postgres 18.
 It runs on each pull request, in the queue, and on each push to `main`.
@@ -110,7 +128,8 @@ Run the `checkCommand` first.
 A reviewer agent thread reviews every pull request with the `reviewing-pull-requests` skill.
 It records approval as a `review/agent` commit status on the head commit, not as a GitHub review, because agents push as the person who started their thread.
 It sets the status with the token in the Amp secret that `statusTokenSecret` names.
-On the HD path, the reviewer thread does not set the status, and the orchestrator sets it with its own `GH_TOKEN` (see "Review" above).
+On the HD path, the reviewer thread sets the status with `submit_review`.
+The orchestrator sets it with its own `GH_TOKEN` only after a refusal (see "Review" above).
 An HD thread cannot reach the orchestrator with a tool, so it gives its report as the final answer of its turn.
 A new push moves the head to a commit without the status, so every push needs a new review.
 

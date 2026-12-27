@@ -8,6 +8,13 @@ name: Review gate
 # and ref, so the gate of each pull request runs. The ruleset setting
 # "Require all queue entries to pass required checks" keeps a failed entry
 # out of the queue.
+#
+# Any token with "Commit statuses: write" can set a commit status, and the
+# ruleset cannot pin its source (#776, #867). So the gate also requires that
+# the newest `review/agent` status was set by a login in the repo variable
+# REVIEW_STATUS_CREATORS (a comma-separated list). If the variable is empty
+# or not set, the gate fails. The test .github/review-gate.test.ts runs the
+# script of this step with a fake `gh`.
 
 on:
   merge_group:
@@ -27,8 +34,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          REVIEW_STATUS_CREATORS: ${{ vars.REVIEW_STATUS_CREATORS }}
         run: |
           set -euo pipefail
+          # Fail closed: without an allow list, no status is accepted.
+          creators=${REVIEW_STATUS_CREATORS:-}
+          if [[ -z ${creators//[[:space:],]/} ]]; then
+            echo "The repo variable REVIEW_STATUS_CREATORS is empty or not set."
+            echo "Set it to the comma-separated logins that may set review/agent."
+            exit 1
+          fi
           # The queue ref is gh-readonly-queue/<base>/pr-<number>-<base sha>.
           re='^(refs/heads/)?gh-readonly-queue/main/pr-([0-9]+)-[0-9a-f]{40}$'
           if [[ ! $QUEUE_REF =~ $re ]]; then
@@ -37,7 +52,27 @@ jobs:
           fi
           pr=${BASH_REMATCH[2]}
           head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
-          state=$(gh api "repos/$REPO/commits/$head/status" \
-            --jq '[.statuses[] | select(.context == "review/agent")][0].state // "missing"')
-          echo "PR #$pr head $head: review/agent is $state"
-          [[ $state == success ]]
+          # Read /statuses, not /status: only /statuses gives the creator of
+          # each status. It lists the statuses newest first, so the first
+          # `review/agent` entry is the current one.
+          statuses=$(gh api --paginate --slurp \
+            "repos/$REPO/commits/$head/statuses?per_page=100")
+          newest=$(jq -c 'add // [] | map(select(.context == "review/agent")) | .[0] // {}' \
+            <<<"$statuses")
+          state=$(jq -r '.state // "missing"' <<<"$newest")
+          creator=$(jq -r '.creator.login // ""' <<<"$newest")
+          echo "PR #$pr head $head: review/agent is $state, set by ${creator:-nobody}"
+          if [[ $state != success ]]; then
+            exit 1
+          fi
+          IFS=',' read -ra logins <<<"$creators"
+          for login in "${logins[@]}"; do
+            login=${login//[[:space:]]/}
+            # GitHub logins are not case-sensitive.
+            if [[ -n $login && ${login,,} == "${creator,,}" ]]; then
+              echo "$creator is in REVIEW_STATUS_CREATORS."
+              exit 0
+            fi
+          done
+          echo "$creator is not in REVIEW_STATUS_CREATORS, so this review/agent does not count."
+          exit 1

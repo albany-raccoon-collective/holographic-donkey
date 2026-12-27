@@ -67,6 +67,15 @@ The orchestrator merges with a squash merge once CI passes and `review/agent` is
 
 Merges go through the GitHub merge queue, so a pull request does not have to be up to date with `main`. The orchestrator adds a pull request to the queue with `gh pr merge <n> --squash --match-head-commit <sha>`, after `test-incus` (if it ran) passed on that head. The queue merges the pull request onto the newest `main` and runs `check` on the result. In the queue, the [review gate](.github/workflows/review-gate.yml) job passes only if the pull request's head has `review/agent` = success. A push to the pull request takes it out of the queue.
 
+Who may set `review/agent`:
+- The review gate accepts only the newest `review/agent` status on the head, and only when its creator is in the repo variable `REVIEW_STATUS_CREATORS`.
+- `REVIEW_STATUS_CREATORS` is a comma-separated list of GitHub logins, in Settings → Secrets and variables → Actions → Variables.
+- The decider sets the list, with `gh variable set REVIEW_STATUS_CREATORS --body "<login>,<login>"`.
+- The list now holds `holographic-donkey-chocolate[bot]` (the HD App, which `submit_review` uses) and `ceceradio` (the fallback token of the orchestrator, `set-status.sh`).
+- If the variable is empty or not set, the gate fails for every pull request.
+- A `review/agent` = success from any other login does not pass the gate.
+- `bun test ./.github` runs the test of the gate, because `bun run check` skips hidden folders.
+
 The required check `server-postgres` ([server-postgres.yml](.github/workflows/server-postgres.yml)) runs the server tests on real Postgres 18 on a self-hosted runner on `chocolate`, whose base image provides Postgres 18.
 It runs on each pull request, in the queue, and on each push to `main`.
 

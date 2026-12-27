@@ -17,3 +17,5 @@ jobs:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - run: bun run check
+      # `bun run check` skips hidden folders. This runs the review gate test.
+      - run: bun test ./.github

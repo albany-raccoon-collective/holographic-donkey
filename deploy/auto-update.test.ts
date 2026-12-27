@@ -133,7 +133,9 @@ function sh(body: string, env: Record<string, string> = {}, cli = false) {
   const vars = `state_dir=${dir} backups=/var/backups/holographic-donkey deploy=${dir}/deploy
 state=${dir}/setup-state`;
   // No real needrestart: its config and its binary are in the test directory.
-  const noNeedrestart = `needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart`;
+  // No real /proc either: running_ci_jobs reads ${dir}/proc, which a test
+  // fills with fakeProc (#862).
+  const noNeedrestart = `needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart proc_root=${dir}/proc`;
   const source = cli
     ? `
 . ${hdSetup}
@@ -442,7 +444,9 @@ incus() {
 
 test("a run restarts the held units that use an old library only after the wait for idle, and before the update", () => {
   sh(`${heldIncus}auto_run`, { RUNNING: "2" });
-  expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 2 turn(s) and 0 CI job(s) run.",
+  );
   expect(read("calls")).toBe("");
   expect(read("conf.d/50-holographic-donkey.conf")).toBe("");
 
@@ -3088,7 +3092,9 @@ test("an update that keeps the host protocol version waits for idle if needresta
     expect(r.out).toContain(
       `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
     );
-    expect(value("LAST_RESULT")).toStartWith("waiting: 2 turn(s) run.");
+    expect(value("LAST_RESULT")).toStartWith(
+      "waiting: 2 turn(s) and 0 CI job(s) run.",
+    );
     expect(read("calls")).toBe("");
     // With no turn running, it restarts incusd, then updates.
     sh(`${held}auto_run`, { ...same, RUNNING: "0" });
@@ -3132,7 +3138,7 @@ test("on a second machine, an update that keeps the host protocol version waits 
       `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
     );
     expect(value("LAST_RESULT")).toStartWith(
-      "waiting: 2 turn(s) run on this host.",
+      "waiting: 2 turn(s) and 0 CI job(s) run on this host.",
     );
     expect(read("calls")).toBe("");
   }
@@ -3146,4 +3152,177 @@ test("on a second machine, an update that keeps the host protocol version waits 
     "No wait: the update keeps host protocol version 19.",
   );
   expect(read("calls")).toContain(`update ${NEW} hd-host`);
+});
+
+// A fake /proc for running_ci_jobs (#862): one folder for each PID, with
+// its comm and cgroup files. A null cgroup gives no cgroup file, as for a
+// PID that exits while the function reads it. The cgroup form is the one
+// that the host checks on #862 show for a runner container on chocolate.
+const runnerCgroup = (container: string, project = "ci-runners") =>
+  `0::/lxc.payload.${project}_${container}/.lxc\n`;
+const fakeProc = (pids: Record<string, [string | null, string | null]>) => {
+  rmSync(join(dir, "proc"), { recursive: true, force: true });
+  mkdirSync(join(dir, "proc"));
+  for (const [pid, [comm, cgroup]] of Object.entries(pids)) {
+    mkdirSync(join(dir, "proc", pid));
+    if (comm !== null) writeFileSync(join(dir, "proc", pid, "comm"), comm);
+    if (cgroup !== null) {
+      writeFileSync(join(dir, "proc", pid, "cgroup"), cgroup);
+    }
+  }
+};
+// One CI job in slot 1, and its listener in the same container cgroup.
+const oneJob = {
+  "1026765": ["Runner.Worker\n", runnerCgroup("ghr-20261227-055918")],
+  "1026001": ["Runner.Listener\n", runnerCgroup("ghr-20261227-055918")],
+} as const;
+
+test("running_ci_jobs counts only the Runner.Worker processes in the cgroup of a runner project", () => {
+  const count = (body = "") => sh(`${body}\nrunning_ci_jobs`).out;
+  // No proc folder, or no PID: no job.
+  expect(count()).toBe("0\n");
+  fakeProc({
+    // Counts: a worker in a ci-runners container, also in the v1 form.
+    "1026765": ["Runner.Worker\n", runnerCgroup("ghr-20261227-055918")],
+    "2001": [
+      "Runner.Worker\n",
+      "12:pids:/lxc.payload.ci-runners_ghr2-x/.lxc\n",
+    ],
+    // Does not count: the listeners of the slots.
+    "1026001": ["Runner.Listener\n", runnerCgroup("ghr-20261227-055918")],
+    "1026002": ["Runner.Listener\n", runnerCgroup("ghr2-x")],
+    // Does not count: a worker in a husk, in another project with a longer
+    // name, in a container of the default project, and on the host.
+    "3001": ["Runner.Worker\n", runnerCgroup("hd-abc", "husks")],
+    "3002": ["Runner.Worker\n", runnerCgroup("ghr", "ci-runners2")],
+    "3003": ["Runner.Worker\n", "0::/lxc.payload.ci-runners/.lxc\n"],
+    "3004": ["Runner.Worker\n", "0::/system.slice/ci-runners_x.service\n"],
+    // Does not count: a worker that exits while the function reads it, and
+    // a PID with no comm.
+    "4001": ["Runner.Worker\n", null],
+    "4002": [null, runnerCgroup("ghr3-y")],
+    // Not a PID.
+    self: ["Runner.Worker\n", runnerCgroup("ghr3-y")],
+  });
+  expect(count()).toBe("2\n");
+  expect(count("ci_runner_projects='husks  ci-runners'")).toBe("3\n");
+  // An empty list turns off the count.
+  expect(count("ci_runner_projects=''")).toBe("0\n");
+  expect(count("ci_runner_projects=' '")).toBe("0\n");
+  // HD_CI_RUNNER_PROJECTS sets the list. The default is ci-runners.
+  const projects = (env: Record<string, string>) =>
+    sh('printf "%s|" "$ci_runner_projects"', env).out;
+  expect(projects({})).toBe("ci-runners|");
+  expect(projects({ HD_CI_RUNNER_PROJECTS: "" })).toBe("|");
+  expect(projects({ HD_CI_RUNNER_PROJECTS: "a b" })).toBe("a b|");
+});
+
+test("a run that restarts incusd waits for the CI jobs, a run that does not restart it does not, and the wait forces after 1 hour", () => {
+  fakeProc(oneJob);
+  // A held incus unit and one CI job: the update waits, also with no turn.
+  const w = sh(`${heldIncus}auto_run`, { RUNNING: "0" });
+  expect(w.code).toBe(0);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 0 turn(s) and 1 CI job(s) run. The update to bbbbbbbbbbbb starts when no turn and no CI job run, at the latest at ",
+  );
+  expect(read("calls")).toBe("");
+  const since = value("WAIT_SINCE");
+  expect(since).toMatch(/^\d+$/);
+  // A later check keeps the wait start, and counts turns and jobs together.
+  sh(`${later}\n${heldIncus}auto_run`, { RUNNING: "2" });
+  expect(tookLater(since)).toBe(true);
+  expect(value("WAIT_SINCE")).toBe(since);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 2 turn(s) and 1 CI job(s) run.",
+  );
+  expect(read("calls")).toBe("");
+
+  // After auto_max_wait from the same wait start: the update starts, and
+  // the journal gives the number of jobs that the restart can cut.
+  const f = sh(
+    `${heldIncus}aset WAIT_SINCE $(( $(date +%s) - 3600 )); auto_run`,
+    { RUNNING: "0" },
+  );
+  expect(f.code).toBe(0);
+  expect(f.out).toContain(
+    "0 turn(s) and 1 CI job(s) still run after the maximum wait. The update starts now. The restart of incusd can cut 1 CI job(s).",
+  );
+  expect(read("calls")).toStartWith("systemctl restart incus.service\n");
+  expect(read("calls")).toContain(`update ${NEW}\n`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+
+  // The job ends: the update starts at once.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  fakeProc({ "1026001": oneJob["1026001"] });
+  const g = sh(`${heldIncus}auto_run`, { RUNNING: "0" });
+  expect(g.out).toContain("No turn runs and no CI job runs.");
+  expect(read("calls")).toContain(`update ${NEW}\n`);
+
+  // No held incus unit and one CI job: the update does not wait for the
+  // job, and the wait for turns stays as before.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  fakeProc(oneJob);
+  const n = sh("auto_run", { RUNNING: "0" });
+  expect(n.out).toContain("No turn runs.");
+  expect(read("calls")).toContain(`update ${NEW}\n`);
+  rmSync(join(dir, "auto-update"), { force: true });
+  sh("auto_run", { RUNNING: "2" });
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 2 turn(s) run. The update to bbbbbbbbbbbb starts when no turn runs, at ",
+  );
+  // An empty HD_CI_RUNNER_PROJECTS turns off the count.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  sh(`${heldIncus}auto_run`, { RUNNING: "0", HD_CI_RUNNER_PROJECTS: "" });
+  expect(read("calls")).toContain(`update ${NEW}\n`);
+});
+
+test("on a second machine, a run that restarts incusd waits for the CI jobs of the host, a run that does not restart it does not, and the wait forces after 1 hour", () => {
+  fakeProc(oneJob);
+  const w = hostRun({}, heldIncus);
+  expect(w.code).toBe(0);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 0 turn(s) and 1 CI job(s) run on this host. The update to bbbbbbbbbbbb starts when no turn and no CI job run, at the latest at ",
+  );
+  expect(value("WAIT_TARGET")).toBe(NEW);
+  expect(read("calls")).toBe("");
+  const since = value("WAIT_SINCE");
+  expect(since).toMatch(/^\d+$/);
+  hostRun({ RELEASE: release({ runningTurns: 2 }) }, `${later}\n${heldIncus}`);
+  expect(tookLater(since)).toBe(true);
+  expect(value("WAIT_SINCE")).toBe(since);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 2 turn(s) and 1 CI job(s) run on this host.",
+  );
+  expect(read("calls")).toBe("");
+
+  const f = hostRun(
+    {},
+    `${heldIncus}aset WAIT_SINCE $(( $(date +%s) - 3600 ))`,
+  );
+  expect(f.code).toBe(0);
+  expect(f.out).toContain(
+    "0 turn(s) and 1 CI job(s) still run after the maximum wait. The update starts now. The restart of incusd can cut 1 CI job(s).",
+  );
+  expect(read("calls")).toStartWith("systemctl restart incus.service\n");
+  expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+
+  // No held incus unit and one CI job: no wait for the job.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  const n = hostRun();
+  expect(n.out).toContain("No turn runs on this host.");
+  expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
+  rmSync(join(dir, "auto-update"), { force: true });
+  hostRun({ RELEASE: release({ runningTurns: 2 }) });
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 2 turn(s) run on this host. The update to bbbbbbbbbbbb starts when no turn runs, at ",
+  );
 });

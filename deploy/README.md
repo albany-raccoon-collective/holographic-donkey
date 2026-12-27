@@ -298,6 +298,7 @@ Every 5 minutes, the timer does these steps:
    The restart takes some seconds, and running turns continue through it (#305).
    If the versions differ, or a read fails, it waits as above.
    It also waits as above if `needrestart -b` lists `incus.service` or `incus.socket`, because the update then restarts incusd, and that restart cuts the running husk turns (#797).
+   When the update restarts incusd, the wait also counts the running CI jobs on the self-hosted runners of this machine (#862); see [Security updates](#security-updates-needrestart).
    To always wait, set `HD_AUTO_RIDE_THROUGH=0`: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_AUTO_RIDE_THROUGH=0`.
 5. It updates the same way as `update`.
    Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
@@ -829,6 +830,14 @@ Auto-update does this after its wait for idle.
 It restarts each of these units that needrestart lists, `incus.service` first.
 It writes a line for each restart to its output, which for auto-update is the journal of `hd-auto-update`.
 It does not restart `hd-auto-update.service`, which runs the update, or `hd-backup.service`, which uses the new libraries at its next start.
+Before auto-update restarts `incus.service` or `incus.socket`, it also waits until no CI job runs on the self-hosted runners of this machine, because the restart cuts the jobs in the runner containers ([#862](https://github.com/albany-raccoon-collective/holographic-donkey/issues/862)).
+It counts each `Runner.Worker` process in `/proc` whose cgroup path has a segment `lxc.payload.<project>_<container>`, for each Incus project in `HD_CI_RUNNER_PROJECTS` (default `ci-runners`, a list separated by spaces).
+The GitHub runner starts one `Runner.Worker` process for each job, and the process stops when the job ends.
+The count needs no token, no GitHub API call, and no Incus API call.
+An empty `HD_CI_RUNNER_PROJECTS` turns off the count: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_CI_RUNNER_PROJECTS=`.
+The turns and the CI jobs share one wait start and one limit of 1 hour, so a stuck or fake worker cannot hold a security restart for longer.
+The result line gives both counts, for example `waiting: 0 turn(s) and 1 CI job(s) run.`, and at the forced start the journal gives the number of CI jobs that the restart can cut.
+An update that does not restart incusd does not wait for the CI jobs.
 After a restart of Incus, the update waits 60 seconds at most for the Incus API.
 If the API does not answer, the update stops before it changes a container, and auto-update tries again at its next check.
 The first auto-update to a commit with this change runs the earlier `deploy/` copy, so it does not write the file.

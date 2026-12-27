@@ -32,7 +32,7 @@ import {
   HostAutoUpdates,
   limitedText,
 } from "./host-auto-update.ts";
-import { HostReleases } from "./host-release.ts";
+import { HostReleases, noticeUpdate } from "./host-release.ts";
 import {
   type Auth,
   CSRF_COOKIE,
@@ -170,6 +170,11 @@ export interface App {
   portal: http.Server;
   /** `/tls-ask` and `/portal-names`, for Caddy and the machine's mDNS service. */
   internal: { fetch(req: Request): Promise<Response> };
+  /**
+   * Ends when the start-up check of the release commit and its notices
+   * (#880) ends. It never rejects. For tests.
+   */
+  started: Promise<void>;
   close(): void;
 }
 
@@ -354,6 +359,16 @@ export function createApp(deps: AppDeps): App {
       );
   };
   secrets.onThreadChanged = turns.onThreadChanged;
+  // An update that running turns rode through gives each thread a notice (#880).
+  const started = noticeUpdate({ db, now, file: config.releaseFile }).then(
+    (threads) => {
+      for (const threadId of threads) turns.onThreadChanged?.(threadId);
+      if (threads.length > 0) {
+        log.info("update notices posted", { threads: threads.length });
+      }
+    },
+    (error) => log.error("update notices not posted", { error }),
+  );
   secrets.onBuildFailed = (projectId) => templates.kickProject(projectId);
 
   // The model proxy, on the husk listener only. A rejected credential fails
@@ -980,6 +995,7 @@ export function createApp(deps: AppDeps): App {
     husk,
     portal: portals.server,
     internal: portals.internal,
+    started,
     close() {
       void mcp.close();
       portals.close();

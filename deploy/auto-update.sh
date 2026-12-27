@@ -894,8 +894,10 @@ push_release() {
 # restart of lxcfs can break the FUSE files under /proc of each running
 # container until the container restarts (#860). So needrestart must not
 # restart incus, incus-lxcfs, or the hd-* units (the "held" units).
-# The library is still updated. restart_held_units restarts the held units
-# at the next update of HD, when no turn runs.
+# The library is still updated. restart_held_units restarts incus and the
+# hd-* units at the next update of HD, when no turn runs. No update restarts
+# incus-lxcfs.service: it keeps the old library until the next reboot of the
+# host, and status shows a line for it.
 needrestart_conf=/etc/needrestart/conf.d/50-holographic-donkey.conf
 # The tests use another path.
 needrestart_bin=/usr/sbin/needrestart
@@ -916,7 +918,9 @@ needrestart_text() {
 # needrestart does not restart these units after a library update, because a
 # restart of incusd cuts the running husk turns and CI jobs, and a restart of
 # lxcfs can break /proc in the running containers (#860). hd-setup
-# restarts them at the next update of Holographic Donkey, when no turn runs.
+# restarts incus and the hd-* units at the next update of Holographic Donkey,
+# when no turn runs. incus-lxcfs.service gets the new library at the next
+# reboot of the host.
 $nrconf{override_rc}->{qr(^incus\.service\z)} = 0;
 $nrconf{override_rc}->{qr(^incus\.socket\z)} = 0;
 $nrconf{override_rc}->{qr(^incus-lxcfs\.service\z)} = 0;
@@ -933,28 +937,24 @@ ensure_needrestart() {
 }
 
 # Prints the held units to restart, one on each line, from the output $1 of
-# `needrestart -b`: each held unit that uses an old library, incus first,
-# then incus-lxcfs.service.
-# Not hd-auto-update.service, which runs this update, and not
-# hd-backup.service, a backup that its next start runs with the new
-# libraries.
+# `needrestart -b`: each held unit that uses an old library, incus first.
+# Not hd-auto-update.service, which runs this update, not hd-backup.service,
+# a backup that its next start runs with the new libraries, and not
+# incus-lxcfs.service, which only a reboot of the host restarts (#860).
 held_restarts() {
-  local line unit first=() lxcfs=() rest=()
+  local line unit first=() rest=()
   while IFS= read -r line; do
     [[ $line == 'NEEDRESTART-SVC: '* ]] || continue
     unit=${line#NEEDRESTART-SVC: }
     [[ $unit =~ ^[A-Za-z0-9@._:-]+$ ]] && held_unit "$unit" || continue
     case $unit in
-    hd-auto-update.service | hd-backup.service) ;;
+    hd-auto-update.service | hd-backup.service | incus-lxcfs.service) ;;
     incus.socket) first=(incus.socket "${first[@]}") ;;
     incus.service) first+=("$unit") ;;
-    incus-lxcfs.service) lxcfs=("$unit") ;;
     *) rest+=("$unit") ;;
     esac
   done <<<"$1"
-  if ((${#first[@]} + ${#lxcfs[@]} + ${#rest[@]})); then
-    printf '%s\n' "${first[@]}" "${lxcfs[@]}" "${rest[@]}"
-  fi
+  if ((${#first[@]} + ${#rest[@]})); then printf '%s\n' "${first[@]}" "${rest[@]}"; fi
 }
 
 # The step of an update after the wait for idle and before the install:
@@ -979,9 +979,10 @@ restart_held_units() {
     say "Warning: needrestart -b failed, so this update restarts no unit for a new library."
     return 0
   fi
+  if lxcfs_held "$out"; then say "$lxcfs_note"; fi
   mapfile -t units < <(held_restarts "$out")
   if ((${#units[@]} == 0)); then
-    say "needrestart: no incus or hd-* unit uses an old library."
+    say "needrestart: no unit that the update restarts uses an old library."
     return 0
   fi
   for unit in "${units[@]}"; do
@@ -993,6 +994,20 @@ restart_held_units() {
     say "incusd does not answer 60 seconds after its restart."
     return 1
   fi
+}
+
+# True if the output $1 of `needrestart -b` lists incus-lxcfs.service.
+lxcfs_held() { grep -qxF 'NEEDRESTART-SVC: incus-lxcfs.service' <<<"$1"; }
+
+lxcfs_note="needrestart: incus-lxcfs.service uses an old library. No update restarts it, because a restart can break /proc in the running containers. A reboot of the host applies the new library."
+
+# The needrestart line of status: $lxcfs_note when needrestart lists
+# incus-lxcfs.service, else nothing.
+needrestart_status() {
+  local out
+  [[ -x $needrestart_bin ]] || return 0
+  out=$("$needrestart_bin" -b 2>/dev/null) || return 0
+  if lxcfs_held "$out"; then say "$lxcfs_note"; fi
 }
 
 # --- Shared with hd-setup ---------------------------------------------------

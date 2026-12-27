@@ -828,7 +828,7 @@ apt still installs the new library, and these units use it after their next rest
 Each update runs `needrestart -b` before it installs the new commit.
 This is true for `update`, and for auto-update on the control plane's machine and on a second machine.
 Auto-update does this after its wait for idle.
-It restarts each of these units that needrestart lists, `incus.service` first, except `incus-lxcfs.service`.
+It restarts each of these units that needrestart lists, except `incus-lxcfs.service`, and `incus.service` first.
 No update restarts `incus-lxcfs.service`: it keeps the old library until the next reboot of the host.
 When needrestart lists `incus-lxcfs.service`, the update log and `hd-setup status` show a line that says that a reboot of the host applies the new library.
 It writes a line for each restart to its output, which for auto-update is the journal of `hd-auto-update`.

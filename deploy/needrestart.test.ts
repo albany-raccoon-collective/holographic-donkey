@@ -252,7 +252,7 @@ test("restart_held_units does not restart incus-lxcfs.service when needrestart l
 const status = () => {
   writeFileSync(join(dir, "setup-state"), "set ROLE=host\n");
   return sh(`exists() { return 1; }
-repo_settings() { :; }; gate_settings() { :; }; auto_status() { :; }
+repo_settings() { :; }; gate_settings() { :; }; auto_status() { echo "auto status"; }
 cmd_status`);
 };
 
@@ -272,8 +272,12 @@ test("status shows a line when needrestart lists incus-lxcfs.service, and no lin
 
   fakeNeedrestart("NEEDRESTART-SVC: incus.service\n");
   expect(status().out).not.toContain("incus-lxcfs");
+  // A failed needrestart -b does not stop status: the steps after it run.
   fakeNeedrestart("NEEDRESTART-SVC: incus-lxcfs.service\n", 1);
-  expect(status().out).not.toContain("incus-lxcfs");
+  const failed = status();
+  expect(failed.code).toBe(0);
+  expect(failed.out).not.toContain("incus-lxcfs");
+  expect(failed.out).toEndWith("auto status\n");
 });
 
 test("restart_held_units fails when incusd does not answer after its restart", () => {

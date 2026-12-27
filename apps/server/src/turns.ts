@@ -11,6 +11,7 @@ import {
   HUSK_DELETED_REASON,
   type HuskSize,
   type HuskStateReport,
+  type JobResult,
   LineDecoder,
   type ModelChoice,
   type Project,
@@ -2978,16 +2979,15 @@ export class Turns {
    */
   private async ensureHusk(thread: Row, key: string): Promise<HuskOutcome> {
     const threadId = thread.id as string;
+    // A late spawn result comes first: it can fail the current husk (#902).
+    const late = await this.lateSpawn(thread, key);
+    if (late) return late;
     const husk = await one(
       this.deps.db,
       `SELECT * FROM husks WHERE id = (${currentHuskId("$1")})`,
       [threadId],
     );
     const fail = (reason: string): HuskOutcome => ({ failed: reason });
-    const waitForRoom = (): HuskOutcome => {
-      this.deps.log.info("no host has room; the husk waits", { threadId });
-      return { waiting: "room" };
-    };
     // A husk on a host that is not connected gets no turn (#763): the turn
     // waits for the host until its deadline, then fails at once. No job goes
     // to the host, so a wake does not wait for the job timeout.
@@ -3013,7 +3013,7 @@ export class Turns {
         threadId,
         key,
       );
-      if (outcome === "no-room") return waitForRoom();
+      if (outcome === "no-room") return this.waitForRoom(threadId);
       if (outcome === "timeout") return fail(HOST_TIMEOUT_REASON);
       if (outcome !== "running") {
         return fail(`The husk did not wake: ${outcome.error}`);
@@ -3086,7 +3086,7 @@ export class Turns {
           false,
           { size, gpus: 0 },
         );
-        return waitForRoom();
+        return this.waitForRoom(threadId);
       }
       huskId = newId;
       await this.deps.db.query(
@@ -3152,12 +3152,153 @@ export class Turns {
         ...(restoreFrom ? { restoreFrom } : {}),
       },
     ).finally(() => this.deps.hub.release(hostId, huskId));
-    // The spawn may still finish; the next turn joins the same job ID.
-    if (result === "timeout") return fail(HOST_TIMEOUT_REASON);
+    // The spawn may still finish (#902). The column tells the next turn to
+    // read the stored result of the same job ID and apply the steps below.
+    if (result === "timeout") {
+      await this.deps.db.query(
+        "UPDATE husks SET spawn_timed_out_at = $2 WHERE id = $1",
+        [huskId, this.deps.now()],
+      );
+      return fail(HOST_TIMEOUT_REASON);
+    }
+    const outcome = await this.spawnResult(
+      thread,
+      key,
+      {
+        huskId,
+        hostId,
+        size,
+        restoreFrom,
+        earlier: earlier !== undefined,
+        templateId: choice.templateId,
+      },
+      result,
+    );
+    if (outcome) return outcome;
+    await this.setHuskState(huskId, "running");
+    return { id: huskId, hostId };
+  }
+
+  private waitForRoom(threadId: string): HuskOutcome {
+    this.deps.log.info("no host has room; the husk waits", { threadId });
+    return { waiting: "room" };
+  }
+
+  /**
+   * Settles the newest husk of the thread whose spawn job timed out on the
+   * server (#902), if one exists. The host job goes on after the timeout, so
+   * this reads the stored result of the same job ID, or waits for it, and
+   * applies the same steps as a result that came in time. Returns an
+   * outcome for the turn, or null when the turn continues as usual.
+   */
+  private async lateSpawn(
+    thread: Row,
+    key: string,
+  ): Promise<HuskOutcome | null> {
+    const threadId = thread.id as string;
+    const husk = await one(
+      this.deps.db,
+      `SELECT id, host_id FROM husks
+       WHERE thread_id = $1 AND spawn_timed_out_at IS NOT NULL
+       ORDER BY created_at DESC LIMIT 1`,
+      [threadId],
+    );
+    if (!husk) return null;
+    const huskId = husk.id as string;
+    const hostId = husk.host_id as string;
+    const jobId = `spawn:${huskId}`;
+    const clear = () =>
+      this.deps.db.query(
+        "UPDATE husks SET spawn_timed_out_at = NULL WHERE id = $1",
+        [huskId],
+      );
+    const stored = await this.deps.hub.jobs.stored(jobId);
+    if (!stored || stored.job.kind !== "spawn") {
+      // The result expired after JOB_ID_RETENTION_MS, or the host lost it.
+      // The restore is not known to be done, so the husk has no session.
+      this.deps.log.warn("no stored result of a late spawn", {
+        threadId,
+        huskId,
+      });
+      await this.deps.db.query(
+        "UPDATE husks SET restored = false, spawn_timed_out_at = NULL WHERE id = $1",
+        [huskId],
+      );
+      await this.deps.db.query(
+        "UPDATE threads SET claude_session_id = NULL WHERE id = $1 OR husk_thread_id = $1",
+        [threadId],
+      );
+      thread.claude_session_id = null;
+      return this.ensureHusk(thread, key);
+    }
+    const job = stored.job;
+    let result = stored.result;
+    if (!result) {
+      // The spawn still runs on the host: wait for it as for a new spawn.
+      this.deps.hub.hold(hostId, huskId, { size: job.size, gpus: job.gpus });
+      const waited = await runJob(
+        this.deps.hub,
+        this.deps.jobTimeoutMs,
+        hostId,
+        jobId,
+        job,
+      ).finally(() => this.deps.hub.release(hostId, huskId));
+      if (waited === "timeout") return { failed: HOST_TIMEOUT_REASON };
+      result = waited;
+    }
+    // Clear the column first, so the retry after a restore failure and the
+    // turns after this one do not apply the same result again.
+    await clear();
+    const earlier = await one(
+      this.deps.db,
+      `SELECT 1 FROM husks h WHERE h.thread_id = $1 AND h.id <> $2
+         AND EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
+       LIMIT 1`,
+      [threadId, huskId],
+    );
+    const outcome = await this.spawnResult(
+      thread,
+      key,
+      {
+        huskId,
+        hostId,
+        size: job.size,
+        restoreFrom: job.restoreFrom,
+        earlier: earlier !== undefined,
+        // The server does not know the template row of a stored job. A late
+        // no-template result fails the husk, and the next spawn finds the
+        // missing template in time.
+        templateId: null,
+      },
+      result,
+    );
+    return outcome ?? this.ensureHusk(thread, key);
+  }
+
+  /**
+   * The steps after a spawn result, in time or late (#902). Returns the
+   * outcome of a failed spawn, or null when the husk started.
+   */
+  private async spawnResult(
+    thread: Row,
+    key: string,
+    spawn: {
+      huskId: string;
+      hostId: string;
+      size: HuskSize;
+      restoreFrom: string | undefined;
+      earlier: boolean;
+      templateId: string | null;
+    },
+    result: JobResult,
+  ): Promise<HuskOutcome | null> {
+    const threadId = thread.id as string;
+    const { huskId, hostId, size, restoreFrom, earlier } = spawn;
+    const fail = (reason: string): HuskOutcome => ({ failed: reason });
     if (
       !result.ok &&
       result.error.code === "no-template" &&
-      choice.templateId !== null
+      spawn.templateId !== null
     ) {
       // The host has no such template. The husk was never made, so the next
       // spawn gets a new husk ID and the template that the new build makes.
@@ -3165,7 +3306,7 @@ export class Turns {
       await this.deps.db.query("DELETE FROM husks WHERE id = $1", [huskId]);
       this.deps.hub.unplace(hostId, huskId);
       this.huskChanged(threadId);
-      await this.deps.templates.missing(choice.templateId);
+      await this.deps.templates.missing(spawn.templateId);
       return { waiting: "template" };
     }
     if (!result.ok) {
@@ -3185,14 +3326,14 @@ export class Turns {
           result.error.reason === "awake-limit",
           { size, gpus: 0 },
         );
-        return waitForRoom();
+        return this.waitForRoom(threadId);
       }
       // The host's text can hold a value, so the rows hold it masked (#299).
       const errorText = (await this.secretMask(threadId)).text(
         result.error.message,
       );
       await this.deps.db.query(
-        "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
+        "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1 AND state <> 'deleted'",
         [huskId, errorText],
       );
       // The spawn may have cloned with a read token.
@@ -3286,8 +3427,7 @@ export class Turns {
         thread.claude_session_id = null;
       }
     }
-    await this.setHuskState(huskId, "running");
-    return { id: huskId, hostId };
+    return null;
   }
 
   private async setHuskState(huskId: string, state: string): Promise<void> {

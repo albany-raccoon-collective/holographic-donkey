@@ -10,7 +10,7 @@ import type { Kv } from "./kv.ts";
 // once. A job stays pending until its result arrives; pending jobs are resent
 // whenever their host registers. Results are kept for JOB_ID_RETENTION_MS.
 
-interface JobRecord {
+export interface JobRecord {
   hostId: string;
   job: Job;
   result?: JobResult;
@@ -84,6 +84,15 @@ export class JobQueue {
   /** The host a pending or finished job belongs to. */
   async hostOf(jobId: string): Promise<string | undefined> {
     return (await this.read(jobId))?.hostId;
+  }
+
+  /**
+   * The stored job and its result, if it has one. Undefined when no job has
+   * this ID, or when its result expired after JOB_ID_RETENTION_MS. Unlike
+   * `run`, this never queues a job.
+   */
+  async stored(jobId: string): Promise<JobRecord | undefined> {
+    return this.read(jobId);
   }
 
   private async read(jobId: string): Promise<JobRecord | undefined> {

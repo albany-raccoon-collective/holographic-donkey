@@ -158,6 +158,9 @@ ${noNeedrestart}
 set -euo pipefail
 ${source}
 call() { printf '%s\\n' "$*" >>"$state_dir/calls"; }
+# No test runs the real incus client (#898). A test that needs incus, such as
+# the free-space tests with \`pools\`, defines its own incus in its body.
+incus() { return 1; }
 # hd-setup checks the branch name with git check-ref-format --branch. The
 # timer reads the head of the branch with git ls-remote.
 git() {

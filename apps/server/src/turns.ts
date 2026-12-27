@@ -3219,7 +3219,7 @@ export class Turns {
         [huskId],
       );
     const stored = await this.deps.hub.jobs.stored(jobId);
-    if (!stored || stored.job.kind !== "spawn") {
+    if (stored?.job.kind !== "spawn") {
       // The result expired after JOB_ID_RETENTION_MS, or the host lost it.
       // The restore is not known to be done, so the husk has no session.
       this.deps.log.warn("no stored result of a late spawn", {

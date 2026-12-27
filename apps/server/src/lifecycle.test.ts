@@ -3298,3 +3298,44 @@ test("a turn that comes while the late spawn result is still away waits for it, 
   expect((await huskRow(first))?.backup_host_id).toBeNull();
   expect(fake.resumed.at(-1)).toBe("session-abc");
 });
+
+test("a turn on a husk that is still creating after a spawn timeout joins the same spawn, gets the spawn steps, and clears the mark (#902)", async () => {
+  const { alice, newThread } = await setup(SHORT, { jobTimeoutMs: 1_000 });
+  let holdSpawn = false;
+  const fake = await host({
+    hold: (job) => holdSpawn && job.kind === "spawn",
+  });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: first } = await huskOf(threadId);
+  for (const ms of [2_500, 30_000, 60_000]) {
+    h.advance(ms);
+    await sweep();
+  }
+  holdSpawn = true;
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  expect((await lastTurn(alice, threadId)).reason).toBe(HOST_TIMEOUT_REASON);
+  const { id: late, state } = await huskOf(threadId);
+  expect(state).toBe("creating");
+  expect((await huskRow(late))?.spawn_timed_out_at).not.toBeNull();
+
+  // The next turn joins the spawn that still runs on the host.
+  holdSpawn = false;
+  const starts = fake.resumed.length;
+  await send(alice, threadId);
+  await until(async () => (await turnsOf(alice, threadId)).length === 3);
+  // The queued turn lets the clone of the late spawn get its token.
+  fake.agent.completeJobs();
+  await until(() => fake.resumed.length === starts + 1);
+  expect(fake.jobs.filter((job) => job.kind === "spawn")).toHaveLength(2);
+  expect(await huskRow(late)).toMatchObject({
+    state: "running",
+    restored: true,
+    spawn_timed_out_at: null,
+  });
+  expect((await huskRow(first))?.backup_host_id).toBeNull();
+  expect(fake.resumed.at(-1)).toBe("session-abc");
+});

@@ -3161,6 +3161,12 @@ export class Turns {
       );
       return fail(HOST_TIMEOUT_REASON);
     }
+    if (husk?.spawn_timed_out_at) {
+      await this.deps.db.query(
+        "UPDATE husks SET spawn_timed_out_at = NULL WHERE id = $1",
+        [huskId],
+      );
+    }
     const outcome = await this.spawnResult(
       thread,
       key,
@@ -3198,7 +3204,7 @@ export class Turns {
     const threadId = thread.id as string;
     const husk = await one(
       this.deps.db,
-      `SELECT id, host_id FROM husks
+      `SELECT id, host_id, state FROM husks
        WHERE thread_id = $1 AND spawn_timed_out_at IS NOT NULL
        ORDER BY created_at DESC LIMIT 1`,
       [threadId],
@@ -3233,6 +3239,10 @@ export class Turns {
     }
     const job = stored.job;
     let result = stored.result;
+    // A husk that is still creating is the current husk. The steps below
+    // ensureHusk join the same job ID after the template check, and clear
+    // the column when the result comes.
+    if (!result && husk.state === "creating") return null;
     if (!result) {
       // The spawn still runs on the host: wait for it as for a new spawn.
       this.deps.hub.hold(hostId, huskId, { size: job.size, gpus: job.gpus });

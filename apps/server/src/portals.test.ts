@@ -975,7 +975,50 @@ test("150 requests at the same time over two ports all get the page", async () =
   );
   expect(replies.filter((r) => r.status !== 200)).toEqual([]);
   expect(Date.now() - started).toBeLessThan(10_000);
-}, 30_000);
+  // Above PORTAL_WAIT_MS (30 s): a stall shows as a 503, not as a timeout.
+}, 40_000);
+
+test("an open that waits for a portal slot gets one when the look at `free` misses the idle socket (#886)", async () => {
+  const { alice, newThread } = await setup();
+  const portals = h.app.services.portals as unknown as {
+    connect(...args: unknown[]): { onIdle?: () => void };
+    releaseTimers: Map<string, unknown>;
+  };
+  // Each look at `free` misses, as when it runs before the agent puts the
+  // socket in its free list. Only the timer of the waiting opens is left.
+  const connect = portals.connect.bind(portals);
+  portals.connect = (...args) => {
+    const socket = connect(...args);
+    socket.onIdle = undefined;
+    return socket;
+  };
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  await register(alice, threadId, 3001);
+  const hosts = [hostOf(threadId, 3000), hostOf(threadId, 3001)];
+  const cookies = [
+    await login(alice, hosts[0] as string, "/"),
+    await login(alice, hosts[1] as string, "/"),
+  ];
+  expect(portals.releaseTimers.size).toBe(0);
+  const started = Date.now();
+  const replies = await Promise.all(
+    Array.from({ length: 150 }, async (_, i) => {
+      const which = i % 3 === 0 ? 1 : 0;
+      await Bun.sleep(i % 16);
+      return portal(`/slow${i}`, {
+        host: hosts[which] as string,
+        cookie: cookies[which],
+      });
+    }),
+  );
+  expect(replies.filter((r) => r.status !== 200)).toEqual([]);
+  // Without the timer, the waiting opens stay until PORTAL_WAIT_MS (30 s).
+  expect(Date.now() - started).toBeLessThan(5_000);
+  // No timer runs while no open waits.
+  await until(() => portals.releaseTimers.size === 0);
+}, 40_000);
 
 test("a page load on a thread that a failed restore blocks gets the reason, and sends no spawn", async () => {
   const { alice, newThread, jobs } = await setup();

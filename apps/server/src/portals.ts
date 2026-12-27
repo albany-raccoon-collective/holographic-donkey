@@ -53,6 +53,12 @@ export const PORTAL_COOKIE = "__Host-hd_portal";
 const CODE_TTL_SECONDS = 60;
 /** An idle keep-alive channel closes after this time. */
 const IDLE_CHANNEL_MS = 30_000;
+/**
+ * While an open of a husk waits for a portal slot, the interval between two
+ * looks for an idle socket to close. The look at `free` can run before the
+ * agent puts the socket in its free list, and then it misses (#886).
+ */
+const RELEASE_IDLE_MS = 25;
 /** How long a page load waits for a husk start before it shows the waiting page. */
 const START_WAIT_MS = 500;
 /** Paths on portal hosts that never go to the husk. */
@@ -322,10 +328,18 @@ export class Portals {
   private readonly sockets = new Map<string, Set<ChannelSocket>>();
   /** Husk starts that portal page loads sent, by thread. */
   private readonly starts = new Map<string, Promise<StartOutcome>>();
+  /**
+   * For each husk with an open that waits for a portal slot, the timer that
+   * looks for an idle socket to close. It stops when no open waits.
+   */
+  private readonly releaseTimers = new Map<
+    string,
+    ReturnType<typeof setInterval>
+  >();
 
   constructor(private readonly deps: PortalsDeps) {
     this.domain = deps.config.portalDomain.replace(/^\*\./, "").toLowerCase();
-    deps.hub.onPortalWait = (huskId) => this.releaseIdle(huskId);
+    deps.hub.onPortalWait = (huskId) => this.portalWait(huskId);
     this.server = http.createServer((req, res) => {
       const started = performance.now();
       res.on("finish", () =>
@@ -574,6 +588,8 @@ export class Portals {
   };
 
   close(): void {
+    for (const timer of this.releaseTimers.values()) clearInterval(timer);
+    this.releaseTimers.clear();
     for (const { agent } of this.agents.values()) agent.destroy();
     this.agents.clear();
     this.server.close();
@@ -987,6 +1003,25 @@ export class Portals {
     };
     this.agents.set(key, entry);
     return entry.agent;
+  }
+
+  /**
+   * An open of the husk waits for a portal slot. Closes an idle socket now,
+   * and again every RELEASE_IDLE_MS while an open of the husk waits, so that
+   * a missed look at `free` does not keep the open waiting (#886).
+   */
+  private portalWait(huskId: string): void {
+    this.releaseIdle(huskId);
+    if (this.releaseTimers.has(huskId)) return;
+    const timer = setInterval(() => {
+      if (!this.deps.hub.portalWaiting(huskId)) {
+        clearInterval(timer);
+        this.releaseTimers.delete(huskId);
+        return;
+      }
+      this.releaseIdle(huskId);
+    }, RELEASE_IDLE_MS);
+    this.releaseTimers.set(huskId, timer);
   }
 
   /**

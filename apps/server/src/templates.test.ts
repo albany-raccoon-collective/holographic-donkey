@@ -1775,13 +1775,15 @@ describe("nested Incus template builds only on VM hosts (#822)", () => {
       { nestedIncus: true },
     );
     expect(changed.status).toBe(200);
-    await until(() => builds(vm.agent).length === 2);
+    // A build that ends can start one more valid build, so the VM host can
+    // get more than 2 builds (#912).
+    await until(() => builds(vm.agent).length >= 2);
     await settled(projectId);
     await delivered("host-c", container.agent);
     expect(builds(container.agent)).toHaveLength(1);
-    expect(builds(vm.agent)).toHaveLength(2);
-    // The rebuild on the VM host has nested Incus on.
-    expect(await job(builds(vm.agent)[1] as string)).toMatchObject({
+    expect(builds(vm.agent).length).toBeGreaterThanOrEqual(2);
+    // The newest rebuild on the VM host has nested Incus on.
+    expect(await job(builds(vm.agent).at(-1) as string)).toMatchObject({
       project: { nestedIncus: true },
     });
   });
@@ -1847,8 +1849,24 @@ describe("nested Incus template builds only on VM hosts (#822)", () => {
       projectId,
     ]);
     await h.app.services.templates.secretsChanged(projectId);
-    await until(() => builds(vm.agent).length === 2);
+    // A build that ends can start one more valid build, so the VM host can
+    // get more than 2 builds (#912).
+    await until(() => builds(vm.agent).length >= 2);
     await settled(projectId);
+    await delivered("host-c", container.agent);
+    expect(builds(container.agent)).toHaveLength(1);
+    // The newest template on the VM host becomes ready, with nested Incus
+    // on. A wait, not one read: `settled` can return before the build that
+    // ended starts one more build (#912).
+    let newest: unknown;
+    await until(async () => {
+      [newest] = await h.db.query(
+        "SELECT state, nested_incus FROM templates WHERE project_id = $1 AND host_id = 'host-v' ORDER BY created_at DESC LIMIT 1",
+        [projectId],
+      );
+      return (newest as { state?: string } | undefined)?.state === "ready";
+    });
+    expect(newest).toEqual({ state: "ready", nested_incus: true });
     await delivered("host-c", container.agent);
     expect(builds(container.agent)).toHaveLength(1);
   });

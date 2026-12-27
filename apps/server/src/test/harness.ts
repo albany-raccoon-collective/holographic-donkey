@@ -804,14 +804,23 @@ export async function readyTemplate(
   return id;
 }
 
-/** Waits for `check` to be true, polling the event loop. */
+/**
+ * Waits for `check` to be true, polling the event loop. When the deadline
+ * passes, it yields once more and checks again before it throws, so that a
+ * stall of the process does not fail a wait whose event is in a socket
+ * buffer (#912).
+ */
 export async function until(
   check: () => boolean | Promise<boolean>,
   ms = 3000,
 ) {
   const end = Date.now() + ms;
   while (!(await check())) {
-    if (Date.now() > end) throw new Error("timed out");
+    if (Date.now() > end) {
+      await Bun.sleep(5);
+      if (await check()) return;
+      throw new Error("timed out");
+    }
     await Bun.sleep(5);
   }
 }

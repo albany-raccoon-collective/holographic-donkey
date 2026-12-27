@@ -815,3 +815,21 @@ export async function until(
     await Bun.sleep(5);
   }
 }
+
+/**
+ * Waits until the fake runner of `huskId` runs `turnId`. The server sets a
+ * turn to `running` before `turn.start` reaches the runner, and the runner
+ * ignores a `turn.stop` for a turn that it does not have (#894, #895). Use
+ * this before a step that needs the runner to have the turn, such as a cancel.
+ */
+export function untilRunnerHas(
+  host: { runners: Map<string, FakeAgentRunner> },
+  huskId: string,
+  turnId: string,
+  ms?: number,
+) {
+  return until(
+    () => host.runners.get(huskId)?.running.has(turnId) === true,
+    ms,
+  );
+}

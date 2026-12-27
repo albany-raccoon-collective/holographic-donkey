@@ -202,6 +202,19 @@ const turnRow = async (turnId: string) =>
 const running = (turnId: string) =>
   until(async () => (await turnRow(turnId))?.status === "running", 10_000);
 
+/** Waits until the runner has the turn: the server sets `started_at` only on its `turn.started`. */
+const inRunner = (turnId: string) =>
+  until(
+    async () =>
+      (
+        await h.db.query(
+          "SELECT 1 FROM turns WHERE id = $1 AND started_at IS NOT NULL",
+          [turnId],
+        )
+      ).length === 1,
+    10_000,
+  );
+
 /** Sends a message as `user`. Returns its turn ID. */
 async function send(user: ActiveUser, threadId: string, text = "Go") {
   const turnId = crypto.randomUUID();
@@ -818,6 +831,8 @@ async function twoSenders(
   // A second turn of one thread still waits for that thread.
   await h.app.services.turns.idle();
   expect(await turnRow(b)).toMatchObject({ status: "queued", waiting: null });
+  // The runner must have the turn, or it ignores the turn.stop (#895).
+  await inRunner(first);
   const cancelled = await alice.client.req(
     "POST",
     `/api/threads/${sub}/turns/${first}/cancel`,
@@ -1014,6 +1029,8 @@ test("with two running turns, a turn token request or a husk.mcp that names no t
   expect(await host.agent.callMcp(huskId, a.turnId, ping)).toEqual(noTurn);
   expect(await host.agent.callMcp(huskId, b, ping)).toEqual(noTurn);
 
+  // The runner must have the turn, or it ignores the turn.stop (#895).
+  await inRunner(b);
   const cancelled = await alice.client.req(
     "POST",
     `/api/threads/${sub}/turns/${b}/cancel`,
@@ -1614,8 +1631,15 @@ async function subTurn(
 const waitsForHusk = (turnId: string) =>
   until(async () => (await turnRow(turnId))?.waiting === "husk", 10_000);
 
-/** Cancels a turn as `user`, and waits until it is cancelled. */
+/**
+ * Cancels a turn as `user`, and waits until it is cancelled. For a running
+ * turn, it first waits for `started_at`, which the server sets only on the
+ * runner's `turn.started`. The server sets a turn to `running` before
+ * `turn.start` reaches the runner, and the runner ignores a `turn.stop` for a
+ * turn that it does not have (#895).
+ */
 async function cancel(user: ActiveUser, threadId: string, turnId: string) {
+  if ((await turnRow(turnId))?.status === "running") await inRunner(turnId);
   const cancelled = await user.client.req(
     "POST",
     `/api/threads/${threadId}/turns/${turnId}/cancel`,

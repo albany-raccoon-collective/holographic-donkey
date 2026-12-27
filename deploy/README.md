@@ -455,6 +455,7 @@ The order of updates:
 After a change of the protocol version, the control plane refuses the old host agent until the second machine updates.
 In that gap, the second machine takes no work, and its turns cannot start.
 The gap is at most 5 minutes plus the install, because the timer does not wait for idle while the control plane refuses the host agent.
+But if the update restarts incusd for a new library, the timer waits for idle in that gap too, for the turns and the CI jobs of this machine and for 1 hour at most ([#910](https://github.com/albany-raccoon-collective/holographic-donkey/issues/910)).
 If the update fails in that gap, the rollback gives back a host agent that the control plane refuses, and the failure says so.
 Then run `sudo ~/holographic-donkey/deploy/hd-setup update` on the second machine.
 

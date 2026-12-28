@@ -2228,9 +2228,10 @@ cmd_update() {
   # Before the template build, which needs room in the project husks.
   unset_husk_cpu
   ensure_container_restrictions
-  # needrestart does not restart incus and the hd-* units after a library
-  # update (#797). An update restarts them, before install.sh restarts the
-  # host agent.
+  # needrestart does not restart incus, incus-lxcfs, and the hd-* units after
+  # a library update (#797, #860). An update restarts incus and the hd-*
+  # units, before install.sh restarts the host agent. lxcfs keeps the old
+  # library until the next reboot of the host.
   ensure_needrestart
   restart_held_units || die "incusd does not answer after its restart for a new library. No container was updated."
   for name in hd-control hd-host; do
@@ -2385,6 +2386,7 @@ cmd_status() {
     say "hd-host: $(in_host systemctl is-active hd-host-agent)"
     in_host journalctl -u hd-host-agent -n 3 --no-pager -o cat
   fi
+  needrestart_status
   repo_settings
   gate_settings
   control_address=$(setting CONTROL_ADDRESS)

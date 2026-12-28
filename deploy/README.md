@@ -820,14 +820,18 @@ The network ACLs still filter that traffic.
 On Ubuntu, `apt-daily-upgrade.service` installs security updates, and `needrestart` then restarts each service that uses an old library ([#797](https://github.com/albany-raccoon-collective/holographic-donkey/issues/797)).
 A restart of `incus.service` stops the Incus API for some seconds, which cuts each open event stream and exec of the host agent and of CI jobs.
 So `install`, `add-host`, `update`, and auto-update write `/etc/needrestart/conf.d/50-holographic-donkey.conf`, if needrestart is installed.
-It tells needrestart not to restart `incus.service`, `incus.socket`, and the `hd-*` units.
+It tells needrestart not to restart `incus.service`, `incus.socket`, `incus-lxcfs.service`, and the `hd-*` units.
+A restart of `incus-lxcfs.service` can break the `/proc` files that lxcfs gives to each running container, until the container restarts ([#860](https://github.com/albany-raccoon-collective/holographic-donkey/issues/860)).
+The default `qr(^lxcfs)` rule of needrestart does not match the Zabbly unit name `incus-lxcfs.service`.
 apt still installs the new library, and these units use it after their next restart, the next update of HD, or a reboot.
 `uninstall` removes the file.
 
 Each update runs `needrestart -b` before it installs the new commit.
 This is true for `update`, and for auto-update on the control plane's machine and on a second machine.
 Auto-update does this after its wait for idle.
-It restarts each of these units that needrestart lists, `incus.service` first.
+It restarts each of these units that needrestart lists, except `incus-lxcfs.service`, and `incus.service` first.
+No update restarts `incus-lxcfs.service`: it keeps the old library until the next reboot of the host.
+When needrestart lists `incus-lxcfs.service`, the update log and `hd-setup status` show a line that says that a reboot of the host applies the new library.
 It writes a line for each restart to its output, which for auto-update is the journal of `hd-auto-update`.
 It does not restart `hd-auto-update.service`, which runs the update, or `hd-backup.service`, which uses the new libraries at its next start.
 Before auto-update restarts `incus.service` or `incus.socket`, it also waits until no CI job runs on the self-hosted runners of this machine, because the restart cuts the jobs in the runner containers ([#862](https://github.com/albany-raccoon-collective/holographic-donkey/issues/862)).

@@ -1,4 +1,5 @@
-// Tests the needrestart config and the restart step of an update (#797),
+// Tests the needrestart config and the restart step of an update (#797,
+// #860),
 // without needrestart, systemd, or Incus: each test sources hd-setup in bash
 // with stubs and with every path in a temporary directory.
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -70,6 +71,9 @@ function fakeNeedrestart(out: string, code = 0) {
 // An example output of `needrestart -b` in the format of needrestart 3.11,
 // with the units that needrestart restarted on chocolate on 2026-12-25 (TASK
 // s7), and some more units.
+const LXCFS_NOTE =
+  "needrestart: incus-lxcfs.service uses an old library. No update restarts it, because a restart can break /proc in the running containers. A reboot of the host applies the new library.";
+
 const BATCH = `NEEDRESTART-VER: 3.11
 NEEDRESTART-KCUR: 6.8.0-90-generic
 NEEDRESTART-KEXP: 6.8.0-90-generic
@@ -87,7 +91,7 @@ NEEDRESTART-CONT: LXC hd-control
 NEEDRESTART-SESS: root @ session #12
 `;
 
-test("the config holds incus.service, incus.socket, and the hd-* units, a second run changes nothing, and uninstall removes it", () => {
+test("the config holds incus.service, incus.socket, incus-lxcfs.service, and the hd-* units, a second run changes nothing, and uninstall removes it", () => {
   const first = sh("ensure_needrestart");
   expect(first.code).toBe(0);
   expect(first.out).toContain(`file ${conf()}`);
@@ -97,6 +101,9 @@ test("the config holds incus.service, incus.socket, and the hd-* units, a second
   );
   expect(text).toContain(
     "$nrconf{override_rc}->{qr(^incus\\.socket\\z)} = 0;\n",
+  );
+  expect(text).toContain(
+    "$nrconf{override_rc}->{qr(^incus-lxcfs\\.service\\z)} = 0;\n",
   );
   expect(text).toContain("$nrconf{override_rc}->{qr(^hd-)} = 0;\n");
   expect(statSync(conf()).mode & 0o777).toBe(0o644);
@@ -141,6 +148,8 @@ test("in Perl, the regexes of the config match exactly the units that held_unit 
     "hd-auto-update.service",
     "incus-lxcfs.service",
     "incus-user.service",
+    "incus-lxcfs.service.d",
+    "lxcfs.service",
     "incus.service.d",
     "xincus.service",
     "avahi-daemon.service",
@@ -173,11 +182,11 @@ for my $rc (@ARGV) {
   );
   expect(perl.stdout.toString()).toBe(bash.out);
   expect(bash.out).toBe(
-    `${units.map((u, i) => `${u} ${i < 6 ? "held" : "restart"}`).join("\n")}\n`,
+    `${units.map((u, i) => `${u} ${i < 7 ? "held" : "restart"}`).join("\n")}\n`,
   );
 });
 
-test("from a fixed needrestart -b output, the update restarts incus first, then the hd-* units, but not itself or the backup", () => {
+test("from a fixed needrestart -b output, the update restarts incus first, then the hd-* units, but not itself, the backup, or incus-lxcfs", () => {
   writeFileSync(join(dir, "batch"), BATCH);
   const out = sh(`held_restarts "$(cat ${dir}/batch)"`);
   expect(out.code).toBe(0);
@@ -187,11 +196,14 @@ test("from a fixed needrestart -b output, the update restarts incus first, then 
 
   writeFileSync(
     join(dir, "batch"),
-    "NEEDRESTART-SVC: incus.service\nNEEDRESTART-SVC: incus.socket\n",
+    "NEEDRESTART-SVC: hd-mdns.service\nNEEDRESTART-SVC: incus-lxcfs.service\nNEEDRESTART-SVC: incus.service\nNEEDRESTART-SVC: incus.socket\n",
   );
   expect(sh(`held_restarts "$(cat ${dir}/batch)"`).out).toBe(
-    "incus.socket\nincus.service\n",
+    "incus.socket\nincus.service\nhd-mdns.service\n",
   );
+  // incus-lxcfs alone: no line, because only a reboot restarts it.
+  writeFileSync(join(dir, "batch"), "NEEDRESTART-SVC: incus-lxcfs.service\n");
+  expect(sh(`held_restarts "$(cat ${dir}/batch)"`).out).toBe("");
   // Nothing held, or nothing at all: no line.
   writeFileSync(
     join(dir, "batch"),
@@ -215,12 +227,57 @@ test("restart_held_units restarts and logs each unit, then waits for incusd", ()
   expect(r.out).toContain(
     "Restart hd-portal-mdns.service: needrestart says that it uses an old library.",
   );
+  expect(r.out).toContain(LXCFS_NOTE);
+  expect(r.out).not.toContain("Restart incus-lxcfs");
 });
 
 test("restart_held_units does not wait for incusd when only hd-* units restart", () => {
   fakeNeedrestart("NEEDRESTART-SVC: hd-mdns.service\n");
   expect(sh("restart_held_units").code).toBe(0);
   expect(read("calls")).toBe("systemctl restart hd-mdns.service\n");
+});
+
+test("restart_held_units does not restart incus-lxcfs.service when needrestart lists it, and says that a reboot applies the new library", () => {
+  fakeNeedrestart("NEEDRESTART-SVC: incus-lxcfs.service\n");
+  const r = sh("restart_held_units");
+  expect(r.code).toBe(0);
+  expect(read("calls")).toBe("");
+  expect(r.out).toContain(LXCFS_NOTE);
+  expect(r.out).toContain(
+    "needrestart: no unit that the update restarts uses an old library.",
+  );
+});
+
+// cmd_status with stubs for Incus and the settings, as in hd-setup.test.ts.
+const status = () => {
+  writeFileSync(join(dir, "setup-state"), "set ROLE=host\n");
+  return sh(`exists() { return 1; }
+repo_settings() { :; }; gate_settings() { :; }; auto_status() { echo "auto status"; }
+cmd_status`);
+};
+
+test("status shows a line when needrestart lists incus-lxcfs.service, and no line when it does not, fails, or is not installed", () => {
+  const none = status();
+  expect(none.code).toBe(0);
+  expect(none.out).toContain("Husk kind: vm");
+  expect(none.out).not.toContain("incus-lxcfs");
+
+  fakeNeedrestart(BATCH);
+  const held = status();
+  expect(held.code).toBe(0);
+  expect(held.out).toContain(`${LXCFS_NOTE}\n`);
+  expect(read("nr-args")).toBe("-b\n");
+  // status restarts nothing.
+  expect(read("calls")).not.toContain("systemctl restart");
+
+  fakeNeedrestart("NEEDRESTART-SVC: incus.service\n");
+  expect(status().out).not.toContain("incus-lxcfs");
+  // A failed needrestart -b does not stop status: the steps after it run.
+  fakeNeedrestart("NEEDRESTART-SVC: incus-lxcfs.service\n", 1);
+  const failed = status();
+  expect(failed.code).toBe(0);
+  expect(failed.out).not.toContain("incus-lxcfs");
+  expect(failed.out).toEndWith("auto status\n");
 });
 
 test("restart_held_units fails when incusd does not answer after its restart", () => {
@@ -251,7 +308,9 @@ test("restart_held_units restarts nothing without needrestart, with no held unit
   fakeNeedrestart("NEEDRESTART-SVC: avahi-daemon.service\n");
   const none = sh("restart_held_units");
   expect(none.code).toBe(0);
-  expect(none.out).toContain("no incus or hd-* unit uses an old library");
+  expect(none.out).toContain(
+    "no unit that the update restarts uses an old library",
+  );
   fakeNeedrestart("NEEDRESTART-SVC: incus.service\n", 1);
   const failed = sh("restart_held_units");
   expect(failed.code).toBe(0);
@@ -259,8 +318,10 @@ test("restart_held_units restarts nothing without needrestart, with no held unit
   expect(read("calls")).toBe("");
 });
 
-test("update writes the config and restarts the held units before it updates a container, and stops if incusd does not answer", () => {
-  fakeNeedrestart("NEEDRESTART-SVC: incus.service\n");
+test("update writes the config and restarts the held units, but not incus-lxcfs, before it updates a container, and stops if incusd does not answer", () => {
+  fakeNeedrestart(
+    "NEEDRESTART-SVC: incus-lxcfs.service\nNEEDRESTART-SVC: incus.service\n",
+  );
   const update = (env: Record<string, string> = {}) =>
     sh(
       `backup_limit_mib='' commit='' branch=main deploy=${dir}/deploy
@@ -276,6 +337,7 @@ cmd_update`,
     );
   const ok = update();
   expect(ok.code).toBe(0);
+  expect(ok.out).toContain(LXCFS_NOTE);
   expect(existsSync(conf())).toBe(true);
   expect(read("calls")).toBe(
     "systemctl restart incus.service\nincus admin waitready --timeout=60\nstep Update hd-control\n",

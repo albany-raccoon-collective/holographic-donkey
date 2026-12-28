@@ -842,6 +842,22 @@ An empty `HD_CI_RUNNER_PROJECTS` turns off the count: `sudo systemctl edit hd-au
 The turns and the CI jobs share one wait start and one limit of 1 hour, so a stuck or fake worker cannot hold a security restart for longer.
 The result line gives both counts, for example `waiting: 0 turn(s) and 1 CI job(s) run.`, and at the forced start the journal gives the number of CI jobs that the restart can cut.
 An update that does not restart incusd does not wait for the CI jobs.
+
+### CI runner containers after a restart of incusd
+
+A restart of incusd cuts the CI jobs in the runner containers, and the old containers can stay ([#914](https://github.com/albany-raccoon-collective/holographic-donkey/issues/914)).
+Before auto-update restarts incusd, it records the containers whose names start with `ghr` in each project of `HD_CI_RUNNER_PROJECTS` (`incus list --project <project> --format csv -c n`).
+When incusd answers again, auto-update runs `incus delete -f --project <project> <name>` for each recorded container that still exists.
+It does not touch a container that a slot loop made after the restart.
+It writes one journal line for each deleted container, and one line for each failed list or delete, with only the project and container names.
+A failed list or delete does not fail the update.
+An update that does not restart incusd lists and deletes no runner container.
+`hd-setup update` does not do this cleanup: it is only in auto-update.
+
+The runner slot loop on the host is outside this repo, in `~/incus-setup` on chocolate.
+Before the loop makes a new container for its slot, it must delete each old container of its own slot (`ghr<slot>-*`).
+It must try a failed delete again, for example 5 times with 10 seconds between the tries.
+The cleanup of auto-update covers only the restarts that auto-update does, not other restarts of incusd or a reboot of the host.
 After a restart of Incus, the update waits 60 seconds at most for the Incus API.
 If the API does not answer, the update stops before it changes a container, and auto-update tries again at its next check.
 The first auto-update to a commit with this change runs the earlier `deploy/` copy, so it does not write the file.

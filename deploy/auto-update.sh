@@ -1318,7 +1318,7 @@ auto_run_host() {
     say "Another update runs. This check stops."
     return 0
   fi
-  local now deployed answer target running since updating refused=''
+  local now deployed answer target running since updating refused='' wait=1 unit
   now=$(date +%s)
   aset LAST_CHECK "$now"
   host_free_check
@@ -1408,11 +1408,21 @@ auto_run_host() {
   say "${target:0:12} has an approval in $approval_env."
 
   if [[ -n $refused ]]; then
-    # The control plane gives this host no work, so no turn waits for it.
-    say "$(refused_text "$deployed") The update does not wait for idle."
+    if unit=$(held_incus); then
+      # The restart of incusd cuts the CI jobs on the runners of this host,
+      # so the update waits for idle as an update that does not ride
+      # through (#910).
+      say "$(refused_text "$deployed") needrestart says that $unit uses an old library, so the update restarts incusd. It waits for idle."
+    else
+      # The control plane gives this host no work, so no turn waits for it.
+      say "$(refused_text "$deployed") The update does not wait for idle."
+      wait=''
+    fi
   elif rides_through "$deployed" "$target"; then
     say "No wait: the update keeps host protocol version $auto_version."
-  else
+    wait=''
+  fi
+  if [[ -n $wait ]]; then
     # A wait start belongs to one target. A new target starts a new wait.
     if [[ $(aget WAIT_TARGET) != "$target" ]]; then aunset WAIT_SINCE; fi
     ci_jobs_to_wait_for

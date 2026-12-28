@@ -3313,16 +3313,84 @@ test("on a second machine, a run that restarts incusd waits for the CI jobs of t
   expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
   expect(value("WAIT_SINCE")).toBeUndefined();
 
+  // The job ends: the update starts at once, and the journal says that no
+  // turn and no CI job runs.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  fakeProc({ "1026001": oneJob["1026001"] });
+  const g = hostRun({}, heldIncus);
+  expect(g.code).toBe(0);
+  expect(g.out).toContain("No turn runs on this host and no CI job runs.");
+  expect(read("calls")).toStartWith("systemctl restart incus.service\n");
+  expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
+
   // No held incus unit and one CI job: no wait for the job.
   for (const f of ["calls", "auto-update"]) {
     rmSync(join(dir, f), { force: true });
   }
+  fakeProc(oneJob);
   const n = hostRun();
   expect(n.out).toContain("No turn runs on this host.");
+  expect(n.out).not.toContain("CI job");
   expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
   rmSync(join(dir, "auto-update"), { force: true });
   hostRun({ RELEASE: release({ runningTurns: 2 }) });
   expect(value("LAST_RESULT")).toStartWith(
     "waiting: 2 turn(s) run on this host. The update to bbbbbbbbbbbb starts when no turn runs, at ",
   );
+});
+
+test("on a second machine that the control plane refuses for its protocol, a check waits for the turns and the CI jobs if it restarts incusd, and forces after 1 hour", () => {
+  const refusedRelease = (runningTurns = 0) =>
+    release({ runningTurns, registration: "refused-protocol" });
+  const refusedText = `The control plane refuses the host agent of ${OLD.slice(0, 12)}. This host takes no work until a person installs a working commit: sudo deploy/hd-setup update.`;
+  fakeProc(oneJob);
+  // A held incus unit and one CI job: the update waits, also with no turn.
+  const w = hostRun({ RELEASE: refusedRelease() }, heldIncus);
+  expect(w.code).toBe(0);
+  expect(w.out).toContain(
+    `${refusedText} needrestart says that incus.service uses an old library, so the update restarts incusd. It waits for idle.`,
+  );
+  expect(w.out).not.toContain("The update does not wait for idle.");
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 0 turn(s) and 1 CI job(s) run on this host. The update to bbbbbbbbbbbb starts when no turn and no CI job run, at the latest at ",
+  );
+  expect(value("WAIT_TARGET")).toBe(NEW);
+  expect(read("calls")).toBe("");
+  const since = value("WAIT_SINCE");
+  expect(since).toMatch(/^\d+$/);
+  // A later check keeps the wait start, and counts turns and jobs together.
+  hostRun({ RELEASE: refusedRelease(2) }, `${later}\n${heldIncus}`);
+  expect(tookLater(since)).toBe(true);
+  expect(value("WAIT_SINCE")).toBe(since);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 2 turn(s) and 1 CI job(s) run on this host.",
+  );
+  expect(read("calls")).toBe("");
+
+  // After auto_max_wait from the same wait start: the update starts, and
+  // the journal gives the number of jobs that the restart can cut.
+  const f = hostRun(
+    { RELEASE: refusedRelease() },
+    `${heldIncus}aset WAIT_SINCE $(( $(date +%s) - 3600 ))`,
+  );
+  expect(f.code).toBe(0);
+  expect(f.out).toContain(
+    "0 turn(s) and 1 CI job(s) still run after the maximum wait. The update starts now. The restart of incusd can cut 1 CI job(s).",
+  );
+  expect(read("calls")).toStartWith("systemctl restart incus.service\n");
+  expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
+
+  // No held incus unit: no wait for the turns or the job, as before.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  const n = hostRun({ RELEASE: refusedRelease(3) });
+  expect(n.code).toBe(0);
+  expect(n.out).toContain(`${refusedText} The update does not wait for idle.`);
+  expect(n.out).not.toContain("CI job");
+  expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
+  expect(value("WAIT_SINCE")).toBeUndefined();
 });

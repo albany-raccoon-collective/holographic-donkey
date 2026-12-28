@@ -67,6 +67,8 @@ auto_api_budget=30
 ci_runner_projects=${HD_CI_RUNNER_PROJECTS-ci-runners}
 # The proc file system that running_ci_jobs reads. The tests use a folder.
 proc_root=/proc
+# restart_held_units sets it to 1 when it restarts incus (#914).
+incus_restarted=''
 auto_units=(hd-auto-update.timer hd-auto-update.service)
 # The directory of the units. The tests use another directory.
 auto_unit_dir=/etc/systemd/system

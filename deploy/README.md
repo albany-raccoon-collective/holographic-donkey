@@ -842,6 +842,11 @@ An empty `HD_CI_RUNNER_PROJECTS` turns off the count: `sudo systemctl edit hd-au
 The turns and the CI jobs share one wait start and one limit of 1 hour, so a stuck or fake worker cannot hold a security restart for longer.
 The result line gives both counts, for example `waiting: 0 turn(s) and 1 CI job(s) run.`, and at the forced start the journal gives the number of CI jobs that the restart can cut.
 An update that does not restart incusd does not wait for the CI jobs.
+After a restart of Incus, the update waits 60 seconds at most for the Incus API.
+If the API does not answer, the update stops before it changes a container, and auto-update tries again at its next check.
+The first auto-update to a commit with this change runs the earlier `deploy/` copy, so it does not write the file.
+The next update writes it.
+To write it at once, run `sudo ~/holographic-donkey/deploy/hd-setup update`.
 
 ### CI runner containers after a restart of incusd
 
@@ -858,11 +863,6 @@ The runner slot loop on the host is outside this repo, in `~/incus-setup` on cho
 Before the loop makes a new container for its slot, it must delete each old container of its own slot (`ghr<slot>-*`).
 It must try a failed delete again, for example 5 times with 10 seconds between the tries.
 The cleanup of auto-update covers only the restarts that auto-update does, not other restarts of incusd or a reboot of the host.
-After a restart of Incus, the update waits 60 seconds at most for the Incus API.
-If the API does not answer, the update stops before it changes a container, and auto-update tries again at its next check.
-The first auto-update to a commit with this change runs the earlier `deploy/` copy, so it does not write the file.
-The next update writes it.
-To write it at once, run `sudo ~/holographic-donkey/deploy/hd-setup update`.
 
 ## UFW
 

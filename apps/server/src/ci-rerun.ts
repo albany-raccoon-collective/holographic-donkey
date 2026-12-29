@@ -184,6 +184,9 @@ export async function rerunFailedJobs(
   try {
     rerun = await github.rerunFailedJobs(installationId, repo, runId);
   } catch (error) {
+    // No answer from GitHub. GitHub can have started the rerun all the same,
+    // so the give-back can let one more rerun through. This is a small risk:
+    // GitHub refuses a rerun of a run that runs.
     await giveBack();
     throw githubFailure(s, error, "run the failed jobs again");
   }

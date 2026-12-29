@@ -168,6 +168,8 @@ export class FakeGithub implements GithubApp {
   refuseActions?: number;
   /** When set, each rerun waits for it, after its token mint. */
   holdRerun?: Promise<void>;
+  /** When set, each rerun throws it after its token mint, as when GitHub gives no answer to the POST. */
+  throwRerun?: Error;
 
   private actionsToken(
     method: "GET" | "POST",
@@ -215,6 +217,7 @@ export class FakeGithub implements GithubApp {
     );
     await this.holdRerun;
     await this.revokeToken(token, "bot");
+    if (this.throwRerun) throw this.throwRerun;
     return { status: this.rerunStatus, revoked: true };
   }
 

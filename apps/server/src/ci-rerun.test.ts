@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { HuskMcpResult } from "@holographic-donkey/protocol";
-import type { GithubRead } from "./github.ts";
+import { GithubError, type GithubRead } from "./github.ts";
 import { callTool, type McpCaller, mcpTools } from "./mcp-tools.ts";
 import {
   activeUser,
@@ -356,6 +356,18 @@ describe("rerun_failed_jobs", () => {
     expect(await f.call()).toMatchObject({ rerunsLeft: 1 });
   });
 
+  test("a rerun call that throws, as with no answer from GitHub, gives its count back and posts no notice", async () => {
+    const f = await fixture();
+    h.github.throwRerun = new GithubError("no answer");
+    const result = await f.call();
+    expect(result.error.code).toBe("github-unavailable");
+    expect(posts()).toEqual([RERUN_PATH]);
+    expect(await counted()).toBe(0);
+    expect(await notices(f.s)).toEqual([]);
+    h.github.throwRerun = undefined;
+    expect(await f.call()).toMatchObject({ rerunsLeft: 1 });
+  });
+
   test("GitHub's 403 on the read, or a refused Actions token, is github-permission; a read error is github-unavailable", async () => {
     const f = await fixture();
     h.github.runs.set(
@@ -401,6 +413,12 @@ describe("rerun_failed_jobs", () => {
       userId: bob.id,
     } as McpCaller;
     expect((await f.call({ runId: RUN }, asBob)).error.code).toBe("not-found");
+    // Bob can read a public-read thread, but not write it.
+    await h.db.query(
+      "UPDATE threads SET visibility = 'public-read' WHERE id = $1",
+      [f.s],
+    );
+    expect((await f.call({ runId: RUN }, asBob)).error.code).toBe("forbidden");
     await h.db.query("UPDATE threads SET deleted_at = now() WHERE id = $1", [
       f.s,
     ]);

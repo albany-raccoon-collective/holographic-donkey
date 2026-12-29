@@ -1131,6 +1131,12 @@ export const MIGRATIONS: string[] = [
   `
   ALTER TABLE install_settings ADD COLUMN release_commit text;
   `,
+  // Thread subscriptions that cover subthreads (#924). include_subthreads:
+  // true if a turn end in a subthread of watch_thread_id, at each depth,
+  // also wakes the notify thread. False for the subscriptions before #924.
+  `
+  ALTER TABLE thread_subscriptions ADD COLUMN include_subthreads boolean NOT NULL DEFAULT false;
+  `,
   // The ci mode of a GitHub subscription (#925): 'each-run' (as before) or
   // 'settled'. github_poll_runs.head_sha is the head of a run that is not
   // completed; it is null for a row from before this migration until the

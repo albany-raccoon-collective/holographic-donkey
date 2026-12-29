@@ -531,6 +531,189 @@ test("subscribe_threads wakes at each turn end of a watched thread, renews a pai
   void projectId;
 });
 
+/**
+ * Ends each turn in `turnIds`: ends the running turns of each husk until
+ * each one completed. Other turns, such as wake turns, can end too.
+ */
+async function finishAll(
+  host: Awaited<ReturnType<typeof connectHost>>,
+  turnIds: string[],
+) {
+  await until(async () => {
+    let done = true;
+    for (const turnId of turnIds) {
+      const status = await statusOf(turnId);
+      if (status?.status === "completed") continue;
+      done = false;
+    }
+    // A queued turn can wait for a running turn of its husk, such as a
+    // wake turn, so end the running turns of each husk.
+    if (!done) for (const runner of host.runners.values()) runner.finishTurns();
+    return done;
+  }, 10_000);
+}
+
+/** The text of all wake turns of a thread, joined. */
+const wakeText = async (threadId: string) =>
+  (await wakeTurns(threadId)).map((t) => t.text).join("\n\n");
+
+test("subscribe_threads with includeSubthreads wakes at each turn end of each subthread of a watched thread, at each depth, also a later one; the default covers only the watched thread (#924)", async () => {
+  const { alice, projectId, n, w, host } = await fixture();
+  const call = await mcp(alice);
+  const plain = await newThread(alice, projectId, "Plain");
+  // The subscriptions come before the subthreads exist.
+  const made = await call("subscribe_threads", {
+    threadId: n,
+    watchThreadIds: [w],
+    includeSubthreads: true,
+  });
+  expect(made.error).toBeUndefined();
+  ThreadSubscriptionSchema.parse(made.subscriptions[0]);
+  expect(made.subscriptions[0].includeSubthreads).toBe(true);
+  const def = await call("subscribe_threads", {
+    threadId: plain,
+    watchThreadIds: [w],
+  });
+  expect(def.subscriptions[0].includeSubthreads).toBe(false);
+  expect(
+    (await call("get_thread", { threadId: n })).thread.threadSubscriptions,
+  ).toEqual(made.subscriptions);
+
+  const first = await send(alice, w);
+  const huskId = await running(first);
+  // A thread that start_thread makes has its own husk: not a subthread.
+  const child = await huskTool(host, huskId, first, "start_thread", {
+    projectId,
+    title: "Child",
+    turnId: crypto.randomUUID(),
+    text: "Child",
+  });
+  expect(child.error).toBeUndefined();
+  const s1 = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Sub one",
+    turnId: crypto.randomUUID(),
+    text: "Sub one",
+  });
+  expect(s1.error).toBeUndefined();
+  const s2 = await call("start_subthread", {
+    parentThreadId: s1.thread.id,
+    title: "Sub two",
+    turnId: crypto.randomUUID(),
+    text: "Sub two",
+  });
+  expect(s2.error).toBeUndefined();
+  expect(s2.thread.kind).toBe("subthread");
+  // S1 watches its own parent with includeSubthreads: its own turns do not
+  // wake it, but the turns of S2 below it do.
+  expect(
+    (
+      await call("subscribe_threads", {
+        threadId: s1.thread.id,
+        watchThreadIds: [w],
+        includeSubthreads: true,
+      })
+    ).error,
+  ).toBeUndefined();
+
+  await finishAll(host, [first, child.turn.id, s1.turn.id, s2.turn.id]);
+  await delivered();
+  const nText = await wakeText(n);
+  expect(nText).toContain(answerOf(first));
+  expect(nText).toContain(answerOf(s1.turn.id));
+  expect(nText).toContain(answerOf(s2.turn.id));
+  expect(nText).not.toContain(answerOf(child.turn.id));
+  // The header names the subthread.
+  expect(nText).toContain(
+    turnEndedWakeHeader({
+      turnId: s2.turn.id,
+      title: "Sub two",
+      threadId: s2.thread.id,
+      outcome: "completed",
+    }),
+  );
+  const plainText = await wakeText(plain);
+  expect(plainText).toContain(answerOf(first));
+  expect(plainText).not.toContain(answerOf(s1.turn.id));
+  expect(plainText).not.toContain(answerOf(s2.turn.id));
+  const s1Text = await wakeText(s1.thread.id);
+  expect(s1Text).toContain(answerOf(s2.turn.id));
+  expect(s1Text).not.toContain(answerOf(s1.turn.id));
+  expect(s1Text).toContain(answerOf(first));
+
+  // A second call without includeSubthreads gives the pair false: a later
+  // turn of S2 does not wake N, and a turn of W still does.
+  const renewed = await call("subscribe_threads", {
+    threadId: n,
+    watchThreadIds: [w],
+  });
+  expect(renewed.subscriptions).toEqual([
+    { ...made.subscriptions[0], includeSubthreads: false },
+  ]);
+  const later = await send(alice, s2.thread.id);
+  const again = await send(alice, w);
+  await finishAll(host, [later, again]);
+  await delivered();
+  const after = await wakeText(n);
+  expect(after).not.toContain(answerOf(later));
+  expect(after).toContain(answerOf(again));
+});
+
+test("includeSubthreads: a subthread that the subscriber cannot read when its turn ends gives no wake (#924)", async () => {
+  const { alice, bob, n, host } = await fixture();
+  const bobProject = await connectGithub(bob, "bob-gh", "scratch-org/bobs");
+  const bobs = await newThread(bob, bobProject, "Bob's");
+  const bobCall = await mcp(bob);
+  expect(
+    (
+      await bob.client.req("PATCH", `/api/threads/${bobs}/visibility`, {
+        visibility: "public-read-write",
+      })
+    ).status,
+  ).toBeLessThan(300);
+  // The subthread gets the members of its parent now: only bob.
+  const sub = await bobCall("start_subthread", {
+    parentThreadId: bobs,
+    title: "Bob's sub",
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  expect(sub.error).toBeUndefined();
+  const call = await mcp(alice);
+  expect(
+    (
+      await call("subscribe_threads", {
+        threadId: n,
+        watchThreadIds: [bobs],
+        includeSubthreads: true,
+      })
+    ).error,
+  ).toBeUndefined();
+  // alice becomes a member of bob's thread, but not of its subthread.
+  const aliceTurn = await send(alice, bobs);
+  await reauth(h, bob);
+  expect(
+    (
+      await bob.client.req("PATCH", `/api/threads/${bobs}/visibility`, {
+        visibility: "private",
+      })
+    ).status,
+  ).toBeLessThan(300);
+  expect((await alice.client.req("GET", `/api/threads/${bobs}`)).status).toBe(
+    200,
+  );
+  expect(
+    (await alice.client.req("GET", `/api/threads/${sub.thread.id}`)).status,
+  ).toBe(404);
+
+  await finishAll(host, [sub.turn.id, aliceTurn]);
+  await delivered();
+  const text = await wakeText(n);
+  expect(text).toContain(answerOf(aliceTurn));
+  expect(text).not.toContain(answerOf(sub.turn.id));
+  expect(text).not.toContain("Bob's sub");
+});
+
 test("a subscription ends at its expiry", async () => {
   const { alice, n, w, host } = await fixture();
   await h.app.services.wakes.subscribe(
@@ -543,6 +726,32 @@ test("a subscription ends at its expiry", async () => {
   await delivered();
   expect(await wakeTurns(n)).toEqual([]);
   expect(await h.db.query("SELECT 1 FROM thread_subscriptions")).toEqual([]);
+});
+
+test("an includeSubthreads subscription ends at its expiry for the subthreads too (#924)", async () => {
+  const { alice, n, w, host } = await fixture();
+  await h.app.services.wakes.subscribe(
+    { userId: alice.id },
+    {
+      threadId: n,
+      watchThreadIds: [w],
+      expiresInDays: 1,
+      includeSubthreads: true,
+    },
+  );
+  const call = await mcp(alice);
+  const sub = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Sub",
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  expect(sub.error).toBeUndefined();
+  await running(sub.turn.id);
+  h.advance(24 * HOUR);
+  await finishAll(host, [sub.turn.id]);
+  await delivered();
+  expect(await wakeTurns(n)).toEqual([]);
 });
 
 test("a wakeup fires once at its time with its header; a retry, list_wakeups, get_thread, cancel_wakeup, and the limits", async () => {

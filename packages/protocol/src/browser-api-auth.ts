@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { EffortSchema, ModelChoiceSchema } from "./agent-events.ts";
 import {
+  McpTokenNameSchema,
   ThreadVisibilitySchema,
   TurnUsageSchema,
   UsernameSchema,
@@ -502,7 +503,7 @@ export type McpTokenListResponse = z.infer<typeof McpTokenListResponseSchema>;
 
 /** `POST /api/me/mcp-tokens`. */
 export const CreateMcpTokenRequestSchema = z.object({
-  name: z.string().trim().min(1).max(64),
+  name: McpTokenNameSchema,
   scope: McpTokenScopeSchema,
   expiresInDays: z
     .literal(MCP_TOKEN_EXPIRY_DAYS)

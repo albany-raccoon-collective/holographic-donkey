@@ -4,10 +4,17 @@ import {
   HuskMcpSchema,
   HuskWakeResultSchema,
   HuskWakeSchema,
+  huskMcpServer,
+  McpServerNameSchema,
   RelayGithubTokenBodySchema,
   RelayTurnTokenBodySchema,
   TokenResponseSchema,
 } from "./host-protocol.ts";
+import {
+  type JsonRpcCall,
+  JsonRpcNotificationSchema,
+  JsonRpcRequestSchema,
+} from "./json-rpc.ts";
 import { IdSchema } from "./projects.ts";
 
 // The interfaces inside a husk between the host track and the agent track,
@@ -171,6 +178,37 @@ export const RELAY_MCP_ENDPOINT = { method: "POST", path: "/mcp" } as const;
  */
 export const RelayMcpRequestSchema = HuskMcpSchema.shape.message;
 export type RelayMcpRequest = z.infer<typeof RelayMcpRequestSchema>;
+
+/**
+ * The body of `POST /mcp` with a server name (#493): one JSON-RPC request or
+ * notification, with an optional top-level `server`, the `McpServerName` of
+ * `husk.mcp`. Absent means `hd`. An unknown `server` fails schema parsing.
+ * Read it with `splitRelayMcpBody()`. The body has no `huskId` or `turnId`,
+ * as in `RelayMcpRequestSchema`.
+ *
+ * A host agent that reads the body with this schema must send `server` in
+ * `husk.mcp` and only the JSON-RPC message in `message`, because
+ * `HuskMcpSchema` refuses a `message` with `server`. A host agent that does
+ * not split the body keeps `RelayMcpRequestSchema`, which refuses `server`.
+ */
+export const RelayMcpBodySchema = z.union([
+  JsonRpcRequestSchema.extend({ server: McpServerNameSchema.optional() }),
+  JsonRpcNotificationSchema.extend({ server: McpServerNameSchema.optional() }),
+]);
+export type RelayMcpBody = z.infer<typeof RelayMcpBodySchema>;
+
+/**
+ * Splits a `RelayMcpBodySchema` body into the `server` of `husk.mcp` (`hd`
+ * when the body has none) and its `message`, the JSON-RPC message without
+ * `server`.
+ */
+export function splitRelayMcpBody(body: RelayMcpBody): {
+  server: z.infer<typeof McpServerNameSchema>;
+  message: JsonRpcCall;
+} {
+  const { server, ...message } = body;
+  return { server: huskMcpServer({ server }), message };
+}
 
 /**
  * The body of every `POST /mcp` response for a valid request: the `response`

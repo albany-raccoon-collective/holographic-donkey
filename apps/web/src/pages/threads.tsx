@@ -22,6 +22,7 @@ import {
 import { MESSAGE_TEXT_MAX, THREAD_TITLE_MAX } from "../limits.ts";
 import { Link, navigate } from "../router.tsx";
 import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx";
+import { PendingWakeupsPanel } from "../thread/PendingWakeupsPanel.tsx";
 import { PinButton } from "../thread/Pin.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
 import { type MemberThread, SourceMark } from "../thread/SourceMark.tsx";
@@ -261,6 +262,9 @@ export function ThreadView({
     reloaded && reloaded.streamThreadBefore === stream.thread
       ? reloaded.thread
       : (stream.thread ?? loadedThread);
+  // The reply of a change, such as a rename, can be a thread with no
+  // wakeups, so the last thread frame gives them then (#771).
+  const pendingWakeups = thread.pendingWakeups ?? stream.thread?.pendingWakeups;
   const reload = useCallback(async () => {
     const { thread: latest } = await api.get<{ thread: Thread }>(
       `/api/threads/${encodeURIComponent(loadedThread.id)}`,
@@ -570,6 +574,14 @@ export function ThreadView({
               me={me}
             />
           </>
+        )}
+        {/* The server sends the wakeups only in the thread page's thread. A wake to a deleted thread is dropped, so a deleted thread shows none (#771). */}
+        {!deleted && pendingWakeups !== undefined && (
+          <PendingWakeupsPanel
+            wakeups={pendingWakeups}
+            members={thread.members}
+            me={me}
+          />
         )}
         {!deleted && (
           <ServicesPanel

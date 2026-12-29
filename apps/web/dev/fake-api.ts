@@ -7,12 +7,14 @@ import {
   EnvNameSchema,
   EnvValueSchema,
   HUSK_DELETED_REASON,
+  HUSK_WAKE_HEADER,
   isReservedEnvName,
   ListThreadsQuerySchema,
   type ModelChoice,
   ModelChoiceSchema,
   type PeerMessageView,
   type PeerView,
+  type PendingWakeup,
   recordedAgentEvents,
   type ServicesReport,
   SetAdminThreadVisibilityRequestSchema,
@@ -22,6 +24,8 @@ import {
   servicesReportExamples,
   streamJsonExamples,
   type ThreadVisibility,
+  timerWakeHeader,
+  turnEndedWakeHeader,
   UpdatePeerRequestSchema,
   type UsageResponse,
 } from "@holographic-donkey/protocol";
@@ -175,6 +179,8 @@ type FakeThread = {
   notices?: { message: string; kind?: string | null; at: string }[];
   /** True: the next Start fresh fails as if the backup's host is offline. */
   backupHostOffline?: boolean;
+  /** The pending wakeups (#771). The fake never fires them. Absent means none. */
+  wakeups?: PendingWakeup[];
 };
 type FakeProject = {
   id: string;
@@ -1438,6 +1444,95 @@ export function createFakeApi({
     { threadId: "thread-19", at: Date.now() - DAY / 2 },
   );
   withScript("thread-19", ["turn-19"]);
+  // A thread that wakes itself (#771): one wake turn of each kind, and two
+  // pending wakeups. The turn-end wake is from "Review the parser split",
+  // which Alice is a member of, so its mark links to it. The texts have HTML
+  // that shows as text.
+  seedThread("thread-20", "Watch the parser review", DAY / 7, {
+    state: "paused",
+    lastUsedAt: Date.now() - DAY / 7,
+    restored: null,
+  });
+  const watch = threads.get("thread-20");
+  if (watch)
+    watch.wakeups = [
+      {
+        id: "0b9a7f52-6c1d-4e3a-9f80-2d4c6b1a7e01",
+        threadId: "thread-20",
+        creatorUserId: "user-alice",
+        text: "Check the CI of the parser split again.",
+        fireAt: iso(Date.now() + 50 * MIN),
+        createdAt: iso(Date.now() - 10 * MIN),
+      },
+      {
+        id: "0b9a7f52-6c1d-4e3a-9f80-2d4c6b1a7e02",
+        threadId: "thread-20",
+        creatorUserId: "user-alice",
+        text: 'Ask for the review again. <b onclick="alert(1)">not bold</b>',
+        fireAt: iso(Date.now() + 2 * DAY),
+        createdAt: iso(Date.now() - 10 * MIN),
+      },
+    ];
+  seedTurn(
+    "turn-20a",
+    "user-alice",
+    [
+      turnEndedWakeHeader({
+        turnId: "turn-13",
+        title: "Review the parser split",
+        threadId: "thread-13",
+        outcome: "completed",
+      }),
+      "The parser module looks good. Fix the <script>alert(1)</script> in its doc comment.",
+    ].join("\n"),
+    "completed",
+    success,
+    {
+      threadId: "thread-20",
+      at: Date.now() - DAY / 7,
+      source: {
+        kind: "wake",
+        wake: "turn-ended",
+        threadId: "thread-13",
+        turnId: "turn-13",
+      },
+    },
+  );
+  seedTurn(
+    "turn-20b",
+    "user-alice",
+    [
+      timerWakeHeader("0b9a7f52-6c1d-4e3a-9f80-2d4c6b1a7e00"),
+      "Look at the review comments.",
+    ].join("\n"),
+    "completed",
+    success,
+    {
+      threadId: "thread-20",
+      at: Date.now() - DAY / 8,
+      source: {
+        kind: "wake",
+        wake: "timer",
+        wakeupId: "0b9a7f52-6c1d-4e3a-9f80-2d4c6b1a7e00",
+      },
+    },
+  );
+  seedTurn(
+    "turn-20c",
+    "user-alice",
+    [
+      HUSK_WAKE_HEADER,
+      "done: 412 tests pass <img src=x onerror=alert(1)>",
+    ].join("\n"),
+    "completed",
+    success,
+    {
+      threadId: "thread-20",
+      at: Date.now() - DAY / 9,
+      source: { kind: "wake", wake: "husk" },
+    },
+  );
+  withScript("thread-20", ["turn-20a", "turn-20b", "turn-20c"]);
 
   function recoveryCode() {
     return randomToken(6).toLowerCase().replace(/[-_]/g, "x").slice(0, 8);
@@ -1487,6 +1582,18 @@ export function createFakeApi({
   /** The visibility of a thread: a subthread has its owner's (#718). */
   const visibilityOf = (t: FakeThread): ThreadVisibility =>
     huskOwner(t).visibility ?? "private";
+  /**
+   * The thread of the thread page, as `GET /api/threads/:id` and the stream's
+   * `thread` frame send it: with the pending wakeups and the thread
+   * subscriptions (#771). The fake has no thread subscriptions.
+   */
+  const threadPageView = (t: FakeThread, viewerId: string) => ({
+    ...threadView(t, viewerId),
+    pendingWakeups: [...(t.wakeups ?? [])].sort((a, b) =>
+      a.fireAt.localeCompare(b.fireAt),
+    ),
+    threadSubscriptions: [],
+  });
   /** The thread as `viewerId` sees it: `member` is for that user (#718). */
   const threadView = (t: FakeThread, viewerId: string) => {
     const husk = huskOwner(t).husk;
@@ -1676,7 +1783,7 @@ export function createFakeApi({
       if (ws.data.threadId === thread.id && !ws.data.terminal)
         send(ws, {
           type: "thread",
-          thread: threadView(thread, ws.data.userId),
+          thread: threadPageView(thread, ws.data.userId),
         });
   }
   function emit(thread: FakeThread, event: AgentEvent) {
@@ -3438,7 +3545,7 @@ export function createFakeApi({
   route("GET", "/api/threads/:id", active, (c) => {
     const thread = readableThread(c, c.params[0]);
     return thread
-      ? json(200, { thread: threadView(thread, c.me().user.id) })
+      ? json(200, { thread: threadPageView(thread, c.me().user.id) })
       : notFound();
   });
   route("PATCH", "/api/threads/:id", active, (c) => {

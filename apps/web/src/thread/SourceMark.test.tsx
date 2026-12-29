@@ -7,7 +7,7 @@ import {
   settle,
   setupDom,
 } from "../test-dom.tsx";
-import { isUnknownSource, SourceMark } from "./SourceMark.tsx";
+import { isUnknownSource, isWakeSource, SourceMark } from "./SourceMark.tsx";
 
 setupDom();
 
@@ -88,4 +88,12 @@ test("a person's message has no mark and loads no peers", async () => {
   await settle();
   expect(page.querySelector(".source-mark")).toBeNull();
   expect(net.sent("GET /api/peers")).toHaveLength(0);
+});
+
+test("a wake source is not an unknown source (#771)", () => {
+  const wake = { kind: "wake", wake: "husk" } as const;
+  expect(isWakeSource(wake)).toBe(true);
+  expect(isUnknownSource(wake)).toBe(false);
+  expect(isWakeSource("github")).toBe(false);
+  expect(isUnknownSource({ kind: "newer" } as never)).toBe(true);
 });

@@ -35,6 +35,18 @@ export function isPeerSource(
 }
 
 /**
+ * True for a wake turn (#771): the server queued it for a wake of the thread.
+ * `wake` says which kind; a kind that this page does not know still is a wake.
+ */
+export function isWakeSource(
+  source: TurnSource | undefined,
+): source is { kind: "wake"; wake: string; threadId?: string } {
+  return (
+    typeof source === "object" && source !== null && source.kind === "wake"
+  );
+}
+
+/**
  * True for a source that this page does not know, such as one from a newer
  * server (#38). Its message shows a fallback mark.
  */
@@ -44,7 +56,8 @@ export function isUnknownSource(source: TurnSource | undefined): boolean {
     source !== "person" &&
     source !== "github" &&
     !isAgentSource(source) &&
-    !isPeerSource(source)
+    !isPeerSource(source) &&
+    !isWakeSource(source)
   );
 }
 
@@ -54,8 +67,10 @@ export function isUnknownSource(source: TurnSource | undefined): boolean {
  * A message from the agent of another thread links to that thread, with its
  * title, only if the reader is a member of it. A message from a peer names
  * the peer only to its owner, and has its own style, so that it never looks
- * like a person's message (#709). A person's message has no mark. Every
- * message view uses this one component.
+ * like a person's message (#709). A wake turn says which wake queued it, and
+ * for a turn end, links to the watched thread only if the reader is a member
+ * of it (#771). A person's message has no mark. Every message view uses this
+ * one component.
  */
 export function SourceMark({
   source,
@@ -94,6 +109,23 @@ export function SourceMark({
       </span>
     );
   }
+  if (isWakeSource(source)) {
+    const watched =
+      source.wake === "turn-ended" && typeof source.threadId === "string"
+        ? memberThread?.(source.threadId)
+        : undefined;
+    return (
+      <span className="source-mark small">
+        <span className="source-badge wake">{wakeLabel(source.wake)}</span>
+        {watched && (
+          <>
+            {" "}
+            <ThreadLink thread={watched} />
+          </>
+        )}
+      </span>
+    );
+  }
   if (isUnknownSource(source)) {
     return (
       <span className="source-mark small">
@@ -108,4 +140,18 @@ export function SourceMark({
       <span className="muted">subscribed by {subscriber}</span>
     </span>
   );
+}
+
+/** The text of a wake mark. A wake kind that this page does not know gets a general text. */
+export function wakeLabel(wake: string): string {
+  switch (wake) {
+    case "turn-ended":
+      return "Wake: a watched turn ended";
+    case "timer":
+      return "Wake: a scheduled wakeup";
+    case "husk":
+      return "Wake: a process in the husk";
+    default:
+      return "Wake";
+  }
 }

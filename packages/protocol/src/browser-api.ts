@@ -45,7 +45,51 @@ export const TurnUsageSchema = z.strictObject({
 export type TurnUsage = z.infer<typeof TurnUsageSchema>;
 
 /**
- * Who wrote a turn's text (#579, #370). `person` is the sender. `github` is
+ * The start of each MCP token value (#509). The server makes each value with
+ * it. A token name never contains it, so that a name never holds a value
+ * (#939).
+ */
+export const MCP_TOKEN_PREFIX = "hd_mcp_";
+
+/**
+ * The name of an MCP token, as its owner gave it: 1 to 64 characters after
+ * trim, with no `MCP_TOKEN_PREFIX` in it (#939). The name is never the token
+ * value.
+ */
+export const McpTokenNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine((name) => !name.includes(MCP_TOKEN_PREFIX), {
+    message: `A token name cannot contain "${MCP_TOKEN_PREFIX}".`,
+  });
+
+/**
+ * The path that a person's turn came in on (#939). The server sets it from
+ * the auth of the request, so a caller cannot set it. `web`: a browser
+ * session of the sender. `mcp`: an MCP token of the sender, with its ID and
+ * name, never its value. A turn with an MCP token can come from an agent
+ * that uses the sender's token.
+ */
+export const PersonTurnSourceSchema = z.discriminatedUnion("via", [
+  z.strictObject({
+    kind: z.literal("person"),
+    via: z.literal("web"),
+  }),
+  z.strictObject({
+    kind: z.literal("person"),
+    via: z.literal("mcp"),
+    tokenId: IdSchema,
+    tokenName: McpTokenNameSchema,
+  }),
+]);
+export type PersonTurnSource = z.infer<typeof PersonTurnSourceSchema>;
+
+/**
+ * Who wrote a turn's text (#579, #370). `person` is the sender, on a path
+ * that is not known: a turn from before #939. An object with `kind: "person"`
+ * is the sender, with the path in `via` (#939). `github` is
  * the server, from GitHub events of the sender's subscription. `agent` is
  * the agent of another thread's turn, in a husk call as that turn's sender.
  * The reader can be outside the source thread. `peer` is a Claude Code
@@ -56,6 +100,7 @@ export type TurnUsage = z.infer<typeof TurnUsageSchema>;
  */
 export const TurnSourceSchema = z.union([
   z.literal("person"),
+  PersonTurnSourceSchema,
   z.literal("github"),
   z.strictObject({
     kind: z.literal("agent"),

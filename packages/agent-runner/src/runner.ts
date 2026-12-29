@@ -19,6 +19,7 @@ import {
   ENV_TOTAL_MAX_BYTES,
   type EnvEntry,
   encodeLine,
+  type IntegrationName,
   isReservedEnvName,
   LineDecoder,
   RUNNER_RESTARTED_REASON,
@@ -53,17 +54,48 @@ export const CLAUDE_FLAGS = [
   "summarized",
 ] as const;
 
+/** The `hd-mcp` command (husk/hd-mcp.mjs), which the host agent installs at spawn. */
+const HD_MCP_COMMAND = "/usr/local/bin/hd-mcp";
+
 /**
- * The `--mcp-config` of each turn (#369): one stdio server, `hd`, that runs
- * `hd-mcp` (husk/hd-mcp.mjs), which the host agent installs at spawn. The
- * runner does not pass `--strict-mcp-config`, so the repo's `.mcp.json` still
- * loads. #494 adds the integration servers to `mcpServers`.
+ * The `--mcp-config` of a turn without `integrations` (#369): one stdio
+ * server, `hd`, that runs `hd-mcp`. The runner does not pass
+ * `--strict-mcp-config`, so the repo's `.mcp.json` still loads.
  */
 export const MCP_CONFIG = {
   mcpServers: {
-    hd: { type: "stdio", command: "/usr/local/bin/hd-mcp", args: [] },
+    hd: { type: "stdio", command: HD_MCP_COMMAND, args: [] },
   },
 } as const;
+
+/**
+ * The `--mcp-config` of one turn (#494): the `hd` server first, unchanged,
+ * then one stdio server `hd-mcp --server <name>` for each integration of the
+ * turn, in the order of `turn.start`. It holds no credential: the control
+ * plane uses the sender's grant for each call. A turn with no integrations
+ * gets `MCP_CONFIG` itself.
+ */
+export function mcpConfig(
+  integrations: readonly IntegrationName[] | undefined,
+): McpConfig {
+  if (!integrations || integrations.length === 0) return MCP_CONFIG;
+  const servers: McpConfig["mcpServers"] = { ...MCP_CONFIG.mcpServers };
+  for (const name of integrations) {
+    servers[name] = {
+      type: "stdio",
+      command: HD_MCP_COMMAND,
+      args: ["--server", name],
+    };
+  }
+  return { mcpServers: servers };
+}
+
+type McpConfig = {
+  mcpServers: Record<
+    string,
+    { type: "stdio"; command: string; args: readonly string[] }
+  >;
+};
 
 // Environment variables that could give Claude Code a credential of its own.
 // Claude Code in a husk gets only the turn token, from `apiKeyHelper`.
@@ -77,9 +109,11 @@ const CREDENTIAL_ENV = [
 // The optional `turn.start` fields that `launch()` uses, which the runner
 // reports in `runner.accepts` (#336). Add a field here only with its code.
 // `turnIdEnv` needs no code: the runner sets `HD_TURN_ID` for every turn.
+// `integrations` goes into the turn's `--mcp-config` (#494).
 const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = [
   "effort",
   "turnIdEnv",
+  "integrations",
 ];
 
 // Environment variables that the runner removes, because the turn sets them
@@ -490,7 +524,7 @@ export class AgentRunner {
       }),
       // Claude Code takes more than one value after `--mcp-config`, so the
       // `=` form keeps the next argument out of it.
-      `--mcp-config=${JSON.stringify(MCP_CONFIG)}`,
+      `--mcp-config=${JSON.stringify(mcpConfig(start.integrations))}`,
       ...(this.options.extraArgs ?? []),
       // After extraArgs, so the turn's model and effort win over a
       // `--model` or `--effort` there.

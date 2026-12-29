@@ -851,8 +851,9 @@ If the older subscription ends before the event is sent, the event is dropped, a
 **CI mode.** `ci` has an effect only on `ci.completed` (#925).
 - `each-run` (the default, as before #925): one `ci.completed` for each workflow run that ends.
 - `settled`: one `ci.completed` for a head SHA when no other workflow run of that head is pending, and one more for each later run of that head that did not pass.
-- A run did not pass when its result is `failure`, `cancelled`, `timed_out`, `action_required`, `stale`, or `startup_failure`.
-- In `settled`, a run that ends while another run of its head is pending does not wake the thread, also when it failed. The last run of the head wakes the thread, and its block has only its own result.
+- A run did not pass when its result is `failure`, `error`, `cancelled`, `timed_out`, `action_required`, `stale`, or `startup_failure`.
+- In `settled`, a run that ends while another run of its head is pending does not wake the thread at that time, also when it failed.
+- The last run of the head wakes the thread. The same message also has each run of that head that did not pass and that waited, so no failure is lost. A run that passed and waited is not in it.
 - "Later" means after the thread got a `ci.completed` of that head, from any of its subscriptions.
 - A commit status is `status.changed`, not `ci.completed`, so `settled` never holds it back.
 - The poller counts the pending runs of the head when it stores the end of a run: the runs that it saw as queued, in progress, or waiting, for at most 3 days.

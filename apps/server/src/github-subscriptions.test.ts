@@ -1539,16 +1539,20 @@ describe("the ci mode and status.changed (#925)", () => {
       `/api/threads/${shared}/github-subscriptions`,
     );
     expect(list.body.subscriptions[0].ci).toBe("settled");
-    // Two runs end while a third run of the head is pending: no wake, also
-    // for a failure.
-    await record(run("success", 2), run("failure", 1));
+    // Two runs end while a third run of the head is pending: no wake yet,
+    // also for a failure.
+    const held = run("failure", 1);
+    await record(run("success", 2), held);
     await deliver(alice, shared);
     expect(await githubTurns(alice, shared)).toEqual([]);
-    // The last run ends: one wake.
+    // The last run ends: one wake, with the held failure and the last run,
+    // and not the run that passed.
     const last = run("success", 0);
     await record(last);
     await deliver(alice, shared);
-    expect(await sentExcerpts(alice, shared)).toEqual([[last.excerpt]]);
+    expect(await sentExcerpts(alice, shared)).toEqual([
+      [held.excerpt, last.excerpt],
+    ]);
     // A later run of the same head that passes: no wake.
     await record(run("success", 0));
     await deliver(alice, shared);
@@ -1572,6 +1576,36 @@ describe("the ci mode and status.changed (#925)", () => {
     await subscribe(alice, shared, { kinds: ["ci.completed"], ci: "settled" });
     const last = run("success", 0);
     await record(run("success", 1), last);
+    await deliver(alice, shared);
+    expect(await sentExcerpts(alice, shared)).toEqual([[last.excerpt]]);
+  });
+
+  test("settled: the settling run brings no failure of another head, of an outside head, or outside the filter", async () => {
+    const { alice, shared } = await fixture();
+    await subscribe(alice, shared, {
+      kinds: ["ci.completed"],
+      ci: "settled",
+      filter: { type: "number", number: 7 },
+    });
+    // A held failure of another head, an outside (fork) failure of this
+    // head, and a failure of this head on another PR: the subscription
+    // does not get them.
+    const otherHead = run("failure", 1, "f".repeat(40));
+    const fork = { ...run("failure", 1), headRepo: "mallory/r" };
+    const otherPr = { ...run("failure", 1), number: 9, prNumbers: [9] };
+    await record(otherHead, fork, otherPr);
+    const last = run("success", 0);
+    await record(last);
+    await deliver(alice, shared);
+    expect(await sentExcerpts(alice, shared)).toEqual([[last.excerpt]]);
+  });
+
+  test("settled: a failure from before the subscription is not brought", async () => {
+    const { alice, shared } = await fixture();
+    await record(run("failure", 1));
+    await subscribe(alice, shared, { kinds: ["ci.completed"], ci: "settled" });
+    const last = run("success", 0);
+    await record(last);
     await deliver(alice, shared);
     expect(await sentExcerpts(alice, shared)).toEqual([[last.excerpt]]);
   });

@@ -98,6 +98,7 @@ export function subscriptionView(row: Row): ThreadSubscription {
     id: row.id as string,
     threadId: row.thread_id as string,
     watchThreadId: row.watch_thread_id as string,
+    includeSubthreads: row.include_subthreads === true,
     subscriberUserId: row.subscriber_user_id as string,
     createdAt: iso(row.created_at),
     expiresAt: iso(row.expires_at),
@@ -221,7 +222,10 @@ export class Wakes {
   /**
    * Thread `threadId` wakes at each turn end of each watched thread. The
    * caller must be a member of `threadId` and able to write it, and able
-   * to read each watched thread. A pair that exists gets the new expiry.
+   * to read each watched thread. A pair that exists gets the new expiry
+   * and the new `includeSubthreads`. With `includeSubthreads`, a turn end
+   * in a subthread of a watched thread also wakes `threadId` (#924), as
+   * `recordTurnEnding` says.
    */
   async subscribe(
     caller: WakeCaller,
@@ -229,6 +233,7 @@ export class Wakes {
       threadId: string;
       watchThreadIds: string[];
       expiresInDays: number;
+      includeSubthreads?: boolean;
     },
   ): Promise<ThreadSubscription[]> {
     const db = this.deps.db;
@@ -256,9 +261,11 @@ export class Wakes {
       for (const watchId of input.watchThreadIds) {
         const row = await one(
           tx,
-          `INSERT INTO thread_subscriptions (id, thread_id, watch_thread_id, subscriber_user_id, created_at, expires_at)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT (thread_id, watch_thread_id) DO UPDATE SET expires_at = EXCLUDED.expires_at
+          `INSERT INTO thread_subscriptions (id, thread_id, watch_thread_id, subscriber_user_id, created_at, expires_at, include_subthreads)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (thread_id, watch_thread_id) DO UPDATE SET
+             expires_at = EXCLUDED.expires_at,
+             include_subthreads = EXCLUDED.include_subthreads
            RETURNING *`,
           [
             crypto.randomUUID(),
@@ -267,6 +274,7 @@ export class Wakes {
             notify.creator_user_id,
             now,
             expiresAt,
+            input.includeSubthreads === true,
           ],
         );
         if (row) made.push(row);
@@ -551,8 +559,15 @@ export class Wakes {
   /**
    * Records the turn-end wakes of a turn, in the transaction that ends it:
    * one outbox row for its `notify` thread and for each thread whose active
-   * subscription watches its thread. It only inserts rows, and takes no
-   * lock on a notify thread.
+   * subscription watches its thread. A subscription with
+   * `include_subthreads` also watches each subthread of its watched thread,
+   * at each depth (#924): the query walks up from the turn's thread through
+   * `parent_thread_id` while the thread is a subthread (it has a
+   * `husk_thread_id`). A thread that `start_thread` made has its own husk,
+   * so the walk stops there. A subthread does not wake itself. The outbox
+   * row names the thread of the turn, so the delivery checks that the
+   * subscriber can read that thread, and the header names it. It only
+   * inserts rows, and takes no lock on a notify thread.
    */
   async recordTurnEnding(
     tx: Db,
@@ -560,13 +575,25 @@ export class Wakes {
     status: WakeTurnOutcome,
   ): Promise<void> {
     await tx.query(
-      `INSERT INTO wake_outbox (thread_id, watch_thread_id, turn_id, outcome, created_at)
+      `WITH RECURSIVE up(id, parent_id, sub) AS (
+         SELECT th.id, th.parent_thread_id, th.husk_thread_id IS NOT NULL
+         FROM turns t JOIN threads th ON th.id = t.thread_id WHERE t.id = $1
+         UNION
+         SELECT p.id, p.parent_thread_id, p.husk_thread_id IS NOT NULL
+         FROM up JOIN threads p ON p.id = up.parent_id WHERE up.sub
+       )
+       INSERT INTO wake_outbox (thread_id, watch_thread_id, turn_id, outcome, created_at)
        SELECT n.thread_id, t.thread_id, t.id, $2, $3 FROM turns t
        CROSS JOIN LATERAL (
          SELECT t.notify_thread_id AS thread_id WHERE t.notify_thread_id IS NOT NULL
          UNION
          SELECT s.thread_id FROM thread_subscriptions s
          WHERE s.watch_thread_id = t.thread_id AND s.expires_at > $3
+         UNION
+         SELECT s.thread_id FROM thread_subscriptions s
+         JOIN up ON up.id = s.watch_thread_id
+         WHERE up.id <> t.thread_id AND s.include_subthreads
+           AND s.thread_id <> t.thread_id AND s.expires_at > $3
        ) n
        WHERE t.id = $1
        ON CONFLICT (thread_id, turn_id) DO NOTHING`,

@@ -323,7 +323,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `list_github_subscriptions` | `read` | `{ threadId }` | `{ subscriptions: GithubSubscription[] }`, the same as `GET /api/threads/:id/github-subscriptions` |
 | `subscribe_github` | `send` | `{ threadId, kinds, filter?, includeOutsideAuthors?, expiresInDays? }` | `{ subscription: GithubSubscription }`, with the rules of `POST /api/threads/:id/github-subscriptions` |
 | `unsubscribe_github` | `send` | `{ threadId, subscriptionId }` | `{ subscription: GithubSubscription }`, with the rules of `DELETE /api/threads/:id/github-subscriptions/:subscriptionId` |
-| `subscribe_threads` | `send` | `{ threadId, watchThreadIds, expiresInDays? }` | `{ subscriptions: ThreadSubscription[] }`: the subscriptions that it made or renewed. See "Wakes" below. |
+| `subscribe_threads` | `send` | `{ threadId, watchThreadIds, includeSubthreads?, expiresInDays? }` | `{ subscriptions: ThreadSubscription[] }`: the subscriptions that it made or renewed. With `includeSubthreads: true`, a subscription also covers each subthread of a watched thread, at each depth, also a later one (#924). See "Wakes" below. |
 | `unsubscribe_threads` | `send` | `{ threadId, watchThreadIds }` | `{ watchThreadIds: string[] }`: the watched threads whose subscription ended. See "Wakes" below. |
 | `schedule_wakeup` | `send` | `{ threadId?, wakeupId, inSeconds?, at?, text }` | `{ wakeup: PendingWakeup }`. See "Wakes" below. |
 | `cancel_wakeup` | `send` | `{ wakeupId }` | `{ wakeup: PendingWakeup }`. See "Wakes" below. |
@@ -907,6 +907,11 @@ The MCP tools and `hd-wake` are the only ways to make one; no web route makes on
 **Sources.**
 - Turn end (W1): `start_thread`, `start_subthread`, and `send_message` take `notify: { threadId?, on: ["ended"] }`. When the turn of the call ends (completed, failed, or cancelled), the server queues a wake in `threadId`. From a husk call, `threadId` defaults to the calling thread. From an MCP token, it is required (else `invalid-request`). The caller must be a member of the notify thread and able to write it: else `not-found` for a thread that the caller cannot read, `forbidden` for a thread that the caller can read but is not a member of (also a `public-read-write` one), and `thread-deleted` for a deleted one. A retry with the same `turnId` does not change the notify thread of the first call.
 - Thread subscription (W1): `subscribe_threads` wakes `threadId` at each turn end of each thread in `watchThreadIds` (1 to 100, each one time). The caller must be a member of `threadId` and able to write it, and able to read each watched thread (`not-found` else, `thread-deleted` for a deleted watched thread). A thread cannot watch itself (`invalid-request`). Each pair of threads has one subscription: a second call gives it the new expiry. It ends `expiresInDays` (1 to 30, default 7) after the call, or with `unsubscribe_threads`, which has the same check of `threadId`. A turn whose call had `notify` to a thread that also watches its thread gives one wake.
+- Subthreads of a watched thread (#924): with `includeSubthreads: true` (default false), a subscription also wakes `threadId` at each turn end of each subthread of a watched thread, at each depth, also of a subthread that starts after the call.
+  A subthread here is a thread of `kind: "subthread"`: the server walks up from the ended turn's thread through `parentThreadId` while the thread is a subthread. A thread that `start_thread` made has its own husk, so it and the threads below it are not covered.
+  The wake follows the same read rule: if the notify thread's creator cannot read the subthread when its turn ends, no wake comes. The wake's header and `source.threadId` name the subthread.
+  A subthread that watches its own parent with `includeSubthreads` gets no wake from its own turns.
+  A second call gives the subscription the new `includeSubthreads` too. Without `includeSubthreads`, a subscription covers only the watched threads, as before #924.
 - Timer (W2): `schedule_wakeup` queues a wake at `inSeconds` (60 to 2,592,000) after the call or at `at`, not both (`invalid-request`). An `at` less than 60 seconds or more than 30 days after the server's time gets `invalid-request`. From a husk call, `threadId` defaults to the calling thread; from an MCP token, it is required. The caller must be a member of the thread and able to write it. The caller makes `wakeupId` (a UUID): the same ID again from the same user for the same thread returns the first wakeup and changes nothing; else it gets `conflict`. A thread has at most 20 pending wakeups (`subscription-limit`). `cancel_wakeup` needs the same access, and a wakeup that fired, was cancelled, or was dropped gets `conflict`. `list_wakeups` needs read access. A wakeup whose time passed while the server was down fires when the server starts.
 - `hd-wake` (W6): see "Wakes from a husk" below.
 
@@ -918,7 +923,7 @@ type WakeTurnSource =
   | { kind: "wake"; wake: "turn-ended"; threadId: string; turnId: string } // the watched turn
   | { kind: "wake"; wake: "timer"; wakeupId: string }
   | { kind: "wake"; wake: "husk" }; // hd-wake
-type ThreadSubscription = { id: string; threadId: string; watchThreadId: string; subscriberUserId: string; createdAt: string; expiresAt: string }; // subscriberUserId: the notify thread's creator
+type ThreadSubscription = { id: string; threadId: string; watchThreadId: string; includeSubthreads?: boolean; subscriberUserId: string; createdAt: string; expiresAt: string }; // subscriberUserId: the notify thread's creator; includeSubthreads: this server always sends it (#924)
 type PendingWakeup = { id: string; threadId: string; creatorUserId: string; text: string; fireAt: string; createdAt: string };
 ```
 

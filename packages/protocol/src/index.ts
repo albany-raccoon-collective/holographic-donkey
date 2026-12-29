@@ -3,6 +3,7 @@ export * from "./browser-api.ts";
 export * from "./browser-api-auth.ts";
 export * from "./browser-api-peers.ts";
 export * from "./browser-api-projects.ts";
+export * from "./ci-rerun.ts";
 export * from "./env.ts";
 export * from "./fakes.ts";
 export * from "./fixtures.ts";

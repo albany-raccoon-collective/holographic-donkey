@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { EffortSchema, ModelChoiceSchema } from "./agent-events.ts";
 import {
+  McpTokenNameSchema,
   ThreadVisibilitySchema,
   TurnUsageSchema,
   UsernameSchema,
@@ -71,6 +72,14 @@ export const ErrorCodeSchema = z.enum([
   "store-value-too-large",
   /** 409: a store put over the key or byte limit of the project (#773). */
   "store-full",
+  /** 404: the project's repo has no GitHub Actions run with this ID (#940). */
+  "run-not-in-project-repo",
+  /** 409: a `rerun_failed_jobs` of a run that did not fail (#940). */
+  "run-not-failed",
+  /** 409: a run had `RERUN_FAILED_JOBS_LIMIT` reruns (#940). */
+  "rerun-limit",
+  /** 409: GitHub refuses the GitHub App token, as for a missing App permission (#940). */
+  "github-permission",
   "rate-limited",
   "turn-start-limit",
   "open-thread-limit",
@@ -502,7 +511,7 @@ export type McpTokenListResponse = z.infer<typeof McpTokenListResponseSchema>;
 
 /** `POST /api/me/mcp-tokens`. */
 export const CreateMcpTokenRequestSchema = z.object({
-  name: z.string().trim().min(1).max(64),
+  name: McpTokenNameSchema,
   scope: McpTokenScopeSchema,
   expiresInDays: z
     .literal(MCP_TOKEN_EXPIRY_DAYS)

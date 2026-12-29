@@ -1137,6 +1137,13 @@ export const MIGRATIONS: string[] = [
   `
   ALTER TABLE thread_subscriptions ADD COLUMN include_subthreads boolean NOT NULL DEFAULT false;
   `,
+  // A spawn that a host agent restart cut (#937). spawn_retried_at is set
+  // when the server spawns one more time after such a cut, and cleared by a
+  // spawn that works or by the failure of the retry. So a server restart
+  // does not give a second retry.
+  `
+  ALTER TABLE threads ADD COLUMN spawn_retried_at timestamptz;
+  `,
   // The ci mode of a GitHub subscription (#925): 'each-run' (as before) or
   // 'settled'. github_poll_runs.head_sha is the head of a run that is not
   // completed; it is null for a row from before this migration until the

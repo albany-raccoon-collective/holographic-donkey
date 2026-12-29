@@ -14,6 +14,12 @@ export interface JobRecord {
   hostId: string;
   job: Job;
   result?: JobResult;
+  /**
+   * True when the result came over a host connection other than the one
+   * that the job first went out on in this server process (#937). The host
+   * then registered again while the job ran, as after a host agent restart.
+   */
+  moved?: boolean;
 }
 
 const jobKey = (jobId: string) => `hd:job:${jobId}`;
@@ -52,12 +58,17 @@ export class JobQueue {
   /**
    * Stores a result. Returns true when it is the job's first result. The
    * caller sends `job.ack` after this returns, so a result is never acked
-   * before it is stored.
+   * before it is stored. `moved` is as in `JobRecord`.
    */
-  async complete(jobId: string, result: JobResult): Promise<boolean> {
+  async complete(
+    jobId: string,
+    result: JobResult,
+    moved = false,
+  ): Promise<boolean> {
     const record = await this.read(jobId);
     if (!record || record.result) return false;
     record.result = result;
+    if (moved) record.moved = true;
     await this.kv.set(
       jobKey(jobId),
       JSON.stringify(record),

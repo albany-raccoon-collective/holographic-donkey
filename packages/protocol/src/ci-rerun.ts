@@ -1,0 +1,110 @@
+import { z } from "zod";
+import type { ErrorCode } from "./browser-api-auth.ts";
+import { RepoSchema } from "./projects.ts";
+
+// The MCP tool `rerun_failed_jobs` (#940): a thread runs the failed jobs of
+// one GitHub Actions run again, so that a flake on a required check does not
+// wait for a person. `apps/server/API.md` describes the tool.
+//
+// The decided rules (cece, 2026-12-29, option A):
+// - The server calls GitHub with the GitHub App token, not with the turn
+//   token. The turn token has no Actions permission.
+// - Only runs of the repo of the calling thread's project. The input has only
+//   `runId`, and no field that names a repo, an owner, a workflow, or a job.
+// - Only the failed jobs of a run that failed. The server uses the GitHub
+//   endpoint `POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs`,
+//   never the endpoint that runs all jobs again.
+// - At most `RERUN_FAILED_JOBS_LIMIT` reruns for each run.
+// - The server posts each rerun as a notice on the calling thread.
+
+/**
+ * The most reruns of one run with this tool, from all threads and all users
+ * of the install together. A rerun from the GitHub page does not count. The
+ * limit holds also for calls at the same time: the server counts a rerun
+ * before it calls GitHub, and gives the count back if GitHub refuses.
+ */
+export const RERUN_FAILED_JOBS_LIMIT = 2;
+
+/**
+ * The run conclusions that permit a rerun. The run must also have the status
+ * `completed`. Any other run, such as a run that still runs, or a run with the
+ * conclusion `cancelled` or `success`, gets `run-not-failed`.
+ */
+export const RERUN_FAILED_CONCLUSIONS = ["failure", "timed_out"] as const;
+export type RerunFailedConclusion = (typeof RERUN_FAILED_CONCLUSIONS)[number];
+
+/** A GitHub Actions run ID: a positive whole number (`z.int()` refuses an unsafe integer). */
+export const WorkflowRunIdSchema = z.int().min(1);
+
+/**
+ * The input of the MCP tool `rerun_failed_jobs`. The tool takes the repo from
+ * the calling thread's project: from a husk, the caller's own thread; with an
+ * MCP token, the token's thread. The schema is strict, unlike the other tool
+ * inputs: a call that gives a repo or a job gets `invalid-request`, so that a
+ * caller does not think that it can run a job of another repo again.
+ */
+export const RerunFailedJobsToolInputSchema = z.strictObject({
+  runId: WorkflowRunIdSchema,
+});
+export type RerunFailedJobsToolInput = z.input<
+  typeof RerunFailedJobsToolInputSchema
+>;
+
+/**
+ * The result of `rerun_failed_jobs`: the run, the repo of the run (the
+ * project's repo), the attempt that the rerun starts (GitHub's `run_attempt`
+ * after the rerun, so 2 or more), and the reruns that the run has left of
+ * `RERUN_FAILED_JOBS_LIMIT` after this rerun.
+ */
+export const RerunFailedJobsResultSchema = z.strictObject({
+  runId: WorkflowRunIdSchema,
+  repo: RepoSchema,
+  attempt: z.int().min(2),
+  rerunsLeft: z
+    .int()
+    .min(0)
+    .max(RERUN_FAILED_JOBS_LIMIT - 1),
+});
+export type RerunFailedJobsResult = z.infer<typeof RerunFailedJobsResultSchema>;
+
+/** The `ThreadNotice.kind` of the notice that the server posts for each rerun. */
+export const RERUN_FAILED_JOBS_NOTICE_KIND = "rerun-failed-jobs";
+
+/** The `ThreadNotice.message` of a rerun. */
+export function rerunFailedJobsNotice(result: RerunFailedJobsResult): string {
+  return `Failed jobs of run ${result.runId} in ${result.repo} run again: attempt ${result.attempt}, ${result.rerunsLeft} of ${RERUN_FAILED_JOBS_LIMIT} reruns left.`;
+}
+
+/**
+ * The error codes of `rerun_failed_jobs`, other than the codes that each MCP
+ * tool can give.
+ * - `invalid-request`: an input that the schema refuses, or a call with no
+ *   thread, as with an MCP token that has no thread.
+ * - `not-found`: a thread that the user cannot read.
+ * - `forbidden`: a thread that the user can read but not write.
+ * - `thread-deleted`: a call for a deleted thread.
+ * - `github-not-connected` (409): the project has no GitHub connection.
+ * - `run-not-in-project-repo` (404): the project's repo has no run with this
+ *   ID. A run of another repo gets this code too.
+ * - `run-not-failed` (409): the run is not `completed`, or its conclusion is
+ *   not in `RERUN_FAILED_CONCLUSIONS`.
+ * - `rerun-limit` (409): the run had `RERUN_FAILED_JOBS_LIMIT` reruns with
+ *   this tool.
+ * - `github-permission` (409): GitHub refuses the App token, as when the App
+ *   does not have Actions: Read and write. A person must give the permission.
+ * - `github-unavailable` (409): GitHub cannot be reached, or gives an error.
+ */
+export const RERUN_FAILED_JOBS_ERROR_CODES = [
+  "invalid-request",
+  "not-found",
+  "forbidden",
+  "thread-deleted",
+  "github-not-connected",
+  "run-not-in-project-repo",
+  "run-not-failed",
+  "rerun-limit",
+  "github-permission",
+  "github-unavailable",
+] as const satisfies readonly ErrorCode[];
+export type RerunFailedJobsErrorCode =
+  (typeof RERUN_FAILED_JOBS_ERROR_CODES)[number];

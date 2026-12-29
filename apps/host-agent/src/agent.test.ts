@@ -4618,10 +4618,12 @@ function withoutTurnId(env: NodeJS.ProcessEnv): Record<string, string> {
 
 /**
  * Waits until the relay bridge listens on its Unix socket, and throws if it
- * does not within 4 seconds. Node makes the socket file and listens in one
- * step, so the file means that a connection works. It uses `statSync`:
- * `Bun.file(path).exists()` is false for a socket, so a wait on it always
- * ran to its limit (#693).
+ * does not within 4 seconds. The file alone is not enough: Node makes the
+ * socket file with bind() and calls listen() after it, so a connection in
+ * between gets ECONNREFUSED. Under load that gap was long enough to fail a
+ * test (#931). So this waits until a connection to the socket works. It uses
+ * `statSync` before it connects: `Bun.file(path).exists()` is false for a
+ * socket, so a wait on it always ran to its limit (#693).
  */
 async function relaySocket(socket: string): Promise<void> {
   const isSocket = () => {
@@ -4631,8 +4633,20 @@ async function relaySocket(socket: string): Promise<void> {
       return false;
     }
   };
+  const listens = async () => {
+    try {
+      const conn = await Bun.connect({
+        unix: socket,
+        socket: { data() {} },
+      });
+      conn.end();
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const end = Date.now() + 4000;
-  while (!isSocket()) {
+  while (!(isSocket() && (await listens()))) {
     if (Date.now() > end) throw new Error(`no relay socket at ${socket}`);
     await Bun.sleep(10);
   }

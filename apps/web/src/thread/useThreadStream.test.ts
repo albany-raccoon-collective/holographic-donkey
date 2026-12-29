@@ -106,6 +106,23 @@ describe("parseFrame (#38)", () => {
     ).not.toBeNull();
   });
 
+  test("keeps the path of a person turn, with the token name (#939)", () => {
+    for (const source of [
+      { kind: "person", via: "web" },
+      {
+        kind: "person",
+        via: "mcp",
+        tokenId: "mcp-token-1",
+        tokenName: "hd-orch",
+      },
+      "person",
+    ]) {
+      expect(
+        parseFrame(text({ type: "turn", turn: { ...turn, source } })),
+      ).toEqual({ type: "turn", turn: { ...turn, source } as Turn });
+    }
+  });
+
   test("skips a thread frame without a field that the UI reads, or with a bad value", () => {
     for (const [path, to] of [
       [["depth"], undefined],

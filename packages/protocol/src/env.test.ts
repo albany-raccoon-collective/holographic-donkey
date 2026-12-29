@@ -188,8 +188,15 @@ for (const mode of ["normal", "posix"]) {
       for (const name of names) {
         for (const value of values) {
           writeFileSync(file, formatEnvFile([{ name, value }]));
+          // setsid starts the shells in a new session with no controlling
+          // terminal (#944). Otherwise, when the test runs in a terminal but
+          // not in its foreground process group, as a `bun test --parallel`
+          // worker does, each interactive shell sends SIGTTIN to its process
+          // group, and the shells stop until the run is killed.
           const run = Bun.spawnSync(
             [
+              "setsid",
+              "-w",
               "bash",
               "--norc",
               ...(mode === "posix" ? ["--posix"] : []),

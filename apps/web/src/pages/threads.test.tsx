@@ -1967,6 +1967,49 @@ describe("rename (#473)", () => {
     expect(changed).toBe(before + 1);
   });
 
+  // A reply of a change can have no `pendingWakeups` (#771).
+  const wakeupsAfterRename = async (frame: boolean) => {
+    const listed = {
+      id: "w-1",
+      threadId: "thread-1",
+      creatorUserId: alice.id,
+      text: "check again",
+      fireAt: "2026-12-30T10:00:00Z",
+      createdAt: "2026-12-29T10:00:00Z",
+    };
+    const { page, socket } = await openThread(
+      thread({ pendingWakeups: frame ? [] : [listed] }),
+    );
+    if (frame)
+      await step(() =>
+        socket.send({
+          type: "thread",
+          thread: thread({ pendingWakeups: [listed] }),
+        }),
+      );
+    await step(() => button(page, "Rename").click());
+    net.answer("PATCH /api/threads/thread-1", {
+      status: 200,
+      body: { thread: thread({ title: "Plain title" }) },
+    });
+    const input = titleInput(page);
+    await step(() => input && typeInto(input, "Plain title"));
+    await submit(page);
+    await settle();
+    expect(page.querySelector("h1")?.textContent).toBe("Plain title");
+    expect(
+      [...page.querySelectorAll(".pending-wakeups li")].map((li) =>
+        li.getAttribute("data-wakeup-id"),
+      ),
+    ).toEqual(["w-1"]);
+  };
+
+  test("a rename reply with no wakeups keeps the wakeups of the last thread frame (#771)", () =>
+    wakeupsAfterRename(true));
+
+  test("a rename reply with no wakeups before a thread frame keeps the loaded wakeups (#771)", () =>
+    wakeupsAfterRename(false));
+
   test("Save sends the title as Enter does", async () => {
     const { page } = await openThread();
     await step(() => button(page, "Rename").click());

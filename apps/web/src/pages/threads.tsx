@@ -263,8 +263,12 @@ export function ThreadView({
       ? reloaded.thread
       : (stream.thread ?? loadedThread);
   // The reply of a change, such as a rename, can be a thread with no
-  // wakeups, so the last thread frame gives them then (#771).
-  const pendingWakeups = thread.pendingWakeups ?? stream.thread?.pendingWakeups;
+  // wakeups, so the last thread frame, or else the loaded thread, gives
+  // them then (#771).
+  const pendingWakeups =
+    thread.pendingWakeups ??
+    stream.thread?.pendingWakeups ??
+    loadedThread.pendingWakeups;
   const reload = useCallback(async () => {
     const { thread: latest } = await api.get<{ thread: Thread }>(
       `/api/threads/${encodeURIComponent(loadedThread.id)}`,

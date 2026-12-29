@@ -886,17 +886,22 @@ export async function readyTemplate(
  * passes, it yields once more and checks again before it throws, so that a
  * stall of the process does not fail a wait whose event is in a socket
  * buffer (#912).
+ *
+ * The default is 10 s, half of the 20 s test timeout. With 3 s, a wait for
+ * 4 real turns took up to 2.8 s in a parallel `bun run test`, and it timed
+ * out under more load (#964). No test waits for `until` to throw, so the
+ * longer default makes only a failing wait slower.
  */
 export async function until(
   check: () => boolean | Promise<boolean>,
-  ms = 3000,
+  ms = 10_000,
 ) {
   const end = Date.now() + ms;
   while (!(await check())) {
     if (Date.now() > end) {
       await Bun.sleep(5);
       if (await check()) return;
-      throw new Error("timed out");
+      throw new Error(`timed out after ${ms} ms`);
     }
     await Bun.sleep(5);
   }

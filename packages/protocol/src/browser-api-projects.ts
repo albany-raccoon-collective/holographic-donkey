@@ -262,7 +262,7 @@ export type GithubEventKind = z.infer<typeof GithubEventKindSchema>;
  * the subscriptions that were made before `status.changed` existed. Remove
  * the alias in the change that raises `PROTOCOL_VERSION` above this value.
  */
-export const CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION = 19;
+export const CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION = 20;
 
 /**
  * True if a subscription with `kinds` gets an event of kind `kind`: `kinds`

@@ -899,7 +899,7 @@ describe("the ci mode and the kind status.changed (#925)", () => {
   });
 
   test("the alias ends after one protocol version", () => {
-    expect(CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION).toBe(19);
+    expect(CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION).toBe(20);
     expect(
       githubSubscriptionGetsKind(
         ["ci.completed"],

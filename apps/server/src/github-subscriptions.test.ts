@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { FakeAgentRunnerOptions } from "@holographic-donkey/protocol";
+import {
+  CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
+  type FakeAgentRunnerOptions,
+  PROTOCOL_VERSION,
+} from "@holographic-donkey/protocol";
 import {
   Client as McpClient,
   StreamableHTTPClientTransport,
@@ -1407,11 +1411,11 @@ describe("message text", () => {
 
   test("an inside commit status quotes its description and gives its result word", async () => {
     const { alice, shared } = await fixture();
-    await subscribe(alice, shared, { kinds: ["ci.completed"] });
+    await subscribe(alice, shared, { kinds: ["status.changed"] });
     await record(
       event({
         key: "status:1",
-        kind: "ci.completed",
+        kind: "status.changed",
         number: 12,
         sha: "e".repeat(40),
         actor: "hd-test[bot]",
@@ -1456,6 +1460,216 @@ describe("message text", () => {
     );
     expect(parts).toHaveLength(1);
     expect(parts[0]).toContain("number: 12");
+  });
+});
+
+describe("the ci mode and status.changed (#925)", () => {
+  const HEAD = "e".repeat(40);
+  let runId = 500;
+  /** The ci.completed of a run of #7 on the repo's own head, as the poller writes it. */
+  const run = (
+    result: string,
+    pendingRuns: number | null,
+    sha = HEAD,
+  ): GithubEvent => {
+    const id = runId++;
+    return event({
+      key: `run:${id}:1`,
+      kind: "ci.completed",
+      sha,
+      branch: "branch-7",
+      prNumbers: [7],
+      actor: "dana",
+      authorAssociation: null,
+      headRepo: REPO,
+      url: `https://github.com/${REPO}/actions/runs/${id}`,
+      excerpt: `run-${id}: ${result}`,
+      pendingRuns,
+    });
+  };
+  /** A commit status of #7, as the poller writes it. */
+  const status = (state: string): GithubEvent =>
+    event({
+      key: `status:${runId++}`,
+      kind: "status.changed",
+      sha: HEAD,
+      prNumbers: [7],
+      actor: "hd-test[bot]",
+      authorAssociation: null,
+      headRepo: REPO,
+      excerpt: `review/agent: ${state}`,
+    });
+  /** Runs the matcher, waits the join time, and sends the due messages. */
+  const deliver = async (user: ActiveUser, threadId: string) => {
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(user, threadId);
+  };
+  /** The excerpts of the event blocks of each GitHub message of a thread. */
+  const sentExcerpts = async (user: ActiveUser, threadId: string) =>
+    (await githubTurns(user, threadId)).map((turn) =>
+      blocks(turn.text).map(
+        (part) => part.match(/\n((?:run-\d+|review\/agent): [a-z_]+)\n/)?.[1],
+      ),
+    );
+
+  test("no ci option is each-run: one ci.completed for each run, as before", async () => {
+    const { alice, shared } = await fixture();
+    const made = await subscribe(alice, shared, { kinds: ["ci.completed"] });
+    expect(made.status).toBe(201);
+    expect(made.body.subscription.ci).toBe("each-run");
+    const runs = [run("success", 2), run("failure", 1), run("success", 0)];
+    await record(...runs);
+    await deliver(alice, shared);
+    expect(await sentExcerpts(alice, shared)).toEqual([
+      runs.map((r) => r.excerpt),
+    ]);
+  });
+
+  test("settled: one ci.completed for a head when no run of it is pending, and one more for each later run that fails", async () => {
+    const { alice, shared } = await fixture();
+    const made = await subscribe(alice, shared, {
+      kinds: ["ci.completed"],
+      ci: "settled",
+    });
+    expect(made.body.subscription.ci).toBe("settled");
+    const list = await alice.client.req(
+      "GET",
+      `/api/threads/${shared}/github-subscriptions`,
+    );
+    expect(list.body.subscriptions[0].ci).toBe("settled");
+    // Two runs end while a third run of the head is pending: no wake, also
+    // for a failure.
+    await record(run("success", 2), run("failure", 1));
+    await deliver(alice, shared);
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    // The last run ends: one wake.
+    const last = run("success", 0);
+    await record(last);
+    await deliver(alice, shared);
+    expect(await sentExcerpts(alice, shared)).toEqual([[last.excerpt]]);
+    // A later run of the same head that passes: no wake.
+    await record(run("success", 0));
+    await deliver(alice, shared);
+    expect(await githubTurns(alice, shared)).toHaveLength(1);
+    // A later run of the same head that fails: one more wake, also while
+    // another run of that head is pending.
+    const failed = run("failure", 1);
+    await record(failed);
+    await deliver(alice, shared);
+    expect((await sentExcerpts(alice, shared))[1]).toEqual([failed.excerpt]);
+    // A new head settles on its own.
+    const other = run("success", 0, "f".repeat(40));
+    await record(run("success", 1, "f".repeat(40)), other);
+    await deliver(alice, shared);
+    expect((await sentExcerpts(alice, shared))[2]).toEqual([other.excerpt]);
+    expect(await githubTurns(alice, shared)).toHaveLength(3);
+  });
+
+  test("settled: two runs of a head that end in one batch give one wake with the last run", async () => {
+    const { alice, shared } = await fixture();
+    await subscribe(alice, shared, { kinds: ["ci.completed"], ci: "settled" });
+    const last = run("success", 0);
+    await record(run("success", 1), last);
+    await deliver(alice, shared);
+    expect(await sentExcerpts(alice, shared)).toEqual([[last.excerpt]]);
+  });
+
+  test("settled: a run event with no count, from before #925, comes as in each-run", async () => {
+    const { alice, shared } = await fixture();
+    await subscribe(alice, shared, { kinds: ["ci.completed"], ci: "settled" });
+    const old = run("success", null);
+    await record(old);
+    await deliver(alice, shared);
+    expect(await sentExcerpts(alice, shared)).toEqual([[old.excerpt]]);
+  });
+
+  test("an unknown ci mode is refused", async () => {
+    const { alice, shared } = await fixture();
+    for (const ci of ["batched", true]) {
+      expect(
+        (await subscribe(alice, shared, { kinds: ["ci.completed"], ci })).body
+          .error.code,
+      ).toBe("invalid-request");
+    }
+  });
+
+  test("subscribe_github takes the ci mode", async () => {
+    const { alice, shared } = await fixture();
+    const { client, call } = await mcp(alice);
+    const made = await call("subscribe_github", {
+      threadId: shared,
+      kinds: ["ci.completed"],
+      ci: "settled",
+    });
+    expect(made.subscription.ci).toBe("settled");
+    await client.close();
+  });
+
+  test("a commit status is status.changed, not ci.completed, and settled does not hold it", async () => {
+    const { alice, bob, projectId, shared } = await fixture();
+    const statusOnly = await newThread(alice, projectId);
+    const pushes = await newThread(alice, projectId);
+    await subscribe(alice, statusOnly, { kinds: ["status.changed"] });
+    // A settled ci.completed subscription: a status is no run, so the count
+    // of pending runs does not hold it.
+    await subscribe(bob, shared, { kinds: ["ci.completed"], ci: "settled" });
+    await subscribe(alice, pushes, { kinds: ["pr.pushed"] });
+    const passed = status("success");
+    await record(run("success", 1), passed);
+    for (const thread of [statusOnly, shared, pushes]) {
+      await deliver(alice, thread);
+    }
+    expect(await githubTurns(alice, pushes)).toEqual([]);
+    const part = blocks(
+      ((await githubTurns(alice, statusOnly))[0] as TurnView).text,
+    );
+    expect(part).toHaveLength(1);
+    expect(part[0]).toContain("kind: status.changed");
+    expect(part[0]).toContain("result: success");
+    expect(part[0]).toContain(`sha: ${HEAD}`);
+    if (PROTOCOL_VERSION <= CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION) {
+      expect(await sentExcerpts(alice, shared)).toEqual([[passed.excerpt]]);
+    }
+  });
+
+  test("settled: a commit status after the settled run of its head still comes", async () => {
+    const { alice, shared } = await fixture();
+    await subscribe(alice, shared, {
+      kinds: ["ci.completed", "status.changed"],
+      ci: "settled",
+    });
+    const last = run("success", 0);
+    await record(last);
+    await deliver(alice, shared);
+    const passed = status("success");
+    await record(passed);
+    await deliver(alice, shared);
+    expect(await sentExcerpts(alice, shared)).toEqual([
+      [last.excerpt],
+      [passed.excerpt],
+    ]);
+  });
+
+  test("a ci.completed subscription also gets status.changed while the alias constant says so", async () => {
+    const { alice, shared } = await fixture();
+    await subscribe(alice, shared, { kinds: ["ci.completed"] });
+    const passed = status("failure");
+    await record(passed);
+    await deliver(alice, shared);
+    const alias =
+      PROTOCOL_VERSION <= CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION;
+    expect(await sentExcerpts(alice, shared)).toEqual(
+      alias ? [[passed.excerpt]] : [],
+    );
+    if (alias) {
+      const part = blocks(
+        ((await githubTurns(alice, shared))[0] as TurnView).text,
+      )[0];
+      expect(part).toContain("kind: status.changed");
+      expect(part).toContain("result: failure");
+    }
   });
 });
 
@@ -1525,6 +1739,31 @@ describe("formatMessage", () => {
     expect(text.split("\n").filter((l) => l.startsWith("kind:"))).toHaveLength(
       1,
     );
+  });
+
+  test("status.changed takes the trust of its head repo, as ci.completed does (#925)", () => {
+    const changed = {
+      ...base,
+      kind: "status.changed" as const,
+      key: "status:1",
+      actor: "hd-test[bot]",
+      authorAssociation: null,
+      sha: "e".repeat(40),
+      branch: "feature",
+      excerpt: "review/agent: success",
+      headRepo: REPO,
+    };
+    expect(eventTrust(changed, "hd-test[bot]")).toEqual({
+      event: "inside",
+      quote: true,
+      branch: true,
+    });
+    // A status of a fork's head is outside, also when the bot wrote it.
+    for (const headRepo of ["fork/r", null]) {
+      expect(eventTrust({ ...changed, headRepo }, "hd-test[bot]").event).toBe(
+        "outside",
+      );
+    }
   });
 
   // #771: the trust of the new kinds.

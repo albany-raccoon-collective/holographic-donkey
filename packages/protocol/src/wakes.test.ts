@@ -8,7 +8,12 @@ import {
 } from "./browser-api.ts";
 import { ErrorCodeSchema } from "./browser-api-auth.ts";
 import {
+  CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
+  GithubCiModeSchema,
   GithubEventKindSchema,
+  type GithubSubscription,
+  GithubSubscriptionSchema,
+  githubSubscriptionGetsKind,
   SubscribeGithubRequestSchema,
 } from "./browser-api-projects.ts";
 import { FakeControlPlane, FakeHostAgent } from "./fakes.ts";
@@ -232,6 +237,7 @@ describe("subscribe_threads and unsubscribe_threads (W1)", () => {
     ).toEqual({
       threadId: "thread-1",
       watchThreadIds: ["thread-2"],
+      includeSubthreads: false,
       expiresInDays: 7,
     });
     for (const days of [1, 30]) {
@@ -743,5 +749,168 @@ describe("the fakes carry husk.wake (W6)", () => {
     await connect(host, cp);
     await settle();
     expect(cp.wakeRequests).toHaveLength(2);
+  });
+});
+
+describe("subscribe_threads with includeSubthreads (#924)", () => {
+  const base = { threadId: "thread-1", watchThreadIds: ["thread-2"] };
+
+  test("no includeSubthreads is false: only the watched threads, as before", () => {
+    expect(SubscribeThreadsToolInputSchema.parse(base).includeSubthreads).toBe(
+      false,
+    );
+  });
+
+  test("takes true and false, and refuses a value that is not a boolean", () => {
+    for (const value of [true, false]) {
+      expect(
+        SubscribeThreadsToolInputSchema.parse({
+          ...base,
+          includeSubthreads: value,
+        }).includeSubthreads,
+      ).toBe(value);
+    }
+    for (const value of ["true", 1, null]) {
+      expect(
+        ok(SubscribeThreadsToolInputSchema, {
+          ...base,
+          includeSubthreads: value,
+        }),
+      ).toBe(false);
+    }
+  });
+
+  test("unsubscribe_threads has no includeSubthreads: the server drops it", () => {
+    expect(
+      UnsubscribeThreadsToolInputSchema.parse({
+        ...base,
+        includeSubthreads: true,
+      }),
+    ).toEqual(base);
+  });
+
+  test("the subscription view takes includeSubthreads, or no field", () => {
+    for (const view of [
+      subscription,
+      { ...subscription, includeSubthreads: true },
+      { ...subscription, includeSubthreads: false },
+    ]) {
+      expect(
+        ThreadSubscriptionListSchema.parse({ subscriptions: [view] }),
+      ).toEqual({ subscriptions: [view] });
+    }
+    expect(
+      ok(ThreadSubscriptionListSchema, {
+        subscriptions: [{ ...subscription, includeSubthreads: "yes" }],
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("the ci mode and the kind status.changed (#925)", () => {
+  const githubSubscription: GithubSubscription = {
+    id: "sub-1",
+    threadId: "thread-1",
+    subscriberUserId: "user-1",
+    repo: "o/r",
+    kinds: ["ci.completed"],
+    filter: { type: "number", number: 7 },
+    includeOutsideAuthors: false,
+    createdAt: "2026-12-29T00:00:00.000Z",
+    expiresAt: "2027-01-05T00:00:00.000Z",
+    endedAt: null,
+    endReason: null,
+  };
+
+  test("status.changed is a kind, and a subscription takes it", () => {
+    expect(GithubEventKindSchema.parse("status.changed")).toBe(
+      "status.changed",
+    );
+    expect(
+      SubscribeGithubRequestSchema.parse({ kinds: ["status.changed"] }).kinds,
+    ).toEqual(["status.changed"]);
+  });
+
+  test("no ci option is each-run: one ci.completed for each run, as before", () => {
+    expect(
+      SubscribeGithubRequestSchema.parse({ kinds: ["ci.completed"] }).ci,
+    ).toBe("each-run");
+  });
+
+  test("the ci modes are each-run and settled, and no other", () => {
+    expect(GithubCiModeSchema.options).toEqual(["each-run", "settled"]);
+    for (const ci of ["each-run", "settled"] as const) {
+      expect(
+        SubscribeGithubRequestSchema.parse({ kinds: ["ci.completed"], ci }).ci,
+      ).toBe(ci);
+    }
+    for (const ci of ["batched", "", null, true]) {
+      expect(
+        ok(SubscribeGithubRequestSchema, { kinds: ["ci.completed"], ci }),
+      ).toBe(false);
+    }
+  });
+
+  test("the subscription view takes ci, or no field, and no other value", () => {
+    for (const view of [
+      githubSubscription,
+      { ...githubSubscription, ci: "each-run" as const },
+      { ...githubSubscription, ci: "settled" as const },
+    ]) {
+      expect(GithubSubscriptionSchema.parse(view)).toEqual(view);
+    }
+    expect(
+      ok(GithubSubscriptionSchema, { ...githubSubscription, ci: "batched" }),
+    ).toBe(false);
+  });
+
+  test("a subscription gets each kind that it names", () => {
+    for (const kind of GithubEventKindSchema.options) {
+      expect(githubSubscriptionGetsKind([kind], kind)).toBe(true);
+    }
+    expect(githubSubscriptionGetsKind(["pr.pushed"], "ci.completed")).toBe(
+      false,
+    );
+    expect(githubSubscriptionGetsKind(["status.changed"], "ci.completed")).toBe(
+      false,
+    );
+  });
+
+  test("a ci.completed subscription also gets status.changed in this protocol version", () => {
+    expect(githubSubscriptionGetsKind(["ci.completed"], "status.changed")).toBe(
+      true,
+    );
+    expect(
+      githubSubscriptionGetsKind(
+        ["ci.completed"],
+        "status.changed",
+        CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
+      ),
+    ).toBe(true);
+    // Only status.changed: no other kind comes with ci.completed.
+    for (const kind of GithubEventKindSchema.options) {
+      if (kind === "ci.completed" || kind === "status.changed") continue;
+      expect(githubSubscriptionGetsKind(["ci.completed"], kind)).toBe(false);
+    }
+    // A subscription without ci.completed does not get status.changed.
+    expect(githubSubscriptionGetsKind(["pr.pushed"], "status.changed")).toBe(
+      false,
+    );
+  });
+
+  test("the alias ends after one protocol version", () => {
+    expect(CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION).toBe(19);
+    expect(
+      githubSubscriptionGetsKind(
+        ["ci.completed"],
+        "status.changed",
+        CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION + 1,
+      ),
+    ).toBe(false);
+    // When PROTOCOL_VERSION goes above the last version, this test fails:
+    // remove the alias in that change, and tell the skill (#923).
+    expect(PROTOCOL_VERSION).toBeLessThanOrEqual(
+      CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
+    );
   });
 });

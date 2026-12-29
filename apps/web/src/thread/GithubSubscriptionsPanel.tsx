@@ -21,6 +21,7 @@ const kindLabel: Record<GithubEventKind, string> = {
   "pr.pushed": "PR pushed",
   "deploy.waiting": "Deploy waiting",
   "deploy.completed": "Deploy result",
+  "status.changed": "Commit status",
 };
 
 /** The label of an event kind. A kind this UI does not know shows as it is. */

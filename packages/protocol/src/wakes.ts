@@ -179,11 +179,19 @@ const WatchThreadIdsSchema = z
  * `subscribe_threads` (W1): wake thread `threadId` at each turn end of each
  * thread in `watchThreadIds`. The caller must be able to read each watched
  * thread, and to write `threadId`. A thread that `threadId` already watches
- * gets the new expiry.
+ * gets the new expiry and the new `includeSubthreads`.
+ *
+ * With `includeSubthreads: true` (#924), the subscription also covers each
+ * subthread of a watched thread, at each depth, also a subthread that starts
+ * after the call. A wake for a subthread follows the same read access rule:
+ * the subscriber must be able to read the subthread when its turn ends, else
+ * no wake comes. The wake names the subthread in its source and header. The
+ * default (`false`) covers only the watched threads, as before #924.
  */
 export const SubscribeThreadsToolInputSchema = z.object({
   threadId: IdSchema,
   watchThreadIds: WatchThreadIdsSchema,
+  includeSubthreads: z.boolean().default(false),
   expiresInDays: z
     .int()
     .min(1)
@@ -212,6 +220,11 @@ export const ThreadSubscriptionSchema = z.strictObject({
   /** The notify thread. */
   threadId: IdSchema,
   watchThreadId: IdSchema,
+  /**
+   * True if the subscription also covers the subthreads of `watchThreadId`
+   * (#924). A server without #924 does not send it: absent is false.
+   */
+  includeSubthreads: z.boolean().optional(),
   /** The sender of each wake turn: the notify thread's creator, as `Turn.senderUserId` shows. */
   subscriberUserId: IdSchema,
   createdAt: TimestampSchema,

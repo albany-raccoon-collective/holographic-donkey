@@ -31,11 +31,13 @@ import type {
   HuskWake,
   HuskWakeResult,
   InstanceKind,
+  IntegrationName,
   Job,
   JobError,
   JobMessage,
   JobResult,
   JobResultMessage,
+  McpServerName,
   RegisterAccepted,
   RegisterRejected,
   ServicesReport,
@@ -389,13 +391,16 @@ export class FakeHostAgent {
    * call without the relay header `x-hd-turn-id`; pass `husk` for a call
    * that named its turn (#616). The fake sends an unanswered one again after
    * each `register.accepted`, with the same `requestId`, `turnId`, and
-   * `turnIdFrom`. It never sends `husk.mcp` on its own.
+   * `turnIdFrom`. It never sends `husk.mcp` on its own. `server` goes into
+   * `husk.mcp` unchanged (#493). When a test gives none, the message has no
+   * `server`, as from an older host agent, which means `hd`.
    */
   callMcp(
     huskId: string,
     turnId: string,
     message: JsonRpcCall,
     turnIdFrom: HuskMcp["turnIdFrom"] = "host",
+    server?: McpServerName,
   ): Promise<HuskMcpResult["response"]> {
     const requestId = `mcp-${this.nextRequestId++}`;
     const request: HuskMcp = {
@@ -404,6 +409,7 @@ export class FakeHostAgent {
       huskId,
       turnId,
       turnIdFrom,
+      ...(server === undefined ? {} : { server }),
       message,
     };
     const response = new Promise<HuskMcpResult["response"]>((resolve) =>
@@ -1168,6 +1174,8 @@ export class FakeAgentRunner {
   readonly efforts = new Map<string, Effort | undefined>();
   /** The `ghToken` of each turn ID's `turn.start`, as the runner started it. */
   readonly ghTokens = new Map<string, string | null>();
+  /** The `integrations` of each turn ID's `turn.start`, or undefined if it had none (#493). */
+  readonly integrations = new Map<string, IntegrationName[] | undefined>();
   /** Turns whose Claude Code process is running. */
   readonly running = new Set<string>();
   /** Every `turn.ack` turn ID received, in order. */
@@ -1302,6 +1310,7 @@ export class FakeAgentRunner {
         this.models.set(message.turnId, message.model);
         this.efforts.set(message.turnId, message.effort);
         this.ghTokens.set(message.turnId, message.ghToken);
+        this.integrations.set(message.turnId, message.integrations);
         this.running.add(message.turnId);
         this.liveTurns.add(message.turnId);
         const started: TurnStarted = {

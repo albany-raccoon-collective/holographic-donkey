@@ -254,13 +254,24 @@ export type UnsubscribeThreadsResult = z.infer<
 
 /**
  * `schedule_wakeup` (W2): one wake turn in thread `threadId` at a time, with
- * the text `text`. Give `inSeconds` (`WAKEUP_MIN_SECONDS` to
- * `WAKEUP_MAX_SECONDS`) or `at`, not both. The server refuses an `at` that is
- * less than `WAKEUP_MIN_SECONDS` or more than `WAKEUP_MAX_SECONDS` from its
- * clock. From a husk call, `threadId` defaults to the calling thread; from an
- * MCP token, it is required. The caller makes `wakeupId`, and uses the same
- * ID again only to retry the same call. A thread has at most
- * `MAX_PENDING_WAKEUPS` pending wakeups.
+ * the text `text`. Give exactly one of `inSeconds`, `at`, and `idleFor`. The
+ * schema refuses an input with none of them or with two or more of them.
+ * `inSeconds` and `idleFor` are whole seconds, from `WAKEUP_MIN_SECONDS` to
+ * `WAKEUP_MAX_SECONDS`. The server refuses an `at` that is less than
+ * `WAKEUP_MIN_SECONDS` or more than `WAKEUP_MAX_SECONDS` from its clock. From
+ * a husk call, `threadId` defaults to the calling thread; from an MCP token,
+ * it is required. The caller makes `wakeupId`, and uses the same ID again
+ * only to retry the same call. A thread has at most `MAX_PENDING_WAKEUPS`
+ * pending wakeups.
+ *
+ * `idleFor` (#942) makes an idle wakeup: "wake me if no other wake or turn
+ * comes for `idleFor` seconds". The server sets `fireAt` to the time of the
+ * call plus `idleFor`. Each time another wake of thread `threadId` is queued,
+ * or a turn of thread `threadId` starts, the server sets `fireAt` again to
+ * that time plus `idleFor`. A wake that joins a queued turn (W4) also moves
+ * it. Only the start of a turn moves it, not its events or its end. An idle
+ * wakeup fires at most once, as a fixed wakeup does: when it fires, or when
+ * it is cancelled, it goes. To get the next fallback, schedule a new one.
  */
 export const ScheduleWakeupToolInputSchema = z
   .object({
@@ -272,12 +283,16 @@ export const ScheduleWakeupToolInputSchema = z
       .max(WAKEUP_MAX_SECONDS)
       .optional(),
     at: TimestampSchema.optional(),
+    idleFor: z.int().min(WAKEUP_MIN_SECONDS).max(WAKEUP_MAX_SECONDS).optional(),
     text: z.string().min(1).max(WAKE_TEXT_MAX_CHARS),
   })
   .refine(
-    (input) => (input.inSeconds === undefined) !== (input.at === undefined),
+    (input) =>
+      [input.inSeconds, input.at, input.idleFor].filter(
+        (value) => value !== undefined,
+      ).length === 1,
     {
-      message: "Give inSeconds or at, not both.",
+      message: "Give exactly one of inSeconds, at, and idleFor.",
       path: ["inSeconds"],
     },
   );
@@ -298,15 +313,29 @@ export const ListWakeupsToolInputSchema = z.object({
 });
 export type ListWakeupsToolInput = z.input<typeof ListWakeupsToolInputSchema>;
 
-/** One pending wakeup (W2). It goes when it fires or is cancelled. */
+/**
+ * One pending wakeup (W2): a fixed wakeup, or an idle wakeup if it has
+ * `idleFor` (#942). It goes when it fires or is cancelled.
+ */
 export const PendingWakeupSchema = z.strictObject({
   id: IdSchema,
   threadId: IdSchema,
   /** The user who scheduled it. */
   creatorUserId: IdSchema,
   text: z.string(),
-  /** When it fires. A wakeup in the past, as after a restart, fires at once. */
+  /**
+   * When it fires. A wakeup in the past, as after a restart, fires at once.
+   * For an idle wakeup, the server moves it forward (see `idleFor`).
+   */
   fireAt: TimestampSchema,
+  /**
+   * Only on an idle wakeup (#942): the `idleFor` of `schedule_wakeup`, in
+   * seconds. Each time another wake of the thread is queued or a turn of the
+   * thread starts, the server sets `fireAt` to that time plus `idleFor`. A
+   * fixed wakeup (`inSeconds` or `at`) does not have it. A server without
+   * #942 does not send it.
+   */
+  idleFor: z.int().min(WAKEUP_MIN_SECONDS).max(WAKEUP_MAX_SECONDS).optional(),
   createdAt: TimestampSchema,
 });
 export type PendingWakeup = z.infer<typeof PendingWakeupSchema>;

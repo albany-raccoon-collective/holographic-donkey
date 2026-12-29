@@ -11,6 +11,7 @@ import {
   HUSK_DELETED_REASON,
   type HuskSize,
   type HuskStateReport,
+  type JobError,
   type JobResult,
   LineDecoder,
   McpTokenNameSchema,
@@ -99,6 +100,19 @@ export const MIXED_GITHUB_USERS_MESSAGE =
 /** The notice for a turn that ran at the default effort on an older runner. */
 export const OLD_RUNNER_EFFORT_NOTICE =
   "This husk's runner is older, so it used the default effort.";
+
+/**
+ * The spawn error texts of a host agent restart during the spawn (#937).
+ * The first is `RESTARTED_RESULT` of `apps/host-agent/src/job-store.ts`: the
+ * host agent stopped before the job ended. The others are an `incus start`
+ * that SIGTERM (143) or SIGKILL (137) ended, as the stop of the host agent's
+ * unit does to its children.
+ */
+export const CUT_SPAWN_MESSAGES: ReadonlySet<string> = new Set([
+  "The host agent restarted while the job ran, so the job may be incomplete.",
+  "incus start failed: exit code 143",
+  "incus start failed: exit code 137",
+]);
 
 /** The `failed` reason for a turn whose host did not answer in time. */
 export const HOST_TIMEOUT_REASON =
@@ -3275,6 +3289,7 @@ export class Turns {
         restoreFrom,
         earlier,
         templateId: choice.templateId,
+        late: false,
       },
       result,
     );
@@ -3380,6 +3395,7 @@ export class Turns {
         // no-template result fails the husk, and the next spawn finds the
         // missing template in time.
         templateId: null,
+        late: true,
       },
       result,
     );
@@ -3395,6 +3411,47 @@ export class Turns {
       return this.ensureHusk(thread, key);
     }
     return outcome;
+  }
+
+  /**
+   * Deletes a husk whose spawn failed on the host. The failed husk still
+   * holds room there.
+   */
+  private async deleteFailedHusk(
+    threadId: string,
+    hostId: string,
+    huskId: string,
+  ): Promise<void> {
+    const deleted = await runJob(
+      this.deps.hub,
+      this.deps.jobTimeoutMs,
+      hostId,
+      `delete:${huskId}`,
+      { kind: "delete", huskId },
+    );
+    if (deleted !== "timeout" && deleted.ok) {
+      await this.huskState(hostId, {
+        type: "husk.state",
+        huskId,
+        state: "deleted",
+        at: this.deps.now().toISOString(),
+      });
+    } else {
+      this.deps.log.warn("failed husk not deleted", { threadId, huskId });
+    }
+  }
+
+  /**
+   * True when a host agent restart probably cut the spawn of `huskId`
+   * (#937): the result is the host agent's restart result, the result came
+   * over another host connection than the job, or a signal killed
+   * `incus start`.
+   */
+  private async cutSpawn(huskId: string, error: JobError): Promise<boolean> {
+    if (error.code === "internal" && CUT_SPAWN_MESSAGES.has(error.message)) {
+      return true;
+    }
+    return (await this.deps.hub.jobs.stored(`spawn:${huskId}`))?.moved === true;
   }
 
   /**
@@ -3427,6 +3484,8 @@ export class Turns {
       restoreFrom: string | undefined;
       earlier: boolean;
       templateId: string | null;
+      /** True for a result that came after the job timeout (#902). */
+      late: boolean;
     },
     result: JobResult,
   ): Promise<HuskOutcome | null> {
@@ -3478,26 +3537,10 @@ export class Turns {
       await this.revokeGitTokens(huskId);
       this.onHuskDown?.(huskId);
       if (result.error.code === "restore-failed") {
-        // The host keeps the failed husk and the backup. The failed husk
-        // still holds room, so delete it. Without keepBackup is safe: the
-        // backup belongs to the old husk ID, which this does not touch.
-        const deleted = await runJob(
-          this.deps.hub,
-          this.deps.jobTimeoutMs,
-          hostId,
-          `delete:${huskId}`,
-          { kind: "delete", huskId },
-        );
-        if (deleted !== "timeout" && deleted.ok) {
-          await this.huskState(hostId, {
-            type: "husk.state",
-            huskId,
-            state: "deleted",
-            at: this.deps.now().toISOString(),
-          });
-        } else {
-          this.deps.log.warn("failed husk not deleted", { threadId, huskId });
-        }
+        // The host keeps the failed husk and the backup. Without keepBackup
+        // is safe: the backup belongs to the old husk ID, which this does
+        // not touch.
+        await this.deleteFailedHusk(threadId, hostId, huskId);
         // The message can hold husk paths and git stderr; keep it short.
         const message = errorText.slice(0, RESTORE_MESSAGE_MAX);
         // The one retry gets a new husk ID and restores the same backup.
@@ -3528,6 +3571,34 @@ export class Turns {
         this.huskChanged(threadId);
         return fail(restoreFailedReason(message));
       }
+      // A host agent restart can cut a spawn (#937). The one retry gets a
+      // new husk ID. A late result does not get it here, because lateSpawn
+      // already spawns a new husk after a failed one.
+      if (!spawn.late && (await this.cutSpawn(huskId, result.error))) {
+        // The thread row stores the retry, so the count survives a wait
+        // for room, a timeout, and a server restart.
+        const first = await one(
+          this.deps.db,
+          `UPDATE threads SET spawn_retried_at = $2
+           WHERE id = $1 AND spawn_retried_at IS NULL RETURNING spawn_retried_at`,
+          [threadId, this.deps.now()],
+        );
+        if (first) {
+          this.deps.log.warn("host cut the spawn; spawning one more time", {
+            threadId,
+            huskId,
+          });
+          await this.deleteFailedHusk(threadId, hostId, huskId);
+          this.huskChanged(threadId);
+          return this.ensureHusk(thread, key);
+        }
+      }
+      // The retry failed, or no retry was due. The next cut gets a retry
+      // again.
+      await this.deps.db.query(
+        "UPDATE threads SET spawn_retried_at = NULL WHERE id = $1 AND spawn_retried_at IS NOT NULL",
+        [threadId],
+      );
       this.huskChanged(threadId);
       return fail(`The husk did not start: ${errorText}`);
     }
@@ -3538,6 +3609,10 @@ export class Turns {
       );
       thread.restore_retried_at = null;
     }
+    await this.deps.db.query(
+      "UPDATE threads SET spawn_retried_at = NULL WHERE id = $1 AND spawn_retried_at IS NOT NULL",
+      [threadId],
+    );
     // The backup is gone from its host after a restore attempt there. A
     // backup on another host stays recorded, so a thread delete removes it.
     if (restoreFrom) {

@@ -1137,6 +1137,13 @@ export const MIGRATIONS: string[] = [
   `
   ALTER TABLE thread_subscriptions ADD COLUMN include_subthreads boolean NOT NULL DEFAULT false;
   `,
+  // A spawn that a host agent restart cut (#937). spawn_retried_at is set
+  // when the server spawns one more time after such a cut, and cleared by a
+  // spawn that works or by the failure of the retry. So a server restart
+  // does not give a second retry.
+  `
+  ALTER TABLE threads ADD COLUMN spawn_retried_at timestamptz;
+  `,
   // The path of a person's message (#939), from the auth of its request:
   // 'web' for a browser session, 'mcp' for an MCP token, with the token's ID
   // and its name at the time of the message. Never the token value or its

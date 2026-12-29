@@ -22,6 +22,8 @@ export const GITHUB_EVENT_KINDS = [
   "pr.pushed",
   "deploy.waiting",
   "deploy.completed",
+  // #925: a commit status, such as review/agent. The server part of #925 writes it.
+  "status.changed",
 ] as const;
 export type GithubEventKind = (typeof GITHUB_EVENT_KINDS)[number];
 

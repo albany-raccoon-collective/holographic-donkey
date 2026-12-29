@@ -6,6 +6,7 @@ import {
   RepoSchema,
   TimestampSchema,
 } from "./projects.ts";
+import { PROTOCOL_VERSION } from "./versioning.ts";
 
 // The browser ↔ control plane API, stage 2 (#626): projects, setup
 // templates, GitHub, portals, GitHub subscriptions, and secrets.
@@ -233,6 +234,10 @@ export type AddPortalRequest = z.input<typeof AddPortalRequestSchema>;
  * new head SHA on an open pull request. `deploy.waiting`: a deployment that
  * waits for approval in the deploy environment. `deploy.completed`: a
  * deployment that ended, with its outcome in the text (#771).
+ * `ci.completed`: a workflow run that ended (see `GithubCiModeSchema`).
+ * `status.changed`: a commit status, such as `review/agent`, that got a new
+ * state (#925). Before #925, `ci.completed` also covered commit statuses; see
+ * `githubSubscriptionGetsKind()`.
  */
 export const GithubEventKindSchema = z.enum([
   "issue.opened",
@@ -247,8 +252,48 @@ export const GithubEventKindSchema = z.enum([
   "pr.pushed",
   "deploy.waiting",
   "deploy.completed",
+  "status.changed",
 ]);
 export type GithubEventKind = z.infer<typeof GithubEventKindSchema>;
+
+/**
+ * The last `PROTOCOL_VERSION` in which a subscription to `ci.completed` also
+ * gets `status.changed` (#925). This alias keeps the `review/agent` wakes of
+ * the subscriptions that were made before `status.changed` existed. Remove
+ * the alias in the change that raises `PROTOCOL_VERSION` above this value.
+ */
+export const CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION = 20;
+
+/**
+ * True if a subscription with `kinds` gets an event of kind `kind`: `kinds`
+ * has `kind`, or `kind` is `status.changed`, `kinds` has `ci.completed`, and
+ * `protocolVersion` is at most `CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION`
+ * (#925).
+ */
+export function githubSubscriptionGetsKind(
+  kinds: readonly GithubEventKind[],
+  kind: GithubEventKind,
+  protocolVersion: number = PROTOCOL_VERSION,
+): boolean {
+  if (kinds.includes(kind)) return true;
+  return (
+    kind === "status.changed" &&
+    kinds.includes("ci.completed") &&
+    protocolVersion <= CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION
+  );
+}
+
+/**
+ * When a subscription gets `ci.completed` for a head SHA (#925). It has an
+ * effect only on `ci.completed`.
+ * - `each-run` (the default, as before #925): one event for each workflow run
+ *   that ends.
+ * - `settled`: one event for a head when no workflow run of that head is
+ *   pending, and one more event for each later run of that head that fails.
+ *   Commit statuses do not count: they are `status.changed`.
+ */
+export const GithubCiModeSchema = z.enum(["each-run", "settled"]);
+export type GithubCiMode = z.infer<typeof GithubCiModeSchema>;
 
 /** A subscription ends this many days after it starts, by default. */
 export const GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS = 7;
@@ -291,6 +336,8 @@ export const GithubSubscriptionSchema = z.strictObject({
   kinds: z.array(GithubEventKindSchema),
   filter: GithubSubscriptionFilterSchema,
   includeOutsideAuthors: z.boolean(),
+  /** The `ci` mode (#925). A server without #925 does not send it: absent is `each-run`. */
+  ci: GithubCiModeSchema.optional(),
   createdAt: TimestampSchema,
   expiresAt: TimestampSchema,
   endedAt: TimestampSchema.nullable(),
@@ -334,6 +381,7 @@ export const SubscribeGithubRequestSchema = z.object({
     ])
     .default({ type: "repo" }),
   includeOutsideAuthors: z.boolean().default(false),
+  ci: GithubCiModeSchema.default("each-run"),
   expiresInDays: z
     .int()
     .min(1)

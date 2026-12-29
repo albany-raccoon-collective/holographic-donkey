@@ -15,6 +15,8 @@ import {
   type HuskMcp,
   type HuskMcpResult,
   type HuskState,
+  type HuskWake,
+  type HuskWakeResult,
   type InstanceKind,
   isReservedEnvName,
   type Job,
@@ -30,7 +32,9 @@ import {
   type RegisterRejected,
   RelayMcpRequestSchema,
   RelayTokenRequestSchema,
+  RelayWakeRequestSchema,
   relayMcpStatus,
+  relayWakeStatus,
   type ServicesReport,
   ServicesReportSchema,
   StreamChannel,
@@ -81,7 +85,7 @@ import {
 /**
  * The relay socket in each husk, owned by the husk user with mode 0600.
  * The git credential helper and `apiKeyHelper` call `POST /token`, and
- * `hd-mcp` calls `POST /mcp` (#369).
+ * `hd-mcp` calls `POST /mcp` (#369), and `hd-wake` calls `POST /wake` (#771).
  */
 export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
 /**
@@ -145,6 +149,13 @@ const TERMINAL_STALL_MS = 20_000;
  * reconnects, before the relay answers 503 `unavailable` (#369).
  */
 export const MCP_TIMEOUT_MS = 60_000;
+/**
+ * How long a `POST /wake` call waits for the control plane's answer, across
+ * reconnects, before the relay answers 503 `unavailable` (#771). At the
+ * timeout the host agent drops the wake, so it never goes to the control
+ * plane after a later reconnect.
+ */
+export const WAKE_TIMEOUT_MS = 60_000;
 /** How often a registered host agent reads its capacity (#593). */
 const CAPACITY_INTERVAL_MS = 60_000;
 
@@ -158,6 +169,7 @@ type TokenAnswer = TokenResponse["response"];
 type TokenAsk = TokenRequest["request"];
 type TurnIdFrom = HuskMcp["turnIdFrom"];
 type McpAnswer = HuskMcpResult["response"];
+type WakeAnswer = HuskWakeResult["response"];
 /** The body of `env.response`, without `type` and `requestId`. */
 type EnvAnswer =
   | {
@@ -216,6 +228,8 @@ export interface HostAgentOptions {
   tokenTimeoutMs?: number;
   /** How long a `POST /mcp` call waits for an answer, across reconnects. Default `MCP_TIMEOUT_MS`. */
   mcpTimeoutMs?: number;
+  /** How long a `POST /wake` call waits for an answer, across reconnects. Default `WAKE_TIMEOUT_MS`. */
+  wakeTimeoutMs?: number;
   /** How often the host agent reads the capacity while registered. Only tests change it. Default 60 s. */
   capacityIntervalMs?: number;
   /** The clock of the relay and watcher restarts. Only tests change it. */
@@ -262,9 +276,10 @@ interface Answers {
   "token.request": TokenAnswer;
   "env.request": EnvAnswer;
   "husk.mcp": McpAnswer;
+  "husk.wake": WakeAnswer;
 }
 
-/** A `token.request`, `env.request`, or `husk.mcp` that waits for its answer. */
+/** A `token.request`, `env.request`, `husk.mcp`, or `husk.wake` that waits for its answer. */
 interface PendingRequest {
   type: keyof Answers;
   /** The control frame, sent again after each `register.accepted`. */
@@ -507,6 +522,10 @@ export class HostAgent {
       case "husk.mcp.result":
         // A late answer, after the timeout, finds no pending call.
         this.answered("husk.mcp", message.requestId, message.response);
+        return;
+      case "husk.wake.result":
+        // A late answer, after the timeout, finds no pending wake.
+        this.answered("husk.wake", message.requestId, message.response);
         return;
       case "templates.prune":
         // Under the build lock, so a build of a project that was deleted
@@ -1475,12 +1494,13 @@ export class HostAgent {
   ): Promise<void> {
     let id: unknown;
     let status: number;
-    let body: TokenAnswer | McpAnswer;
+    let body: TokenAnswer | McpAnswer | WakeAnswer;
     try {
       const message = JSON.parse(line) as {
         id: unknown;
         request?: unknown;
         mcp?: unknown;
+        wake?: unknown;
         turnIdHeader?: unknown;
       };
       id = message.id;
@@ -1501,6 +1521,12 @@ export class HostAgent {
           message.mcp,
           header.turnId,
         ));
+        await this.replyRelay(relay, id, status, body);
+        return;
+      }
+      if (typeof message.wake === "string") {
+        // A wake needs no turn, so the turn ID header does not go on.
+        ({ status, body } = await this.answerWake(huskId, message.wake));
         await this.replyRelay(relay, id, status, body);
         return;
       }
@@ -1601,6 +1627,53 @@ export class HostAgent {
     }
     const answer = await this.requestMcp(huskId, turnId, "host", body);
     return { status: relayMcpStatus(answer), body: answer };
+  }
+
+  /**
+   * Answers one `POST /wake` body of the husk (#771, W6): 400 for a body that
+   * is not valid `RelayWakeRequestSchema`, such as one that names `huskId` or
+   * `wakeId`, and otherwise the control plane's answer with the status of
+   * `relayWakeStatus`. The husk never names itself: the host agent adds the
+   * husk's ID and a new `wakeId`. A wake needs no running turn. Without a
+   * connection, the wake waits for a reconnect until `wakeTimeoutMs`, and is
+   * sent again with the same `wakeId` after each `register.accepted`.
+   */
+  private async answerWake(
+    huskId: string,
+    body: string,
+  ): Promise<{ status: number; body: WakeAnswer }> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return {
+        status: RELAY_BAD_REQUEST_STATUS,
+        body: unavailable("The body is not JSON."),
+      };
+    }
+    const checked = RelayWakeRequestSchema.safeParse(parsed);
+    if (!checked.success) {
+      return {
+        status: RELAY_BAD_REQUEST_STATUS,
+        body: unavailable(`The wake is not valid: ${checked.error.message}`),
+      };
+    }
+    const requestId = this.newRequestId();
+    const wake: HuskWake = {
+      type: "husk.wake",
+      requestId,
+      huskId,
+      wakeId: crypto.randomUUID(),
+      threadId: checked.data.threadId ?? null,
+      text: checked.data.text,
+    };
+    const answer = await this.pend(
+      requestId,
+      "husk.wake",
+      encodeControl(wake),
+      this.options.wakeTimeoutMs ?? WAKE_TIMEOUT_MS,
+    );
+    return { status: relayWakeStatus(answer), body: answer };
   }
 
   // Stream channels

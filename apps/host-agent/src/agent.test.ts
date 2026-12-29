@@ -27,16 +27,22 @@ import {
   FakeControlPlane,
   type Frame,
   formatEnvFile,
+  HD_WAKE_PATH,
   HUSK_ENV_PATH,
   HUSK_PAUSED_REASON,
   HUSK_STOPPED_REASON,
+  HUSK_WAKE_MAX_TEXT,
+  HUSK_WAKES_PER_HOUR,
   type HuskMcp,
   type HuskMcpResult,
   type HuskState,
+  type HuskWake,
+  type HuskWakeResult,
   type Job,
   type JobResult,
   PORTAL_URL_PATH,
   RELAY_MCP_MAX_BODY_BYTES,
+  RELAY_WAKE_MAX_BODY_BYTES,
   STREAM_INITIAL_WINDOW,
   type StreamChannel,
   servicesReportExamples,
@@ -59,6 +65,7 @@ import {
   TERMINAL_DOWN_REASON,
   TERMINAL_STALLED_REASON,
   TOO_MANY_CHANNELS_REASON,
+  WAKE_TIMEOUT_MS,
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import {
@@ -233,6 +240,7 @@ async function setup(
     log?: (message: string) => void;
     tokenTimeoutMs?: number;
     mcpTimeoutMs?: number;
+    wakeTimeoutMs?: number;
     runningHusks?: number;
     capacityIntervalMs?: number;
     instanceKind?: "vm" | "container";
@@ -250,6 +258,7 @@ async function setup(
     log: options.log ?? (() => {}),
     tokenTimeoutMs: options.tokenTimeoutMs,
     mcpTimeoutMs: options.mcpTimeoutMs,
+    wakeTimeoutMs: options.wakeTimeoutMs,
     runningHusks: options.runningHusks,
     capacityIntervalMs: options.capacityIntervalMs,
     restartClock: options.restartClock,
@@ -5532,6 +5541,8 @@ async function mcpSetup(
   options: {
     mcp?: (request: HuskMcp) => HuskMcpResult["response"] | undefined;
     mcpTimeoutMs?: number;
+    wake?: (request: HuskWake) => HuskWakeResult["response"] | undefined;
+    wakeTimeoutMs?: number;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "relay-mcp-"));
@@ -5552,8 +5563,16 @@ async function mcpSetup(
       return process;
     },
   });
-  const cp = new FakeControlPlane({ mcp: options.mcp ?? mcpAnswers });
-  const ctx = await setup({ driver, cp, mcpTimeoutMs: options.mcpTimeoutMs });
+  const cp = new FakeControlPlane({
+    mcp: options.mcp ?? mcpAnswers,
+    wake: options.wake,
+  });
+  const ctx = await setup({
+    driver,
+    cp,
+    mcpTimeoutMs: options.mcpTimeoutMs,
+    wakeTimeoutMs: options.wakeTimeoutMs,
+  });
   await cp.sendJob("chocolate", spawn);
   await relaySocket(socket);
   const events = cp.openStream("chocolate", {
@@ -5582,6 +5601,7 @@ async function mcpSetup(
     const json = (await res.json()) as {
       ok: boolean;
       accepted?: boolean;
+      turnId?: string;
       answer?: { id: unknown; [key: string]: unknown };
       error?: { code: string; message: string };
     };
@@ -5605,6 +5625,21 @@ async function mcpSetup(
     ]);
     return { stdout, stderr, code };
   };
+  /** Runs hd-wake with no HD_TURN_ID or HD_THREAD_ID, unless `env` sets one. */
+  const hdWake = async (args: string[], env: Record<string, string> = {}) => {
+    const child = Bun.spawn(["node", join(HUSK_DIR, "hd-wake.mjs"), ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...withoutHdIds(process.env), HD_RELAY_SOCKET: socket, ...env },
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    return { stdout, stderr, code };
+  };
   return {
     ...ctx,
     socket,
@@ -5615,7 +5650,15 @@ async function mcpSetup(
     fromRunner,
     post,
     hdMcp,
+    hdWake,
   };
+}
+
+/** `env` without HD_TURN_ID and HD_THREAD_ID, so hd-wake gets only what a test gives. */
+function withoutHdIds(env: NodeJS.ProcessEnv): Record<string, string> {
+  const copy = withoutTurnId(env);
+  delete copy.HD_THREAD_ID;
+  return copy;
 }
 
 const turnStart = (turnId: string) => ({
@@ -6065,4 +6108,275 @@ test("a notification to POST /mcp during a turn gets 200 and its accepted answer
   expect(cp.mcpRequests.map((r) => [r.turnId, r.message])).toEqual([
     ["turn-1", { jsonrpc: "2.0", method: "notifications/initialized" }],
   ]);
+});
+
+// hd-wake (#771, W6)
+
+/**
+ * Answers `husk.wake` as the control plane does (#813): only the threads of
+ * husk-1 (its own thread, or the subthread `sub-1`), and at most
+ * `HUSK_WAKES_PER_HOUR` wakes of the husk. The server tests check the real
+ * rules; this fake lets the husk side see each answer.
+ */
+function serverWakes() {
+  let queued = 0;
+  return (wake: HuskWake): HuskWakeResult["response"] => {
+    if (
+      wake.huskId !== "husk-1" ||
+      (wake.threadId !== null && !["thread-1", "sub-1"].includes(wake.threadId))
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "not-allowed",
+          message: "hd-wake --thread takes only a subthread of this husk.",
+        },
+      };
+    }
+    if (queued >= HUSK_WAKES_PER_HOUR) {
+      return {
+        ok: false,
+        error: { code: "rate-limited", message: "30 wakes in the last hour." },
+      };
+    }
+    queued++;
+    return { ok: true, turnId: `wake-turn-${queued}` };
+  };
+}
+
+/** Waits until `check` is true, and throws after 5 seconds. */
+async function waitFor(check: () => boolean, what: string): Promise<void> {
+  const end = Date.now() + 5000;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+test("hd-wake from a background process after its turn ended queues one husk.wake with the husk's ID and a new wakeId, and sends no turn and no token", async () => {
+  const { cp, wire, socket, toRunner, fromRunner } = await mcpSetup({
+    wake: serverWakes(),
+  });
+  await toRunner(turnStart("turn-1"));
+  const dir = mkdtempSync(join(tmpdir(), "hd-wake-"));
+  tempDirs.push(dir);
+  const out = join(dir, "out");
+  // The turn starts a job in the background and ends. The job runs hd-wake
+  // at its end, with the turn's environment.
+  const shell = Bun.spawn(
+    [
+      "sh",
+      "-c",
+      `(sleep 0.3; node "$1" "done:" "12 tests pass" >"$2" 2>&1) &`,
+      "sh",
+      join(HUSK_DIR, "hd-wake.mjs"),
+      out,
+    ],
+    {
+      env: {
+        ...withoutHdIds(process.env),
+        HD_RELAY_SOCKET: socket,
+        HD_TURN_ID: "turn-1",
+        GH_TOKEN: "test-token-not-real",
+      },
+    },
+  );
+  expect(await shell.exited).toBe(0);
+  await fromRunner({
+    type: "turn.ended",
+    turnId: "turn-1",
+    outcome: { status: "completed" },
+  });
+  expect(cp.wakeRequests).toEqual([]);
+
+  await waitFor(
+    () => existsSync(out) && readFileSync(out, "utf8") !== "",
+    "hd-wake output",
+  );
+  expect(readFileSync(out, "utf8")).toBe("wake-turn-1\n");
+  expect(cp.wakeRequests).toHaveLength(1);
+  const [wake] = cp.wakeRequests as [HuskWake];
+  expect(wake).toEqual({
+    type: "husk.wake",
+    requestId: wake.requestId,
+    huskId: "husk-1",
+    wakeId: wake.wakeId,
+    threadId: null,
+    text: "done: 12 tests pass",
+  });
+  expect(wake.wakeId).toMatch(/^[0-9a-f-]{36}$/);
+  const frames = wire.state.framesFromHost.filter(
+    (f): f is string => typeof f === "string" && f.includes('"husk.wake"'),
+  );
+  expect(frames).toHaveLength(1);
+  for (const leak of ["turn-1", "test-token-not-real", "turnId"]) {
+    expect(frames[0]).not.toContain(leak);
+  }
+  expect(wire.invalid).toEqual([]);
+});
+
+test("hd-wake --thread sends the thread unchanged, HD_THREAD_ID is the default, and a thread outside the husk gets 403 not-allowed and exit code 1", async () => {
+  const { cp, post, hdWake } = await mcpSetup({ wake: serverWakes() });
+
+  expect(await hdWake(["--thread", "sub-1", "built"])).toEqual({
+    stdout: "wake-turn-1\n",
+    stderr: "",
+    code: 0,
+  });
+  // A background process of a subthread's turn has its HD_THREAD_ID.
+  expect((await hdWake(["built"], { HD_THREAD_ID: "sub-1" })).code).toBe(0);
+  // --thread wins over HD_THREAD_ID.
+  expect(
+    (await hdWake(["--thread", "thread-1", "x"], { HD_THREAD_ID: "sub-1" }))
+      .code,
+  ).toBe(0);
+  expect((await hdWake(["no thread"])).code).toBe(0);
+  expect(cp.wakeRequests.map((w) => [w.huskId, w.threadId])).toEqual([
+    ["husk-1", "sub-1"],
+    ["husk-1", "sub-1"],
+    ["husk-1", "thread-1"],
+    ["husk-1", null],
+  ]);
+
+  const outside = await hdWake(["--thread", "thread-of-husk-2", "x"]);
+  expect(outside.code).toBe(1);
+  expect(outside.stdout).toBe("");
+  expect(outside.stderr).toBe(
+    "hd-wake: not-allowed: hd-wake --thread takes only a subthread of this husk.\n",
+  );
+  expect(
+    await post('{"text":"x","threadId":"thread-of-husk-2"}', "/wake"),
+  ).toEqual({
+    status: 403,
+    body: {
+      ok: false,
+      error: {
+        code: "not-allowed",
+        message: "hd-wake --thread takes only a subthread of this husk.",
+      },
+    },
+  });
+  expect(cp.wakeRequests.at(-1)?.threadId).toBe("thread-of-husk-2");
+  expect(cp.wakeRequests.at(-1)?.huskId).toBe("husk-1");
+});
+
+test("hd-wake over the rate limit gets 429 rate-limited and exit code 1", async () => {
+  expect(HUSK_WAKES_PER_HOUR).toBe(30);
+  const { cp, post, hdWake } = await mcpSetup({ wake: serverWakes() });
+  for (let i = 0; i < HUSK_WAKES_PER_HOUR; i++) {
+    expect((await post(`{"text":"w${i}"}`, "/wake")).status).toBe(200);
+  }
+  const over = await hdWake(["one more"]);
+  expect(over).toEqual({
+    stdout: "",
+    stderr: "hd-wake: rate-limited: 30 wakes in the last hour.\n",
+    code: 1,
+  });
+  expect(await post('{"text":"x"}', "/wake")).toEqual({
+    status: 429,
+    body: {
+      ok: false,
+      error: { code: "rate-limited", message: "30 wakes in the last hour." },
+    },
+  });
+  expect(cp.wakeRequests).toHaveLength(HUSK_WAKES_PER_HOUR + 2);
+});
+
+test("POST /wake refuses a body over 1 MiB with 413, and a body that is not valid, or that names huskId or wakeId, with 400; hd-wake with no text exits with code 2", async () => {
+  const { cp, post, hdWake } = await mcpSetup({ wake: serverWakes() });
+  expect(RELAY_WAKE_MAX_BODY_BYTES).toBe(1024 * 1024);
+  const big = await post(
+    JSON.stringify({ text: "x".repeat(RELAY_WAKE_MAX_BODY_BYTES) }),
+    "/wake",
+  );
+  expect(big.status).toBe(413);
+  for (const body of [
+    "not json",
+    "{}",
+    '{"text":""}',
+    `{"text":"${"x".repeat(HUSK_WAKE_MAX_TEXT + 1)}"}`,
+    '{"text":"x","huskId":"husk-2"}',
+    '{"text":"x","wakeId":"00000000-0000-4000-8000-000000000000"}',
+    '{"text":"x","threadId":null}',
+  ]) {
+    const refused = await post(body, "/wake");
+    expect([body.slice(0, 60), refused.status]).toEqual([
+      body.slice(0, 60),
+      400,
+    ]);
+    expect(refused.body.ok).toBe(false);
+  }
+  for (const args of [
+    [],
+    ["--thread"],
+    ["--thread", "sub-1"],
+    ["  "].slice(1),
+  ]) {
+    expect((await hdWake(args)).code).toBe(2);
+  }
+  expect(cp.wakeRequests).toEqual([]);
+  expect((await post('{"text":"x"}', "/wake")).status).toBe(200);
+});
+
+test("a POST /wake waits for a reconnect and goes again with its first wakeId; after the timeout it gets 503 and never goes after a later reconnect", async () => {
+  expect(WAKE_TIMEOUT_MS).toBe(60_000);
+  let answer = false;
+  const { agent, cp, wire, post } = await mcpSetup({
+    wake: (wake) => (answer ? serverWakes()(wake) : undefined),
+    wakeTimeoutMs: 500,
+  });
+  // No answer: the control plane got it, then the connection drops.
+  const first = post('{"text":"done"}', "/wake");
+  await waitFor(() => cp.wakeRequests.length === 1, "the first send");
+  wire.drop();
+  await settle();
+  answer = true;
+  const next = link(cp);
+  expect((await agent.connect(next.hostEnd)).type).toBe("register.accepted");
+  expect(await first).toEqual({
+    status: 200,
+    body: { ok: true, turnId: "wake-turn-1" },
+  });
+  const [sent, again] = cp.wakeRequests as [HuskWake, HuskWake];
+  expect(again).toEqual(sent);
+
+  // The connection is down until after the timeout.
+  next.drop();
+  await settle();
+  const started = Date.now();
+  const late = await post('{"text":"too late"}', "/wake");
+  expect(Date.now() - started).toBeGreaterThanOrEqual(450);
+  expect(late).toEqual({
+    status: 503,
+    body: {
+      ok: false,
+      error: {
+        code: "unavailable",
+        message: "The control plane did not answer in time.",
+      },
+    },
+  });
+  const last = link(cp);
+  expect((await agent.connect(last.hostEnd)).type).toBe("register.accepted");
+  await settle();
+  expect(cp.wakeRequests.map((w) => w.text)).toEqual(["done", "done"]);
+});
+
+test("installHuskFiles installs hd-wake in /opt, and /usr/local/bin/hd-wake runs it with node", async () => {
+  const driver = new FakeDriver();
+  await installHuskFiles(driver, "husk-1");
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[4] === path);
+  const script = installed(HUSK_FILES.hdWake);
+  expect(script?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "hd-wake.mjs")).text(),
+  );
+  expect(script?.command.at(-1)).toBe("644");
+  const wrapper = installed(HUSK_FILES.hdWakeCommand);
+  expect(HUSK_FILES.hdWakeCommand).toBe(HD_WAKE_PATH);
+  expect(HD_WAKE_PATH).toBe("/usr/local/bin/hd-wake");
+  expect(wrapper?.options.stdin).toBe(
+    `#!/bin/sh\nexec node ${HUSK_FILES.hdWake} "$@"\n`,
+  );
+  expect(wrapper?.command.at(-1)).toBe("755");
 });

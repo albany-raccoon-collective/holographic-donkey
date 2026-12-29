@@ -1,6 +1,7 @@
 import {
   type EnvEntry,
   formatEnvFile,
+  HD_WAKE_PATH,
   HUSK_ENV_PATH,
   PORTAL_URL_PATH,
   type Project,
@@ -12,6 +13,7 @@ import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey
   type: "text",
 };
 import hdMcpScript from "../../../husk/hd-mcp.mjs" with { type: "text" };
+import hdWakeScript from "../../../husk/hd-wake.mjs" with { type: "text" };
 import managedClaudeMd from "../../../husk/managed-claude.md" with {
   type: "text",
 };
@@ -47,6 +49,12 @@ export const HUSK_FILES = {
    * `hd-mcp call`.
    */
   hdMcpCommand: "/usr/local/bin/hd-mcp",
+  hdWake: `${HUSK_FILES_DIR}/hd-wake.mjs`,
+  /**
+   * `hd-wake` (#771, W6): queues a wake turn in a thread of this husk through
+   * the relay's `POST /wake`. Any process can run it, also after its turn.
+   */
+  hdWakeCommand: HD_WAKE_PATH,
   /**
    * Claude Code's managed policy CLAUDE.md on Linux. Claude Code loads it in
    * every session before the user and project files, and
@@ -71,6 +79,10 @@ const HD_MCP_WRAPPER = `#!/bin/sh
 exec node ${HUSK_FILES.hdMcp} "$@"
 `;
 
+const HD_WAKE_WRAPPER = `#!/bin/sh
+exec node ${HUSK_FILES.hdWake} "$@"
+`;
+
 /** Every file installHuskFiles writes, with its text and mode. All are root's. */
 const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.relayBridge, relayBridge, "755"],
@@ -82,6 +94,8 @@ const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.ampCommand, AMP_WRAPPER, "755"],
   [HUSK_FILES.hdMcp, hdMcpScript, "644"],
   [HUSK_FILES.hdMcpCommand, HD_MCP_WRAPPER, "755"],
+  [HUSK_FILES.hdWake, hdWakeScript, "644"],
+  [HUSK_FILES.hdWakeCommand, HD_WAKE_WRAPPER, "755"],
   [HUSK_FILES.managedClaudeMd, managedClaudeMd, "644"],
 ];
 

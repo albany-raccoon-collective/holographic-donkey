@@ -6318,6 +6318,33 @@ test("POST /wake refuses a body over 1 MiB with 413, and a body that is not vali
   expect((await post('{"text":"x"}', "/wake")).status).toBe(200);
 });
 
+test("POST /mcp and POST /wake give the same 400 answers as before the shared parse (#918)", async () => {
+  const { cp, post } = await mcpSetup({ wake: serverWakes() });
+  const notJson = {
+    status: 400,
+    body: {
+      ok: false,
+      error: { code: "unavailable", message: "The body is not JSON." },
+    },
+  };
+  expect(await post("not json")).toEqual(notJson);
+  expect(await post("not json", "/wake")).toEqual(notJson);
+  const mcp = await post("[]");
+  expect(mcp.status).toBe(400);
+  expect(mcp.body.ok).toBe(false);
+  expect(mcp.body.error?.code).toBe("unavailable");
+  expect(mcp.body.error?.message).toStartWith(
+    "The body is not one JSON-RPC message: ",
+  );
+  const wake = await post("{}", "/wake");
+  expect(wake.status).toBe(400);
+  expect(wake.body.ok).toBe(false);
+  expect(wake.body.error?.code).toBe("unavailable");
+  expect(wake.body.error?.message).toStartWith("The wake is not valid: ");
+  expect(cp.mcpRequests).toEqual([]);
+  expect(cp.wakeRequests).toEqual([]);
+});
+
 test("a POST /wake waits for a reconnect and goes again with its first wakeId; after the timeout it gets 503 and never goes after a later reconnect", async () => {
   expect(WAKE_TIMEOUT_MS).toBe(60_000);
   let answer = false;

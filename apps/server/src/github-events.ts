@@ -1,4 +1,4 @@
-import type { Db } from "./db.ts";
+import { type Db, one } from "./db.ts";
 import type { GithubApp, GithubRead } from "./github.ts";
 import type { Logger } from "./log.ts";
 
@@ -22,7 +22,7 @@ export const GITHUB_EVENT_KINDS = [
   "pr.pushed",
   "deploy.waiting",
   "deploy.completed",
-  // #925: a commit status, such as review/agent. The server part of #925 writes it.
+  // #925: a commit status, such as review/agent.
   "status.changed",
 ] as const;
 export type GithubEventKind = (typeof GITHUB_EVENT_KINDS)[number];
@@ -36,7 +36,7 @@ export interface GithubEvent {
   number: number | null;
   sha: string | null;
   branch: string | null;
-  /** For `ci.completed`: the pull requests of the run or status. */
+  /** For `ci.completed` and `status.changed`: the pull requests of the run or status. */
   prNumbers: number[];
   actor: string | null;
   /** GitHub's `author_association` of the actor, if GitHub gives it. */
@@ -54,11 +54,19 @@ export interface GithubEvent {
   subjectAuthor?: string | null;
   subjectAssociation?: string | null;
   /**
-   * For `ci.completed`, `pr.pushed`, and `deploy.waiting`: the repo of the
-   * run's, status's, or pull request's head, such as a fork. For
-   * `deploy.completed`: the repo, because a deployment is in the repo.
+   * For `ci.completed`, `status.changed`, `pr.pushed`, and
+   * `deploy.waiting`: the repo of the run's, status's, or pull request's
+   * head, such as a fork. For `deploy.completed`: the repo, because a
+   * deployment is in the repo.
    */
   headRepo?: string | null;
+  /**
+   * For `ci.completed`: the count of the other runs of the same head that
+   * the poller knew as not completed when it recorded the event (#925). The
+   * `settled` ci mode uses it. Null for all other events, and for an event
+   * from before #925.
+   */
+  pendingRuns?: number | null;
 }
 
 export interface StoredGithubEvent extends GithubEvent {
@@ -101,6 +109,7 @@ function cleaned(event: GithubEvent): GithubEvent {
     subjectAuthor: clean(event.subjectAuthor ?? null),
     subjectAssociation: clean(event.subjectAssociation ?? null),
     headRepo: clean(event.headRepo ?? null),
+    pendingRuns: event.pendingRuns ?? null,
   };
 }
 
@@ -122,8 +131,8 @@ export class GithubEventStore {
       const rows = await this.db.query<{ seq: string | number }>(
         `INSERT INTO github_events (key, kind, repo, number, sha, branch, pr_numbers,
            actor, author_association, url, at, excerpt, recorded_at,
-           subject_author, subject_association, head_repo)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+           subject_author, subject_association, head_repo, pending_runs)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          ON CONFLICT (key) DO NOTHING RETURNING seq`,
         [
           event.key,
@@ -142,6 +151,7 @@ export class GithubEventStore {
           event.subjectAuthor,
           event.subjectAssociation,
           event.headRepo,
+          event.pendingRuns,
         ],
       );
       if (rows[0]) {
@@ -191,6 +201,7 @@ export class GithubEventStore {
       subjectAuthor: (row.subject_author as string | null) ?? null,
       subjectAssociation: (row.subject_association as string | null) ?? null,
       headRepo: (row.head_repo as string | null) ?? null,
+      pendingRuns: row.pending_runs === null ? null : Number(row.pending_runs),
       recordedAt: new Date(row.recorded_at as string),
     }));
   }
@@ -881,7 +892,7 @@ export class GithubPoller implements GithubEventSource {
         if (time(item.created_at) < since) continue;
         events.push(commentEvent(watched.repo, item, "pr.review_comment"));
       } else if (item.status !== "completed") {
-        if (time(item.created_at) >= since) await this.addRun(poll, item.id);
+        if (time(item.created_at) >= since) await this.addRun(poll, item);
       } else if (time(item.updated_at) >= since) {
         events.push(runEvent(watched.repo, item));
         await this.dropRun(watched.repo, item.id);
@@ -900,6 +911,7 @@ export class GithubPoller implements GithubEventSource {
         new Date(since),
       );
     }
+    for (const event of events) await this.countPending(watched.repo, event);
     await this.deps.store.record(events);
     await this.saveListState(watched.repo, list, {
       etag: first.etag,
@@ -914,7 +926,7 @@ export class GithubPoller implements GithubEventSource {
     const read = await this.get(poll.github, poll.watched, path, state?.etag);
     if (!read) return;
     for (const run of itemsOf(read.body) as RunItem[]) {
-      if (run.status !== "completed") await this.addRun(poll, run.id);
+      if (run.status !== "completed") await this.addRun(poll, run);
     }
     await this.saveListState(poll.watched.repo, list, {
       etag: read.etag,
@@ -923,13 +935,40 @@ export class GithubPoller implements GithubEventSource {
     });
   }
 
-  private async addRun(poll: RepoPoll, id: number) {
+  private async addRun(poll: RepoPoll, run: RunItem) {
     const rows = await this.deps.db.query(
-      `INSERT INTO github_poll_runs (repo, run_id, added_at) VALUES ($1, $2, $3)
+      `INSERT INTO github_poll_runs (repo, run_id, added_at, head_sha) VALUES ($1, $2, $3, $4)
        ON CONFLICT (repo, run_id) DO NOTHING RETURNING run_id`,
-      [poll.watched.repo.toLowerCase(), id, this.now()],
+      [
+        poll.watched.repo.toLowerCase(),
+        run.id,
+        this.now(),
+        run.head_sha ?? null,
+      ],
     );
-    if (rows.length > 0) poll.newRuns.add(id);
+    if (rows.length > 0) poll.newRuns.add(run.id);
+  }
+
+  /**
+   * Sets `pendingRuns` of a run's `ci.completed`: the other runs of its head
+   * in `github_poll_runs`, without the runs that `pollPendingRuns` drops for
+   * their age (#925). Call it before the store records the event.
+   */
+  private async countPending(repo: string, event: GithubEvent) {
+    const runId = event.key.match(/^run:(\d+):/)?.[1];
+    if (event.kind !== "ci.completed" || !runId || event.sha === null) return;
+    const row = await one<{ n: string | number }>(
+      this.deps.db,
+      `SELECT count(*) AS n FROM github_poll_runs
+       WHERE repo = $1 AND head_sha = $2 AND run_id <> $3 AND added_at >= $4`,
+      [
+        repo.toLowerCase(),
+        event.sha,
+        Number(runId),
+        new Date(this.now().getTime() - PENDING_RUN_MAX_MS),
+      ],
+    );
+    event.pendingRuns = Number(row?.n ?? 0);
   }
 
   private async dropRun(repo: string, id: number) {
@@ -971,13 +1010,16 @@ export class GithubPoller implements GithubEventSource {
         if (!read) continue;
         const run = read.body as RunItem;
         if (run?.status === "completed") {
-          await this.deps.store.record([runEvent(watched.repo, run)]);
+          const event = runEvent(watched.repo, run);
+          await this.countPending(watched.repo, event);
+          await this.deps.store.record([event]);
           await this.dropRun(watched.repo, id);
         } else {
           if (run?.status === "waiting") await this.recordWaiting(poll, run);
+          // A row from before #925 gets its head here.
           await this.deps.db.query(
-            "UPDATE github_poll_runs SET etag = $3 WHERE repo = $1 AND run_id = $2",
-            [watched.repo.toLowerCase(), id, read.etag],
+            "UPDATE github_poll_runs SET etag = $3, head_sha = coalesce(head_sha, $4) WHERE repo = $1 AND run_id = $2",
+            [watched.repo.toLowerCase(), id, read.etag, run?.head_sha ?? null],
           );
         }
       } catch (error) {
@@ -1276,7 +1318,7 @@ export class GithubPoller implements GithubEventSource {
         .map(
           (status): GithubEvent => ({
             key: `status:${status.id}`,
-            kind: "ci.completed",
+            kind: "status.changed",
             repo: watched.repo,
             number: pr.number,
             sha: pr.headSha,

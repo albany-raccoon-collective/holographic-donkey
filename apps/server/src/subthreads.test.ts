@@ -252,7 +252,12 @@ async function viaMcp(
 ): Promise<any> {
   const result = await callTool(
     mcpTools(h.app.services),
-    { userId: user.id, scope: "send", tokenId: "test-token-id" },
+    {
+      userId: user.id,
+      scope: "send",
+      tokenId: "test-token-id",
+      tokenName: "test-token",
+    },
     name,
     args,
     () => {},
@@ -1312,7 +1317,16 @@ test("start_subthread from /mcp makes a subthread in the husk of the parent's ow
     sub.members.map((m: { username: string }) => m.username).sort(),
   ).toEqual(["alice", "bob"]);
   // A message from /mcp has no source turn, as for start_thread from /mcp.
-  expect(started.turn).toMatchObject({ source: "person", hopCount: 0 });
+  // Its path is the MCP token (#939).
+  expect(started.turn).toMatchObject({
+    source: {
+      kind: "person",
+      via: "mcp",
+      tokenId: "test-token-id",
+      tokenName: "test-token",
+    },
+    hopCount: 0,
+  });
   const row = (
     await h.db.query<{ parent_turn_id: string | null }>(
       "SELECT parent_turn_id FROM threads WHERE id = $1",

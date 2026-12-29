@@ -1488,7 +1488,12 @@ test("the retry_restore tool has the rules of the route, and writes an audit row
   const tool = (userId: string, args: unknown) =>
     callTool(
       mcpTools(h.app.services),
-      { userId, scope: "send", tokenId: "test-token-id" },
+      {
+        userId,
+        scope: "send",
+        tokenId: "test-token-id",
+        tokenName: "test-token",
+      },
       "retry_restore",
       args,
       () => {},

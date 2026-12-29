@@ -53,7 +53,7 @@ import {
   usableThread,
   visibilityOf,
 } from "../thread-access.ts";
-import { type MessageFrom, turnViews } from "../turns.ts";
+import { type MessageFrom, type MessageVia, turnViews } from "../turns.ts";
 import { pendingWakeups, threadSubscriptions } from "../wakes.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
 import { ownedProject } from "./projects.ts";
@@ -500,7 +500,8 @@ export async function createThread(
  * A new thread in the user's own project with its first message: the MCP
  * tool `start_thread` (#513). The same turn ID again gives the same thread
  * and turn, and `created` is false. `from` is the thread and turn of a husk
- * call (#370): the message's source, and the new thread's parent.
+ * call (#370): the message's source, and the new thread's parent. `via` is
+ * the path of the message from the auth of the request (#939).
  */
 export async function startThread(
   s: Services,
@@ -508,6 +509,7 @@ export async function startThread(
   input: { projectId: string; title?: string } & MessageInput,
   from?: MessageFrom,
   notifyThreadId?: string,
+  via?: MessageVia,
 ) {
   const project = await ownedProject(s, userId, input.projectId);
   const { model, effort } = await messageChoices(s, userId, input);
@@ -522,6 +524,7 @@ export async function startThread(
     from && { threadId: from.threadId, turnId: from.turnId },
     undefined,
     notifyThreadId,
+    via,
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
 }
@@ -537,7 +540,7 @@ export async function startThread(
  * owner's project, and gets the parent's members. The husk need not run:
  * the pump wakes, restores, or spawns it for the first turn, as for a turn
  * of the owner. The same turn ID again gives the same thread and turn, and
- * `created` is false.
+ * `created` is false. `via` is as in `startThread` (#939).
  */
 export async function startSubthread(
   s: Services,
@@ -545,6 +548,7 @@ export async function startSubthread(
   input: { title?: string; parentThreadId?: string } & MessageInput,
   from?: MessageFrom,
   notifyThreadId?: string,
+  via?: MessageVia,
 ) {
   const parentThreadId = input.parentThreadId ?? from?.threadId;
   if (!parentThreadId) {
@@ -584,6 +588,7 @@ export async function startSubthread(
     from && { threadId: from.threadId, turnId: from.turnId },
     { huskThreadId: parent.owner_id as string, parentThreadId },
     notifyThreadId,
+    via,
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
 }
@@ -593,6 +598,7 @@ export async function startSubthread(
  * then becomes a member (#718): `POST /api/threads/:id/messages` and the MCP
  * tool `send_message`. `created` is false for the same turn ID again. `from`
  * is the thread and turn of a husk call (#370), the message's source.
+ * `via` is as in `startThread` (#939).
  */
 export async function sendMessage(
   s: Services,
@@ -601,6 +607,7 @@ export async function sendMessage(
   input: MessageInput,
   from?: MessageFrom,
   notifyThreadId?: string,
+  via?: MessageVia,
 ) {
   const { row: thread } = await usableThread(s.db, userId, threadId);
   const { model, effort } = await messageChoices(s, userId, input);
@@ -615,6 +622,7 @@ export async function sendMessage(
     effort,
     from && { threadId: from.threadId, turnId: from.turnId },
     notifyThreadId,
+    via,
   );
 }
 
@@ -1223,11 +1231,15 @@ export function threadRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         const input = await body(ctx, SendMessageRequestSchema);
+        // A browser session: the path is the web UI (#939).
         const { turn } = await sendMessage(
           s,
           user(ctx).id,
           ctx.params.id as string,
           input,
+          undefined,
+          undefined,
+          { via: "web" },
         );
         return json({ turn }, 202);
       },

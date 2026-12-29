@@ -323,6 +323,15 @@ Agreed on #25:
   It answers with the `response` of `husk.mcp.result` and the status of `relayMcpStatus`: 200 also for a notification's `accepted` and for a tool error or a JSON-RPC error.
   The running turn comes from the `agent-events` channel: a `turn.start` or the turn in a `turn.resume` from the control plane sets it, and that turn's `turn.ended` from the runner, an empty `turn.resume`, a stop, or a delete clears it.
   The host agent only reads the `agent-events` lines that it relays; it does not change, hold back, or reorder a byte (decision on #369).
+- The same socket serves `POST /wake` (#771, W6) for `hd-wake`: `RelayWakeRequestSchema`, a `text` and an optional `threadId`.
+  The bridge answers a body over 1 MiB with 413 and passes the body to the host agent as text.
+  The host agent answers 400 for a body that is not valid, such as one that names `huskId` or `wakeId`.
+  It sends `husk.wake` with the husk's ID, a new `wakeId`, and `threadId` (null when the body has none).
+  A wake needs no running turn, and no turn or token goes with it; the header `x-hd-turn-id` does not go on.
+  It answers with the `response` of `husk.wake.result` and the status of `relayWakeStatus`: 200, 403 for `not-allowed` and `dropped`, 429 for `rate-limited`, and 503 for `unavailable`.
+  The control plane checks the thread (the husk's own thread or one of its subthreads) and the limit of 30 wakes an hour for each husk.
+  Without a connection, the wake waits for a reconnect until `WAKE_TIMEOUT_MS` (60 s), and goes again with the same `wakeId` after each `register.accepted`.
+  At the timeout, the relay answers 503, and the host agent drops the wake, so it never goes after a later reconnect.
   Only lines from the control plane set the running turn (#592); a husk names its turn only in the header (decision 3A on #608).
   When the call has no header and no turn runs, the host agent sends no `husk.mcp` and answers 403 `no-active-turn` itself (#592).
   Without a connection, the call waits and is sent again after the next `register.accepted`, with its first `turnId`.
@@ -376,7 +385,7 @@ Agreed on #25:
 Each husk runs the services of its repo's `.amp/services.yaml` with `hd-services` (`husk/services/`, #79).
 Services are systemd user units of `husk`, so they keep running through a pause and come back after a stop and start.
 
-- At spawn, the host agent installs `/opt/holographic-donkey/hd-services.mjs`, `/usr/local/bin/hd-services`, `/opt/holographic-donkey/amp.mjs` with its wrapper `/usr/local/bin/amp` (the `amp` shim), `/opt/holographic-donkey/hd-mcp.mjs` with its wrapper `/usr/local/bin/hd-mcp` (#369), and the managed `/etc/claude-code/CLAUDE.md`.
+- At spawn, the host agent installs `/opt/holographic-donkey/hd-services.mjs`, `/usr/local/bin/hd-services`, `/opt/holographic-donkey/amp.mjs` with its wrapper `/usr/local/bin/amp` (the `amp` shim), `/opt/holographic-donkey/hd-mcp.mjs` with its wrapper `/usr/local/bin/hd-mcp` (#369), `/opt/holographic-donkey/hd-wake.mjs` with its wrapper `/usr/local/bin/hd-wake` (#771), and the managed `/etc/claude-code/CLAUDE.md`.
   It runs `loginctl enable-linger husk`, and waits up to 10 s for husk's user manager.
   Spawn does this, not `build-base.sh`, so a template from an older base VM also works.
 - After each spawn and each wake of a `stopped` husk, after `~/.env` and `.agents/resume`, it runs `hd-services ensure --boot --json` as `husk`, with a 120 s timeout.

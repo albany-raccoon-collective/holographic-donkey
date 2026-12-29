@@ -5,6 +5,10 @@ import {
   TERMINAL_SESSION,
   TERMINAL_TMUX_SOCKET,
 } from "../packages/protocol/src/husk.ts";
+import {
+  HUSK_WAKE_HEADER,
+  HUSK_WAKES_PER_HOUR,
+} from "../packages/protocol/src/wakes.ts";
 import managedClaudeMd from "./managed-claude.md" with { type: "text" };
 
 test("the Terminal section names the shared tmux socket and session, in under 1,000 characters", () => {
@@ -116,4 +120,20 @@ test("the Repo instructions section imports the repo's AGENTS.md on a line of it
   expect(section?.split("\n")).toContain("@/workspace/repo/AGENTS.md");
   expect(section).not.toContain("```");
   expect(managedClaudeMd).toContain("## Trust model\n");
+});
+
+test("the hd-wake section gives the pattern for a long job, the header, --thread, and the rate limit (#771)", () => {
+  const section = managedClaudeMd.split(/^## hd-wake\n/m)[1]?.split(/^## /m)[0];
+  expect(section).toBeDefined();
+  expect(section?.length).toBeLessThan(2000);
+  expect(section).toContain(
+    '`; hd-wake "done: <summary>"` at its end, then end the turn.',
+  );
+  expect(section).toContain(`\`${HUSK_WAKE_HEADER}\``);
+  expect(section).toContain("-e HD_THREAD_ID=$HD_THREAD_ID");
+  expect(section).toContain(`-t ${TERMINAL_SESSION} `);
+  expect(section).toContain(`tmux -L ${TERMINAL_TMUX_SOCKET} `);
+  expect(section).toContain("`--thread <id>`");
+  expect(section).toContain(`at most ${HUSK_WAKES_PER_HOUR} wakes in an hour`);
+  expect(section).toContain("It needs no token.");
 });

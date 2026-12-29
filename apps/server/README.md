@@ -476,7 +476,8 @@ With no subscription, it sends no request.
 - For each pull request that changed since the poller last handled it, it reads `GET /pulls/{n}` for the head.
   For each new close, it reads `GET /issues/{n}` for the person who closed it.
   An item in the overlap that the poller handled before gets no more reads.
-- Event kinds: `issue.opened`, `issue.closed`, `issue.comment`, `pr.opened`, `pr.closed`, `pr.merged`, `pr.review`, `pr.review_comment`, and `ci.completed` (a completed Actions run, or a commit status of `success`, `failure`, or `error`).
+- Event kinds: `issue.opened`, `issue.closed`, `issue.comment`, `pr.opened`, `pr.closed`, `pr.merged`, `pr.review`, `pr.review_comment`, `ci.completed` (a completed Actions run), `pr.pushed`, `deploy.waiting`, `deploy.completed`, and `status.changed` (a commit status of `success`, `failure`, or `error`, #925).
+- For the `ci.completed` of a run, the store also keeps `pending_runs`: the other runs of the same head in `github_poll_runs` when the poller stored the event (#925). The `settled` ci mode of a subscription uses it.
 - Each event has a unique key, the kind, the repo, the number, the SHA and branch if it has them, the pull request numbers of a CI result, the actor, `author_association`, the link, the time, and an excerpt of at most 500 characters.
 - The store removes NUL characters from the text, because Postgres text cannot hold them.
 - The server deletes an event 7 days after it stored it.

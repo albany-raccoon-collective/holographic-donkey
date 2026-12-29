@@ -59,7 +59,12 @@ async function project(user: ActiveUser): Promise<string> {
 const caller = (
   userId: string,
   scope: "read" | "send" = "send",
-): McpCaller => ({ userId, scope, tokenId: "test-token-id" });
+): McpCaller => ({
+  userId,
+  scope,
+  tokenId: "test-token-id",
+  tokenName: "test-token",
+});
 
 // biome-ignore lint/suspicious/noExplicitAny: a JSON tool result
 const tool = async (who: McpCaller, args: unknown): Promise<any> =>

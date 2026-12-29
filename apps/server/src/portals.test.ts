@@ -974,7 +974,11 @@ test("150 requests at the same time over two ports all get the page", async () =
     }),
   );
   expect(replies.filter((r) => r.status !== 200)).toEqual([]);
-  expect(Date.now() - started).toBeLessThan(10_000);
+  // The 150 requests use only CPU, and no request waits on a timer, so under
+  // load the time grows with the CPU share of this process (#935). A limit of
+  // 10 s failed under load. 20 s stays far below the 30 s of PORTAL_WAIT_MS
+  // and IDLE_CHANNEL_MS, so an open that waits for one of them still fails.
+  expect(Date.now() - started).toBeLessThan(20_000);
   // Above PORTAL_WAIT_MS (30 s): a stall shows as a 503, not as a timeout.
 }, 40_000);
 

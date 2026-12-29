@@ -1137,6 +1137,13 @@ export const MIGRATIONS: string[] = [
   `
   ALTER TABLE thread_subscriptions ADD COLUMN include_subthreads boolean NOT NULL DEFAULT false;
   `,
+  // A spawn that a host agent restart cut (#937). spawn_retried_at is set
+  // when the server spawns one more time after such a cut, and cleared by a
+  // spawn that works or by the failure of the retry. So a server restart
+  // does not give a second retry.
+  `
+  ALTER TABLE threads ADD COLUMN spawn_retried_at timestamptz;
+  `,
   // The reruns of the failed jobs of each GitHub Actions run with the tool
   // rerun_failed_jobs (#940), so that the limit of 2 holds across a restart
   // of the server. run_id is GitHub's run ID, which is unique on GitHub, so

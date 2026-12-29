@@ -222,12 +222,21 @@ describe("each tool gives its web route's data", () => {
     ]);
     expect(got.structuredContent).toEqual({ thread, turns: [turns[1]] });
 
-    // read_events: the route's events and nextAfterSeq.
+    // read_events: the route's events and nextAfterSeq. Each turn start
+    // also has its turn's source (#939).
     const events = (
       await bob.client.req("GET", `/api/threads/${shared}/events?afterSeq=0`)
     ).body;
     const read = await call(value, "read_events", { threadId: shared });
-    expect(read.structuredContent).toEqual({ ...events, more: false });
+    expect(read.structuredContent).toEqual({
+      ...events,
+      events: events.events.map((e: { event: { type: string } }) =>
+        e.event.type === "turn.started"
+          ? { ...e, source: { kind: "person", via: "web" } }
+          : e,
+      ),
+      more: false,
+    });
     expect(events.events).toHaveLength(6);
 
     // list_portals: the route's portals, in port order.
@@ -434,8 +443,15 @@ describe("pages and the result cap", () => {
       expect(text).toContain(CUT_MARK);
       expect(text.length).toBeLessThan(MAX_RESULT_CHARS);
       expect(text.length).toBeGreaterThan(MAX_RESULT_CHARS - 1000);
+      // The turn start also has its turn's source (#939).
       expect(read.filter((e) => !e.cut)).toEqual(
-        stored.filter((e) => e.seq !== cut[0]?.seq),
+        stored
+          .filter((e) => e.seq !== cut[0]?.seq)
+          .map((e) =>
+            e.event.type === "turn.started"
+              ? { ...e, source: { kind: "person", via: "web" } }
+              : e,
+          ),
       );
     }
   });
@@ -462,6 +478,7 @@ describe("pages and the result cap", () => {
       type: "turn.started",
       turnId,
       senderUserId: alice.id,
+      source: { kind: "person", via: "web" },
     });
     expect(read[1]).toEqual({
       seq: seqs[1],

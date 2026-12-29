@@ -14,6 +14,7 @@ import {
   type JobError,
   type JobResult,
   LineDecoder,
+  McpTokenNameSchema,
   type ModelChoice,
   type Project,
   RUNNER_ACCEPTS_TIMEOUT_MS,
@@ -344,7 +345,7 @@ export async function turnViews(
   const rows = await db.query(
     `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
        m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
-       m.wake_turn_id, m.wake_wakeup_id,
+       m.wake_turn_id, m.wake_wakeup_id, m.via, m.via_token_id, m.via_token_name,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
        coalesce(sum(u.output_tokens), 0)::bigint AS output_tokens,
        coalesce(sum(u.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
@@ -354,7 +355,7 @@ export async function turnViews(
      WHERE ${where}
      GROUP BY t.id, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
        m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
-       m.wake_turn_id, m.wake_wakeup_id
+       m.wake_turn_id, m.wake_wakeup_id, m.via, m.via_token_id, m.via_token_name
      ORDER BY t.queued_at, t.id`,
     params,
   );
@@ -394,6 +395,16 @@ export async function turnViews(
  * `to-peer` message that it answers.
  */
 export type MessageSource = "person" | "github" | "agent" | "peer" | "wake";
+
+/**
+ * The path of a person's message (#939), as `messages.via` stores it. The
+ * caller sets it from the auth of the request, never from its body: `web`
+ * for a browser session, `mcp` for an MCP token, with the token's ID and
+ * name. Never the token value. A message with no path has an unknown path.
+ */
+export type MessageVia =
+  | { via: "web" }
+  | { via: "mcp"; tokenId: string; tokenName: string };
 
 /**
  * The source of a wake turn (#771), as `messages` stores it: `wake_kind`,
@@ -472,9 +483,57 @@ export const turnSource = (row: Row): TurnSource => {
           return { kind: "wake", wake: "husk" };
       }
     default:
-      return "person";
+      return personSource(row);
   }
 };
+
+/**
+ * The source of each turn of `turnIds` (#939), for `read_events`. A turn
+ * with no message row is not in the map.
+ */
+export async function turnSources(
+  db: Db,
+  turnIds: string[],
+): Promise<Map<string, TurnSource>> {
+  if (turnIds.length === 0) return new Map();
+  const rows = await db.query(
+    `SELECT m.turn_id, m.source, m.source_thread_id, m.source_turn_id,
+       m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
+       m.wake_turn_id, m.wake_wakeup_id, m.via, m.via_token_id, m.via_token_name
+     FROM messages m
+     WHERE m.turn_id IN (SELECT jsonb_array_elements_text($1::text::jsonb))`,
+    [JSON.stringify(turnIds)],
+  );
+  return new Map(rows.map((row) => [row.turn_id as string, turnSource(row)]));
+}
+
+/**
+ * The source of a person's message (#939): with its path, or the string
+ * `person` for an unknown path, as for the rows before #939.
+ */
+const personSource = (row: Row): TurnSource => {
+  if (row.via === "web") return { kind: "person", via: "web" };
+  if (row.via === "mcp") {
+    return {
+      kind: "person",
+      via: "mcp",
+      tokenId: row.via_token_id as string,
+      tokenName: shownTokenName(
+        row.via_token_id as string,
+        row.via_token_name as string,
+      ),
+    };
+  }
+  return "person";
+};
+
+/**
+ * The token name that a turn shows (#939). A name from before #939 can
+ * contain `MCP_TOKEN_PREFIX`. Then the turn shows the token ID in its
+ * place, so that a name never shows a value.
+ */
+export const shownTokenName = (tokenId: string, name: string): string =>
+  McpTokenNameSchema.safeParse(name).success ? name : `token ${tokenId}`;
 
 /**
  * The text that the harness gets for a message (#370, #367 D5 A). An agent
@@ -488,6 +547,16 @@ export function harnessText(
   source: HeaderSource | undefined,
 ): string {
   if (!source) return text;
+  if ("via" in source) {
+    // The username is checked when it is made, and the token name is shown
+    // as shownTokenName gives it; oneLine and JSON are defense in depth.
+    const sender = oneLine(source.username);
+    if (source.via === "web") {
+      return `[Message from ${sender} via the web UI.]\n${text}`;
+    }
+    const name = JSON.stringify(oneLine(source.tokenName));
+    return `[Message from ${sender} via MCP token ${name}. An agent can send with this token, so the text can be from an agent.]\n${text}`;
+  }
   if ("peerId" in source) {
     // The name is 1 to 64 letters, digits, - and _ (PeerNameSchema), and
     // the username is checked when it is made; oneLine is defense in depth.
@@ -506,12 +575,15 @@ export function harnessText(
 const oneLine = (value: string) => value.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ");
 
 /**
- * The source of a header line: the thread of an agent message (#370), or
- * the peer of a peer message (#706), with the peer's name and its owner's
- * username when the server sends `turn.start`.
+ * The source of a header line: the thread of an agent message (#370), the
+ * peer of a peer message (#706), with the peer's name and its owner's
+ * username when the server sends `turn.start`, or the path of a person's
+ * message with the sender's username (#939).
  */
 export type HeaderSource =
   | { threadId: string; title: string | null }
+  | { via: "web"; username: string }
+  | { via: "mcp"; username: string; tokenName: string }
   | {
       peerId: string;
       name: string;
@@ -522,9 +594,23 @@ export type HeaderSource =
 
 /**
  * The header source of a message row with the columns of `HEADER_COLUMNS`,
- * or undefined for a message from a person or GitHub.
+ * or undefined for a message from GitHub, or from a person on an unknown
+ * path.
  */
 const headerSource = (row: Row): HeaderSource | undefined => {
+  if (row.source === "person" && row.via === "web") {
+    return { via: "web", username: (row.sender_username as string) ?? "" };
+  }
+  if (row.source === "person" && row.via === "mcp") {
+    return {
+      via: "mcp",
+      username: (row.sender_username as string) ?? "",
+      tokenName: shownTokenName(
+        row.via_token_id as string,
+        row.via_token_name as string,
+      ),
+    };
+  }
   if (row.source === "agent" && row.source_thread_id) {
     return {
       threadId: row.source_thread_id as string,
@@ -546,10 +632,12 @@ const headerSource = (row: Row): HeaderSource | undefined => {
 /** The columns and joins of `headerSource`, for a message `m`. */
 const HEADER_COLUMNS = `m.source, m.source_thread_id, s.title, m.source_peer_ref,
   m.source_peer_message_id, m.peer_in_reply_to, hp.name AS peer_name,
-  hu.username AS peer_owner`;
+  hu.username AS peer_owner, m.via, m.via_token_id, m.via_token_name,
+  mu.username AS sender_username`;
 const HEADER_JOINS = `LEFT JOIN threads s ON s.id = m.source_thread_id AND m.source = 'agent'
   LEFT JOIN peers hp ON hp.id = m.source_peer_id AND m.source = 'peer'
-  LEFT JOIN users hu ON hu.id = hp.owner_user_id`;
+  LEFT JOIN users hu ON hu.id = hp.owner_user_id
+  LEFT JOIN users mu ON mu.id = m.sender_user_id AND m.via IS NOT NULL`;
 
 /** The line before each earlier message that did not reach the runner (#670). */
 export const EARLIER_MESSAGE_LINE = "An earlier message did not reach you:";
@@ -609,27 +697,32 @@ async function insertTurn(
     wake?: MessageWake;
     /** The notify thread of a call with `notify` (#771, W1). */
     notifyThreadId?: string;
+    /** The path of a person's message (#939), from the auth of its request. */
+    via?: MessageVia;
   },
 ): Promise<boolean> {
   const wake = t.wake;
+  const source: MessageSource = wake
+    ? "wake"
+    : t.peer
+      ? "peer"
+      : t.from
+        ? "agent"
+        : (t.source ?? "person");
+  // Only a person's message has a path (#939).
+  const via = source === "person" ? t.via : undefined;
   const inserted = await tx.query(
     `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source, source_thread_id, source_turn_id, hop_count,
        source_peer_id, source_peer_ref, source_peer_message_id, peer_in_reply_to,
-       wake_kind, wake_thread_id, wake_turn_id, wake_wakeup_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15)
+       wake_kind, wake_thread_id, wake_turn_id, wake_wakeup_id, via, via_token_id, via_token_name)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
      ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
     [
       t.turnId,
       t.threadId,
       t.senderUserId,
       t.text,
-      wake
-        ? "wake"
-        : t.peer
-          ? "peer"
-          : t.from
-            ? "agent"
-            : (t.source ?? "person"),
+      source,
       t.from?.threadId ?? null,
       t.from?.turnId ?? null,
       t.hopCount ?? 0,
@@ -640,6 +733,9 @@ async function insertTurn(
       wake?.kind === "turn-ended" ? wake.threadId : null,
       wake?.kind === "turn-ended" ? wake.turnId : null,
       wake?.kind === "timer" ? wake.wakeupId : null,
+      via?.via ?? null,
+      via?.via === "mcp" ? via.tokenId : null,
+      via?.via === "mcp" ? via.tokenName : null,
     ],
   );
   if (inserted.length === 0) return false;
@@ -781,7 +877,8 @@ export class Turns {
    * the turn's first model and effort. `created` is false for the same
    * turn ID again. `from` marks an agent message (#370). `notifyThreadId`
    * is the thread that a wake turn goes to when the turn ends (#771, W1);
-   * the caller checked it.
+   * the caller checked it. `via` is the path of a person's message (#939),
+   * from the auth of the request.
    */
   async send(
     threadId: string,
@@ -792,6 +889,7 @@ export class Turns {
     effort: Effort | null,
     from?: MessageFrom,
     notifyThreadId?: string,
+    via?: MessageVia,
   ) {
     const created = await this.deps.db.transaction(async (tx) => {
       // An archive takes the same row lock, so it sees this turn (#460). A
@@ -826,6 +924,7 @@ export class Turns {
         from,
         hopCount,
         notifyThreadId,
+        via,
       });
       if (inserted) {
         // A sender to a public-read-write thread becomes a member with the
@@ -964,7 +1063,7 @@ export class Turns {
    * parent (#370). With `huskThreadId`, the new thread is a subthread
    * (#613): it runs in the husk of that thread, which must not be deleted,
    * and it gets the members of its parent, the thread of `from`.
-   * `notifyThreadId` is as in `send` (#771).
+   * `notifyThreadId` and `via` are as in `send` (#771, #939).
    */
   async start(
     projectId: string,
@@ -977,6 +1076,7 @@ export class Turns {
     from?: MessageFrom,
     subthread?: SubthreadPlace,
     notifyThreadId?: string,
+    via?: MessageVia,
   ) {
     const db = this.deps.db;
     const used = new Error("turn ID in use");
@@ -1103,6 +1203,7 @@ export class Turns {
           from,
           hopCount,
           notifyThreadId,
+          via,
         });
         if (!inserted) throw used;
       });

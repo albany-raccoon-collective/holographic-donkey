@@ -501,12 +501,15 @@ test("#367 D5 A and #367 U3: a start and a send from a husk mark their source an
       .parentThreadId,
   ).toBeNull();
 
-  // A message from a person: source person, no header, no parent.
+  // A message from a person in the web UI: source person via web, the
+  // header of the web UI, no parent (#939).
   expect(
     (await alice.client.req("GET", `/api/threads/${s}/turns`)).body.turns[0]
       .source,
-  ).toBe("person");
-  expect(starts.find((x) => x.turnId === caller.turnId)?.text).toBe("Go");
+  ).toEqual({ kind: "person", via: "web" });
+  expect(starts.find((x) => x.turnId === caller.turnId)?.text).toBe(
+    "[Message from alice via the web UI.]\nGo",
+  );
   expect(
     (await alice.client.req("GET", `/api/threads/${s}`)).body.thread
       .parentThreadId,

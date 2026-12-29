@@ -58,6 +58,7 @@ import {
   threadTurns,
 } from "./routes/threads.ts";
 import type { Services } from "./services.ts";
+import { type MessageVia, turnSources } from "./turns.ts";
 
 // The MCP tool registry (#511). This module has no HTTP code: `/mcp` (mcp.ts)
 // serves these tools for an MCP token, and #370 serves them for husk calls,
@@ -79,9 +80,19 @@ export interface HuskCaller {
  * audit rows of the send tools name one of them.
  */
 export type McpCaller = { userId: string; scope: McpScope } & (
-  | { tokenId: string; husk?: undefined }
-  | { husk: HuskCaller; tokenId?: undefined }
+  | { tokenId: string; tokenName: string; husk?: undefined }
+  | { husk: HuskCaller; tokenId?: undefined; tokenName?: undefined }
 );
+
+/**
+ * The path of a message that a caller sends (#939): its MCP token, from the
+ * auth of the `/mcp` request, never from the arguments. A husk call has no
+ * path: its message is an agent message of the husk's turn.
+ */
+const callerVia = (caller: McpCaller): MessageVia | undefined =>
+  caller.husk
+    ? undefined
+    : { via: "mcp", tokenId: caller.tokenId, tokenName: caller.tokenName };
 
 /**
  * A peer token's caller on `/mcp` (#706): the peer and its owner. It sees
@@ -383,7 +394,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "read_events",
-      description: `Read the stored turn events of a thread that you are a member of, or of a public thread, after the sequence number afterSeq, oldest first. Call again with afterSeq: nextAfterSeq while more is true. view "text" keeps only the turn starts, the assistant text, the tool names, and the turn ends. ${UNTRUSTED}`,
+      description: `Read the stored turn events of a thread that you are a member of, or of a public thread, after the sequence number afterSeq, oldest first. Call again with afterSeq: nextAfterSeq while more is true. view "text" keeps only the turn starts, the assistant text, the tool names, and the turn ends. Each turn start also has the source of its turn's text: for a person's turn, via "web" (the web UI) or via "mcp" with the tokenId and tokenName of the MCP token, or "person" for an older turn with an unknown path. An MCP token can be used by an agent. ${UNTRUSTED}`,
       input: z.object({
         threadId: THREAD_ID,
         afterSeq: z.int().min(0).default(0),
@@ -408,10 +419,30 @@ export function mcpTools(s: Services): McpTool[] {
         );
         const rows = read.events.slice(0, limit);
         const lastSeq = rows.at(-1)?.seq ?? afterSeq;
+        // The source of each turn that starts on the page (#939): who wrote
+        // its text, and on which path. A field next to the event, which
+        // stays as it was stored.
+        const sources = await turnSources(
+          s.db,
+          rows.flatMap((row) =>
+            row.event.type === "turn.started" ? [row.event.turnId] : [],
+          ),
+        );
+        const withSource = (
+          event: AgentEvent,
+          item: Record<string, unknown>,
+        ): Record<string, unknown> => {
+          const source =
+            event.type === "turn.started" && sources.get(event.turnId);
+          return source ? { ...item, source } : item;
+        };
         const items: Record<string, unknown>[] =
           view === "full"
-            ? rows
-            : rows.flatMap((row) => textEvent(row.seq, row.event) ?? []);
+            ? rows.map((row) => withSource(row.event, row))
+            : rows.flatMap((row) => {
+                const item = textEvent(row.seq, row.event);
+                return item ? [withSource(row.event, item)] : [];
+              });
         return fitPage(
           items,
           (kept) => {
@@ -518,6 +549,7 @@ export function mcpTools(s: Services): McpTool[] {
           input,
           caller.husk,
           notify,
+          callerVia(caller),
         );
         if (created) {
           await audited(s, "mcp.thread-started", caller, thread.id, turn.id);
@@ -542,6 +574,7 @@ export function mcpTools(s: Services): McpTool[] {
           input,
           caller.husk,
           notify,
+          callerVia(caller),
         );
         if (created) {
           await audited(s, "mcp.thread-started", caller, thread.id, turn.id);
@@ -567,6 +600,7 @@ export function mcpTools(s: Services): McpTool[] {
           input,
           caller.husk,
           notify,
+          callerVia(caller),
         );
         if (created) {
           await audited(s, "mcp.message-sent", caller, turn.threadId, turn.id);

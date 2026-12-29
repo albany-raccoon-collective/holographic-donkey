@@ -513,14 +513,41 @@ describe("delivery", () => {
     const { alice, shared } = await fixture();
     await subscribe(alice, shared);
     const start = h.clock.t;
-    for (let i = 0; i < MAX_MESSAGES_PER_HOUR; i++) {
-      await record(event({ excerpt: `event ${i}` }));
-      await tick();
-      h.advance(JOIN);
-      await tick();
-      await waitEnded(alice, shared);
+    // The first 11 messages of the hour are stored as the delivery stores
+    // them: each event gets its own turn ID and a delivery time, 30 s apart.
+    // Real turns for all 12 messages were most of the test time, and the
+    // test timed out under load (#957).
+    await record(
+      ...Array.from({ length: MAX_MESSAGES_PER_HOUR - 1 }, (_, i) =>
+        event({ excerpt: `event ${i}` }),
+      ),
+    );
+    await tick();
+    const waiting = await h.db.query<{ event_seq: string | number }>(
+      "SELECT event_seq FROM github_deliveries WHERE thread_id = $1 AND turn_id IS NULL ORDER BY event_seq",
+      [shared],
+    );
+    expect(waiting).toHaveLength(MAX_MESSAGES_PER_HOUR - 1);
+    for (const [i, row] of waiting.entries()) {
+      await h.db.query(
+        "UPDATE github_deliveries SET turn_id = $3, delivered_at = $4 WHERE thread_id = $1 AND event_seq = $2",
+        [
+          shared,
+          row.event_seq,
+          crypto.randomUUID(),
+          new Date(start + (i + 1) * JOIN),
+        ],
+      );
     }
-    expect(await githubTurns(alice, shared)).toHaveLength(12);
+    h.clock.t = start + (MAX_MESSAGES_PER_HOUR - 1) * JOIN;
+    // The 12th message is sent as a real turn.
+    await record(event({ excerpt: "event 11" }));
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    expect(await githubTurns(alice, shared)).toHaveLength(1);
+    // The 13th message waits.
     await record(event({ excerpt: "event 12" }));
     await tick();
     h.advance(JOIN);
@@ -528,17 +555,27 @@ describe("delivery", () => {
     await tick();
     h.advance(JOIN);
     await tick();
-    expect(await githubTurns(alice, shared)).toHaveLength(12);
+    expect(await githubTurns(alice, shared)).toHaveLength(1);
+    // 1 ms before the first message is one hour old, it still waits.
+    h.clock.t = start + JOIN + 60 * 60 * SECOND - 1;
+    await tick();
+    expect(await githubTurns(alice, shared)).toHaveLength(1);
     // One hour after the first message, one more fits.
     h.clock.t = start + JOIN + 60 * 60 * SECOND + 1;
     await tick();
     await waitEnded(alice, shared);
     const sent = await githubTurns(alice, shared);
-    expect(sent).toHaveLength(13);
-    const last = blocks((sent[12] as TurnView).text);
-    expect(last).toHaveLength(2);
+    expect(sent).toHaveLength(2);
+    expect(blocks((sent[1] as TurnView).text)).toHaveLength(2);
     const all = sent.map((t) => t.text).join("\n");
-    for (let i = 0; i < 14; i++) expect(all).toContain(`\nevent ${i}\n`);
+    for (let i = 11; i < 14; i++) expect(all).toContain(`\nevent ${i}\n`);
+    // No event waits or is lost.
+    expect(
+      await h.db.query(
+        "SELECT 1 FROM github_deliveries WHERE thread_id = $1 AND turn_id IS NULL",
+        [shared],
+      ),
+    ).toHaveLength(0);
   });
 
   test("a restart neither loses a waiting event nor sends one twice", async () => {

@@ -96,6 +96,8 @@ export interface HubHandlers {
 }
 
 interface Connection {
+  /** A number that no other connection of this process has (#937). */
+  serial: number;
   hostId: string;
   transport: Transport;
   registered: boolean;
@@ -168,6 +170,13 @@ export class HostHub {
    * protocol version, with no accepted `register` after it (#673).
    */
   private readonly refusedProtocol = new Set<string>();
+  private nextSerial = 1;
+  /**
+   * The connection serial of the first send of each job that has no result
+   * yet in this process (#937). A result that comes over another connection
+   * is stored as `moved`. A server restart loses this map.
+   */
+  private readonly jobSentOn = new Map<string, number>();
   /**
    * The host's last capacity report, less the room reserved for husks: each
    * held reservation, and each other reservation made since that report.
@@ -237,6 +246,7 @@ export class HostHub {
    */
   accept(transport: Transport, hostId: string): void {
     const connection: Connection = {
+      serial: this.nextSerial++,
       hostId,
       transport,
       registered: false,
@@ -747,8 +757,15 @@ export class HostHub {
       case "job.result": {
         // Only a job sent to this host may be completed by it.
         const owner = await this.jobs.hostOf(message.jobId);
-        if (owner === hostId)
-          await this.jobs.complete(message.jobId, message.result);
+        if (owner === hostId) {
+          const sentOn = this.jobSentOn.get(message.jobId);
+          this.jobSentOn.delete(message.jobId);
+          await this.jobs.complete(
+            message.jobId,
+            message.result,
+            sentOn !== undefined && sentOn !== connection.serial,
+          );
+        }
         this.send(connection, { type: "job.ack", jobId: message.jobId });
         return;
       }
@@ -960,8 +977,10 @@ export class HostHub {
 
   private sendJob(hostId: string, jobId: string, job: Job): void {
     const connection = this.connections.get(hostId);
-    if (connection?.registered)
-      this.send(connection, { type: "job", jobId, job });
+    if (!connection?.registered || connection.transport.closed) return;
+    if (!this.jobSentOn.has(jobId))
+      this.jobSentOn.set(jobId, connection.serial);
+    this.send(connection, { type: "job", jobId, job });
   }
 
   private send(connection: Connection, message: ControlPlaneMessage): void {

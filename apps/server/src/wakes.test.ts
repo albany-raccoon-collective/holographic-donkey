@@ -1241,3 +1241,240 @@ test("a turn with notify to a thread that also watches its thread gives one wake
     `${turnEndedWakeHeader({ turnId, title: "Watched\nsecond line", threadId: w, outcome: "completed" })}\n${answerOf(turnId)}`,
   );
 });
+
+// Idle wakeups (#942): `schedule_wakeup` with `idleFor`.
+
+const MINUTE = 60 * SECOND;
+
+/** The fire time and state of a wakeup, from the database. */
+const wakeupRow = async (wakeupId: string) =>
+  (
+    await h.db.query<{ fire_at: string; state: string }>(
+      "SELECT fire_at, state FROM wakeups WHERE id = $1",
+      [wakeupId],
+    )
+  ).map((row) => ({
+    fireAt: new Date(row.fire_at).toISOString(),
+    state: row.state,
+  }))[0];
+
+/** The time `ms` after the harness clock, as `fireAt` gives it. */
+const after = (ms: number) => new Date(h.clock.t + ms).toISOString();
+
+test("an idle wakeup shows its idleFor in schedule_wakeup, list_wakeups, and get_thread, and a fixed wakeup has none (#942)", async () => {
+  const { alice, n } = await fixture();
+  const call = await mcp(alice);
+  const idleId = crypto.randomUUID();
+  const idle = await call("schedule_wakeup", {
+    threadId: n,
+    wakeupId: idleId,
+    idleFor: 30 * 60,
+    text: "No wake for 30 minutes.",
+  });
+  expect(idle.error).toBeUndefined();
+  PendingWakeupSchema.parse(idle.wakeup);
+  expect(idle.wakeup).toMatchObject({
+    id: idleId,
+    threadId: n,
+    creatorUserId: alice.id,
+    fireAt: after(30 * MINUTE),
+    idleFor: 30 * 60,
+  });
+  const fixed = await call("schedule_wakeup", {
+    threadId: n,
+    wakeupId: crypto.randomUUID(),
+    inSeconds: 3600,
+    text: "Fixed.",
+  });
+  expect(fixed.wakeup).not.toHaveProperty("idleFor");
+  expect(await call("list_wakeups", { threadId: n })).toEqual({
+    wakeups: [idle.wakeup, fixed.wakeup],
+  });
+  expect(
+    (await call("get_thread", { threadId: n })).thread.pendingWakeups,
+  ).toEqual([idle.wakeup, fixed.wakeup]);
+  // idleFor with inSeconds is refused.
+  expect(
+    (
+      await call("schedule_wakeup", {
+        threadId: n,
+        wakeupId: crypto.randomUUID(),
+        idleFor: 60,
+        inSeconds: 60,
+        text: "x",
+      })
+    ).error.code,
+  ).toBe("invalid-request");
+});
+
+test("an idle wakeup moves forward on each turn start and each other wake, also one that joins a queued turn; a queued message, a turn end, and a fixed wakeup do not move (#942)", async () => {
+  const { alice, n, host } = await fixture();
+  const wakes = h.app.services.wakes;
+  const first = await send(alice, n);
+  const huskId = await running(first);
+  const idleId = crypto.randomUUID();
+  const fixedId = crypto.randomUUID();
+  await wakes.schedule(
+    { userId: alice.id },
+    { threadId: n, wakeupId: idleId, idleFor: 600, text: "Idle." },
+  );
+  await wakes.schedule(
+    { userId: alice.id },
+    { threadId: n, wakeupId: fixedId, inSeconds: 3600, text: "Fixed." },
+  );
+  const fixedAt = after(3600 * SECOND);
+  expect(await wakeupRow(idleId)).toEqual({
+    fireAt: after(600 * SECOND),
+    state: "pending",
+  });
+
+  // A message while a turn runs is queued: no move.
+  h.advance(100 * SECOND);
+  const second = await send(alice, n);
+  expect((await statusOf(second))?.status).toBe("queued");
+  expect((await wakeupRow(idleId))?.fireAt).toBe(after(500 * SECOND));
+
+  // The end of the first turn does not move it, the start of the second does.
+  h.advance(100 * SECOND);
+  const startAt = after(600 * SECOND);
+  await finish(host, first);
+  await running(second);
+  expect((await wakeupRow(idleId))?.fireAt).toBe(startAt);
+
+  // A wake that queues a new wake turn moves it.
+  h.advance(100 * SECOND);
+  const woke = await host.agent.sendWake(huskId, { text: "one" });
+  expect(woke.ok).toBe(true);
+  expect((await wakeupRow(idleId))?.fireAt).toBe(after(600 * SECOND));
+  // A wake that joins the queued wake turn moves it too.
+  h.advance(100 * SECOND);
+  const joined = await host.agent.sendWake(huskId, { text: "two" });
+  expect(joined).toEqual(woke);
+  expect((await wakeupRow(idleId))?.fireAt).toBe(after(600 * SECOND));
+
+  // The fixed wakeup did not move.
+  expect(await wakeupRow(fixedId)).toEqual({
+    fireAt: fixedAt,
+    state: "pending",
+  });
+  // No fire in the time that moved.
+  await wakes.tick();
+  expect((await wakeupRow(idleId))?.state).toBe("pending");
+});
+
+test("an idle wakeup moves on the fire of another wakeup; it fires once when no other wake comes, and then is gone (#942)", async () => {
+  const { alice, n } = await fixture();
+  const wakes = h.app.services.wakes;
+  const idleId = crypto.randomUUID();
+  const fixedId = crypto.randomUUID();
+  await wakes.schedule(
+    { userId: alice.id },
+    { threadId: n, wakeupId: idleId, idleFor: 600, text: "Idle." },
+  );
+  await wakes.schedule(
+    { userId: alice.id },
+    { threadId: n, wakeupId: fixedId, inSeconds: 60, text: "Fixed." },
+  );
+  h.advance(60 * SECOND);
+  await wakes.tick();
+  expect((await wakeupRow(fixedId))?.state).toBe("fired");
+  const movedTo = after(600 * SECOND);
+  expect((await wakeupRow(idleId))?.fireAt).toBe(movedTo);
+  // The fixed wakeup's wake turn starts and moves it again, at the same time.
+  const [fixedTurn] = await wakeTurns(n);
+  await running(fixedTurn?.id as string);
+  expect((await wakeupRow(idleId))?.fireAt).toBe(movedTo);
+
+  // No other wake comes: it fires at its time, once.
+  h.advance(599 * SECOND);
+  await wakes.tick();
+  expect((await wakeupRow(idleId))?.state).toBe("pending");
+  h.advance(SECOND);
+  const firedAt = after(0);
+  await wakes.tick();
+  expect(await wakeupRow(idleId)).toEqual({
+    fireAt: firedAt,
+    state: "fired",
+  });
+  const timerLines = async () =>
+    (await wakeTurns(n)).filter((t) =>
+      t.text.includes(timerWakeHeader(idleId)),
+    );
+  expect(await timerLines()).toHaveLength(1);
+  expect(await wakes.list({ userId: alice.id }, n)).toEqual([]);
+  // Later wakes, turn starts, and ticks do not bring it back.
+  await h.db.transaction((tx) =>
+    wakes.wakeIn(tx, n, [{ text: "later", hop: 0 }], { kind: "husk" }),
+  );
+  for (let i = 0; i < 3; i++) {
+    h.advance(20 * MINUTE);
+    await wakes.tick();
+  }
+  expect(await timerLines()).toHaveLength(1);
+  // A fired wakeup does not move: its row keeps the time it fired.
+  expect(await wakeupRow(idleId)).toEqual({
+    fireAt: firedAt,
+    state: "fired",
+  });
+});
+
+test("an idle wakeup that moved after the due query does not fire (#942)", async () => {
+  const { alice, n } = await fixture();
+  const wakes = h.app.services.wakes;
+  const idleId = crypto.randomUUID();
+  await wakes.schedule(
+    { userId: alice.id },
+    { threadId: n, wakeupId: idleId, idleFor: 600, text: "Idle." },
+  );
+  h.advance(600 * SECOND);
+  // The due query of a tick read the row; then a wake moves it.
+  const [due] = await h.db.query(
+    "SELECT * FROM wakeups WHERE id = $1 AND fire_at <= $2",
+    [idleId, new Date(h.clock.t)],
+  );
+  expect(due).toBeDefined();
+  await h.db.transaction((tx) =>
+    wakes.wakeIn(tx, n, [{ text: "other", hop: 0 }], { kind: "husk" }),
+  );
+  // The fire of the stale row does nothing.
+  await (wakes as unknown as { fire(row: unknown): Promise<void> }).fire(due);
+  expect(await wakeupRow(idleId)).toEqual({
+    fireAt: after(600 * SECOND),
+    state: "pending",
+  });
+  expect(
+    (await wakeTurns(n)).some((t) => t.text.includes(timerWakeHeader(idleId))),
+  ).toBe(false);
+});
+
+test("an idle wakeup keeps its idleFor and fireAt after a server restart, moves, and fires (#942)", async () => {
+  const { alice, n } = await fixture();
+  const idleId = crypto.randomUUID();
+  const scheduled = await h.app.services.wakes.schedule(
+    { userId: alice.id },
+    { threadId: n, wakeupId: idleId, idleFor: 600, text: "After restart." },
+  );
+  h.advance(100 * SECOND);
+  h = await h.restart();
+  expect(await h.app.services.wakes.list({ userId: alice.id }, n)).toEqual([
+    scheduled,
+  ]);
+  // A wake after the restart moves it, from the stored idleFor.
+  await h.db.transaction((tx) =>
+    h.app.services.wakes.wakeIn(tx, n, [{ text: "other", hop: 0 }], {
+      kind: "husk",
+    }),
+  );
+  const moved = after(600 * SECOND);
+  expect((await h.app.services.wakes.list({ userId: alice.id }, n))[0]).toEqual(
+    { ...scheduled, fireAt: moved },
+  );
+  h.advance(600 * SECOND);
+  h.app.services.wakes.start();
+  await until(async () => (await wakeupRow(idleId))?.state === "fired");
+  expect(
+    (await wakeTurns(n)).filter((t) =>
+      t.text.includes(timerWakeHeader(idleId)),
+    ),
+  ).toHaveLength(1);
+});

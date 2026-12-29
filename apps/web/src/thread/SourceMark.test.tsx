@@ -97,3 +97,49 @@ test("a wake source is not an unknown source (#771)", () => {
   expect(isWakeSource("github")).toBe(false);
   expect(isUnknownSource({ kind: "newer" } as never)).toBe(true);
 });
+
+const mcpSource = {
+  kind: "person" as const,
+  via: "mcp" as const,
+  tokenId: "mcp-token-1",
+  tokenName: "hd-orch",
+};
+
+test("a person's message through an MCP token names the user and the token (#939)", async () => {
+  // A field that a newer server adds is not shown, so a token value in it
+  // never gets to the page.
+  const source = { ...mcpSource, value: "test-token-not-real" };
+  const page = await render(
+    <>
+      <SourceMark source={source} subscriber="Alice" />
+      <SourceMark source={mcpSource} subscriber="you" />
+    </>,
+  );
+  await settle();
+  const marks = [...page.querySelectorAll(".source-mark")];
+  expect(marks.map((m) => m.textContent)).toEqual([
+    "sent through Alice's MCP token hd-orch",
+    "sent through your MCP token hd-orch",
+  ]);
+  expect(page.textContent).not.toContain("test-token-not-real");
+  expect(page.textContent).not.toContain("mcp-token-1");
+  expect(page.querySelector(".source-badge")).toBeNull();
+  expect(isUnknownSource(mcpSource)).toBe(false);
+  expect(net.sent("GET /api/peers")).toHaveLength(0);
+});
+
+test("a person's message from the web UI has no mark, as before (#939)", async () => {
+  const web = { kind: "person", via: "web" } as const;
+  const page = await render(<SourceMark source={web} subscriber="Alice" />);
+  await settle();
+  expect(page.querySelector(".source-mark")).toBeNull();
+  expect(isUnknownSource(web)).toBe(false);
+});
+
+test("an old person's message with no via has no mark and no path text (#939)", async () => {
+  const page = await render(<SourceMark source="person" subscriber="Alice" />);
+  await settle();
+  expect(page.querySelector(".source-mark")).toBeNull();
+  expect(page.textContent).not.toContain("sent through");
+  expect(isUnknownSource("person")).toBe(false);
+});

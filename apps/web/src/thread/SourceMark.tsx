@@ -47,6 +47,35 @@ export function isWakeSource(
 }
 
 /**
+ * True for a person's message with a path (#939): `via` is `web`, `mcp`, or a
+ * path that this page does not know. Such a message is a person's message, as
+ * the string `"person"` is.
+ */
+export function isPersonSource(
+  source: TurnSource | undefined,
+): source is { kind: "person"; via: string } {
+  return (
+    typeof source === "object" && source !== null && source.kind === "person"
+  );
+}
+
+/**
+ * The MCP token of a person's message that came through one (#939), or null.
+ * The source has the token's ID and name, never its value.
+ */
+export function mcpTokenName(source: TurnSource | undefined): string | null {
+  if (!isPersonSource(source) || source.via !== "mcp") return null;
+  const name = (source as { tokenName?: unknown }).tokenName;
+  return typeof name === "string" ? name : null;
+}
+
+/** The text for a message that came through an MCP token (#939). */
+export function mcpPathText(user: string, tokenName: string): string {
+  const owner = user === "you" ? "your" : `${user}'s`;
+  return `sent through ${owner} MCP token ${tokenName}`;
+}
+
+/**
  * True for a source that this page does not know, such as one from a newer
  * server (#38). Its message shows a fallback mark.
  */
@@ -55,6 +84,7 @@ export function isUnknownSource(source: TurnSource | undefined): boolean {
     source !== undefined &&
     source !== "person" &&
     source !== "github" &&
+    !isPersonSource(source) &&
     !isAgentSource(source) &&
     !isPeerSource(source) &&
     !isWakeSource(source)
@@ -69,8 +99,9 @@ export function isUnknownSource(source: TurnSource | undefined): boolean {
  * the peer only to its owner, and has its own style, so that it never looks
  * like a person's message (#709). A wake turn says which wake queued it, and
  * for a turn end, links to the watched thread only if the reader is a member
- * of it (#771). A person's message has no mark. Every message view uses this
- * one component.
+ * of it (#771). A person's message that came through an MCP token names the
+ * token (#939). Any other person's message has no mark, also one from the web
+ * UI or from before #939. Every message view uses this one component.
  */
 export function SourceMark({
   source,
@@ -123,6 +154,14 @@ export function SourceMark({
             <ThreadLink thread={watched} />
           </>
         )}
+      </span>
+    );
+  }
+  const tokenName = mcpTokenName(source);
+  if (tokenName !== null) {
+    return (
+      <span className="source-mark small">
+        <span className="muted">{mcpPathText(subscriber, tokenName)}</span>
       </span>
     );
   }

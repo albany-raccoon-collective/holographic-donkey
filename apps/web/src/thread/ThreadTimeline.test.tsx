@@ -343,6 +343,46 @@ describe("ThreadTimeline", () => {
       expect(person).toContain('aria-label="Message from Bob"');
     });
 
+    test("names the MCP token of a person turn, and shows a web turn and an old turn as before (#939)", () => {
+      const markup = renderToStaticMarkup(
+        <ThreadTimeline
+          timeline={buildTimeline([
+            started("turn-1"),
+            started("turn-2"),
+            started("turn-3"),
+          ])}
+          userName={userName}
+          messageText={(turnId) => messages[turnId]}
+          source={(turnId) =>
+            turnId === "turn-1"
+              ? {
+                  kind: "person",
+                  via: "mcp",
+                  tokenId: "mcp-token-1",
+                  tokenName: "hd-orch",
+                }
+              : turnId === "turn-2"
+                ? { kind: "person", via: "web" }
+                : "person"
+          }
+        />,
+      );
+      const [mcp = "", web = "", old = ""] = markup
+        .split('<div class="turn-group"')
+        .slice(1)
+        .map((turn) => parts(turn).user);
+      expect(mcp).toContain(
+        'aria-label="Message from Bob, sent through an MCP token"',
+      );
+      expect(mcp).toContain("sent through Bob&#x27;s MCP token hd-orch");
+      expect(mcp).not.toContain("mcp-token-1");
+      for (const turn of [web, old]) {
+        expect(turn).toContain('aria-label="Message from Bob"');
+        expect(turn).not.toContain("sent through");
+        expect(turn).not.toContain("source-mark");
+      }
+    });
+
     test("shows the reply as its own message, with the model, the payer, and the usage (#477)", () => {
       const markup = renderToStaticMarkup(
         <ThreadTimeline

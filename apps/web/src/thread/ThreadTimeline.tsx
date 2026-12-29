@@ -9,6 +9,7 @@ import {
   isPeerSource,
   isWakeSource,
   type MemberThread,
+  mcpTokenName,
   SourceMark,
 } from "./SourceMark.tsx";
 import type {
@@ -201,7 +202,9 @@ function TurnView({
                 ? `Message from a peer outside HD, sent as ${sender}`
                 : isWakeSource(source)
                   ? `Wake message, sent as ${sender}`
-                  : `Message from ${sender}`
+                  : mcpTokenName(source) !== null
+                    ? `Message from ${sender}, sent through an MCP token`
+                    : `Message from ${sender}`
         }
       >
         <header className="turn-header">

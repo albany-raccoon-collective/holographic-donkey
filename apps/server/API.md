@@ -333,6 +333,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `store_list` | `read` | `{ scope, threadId?, projectId?, prefix?, after? }` | `StoreListResult`: one page of keys, with `nextAfter` and the project's usage. See "Object store" below. |
 | `store_delete` | `send` | `{ scope, threadId?, projectId?, key, ifVersion? }` | `StoreDeleteResult`: the latest version that it deleted. See "Object store" below. |
 | `submit_review` | `send` | `{ pr, sha, verdict: "success" \| "failure", commentUrl }` | `{ status: { context: "review/agent", state, pr, sha, targetUrl } }`: the server sets the `review/agent` commit status of pull request `pr` of the project's repo on `sha`, for a thread that pushed no commit of it. Only a husk call. See "Reviews" below (#776). |
+| `rerun_failed_jobs` | `send` | `{ runId }` | `RerunFailedJobsResult` (`{ runId, repo, attempt, rerunsLeft }`): the server runs the failed jobs of run `runId` of the project's repo again, with the GitHub App token. Only a husk call. See "CI reruns" below (#940). |
 | `list_peers` | `read` | none | `{ peers: PeerItem[] }`: the peers that the caller may send to now, by name. See "Peer messages" below. |
 | `send_to_peer` | `send` | `{ peerId, text, messageId, inReplyTo?, threadId? }` | `{ message: PeerMessageView }`: a `to-peer` message, queued for the peer. See "Peer messages" below. |
 
@@ -386,6 +387,7 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - `schedule_wakeup` writes `mcp.wakeup-scheduled`, also for a retry, and `cancel_wakeup` writes `mcp.wakeup-cancelled`, with `{ tokenId, threadId }` (#771).
 - `store_put` writes `mcp.store-put` and `store_delete` writes `mcp.store-deleted`, with `{ tokenId, scope, projectId, threadId, key, version }` (#773). It never holds the value. A refused call gets no row.
 - `submit_review` writes `mcp.review-submitted` for a status that it set, and `mcp.review-refused` with `reason` for each refused or failed call, with `{ huskId, sourceThreadId, sourceTurnId, pr, sha, verdict, repo }` (#776). It never holds the status token.
+- `rerun_failed_jobs` writes `mcp.failed-jobs-rerun` for each rerun, with `{ huskId, sourceThreadId, sourceTurnId, repo, runId, attempt, rerunsLeft }` (#940). A refused call gets no row. It never holds a token.
 - The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 - A husk call (see "Husk calls" below) writes the same rows, with `{ huskId, sourceThreadId, sourceTurnId }` in place of `tokenId`: the calling husk, its thread, and its running turn.
 
@@ -550,6 +552,21 @@ If GitHub refuses the mint of the status token with 403 or 422, as for an app wi
 A reviewer subthread in the author's husk counts as independent (#785): it has no grant of its own unless it pushes.
 A reviewer that holds a write token of its own at the time of a push to the branch, also for work on another branch, gets `own-work`. This fails closed: use another reviewer.
 The token sweep deletes a grant 90 days after its token expires.
+
+**CI reruns** (#940).
+`rerun_failed_jobs` runs the failed jobs of one GitHub Actions run again, so that a flake on a required check does not wait for a person.
+The input has only `runId` (`RerunFailedJobsToolInputSchema`, strict): a call that also gives a repo, an owner, or a job gets `invalid-request`.
+The thread is the thread of the calling turn, and the repo is the repo of that thread's project, never an argument. A call with an MCP token has no thread, and gets `invalid-request`.
+The caller must be able to write the thread: else `not-found`, `forbidden`, or `thread-deleted`, as for the other send tools. A project with no GitHub App installation gets `github-not-connected`.
+The server reads the run with `GET /repos/{repo}/actions/runs/{runId}` and an installation token that has only Actions read for the one repo.
+A run that GitHub does not find in the project's repo gets `run-not-in-project-repo`. A run whose `repository` is another repo, or whose `head_repository` is not the project's repo (a run for a commit from a fork), gets `run-not-in-project-repo` too: the decider runs outside work again.
+A run that is not `completed`, or whose conclusion is not `failure` or `timed_out`, gets `run-not-failed`.
+The server counts the rerun in the table `ci_reruns` (one row for each run ID) before it calls GitHub, so that the limit holds for calls at the same time and across a restart of the server. A run that had 2 reruns with this tool gets `rerun-limit`.
+Then the server calls `POST /repos/{repo}/actions/runs/{runId}/rerun-failed-jobs` with an installation token that has only Actions write for the one repo, and revokes the token. The server makes no other Actions call: it does not run all jobs, cancel, approve, or start a run.
+If GitHub refuses the rerun, the server gives the count back. GitHub's 403, and a refused mint of an Actions token (403 or 422), get `github-permission`: the App needs Actions read and write. A 404 gets `run-not-in-project-repo`, and any other failure `github-unavailable`.
+For each rerun, the server posts a notice of kind `rerun-failed-jobs` on the calling thread with `rerunFailedJobsNotice()`, and writes an audit row with the user, the husk, the thread, the turn, the run, and the attempt.
+`attempt` is GitHub's `run_attempt` of the run plus 1. A rerun from the GitHub page does not count against the limit.
+A token never goes into a husk answer, an error, an audit row, or a log.
 
 **Husk call limits** (#371, #367 D3 Q2).
 Each limit is a server setting ([README](README.md#settings)).

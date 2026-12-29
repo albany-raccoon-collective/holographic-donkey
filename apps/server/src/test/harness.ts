@@ -20,6 +20,8 @@ import { randomToken, SecretBox, sha256 } from "../crypto.ts";
 import { createTestDb, type Db, prepareTestDb } from "../db.ts";
 import type { SocketHooks } from "../events.ts";
 import {
+  ACTIONS_READ_PERMISSIONS,
+  ACTIONS_WRITE_PERMISSIONS,
   type BranchProtection,
   type CommitStatus,
   type GithubApp,
@@ -142,6 +144,81 @@ export class FakeGithub implements GithubApp {
     });
     await this.revokeToken(token, "bot");
     return { revoked: true };
+  }
+
+  /**
+   * The workflow runs of `workflowRun` (#940), by repo and run ID, such as
+   * `o/r 42`. Any other run is a 404, as GitHub answers for a run of
+   * another repo.
+   */
+  readonly runs = new Map<string, GithubRead>();
+  /**
+   * Every Actions call (#940): the method, the GitHub path, the token, and
+   * its permissions. The token is revoked in `revoked`.
+   */
+  readonly actionsCalls: {
+    method: "GET" | "POST";
+    path: string;
+    token: string;
+    permissions: Record<string, string>;
+  }[] = [];
+  /** GitHub's answer to each rerun. Default 201. */
+  rerunStatus = 201;
+  /** When set, the mint of an Actions token fails with this status, as for an app with no Actions permission. */
+  refuseActions?: number;
+  /** When set, each rerun waits for it, after its token mint. */
+  holdRerun?: Promise<void>;
+  /** When set, each rerun throws it after its token mint, as when GitHub gives no answer to the POST. */
+  throwRerun?: Error;
+
+  private actionsToken(
+    method: "GET" | "POST",
+    repo: string,
+    path: string,
+    permissions: Record<string, string>,
+  ): string {
+    if (this.refuseActions) {
+      throw new GithubError(
+        `GitHub POST /access_tokens returned ${this.refuseActions}`,
+        this.refuseActions,
+        "mint",
+      );
+    }
+    const token = `ghs_${crypto.randomUUID().replaceAll("-", "")}`;
+    this.actionsCalls.push({
+      method,
+      path: `/repos/${repo}${path}`,
+      token,
+      permissions,
+    });
+    return token;
+  }
+
+  async workflowRun(_installationId: number, repo: string, runId: number) {
+    const token = this.actionsToken("GET", repo, `/actions/runs/${runId}`, {
+      ...ACTIONS_READ_PERMISSIONS,
+    });
+    await this.revokeToken(token, "bot");
+    return (
+      this.runs.get(`${repo} ${runId}`) ?? {
+        status: 404,
+        headers: new Headers(),
+        body: { message: "Not Found" },
+      }
+    );
+  }
+
+  async rerunFailedJobs(_installationId: number, repo: string, runId: number) {
+    const token = this.actionsToken(
+      "POST",
+      repo,
+      `/actions/runs/${runId}/rerun-failed-jobs`,
+      { ...ACTIONS_WRITE_PERMISSIONS },
+    );
+    await this.holdRerun;
+    await this.revokeToken(token, "bot");
+    if (this.throwRerun) throw this.throwRerun;
+    return { status: this.rerunStatus, revoked: true };
   }
 
   authorizeUrl(state: string): string {

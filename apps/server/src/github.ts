@@ -100,6 +100,33 @@ export interface GithubApp {
     status: CommitStatus,
   ): Promise<{ revoked: boolean }>;
   /**
+   * Reads one GitHub Actions run (#940), `GET /repos/{repo}/actions/runs/{runId}`,
+   * with an installation token that has only `actions: read` for the one
+   * repo. The token is minted for this call and revoked. It never throws for
+   * an HTTP status of the read. A refused mint throws a `GithubError` with
+   * step `mint`.
+   */
+  workflowRun(
+    installationId: number,
+    repo: string,
+    runId: number,
+  ): Promise<GithubRead>;
+  /**
+   * Runs the failed jobs of one GitHub Actions run again (#940), with
+   * `POST /repos/{repo}/actions/runs/{runId}/rerun-failed-jobs` and an
+   * installation token that has only `actions: write` for the one repo. This
+   * is the only Actions write of the app: it never runs all jobs, cancels,
+   * approves, or starts a run. The token is minted for this call, used once,
+   * and revoked, also when GitHub refuses the rerun. It never leaves this
+   * method. `status` is GitHub's answer (201 for a rerun). A refused mint
+   * throws a `GithubError` with step `mint`.
+   */
+  rerunFailedJobs(
+    installationId: number,
+    repo: string,
+    runId: number,
+  ): Promise<{ status: number; revoked: boolean }>;
+  /**
    * What GitHub says about a branch's protection (#43, #295). It throws only
    * if the active ruleset rules cannot be read.
    */
@@ -138,6 +165,19 @@ const EVENT_READ_PERMISSIONS = {
 
 /** The only permission of the `setCommitStatus` token (#776). */
 export const STATUS_PERMISSIONS = { statuses: "write" } as const;
+
+/** The only permission of the `workflowRun` token (#940). */
+export const ACTIONS_READ_PERMISSIONS = { actions: "read" } as const;
+
+/** The only permission of the `rerunFailedJobs` token (#940). */
+export const ACTIONS_WRITE_PERMISSIONS = { actions: "write" } as const;
+
+/** A GitHub Actions run ID that is safe in a URL path. */
+function checkRunId(runId: number): void {
+  if (!Number.isSafeInteger(runId) || runId < 1) {
+    throw new GithubError("A run ID is a positive whole number.");
+  }
+}
 
 /** The rule types that block force-push and deletion of a branch. */
 export const GUARD_RULES = ["non_fast_forward", "deletion"] as const;
@@ -440,6 +480,83 @@ export class RealGithubApp implements GithubApp {
       });
     }
     return { revoked };
+  }
+
+  /**
+   * Mints a token with only `permissions` for the one repo, gives it to
+   * `use`, and revokes it after `use`, also when `use` throws. A refused
+   * mint throws a `GithubError` with step `mint`.
+   */
+  private async withOneToken<T>(
+    installationId: number,
+    repo: string,
+    permissions: Record<string, string>,
+    use: (token: string) => Promise<T>,
+  ): Promise<{ value: T; revoked: boolean }> {
+    const { token } = await this.mint(installationId, repo, {
+      ...permissions,
+    }).catch((error) => {
+      throw error instanceof GithubError
+        ? new GithubError(error.message, error.status, "mint")
+        : error;
+    });
+    const revoke = () =>
+      this.revokeToken(token, "bot").then(
+        () => true,
+        () => false,
+      );
+    let value: T;
+    try {
+      value = await use(token);
+    } catch (error) {
+      await revoke();
+      throw error;
+    }
+    return { value, revoked: await revoke() };
+  }
+
+  async workflowRun(
+    installationId: number,
+    repo: string,
+    runId: number,
+  ): Promise<GithubRead> {
+    checkRunId(runId);
+    const { value } = await this.withOneToken(
+      installationId,
+      repo,
+      ACTIONS_READ_PERMISSIONS,
+      async (token) => {
+        const response = await fetch(
+          `${this.api}/repos/${repo}/actions/runs/${runId}`,
+          { headers: this.headers(`Bearer ${token}`) },
+        );
+        const body = await response.json().catch(() => null);
+        return { status: response.status, headers: response.headers, body };
+      },
+    );
+    return value;
+  }
+
+  async rerunFailedJobs(
+    installationId: number,
+    repo: string,
+    runId: number,
+  ): Promise<{ status: number; revoked: boolean }> {
+    checkRunId(runId);
+    const { value, revoked } = await this.withOneToken(
+      installationId,
+      repo,
+      ACTIONS_WRITE_PERMISSIONS,
+      async (token) => {
+        const response = await fetch(
+          `${this.api}/repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`,
+          { method: "POST", headers: this.headers(`Bearer ${token}`) },
+        );
+        await response.body?.cancel();
+        return response.status;
+      },
+    );
+    return { status: value, revoked };
   }
 
   async branchProtection(

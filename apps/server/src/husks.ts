@@ -293,8 +293,11 @@ export class Husks {
   private timer?: ReturnType<typeof setInterval>;
   /** True while a sweep of the sweeper runs. */
   private sweeping = false;
-  /** The husks whose Delete husk runs (#780). In memory: a restart ends it. */
-  private readonly deleting = new Set<string>();
+  /**
+   * The husks whose Delete husk runs (#780), each with the token of its run.
+   * In memory: a restart ends it.
+   */
+  private readonly deleting = new Map<string, symbol>();
 
   constructor(private readonly deps: HusksDeps) {}
 
@@ -713,14 +716,15 @@ export class Husks {
     if (!this.deps.hub.isConnected(hostId)) {
       return { error: "The husk's host is not connected. Try again later." };
     }
-    this.deleting.add(huskId);
+    const run = Symbol(huskId);
+    this.deleting.set(huskId, run);
     void this.deps
-      .lock(threadId, () => this.deleteJobs(threadId, huskId, hostId))
+      .lock(threadId, () => this.deleteJobs(threadId, huskId, hostId, run))
       .catch((error) =>
         this.deps.log.error("husk delete failed", { huskId, error }),
       )
       .finally(() => {
-        this.deleting.delete(huskId);
+        this.endDelete(huskId, run);
         this.deps.onThreadChanged(threadId);
       });
     this.deps.onThreadChanged(threadId);
@@ -735,6 +739,7 @@ export class Husks {
     threadId: string,
     huskId: string,
     hostId: string,
+    run: symbol,
   ): Promise<void> {
     // Read the husk again: an action that went before this one, such as a
     // sweep, may have changed it.
@@ -768,6 +773,11 @@ export class Husks {
       }
     }
     if (error === undefined) return;
+    // End the delete before the notice is written (#932). A view reads the
+    // notices, then the deleting state, so a view that has the notice then
+    // shows the husk's own state, not "deleting". A publish that started
+    // before this point can otherwise send the notice with "deleting".
+    this.endDelete(huskId, run);
     await this.deps.db.query(
       "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
       [
@@ -777,6 +787,14 @@ export class Husks {
         this.deps.now(),
       ],
     );
+  }
+
+  /**
+   * Ends the Delete husk `run` of the husk. A new Delete husk that started
+   * after an earlier end of `run` keeps its own entry.
+   */
+  private endDelete(huskId: string, run: symbol): void {
+    if (this.deleting.get(huskId) === run) this.deleting.delete(huskId);
   }
 
   close(): void {

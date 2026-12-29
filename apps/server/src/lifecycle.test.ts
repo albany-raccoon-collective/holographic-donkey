@@ -2715,8 +2715,9 @@ test("Delete husk whose stop fails leaves the husk running, adds a husk-delete-f
   // page leaves "Deleting husk…" with no reload.
   // Each publish reads the notices, then the deleting state, so the frame of
   // the start can show "running" with no notice yet. Wait for the frame
-  // with the notice, not only for "running" (#811). The held-stop test
-  // checks "deleting".
+  // with the notice, not only for "running" (#811). The delete ends before
+  // the notice is written, so a frame with the notice has "running" (#932).
+  // The held-stop test checks "deleting".
   await until(() =>
     (stream.frames.at(-1)?.notices ?? []).some(
       (notice) => notice.kind === "husk-delete-failed",
@@ -2747,6 +2748,120 @@ test("Delete husk whose stop fails leaves the husk running, adds a husk-delete-f
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "stop", "stop", "delete"]);
   expect(fake.agent.husks.get(huskId)).toBe("deleted");
   expect(await noticesOf(threadId)).toHaveLength(1);
+});
+
+test("Delete husk whose stop fails sends no frame with the husk-delete-failed notice and the state deleting (#932)", async () => {
+  const { alice, newThread } = await setup();
+  let failNext: ((job: Job) => JobError | undefined) | undefined;
+  const fake = await host({ fail: (job) => failNext?.(job) });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  failNext = failOnce("internal", (job) => job.kind === "stop");
+  const stream = watchThread(
+    threadId,
+    alice.id,
+    alice.client.session as string,
+  );
+  // A view reads the notices, then the deleting state. Make the slow case
+  // of #932 every time: a notices read waits for the notice insert, and the
+  // insert returns only after a notices read saw the notice. Before the
+  // fix, that read showed the notice with "deleting". A publish of the
+  // start can also get to its notices read only after the insert.
+  const query = h.db.query.bind(h.db);
+  let inserted = () => {};
+  const insert = new Promise<void>((resolve) => {
+    inserted = resolve;
+  });
+  let read = () => {};
+  const noticeRead = new Promise<void>((resolve) => {
+    read = resolve;
+  });
+  let done = false;
+  h.db.query = (async (text: string, params?: unknown[]) => {
+    if (
+      text.startsWith("SELECT message, kind, created_at FROM thread_notices")
+    ) {
+      await insert;
+      const rows = await query(text, params);
+      read();
+      return rows;
+    }
+    const rows = await query(text, params);
+    if (!done && text.startsWith("INSERT INTO thread_notices")) {
+      done = true;
+      inserted();
+      await noticeRead;
+      // The view of that read takes the deleting state now.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return rows;
+  }) as typeof h.db.query;
+  try {
+    expect((await deleteHusk(alice, threadId)).status).toBe(202);
+    await h.app.services.turns.idle();
+  } finally {
+    h.db.query = query;
+  }
+  await until(() =>
+    stream.frames.some((frame) =>
+      frame.notices.some((notice) => notice.kind === "husk-delete-failed"),
+    ),
+  );
+  stream.unsubscribe();
+  const withNotice = stream.frames.filter((frame) =>
+    frame.notices.some((notice) => notice.kind === "husk-delete-failed"),
+  );
+  expect(withNotice.map((frame) => frame.husk?.state)).toEqual(
+    withNotice.map(() => "running"),
+  );
+  expect((await huskOf(threadId)).state).toBe("running");
+});
+
+test("Delete husk that a retry starts before the failed delete ends stays deleting until the retry ends (#932)", async () => {
+  const { alice, newThread } = await setup();
+  let failNext: ((job: Job) => JobError | undefined) | undefined;
+  let holding = false;
+  const held: Job[] = [];
+  const fake = await host({
+    fail: (job) => failNext?.(job),
+    hold: (job) => {
+      if (!holding || job.kind !== "stop") return false;
+      held.push(job);
+      return true;
+    },
+  });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: huskId } = await huskOf(threadId);
+  failNext = failOnce("internal", (job) => job.kind === "stop");
+  // The failed delete ends before its notice is written. A retry in that
+  // gap starts a new delete, which the end of the first must not end.
+  const query = h.db.query.bind(h.db);
+  let retry: Promise<{ status: number }> | undefined;
+  h.db.query = (async (text: string, params?: unknown[]) => {
+    if (!retry && text.startsWith("INSERT INTO thread_notices")) {
+      holding = true;
+      retry = deleteHusk(alice, threadId);
+      await retry;
+    }
+    return query(text, params);
+  }) as typeof h.db.query;
+  try {
+    expect((await deleteHusk(alice, threadId)).status).toBe(202);
+    await until(() => retry !== undefined);
+    expect((await retry)?.status).toBe(202);
+  } finally {
+    h.db.query = query;
+  }
+  await until(() => held.length === 1);
+  // The first delete ended (its notice is there), and the retry still runs.
+  await until(async () => (await noticesOf(threadId)).length === 1);
+  expect((await threadOf(alice, threadId)).husk.state).toBe("deleting");
+  holding = false;
+  fake.agent.completeJobs();
+  await h.app.services.turns.idle();
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "stop", "stop", "delete"]);
+  expect((await threadOf(alice, threadId)).husk.state).toBe("deleted");
 });
 
 test("Delete husk of a stopped husk whose delete fails leaves it stopped and adds the notice (#780)", async () => {

@@ -50,6 +50,7 @@ import {
   type PendingWakeup,
   PendingWakeupListSchema,
   PendingWakeupResultSchema,
+  PendingWakeupSchema,
   ScheduleWakeupToolInputSchema,
   SubscribeThreadsToolInputSchema,
   type ThreadSubscription,
@@ -351,6 +352,39 @@ describe("schedule_wakeup, cancel_wakeup, and list_wakeups (W2)", () => {
     ).toBe(false);
   });
 
+  test("schedule_wakeup takes idleFor alone, from 60 seconds to 30 days (#942)", () => {
+    for (const idleFor of [WAKEUP_MIN_SECONDS, 1800, WAKEUP_MAX_SECONDS]) {
+      expect(ScheduleWakeupToolInputSchema.parse({ ...base, idleFor })).toEqual(
+        { ...base, idleFor },
+      );
+    }
+    for (const idleFor of [
+      WAKEUP_MIN_SECONDS - 1,
+      WAKEUP_MAX_SECONDS + 1,
+      90.5,
+      "30m",
+      "1800",
+    ]) {
+      expect(ok(ScheduleWakeupToolInputSchema, { ...base, idleFor })).toBe(
+        false,
+      );
+    }
+  });
+
+  test("schedule_wakeup refuses idleFor with inSeconds, with at, or with both (#942)", () => {
+    for (const input of [
+      { ...base, idleFor: 1800, inSeconds: 60 },
+      { ...base, idleFor: 1800, at },
+      { ...base, idleFor: 1800, inSeconds: 60, at },
+    ]) {
+      const result = ScheduleWakeupToolInputSchema.safeParse(input);
+      expect(result.success).toBe(false);
+      expect(result.error?.issues.map((issue) => issue.message)).toEqual([
+        "Give exactly one of inSeconds, at, and idleFor.",
+      ]);
+    }
+  });
+
   test("schedule_wakeup refuses a time out of range, a bad ID, and a bad text", () => {
     for (const input of [
       { ...base, inSeconds: WAKEUP_MIN_SECONDS - 1 },
@@ -381,6 +415,7 @@ describe("schedule_wakeup, cancel_wakeup, and list_wakeups (W2)", () => {
     };
     expect(Object.keys(json.properties).sort()).toEqual([
       "at",
+      "idleFor",
       "inSeconds",
       "text",
       "threadId",
@@ -418,6 +453,27 @@ describe("schedule_wakeup, cancel_wakeup, and list_wakeups (W2)", () => {
     expect(ok(PendingWakeupResultSchema, { wakeup: noFireAt })).toBe(false);
     expect(ok(PendingWakeupListSchema, { wakeups: [], extra: 1 })).toBe(false);
     expect(ok(PendingWakeupResultSchema, { wakeup, extra: 1 })).toBe(false);
+  });
+
+  test("an idle wakeup shows its idleFor, and a fixed wakeup has none (#942)", () => {
+    const idle: PendingWakeup = { ...wakeup, idleFor: 1800 };
+    expect(PendingWakeupResultSchema.parse({ wakeup: idle })).toEqual({
+      wakeup: idle,
+    });
+    expect(PendingWakeupListSchema.parse({ wakeups: [wakeup, idle] })).toEqual({
+      wakeups: [wakeup, idle],
+    });
+    expect(PendingWakeupSchema.parse(wakeup)).not.toHaveProperty("idleFor");
+    for (const idleFor of [
+      WAKEUP_MIN_SECONDS - 1,
+      WAKEUP_MAX_SECONDS + 1,
+      90.5,
+      "30m",
+      "1800",
+      null,
+    ]) {
+      expect(ok(PendingWakeupSchema, { ...wakeup, idleFor })).toBe(false);
+    }
   });
 });
 
@@ -516,6 +572,12 @@ describe("the thread view's wakeups and subscriptions (#771)", () => {
         threadSubscriptions: [{ ...subscription, x: 1 }],
       }),
     ).toBe(false);
+  });
+
+  test("a Thread with pendingWakeups shows an idle wakeup (#942)", () => {
+    const idle: PendingWakeup = { ...wakeup, idleFor: 1800 };
+    const parsed = ThreadSchema.parse({ ...thread, pendingWakeups: [idle] });
+    expect(parsed.pendingWakeups).toEqual([idle]);
   });
 });
 

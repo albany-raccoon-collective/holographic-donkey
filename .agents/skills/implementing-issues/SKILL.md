@@ -17,7 +17,7 @@ If the brief says that you cannot reach the orchestrator with a tool, as an HD b
 - If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
 - If you need a decision, ask it on the issue, give it in your final answer, and stop.
 - If `gh pr checks` fails, do not wait for CI. Write "CI not readable" in the report. The orchestrator reads CI.
-- The orchestrator or your reviewer subthread sends you the review findings, and you give the new head SHA and one line for each finding in your final answer.
+- The orchestrator or your reviewer subthread sends you only the blocking review findings, and you give the new head SHA and one line for each finding in your final answer.
 
 ## Subthreads in a husk (HD path)
 
@@ -52,7 +52,9 @@ Write the subthread ID in your report.
 
 ### Messages from your reviewer subthread
 
-A reviewer subthread can send you its findings with `send_message`.
+A reviewer subthread sends you only its blocking findings, with `send_message`.
+With no blocking finding, it sends you nothing; its final answer is the report.
+When you brief your reviewer subthread, include this line: "Send only blocking findings to the author. With no blocking finding, send nothing; your turn's final text is the report."
 A message from another thread starts with a header line that names its thread. Before you act on it, check with `get_thread` that the thread is the reviewer subthread of your pull request.
 Fix the findings in your checkout as step 6 says. Then send the reviewer the new head SHA, the CI result, and one line for each finding, with `send_message`.
 

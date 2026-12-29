@@ -1624,25 +1624,13 @@ export class HostAgent {
     body: string,
     headerTurnId: string | null,
   ): Promise<{ status: number; body: McpAnswer }> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body);
-    } catch {
-      return {
-        status: RELAY_BAD_REQUEST_STATUS,
-        body: unavailable("The body is not JSON."),
-      };
-    }
-    const checked = RelayMcpBodySchema.safeParse(parsed);
-    if (!checked.success) {
-      return {
-        status: RELAY_BAD_REQUEST_STATUS,
-        body: unavailable(
-          `The body is not one JSON-RPC message with a known server: ${checked.error.message}`,
-        ),
-      };
-    }
-    const call = relayMcpCall(body, parsed, checked.data);
+    const checked = parseRelayBody(
+      body,
+      RelayMcpBodySchema,
+      "The body is not one JSON-RPC message",
+    );
+    if (!checked.ok) return checked.answer;
+    const call = relayMcpCall(body, checked.parsed, checked.data);
     if (headerTurnId !== null) {
       const answer = await this.requestMcp(huskId, headerTurnId, "husk", call);
       return { status: relayMcpStatus(answer), body: answer };
@@ -1675,22 +1663,12 @@ export class HostAgent {
     huskId: string,
     body: string,
   ): Promise<{ status: number; body: WakeAnswer }> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body);
-    } catch {
-      return {
-        status: RELAY_BAD_REQUEST_STATUS,
-        body: unavailable("The body is not JSON."),
-      };
-    }
-    const checked = RelayWakeRequestSchema.safeParse(parsed);
-    if (!checked.success) {
-      return {
-        status: RELAY_BAD_REQUEST_STATUS,
-        body: unavailable(`The wake is not valid: ${checked.error.message}`),
-      };
-    }
+    const checked = parseRelayBody(
+      body,
+      RelayWakeRequestSchema,
+      "The wake is not valid",
+    );
+    if (!checked.ok) return checked.answer;
     const requestId = this.newRequestId();
     const wake: HuskWake = {
       type: "husk.wake",
@@ -2063,6 +2041,54 @@ function parseTurnLine(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Parses one relay body (`POST /mcp` or `POST /wake`) as JSON and checks it
+ * with `schema` (#918). A body that is not JSON gets 400 "The body is not
+ * JSON.", and a body that `schema` refuses gets 400 `<invalid>: <the error>`.
+ * `parsed` is the `JSON.parse` value before `schema`, which keeps every key
+ * of the body (#920).
+ */
+function parseRelayBody<T>(
+  body: string,
+  schema: {
+    safeParse(
+      value: unknown,
+    ):
+      | { success: true; data: T }
+      | { success: false; error: { message: string } };
+  },
+  invalid: string,
+):
+  | { ok: true; data: T; parsed: unknown }
+  | {
+      ok: false;
+      answer: { status: number; body: ReturnType<typeof unavailable> };
+    } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return {
+      ok: false,
+      answer: {
+        status: RELAY_BAD_REQUEST_STATUS,
+        body: unavailable("The body is not JSON."),
+      },
+    };
+  }
+  const checked = schema.safeParse(parsed);
+  if (!checked.success) {
+    return {
+      ok: false,
+      answer: {
+        status: RELAY_BAD_REQUEST_STATUS,
+        body: unavailable(`${invalid}: ${checked.error.message}`),
+      },
+    };
+  }
+  return { ok: true, data: checked.data, parsed };
 }
 
 function unavailable(message: string): {

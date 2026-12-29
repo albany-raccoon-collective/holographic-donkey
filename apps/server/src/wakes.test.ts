@@ -1478,3 +1478,33 @@ test("an idle wakeup keeps its idleFor and fireAt after a server restart, moves,
     ),
   ).toHaveLength(1);
 });
+
+test("a dropped wake and a turn end do not move an idle wakeup (#942)", async () => {
+  const { alice, n, host } = await fixture({
+    agentLimits: { maxHopCount: 3 },
+  });
+  const wakes = h.app.services.wakes;
+  const turnId = await send(alice, n);
+  await running(turnId);
+  const idleId = crypto.randomUUID();
+  await wakes.schedule(
+    { userId: alice.id },
+    { threadId: n, wakeupId: idleId, idleFor: 600, text: "Idle." },
+  );
+  const fireAt = after(600 * SECOND);
+  // A wake over the hop limit is dropped: no move.
+  h.advance(100 * SECOND);
+  expect(
+    await h.db.transaction((tx) =>
+      wakes.wakeIn(tx, n, [{ text: "too far", hop: 4 }], {
+        kind: "husk",
+      }),
+    ),
+  ).toEqual({ dropped: "hop-limit" });
+  expect((await wakeupRow(idleId))?.fireAt).toBe(fireAt);
+  // The end of the turn, with no turn after it: no move.
+  h.advance(100 * SECOND);
+  await finish(host, turnId);
+  expect((await turnsOf(n)).every((t) => t.status === "completed")).toBe(true);
+  expect(await wakeupRow(idleId)).toEqual({ fireAt, state: "pending" });
+});

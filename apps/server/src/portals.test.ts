@@ -1015,7 +1015,9 @@ test("an open that waits for a portal slot gets one when the look at `free` miss
   );
   expect(replies.filter((r) => r.status !== 200)).toEqual([]);
   // Without the timer, the waiting opens stay until PORTAL_WAIT_MS (30 s).
-  expect(Date.now() - started).toBeLessThan(5_000);
+  // The limit is 15 s: a loaded parallel run can take more than 5 s (#926),
+  // and 15 s stays far below 30 s, so the test still fails without the timer.
+  expect(Date.now() - started).toBeLessThan(15_000);
   // No timer runs while no open waits.
   await until(() => portals.releaseTimers.size === 0);
 }, 40_000);

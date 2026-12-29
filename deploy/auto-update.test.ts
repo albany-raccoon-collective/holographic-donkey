@@ -436,8 +436,11 @@ chmod +x "$needrestart_bin"
 systemctl() { call "systemctl $*"; }
 # No storage pool on a file (#864): the check of the host free space adds no
 # call.
+# No CI runner container (#914): the list of each runner project is empty and
+# adds no call.
 incus() {
   [[ $* != "storage list -f csv -c n" ]] || return 0
+  [[ $1 != list ]] || return 0
   call "incus $*"; [[ -z \${FAIL_READY:-} ]]
 }
 `;
@@ -464,6 +467,169 @@ test("a run restarts the held units that use an old library only after the wait 
   expect(read("setup-state")).toContain(
     `file ${dir}/conf.d/50-holographic-donkey.conf\n`,
   );
+});
+
+// heldIncus with CI runner containers (#914). `incus list --project <p>`
+// prints the names in LIST_BEFORE_<p> before `incus admin waitready`, and the
+// names in LIST_AFTER_<p> after it (with - in <p> as _). FAIL_LIST_BEFORE and
+// FAIL_LIST_AFTER make the list fail, and FAIL_DELETE names the containers
+// whose delete fails. A failed call prints text that no log line may hold.
+const runnerIncus = `${heldIncus}
+incus() {
+  [[ $* != "storage list -f csv -c n" ]] || return 0
+  call "incus $*"
+  local phase=BEFORE v
+  [[ ! -e $state_dir/restarted ]] || phase=AFTER
+  case $1 in
+  admin) touch "$state_dir/restarted"; [[ -z \${FAIL_READY:-} ]] ;;
+  list)
+    v=FAIL_LIST_$phase
+    if [[ -n \${!v:-} ]]; then echo "stdout-leak TOKEN=env-leak"; echo "stderr-leak" >&2; return 1; fi
+    v=LIST_\${phase}_\${3//-/_}
+    if [[ -n \${!v:-} ]]; then printf '%s\\n' \${!v}; fi
+    ;;
+  delete)
+    if [[ " \${FAIL_DELETE:-} " == *" \${*: -1} "* ]]; then echo "stdout-leak TOKEN=env-leak"; echo "stderr-leak" >&2; return 1; fi
+    ;;
+  esac
+}
+`;
+const listCall = (p: string) => `incus list --project ${p} --format csv -c n`;
+const deleteCall = (p: string, n: string) =>
+  `incus delete -f --project ${p} ${n}`;
+const deletedLine = (p: string, n: string) =>
+  `Deleted the CI runner container ${n} in the Incus project ${p}: it ran before the restart of incusd.`;
+const runners = {
+  HD_CI_RUNNER_PROJECTS: "ci-runners other-ci",
+  LIST_BEFORE_ci_runners: "ghr1-old ghr2-old ghr3-gone husk-base",
+  LIST_AFTER_ci_runners: "ghr1-old ghr2-old ghr1-new husk-base",
+  LIST_BEFORE_other_ci: "ghr9-old web",
+  LIST_AFTER_other_ci: "ghr9-old web",
+};
+
+test("after a restart of incusd, a run deletes only the runner containers that it recorded before the restart and that still exist", () => {
+  for (const [name, run] of [
+    ["control", () => sh(`${runnerIncus}auto_run`, runners)],
+    ["host", () => hostRun(runners, runnerIncus)],
+  ] as const) {
+    for (const f of ["calls", "auto-update", "restarted"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = run();
+    expect([name, r.code]).toEqual([name, 0]);
+    const update = name === "host" ? `update ${NEW} hd-host` : `update ${NEW}`;
+    expect(read("calls")).toBe(
+      [
+        listCall("ci-runners"),
+        listCall("other-ci"),
+        "systemctl restart incus.service",
+        "incus admin waitready --timeout=60",
+        listCall("ci-runners"),
+        listCall("other-ci"),
+        deleteCall("ci-runners", "ghr1-old"),
+        deleteCall("ci-runners", "ghr2-old"),
+        deleteCall("other-ci", "ghr9-old"),
+        update,
+        `rebuild ${OLD} ${NEW}`,
+        "",
+      ].join("\n"),
+    );
+    for (const [p, n] of [
+      ["ci-runners", "ghr1-old"],
+      ["ci-runners", "ghr2-old"],
+      ["other-ci", "ghr9-old"],
+    ]) {
+      expect(r.out).toContain(deletedLine(p, n));
+    }
+    expect(r.out).not.toContain("ghr1-new");
+    expect(r.out).not.toContain("ghr3-gone");
+  }
+});
+
+test("a failed list or delete of a runner container writes one log line, holds no incus output, and does not fail the update", () => {
+  const cases: [Record<string, string>, string[], string[]][] = [
+    [
+      { FAIL_DELETE: "ghr1-old ghr9-old" },
+      [
+        "Warning: cannot delete the CI runner container ghr1-old in the Incus project ci-runners.",
+        deletedLine("ci-runners", "ghr2-old"),
+        "Warning: cannot delete the CI runner container ghr9-old in the Incus project other-ci.",
+      ],
+      [
+        deleteCall("ci-runners", "ghr1-old"),
+        deleteCall("ci-runners", "ghr2-old"),
+        deleteCall("other-ci", "ghr9-old"),
+      ],
+    ],
+    [
+      { FAIL_LIST_BEFORE: "1" },
+      [
+        "Warning: cannot list the CI runner containers of the Incus project ci-runners.",
+        "Warning: cannot list the CI runner containers of the Incus project other-ci.",
+      ],
+      [],
+    ],
+    [
+      { FAIL_LIST_AFTER: "1" },
+      [
+        "Warning: cannot list the CI runner containers of the Incus project ci-runners.",
+        "Warning: cannot list the CI runner containers of the Incus project other-ci.",
+      ],
+      [],
+    ],
+  ];
+  for (const [env, lines, deletes] of cases) {
+    for (const f of ["calls", "auto-update", "restarted"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh(`${runnerIncus}auto_run 2>&1`, { ...runners, ...env });
+    expect([env, r.code]).toEqual([env, 0]);
+    for (const line of lines) {
+      expect(r.out.split("\n").filter((l) => l === line)).toEqual([line]);
+    }
+    expect(r.out).not.toContain("leak");
+    expect(r.out).not.toContain("Deleted the CI runner container ghr1-old");
+    const calls = read("calls");
+    expect(
+      calls.split("\n").filter((l) => l.startsWith("incus delete")),
+    ).toEqual(deletes);
+    expect(calls).toContain(`update ${NEW}\n`);
+    expect(value("LAST_RESULT")).toBe(
+      `updated from ${OLD.slice(0, 12)} to ${NEW.slice(0, 12)}`,
+    );
+  }
+});
+
+test("a run that does not restart incusd lists and deletes no runner container", () => {
+  const noIncus = runnerIncus.replace(
+    "NEEDRESTART-SVC: incus.service",
+    "NEEDRESTART-SVC: hd-mdns.service",
+  );
+  for (const [body, env] of [
+    // No needrestart.
+    [`${runnerIncus}needrestart_bin=$state_dir/none\n`, {}],
+    // needrestart lists only an hd-* unit.
+    [noIncus, {}],
+    // An empty HD_CI_RUNNER_PROJECTS.
+    [runnerIncus, { HD_CI_RUNNER_PROJECTS: "" }],
+  ] as const) {
+    for (const f of ["calls", "auto-update", "restarted"]) {
+      rmSync(join(dir, f), { force: true });
+    }
+    const r = sh(`${body}auto_run`, { ...runners, ...env });
+    expect(r.code).toBe(0);
+    expect(read("calls")).not.toContain("incus list");
+    expect(read("calls")).not.toContain("incus delete");
+    expect(read("calls")).toContain(`update ${NEW}\n`);
+  }
+  // incusd restarts but does not answer: the update stops, and deletes
+  // nothing.
+  rmSync(join(dir, "calls"), { force: true });
+  rmSync(join(dir, "restarted"), { force: true });
+  expect(
+    sh(`${runnerIncus}auto_run`, { ...runners, FAIL_READY: "1" }).code,
+  ).toBe(1);
+  expect(read("calls")).not.toContain("incus delete");
 });
 
 test("a run that restarts incusd for a new library and gets no answer does not update, and the next check tries again", () => {

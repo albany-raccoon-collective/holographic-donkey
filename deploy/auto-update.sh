@@ -23,7 +23,8 @@
 #     lists no incus unit: running turns ride through the restart (#772, see
 #     rides_through). If the update restarts incusd for a new library, it
 #     also waits for the CI jobs on the runners of this host, in the same
-#     wait (#862, see running_ci_jobs).
+#     wait (#862, see running_ci_jobs). After that restart, it deletes the
+#     runner containers that ran before it (#914, see delete_old_runners).
 #  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
@@ -66,6 +67,8 @@ auto_api_budget=30
 ci_runner_projects=${HD_CI_RUNNER_PROJECTS-ci-runners}
 # The proc file system that running_ci_jobs reads. The tests use a folder.
 proc_root=/proc
+# restart_held_units sets it to 1 when it restarts incus (#914).
+incus_restarted=''
 auto_units=(hd-auto-update.timer hd-auto-update.service)
 # The directory of the units. The tests use another directory.
 auto_unit_dir=/etc/systemd/system
@@ -1041,19 +1044,84 @@ held_restarts() {
 # writes $needrestart_conf, and restarts the held units that use an old
 # library. The install then restarts the host agent, so it connects to the
 # new incusd. Fails, with the result of the run, if incusd does not answer.
+# If the restart is of incusd, it also deletes the CI runner containers that
+# ran before the restart (#914, see runner_containers).
 held_restart() {
+  local -a before=()
   ensure_needrestart || say "Warning: cannot write $needrestart_conf."
+  if held_incus >/dev/null; then mapfile -t before < <(runner_containers); fi
   if ! restart_held_units; then
     auto_result "error: incusd does not answer after its restart for a new library. The update did not start. The next check tries again."
     return 1
   fi
+  if [[ -n $incus_restarted ]]; then delete_old_runners "${before[@]}"; fi
+}
+
+# --- CI runner containers after a restart of incusd (#914) -----------------
+#
+# A restart of incusd cuts the CI jobs in the runner containers. The runner
+# slot loop on the host then makes a new container, but the old one can stay
+# and hold its CPU and memory. So auto-update records the runner containers
+# before it restarts incusd, and deletes the recorded ones that still exist
+# after the restart. A container that a slot loop made after the restart is
+# not recorded, so it stays. The log gets only the names of the project and
+# the container, never the output of incus or of a container.
+
+# A project or container name that is safe to log and to give to incus.
+safe_incus_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; }
+
+# Prints "<project> <name>" for each container whose name starts with ghr in
+# each project of $ci_runner_projects. A failed list writes one log line, to
+# stderr, and prints nothing for that project.
+runner_containers() {
+  local project name out
+  local -a projects
+  read -ra projects <<<"$ci_runner_projects"
+  for project in "${projects[@]}"; do
+    if ! safe_incus_name "$project"; then
+      say "Warning: an Incus project in HD_CI_RUNNER_PROJECTS has a name that is not valid, so the update does not list it." >&2
+      continue
+    fi
+    if ! out=$(incus list --project "$project" --format csv -c n 2>/dev/null); then
+      say "Warning: cannot list the CI runner containers of the Incus project $project." >&2
+      continue
+    fi
+    while IFS= read -r name; do
+      if [[ $name == ghr* ]] && safe_incus_name "$name"; then
+        printf '%s %s\n' "$project" "$name"
+      fi
+    done <<<"$out"
+  done
+}
+
+# Deletes each container "<project> <name>" in the arguments that still
+# exists after the restart of incusd, and logs each one. A failed list or
+# delete writes one log line and does not fail the update.
+delete_old_runners() {
+  local entry project name
+  local -A now=()
+  (($#)) || return 0
+  while IFS= read -r entry; do
+    [[ -n $entry ]] && now[$entry]=1
+  done < <(runner_containers)
+  for entry in "$@"; do
+    [[ -n ${now[$entry]:-} ]] || continue
+    project=${entry%% *}
+    name=${entry#* }
+    if incus delete -f --project "$project" "$name" >/dev/null 2>&1; then
+      say "Deleted the CI runner container $name in the Incus project $project: it ran before the restart of incusd."
+    else
+      say "Warning: cannot delete the CI runner container $name in the Incus project $project."
+    fi
+  done
 }
 
 # Restarts the held units that use an old library, and logs each one. Call
 # it only when the update has waited for idle. Fails only if incusd does not
-# answer after its restart.
+# answer after its restart. Sets incus_restarted to 1 if it restarted incus.
 restart_held_units() {
-  local out unit units incus_restarted=''
+  local out unit units
+  incus_restarted=''
   [[ -x $needrestart_bin ]] || return 0
   if ! out=$("$needrestart_bin" -b 2>/dev/null); then
     say "Warning: needrestart -b failed, so this update restarts no unit for a new library."

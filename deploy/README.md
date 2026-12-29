@@ -849,6 +849,22 @@ The first auto-update to a commit with this change runs the earlier `deploy/` co
 The next update writes it.
 To write it at once, run `sudo ~/holographic-donkey/deploy/hd-setup update`.
 
+### CI runner containers after a restart of incusd
+
+A restart of incusd cuts the CI jobs in the runner containers, and the old containers can stay ([#914](https://github.com/albany-raccoon-collective/holographic-donkey/issues/914)).
+Before auto-update restarts incusd, it records the containers whose names start with `ghr` in each project of `HD_CI_RUNNER_PROJECTS` (`incus list --project <project> --format csv -c n`).
+When incusd answers again, auto-update runs `incus delete -f --project <project> <name>` for each recorded container that still exists.
+It does not touch a container that a slot loop made after the restart.
+It writes one journal line for each deleted container, and one line for each failed list or delete, with only the project and container names.
+A failed list or delete does not fail the update.
+An update that does not restart incusd lists and deletes no runner container.
+`hd-setup update` does not do this cleanup: it is only in auto-update.
+
+The runner slot loop on the host is outside this repo, in `~/incus-setup` on chocolate.
+Before the loop makes a new container for its slot, it must delete each old container of its own slot (`ghr<slot>-*`).
+It must try a failed delete again, for example 5 times with 10 seconds between the tries.
+The cleanup of auto-update covers only the restarts that auto-update does, not other restarts of incusd or a reboot of the host.
+
 ## UFW
 
 If UFW is active when `install` or `add-host` runs, `hd-setup` adds the rules that the two bridges need, and records each one, so `uninstall` removes only those:

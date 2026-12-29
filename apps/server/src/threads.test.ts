@@ -1177,7 +1177,8 @@ describe("models", () => {
             type: "system",
             subtype: "init",
             session_id: "s-386",
-            model: start.text,
+            // The text after the header of the web UI (#939).
+            model: start.text.split("\n").at(-1),
           },
         ],
       },

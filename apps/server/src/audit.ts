@@ -28,6 +28,7 @@ export type AuditAction =
   | "mcp.store-deleted"
   | "mcp.review-submitted"
   | "mcp.review-refused"
+  | "mcp.failed-jobs-rerun"
   | "store.deleted"
   | "mcp.peer-message-sent"
   | "mcp.peer-message-received"

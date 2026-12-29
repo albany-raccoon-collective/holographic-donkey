@@ -85,7 +85,7 @@ type ModelChoice = "opus" | "sonnet" | "haiku"; // ModelChoiceSchema from packag
 type Effort = "low" | "medium" | "high" | "xhigh" | "max"; // EffortSchema from packages/protocol: a Claude Code --effort level
 type Turn = {
   id: string; threadId: string; senderUserId: string; text: string;
-  source: "person" | "github" | { kind: "agent"; threadId: string; turnId: string } | WakeTurnSource; // who wrote text (#579, #370): "person" is the sender; "github" is the server, from GitHub events of the sender's subscription; the object is the agent of another turn, in a husk call as that turn's sender, with the calling thread and turn. The source thread can be one that the reader cannot open. A wake turn has a WakeTurnSource (#771, see "Wakes").
+  source: "person" | PersonTurnSource | "github" | { kind: "agent"; threadId: string; turnId: string } | WakeTurnSource; // who wrote text (#579, #370): "person" is the sender on an unknown path (a turn from before #939); PersonTurnSource is the sender with the path that the server took from the auth of the request (#939): { kind: "person", via: "web" } for a browser session, or { kind: "person", via: "mcp", tokenId, tokenName } for an MCP token, never its value; "github" is the server, from GitHub events of the sender's subscription; the object is the agent of another turn, in a husk call as that turn's sender, with the calling thread and turn. The source thread can be one that the reader cannot open. A wake turn has a WakeTurnSource (#771, see "Wakes").
   hopCount: number; // the message's hop count (#371): 0 from a person or from GitHub events; for an agent message, the sending turn's count plus 1; for a wake turn, the count of the turn that caused it plus 1 (#771)
   model: ModelChoice | null; // the model the turn runs with; null is Claude Code's own default
   effort: Effort | null; // the effort the sender chose; null is Claude Code's own default. A husk with an older runner runs the turn at the default effort and adds an "old-runner-effort" notice, once for each turn.
@@ -310,7 +310,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `update_project` | `send` | `{ projectId, huskSize? }` | `{ project: Project }`, with the code, rules, and errors of `PATCH /api/projects/:id` (#790). The input is `UpdateProjectToolInputSchema` from `packages/protocol`. Only `huskSize` for now; another field gets `invalid-request`. A project that the user does not own gets `not-found`. A size under the limits of `HuskSize` gets `invalid-request`, and a size that no host can hold gets `husk-size-too-large` (#804). Without `huskSize`, nothing changes. |
 | `list_threads` | `read` | `{ archived?: boolean, deleted?: boolean, public?: boolean, offset?: number }` | `{ threads: ThreadItem[], more, nextOffset }`: the threads of `GET /api/threads`, newest first, that are archived or not (default: not archived). The input is `ListThreadsToolInputSchema` from `packages/protocol`. `deleted: true` lists only the deleted threads of `GET /api/threads?deleted=true`, archived or not, and `archived` then has no effect; the default lists no deleted thread (#717). `public: true` lists only the threads of `GET /api/threads?public=true`, that are archived or not as `archived` says (#718). `deleted: true` and `public: true` together get `invalid-request`. If `more` is true, call again with `offset: nextOffset`. A new thread moves the list by one, so a page can repeat a thread. If a thread on an earlier page is archived or deleted between calls, the list moves back by one, so a page can skip a thread. |
 | `get_thread` | `read` | `{ threadId }` | `{ thread: Thread, turns: Turn[] }`: the `Thread` of `GET /api/threads/:id`, and from `GET /api/threads/:id/turns` the queued and running turns and the last ended turn, oldest first. |
-| `read_events` | `read` | `{ threadId, afterSeq?: number, limit?: number, view?: "full" \| "text" }` | `{ events, nextAfterSeq, more }`: the events of `GET /api/threads/:id/events`, oldest first. `afterSeq` defaults to 0 and `limit` to 500, at most 1000. Call again with `afterSeq: nextAfterSeq` while `more` is true. |
+| `read_events` | `read` | `{ threadId, afterSeq?: number, limit?: number, view?: "full" \| "text" }` | `{ events, nextAfterSeq, more }`: the events of `GET /api/threads/:id/events`, oldest first. `afterSeq` defaults to 0 and `limit` to 500, at most 1000. Call again with `afterSeq: nextAfterSeq` while `more` is true. Each `turn.started` item also has the turn's `source`, as in `Turn`, next to the stored event, in both views (#939). |
 | `list_portals` | `read` | `{ threadId }` | `{ portals: Portal[] }`, the same as `GET /api/threads/:id/portals` |
 | `start_thread` | `send` | `{ projectId, title?, text, turnId, model?, effort?, notify? }` | `{ thread: Thread, turn: Turn }`: a new thread in a project that the token's user owns, with the user as creator and member, and its first message as a queued turn. The thread, the membership, and the turn are made in one transaction. The thread has `kind: "thread"`, and its own husk. |
 | `start_subthread` | `send` | `{ parentThreadId?, title?, text, turnId, model?, effort?, notify? }` | `{ thread: Thread, turn: Turn }`: a new subthread of `parentThreadId`, in the husk of its owner, with its first message as a queued turn. A husk call can omit `parentThreadId`: the parent is then the calling thread. A call to `/mcp` must give it (#788). The input is `StartSubthreadToolInputSchema` from `packages/protocol`. See "Subthreads" below. |
@@ -333,6 +333,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `store_list` | `read` | `{ scope, threadId?, projectId?, prefix?, after? }` | `StoreListResult`: one page of keys, with `nextAfter` and the project's usage. See "Object store" below. |
 | `store_delete` | `send` | `{ scope, threadId?, projectId?, key, ifVersion? }` | `StoreDeleteResult`: the latest version that it deleted. See "Object store" below. |
 | `submit_review` | `send` | `{ pr, sha, verdict: "success" \| "failure", commentUrl }` | `{ status: { context: "review/agent", state, pr, sha, targetUrl } }`: the server sets the `review/agent` commit status of pull request `pr` of the project's repo on `sha`, for a thread that pushed no commit of it. Only a husk call. See "Reviews" below (#776). |
+| `rerun_failed_jobs` | `send` | `{ runId }` | `RerunFailedJobsResult` (`{ runId, repo, attempt, rerunsLeft }`): the server runs the failed jobs of run `runId` of the project's repo again, with the GitHub App token. Only a husk call. See "CI reruns" below (#940). |
 | `list_peers` | `read` | none | `{ peers: PeerItem[] }`: the peers that the caller may send to now, by name. See "Peer messages" below. |
 | `send_to_peer` | `send` | `{ peerId, text, messageId, inReplyTo?, threadId? }` | `{ message: PeerMessageView }`: a `to-peer` message, queued for the peer. See "Peer messages" below. |
 
@@ -386,6 +387,7 @@ The tools do not wait for a turn to end. Read the turn with `get_thread` or `rea
 - `schedule_wakeup` writes `mcp.wakeup-scheduled`, also for a retry, and `cancel_wakeup` writes `mcp.wakeup-cancelled`, with `{ tokenId, threadId }` (#771).
 - `store_put` writes `mcp.store-put` and `store_delete` writes `mcp.store-deleted`, with `{ tokenId, scope, projectId, threadId, key, version }` (#773). It never holds the value. A refused call gets no row.
 - `submit_review` writes `mcp.review-submitted` for a status that it set, and `mcp.review-refused` with `reason` for each refused or failed call, with `{ huskId, sourceThreadId, sourceTurnId, pr, sha, verdict, repo }` (#776). It never holds the status token.
+- `rerun_failed_jobs` writes `mcp.failed-jobs-rerun` for each rerun, with `{ huskId, sourceThreadId, sourceTurnId, repo, runId, attempt, rerunsLeft }` (#940). A refused call gets no row. It never holds a token.
 - The server writes each audit row after the change is stored, as the web routes do, not in the same transaction.
 - A husk call (see "Husk calls" below) writes the same rows, with `{ huskId, sourceThreadId, sourceTurnId }` in place of `tokenId`: the calling husk, its thread, and its running turn.
 
@@ -430,7 +432,8 @@ The host agent sends each JSON-RPC message as `husk.mcp` with the husk's ID, and
 - A notification gets `accepted: true`.
 - The answer to `tools/call` has text content only (#367 U6), and the result cap above.
 - A message that a husk call sends has the source `{ kind: "agent", threadId, turnId }`, and a thread that a husk call starts has the calling thread as `parentThreadId` (#367 D5 A).
-- The text that the harness gets for an agent message starts with one header line: `[Message from the agent of thread <id> (title "<title>"). To reply, call the send_message tool with threadId <id>.]`. The title is the source thread's title when the server sends `turn.start`, in JSON quotes, with control characters and line breaks as spaces. The server reads the title again each time it sends `turn.start` for the turn, such as after a reconnect. The stored message text, which `Turn.text` shows, has no header. A message from a person has no header.
+- The text that the harness gets for an agent message starts with one header line: `[Message from the agent of thread <id> (title "<title>"). To reply, call the send_message tool with threadId <id>.]`. The title is the source thread's title when the server sends `turn.start`, in JSON quotes, with control characters and line breaks as spaces. The server reads the title again each time it sends `turn.start` for the turn, such as after a reconnect. The stored message text, which `Turn.text` shows, has no header. A message from a person on an unknown path (from before #939) has no header.
+- The text that the harness gets for a message from a person starts with one header line for its path (#939): `[Message from <username> via the web UI.]` for a browser session, or `[Message from <username> via MCP token "<name>". An agent can send with this token, so the text can be from an agent.]` for an MCP token. The server takes the path from the auth of the request, never from its body. The name is the token's name when the message came, in JSON quotes; a stored name with `hd_mcp_` in it shows as `token <tokenId>`. The header never holds the token value.
 - The header line gives the source thread's title to the agent of the target thread, so members of the target thread who cannot open the source thread can learn the title through that agent (#367 D5 A).
 - The husk listener has no `/mcp`. Husks reach the tools only through the relay.
 
@@ -512,7 +515,7 @@ It makes no husk, and the scheduler reserves no host room for it.
   The subthread's first turn wakes a paused or stopped husk, and restores or spawns a deleted one, as a turn of the owner does (#788).
 - From a husk call, it counts against the limits of `start_thread`: `turn-start-limit`, `open-thread-limit`, `turn-message-limit`, and `hop-limit`.
   Its message is an agent message of the calling turn.
-- From `/mcp`, it has no source turn: its message is a `person` message with hop count 0, as for `start_thread` from `/mcp`.
+- From `/mcp`, it has no source turn: its message is a `person` message via `mcp` with hop count 0, as for `start_thread` from `/mcp`.
   So only `open-thread-limit` applies to it (#788).
 - It is open while its husk is not stopped or deleted.
 - Its turns run in the owner's husk, one at a time with the turns of the owner and of the owner's other subthreads.
@@ -549,6 +552,21 @@ If GitHub refuses the mint of the status token with 403 or 422, as for an app wi
 A reviewer subthread in the author's husk counts as independent (#785): it has no grant of its own unless it pushes.
 A reviewer that holds a write token of its own at the time of a push to the branch, also for work on another branch, gets `own-work`. This fails closed: use another reviewer.
 The token sweep deletes a grant 90 days after its token expires.
+
+**CI reruns** (#940).
+`rerun_failed_jobs` runs the failed jobs of one GitHub Actions run again, so that a flake on a required check does not wait for a person.
+The input has only `runId` (`RerunFailedJobsToolInputSchema`, strict): a call that also gives a repo, an owner, or a job gets `invalid-request`.
+The thread is the thread of the calling turn, and the repo is the repo of that thread's project, never an argument. A call with an MCP token has no thread, and gets `invalid-request`.
+The caller must be able to write the thread: else `not-found`, `forbidden`, or `thread-deleted`, as for the other send tools. A project with no GitHub App installation gets `github-not-connected`.
+The server reads the run with `GET /repos/{repo}/actions/runs/{runId}` and an installation token that has only Actions read for the one repo.
+A run that GitHub does not find in the project's repo gets `run-not-in-project-repo`. A run whose `repository` is another repo, or whose `head_repository` is not the project's repo (a run for a commit from a fork), gets `run-not-in-project-repo` too: the decider runs outside work again.
+A run that is not `completed`, or whose conclusion is not `failure` or `timed_out`, gets `run-not-failed`.
+The server counts the rerun in the table `ci_reruns` (one row for each run ID) before it calls GitHub, so that the limit holds for calls at the same time and across a restart of the server. A run that had 2 reruns with this tool gets `rerun-limit`.
+Then the server calls `POST /repos/{repo}/actions/runs/{runId}/rerun-failed-jobs` with an installation token that has only Actions write for the one repo, and revokes the token. The server makes no other Actions call: it does not run all jobs, cancel, approve, or start a run.
+If GitHub refuses the rerun, the server gives the count back. GitHub's 403, and a refused mint of an Actions token (403 or 422), get `github-permission`: the App needs Actions read and write. A 404 gets `run-not-in-project-repo`, and any other failure `github-unavailable`.
+For each rerun, the server posts a notice of kind `rerun-failed-jobs` on the calling thread with `rerunFailedJobsNotice()`, and writes an audit row with the user, the husk, the thread, the turn, the run, and the attempt.
+`attempt` is GitHub's `run_attempt` of the run plus 1. A rerun from the GitHub page does not count against the limit.
+A token never goes into a husk answer, an error, an audit row, or a log.
 
 **Husk call limits** (#371, #367 D3 Q2).
 Each limit is a server setting ([README](README.md#settings)).

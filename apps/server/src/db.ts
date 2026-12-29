@@ -1157,6 +1157,34 @@ export const MIGRATIONS: string[] = [
   ALTER TABLE github_poll_runs ADD COLUMN head_sha text;
   ALTER TABLE github_events ADD COLUMN pending_runs int;
   `,
+  // The path of a person's message (#939), from the auth of its request:
+  // 'web' for a browser session, 'mcp' for an MCP token, with the token's ID
+  // and its name at the time of the message. Never the token value or its
+  // hash. Null for the messages before #939 and for the other sources: an
+  // unknown path. No foreign key, so that the row keeps the token's ID.
+  `
+  ALTER TABLE messages ADD COLUMN via text CHECK (via IN ('web', 'mcp'));
+  ALTER TABLE messages ADD COLUMN via_token_id text;
+  ALTER TABLE messages ADD COLUMN via_token_name text;
+  ALTER TABLE messages ADD CONSTRAINT messages_via_token CHECK (
+    (via = 'mcp') = (via_token_id IS NOT NULL AND via_token_name IS NOT NULL)
+    AND (via IS NOT NULL OR (via_token_id IS NULL AND via_token_name IS NULL))
+  );
+  `,
+  // The reruns of the failed jobs of each GitHub Actions run with the tool
+  // rerun_failed_jobs (#940), so that the limit of 2 holds across a restart
+  // of the server. run_id is GitHub's run ID, which is unique on GitHub, so
+  // a rename of the repo does not reset the count. repo is the project's
+  // repo at the first rerun, in lower case. A row has no foreign keys, so
+  // that a thread or project delete does not reset the count.
+  `
+  CREATE TABLE ci_reruns (
+    run_id bigint PRIMARY KEY,
+    repo text NOT NULL,
+    reruns int NOT NULL CHECK (reruns >= 0),
+    updated_at timestamptz NOT NULL
+  );
+  `,
 ];
 
 export async function migrate(db: Db): Promise<void> {

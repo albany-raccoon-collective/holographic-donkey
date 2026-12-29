@@ -8,6 +8,10 @@ import {
   MAX_WATCH_THREADS,
   NOTIFY_FIELDS,
   type Notify,
+  RERUN_FAILED_CONCLUSIONS,
+  RERUN_FAILED_JOBS_LIMIT,
+  RERUN_FAILED_JOBS_NOTICE_KIND,
+  RerunFailedJobsToolInputSchema,
   ScheduleWakeupToolInputSchema,
   SetThreadVisibilityRequestSchema,
   STORE_DATA_NOTE,
@@ -31,6 +35,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import type { McpScope } from "./auth/mcp-tokens.ts";
+import { rerunFailedJobs } from "./ci-rerun.ts";
 import { SUBSCRIBE_FIELDS } from "./github-subscriptions.ts";
 import { HttpError } from "./http.ts";
 import * as peers from "./peers.ts";
@@ -58,6 +63,7 @@ import {
   threadTurns,
 } from "./routes/threads.ts";
 import type { Services } from "./services.ts";
+import { type MessageVia, turnSources } from "./turns.ts";
 
 // The MCP tool registry (#511). This module has no HTTP code: `/mcp` (mcp.ts)
 // serves these tools for an MCP token, and #370 serves them for husk calls,
@@ -79,9 +85,19 @@ export interface HuskCaller {
  * audit rows of the send tools name one of them.
  */
 export type McpCaller = { userId: string; scope: McpScope } & (
-  | { tokenId: string; husk?: undefined }
-  | { husk: HuskCaller; tokenId?: undefined }
+  | { tokenId: string; tokenName: string; husk?: undefined }
+  | { husk: HuskCaller; tokenId?: undefined; tokenName?: undefined }
 );
+
+/**
+ * The path of a message that a caller sends (#939): its MCP token, from the
+ * auth of the `/mcp` request, never from the arguments. A husk call has no
+ * path: its message is an agent message of the husk's turn.
+ */
+const callerVia = (caller: McpCaller): MessageVia | undefined =>
+  caller.husk
+    ? undefined
+    : { via: "mcp", tokenId: caller.tokenId, tokenName: caller.tokenName };
 
 /**
  * A peer token's caller on `/mcp` (#706): the peer and its owner. It sees
@@ -383,7 +399,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "read_events",
-      description: `Read the stored turn events of a thread that you are a member of, or of a public thread, after the sequence number afterSeq, oldest first. Call again with afterSeq: nextAfterSeq while more is true. view "text" keeps only the turn starts, the assistant text, the tool names, and the turn ends. ${UNTRUSTED}`,
+      description: `Read the stored turn events of a thread that you are a member of, or of a public thread, after the sequence number afterSeq, oldest first. Call again with afterSeq: nextAfterSeq while more is true. view "text" keeps only the turn starts, the assistant text, the tool names, and the turn ends. Each turn start also has the source of its turn's text: for a person's turn, via "web" (the web UI) or via "mcp" with the tokenId and tokenName of the MCP token, or "person" for an older turn with an unknown path. An MCP token can be used by an agent. ${UNTRUSTED}`,
       input: z.object({
         threadId: THREAD_ID,
         afterSeq: z.int().min(0).default(0),
@@ -408,10 +424,30 @@ export function mcpTools(s: Services): McpTool[] {
         );
         const rows = read.events.slice(0, limit);
         const lastSeq = rows.at(-1)?.seq ?? afterSeq;
+        // The source of each turn that starts on the page (#939): who wrote
+        // its text, and on which path. A field next to the event, which
+        // stays as it was stored.
+        const sources = await turnSources(
+          s.db,
+          rows.flatMap((row) =>
+            row.event.type === "turn.started" ? [row.event.turnId] : [],
+          ),
+        );
+        const withSource = (
+          event: AgentEvent,
+          item: Record<string, unknown>,
+        ): Record<string, unknown> => {
+          const source =
+            event.type === "turn.started" && sources.get(event.turnId);
+          return source ? { ...item, source } : item;
+        };
         const items: Record<string, unknown>[] =
           view === "full"
-            ? rows
-            : rows.flatMap((row) => textEvent(row.seq, row.event) ?? []);
+            ? rows.map((row) => withSource(row.event, row))
+            : rows.flatMap((row) => {
+                const item = textEvent(row.seq, row.event);
+                return item ? [withSource(row.event, item)] : [];
+              });
         return fitPage(
           items,
           (kept) => {
@@ -518,6 +554,7 @@ export function mcpTools(s: Services): McpTool[] {
           input,
           caller.husk,
           notify,
+          callerVia(caller),
         );
         if (created) {
           await audited(s, "mcp.thread-started", caller, thread.id, turn.id);
@@ -542,6 +579,7 @@ export function mcpTools(s: Services): McpTool[] {
           input,
           caller.husk,
           notify,
+          callerVia(caller),
         );
         if (created) {
           await audited(s, "mcp.thread-started", caller, thread.id, turn.id);
@@ -567,6 +605,7 @@ export function mcpTools(s: Services): McpTool[] {
           input,
           caller.husk,
           notify,
+          callerVia(caller),
         );
         if (created) {
           await audited(s, "mcp.message-sent", caller, turn.threadId, turn.id);
@@ -711,6 +750,18 @@ export function mcpTools(s: Services): McpTool[] {
           s,
           caller,
           args as z.infer<typeof SubmitReviewInputSchema>,
+        ),
+    },
+    {
+      name: "rerun_failed_jobs",
+      description: `Run the failed jobs of one GitHub Actions run of your project's repo again, as after a flake on a required check. runId: the run ID, as in https://github.com/<repo>/actions/runs/<runId>. The repo is always your thread's project repo, never an argument: a run of another repo gets run-not-in-project-repo, and so does a run for a commit from a fork. Only a turn in a husk can call it: an MCP token gets invalid-request. Only a completed run with the conclusion ${RERUN_FAILED_CONCLUSIONS.join(" or ")} (else run-not-failed), and at most ${RERUN_FAILED_JOBS_LIMIT} reruns for each run from all threads together (else rerun-limit). The server runs only the failed jobs, with the GitHub App token, which never comes to the husk. If GitHub refuses the App token, the call gets github-permission: a person must give the App the permission. Each rerun posts a notice of kind ${RERUN_FAILED_JOBS_NOTICE_KIND} on your thread. Returns runId, repo, the new attempt, and rerunsLeft.`,
+      input: RerunFailedJobsToolInputSchema,
+      scope: "send",
+      handler: async (caller, args) =>
+        rerunFailedJobs(
+          s,
+          caller,
+          args as z.output<typeof RerunFailedJobsToolInputSchema>,
         ),
     },
     {

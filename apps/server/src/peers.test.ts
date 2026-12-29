@@ -1246,7 +1246,12 @@ describe("the fixes of the #724 review", () => {
     const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });
     // The owner's own token sends from the linked thread, with no limit of
     // messages for each turn. The clock moves 1 ms between the messages.
-    const caller: McpCaller = { userId: alice.id, scope: "send", tokenId: "t" };
+    const caller: McpCaller = {
+      userId: alice.id,
+      scope: "send",
+      tokenId: "t",
+      tokenName: "test-token",
+    };
     const sent: string[] = [];
     for (let i = 0; i < 27; i++) {
       h.advance(1);

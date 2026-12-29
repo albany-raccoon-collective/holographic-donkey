@@ -139,7 +139,7 @@ interface TurnView {
   id: string;
   status: string;
   senderUserId: string;
-  source: string;
+  source: unknown;
   hopCount: number;
   text: string;
 }
@@ -554,13 +554,16 @@ describe("delivery", () => {
       [turn.id],
     );
     expect(started[0]?.sender_user_id).toBe(bob.id);
-    // A person's message has source person.
+    // A person's message has source person, via the web UI (#939).
     await alice.client.req("POST", `/api/threads/${shared}/messages`, {
       turnId: crypto.randomUUID(),
       text: "hi",
     });
     const all = await turnsOf(alice, shared);
-    expect(all.map((t) => t.source)).toEqual(["github", "person"]);
+    expect(all.map((t) => t.source)).toEqual([
+      "github",
+      { kind: "person", via: "web" },
+    ]);
   });
 
   test("an event that two subscriptions of a thread match is sent one time", async () => {

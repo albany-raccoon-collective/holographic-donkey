@@ -728,6 +728,32 @@ test("a subscription ends at its expiry", async () => {
   expect(await h.db.query("SELECT 1 FROM thread_subscriptions")).toEqual([]);
 });
 
+test("an includeSubthreads subscription ends at its expiry for the subthreads too (#924)", async () => {
+  const { alice, n, w, host } = await fixture();
+  await h.app.services.wakes.subscribe(
+    { userId: alice.id },
+    {
+      threadId: n,
+      watchThreadIds: [w],
+      expiresInDays: 1,
+      includeSubthreads: true,
+    },
+  );
+  const call = await mcp(alice);
+  const sub = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Sub",
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  expect(sub.error).toBeUndefined();
+  await running(sub.turn.id);
+  h.advance(24 * HOUR);
+  await finishAll(host, [sub.turn.id]);
+  await delivered();
+  expect(await wakeTurns(n)).toEqual([]);
+});
+
 test("a wakeup fires once at its time with its header; a retry, list_wakeups, get_thread, cancel_wakeup, and the limits", async () => {
   const { alice, n } = await fixture();
   const call = await mcp(alice);

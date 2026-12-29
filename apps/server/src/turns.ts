@@ -849,6 +849,8 @@ export class Turns {
    * Queues a message of GitHub events (#579). `prepare` runs in the
    * transaction that holds the thread's row lock, after the check that the
    * thread is not archived or deleted and has no queued or running turn.
+   * With `whenBusy`, a queued or running turn does not stop it, and the
+   * message waits as a queued turn after them (#941).
    * It returns the message, or undefined to send nothing. Unlike `send`,
    * this does not unarchive the thread. An archive takes the same row lock,
    * so it either sees this turn, or this sees the archive. Returns the turn
@@ -868,6 +870,7 @@ export class Turns {
         }
       | undefined
     >,
+    options: { whenBusy?: boolean } = {},
   ): Promise<string | undefined> {
     const turnId = crypto.randomUUID();
     const sent = await this.deps.db.transaction(async (tx) => {
@@ -877,11 +880,13 @@ export class Turns {
         [threadId],
       );
       if (!thread || thread.archived_at || thread.deleted_at) return undefined;
-      const busy = await tx.query(
-        "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
-        [threadId],
-      );
-      if (busy.length > 0) return undefined;
+      if (!options.whenBusy) {
+        const busy = await tx.query(
+          "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
+          [threadId],
+        );
+        if (busy.length > 0) return undefined;
+      }
       const message = await prepare(tx, turnId);
       if (!message) return undefined;
       await insertTurn(tx, { ...message, threadId, turnId, source: "github" });

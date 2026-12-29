@@ -25,7 +25,9 @@ import type { Turns } from "./turns.ts";
 // after its saved cursor and queues each matching event for its thread, in
 // the transaction that moves the cursor. The delivery sends the waiting
 // events of a thread as one message, with the subscriber as sender, 30 s
-// after the first one and when the thread has no queued or running turn.
+// after the first one and when the thread has no queued or running turn,
+// or 5 min after the first one as its own queued turn (#941). A comment
+// that a turn of the thread posted does not wake the thread (#941).
 // The message text is the server's: event text is quoted between random
 // boundary lines, and the text of outside authors is never in it.
 
@@ -38,6 +40,16 @@ export const MAX_MESSAGES_PER_HOUR = 12;
 export const RATE_WINDOW_MS = 60 * 60_000;
 /** Events wait this long after the first one, so that more can join. */
 export const JOIN_WAIT_MS = 30_000;
+/**
+ * The longest time that a batch waits for the thread's turns (#941). Then
+ * the server queues it as its own turn, also while a turn runs.
+ */
+export const MAX_BATCH_WAIT_MS = 5 * 60_000;
+/**
+ * The time around a turn in which a comment of the thread's own `gh` call
+ * can be (#941), for the clocks of GitHub and the server.
+ */
+export const OWN_COMMENT_MARGIN_MS = 60_000;
 /** The most events in one message. More events wait for the next one. */
 export const MAX_EVENTS_PER_MESSAGE = 50;
 /** The fixed first line of each event message. */
@@ -271,6 +283,60 @@ function ciResult(
     return CI_RESULTS.has(last) ? last : undefined;
   }
   return parts.slice(1).find((part) => CI_RESULTS.has(part));
+}
+
+/**
+ * For each comment kind (#941): the prefix of the poller's event key, and
+ * the fragment of the comment's URL that `gh` prints.
+ */
+const COMMENT_IDS: Partial<
+  Record<GithubEventKind, { key: string; fragment: string }>
+> = {
+  "issue.comment": { key: "comment:", fragment: "#issuecomment-" },
+  "pr.review_comment": { key: "review-comment:", fragment: "#discussion_r" },
+};
+
+/**
+ * Whether a shell command writes a comment with `gh` (#941): `gh issue
+ * comment`, `gh pr comment`, or `gh api` with a POST or PATCH, or with a
+ * field, which makes `gh api` send a POST. A `gh api` read is not a write,
+ * so the comments that it lists stay the comments of others. The flag must
+ * be in the same command as `gh api`, before a pipe, `;`, `&`, or line end.
+ */
+export function writesComment(command: string): boolean {
+  return (
+    /\bgh\s+(?:issue|pr)\s+comment\b/.test(command) ||
+    /\bgh\s+api\b[^|;&\n]*?(?:\s-X\s*(?:POST|PATCH)\b|\s--method[\s=]+(?:POST|PATCH)\b|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b)/i.test(
+      command,
+    )
+  );
+}
+
+/** The text of a `tool_result` block's content. */
+function resultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) =>
+      part && typeof part === "object" && typeof part.text === "string"
+        ? (part.text as string)
+        : "",
+    )
+    .join("\n");
+}
+
+/** The content blocks of a stored `turn.event`, or none. */
+function contentBlocks(stored: unknown): Record<string, unknown>[] {
+  const event = (typeof stored === "string" ? JSON.parse(stored) : stored) as {
+    event?: { message?: { content?: unknown } };
+  } | null;
+  const content = event?.event?.message?.content;
+  return Array.isArray(content)
+    ? content.filter(
+        (block): block is Record<string, unknown> =>
+          block !== null && typeof block === "object",
+      )
+    : [];
 }
 
 /** A random boundary value: 128 bits as hex. */
@@ -704,7 +770,15 @@ export class GithubSubscriptions {
             (sub.ci !== "settled" ||
               event.kind !== "ci.completed" ||
               (await this.settledWants(tx, sub, event, recordedAt)));
-          if (wanted) {
+          if (
+            wanted &&
+            !(await this.ownComment(
+              tx,
+              sub.thread_id as string,
+              event,
+              new Date(row.at as string),
+            ))
+          ) {
             // One row for each thread and event, from its first subscription.
             // The join wait counts from the time the store recorded it.
             await tx.query(
@@ -794,6 +868,97 @@ export class GithubSubscriptions {
     return true;
   }
 
+  /**
+   * Whether a comment event is the thread's own (#941): a turn of the thread
+   * posted it, so the thread knows it, and it must not wake the thread. The
+   * server cannot see GitHub's answers to the `gh` calls in the husk, but it
+   * stores each turn's events, with the tool results. So a comment is the
+   * thread's own when all of these are true:
+   * - its actor is an own login of the thread (`ownLogins`),
+   * - GitHub's time of the comment is in a turn of the thread, with
+   *   `OWN_COMMENT_MARGIN_MS` on each side,
+   * - the result of a Bash tool call of that turn has the comment's URL
+   *   fragment, and the command of that call writes a comment
+   *   (`writesComment`).
+   * A comment of a person, or of another thread with the same login, is not
+   * in a result of this thread's write, so it still wakes the thread.
+   */
+  private async ownComment(
+    tx: Db,
+    threadId: string,
+    event: EventRow,
+    at: Date,
+  ): Promise<boolean> {
+    const ids = COMMENT_IDS[event.kind];
+    if (!ids || !event.key.startsWith(ids.key)) return false;
+    const id = event.key.slice(ids.key.length);
+    if (!/^\d+$/.test(id)) return false;
+    const actor = event.actor?.toLowerCase();
+    if (!actor) return false;
+    const logins = await this.ownLogins(tx, threadId);
+    if (!logins.some((login) => login.toLowerCase() === actor)) return false;
+    const fragment = `${ids.fragment}${id}`;
+    const results = await tx.query<{ turn_id: string; event: unknown }>(
+      `SELECT e.turn_id, e.event FROM turn_events e JOIN turns t ON t.id = e.turn_id
+       WHERE e.thread_id = $1 AND t.thread_id = $1
+         AND t.started_at IS NOT NULL AND t.started_at <= $2
+         AND (t.ended_at IS NULL OR t.ended_at >= $3)
+         AND e.event->'event'->>'type' = 'user'
+         AND strpos(e.event::text, $4) > 0
+       ORDER BY e.seq`,
+      [
+        threadId,
+        new Date(at.getTime() + OWN_COMMENT_MARGIN_MS),
+        new Date(at.getTime() - OWN_COMMENT_MARGIN_MS),
+        fragment,
+      ],
+    );
+    // The fragment of comment 12 is also the start of comment 123.
+    const exact = new RegExp(`${fragment}(?![0-9])`);
+    for (const result of results) {
+      for (const block of contentBlocks(result.event)) {
+        if (
+          block.type !== "tool_result" ||
+          typeof block.tool_use_id !== "string" ||
+          !exact.test(resultText(block.content))
+        ) {
+          continue;
+        }
+        const uses = await tx.query<{ event: unknown }>(
+          `SELECT event FROM turn_events
+           WHERE thread_id = $1 AND turn_id = $2 AND event @> $3::text::jsonb`,
+          [
+            threadId,
+            result.turn_id,
+            JSON.stringify({
+              event: {
+                type: "assistant",
+                message: {
+                  content: [{ type: "tool_use", id: block.tool_use_id }],
+                },
+              },
+            }),
+          ],
+        );
+        for (const use of uses) {
+          for (const call of contentBlocks(use.event)) {
+            const input = call.input as { command?: unknown } | undefined;
+            if (
+              call.type === "tool_use" &&
+              call.id === block.tool_use_id &&
+              call.name === "Bash" &&
+              typeof input?.command === "string" &&
+              writesComment(input.command)
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   /** Whether the event passes the subscription's filter. */
   private async filterMatches(
     tx: Db,
@@ -827,14 +992,22 @@ export class GithubSubscriptions {
   /** Sends a message to each thread whose first waiting event is due. */
   private async deliverDue(): Promise<void> {
     const now = this.deps.now();
-    const threads = await this.deps.db.query<{ thread_id: string }>(
-      `SELECT thread_id FROM github_deliveries WHERE turn_id IS NULL
+    const threads = await this.deps.db.query<{
+      thread_id: string;
+      first: unknown;
+    }>(
+      `SELECT thread_id, min(queued_at) AS first FROM github_deliveries WHERE turn_id IS NULL
        GROUP BY thread_id HAVING min(queued_at) <= $1 ORDER BY min(queued_at)`,
       [new Date(now.getTime() - JOIN_WAIT_MS)],
     );
-    for (const { thread_id } of threads) {
+    for (const { thread_id, first } of threads) {
+      // A batch whose first event waited MAX_BATCH_WAIT_MS goes as its own
+      // queued turn, also while a turn of the thread runs (#941).
+      const overdue =
+        new Date(first as string).getTime() <=
+        now.getTime() - MAX_BATCH_WAIT_MS;
       try {
-        await this.deliver(thread_id);
+        await this.deliver(thread_id, overdue);
       } catch (error) {
         // One thread must not stop the threads after it.
         this.deps.log.error("github delivery to a thread failed", {
@@ -847,12 +1020,13 @@ export class GithubSubscriptions {
 
   /**
    * Sends the waiting events of one subscriber as one message, if the
-   * thread is idle and under the hourly limit. The events are marked sent
-   * in the transaction that inserts the message.
+   * thread is idle or the batch is `overdue`, and the thread is under the
+   * hourly limit. The events are marked sent in the transaction that
+   * inserts the message.
    */
-  private async deliver(threadId: string): Promise<void> {
+  private async deliver(threadId: string, overdue: boolean): Promise<void> {
     const now = this.deps.now();
-    await this.deps.turns.sendFromGithub(threadId, async (tx, turnId) => {
+    const send = async (tx: Db, turnId: string) => {
       // Events of a subscriber who left are never sent.
       await tx.query(
         `DELETE FROM github_deliveries d USING github_subscriptions s
@@ -912,6 +1086,9 @@ export class GithubSubscriptions {
         model: await defaultModel(tx, sender),
         effort: await defaultEffort(tx, sender),
       };
+    };
+    await this.deps.turns.sendFromGithub(threadId, send, {
+      whenBusy: overdue,
     });
   }
 

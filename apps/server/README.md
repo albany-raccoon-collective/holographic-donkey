@@ -500,6 +500,8 @@ With no subscription, it sends no request.
 - Each event also stores the author of its issue or pull request (`subject_author`, `subject_association`) and, for CI, the head repo (`head_repo`).
   The poller reads them from the issues list, `GET /pulls/{n}`, and the runs list, and keeps them for each tracked pull request.
 - `tick` runs every 5 s, and soon after the store records new events.
+- The matcher skips an own comment of the thread (#941): it reads the thread's `turn_events` for a Bash `tool_result` with the comment's URL, and the `tool_use` of that result for a command that writes a comment.
+- A batch whose first row waited 5 min goes with `sendFromGithub`'s `whenBusy`, so it is queued after the thread's queued or running turns (#941).
 
 ## Setup templates
 

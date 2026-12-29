@@ -863,6 +863,9 @@ If the older subscription ends before the event is sent, the event is dropped, a
 **Delivery.** A matched event waits 30 seconds after the first waiting event of the thread was recorded, so that more events can join.
 The server sends the waiting events as one message when 30 seconds have passed and the thread has no queued or running turn.
 Events during a turn wait, and go as one message after the turn ends.
+A batch waits at most 5 minutes after its first waiting event was recorded (#941).
+Then the server sends it as its own queued turn, also while a turn of the thread is queued or running, and that turn starts after them.
+The next events start a new batch, with a new wait.
 The message has `source: "github"`.
 Its sender is the subscriber.
 So the turn runs with the subscriber's Anthropic credential, counts against the subscriber's cap, and is billed to the subscriber, as for any message.
@@ -915,7 +918,19 @@ That account is one of these logins (#764):
 - The app's bot or the thread creator's login, by the project's `githubIdentity`.
 - Each GitHub login for which the server gave a user token (a `gh` token or a git token) to a turn of the thread, as for a sender's turn on a `public-read-write` thread (#755). The server records the login when it gives the token, and keeps it for the life of the thread, also when the project's `githubIdentity` or the thread's visibility changes.
 The match ignores case.
-The server does not drop that event.
+The server does not drop that event, except an own comment.
+
+**Own comments.** An `issue.comment` or `pr.review_comment` that a turn of the subscriber thread posted does not match, so it does not wake that thread (#941).
+The server cannot see GitHub's answer to a `gh` call in the husk, but it stores the tool results of each turn.
+A comment is the thread's own when all of these are true:
+- Its actor is a login of `mark: same GitHub account` of the thread.
+- GitHub's time of the comment is in a turn of the thread, with 1 minute on each side.
+- The result of a Bash tool call of that turn has the URL of the comment (`#issuecomment-<id>` or `#discussion_r<id>`).
+- The command of that call writes a comment: `gh issue comment`, `gh pr comment`, or `gh api` with `-X POST`, `-X PATCH`, `--method`, `-f`, `-F`, `--field`, `--raw-field`, or `--input`, before a pipe, `;`, `&`, or line end.
+
+So a comment by a person, or by another thread with the same login, still wakes the thread.
+Known limit: a comment that the thread posted in another way, such as a `gh api` call with `--jq .id`, still wakes the thread.
+If the poller records the comment before the server stores the tool result, the comment also still wakes the thread.
 
 ### Wakes
 

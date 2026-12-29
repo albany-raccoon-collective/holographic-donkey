@@ -34,7 +34,7 @@ Each step below gives the Amp tool first. On the HD path, use the replacement in
 | Start an author, reviewer, or investigator | `create_thread` | `start_subthread` in a husk that fits, else `start_thread` in the project's HD project (see "Subthreads first" below) |
 | Send a thread a message | `send_thread_message` | `send_message` with a new `turnId` |
 | Get a thread's report | The thread sends it with `send_thread_message` | The thread gives it as the final answer of its turn. Read it with `read_events` (see "HD threads"). In a husk, the wake text holds it (see "Orchestrator in a husk") |
-| Reviewer findings to the author | The reviewer sends them straight to the author | A reviewer subthread sends them to the author thread with `send_message`. For a reviewer in its own husk, you relay them, as section 5 says |
+| Reviewer findings to the author | The reviewer sends only blocking findings straight to the author | A reviewer subthread sends only blocking findings to the author thread with `send_message`, and nothing for "Approved". For a reviewer in its own husk, you relay them, as section 5 says |
 | Decision brief | Artifact in folder `decision-briefs` | Comment on the GitHub issue (see section 1) |
 | Priority order | Priority artifact | Body of one open GitHub issue titled `Priority order` |
 | `review/agent` | The reviewer sets it with `statusTokenSecret` | The reviewer sets it with `submit_review`. You set it with your own `GH_TOKEN` only as the fallback (see section 4) |
@@ -450,7 +450,7 @@ When an author reports a pull request, start a new thread with `create_thread` f
 Use the reviewing-pull-requests skill on <owner/repo> pull request #<n>: <PR URL>
 Depth: <quick | standard | deep>
 Look hardest at: <the riskiest parts, such as a concurrency path, a figure taken from a source, or a test that may not fail without the fix>
-Author thread: <author thread ID>. Send blocking findings straight to it. Send thread <this thread's ID> the verdict, the reviewed SHA, the review/agent status you set, the comment URL, and any finding that needs a decision.
+Author thread: <author thread ID>. Send only blocking findings to the author. With no blocking finding, send nothing; your turn's final text is the report. Send thread <this thread's ID> the verdict, the reviewed SHA, the review/agent status you set, the comment URL, and any finding that needs a decision.
 ```
 
 Choose the depth by risk. Quick is for docs, comments, renames, and mechanical changes. Deep is for deploy or root code, the `sensitiveAreas`, the `deepReviewPaths`, shared contracts, and concurrency. Standard is for the rest. Name where the risk is. Do not say that the change works, that tests pass, or what you expect the reviewer to find.
@@ -479,7 +479,7 @@ Call it one time, after you post the review comment. Do not try again after a re
 Give its exact answer in your final answer.
 You are a subthread in the author's husk. Work only in your own worktree: `git worktree add /workspace/worktrees/$HD_THREAD_ID <PR head SHA>`, then `bun install` there. Never run `git checkout`, `stash`, or `reset` in /workspace/repo, and do not read the author's session.
 Run each full check under the husk lock: `flock /tmp/hd-check.lock bun run check`.
-Author thread: <author thread ID>. Send it each blocking finding with its smallest fix with `send_message`.
+Author thread: <author thread ID>. Send it each blocking finding with its smallest fix with `send_message`. Send only blocking findings to the author. With no blocking finding, send nothing; your turn's final text is the report.
 You cannot reach the orchestrator with a tool. Do not use send_thread_message.
 End each turn with the report as your final answer: the verdict, the full reviewed SHA, the one-line reason, the comment URL, the exact answer of submit_review, each blocking finding with its smallest fix, and any finding that needs a decision.
 If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
@@ -507,12 +507,12 @@ An outside pull request is one that no author thread of this orchestrator opened
 
 ## 5. Relay findings and re-review
 
-The reviewer sends blocking findings straight to the author, and the author sends each new head straight back to the reviewer. This thread gets only the verdicts and the decisions, which keeps its context small.
+The reviewer sends only blocking findings straight to the author, and sends the author nothing when it has no blocking finding. The author sends each new head straight back to the reviewer. This thread gets only the verdicts and the decisions, which keeps its context small.
 
 - Step in when a finding needs a decision, when a non-blocking finding is worth a fix in this pull request (for example a security gap or a likely flaky test), or when a finding is outside the scope. Pass on design choices the reviewer flagged for the user only after the user decides them.
 - Use the same reviewer thread for each re-review. Do not start a new reviewer.
 - If the loop has no reviewer ID (for example an older thread), relay the findings yourself, and send the re-review request with the new head SHA.
-- On the HD path, a reviewer subthread sends its findings to the author thread with `send_message`. The author fixes them in its own checkout (`/workspace/repo` for the owner thread), and sends the new head SHA to the reviewer with `send_message`. Read each verdict and the answer of `submit_review` from the reviewer's final answer, and act on it as "Reviewers on the HD path" says. Relay the findings yourself only for a reviewer in its own husk.
+- On the HD path, a reviewer subthread sends only its blocking findings to the author thread with `send_message`. With no blocking finding, it sends nothing, and its final answer is the report. The author fixes them in its own checkout (`/workspace/repo` for the owner thread), and sends the new head SHA to the reviewer with `send_message`. Read each verdict and the answer of `submit_review` from the reviewer's final answer, and act on it as "Reviewers on the HD path" says. Relay the findings yourself only for a reviewer in its own husk.
 
 For an HD reviewer in its own husk, the threads cannot reach each other, so you relay each message with `send_message` (steps 1 and 2). Step 3 applies to each HD reviewer:
 

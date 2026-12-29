@@ -1144,6 +1144,19 @@ export const MIGRATIONS: string[] = [
   `
   ALTER TABLE threads ADD COLUMN spawn_retried_at timestamptz;
   `,
+  // The ci mode of a GitHub subscription (#925): 'each-run' (as before) or
+  // 'settled'. github_poll_runs.head_sha is the head of a run that is not
+  // completed; it is null for a row from before this migration until the
+  // poller reads the run again. github_events.pending_runs is, for the
+  // ci.completed of a run, the count of the other runs of the same head
+  // that were not completed when the store recorded the event. It is null
+  // for all other events.
+  `
+  ALTER TABLE github_subscriptions ADD COLUMN ci text NOT NULL DEFAULT 'each-run'
+    CHECK (ci IN ('each-run', 'settled'));
+  ALTER TABLE github_poll_runs ADD COLUMN head_sha text;
+  ALTER TABLE github_events ADD COLUMN pending_runs int;
+  `,
   // Idle wakeups (#942). idle_for is the idleFor of schedule_wakeup, in
   // seconds. Each time another wake of the thread is queued or a turn of the
   // thread starts, fire_at moves to that time plus idle_for. Null for a

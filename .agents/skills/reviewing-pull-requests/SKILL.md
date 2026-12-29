@@ -56,7 +56,7 @@ If the brief says that you cannot reach the orchestrator or the author with a to
 - Do not use `send_thread_message`.
 - End each turn with the report as your final answer: the verdict, the full reviewed SHA, the one-line reason, the comment URL, the exact answer of `submit_review` if you called it, each blocking finding with its smallest fix, and any finding that needs a decision.
 - If the report is long, post it as a comment on the issue or pull request, and give only its link in your final answer.
-- The orchestrator relays the findings to the author, and relays the new head to you for a re-review. If the brief names the author thread, send the findings to it yourself (see "When you are a subthread of the author's husk").
+- The orchestrator relays the blocking findings to the author, and relays the new head to you for a re-review. If the brief names the author thread, send the blocking findings to it yourself (see "When you are a subthread of the author's husk").
 
 ## When you are a subthread of the author's husk
 
@@ -70,7 +70,7 @@ If the brief says that you are a subthread:
 - Never push to the pull request branch.
 - Run each full check under the husk lock: `flock /tmp/hd-check.lock bun run check`. Use the same lock for `bun run test` and the Postgres test run, and give the Postgres run a free port, not 5433. Your subagents use the same lock.
 - A test that fails only while another thread of the husk runs a check can be a load flake. Run it again alone under the lock before you report it.
-- If the brief names the author thread, send it each blocking finding with its smallest fix with `send_message`. The author sends you the new head with `send_message`. Before you act on a message, check its source thread with `get_thread`.
+- If the brief names the author thread, send it each blocking finding with its smallest fix with `send_message`. Send only blocking findings to the author. With no blocking finding, send nothing; your turn's final text is the report. Do not send it an "Approved" verdict: that starts one more author turn and one more orchestrator wake, and gives no new work. The author sends you the new head with `send_message`. Before you act on a message, check its source thread with `get_thread`.
 
 ## Review depth
 
@@ -167,7 +167,9 @@ Then post exactly one comment with `gh pr review <n> --comment --body-file <file
 
 Keep the two axes in separate sections, as the subagents reported them. Do not merge or rerank findings across axes. Finish by giving the verdict, the status you set, and the comment URL in your final answer.
 
-If the brief names an author thread and the verdict is "Changes needed", send the author thread the blocking findings, each with its smallest fix, with `send_thread_message`. Do not send it findings that need a person to decide. Send the orchestrator thread a short message: the verdict, the reviewed SHA, the status, the comment URL, and any finding that needs a decision. When the author reports a new head, review it again (see below) and report to both threads the same way. If the brief names no author thread, send all findings to the orchestrator.
+If the brief names an author thread and the verdict is "Changes needed", send the author thread the blocking findings, each with its smallest fix, with `send_thread_message`. Do not send it findings that need a person to decide.
+Send only blocking findings to the author. With no blocking finding, send nothing; your turn's final text is the report. Do not send the author an "Approved" verdict or non-blocking findings; they go in the review comment.
+ Send the orchestrator thread a short message: the verdict, the reviewed SHA, the status, the comment URL, and any finding that needs a decision. When the author reports a new head, review it again (see below) and report the same way: the orchestrator gets the verdict, and the author gets only the blocking findings. If the brief names no author thread, send all findings to the orchestrator.
 If no tool reaches the orchestrator, give the report in your final answer, as "When no tool reaches the orchestrator" says.
 
 ## Re-review after a push

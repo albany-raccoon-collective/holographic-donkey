@@ -8,6 +8,10 @@ import {
   MAX_WATCH_THREADS,
   NOTIFY_FIELDS,
   type Notify,
+  RERUN_FAILED_CONCLUSIONS,
+  RERUN_FAILED_JOBS_LIMIT,
+  RERUN_FAILED_JOBS_NOTICE_KIND,
+  RerunFailedJobsToolInputSchema,
   ScheduleWakeupToolInputSchema,
   SetThreadVisibilityRequestSchema,
   STORE_DATA_NOTE,
@@ -31,6 +35,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import type { McpScope } from "./auth/mcp-tokens.ts";
+import { rerunFailedJobs } from "./ci-rerun.ts";
 import { SUBSCRIBE_FIELDS } from "./github-subscriptions.ts";
 import { HttpError } from "./http.ts";
 import * as peers from "./peers.ts";
@@ -711,6 +716,18 @@ export function mcpTools(s: Services): McpTool[] {
           s,
           caller,
           args as z.infer<typeof SubmitReviewInputSchema>,
+        ),
+    },
+    {
+      name: "rerun_failed_jobs",
+      description: `Run the failed jobs of one GitHub Actions run of your project's repo again, as after a flake on a required check. runId: the run ID, as in https://github.com/<repo>/actions/runs/<runId>. The repo is always your thread's project repo, never an argument: a run of another repo gets run-not-in-project-repo, and so does a run for a commit from a fork. Only a turn in a husk can call it: an MCP token gets invalid-request. Only a completed run with the conclusion ${RERUN_FAILED_CONCLUSIONS.join(" or ")} (else run-not-failed), and at most ${RERUN_FAILED_JOBS_LIMIT} reruns for each run from all threads together (else rerun-limit). The server runs only the failed jobs, with the GitHub App token, which never comes to the husk. If GitHub refuses the App token, the call gets github-permission: a person must give the App the permission. Each rerun posts a notice of kind ${RERUN_FAILED_JOBS_NOTICE_KIND} on your thread. Returns runId, repo, the new attempt, and rerunsLeft.`,
+      input: RerunFailedJobsToolInputSchema,
+      scope: "send",
+      handler: async (caller, args) =>
+        rerunFailedJobs(
+          s,
+          caller,
+          args as z.output<typeof RerunFailedJobsToolInputSchema>,
         ),
     },
     {

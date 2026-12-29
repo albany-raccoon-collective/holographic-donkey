@@ -392,7 +392,12 @@ describe("rerun_failed_jobs", () => {
     const f = await fixture();
     const result = await f.call(
       { runId: RUN },
-      { userId: f.alice.id, scope: "send", tokenId: "test-token-id" },
+      {
+        userId: f.alice.id,
+        scope: "send",
+        tokenId: "test-token-id",
+        tokenName: "test-token",
+      },
     );
     expect(result.error.code).toBe("invalid-request");
     expect(h.github.actionsCalls).toEqual([]);

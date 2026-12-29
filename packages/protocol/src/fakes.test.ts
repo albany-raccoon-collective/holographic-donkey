@@ -937,7 +937,7 @@ test("the fake host agent sends its instance kind in register, vm by default", a
 });
 
 test("a version 17 host agent's register with no instanceKind gets register.rejected from the fake control plane", async () => {
-  expect(PROTOCOL_VERSION).toBe(19);
+  expect(PROTOCOL_VERSION).toBe(20);
   const cp = new FakeControlPlane();
   const [hostEnd, cpEnd] = createTransportPair();
   cp.accept(cpEnd);
@@ -963,9 +963,9 @@ test("a version 17 host agent's register with no instanceKind gets register.reje
   const rejection: RegisterRejected = {
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 19,
+    requiredProtocolVersion: 20,
     message:
-      "This control plane needs host protocol version 19, but the host agent speaks version 17. Upgrade the host agent.",
+      "This control plane needs host protocol version 20, but the host agent speaks version 17. Upgrade the host agent.",
   };
   expect(received).toEqual([rejection]);
   expect(cp.rejections).toEqual([rejection]);
@@ -981,7 +981,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(19);
+  expect(PROTOCOL_VERSION).toBe(20);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {
@@ -1315,10 +1315,35 @@ describe("turns over an agent-events channel", () => {
     ]);
     expect(events.received[0]).toEqual({
       type: "runner.accepts",
-      turnStartFields: ["effort", "turnIdEnv"],
+      turnStartFields: ["effort", "turnIdEnv", "integrations"],
     });
     expect(runner.efforts.get("turn-1")).toBe("high");
     expect(runner.refusedStarts).toEqual([]);
+  });
+
+  test("a runner records the integrations of each turn.start, and a runner that does not accept them refuses the start (#493)", async () => {
+    const { runner, cp } = await setup();
+    const events = openEvents(cp);
+    events.channel.write(encodeLine({ type: "runner.hello" }));
+    events.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+    events.channel.write(
+      encodeLine({ ...start, integrations: ["notion", "discord"] }),
+    );
+    events.channel.write(encodeLine({ ...start, turnId: "turn-2" }));
+    await settle();
+    expect(runner.integrations.get("turn-1")).toEqual(["notion", "discord"]);
+    expect(runner.integrations.has("turn-2")).toBe(true);
+    expect(runner.integrations.get("turn-2")).toBeUndefined();
+    expect(runner.refusedStarts).toEqual([]);
+
+    const older = await setup({ turnStartFields: ["effort", "turnIdEnv"] });
+    const olderEvents = openEvents(older.cp);
+    olderEvents.channel.write(encodeLine({ type: "runner.hello" }));
+    olderEvents.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+    olderEvents.channel.write(encodeLine({ ...start, integrations: ["amp"] }));
+    await settle();
+    expect(older.runner.refusedStarts).toEqual(["turn-1"]);
+    expect(older.runner.integrations.has("turn-1")).toBe(false);
   });
 
   test("an old runner sends no report and ignores a turn.start with effort, but starts one without it", async () => {

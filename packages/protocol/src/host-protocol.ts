@@ -753,6 +753,27 @@ export type EnvResponse = z.infer<typeof EnvResponseSchema>;
 // in the husk.
 
 /**
+ * An integration that a turn's sender can use through the gateway (#491 I1
+ * A1, #493): Amp, Notion, or Discord. Each one is an MCP server in the husk,
+ * `hd-mcp --server <name>`. It is the list of `turn.start`'s `integrations`.
+ */
+export const IntegrationNameSchema = z.enum(["amp", "notion", "discord"]);
+export type IntegrationName = z.infer<typeof IntegrationNameSchema>;
+
+/**
+ * The MCP server of one `husk.mcp` call (#493): `hd`, the HD tools, or one
+ * `IntegrationName`. Another value fails schema parsing.
+ */
+export const McpServerNameSchema = z.enum([
+  "hd",
+  ...IntegrationNameSchema.options,
+]);
+export type McpServerName = z.infer<typeof McpServerNameSchema>;
+
+/** The server of a call that names no server: the HD tools. */
+export const DEFAULT_MCP_SERVER: McpServerName = "hd";
+
+/**
  * One JSON-RPC message from a husk. The host agent sends an unanswered
  * `husk.mcp` again after each `register.accepted`, as it does for
  * `token.request`. A call that starts a thread or sends a message carries an
@@ -779,9 +800,21 @@ export const HuskMcpSchema = z.strictObject({
   turnId: IdSchema,
   /** Where `turnId` came from: the relay header (`husk`) or the host agent (`host`). */
   turnIdFrom: z.enum(["husk", "host"]),
+  /**
+   * The MCP server that answers the call (#493). Absent means `hd`, so an
+   * older host agent's call goes to the HD tools, as before. Read it with
+   * `huskMcpServer()`. The host agent copies it from the relay body
+   * (`RelayMcpBodySchema`).
+   */
+  server: McpServerNameSchema.optional(),
   message: JsonRpcCallSchema,
 });
 export type HuskMcp = z.infer<typeof HuskMcpSchema>;
+
+/** The MCP server of `call`: its `server`, or `hd` if it has none (#493). */
+export function huskMcpServer(call: Pick<HuskMcp, "server">): McpServerName {
+  return call.server ?? DEFAULT_MCP_SERVER;
+}
 
 export const HuskMcpErrorSchema = z.strictObject({
   /**

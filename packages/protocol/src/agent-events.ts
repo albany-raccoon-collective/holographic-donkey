@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { IntegrationNameSchema } from "./host-protocol.ts";
 import { IdSchema } from "./projects.ts";
 
 // Claude Code stream-json events, as Claude Code 2.1.337 prints them with
@@ -288,6 +289,18 @@ export const TurnStartSchema = z.strictObject({
    * in a husk only when that husk's runner accepts it (#617).
    */
   turnIdEnv: z.literal(true).optional(),
+  /**
+   * The integrations that the sender can use in this turn (#491, #493), such
+   * as `["notion", "discord"]`: each name at most one time, and never `hd`,
+   * because the HD tools are always there. The runner gives Claude Code one
+   * MCP server `hd-mcp --server <name>` for each name. Absent means none.
+   */
+  integrations: z
+    .array(IntegrationNameSchema)
+    .refine((names) => new Set(names).size === names.length, {
+      message: "Each integration may be in the list only one time.",
+    })
+    .optional(),
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
 
@@ -298,7 +311,11 @@ export type TurnStart = z.infer<typeof TurnStartSchema>;
  * runner that listed it in `runner.accepts`. Add each new optional
  * `turn.start` field here.
  */
-export const TURN_START_OPTIONAL_FIELDS = ["effort", "turnIdEnv"] as const;
+export const TURN_START_OPTIONAL_FIELDS = [
+  "effort",
+  "turnIdEnv",
+  "integrations",
+] as const;
 export type TurnStartOptionalField =
   (typeof TURN_START_OPTIONAL_FIELDS)[number];
 

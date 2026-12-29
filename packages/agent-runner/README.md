@@ -34,7 +34,9 @@ A new connection replaces the old one.
 
 ## Turns
 
-For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --thinking-display summarized --settings {"apiKeyHelper": ..., "enableAllProjectMcpServers": true}`, with `--mcp-config=<MCP_CONFIG>` (one stdio server, `hd`, that runs `/usr/local/bin/hd-mcp`, #369, and no `--strict-mcp-config`, so the repo's `.mcp.json` still loads), with `--model <model>` when the turn's `model` is not null, `--effort <level>` when the turn has an `effort`, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.
+For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --thinking-display summarized --settings {"apiKeyHelper": ..., "enableAllProjectMcpServers": true}`, with `--mcp-config=<JSON>` (one stdio server, `hd`, that runs `/usr/local/bin/hd-mcp`, #369, and no `--strict-mcp-config`, so the repo's `.mcp.json` still loads), with `--model <model>` when the turn's `model` is not null, `--effort <level>` when the turn has an `effort`, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.
+For each name in the turn's `integrations` (#494), the `--mcp-config` JSON also has one stdio server `<name>` that runs `/usr/local/bin/hd-mcp --server <name>`, after `hd`. A turn without `integrations`, or with an empty list, gets `MCP_CONFIG` itself, the same arguments as before #494.
+The config is inline, so the runner writes no file. It holds no credential: the control plane uses the sender's grant for each call.
 `enableAllProjectMcpServers` approves the servers of the repo's `.mcp.json`, so they load with no approval prompt (#783).
 In one run by hand, Claude Code 2.1.337 in `-p` mode also loaded them without it (#783); no test checks this. The setting keeps them loaded if a later version asks for approval.
 Claude Code 2.1.337 loads the repo's `AGENTS.md` only when the repo has no `CLAUDE.md`, so the managed `CLAUDE.md` imports `/workspace/repo/AGENTS.md` (#783).
@@ -42,7 +44,7 @@ Claude Code 2.1.337 loads the repo's `AGENTS.md` only when the repo has no `CLAU
 The `--model` comes after `HD_CLAUDE_EXTRA_ARGS`, so the turn's model wins, and each turn of a resumed session can use a different model.
 The `--effort` also comes after `HD_CLAUDE_EXTRA_ARGS`, on every turn, because Claude Code does not keep the effort on `--resume` (#225).
 The runner removes `CLAUDE_CODE_EFFORT_LEVEL` from Claude Code's environment, because that variable wins over `--effort`.
-The runner answers each `runner.hello` with `runner.accepts` and `["effort", "turnIdEnv"]`, the optional `turn.start` fields it uses (#336).
+The runner answers each `runner.hello` with `runner.accepts` and `["effort", "turnIdEnv", "integrations"]`, the optional `turn.start` fields it uses (#336).
 It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as a sequenced `turn.event` (`seq` starting at 1), unchanged.
 The runner writes each `turn.event` to `<stateDir>/events/` (capped at 64 MiB per turn, keeping the newest events) before sending it, and deletes the turn's event files after `turn.ack`.
 The `system/init` event carries the session ID for the next turn's `--resume`.
@@ -121,6 +123,6 @@ Claude Code's Bash tool runs non-interactive shells, which do not read it, and t
 HD_CLAUDE_PATH=/path/to/claude bun run test:claude   # in this directory
 ```
 
-It runs three turns from two senders, each with `model` in `turn.start` (`HD_TEST_CLAUDE_MODEL`, default `haiku`) and a check that the `system` init event reports that model, a turn that checks that the Bash tool, an MCP server, and `${NAME}` in `.mcp.json` get a value from the env file, two turns in new sessions that check how `AGENTS.md` loads, checks of the `system` init event for a project MCP server's tool and a skill of this repo, a `turn.stop`, and a turn whose sender's credential Anthropic rejects, through the model proxy and `husk/api-key-helper.sh`, with Claude Code 2.1.337 and the subscription token in `HD_TEST_CLAUDE_OAUTH_TOKEN`.
+It runs three turns from two senders, each with `model` in `turn.start` (`HD_TEST_CLAUDE_MODEL`, default `haiku`) and a check that the `system` init event reports that model, a turn that checks that the Bash tool, an MCP server, and `${NAME}` in `.mcp.json` get a value from the env file, two turns in new sessions that check how `AGENTS.md` loads, checks of the `system` init event for a project MCP server's tool, the `hd` and `notion` servers of `--mcp-config` (turn 1 has `integrations: ["notion"]`, #494), and a skill of this repo, a `turn.stop`, and a turn whose sender's credential Anthropic rejects, through the model proxy and `husk/api-key-helper.sh`, with Claude Code 2.1.337 and the subscription token in `HD_TEST_CLAUDE_OAUTH_TOKEN`.
 Without that variable it prints `skipped`.
 CI does not run it.

@@ -5,17 +5,21 @@
 // no tool list and no rule (#367 U1): the control plane answers every
 // message, also `initialize` and `tools/list`.
 //
-//   hd-mcp [--server hd]
+//   hd-mcp [--server <name>]
 //     A stdio MCP server: each line on stdin is one JSON-RPC message, which
-//     goes to the relay unchanged. Each answer is one line on stdout. A
-//     notification gets no line.
-//   hd-mcp [--server hd] call <tool> [<json arguments>]
+//     goes to the relay. Each answer is one line on stdout. A notification
+//     gets no line.
+//   hd-mcp [--server <name>] call <tool> [<json arguments>]
 //     Sends one `tools/call`, for a harness without MCP and for the
 //     terminal. It prints the result as JSON. A tool error, a JSON-RPC error,
 //     or a relay error exits with code 1.
 //
-// `--server` accepts only `hd` for now; #493 adds the integration names
-// (#491 I1 A1). Another name, or a bad command, exits with code 2.
+// `--server` accepts `hd` (the default) and the integration names of
+// `IntegrationNameSchema` (#491 I1 A1, #493, #494). Another name, or a bad
+// command, exits with code 2. For `hd`, each message goes to the relay
+// unchanged. For an integration, each JSON object message gets the key
+// `server` with that name (`RelayMcpBodySchema`), so the control plane sends
+// it to that integration and not to the HD tools.
 // HD_RELAY_SOCKET overrides the relay socket. When HD_TURN_ID is set, each
 // call names that turn in the header x-hd-turn-id (#618), and the host agent
 // sends it on in place of the turn that it knows. Without it, as in the shared
@@ -26,8 +30,13 @@ import { createInterface } from "node:readline";
 const SOCKET =
   process.env.HD_RELAY_SOCKET ?? "/run/holographic-donkey/relay.sock";
 const TURN_ID = process.env.HD_TURN_ID;
-const SERVERS = ["hd"];
-const USAGE = "usage: hd-mcp [--server hd] [call <tool> [<json arguments>]]";
+// `hd`, then `IntegrationNameSchema` in packages/protocol/src/host-protocol.ts.
+// A husk script does not import the protocol package, so this is a copy, and
+// husk/hd-mcp.test.ts checks that both lists are equal.
+const SERVERS = ["hd", "amp", "notion", "discord"];
+const USAGE = `usage: hd-mcp [--server <${SERVERS.join("|")}>] [call <tool> [<json arguments>]]`;
+// The server of this process: `hd`, or the name after `--server`.
+let server = "hd";
 // A JSON-RPC server error, for a message that the relay did not answer.
 const RELAY_ERROR_CODE = -32000;
 
@@ -75,6 +84,25 @@ function post(text) {
 }
 
 /**
+ * The relay body for one message: the text unchanged for `hd`, and for an
+ * integration, the message with `server` set to its name. Text that is not
+ * a JSON object goes unchanged, and the relay refuses it.
+ */
+function relayBody(text) {
+  if (server === "hd") return text;
+  let message;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    return text;
+  }
+  return JSON.stringify({ ...message, server });
+}
+
+/**
  * The JSON-RPC answer for one message: the control plane's answer, or an
  * error answer that says why the call did not run. Null for a notification.
  */
@@ -94,7 +122,7 @@ async function answer(text) {
   }
   let reason;
   try {
-    const { status, body } = await post(text);
+    const { status, body } = await post(relayBody(text));
     if (status === 200 && body?.ok === true) {
       return "answer" in body ? body.answer : null;
     }
@@ -166,6 +194,7 @@ if (args[0] === "--server") {
       2,
     );
   }
+  server = name;
   args.splice(0, 2);
 }
 if (args.length === 0) serve();

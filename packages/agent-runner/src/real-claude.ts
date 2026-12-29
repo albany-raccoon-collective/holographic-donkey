@@ -17,7 +17,9 @@
 // (#783): the repo's AGENTS.md, by itself when the repo has no CLAUDE.md (with
 // no import in the user CLAUDE.md), and through the import in the managed CLAUDE.md (husk/managed-claude.md, here as
 // the user CLAUDE.md) when it has one; a project MCP server's tool; and this repo's
-// skills through the .claude/skills symlink. Run this test before a bump of
+// skills through the .claude/skills symlink. Turn 1 has `integrations`, and the
+// test checks that the servers of --mcp-config load next to that project
+// server (#494). Run this test before a bump of
 // the pinned version.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -318,6 +320,9 @@ async function runTurn(
     model,
     ghToken: null,
     ...(effort ? { effort } : {}),
+    // Turn 1 carries an integration (#494): its server comes from the
+    // runner's --mcp-config, next to the project server of .mcp.json.
+    ...(turnId === "turn-1" ? { integrations: ["notion"] } : {}),
   };
   send(start);
   send(start); // A resent turn.start while the turn runs starts nothing.
@@ -373,11 +378,11 @@ try {
   ];
 
   check(
-    "runner.hello gets runner.accepts with effort and turnIdEnv",
+    "runner.hello gets runner.accepts with effort, turnIdEnv, and integrations",
     JSON.stringify(accepts) ===
       JSON.stringify({
         type: "runner.accepts",
-        turnStartFields: ["effort", "turnIdEnv"],
+        turnStartFields: ["effort", "turnIdEnv", "integrations"],
       }),
     accepts,
   );
@@ -528,6 +533,15 @@ try {
       mcp_servers: init?.mcp_servers,
       tools: init?.tools?.filter((t) => t.startsWith("mcp__")),
     },
+  );
+  // The servers of --mcp-config load next to the project server (#494).
+  // Their status depends on whether hd-mcp and a relay are on this machine,
+  // so the check needs only their names; `probe` above must connect.
+  const serverNames = init?.mcp_servers?.map((s) => s.name) ?? [];
+  check(
+    "the hd and notion servers of --mcp-config load next to the .mcp.json server",
+    ["hd", "notion", "probe"].every((name) => serverNames.includes(name)),
+    init?.mcp_servers,
   );
   check(
     "a skill of this repo is listed through .claude/skills",

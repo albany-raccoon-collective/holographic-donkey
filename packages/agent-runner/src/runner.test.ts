@@ -317,7 +317,63 @@ test("each turn runs claude with its own effort after extraArgs, also when resum
   }
 });
 
-test("runner.hello gets runner.accepts with effort and turnIdEnv, once and before the next line is handled", () => {
+test("each turn's --mcp-config has the hd server and one hd-mcp --server server for each integration; a turn without integrations has today's arguments (#494)", async () => {
+  const runner = makeRunner();
+  const conn = connectTo(runner);
+  conn.send({ ...start("turn-notion", "one"), integrations: ["notion"] });
+  await until(() => conn.ended("turn-notion").length === 1);
+  conn.send(start("turn-none", "two"));
+  await until(() => conn.ended("turn-none").length === 1);
+  conn.send({ ...start("turn-empty", "three"), integrations: [] });
+  await until(() => conn.ended("turn-empty").length === 1);
+  conn.send({
+    ...start("turn-two", "four"),
+    integrations: ["discord", "amp"],
+  });
+  await until(() => conn.ended("turn-two").length === 1);
+
+  const runs = claudeRuns();
+  expect(runs).toHaveLength(4);
+  const configs = runs.map(({ args }) => {
+    const found = args.filter((a) => a.startsWith("--mcp-config"));
+    expect(found).toHaveLength(1);
+    return JSON.parse(found[0]?.slice("--mcp-config=".length) ?? "null");
+  });
+  const hd = { type: "stdio", command: "/usr/local/bin/hd-mcp", args: [] };
+  const bridge = (name: string) => ({
+    type: "stdio",
+    command: "/usr/local/bin/hd-mcp",
+    args: ["--server", name],
+  });
+  expect(configs[0]).toEqual({
+    mcpServers: { hd, notion: bridge("notion") },
+  });
+  // The hd server stays first, and the integrations keep their order.
+  expect(Object.keys(configs[0].mcpServers)).toEqual(["hd", "notion"]);
+  expect(Object.keys(configs[3].mcpServers)).toEqual(["hd", "discord", "amp"]);
+  expect(configs[3]).toEqual({
+    mcpServers: { hd, discord: bridge("discord"), amp: bridge("amp") },
+  });
+  // A turn without integrations, or with none, gets exactly today's
+  // arguments: the same --mcp-config text as before #494.
+  const today = `--mcp-config=${JSON.stringify({ mcpServers: { hd } })}`;
+  expect(runs[1]?.args).toContain(today);
+  expect(runs[2]?.args).toEqual(runs[1]?.args ?? []);
+  // Only the --mcp-config argument differs between a turn with integrations
+  // and a turn without them.
+  const without = (args: string[]) =>
+    args.filter((a) => !a.startsWith("--mcp-config"));
+  expect(without(runs[0]?.args ?? [])).toEqual(without(runs[1]?.args ?? []));
+  expect(runs[0]?.args.indexOf(today) ?? -2).toBe(-1);
+  // The config holds no credential, and no turn gets --strict-mcp-config,
+  // so the repo's .mcp.json still loads.
+  for (const { args } of runs) {
+    expect(args).not.toContain("--strict-mcp-config");
+  }
+  expect(JSON.stringify(configs)).not.toMatch(/token|key|secret|env/i);
+});
+
+test("runner.hello gets runner.accepts with effort, turnIdEnv, and integrations, once and before the next line is handled", () => {
   const runner = makeRunner();
   const lines = new LineDecoder();
   const sent: AgentRunnerOutputLine[] = [];
@@ -334,7 +390,10 @@ test("runner.hello gets runner.accepts with effort and turnIdEnv, once and befor
     ]),
   );
   expect(sent.slice(0, 2)).toEqual([
-    { type: "runner.accepts", turnStartFields: ["effort", "turnIdEnv"] },
+    {
+      type: "runner.accepts",
+      turnStartFields: ["effort", "turnIdEnv", "integrations"],
+    },
     {
       type: "turn.started",
       turnId: "turn-hello",

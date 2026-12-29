@@ -232,7 +232,10 @@ function bash(
 
 /** The gh calls of a turn, by its message text (#941). */
 function ghCalls(start: TurnStart): ClaudeCodeEvent[] {
-  if (start.text === "post") {
+  // The harness text of a person's message has a first line about its path
+  // (#939); the message is the last line.
+  const text = start.text.split("\n").at(-1);
+  if (text === "post") {
     return [
       ...bash("toolu_1", "gh issue comment 7 --body 'Done.'", commentUrl(41)),
       ...bash(
@@ -276,7 +279,7 @@ function ghCalls(start: TurnStart): ClaudeCodeEvent[] {
       ),
     ];
   }
-  if (start.text === "other") {
+  if (text === "other") {
     return bash("toolu_5", "gh issue comment 7 --body Hi", commentUrl(45));
   }
   return [];
@@ -638,7 +641,7 @@ describe("delivery", () => {
     // The person's turn still runs: the batch waits after it.
     const all = await turnsOf(alice, shared);
     expect(all.map((t) => [t.source, t.status])).toEqual([
-      ["person", "running"],
+      [{ kind: "person", via: "web" }, "running"],
       ["github", "queued"],
     ]);
     // A new event during the turns starts a new batch with its own wait.

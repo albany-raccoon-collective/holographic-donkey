@@ -103,7 +103,12 @@ async function setVisibility(
 const token = (
   user: { id: string },
   scope: "read" | "send" = "send",
-): McpCaller => ({ userId: user.id, scope, tokenId: "test-token-id" });
+): McpCaller => ({
+  userId: user.id,
+  scope,
+  tokenId: "test-token-id",
+  tokenName: "test-token",
+});
 
 /** A husk call from thread `threadId`, in its turn `turnId`. */
 const husk = (

@@ -1488,7 +1488,12 @@ test("the retry_restore tool has the rules of the route, and writes an audit row
   const tool = (userId: string, args: unknown) =>
     callTool(
       mcpTools(h.app.services),
-      { userId, scope: "send", tokenId: "test-token-id" },
+      {
+        userId,
+        scope: "send",
+        tokenId: "test-token-id",
+        tokenName: "test-token",
+      },
       "retry_restore",
       args,
       () => {},
@@ -2983,6 +2988,8 @@ const turnStatus = async (user: ActiveUser, threadId: string, turnId: string) =>
     ?.status;
 const EARLIER = "An earlier message did not reach you:";
 const LATEST = "The latest message:";
+// The header of a message from the web UI (#939).
+const WEB = "[Message from alice via the web UI.]\n";
 
 test("a turn that fails at spawn is sent first in the next turn's prompt, and each stored text stays the same (#670)", async () => {
   const { alice, newThread } = await setup();
@@ -3010,7 +3017,7 @@ test("a turn that fails at spawn is sent first in the next turn's prompt, and ea
   );
   await until(() => fake.prompts.has(second));
   expect(fake.prompts.get(second)).toBe(
-    `${EARLIER}\nDo the task\n\n${LATEST}\nDo the task of the first message`,
+    `${EARLIER}\n${WEB}Do the task\n\n${LATEST}\n${WEB}Do the task of the first message`,
   );
   // The stored texts do not change.
   const stored = await h.db.query<{ turn_id: string; text: string }>(
@@ -3028,7 +3035,7 @@ test("a turn that fails at spawn is sent first in the next turn's prompt, and ea
   });
   const third = await sendText(alice, threadId, "Next");
   await until(() => fake.prompts.has(third));
-  expect(fake.prompts.get(third)).toBe("Next");
+  expect(fake.prompts.get(third)).toBe(`${WEB}Next`);
 });
 
 test("a turn that reached the runner and then failed is not sent again (#670)", async () => {
@@ -3046,7 +3053,7 @@ test("a turn that reached the runner and then failed is not sent again (#670)", 
   );
   const second = await sendText(alice, threadId, "Go on");
   await until(() => fake.prompts.has(second));
-  expect(fake.prompts.get(second)).toBe("Go on");
+  expect(fake.prompts.get(second)).toBe(`${WEB}Go on`);
 });
 
 test("two turns that fail at spawn are sent oldest first in the next prompt (#670)", async () => {
@@ -3068,7 +3075,7 @@ test("two turns that fail at spawn are sent oldest first in the next prompt (#67
   const c = await sendText(alice, threadId, "Part three");
   await until(() => fake.prompts.has(c));
   expect(fake.prompts.get(c)).toBe(
-    `${EARLIER}\nPart one\n\n${EARLIER}\nPart two\n\n${LATEST}\nPart three`,
+    `${EARLIER}\n${WEB}Part one\n\n${EARLIER}\n${WEB}Part two\n\n${LATEST}\n${WEB}Part three`,
   );
 });
 
@@ -3099,7 +3106,9 @@ test("a failed turn that is newer than the starting turn (a later queued_at) is 
   h.advance(10);
   const b = await sendText(alice, threadId, "B");
   await until(() => fake.prompts.has(b));
-  expect(fake.prompts.get(b)).toBe(`${EARLIER}\nOlder lost\n\n${LATEST}\nB`);
+  expect(fake.prompts.get(b)).toBe(
+    `${EARLIER}\n${WEB}Older lost\n\n${LATEST}\n${WEB}B`,
+  );
 });
 
 test("a cancelled turn with no husk is not in the next prompt (#670)", async () => {
@@ -3128,7 +3137,7 @@ test("a cancelled turn with no husk is not in the next prompt (#670)", async () 
   h.advance(10);
   const next = await sendText(alice, threadId, "Next");
   await until(() => fake.prompts.has(next));
-  expect(fake.prompts.get(next)).toBe("Next");
+  expect(fake.prompts.get(next)).toBe(`${WEB}Next`);
 });
 
 for (const lostCount of [6, 7]) {
@@ -3158,10 +3167,10 @@ for (const lostCount of [6, 7]) {
         : `${omitted} earlier messages did not reach you and are not repeated here.`;
     const kept = [];
     for (let i = omitted + 1; i <= lostCount; i++) {
-      kept.push(`${EARLIER}\nLost ${i}`);
+      kept.push(`${EARLIER}\n${WEB}Lost ${i}`);
     }
     expect(fake.prompts.get(last)).toBe(
-      [note, ...kept, `${LATEST}\nLast`].join("\n\n"),
+      [note, ...kept, `${LATEST}\n${WEB}Last`].join("\n\n"),
     );
   });
 }
@@ -3187,8 +3196,8 @@ test("exactly 5 lost texts are all sent, with no line about omitted ones (#670)"
   await until(() => fake.prompts.has(last));
   expect(fake.prompts.get(last)).toBe(
     [
-      ...[1, 2, 3, 4, 5].map((i) => `${EARLIER}\nLost ${i}`),
-      `${LATEST}\nLast`,
+      ...[1, 2, 3, 4, 5].map((i) => `${EARLIER}\n${WEB}Lost ${i}`),
+      `${LATEST}\n${WEB}Last`,
     ].join("\n\n"),
   );
 });

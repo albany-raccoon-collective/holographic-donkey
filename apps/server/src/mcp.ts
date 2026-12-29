@@ -247,7 +247,10 @@ export function createMcpEndpoint(deps: {
         caller: {
           userId: found.user.id,
           scope: found.token.scope,
+          // The path of each message that the call sends (#939): the ID and
+          // name of the token that the request's auth found.
           tokenId: found.token.id,
+          tokenName: found.token.name,
         },
       };
       const response = await handler.fetch(req, {

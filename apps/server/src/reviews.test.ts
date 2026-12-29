@@ -776,7 +776,12 @@ describe("submit_review", () => {
     const f = await fixture();
     const result = await callTool(
       mcpTools(h.app.services),
-      { userId: f.alice.id, scope: "send", tokenId: "test-token-id" },
+      {
+        userId: f.alice.id,
+        scope: "send",
+        tokenId: "test-token-id",
+        tokenName: "test-token",
+      },
       "submit_review",
       { pr: PR, sha: SHA, verdict: "success", commentUrl: COMMENT },
       () => {},

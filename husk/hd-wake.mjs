@@ -5,12 +5,15 @@
 // plane as `husk.wake` with the husk's ID. The process needs no token, and
 // this command reads none and sends none.
 //
-//   hd-wake [--thread <id>] <text>...
+//   hd-wake [--thread <id>] [--] <text>...
 //     Sends the text (the arguments, joined with spaces). On success, it
 //     prints the ID of the queued wake turn and exits with code 0. A refusal
-//     (`not-allowed`, `rate-limited`, `dropped`, `unavailable`) or a relay
-//     that cannot be reached exits with code 1. A bad command exits with
-//     code 2.
+//     (`not-allowed`, `rate-limited`, `dropped`, `unavailable`), a relay
+//     that cannot be reached, or a relay answer that is not JSON exits with
+//     code 1. A bad command exits with code 2.
+//
+// `--thread <id>` can come in any position before `--`. `--` ends the
+// options, so `hd-wake -- --thread` sends the text "--thread" (#918).
 //
 // The thread is `--thread <id>`, else HD_THREAD_ID, else none. The agent
 // runner sets HD_THREAD_ID for each turn, so a background process of a
@@ -22,7 +25,7 @@ import { request } from "node:http";
 
 const SOCKET =
   process.env.HD_RELAY_SOCKET ?? "/run/holographic-donkey/relay.sock";
-const USAGE = "usage: hd-wake [--thread <id>] <text>";
+const USAGE = "usage: hd-wake [--thread <id>] [--] <text>";
 
 /** Prints `message` on stderr and exits with `code`. */
 function fail(message, code) {
@@ -30,9 +33,13 @@ function fail(message, code) {
   process.exit(code);
 }
 
+/** The error of `post` for a relay answer that is not JSON (#918). */
+class NotJsonError extends Error {}
+
 /**
  * Sends the body to `POST /wake`. Resolves with the HTTP status and the
- * parsed body, or rejects if the relay cannot be reached.
+ * parsed body. Rejects with a `NotJsonError` if the answer is not JSON, and
+ * with another error if the relay cannot be reached.
  */
 function post(text) {
   return new Promise((resolve, reject) => {
@@ -54,7 +61,7 @@ function post(text) {
           try {
             resolve({ status: res.statusCode, body: JSON.parse(raw) });
           } catch {
-            reject(new Error(`the relay answered ${res.statusCode}: ${raw}`));
+            reject(new NotJsonError(`status ${res.statusCode}: ${raw}`));
           }
         });
         res.on("error", reject);
@@ -71,18 +78,34 @@ if (args[0] === "--help" || args[0] === "-h") {
   process.exit(0);
 }
 let threadId = process.env.HD_THREAD_ID || undefined;
-if (args[0] === "--thread") {
-  if (!args[1]) fail(`--thread needs a thread ID. ${USAGE}`, 2);
-  threadId = args[1];
-  args.splice(0, 2);
+const words = [];
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--") {
+    words.push(...args.slice(i + 1));
+    break;
+  }
+  if (arg === "--thread") {
+    const id = args[i + 1];
+    if (!id || id.startsWith("-")) {
+      fail(`--thread needs a thread ID. ${USAGE}`, 2);
+    }
+    threadId = id;
+    i++;
+    continue;
+  }
+  words.push(arg);
 }
-const text = args.join(" ");
+const text = words.join(" ");
 if (text === "") fail(`give the text of the wake. ${USAGE}`, 2);
 
 let answer;
 try {
   answer = await post(JSON.stringify(threadId ? { text, threadId } : { text }));
 } catch (error) {
+  if (error instanceof NotJsonError) {
+    fail(`the relay gave an answer that is not JSON: ${error.message}`, 1);
+  }
   fail(`cannot reach the relay at ${SOCKET}: ${error.message}`, 1);
 }
 const { status, body } = answer;

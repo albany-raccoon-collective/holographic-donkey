@@ -137,3 +137,14 @@ test("the hd-wake section gives the pattern for a long job, the header, --thread
   expect(section).toContain(`at most ${HUSK_WAKES_PER_HOUR} wakes in an hour`);
   expect(section).toContain("It needs no token.");
 });
+
+test("the hd-wake section has one sentence on each line (#918)", () => {
+  const section = managedClaudeMd.split(/^## hd-wake\n/m)[1]?.split(/^## /m)[0];
+  expect(section).toBeDefined();
+  for (const line of (section ?? "").split("\n")) {
+    // A code span can hold a period, such as the wake header. A code span
+    // can also start a sentence, so it counts as a capital letter.
+    const prose = line.replace(/`[^`]*`/g, "Code");
+    expect(prose).not.toMatch(/[.!?]\s+[A-Z]/);
+  }
+});

@@ -58,6 +58,7 @@ import {
   runJob,
   subthreadIds,
 } from "./husks.ts";
+import { moveIdleWakeups } from "./idle-wakeups.ts";
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import type { Templates } from "./templates.ts";
@@ -2904,12 +2905,22 @@ export class Turns {
       let githubUser = sender;
       const started = await this.caps.commitRunning(sender, () =>
         this.deps.db.transaction(async (tx) => {
+          // The thread's row lock first, as a wake takes it (#942): the move
+          // of the idle wakeups below then cannot race with their fire.
+          // FOR NO KEY UPDATE, as in `Wakes.wakeIn`.
+          await tx.query(
+            "SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE",
+            [threadId],
+          );
           const updated = await tx.query(
             `UPDATE turns SET status = 'running', husk_id = $2, waiting = NULL
            WHERE id = $1 AND status = 'queued' RETURNING id`,
             [turnId, husk.id],
           );
           if (updated.length !== 1) return false;
+          // A turn start moves the idle wakeups of its thread (#942). The
+          // wakeup that queued this turn fired already, so it does not move.
+          await moveIdleWakeups(tx, threadId, this.deps.now());
           githubUser = await this.turnGithubUser(tx, threadId, sender);
           await tx.query(
             `INSERT INTO turn_tokens (token_hash, turn_id, thread_id, sender_user_id, expires_at, token_sealed, github_user_id)

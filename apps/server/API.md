@@ -325,7 +325,7 @@ A `send` token gets the `read` tools and the `send` tools.
 | `unsubscribe_github` | `send` | `{ threadId, subscriptionId }` | `{ subscription: GithubSubscription }`, with the rules of `DELETE /api/threads/:id/github-subscriptions/:subscriptionId` |
 | `subscribe_threads` | `send` | `{ threadId, watchThreadIds, includeSubthreads?, expiresInDays? }` | `{ subscriptions: ThreadSubscription[] }`: the subscriptions that it made or renewed. With `includeSubthreads: true`, a subscription also covers each subthread of a watched thread, at each depth, also a later one (#924). See "Wakes" below. |
 | `unsubscribe_threads` | `send` | `{ threadId, watchThreadIds }` | `{ watchThreadIds: string[] }`: the watched threads whose subscription ended. See "Wakes" below. |
-| `schedule_wakeup` | `send` | `{ threadId?, wakeupId, inSeconds?, at?, text }` | `{ wakeup: PendingWakeup }`. See "Wakes" below. |
+| `schedule_wakeup` | `send` | `{ threadId?, wakeupId, inSeconds?, at?, idleFor?, text }` | `{ wakeup: PendingWakeup }`. See "Wakes" below. |
 | `cancel_wakeup` | `send` | `{ wakeupId }` | `{ wakeup: PendingWakeup }`. See "Wakes" below. |
 | `list_wakeups` | `read` | `{ threadId? }` | `{ wakeups: PendingWakeup[] }`: the pending wakeups of the thread, soonest first. See "Wakes" below. |
 | `store_put` | `send` | `{ scope, threadId?, projectId?, key, value?, file?, ifVersion? }` | `StorePutResult`: the new version. See "Object store" below (#773). |
@@ -949,6 +949,10 @@ The MCP tools and `hd-wake` are the only ways to make one; no web route makes on
   A subthread that watches its own parent with `includeSubthreads` gets no wake from its own turns.
   A second call gives the subscription the new `includeSubthreads` too. Without `includeSubthreads`, a subscription covers only the watched threads, as before #924.
 - Timer (W2): `schedule_wakeup` queues a wake at `inSeconds` (60 to 2,592,000) after the call or at `at`, not both (`invalid-request`). An `at` less than 60 seconds or more than 30 days after the server's time gets `invalid-request`. From a husk call, `threadId` defaults to the calling thread; from an MCP token, it is required. The caller must be a member of the thread and able to write it. The caller makes `wakeupId` (a UUID): the same ID again from the same user for the same thread returns the first wakeup and changes nothing; else it gets `conflict`. A thread has at most 20 pending wakeups (`subscription-limit`). `cancel_wakeup` needs the same access, and a wakeup that fired, was cancelled, or was dropped gets `conflict`. `list_wakeups` needs read access. A wakeup whose time passed while the server was down fires when the server starts.
+- Idle wakeup (#942): `schedule_wakeup` with `idleFor` (60 to 2,592,000 seconds) in place of `inSeconds` or `at` sets `fireAt` to the time of the call plus `idleFor`. Give exactly one of `inSeconds`, `at`, and `idleFor` (`invalid-request`).
+  Each time another wake of the thread is queued, also a wake that joins a queued wake turn, the server sets `fireAt` to that time plus `idleFor`. Each time a turn of the thread starts, the server does the same. A dropped wake, a turn event, and a turn end do not move it.
+  The move and the start of the turn are in one transaction, which holds the thread's row lock. The fire takes the same lock and reads `fireAt` again, so a wakeup that moved does not fire early.
+  An idle wakeup fires at most once, as a fixed wakeup does. Its `PendingWakeup` has `idleFor`; a fixed wakeup has none. The state is in the database, so it stays after a server restart.
 - `hd-wake` (W6): see "Wakes from a husk" below.
 
 **The wake turn.** A wake turn's sender is the notify thread's creator, so it runs with the creator's credential, counts against the creator's cap, and is billed to the creator, with the creator's default model and effort.

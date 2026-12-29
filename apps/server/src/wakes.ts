@@ -19,6 +19,7 @@ import {
 import type { AgentLimits } from "./config.ts";
 import { type Db, one, type Row } from "./db.ts";
 import { HttpError, notFound } from "./http.ts";
+import { moveIdleWakeups } from "./idle-wakeups.ts";
 import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
@@ -33,7 +34,10 @@ import { insertWakeTurn, type MessageWake, type Turns } from "./turns.ts";
 //   the turn writes one `wake_outbox` row for each notify thread, so a
 //   restart does not lose it; `tick` delivers the rows.
 // - W2: a wakeup of `schedule_wakeup`. `tick` fires each pending wakeup
-//   whose time came, also one from before a restart.
+//   whose time came, also one from before a restart. An idle wakeup (#942)
+//   has `idle_for`: each other wake that is queued in its thread, and each
+//   turn start of its thread, moves its `fire_at` (`moveIdleWakeups` in
+//   `idle-wakeups.ts`).
 // - W6: `hd-wake` in a husk, as `husk.wake` from the host agent.
 // While a wake turn is queued in the notify thread, a new wake joins it as
 // one more line, so a burst gives one turn (W4). A wake turn has the hop
@@ -112,6 +116,7 @@ export function wakeupView(row: Row): PendingWakeup {
     creatorUserId: row.creator_user_id as string,
     text: row.text as string,
     fireAt: iso(row.fire_at),
+    ...(row.idle_for == null ? {} : { idleFor: Number(row.idle_for) }),
     createdAt: iso(row.created_at),
   };
 }
@@ -333,6 +338,7 @@ export class Wakes {
       wakeupId: string;
       inSeconds?: number;
       at?: string;
+      idleFor?: number;
       text: string;
     },
   ): Promise<PendingWakeup> {
@@ -340,10 +346,14 @@ export class Wakes {
     const threadId = this.wakeupThread(caller, input.threadId);
     await wakeMember(db, caller.userId, threadId);
     const now = this.deps.now();
+    // An idle wakeup (#942) starts as a wakeup at now plus idleFor.
     const fireAt =
       input.at !== undefined
         ? new Date(input.at)
-        : new Date(now.getTime() + (input.inSeconds as number) * 1000);
+        : new Date(
+            now.getTime() +
+              (input.idleFor ?? (input.inSeconds as number)) * 1000,
+          );
     const offset = (fireAt.getTime() - now.getTime()) / 1000;
     if (
       input.at !== undefined &&
@@ -398,9 +408,18 @@ export class Wakes {
       }
       return one(
         tx,
-        `INSERT INTO wakeups (id, thread_id, creator_user_id, text, fire_at, created_at, hop_count, state)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending') RETURNING *`,
-        [input.wakeupId, threadId, caller.userId, input.text, fireAt, now, hop],
+        `INSERT INTO wakeups (id, thread_id, creator_user_id, text, fire_at, created_at, hop_count, state, idle_for)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8) RETURNING *`,
+        [
+          input.wakeupId,
+          threadId,
+          caller.userId,
+          input.text,
+          fireAt,
+          now,
+          hop,
+          input.idleFor ?? null,
+        ],
       );
     });
     this.deps.turns.onThreadChanged?.(threadId);
@@ -464,7 +483,9 @@ export class Wakes {
    * line counts the dropped ones. Else a new wake turn has the lines, with
    * the thread's creator as its sender, and the thread is unarchived. The
    * turn's source is the source of its first wake. Lines over the hop limit
-   * are dropped. Call `turns.wakeQueued` after the commit.
+   * are dropped. A wake that is queued, also one that joins a queued turn,
+   * moves the idle wakeups of the thread (#942), but not the wakeup that
+   * fires it. Call `turns.wakeQueued` after the commit.
    */
   async wakeIn(
     tx: Db,
@@ -487,6 +508,14 @@ export class Wakes {
     const kept = lines.filter((line) => line.hop <= max);
     if (kept.length === 0) return { dropped: "hop-limit" };
     const hop = Math.max(...kept.map((line) => line.hop));
+    // From here the wake is queued, so it moves the idle wakeups (#942),
+    // under the thread's row lock, as a turn start does.
+    await moveIdleWakeups(
+      tx,
+      threadId,
+      this.deps.now(),
+      wake.kind === "timer" ? wake.wakeupId : undefined,
+    );
     // FOR UPDATE of the turn row: the pump's update to running waits for
     // this commit, and then `sendStart` reads the new text. A turn that is
     // running already gets no more lines.
@@ -814,14 +843,17 @@ export class Wakes {
     const threadId = wakeup.thread_id as string;
     const wakeupId = wakeup.id as string;
     await this.wake(threadId, async (tx) => {
-      // The thread's row lock first, as every wake takes it.
+      // The thread's row lock first, as every wake takes it. A move of an
+      // idle wakeup (#942) holds it too, so this read sees the moved
+      // fire_at, and a wakeup that moved after the due query does not fire.
       await tx.query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE", [
         threadId,
       ]);
       const still = await one(
         tx,
-        "SELECT 1 FROM wakeups WHERE id = $1 AND state = 'pending' FOR UPDATE",
-        [wakeupId],
+        `SELECT 1 FROM wakeups WHERE id = $1 AND state = 'pending' AND fire_at <= $2
+         FOR UPDATE`,
+        [wakeupId, this.deps.now()],
       );
       if (!still) return undefined;
       const outcome = await this.wakeIn(

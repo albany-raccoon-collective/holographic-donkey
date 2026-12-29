@@ -101,6 +101,7 @@ A peer message becomes a turn of the peer's owner, with the source `peer` and a 
 `routes/peers.ts` has the owner's routes.
 `wakes.ts` has wakes (#771): turn-end `notify` and thread subscriptions, wakeups, `husk.wake` from `hd-wake`, and the coalescing of wake turns.
 A turn end writes its wakes to `wake_outbox` in its own transaction, and `Wakes.tick` delivers them and fires due wakeups, every 5 s after `start`.
+`idle-wakeups.ts` moves the `fireAt` of idle wakeups (#942): `Wakes.wakeIn` calls it for each queued wake, and the turn start in `turns.ts` calls it, both under the thread's row lock.
 Each wake takes the notify thread's row lock, and a wake joins a queued wake turn under that turn's row lock, so the pump's update to running orders with it.
 [API.md](API.md#wakes) has the rules.
 

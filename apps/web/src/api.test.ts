@@ -627,6 +627,44 @@ describe("fake API agent messages and threads (#372)", () => {
   });
 });
 
+describe("fake API wakes (#771)", () => {
+  type Listed = { id: string; pendingWakeups?: { id: string }[] };
+  test("Watch the parser review has one wake turn of each kind, and its page has two pending wakeups", async () => {
+    const { api } = setup();
+    await logIn(api);
+    const { turns } = await api.get<{
+      turns: { id: string; source: unknown; text: string }[];
+    }>("/api/threads/thread-20/turns");
+    expect(turns.map((t) => t.source)).toEqual([
+      {
+        kind: "wake",
+        wake: "turn-ended",
+        threadId: "thread-13",
+        turnId: "turn-13",
+      },
+      {
+        kind: "wake",
+        wake: "timer",
+        wakeupId: "0b9a7f52-6c1d-4e3a-9f80-2d4c6b1a7e00",
+      },
+      { kind: "wake", wake: "husk" },
+    ]);
+    for (const t of turns) expect(t.text.startsWith("[Wake")).toBe(true);
+    const { thread } = await api.get<{ thread: Listed }>(
+      "/api/threads/thread-20",
+    );
+    expect(thread.pendingWakeups?.map((w) => w.id)).toEqual([
+      "0b9a7f52-6c1d-4e3a-9f80-2d4c6b1a7e01",
+      "0b9a7f52-6c1d-4e3a-9f80-2d4c6b1a7e02",
+    ]);
+    // As on the server, the thread list has no wakeups.
+    const { threads } = await api.get<{ threads: Listed[] }>("/api/threads");
+    const listed = threads.find((t) => t.id === "thread-20");
+    expect(listed).toBeDefined();
+    expect(listed?.pendingWakeups).toBeUndefined();
+  });
+});
+
 describe("fake API subthreads (#615)", () => {
   type Listed = {
     id: string;

@@ -7,6 +7,7 @@ import { Markdown } from "./Markdown.tsx";
 import {
   isAgentSource,
   isPeerSource,
+  isWakeSource,
   type MemberThread,
   SourceMark,
 } from "./SourceMark.tsx";
@@ -198,7 +199,9 @@ function TurnView({
               ? `Message from another thread, sent as ${sender}`
               : isPeerSource(source)
                 ? `Message from a peer outside HD, sent as ${sender}`
-                : `Message from ${sender}`
+                : isWakeSource(source)
+                  ? `Wake message, sent as ${sender}`
+                  : `Message from ${sender}`
         }
       >
         <header className="turn-header">

@@ -1441,6 +1441,19 @@ button.link:hover:not(:disabled) {
   border: 1px dashed currentColor;
 }
 
+/* A wake turn (#771): the server queued it, so it does not look like a person's message. */
+.source-badge.wake {
+  color: #2b6a3f;
+  background: #ebfbee;
+  border: 1px dotted currentColor;
+}
+
+/* A wakeup text can have 4000 characters and no spaces (#771). */
+.wakeup-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* A branch name can have 255 characters and no spaces. */
 .subscription-filter {
   overflow-wrap: anywhere;

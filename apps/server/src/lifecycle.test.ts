@@ -3078,6 +3078,9 @@ test("exactly 5 lost texts are all sent, with no line about omitted ones (#670)"
   );
 });
 
+/** The server's job timeout in the late spawn tests (#902, #930). */
+const LATE_JOB_TIMEOUT_MS = 1_000;
+
 /**
  * A thread whose first husk was deleted with its backup kept, and whose next
  * spawn (the restore) answered after the server's job timeout (#902). The
@@ -3095,9 +3098,13 @@ async function lateSpawnThread(
     failSpawn?: boolean;
   } = {},
 ) {
+  // The job timeout is one wall-clock time for each job, not only for the
+  // held spawn. The other spawns must finish in it, also under the load of a
+  // parallel run (#930). A spawn takes about 10 ms alone and more than 300 ms
+  // under load. The time is also long enough that the wait of the next turn
+  // does not time out when the result is held.
   const { alice, newThread } = await setup(SHORT, {
-    // Long enough that the wait of the next turn does not time out too.
-    jobTimeoutMs: options.keepHeld ? 1_000 : 300,
+    jobTimeoutMs: LATE_JOB_TIMEOUT_MS,
   });
   let restoreBroken = false;
   let spawnBroken = false;
@@ -3137,8 +3144,10 @@ async function lateSpawnThread(
     return complete(jobId, result);
   };
   await send(alice, threadId);
+  // The held spawn fails the turn after LATE_JOB_TIMEOUT_MS.
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "failed",
+    LATE_JOB_TIMEOUT_MS + 5_000,
   );
   expect((await lastTurn(alice, threadId)).reason).toBe(HOST_TIMEOUT_REASON);
   const { id: late } = await huskOf(threadId);
@@ -3181,7 +3190,17 @@ async function started(
   const starts = fake.resumed.length;
   await send(user, threadId);
   // The turn.start comes on the host socket after the turn shows running.
-  await until(() => fake.resumed.length === starts + 1);
+  // A turn that failed gets no turn.start, so stop the wait and show why
+  // (#930).
+  let failed: { status: string; reason: string | null } | undefined;
+  await until(async () => {
+    if (fake.resumed.length === starts + 1) return true;
+    const turn = await lastTurn(user, threadId);
+    if (turn?.status === "failed") failed = turn;
+    return failed !== undefined;
+  });
+  expect(failed?.reason).toBeUndefined();
+  expect(fake.resumed).toHaveLength(starts + 1);
 }
 
 const huskRow = async (huskId: string) =>

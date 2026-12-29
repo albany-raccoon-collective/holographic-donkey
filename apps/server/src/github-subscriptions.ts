@@ -1,8 +1,10 @@
 import {
   type GithubEventKind as ApiGithubEventKind,
+  type GithubCiMode,
   type GithubSubscription,
   type GithubSubscriptionEndReason,
   type GithubSubscriptionFilter,
+  githubSubscriptionGetsKind,
   SubscribeGithubRequestSchema,
 } from "@holographic-donkey/protocol";
 import type { z } from "zod";
@@ -68,6 +70,20 @@ const CI_RESULTS = new Set([
   "startup_failure",
   "completed",
 ]);
+/**
+ * The CI results of a run that did not pass (#925). In the `settled` ci
+ * mode, a later run of a head that already woke the thread wakes it again
+ * only with one of these results.
+ */
+const FAILED_RESULTS = new Set([
+  "failure",
+  "error",
+  "cancelled",
+  "timed_out",
+  "action_required",
+  "stale",
+  "startup_failure",
+]);
 
 // The event kinds of the store and of the API are the same list. The
 // compiler checks each direction.
@@ -102,6 +118,7 @@ export function subscriptionView(row: Row): GithubSubscription {
     kinds,
     filter,
     includeOutsideAuthors: row.include_outside as boolean,
+    ci: (row.ci as GithubCiMode | undefined) ?? "each-run",
     createdAt: iso(row.created_at) as string,
     expiresAt: iso(row.expires_at) as string,
     endedAt: iso(row.ended_at),
@@ -126,6 +143,8 @@ interface EventRow {
   subjectAuthor: string | null;
   subjectAssociation: string | null;
   headRepo: string | null;
+  /** See `GithubEvent.pendingRuns` (#925). */
+  pendingRuns?: number | null;
 }
 
 function eventRow(row: Row): EventRow {
@@ -147,6 +166,10 @@ function eventRow(row: Row): EventRow {
     subjectAuthor: (row.subject_author as string | null) ?? null,
     subjectAssociation: (row.subject_association as string | null) ?? null,
     headRepo: (row.head_repo as string | null) ?? null,
+    pendingRuns:
+      row.pending_runs === null || row.pending_runs === undefined
+        ? null
+        : Number(row.pending_runs),
   };
 }
 
@@ -200,6 +223,7 @@ export function eventTrust(
     event.headRepo.toLowerCase() === event.repo.toLowerCase();
   if (
     event.kind === "ci.completed" ||
+    event.kind === "status.changed" ||
     event.kind === "deploy.waiting" ||
     event.kind === "deploy.completed"
   ) {
@@ -235,10 +259,12 @@ function field(text: string): string {
 }
 
 /**
- * The CI result of a `ci.completed` event, from the server's excerpt, if it
- * is one of GitHub's result words. Never other text.
+ * The CI result of a `ci.completed` or `status.changed` event, from the
+ * server's excerpt, if it is one of GitHub's result words. Never other text.
  */
-function ciResult(event: EventRow): string | undefined {
+function ciResult(
+  event: Pick<EventRow, "key" | "excerpt">,
+): string | undefined {
   const parts = event.excerpt.split(": ");
   if (event.key.startsWith("run:")) {
     const last = parts.at(-1) ?? "";
@@ -312,7 +338,7 @@ export function formatMessage(
     if (event.sha !== null && /^[0-9a-f]{7,64}$/i.test(event.sha)) {
       lines.push(`sha: ${event.sha}`);
     }
-    if (event.kind === "ci.completed") {
+    if (event.kind === "ci.completed" || event.kind === "status.changed") {
       const result = ciResult(event);
       if (result) lines.push(`result: ${result}`);
     }
@@ -447,8 +473,8 @@ export class GithubSubscriptions {
       await tx.query(
         `INSERT INTO github_subscriptions (id, thread_id, subscriber_user_id, repo, kinds,
            filter_type, filter_number, filter_branch, include_outside, after_seq,
-           created_at, expires_at)
-         VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9, $10, $11, $12)`,
+           created_at, expires_at, ci)
+         VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           id,
           threadId,
@@ -462,6 +488,7 @@ export class GithubSubscriptions {
           Number(last?.seq ?? 0),
           now,
           new Date(now.getTime() + input.expiresInDays * 24 * 60 * 60_000),
+          input.ci,
         ],
       );
     });
@@ -665,13 +692,18 @@ export class GithubSubscriptions {
         for (const sub of subs) {
           const kinds = (
             typeof sub.kinds === "string" ? JSON.parse(sub.kinds) : sub.kinds
-          ) as string[];
+          ) as GithubEventKind[];
           const filtered = await this.filterMatches(tx, sub, event);
           if (!filtered) continue;
+          // A ci.completed subscription also gets status.changed for one
+          // protocol version (#925).
           const wanted =
-            kinds.includes(event.kind) &&
+            githubSubscriptionGetsKind(kinds, event.kind) &&
             (sub.include_outside ||
-              eventTrust(event, botLogin).event !== "outside");
+              eventTrust(event, botLogin).event !== "outside") &&
+            (sub.ci !== "settled" ||
+              event.kind !== "ci.completed" ||
+              (await this.settledWants(tx, sub, event, recordedAt)));
           if (wanted) {
             // One row for each thread and event, from its first subscription.
             // The join wait counts from the time the store recorded it.
@@ -701,6 +733,65 @@ export class GithubSubscriptions {
       ]);
       return rows.length === PAGE;
     });
+  }
+
+  /**
+   * Whether a `settled` subscription gets the `ci.completed` of a run
+   * (#925). The first one for a head comes when no other run of that head
+   * is pending. It brings with it each run of that head that did not pass
+   * and that the subscription held back, so that no failure is lost. After
+   * the thread got a `ci.completed` of that head, a later run comes only
+   * when it did not pass. An event with no head, or from before #925 (no
+   * count), comes as in `each-run`.
+   */
+  private async settledWants(
+    tx: Db,
+    sub: Row,
+    event: EventRow,
+    recordedAt: Date,
+  ): Promise<boolean> {
+    const threadId = sub.thread_id as string;
+    const pending = event.pendingRuns ?? null;
+    if (event.sha === null || pending === null) return true;
+    const earlier = await one(
+      tx,
+      `SELECT 1 FROM github_deliveries d JOIN github_events e ON e.seq = d.event_seq
+       WHERE d.thread_id = $1 AND d.event_seq < $2 AND e.kind = 'ci.completed'
+         AND lower(e.repo) = lower($3) AND e.sha = $4
+       LIMIT 1`,
+      [threadId, event.seq, event.repo, event.sha],
+    );
+    if (earlier) return FAILED_RESULTS.has(ciResult(event) ?? "");
+    if (pending !== 0) return false;
+    // The head settles: queue the held failures of this head first, so that
+    // the message gives them in their order.
+    const held = await tx.query(
+      `SELECT e.* FROM github_events e
+       WHERE lower(e.repo) = lower($1) AND e.sha = $2 AND e.kind = 'ci.completed'
+         AND e.seq < $3 AND e.seq > $4
+         AND NOT EXISTS (SELECT 1 FROM github_deliveries d
+                         WHERE d.thread_id = $5 AND d.event_seq = e.seq)
+       ORDER BY e.seq`,
+      [event.repo, event.sha, event.seq, Number(sub.after_seq), threadId],
+    );
+    const botLogin = this.deps.botLogin();
+    for (const row of held) {
+      const run = eventRow(row);
+      if (!FAILED_RESULTS.has(ciResult(run) ?? "")) continue;
+      if (
+        !sub.include_outside &&
+        eventTrust(run, botLogin).event === "outside"
+      ) {
+        continue;
+      }
+      if (!(await this.filterMatches(tx, sub, run))) continue;
+      await tx.query(
+        `INSERT INTO github_deliveries (thread_id, event_seq, subscription_id, queued_at)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (thread_id, event_seq) DO NOTHING`,
+        [threadId, run.seq, sub.id, recordedAt],
+      );
+    }
+    return true;
   }
 
   /** Whether the event passes the subscription's filter. */

@@ -467,10 +467,10 @@ describe("GithubPoller", () => {
     const events = await store.since();
     expect(events.map((e) => e.kind).sort()).toEqual([
       "ci.completed",
-      "ci.completed",
       "issue.comment",
       "pr.merged",
       "pr.review",
+      "status.changed",
     ]);
     const merged = events.find((e) => e.kind === "pr.merged");
     expect(merged).toMatchObject({
@@ -481,7 +481,7 @@ describe("GithubPoller", () => {
     });
     const status = events.find((e) => e.key.startsWith("status:"));
     expect(status).toMatchObject({
-      kind: "ci.completed",
+      kind: "status.changed",
       sha,
       branch: "branch-7",
       prNumbers: [7],
@@ -615,8 +615,8 @@ describe("GithubPoller", () => {
     expect(await store.since()).toMatchObject([
       // The new head is a push (#771).
       { kind: "pr.pushed", sha, number: 7, branch: "branch-7" },
-      { kind: "ci.completed", sha, number: 7, excerpt: "ci: failure" },
-      { kind: "ci.completed", sha, number: 7, excerpt: "lint: error" },
+      { kind: "status.changed", sha, number: 7, excerpt: "ci: failure" },
+      { kind: "status.changed", sha, number: 7, excerpt: "lint: error" },
     ]);
   });
 
@@ -909,7 +909,7 @@ describe("GithubPoller", () => {
       { id: nextId++, state: "success", context: "ci", updated_at: now() },
     ]);
     await p.poll();
-    expect((await kinds()).sort()).toEqual(["ci.completed", "pr.opened"]);
+    expect((await kinds()).sort()).toEqual(["pr.opened", "status.changed"]);
   });
 
   test("if a changed PR cannot be read, the next poll tracks it", async () => {
@@ -928,7 +928,7 @@ describe("GithubPoller", () => {
       { id: nextId++, state: "success", context: "ci", updated_at: now() },
     ]);
     await p.poll();
-    expect((await kinds()).sort()).toEqual(["ci.completed", "pr.opened"]);
+    expect((await kinds()).sort()).toEqual(["pr.opened", "status.changed"]);
   });
 
   test("a review read again without an ETag is stored one time", async () => {
@@ -966,7 +966,7 @@ describe("GithubPoller", () => {
       { id: nextId++, state: "success", context: "ci", updated_at: now() },
     ]);
     await p.poll();
-    expect(await kinds()).toEqual(["ci.completed"]);
+    expect(await kinds()).toEqual(["status.changed"]);
   });
 
   test("a closed PR is read one more time, not again in the overlap", async () => {
@@ -1118,6 +1118,131 @@ describe("GithubPoller", () => {
   });
 });
 
+describe("GithubPoller pending runs of a head (#925)", () => {
+  const head = "d".repeat(40);
+  const runOf = (sha: string, status: string, time = now()) =>
+    Object.assign(addRun(status, time), { head_sha: sha });
+  const end = (run: Obj, conclusion = "success") =>
+    Object.assign(run, { status: "completed", conclusion, updated_at: now() });
+  const pendingOf = async (run: Obj) =>
+    (await store.since(0, 500)).find((e) => e.key === `run:${run.id}:1`)
+      ?.pendingRuns;
+
+  test("the end of a run counts the other pending runs of its head, not of another head", async () => {
+    const a = runOf(head, "in_progress", at(-30));
+    const b = runOf(head, "queued", at(-20));
+    const other = runOf("9".repeat(40), "in_progress", at(-10));
+    const p = poller();
+    await p.poll();
+    advance(30);
+    end(a, "failure");
+    await p.poll();
+    expect(await pendingOf(a)).toBe(1);
+    advance(30);
+    end(b);
+    await p.poll();
+    expect(await pendingOf(b)).toBe(0);
+    advance(30);
+    end(other);
+    await p.poll();
+    expect(await pendingOf(other)).toBe(0);
+    // Each event of a run has a count; a commit status has none.
+    for (const event of await store.since(0, 500)) {
+      expect(event.kind).toBe("ci.completed");
+    }
+  });
+
+  test("a run that ends below page 1 of the runs list counts the other pending runs of its head", async () => {
+    const a = runOf(head, "in_progress", at(-900));
+    const b = runOf(head, "in_progress", at(-890));
+    // 60 newer runs of another head that ended before the first poll: the
+    // ends of a and b come only from the reads of the pending runs.
+    for (let i = 0; i < 60; i++) addRun("completed", at(i - 800));
+    const p = poller();
+    await p.poll();
+    advance(30);
+    await p.poll();
+    advance(30);
+    end(a);
+    await p.poll();
+    expect(await pendingOf(a)).toBe(1);
+    advance(30);
+    end(b);
+    await p.poll();
+    expect(await pendingOf(b)).toBe(0);
+  });
+
+  test("in the runs list, a new run of the head that is not completed counts", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    const done = runOf(head, "completed");
+    const queued = runOf(head, "queued");
+    await p.poll();
+    expect(await pendingOf(done)).toBe(1);
+    advance(30);
+    end(queued);
+    await p.poll();
+    expect(await pendingOf(queued)).toBe(0);
+  });
+
+  test("a pending run from before #925, with no head, gets its head at its next read", async () => {
+    const a = runOf(head, "in_progress", at(-30));
+    const b = runOf(head, "in_progress", at(-20));
+    const p = poller();
+    await p.poll();
+    await db.query("UPDATE github_poll_runs SET head_sha = NULL");
+    advance(30);
+    await p.poll();
+    advance(30);
+    end(a);
+    await p.poll();
+    expect(await pendingOf(a)).toBe(1);
+    advance(30);
+    end(b);
+    await p.poll();
+    expect(await pendingOf(b)).toBe(0);
+  });
+
+  test("a run older than the pending limit does not count", async () => {
+    const stuck = runOf(head, "in_progress", at(-30));
+    const p = poller();
+    await p.poll();
+    await db.query(
+      "UPDATE github_poll_runs SET added_at = $1 WHERE run_id = $2",
+      [new Date(clock - 4 * 24 * 60 * 60_000), stuck.id],
+    );
+    advance(30);
+    const done = runOf(head, "completed");
+    await p.poll();
+    expect(await pendingOf(done)).toBe(0);
+  });
+
+  test("a commit status is status.changed with no count", async () => {
+    addPull(7, head, at(-100));
+    const p = poller();
+    await p.poll();
+    advance(30);
+    fake.statuses.set(head, [
+      {
+        id: nextId++,
+        state: "success",
+        context: "review/agent",
+        updated_at: now(),
+      },
+    ]);
+    await p.poll();
+    expect(await store.since()).toMatchObject([
+      {
+        kind: "status.changed",
+        sha: head,
+        excerpt: "review/agent: success",
+        pendingRuns: null,
+      },
+    ]);
+  });
+});
+
 describe("GithubPoller text authors (#579)", () => {
   test("events store the issue or PR author and the head repo of CI", async () => {
     const sha = "4".repeat(40);
@@ -1160,7 +1285,9 @@ describe("GithubPoller text authors (#579)", () => {
       subjectAuthor: "bob",
       subjectAssociation: "COLLABORATOR",
     });
-    const ci = events.filter((e) => e.kind === "ci.completed");
+    const ci = events.filter(
+      (e) => e.kind === "ci.completed" || e.kind === "status.changed",
+    );
     expect(ci.find((e) => e.key.startsWith("status:"))?.headRepo).toBe("o/r");
     expect(ci.find((e) => e.key.startsWith("run:"))?.headRepo).toBe(
       "mallory/r",

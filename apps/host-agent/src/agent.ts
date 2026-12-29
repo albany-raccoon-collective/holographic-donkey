@@ -24,13 +24,15 @@ import {
   type JobOutput,
   type JobResult,
   LineDecoder,
+  type McpServerName,
   PortalUrlPatternSchema,
   PROTOCOL_VERSION,
   parseRelayTurnIdHeader,
   RELAY_BAD_REQUEST_STATUS,
   type RegisterAccepted,
   type RegisterRejected,
-  RelayMcpRequestSchema,
+  type RelayMcpBody,
+  RelayMcpBodySchema,
   RelayTokenRequestSchema,
   RelayWakeRequestSchema,
   relayMcpStatus,
@@ -198,6 +200,35 @@ function relayTurnId(
     return { ok: false, message: "The turn ID header is not valid." };
   }
   return parseRelayTurnIdHeader(values);
+}
+
+/** A checked `POST /mcp` body, split for `husk.mcp` (#920). */
+interface RelayMcpCall {
+  /** The `server` of the body, or undefined when it has none (`hd`). */
+  server: McpServerName | undefined;
+  /** The JSON text of the JSON-RPC message, without `server`. */
+  message: string;
+}
+
+/**
+ * Splits the relay body `text` for `husk.mcp` (#920). `parsed` is
+ * `JSON.parse(text)`, and `checked` is `parsed` after `RelayMcpBodySchema`.
+ * A body with no `server` goes on as `text`, unchanged. A body with
+ * `server` goes on as the JSON text of `parsed` without `server`. The
+ * message is built from `parsed` and not from `checked`, because a schema
+ * parse can drop a key such as `__proto__` (#585 review), and `JSON.parse`
+ * and the object spread keep it.
+ */
+function relayMcpCall(
+  text: string,
+  parsed: unknown,
+  checked: RelayMcpBody,
+): RelayMcpCall {
+  if (!Object.hasOwn(parsed as object, "server")) {
+    return { server: undefined, message: text };
+  }
+  const { server: _server, ...message } = parsed as Record<string, unknown>;
+  return { server: checked.server, message: JSON.stringify(message) };
 }
 
 export interface HostAgentOptions {
@@ -1216,16 +1247,15 @@ export class HostAgent {
   /**
    * Sends one JSON-RPC message of the husk as `husk.mcp` during turn
    * `turnId`, which came from `turnIdFrom`, and resolves with the answer, or with `unavailable` after
-   * `mcpTimeoutMs`. `body` is the text that the relay got and that passed
-   * `RelayMcpRequestSchema`. It goes into the frame unchanged, not as the
-   * parsed object, because a parse can drop a key such as `__proto__` (#585
-   * review).
+   * `mcpTimeoutMs`. `call` is the checked relay body as `relayMcpCall` gives
+   * it: `server` goes on `husk.mcp` when the body has one, and `message` is
+   * the JSON text of the JSON-RPC message without `server`.
    */
   private requestMcp(
     huskId: string,
     turnId: string,
     turnIdFrom: TurnIdFrom,
-    body: string,
+    call: RelayMcpCall,
   ): Promise<McpAnswer> {
     const requestId = this.newRequestId();
     const head: Omit<HuskMcp, "message"> = {
@@ -1234,9 +1264,10 @@ export class HostAgent {
       huskId,
       turnId,
       turnIdFrom,
+      ...(call.server === undefined ? {} : { server: call.server }),
     };
-    // `body` is one JSON object, so it is a valid JSON value in its place.
-    const frame = `${JSON.stringify(head).slice(0, -1)},"message":${body}}`;
+    // `call.message` is one JSON object, so it is a valid JSON value in its place.
+    const frame = `${JSON.stringify(head).slice(0, -1)},"message":${call.message}}`;
     return this.pend(
       requestId,
       "husk.mcp",
@@ -1578,7 +1609,8 @@ export class HostAgent {
 
   /**
    * Answers one `POST /mcp` body of the husk (#369): 400 for a body that is
-   * not one JSON-RPC message or that names `huskId` or `turnId`, and
+   * not one JSON-RPC message, that names `huskId` or `turnId`, or that has a
+   * `server` that is not an `McpServerName` (#920), and
    * otherwise the control plane's answer with the status of
    * `relayMcpStatus`. `headerTurnId` is the turn that the husk named in the
    * header `x-hd-turn-id` (#618), and goes on with `turnIdFrom: "husk"`; the
@@ -1601,17 +1633,18 @@ export class HostAgent {
         body: unavailable("The body is not JSON."),
       };
     }
-    const checked = RelayMcpRequestSchema.safeParse(parsed);
+    const checked = RelayMcpBodySchema.safeParse(parsed);
     if (!checked.success) {
       return {
         status: RELAY_BAD_REQUEST_STATUS,
         body: unavailable(
-          `The body is not one JSON-RPC message: ${checked.error.message}`,
+          `The body is not one JSON-RPC message with a known server: ${checked.error.message}`,
         ),
       };
     }
+    const call = relayMcpCall(body, parsed, checked.data);
     if (headerTurnId !== null) {
-      const answer = await this.requestMcp(huskId, headerTurnId, "husk", body);
+      const answer = await this.requestMcp(huskId, headerTurnId, "husk", call);
       return { status: relayMcpStatus(answer), body: answer };
     }
     const turnId = this.runningTurns.get(huskId);
@@ -1625,7 +1658,7 @@ export class HostAgent {
       };
       return { status: relayMcpStatus(answer), body: answer };
     }
-    const answer = await this.requestMcp(huskId, turnId, "host", body);
+    const answer = await this.requestMcp(huskId, turnId, "host", call);
     return { status: relayMcpStatus(answer), body: answer };
   }
 

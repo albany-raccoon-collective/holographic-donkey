@@ -38,8 +38,10 @@ import {
   type HuskState,
   type HuskWake,
   type HuskWakeResult,
+  IntegrationNameSchema,
   type Job,
   type JobResult,
+  type McpServerName,
   PORTAL_URL_PATH,
   RELAY_MCP_MAX_BODY_BYTES,
   RELAY_WAKE_MAX_BODY_BYTES,
@@ -5820,6 +5822,92 @@ test("POST /mcp refuses a body over 1 MiB with 413, and a body that is not one J
   }
   expect(cp.mcpRequests).toHaveLength(1);
   expect((await post("{}", "/other")).status).toBe(404);
+});
+
+test("POST /mcp sends the body's server on husk.mcp and a message without server, and refuses an unknown server with 400 and no frame (#920)", async () => {
+  const { cp, wire, post, toRunner } = await mcpSetup();
+  await toRunner(turnStart("turn-1"));
+  const mcpFrames = () =>
+    wire.state.framesFromHost.filter(
+      (f): f is string => typeof f === "string" && f.includes('"husk.mcp"'),
+    );
+
+  // No server: the frame has no server, and the message is the body.
+  const plain = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  expect((await post(plain)).status).toBe(200);
+  expect(cp.mcpRequests.at(-1)?.server).toBeUndefined();
+  expect(Object.hasOwn(JSON.parse(mcpFrames().at(-1) ?? "{}"), "server")).toBe(
+    false,
+  );
+  expect(mcpFrames().at(-1)?.endsWith(`,"message":${plain}}`)).toBe(true);
+
+  // Each known server goes on husk.mcp, and message has no server. A
+  // `__proto__` key in params stays in the frame.
+  const known: McpServerName[] = ["hd", ...IntegrationNameSchema.options];
+  for (const [index, server] of known.entries()) {
+    const id = 10 + index;
+    const params = '{"__proto__":{"x":1},"cursor":"c"}';
+    const answer = await post(
+      `{"jsonrpc":"2.0","id":${id},"server":"${server}","method":"tools/list","params":${params}}`,
+    );
+    expect([server, answer.status]).toEqual([server, 200]);
+    const frame = mcpFrames().at(-1) ?? "";
+    const sent = JSON.parse(frame) as {
+      server?: unknown;
+      message: Record<string, unknown>;
+    };
+    expect(sent.server).toBe(server);
+    expect(Object.hasOwn(sent.message, "server")).toBe(false);
+    expect(frame).toContain(
+      `,"message":{"jsonrpc":"2.0","id":${id},"method":"tools/list","params":${params}}}`,
+    );
+    expect(cp.mcpRequests.at(-1)?.server).toBe(server);
+    expect(cp.mcpRequests.at(-1)?.message).toEqual({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/list",
+      // The fake control plane parses the frame, which drops `__proto__`.
+      params: { cursor: "c" },
+    });
+  }
+  // A notification with a server goes on too.
+  expect(
+    (
+      await post(
+        '{"jsonrpc":"2.0","method":"notifications/initialized","server":"amp"}',
+      )
+    ).status,
+  ).toBe(200);
+  expect(cp.mcpRequests.at(-1)?.server).toBe("amp");
+  expect(cp.mcpRequests.at(-1)?.message).toEqual({
+    jsonrpc: "2.0",
+    method: "notifications/initialized",
+  });
+  const sentCount = cp.mcpRequests.length;
+  const frameCount = mcpFrames().length;
+  expect(sentCount).toBe(known.length + 2);
+
+  // An unknown server, a server that is not a string, or another extra key
+  // gets 400 and never reaches the control plane.
+  for (const body of [
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","server":"slack"}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","server":"HD"}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","server":""}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","server":null}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","server":["hd"]}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized","server":"slack"}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","server":"hd","extra":1}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list","server":"hd","huskId":"husk-2"}',
+  ]) {
+    const refused = await post(body);
+    expect([body, refused.status]).toEqual([body, 400]);
+    expect(refused.body.ok).toBe(false);
+  }
+  expect(cp.mcpRequests).toHaveLength(sentCount);
+  expect(mcpFrames()).toHaveLength(frameCount);
+  // The control plane refused no frame, so the connection stays.
+  expect(wire.invalid).toEqual([]);
+  expect((await post(plain)).status).toBe(200);
 });
 
 test("a POST /mcp call waits for a reconnect and is sent again with its first turnId", async () => {

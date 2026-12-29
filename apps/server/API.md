@@ -925,8 +925,9 @@ The server cannot see GitHub's answer to a `gh` call in the husk, but it stores 
 A comment is the thread's own when all of these are true:
 - Its actor is a login of `mark: same GitHub account` of the thread.
 - GitHub's time of the comment is in a turn of the thread, with 1 minute on each side.
-- The result of a Bash tool call of that turn has the URL of the comment (`#issuecomment-<id>` or `#discussion_r<id>`).
-- The command of that call writes a comment: `gh issue comment`, `gh pr comment`, or `gh api` with `-X POST`, `-X PATCH`, `--method`, `-f`, `-F`, `--field`, `--raw-field`, or `--input`, before a pipe, `;`, `&`, or line end.
+- The result of a Bash tool call of that turn has the URL of the comment (`#issuecomment-<id>` or `#discussion_r<id>`), and the URL of no other comment.
+- The command of that call writes a comment: `gh issue comment`, `gh pr comment`, or `gh api` with `-X POST`, `-X PATCH`, `--method POST`, `--method PATCH`, `-f`, `-F`, `--field`, `--raw-field`, or `--input`, before a pipe, `;`, `&`, or line end.
+- A `gh api` call with `-X GET` or `--method GET`, or to `graphql` with no `mutation`, is a read, not a write.
 
 So a comment by a person, or by another thread with the same login, still wakes the thread.
 Known limit: a comment that the thread posted in another way, such as a `gh api` call with `--jq .id`, still wakes the thread.

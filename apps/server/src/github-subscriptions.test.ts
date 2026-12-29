@@ -17,6 +17,7 @@ import {
   MAX_BATCH_WAIT_MS,
   MAX_MESSAGES_PER_HOUR,
   OUTSIDE_MARK,
+  onlyComment,
   SAME_ACCOUNT_MARK,
   UNTRUSTED_LINE,
   writesComment,
@@ -251,6 +252,23 @@ function ghCalls(start: TurnStart): ClaudeCodeEvent[] {
       ),
       ...bash("toolu_4", `echo ${commentUrl(44)}`, commentUrl(44)),
       ...bash("toolu_6", "gh pr comment 7 --body-file note.md", commentUrl(47)),
+      // Reads with a field, and a write with a read in one command (#963
+      // review).
+      ...bash(
+        "toolu_8",
+        'gh api graphql -f query=\'{ repository(owner: "o", name: "r") { issue(number: 7) { comments(last: 1) { nodes { url } } } } }\'',
+        JSON.stringify({ data: { nodes: [{ url: commentUrl(48) }] } }),
+      ),
+      ...bash(
+        "toolu_9",
+        "gh api --method GET repos/o/r/issues/7/comments -F per_page=100",
+        JSON.stringify([{ html_url: commentUrl(49) }]),
+      ),
+      ...bash(
+        "toolu_10",
+        "gh pr comment 7 --body ok && gh api repos/o/r/issues/7/comments --jq '.[].html_url'",
+        `${commentUrl(50)}\n${commentUrl(51)}\n${commentUrl(50)}`,
+      ),
       ...bash(
         "toolu_7",
         "gh api -X POST repos/x/y/pulls/7/comments/42/replies --input reply.json",
@@ -1215,6 +1233,11 @@ describe("message text", () => {
       event({ ...own, key: "comment:45", excerpt: "other thread 45" }),
       // The URL of comment 41 starts with the URL of comment 4.
       event({ ...own, key: "comment:4", excerpt: "short 4" }),
+      // Listed by a gh api graphql read, a GET with a field, and a read
+      // after a write in one command.
+      event({ ...own, key: "comment:48", excerpt: "graphql 48" }),
+      event({ ...own, key: "comment:49", excerpt: "get 49" }),
+      event({ ...own, key: "comment:51", excerpt: "compound 51" }),
       // The URL is in the result of a write, but another person wrote it.
       event({ key: "comment:47", at: new Date(turnStart), excerpt: "dana 47" }),
       // GitHub's time is long after the turn.
@@ -1238,12 +1261,15 @@ describe("message text", () => {
       "printed 44",
       "other thread 45",
       "short 4",
+      "graphql 48",
+      "get 49",
+      "compound 51",
       "dana 47",
       "late 46",
     ]) {
       expect(text).toContain(`\n${excerpt}\n`);
     }
-    expect(blocks(text)).toHaveLength(6);
+    expect(blocks(text)).toHaveLength(9);
   });
 
   test("only own comments: no message, and a later comment by a person still wakes the thread (#941)", async () => {
@@ -1927,6 +1953,8 @@ describe("writesComment (#941)", () => {
       "gh api --method POST repos/o/r/issues/7/comments --input c.json",
       "gh api -X PATCH repos/o/r/issues/comments/9 --field body=y",
       "gh api -XPOST repos/o/r/issues/7/comments",
+      "gh api graphql -f query='mutation { addComment(input: {}) { clientMutationId } }'",
+      "gh api repos/o/r/issues/7/comments --jq .id; gh api -f body=x repos/o/r/issues/7/comments",
     ]) {
       expect([command, writesComment(command)]).toEqual([command, true]);
     }
@@ -1938,9 +1966,27 @@ describe("writesComment (#941)", () => {
       "echo gh issue",
       "gh api repos/o/r/issues/7/comments | grep -F issuecomment",
       "gh api repos/o/r/issues/7/comments; cut -f 1 x",
+      "gh api graphql -f query='{ viewer { login } }'",
+      "gh api --method GET repos/o/r/issues/7/comments -F per_page=100",
+      "gh api -X GET repos/o/r/issues/7/comments -f per_page=100",
     ]) {
       expect([command, writesComment(command)]).toEqual([command, false]);
     }
+  });
+
+  test("onlyComment names the one comment of a result, and none for two (#963 review)", () => {
+    expect(onlyComment(`${REPO}/issues/7#issuecomment-41\n`)).toBe(
+      "issuecomment-41",
+    );
+    // The same comment two times, as in a review comment's JSON.
+    expect(
+      onlyComment(
+        '{"html_url":"x/pull/7#discussion_r42","_links":{"html":{"href":"x/pull/7#discussion_r42"}}}',
+      ),
+    ).toBe("discussion_r42");
+    expect(onlyComment("x#issuecomment-41 x#issuecomment-410")).toBeUndefined();
+    expect(onlyComment("x#issuecomment-41 x#discussion_r41")).toBeUndefined();
+    expect(onlyComment("no comment")).toBeUndefined();
   });
 });
 

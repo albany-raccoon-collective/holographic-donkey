@@ -298,18 +298,45 @@ const COMMENT_IDS: Partial<
 
 /**
  * Whether a shell command writes a comment with `gh` (#941): `gh issue
- * comment`, `gh pr comment`, or `gh api` with a POST or PATCH, or with a
- * field, which makes `gh api` send a POST. A `gh api` read is not a write,
- * so the comments that it lists stay the comments of others. The flag must
- * be in the same command as `gh api`, before a pipe, `;`, `&`, or line end.
+ * comment`, `gh pr comment`, or a `gh api` write. A `gh api` call is a write
+ * with a POST or PATCH, or with a field, which makes `gh api` send a POST,
+ * in the same command as `gh api` (before a pipe, `;`, `&`, or line end).
+ * It is not a write with `-X GET` or `--method GET`, or to the `graphql`
+ * endpoint with no `mutation`. A read lists the comments of others, so it
+ * must not count. A compound command can still have a read: `onlyComment`
+ * checks its result.
  */
 export function writesComment(command: string): boolean {
-  return (
-    /\bgh\s+(?:issue|pr)\s+comment\b/.test(command) ||
-    /\bgh\s+api\b[^|;&\n]*?(?:\s-X\s*(?:POST|PATCH)\b|\s--method[\s=]+(?:POST|PATCH)\b|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b)/i.test(
-      command,
-    )
+  if (/\bgh\s+(?:issue|pr)\s+comment\b/.test(command)) return true;
+  for (const call of command.matchAll(/\bgh\s+api\b[^|;&\n]*/g)) {
+    const text = call[0];
+    if (/\s(?:-X\s*|--method[\s=]+)GET\b/i.test(text)) continue;
+    if (/\sgraphql\b/.test(text) && !/\bmutation\b/.test(text)) continue;
+    if (
+      /\s-X\s*(?:POST|PATCH)\b|\s--method[\s=]+(?:POST|PATCH)\b|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b/i.test(
+        text,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The one comment that a tool result names (#941), as `issuecomment-<id>`
+ * or `discussion_r<id>`, or undefined when it names none or more than one.
+ * The result of one write names one comment. A result with more, such as
+ * the output of a write and a read in one command, does not count.
+ */
+export function onlyComment(text: string): string | undefined {
+  const ids = new Set(
+    Array.from(
+      text.matchAll(/#(issuecomment-|discussion_r)([0-9]+)/g),
+      (m) => `${m[1]}${m[2]}`,
+    ),
   );
+  return ids.size === 1 ? [...ids][0] : undefined;
 }
 
 /** The text of a `tool_result` block's content. */
@@ -878,8 +905,8 @@ export class GithubSubscriptions {
    * - GitHub's time of the comment is in a turn of the thread, with
    *   `OWN_COMMENT_MARGIN_MS` on each side,
    * - the result of a Bash tool call of that turn has the comment's URL
-   *   fragment, and the command of that call writes a comment
-   *   (`writesComment`).
+   *   fragment, and no other comment (`onlyComment`), and the command of
+   *   that call writes a comment (`writesComment`).
    * A comment of a person, or of another thread with the same login, is not
    * in a result of this thread's write, so it still wakes the thread.
    */
@@ -913,14 +940,12 @@ export class GithubSubscriptions {
         fragment,
       ],
     );
-    // The fragment of comment 12 is also the start of comment 123.
-    const exact = new RegExp(`${fragment}(?![0-9])`);
     for (const result of results) {
       for (const block of contentBlocks(result.event)) {
         if (
           block.type !== "tool_result" ||
           typeof block.tool_use_id !== "string" ||
-          !exact.test(resultText(block.content))
+          onlyComment(resultText(block.content)) !== fragment.slice(1)
         ) {
           continue;
         }

@@ -47,10 +47,11 @@ export type IntegrationView = z.infer<typeof IntegrationViewSchema>;
 /**
  * Discord in `GET /api/integrations` (#496). Discord uses one bot for the
  * server, which an admin sets, so it has no state for each user and no
- * connect. `available` is true only when the bot token is set.
+ * connect. It is not in the `integrations` list, which holds only the
+ * integrations that a user connects. `available` is true only when the bot
+ * token is set.
  */
 export const DiscordIntegrationViewSchema = z.strictObject({
-  name: z.literal("discord"),
   available: z.boolean(),
 });
 export type DiscordIntegrationView = z.infer<
@@ -59,9 +60,9 @@ export type DiscordIntegrationView = z.infer<
 
 /** The response of `GET /api/integrations`. */
 export const IntegrationListResponseSchema = z.strictObject({
-  integrations: z.array(
-    z.union([IntegrationViewSchema, DiscordIntegrationViewSchema]),
-  ),
+  integrations: z.array(IntegrationViewSchema),
+  /** Added by #496. The server always sends it. */
+  discord: DiscordIntegrationViewSchema.optional(),
 });
 export type IntegrationListResponse = z.infer<
   typeof IntegrationListResponseSchema

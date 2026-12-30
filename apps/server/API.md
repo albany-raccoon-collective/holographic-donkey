@@ -627,7 +627,7 @@ The integration gateway (#495, #491 I1 A1). A user connects an integration one t
 
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
-| `GET /api/integrations` | | `{ integrations: { name, available, state, connectedAt, lastUsedAt }[] }` | `name` is `notion` or `amp`. `state` is `not-connected`, `connected`, or `needs-sign-in` (the grant ended, such as after `invalid_grant`). No grant value. |
+| `GET /api/integrations` | | `{ integrations: { name, available, state, connectedAt, lastUsedAt }[], discord: { available } }` | `name` is `notion` or `amp`. `state` is `not-connected`, `connected`, or `needs-sign-in` (the grant ended, such as after `invalid_grant`). No grant value. |
 | `POST /api/me/integrations/:name/connect` | `{}` | `{ url }` | **(reauth)** Send the browser to `url`, the integration's sign-in page. The first connect registers the server as an OAuth client of the integration's issuer (dynamic client registration) and keeps that client. The URL has PKCE S256, `state`, and `resource`. 409 `conflict` when the server does not serve the integration, or the integration's OAuth server could not be read. |
 | `GET /api/integrations/:name/callback?code&state&iss` | | 303 to `/settings/integrations?integration=<name>&result=connected\|denied\|failed` | The integration sends the browser here. `state` is single use, bound to the user and the session, and expires after 10 minutes. It replaces the CSRF token for this one route. `iss` must be the issuer, and must be there when the issuer says that it sends it (RFC 9207). |
 | `DELETE /api/me/integrations/:name` | | 204 | **(reauth)** Removes the grant. 404 when it is not connected. |
@@ -654,7 +654,7 @@ Discord (#496, #491 I2 A, I3 A) uses one bot for the server, which an admin sets
 | `PUT /api/projects/:id/integrations/discord/channels` | `{ channelIds: string[] }` | as `GET` | **(reauth)** Owner only. Replaces the allowlist. Each ID is a Discord snowflake (17 to 20 digits), at most 50, each one time. The server reads each channel one time with `GET /channels/{id}`. 400 for an unknown channel, a channel that the bot cannot see, or a DM. 409 when no bot is set. |
 
 - `inviteUrl` is `https://discord.com/oauth2/authorize?client_id=<botUserId>&scope=bot&permissions=274877975552`: View Channel, Send Messages, Read Message History, and Send Messages in Threads.
-- `GET /api/integrations` has `{ name: "discord", available }` as its last entry. `available` is true only when the bot token is set.
+- `GET /api/integrations` has the field `discord: { available }`, apart from the `integrations` list of the user integrations. `available` is true only when the bot token is set.
 - A project uses Discord only when its integrations list has `discord` and its allowlist is not empty, and the bot token is set. Else a husk call gets "integration not available", and `turn.start` does not name `discord`. `write` in the integrations list is the read-only switch.
 - **Tools.** `discord_list_channels` (the allowlist), `discord_read_messages` `{ channelId, limit? (1 to 50, default 25), before? }`, `discord_read_thread` `{ threadId, limit? }`, `discord_send_message` `{ channelId, content }`, and `discord_reply` `{ channelId, messageId, content }`. The two send tools run only with `write: true`.
 - **Allowlist.** A channel or thread is allowed only if its ID is on the allowlist, or it is a thread whose `parent_id` (read from Discord) is on the allowlist. Else the tool call gets a tool error, and no message is read or sent.

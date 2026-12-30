@@ -122,13 +122,6 @@ export interface IntegrationView {
   lastUsedAt: string | null;
 }
 
-/** Discord in `GET /api/integrations` (#496): no state for each user. */
-export interface DiscordView {
-  name: "discord";
-  /** True if an admin set the bot token. */
-  available: boolean;
-}
-
 export interface ProjectIntegration {
   name: IntegrationName;
   /** False is read-only mode (#491 I4). */
@@ -387,7 +380,7 @@ export class Integrations {
   // --- Storage views ---
 
   /** The integrations of one user, with their states. Never a value. */
-  async list(userId: string): Promise<(IntegrationView | DiscordView)[]> {
+  async list(userId: string): Promise<IntegrationView[]> {
     const rows = await this.deps.db.query<{
       integration: string;
       state: "connected" | "needs-sign-in";
@@ -398,11 +391,7 @@ export class Integrations {
        FROM integration_grants WHERE user_id = $1`,
       [userId],
     );
-    const discord: DiscordView = {
-      name: "discord",
-      available: (await this.deps.discord?.available()) === true,
-    };
-    const users = USER_INTEGRATIONS.map((name): IntegrationView => {
+    return USER_INTEGRATIONS.map((name): IntegrationView => {
       const row = rows.find((r) => r.integration === name);
       return {
         name,
@@ -414,7 +403,11 @@ export class Integrations {
           : null,
       };
     });
-    return [...users, discord];
+  }
+
+  /** Discord in `GET /api/integrations` (#496): no state for each user. */
+  async discordView(): Promise<{ available: boolean }> {
+    return { available: (await this.deps.discord?.available()) === true };
   }
 
   /** The integrations that the threads of a project can use. */

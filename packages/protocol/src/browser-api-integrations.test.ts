@@ -188,24 +188,29 @@ describe("Discord schemas (#496)", () => {
   const id = "123456789012345678";
   const guild = "223456789012345678";
 
-  test("the list has Discord with only name and available", () => {
+  test("the list has Discord apart from the user integrations, with only available", () => {
     const body: IntegrationListResponse = {
-      integrations: [
-        ...list.integrations,
-        { name: "discord", available: true },
-      ],
+      ...list,
+      discord: { available: true },
     };
     expect(IntegrationListResponseSchema.parse(body)).toEqual(body);
     for (const bad of [
-      { name: "discord" },
-      { name: "discord", available: true, state: "connected" },
-      { name: "discord", available: true, botToken: "test-token-not-real" },
+      {},
+      { available: "yes" },
+      { available: true, state: "connected" },
+      { available: true, botToken: "test-token-not-real" },
     ]) {
       expect(
-        IntegrationListResponseSchema.safeParse({ integrations: [bad] })
+        IntegrationListResponseSchema.safeParse({ ...list, discord: bad })
           .success,
       ).toBe(false);
     }
+    // Discord is never an entry of the user list.
+    expect(
+      IntegrationListResponseSchema.safeParse({
+        integrations: [{ name: "discord", available: true }],
+      }).success,
+    ).toBe(false);
   });
 
   test("the bot body and response", () => {
@@ -320,9 +325,7 @@ test("no schema has a field for a grant, a token, or a secret, except the write-
   );
   expect(all.has("IntegrationConnectResponseSchema.url")).toBe(true);
   expect(all.has("DiscordBotResponseSchema.inviteUrl")).toBe(true);
-  expect(all.has("IntegrationListResponseSchema.integrations[].name")).toBe(
-    true,
-  );
+  expect(all.has("IntegrationListResponseSchema.discord.available")).toBe(true);
   // The token goes in only in the body of the admin's PUT (#496).
   expect(
     [...all].filter((path) =>

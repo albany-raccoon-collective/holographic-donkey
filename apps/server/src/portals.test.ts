@@ -1042,6 +1042,38 @@ test("a request does not get an idle portal socket that closed in the same tick 
   expect(closeIdle).toBe(false);
 });
 
+test("the close of the portals destroys every idle portal socket", async () => {
+  const { alice, newThread } = await setup();
+  const portals = h.app.services.portals as unknown as {
+    agents: Map<string, { agent: http.Agent }>;
+    sockets: Map<string, Set<{ destroyed: boolean }>>;
+    close(): void;
+  };
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  // The husk holds the replies until all 4 requests arrive, so the
+  // requests use 4 sockets.
+  slowGate.until = 4;
+  const replies = await Promise.all(
+    [0, 1, 2, 3].map((i) => portal(`/slow-${i}`, { host, cookie })),
+  );
+  expect(replies.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+  const idle = () =>
+    [...portals.agents.values()].flatMap(({ agent }) =>
+      Object.values(agent.freeSockets).flat(),
+    );
+  await until(() => idle().length === 4);
+  const sockets = [...portals.sockets.values()].flatMap((set) => [...set]);
+  expect(sockets).toHaveLength(4);
+  portals.close();
+  // Each destroyed socket leaves its agent at once. A loop over the agent's
+  // own list by index skips every second socket.
+  expect(sockets.filter((socket) => !socket.destroyed)).toHaveLength(0);
+});
+
 test("an open that waits for a portal slot gets one when the look at `free` misses the idle socket (#886)", async () => {
   const { alice, newThread } = await setup();
   const portals = h.app.services.portals as unknown as {

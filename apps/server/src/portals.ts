@@ -596,6 +596,12 @@ export class Portals {
   close(): void {
     for (const timer of this.releaseTimers.values()) clearInterval(timer);
     this.releaseTimers.clear();
+    // Each destroyed socket leaves its agent at once (`agentRemove`). The
+    // agent's `destroy` loops over its own lists by index, so it would skip
+    // every second socket. Thus destroy the sockets from a copy first.
+    for (const set of this.sockets.values()) {
+      for (const socket of [...set]) socket.destroy();
+    }
     for (const { agent } of this.agents.values()) agent.destroy();
     this.agents.clear();
     this.server.close();

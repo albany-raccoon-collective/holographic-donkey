@@ -46,6 +46,7 @@ import {
 import { HostHub } from "./hub.ts";
 import { HuskMcpCalls } from "./husk-mcp.ts";
 import { HuskServices } from "./husk-services.ts";
+import { Integrations } from "./integrations.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import { createMcpEndpoint } from "./mcp.ts";
@@ -57,6 +58,7 @@ import { adminRoutes } from "./routes/admin.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { githubConnections, githubRoutes } from "./routes/github.ts";
 import { githubSubscriptionRoutes } from "./routes/github-subscriptions.ts";
+import { integrationRoutes } from "./routes/integrations.ts";
 import { meRoutes } from "./routes/me.ts";
 import { peerRoutes } from "./routes/peers.ts";
 import { projectRoutes } from "./routes/projects.ts";
@@ -101,6 +103,8 @@ export interface AppDeps {
   mcpTools?: (s: Services) => McpTool[];
   /** Test hooks of the thread stream, terminal, and portal sockets. */
   socketHooks?: SocketHooks;
+  /** Where the integrations' OAuth and MCP requests go. Tests use a fake. */
+  integrationFetch?: typeof fetch;
 }
 
 type ThreadStreamData = {
@@ -231,6 +235,16 @@ export function createApp(deps: AppDeps): App {
     now,
     projectSecrets: (projectId) => secrets.projectValues(projectId),
   });
+  const integrations = new Integrations({
+    db,
+    box: deps.box,
+    log,
+    audit: partial.audit,
+    webOrigin: config.webOrigin,
+    config: config.integrations,
+    now,
+    fetch: deps.integrationFetch,
+  });
   const turns = new Turns({
     db,
     box: deps.box,
@@ -243,6 +257,8 @@ export function createApp(deps: AppDeps): App {
     agentLimits: config.agentLimits,
     templates,
     secretValues: (threadId) => secrets.valuesFor(threadId),
+    integrations: (threadId, senderUserId) =>
+      integrations.forTurn(threadId, senderUserId),
     jobTimeoutMs: deps.jobTimeoutMs,
     turnStartTimeoutMs: deps.turnStartTimeoutMs,
     runnerAcceptsTimeoutMs: deps.runnerAcceptsTimeoutMs,
@@ -312,6 +328,7 @@ export function createApp(deps: AppDeps): App {
     ...partial,
     wakes,
     store: new ObjectStore({ db, now }),
+    integrations,
     githubEvents,
     githubPoller,
     githubSubscriptions,
@@ -404,6 +421,8 @@ export function createApp(deps: AppDeps): App {
     db,
     log,
     call: (caller, message) => mcp.call(caller, message),
+    integration: (caller, name, message) =>
+      integrations.call(caller, name, message),
     rates: new HuskCallRates(
       () => config.agentLimits,
       () => now().getTime(),
@@ -417,6 +436,7 @@ export function createApp(deps: AppDeps): App {
     ...meRoutes(services),
     ...adminRoutes(services),
     ...githubRoutes(services),
+    ...integrationRoutes(services),
     ...projectRoutes(services),
     ...secretRoutes(services),
     ...storeRoutes(services),

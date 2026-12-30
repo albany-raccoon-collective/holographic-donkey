@@ -11,6 +11,7 @@ import {
   HUSK_DELETED_REASON,
   type HuskSize,
   type HuskStateReport,
+  type IntegrationName,
   type JobError,
   type JobResult,
   LineDecoder,
@@ -253,6 +254,14 @@ export interface TurnsDeps {
   templates: Templates;
   /** The secrets that a husk of the thread can have, to mask in its events (#91) and in host error text (#299). */
   secretValues: (threadId: string) => Promise<SecretMaskEntry[]>;
+  /**
+   * The integrations of a turn's `turn.start` (#493, #495): the names only,
+   * never a grant value. Absent or empty gives no field.
+   */
+  integrations?: (
+    threadId: string,
+    senderUserId: string,
+  ) => Promise<IntegrationName[]>;
   /**
    * How long a turn waits for a job result before it fails, for all job
    * kinds. Default: `defaultJobTimeoutMs` of the job (#883).
@@ -3852,6 +3861,19 @@ export class Turns {
       ]);
     }
     const effort = turnEffort(turn);
+    // The integrations that the sender can use in this turn (#495). A
+    // failed read gives none: the turn runs without them.
+    const integrations = this.deps.integrations
+      ? await this.deps
+          .integrations(threadId, turn.sender_user_id as string)
+          .catch((error: unknown) => {
+            this.deps.log.error("turn integrations not read", {
+              turnId,
+              errorName: error instanceof Error ? error.name : "unknown",
+            });
+            return [] as IntegrationName[];
+          })
+      : [];
     const start: TurnStart = {
       type: "turn.start",
       threadId,
@@ -3869,6 +3891,7 @@ export class Turns {
       ghToken,
       // The runner sets HD_TURN_ID, so the husk names its turn (#617).
       turnIdEnv: true,
+      ...(integrations.length > 0 && { integrations }),
     };
     let message = start;
     const needsReport = TURN_START_OPTIONAL_FIELDS.some(

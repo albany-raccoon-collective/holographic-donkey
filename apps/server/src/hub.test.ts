@@ -17,8 +17,6 @@ import { createTestDb, type Db } from "./db.ts";
 import {
   HostHub,
   type HubHandlers,
-  INTEGRATION_NOT_AVAILABLE,
-  INTEGRATION_NOT_AVAILABLE_CODE,
   MAX_PORTAL_CHANNELS,
   MAX_PORTAL_WAITERS,
   PortalBusyError,
@@ -414,7 +412,7 @@ test("husk.mcp gets one husk.mcp.result: no-active-turn for a husk of no host or
   expect(calls).toEqual(["host-1:husk-1", "host-1:husk-1"]);
 });
 
-test("husk.mcp with a server other than hd gets the JSON-RPC error integration not available and never reaches the HD tools; hd and no server reach them (#920)", async () => {
+test("husk.mcp of every server goes to the mcp handler with its server name, which answers it (#920, #495)", async () => {
   await huskRow("husk-1");
   const seen: HuskMcp[] = [];
   mcpHandler = async (_hostId, request) => {
@@ -424,7 +422,7 @@ test("husk.mcp with a server other than hd gets the JSON-RPC error integration n
       answer: {
         jsonrpc: "2.0",
         id: "id" in request.message ? request.message.id : 0,
-        result: { tools: [] },
+        result: { server: request.server ?? "none" },
       },
     };
   };
@@ -434,9 +432,8 @@ test("husk.mcp with a server other than hd gets the JSON-RPC error integration n
     id,
     method: "tools/list",
   });
-  for (const [index, server] of (
-    ["amp", "notion", "discord"] as const
-  ).entries()) {
+  const servers = [undefined, "hd", "amp", "notion", "discord"] as const;
+  for (const [index, server] of servers.entries()) {
     expect(
       await agent.callMcp("husk-1", "turn-1", list(index), "host", server),
     ).toEqual({
@@ -444,41 +441,21 @@ test("husk.mcp with a server other than hd gets the JSON-RPC error integration n
       answer: {
         jsonrpc: "2.0",
         id: index,
-        error: {
-          code: INTEGRATION_NOT_AVAILABLE_CODE,
-          message: INTEGRATION_NOT_AVAILABLE,
-        },
+        result: { server: server ?? "none" },
       },
     });
-    // A notification has no id, so it gets no error: it is dropped.
-    expect(
-      await agent.callMcp(
-        "husk-1",
-        "turn-1",
-        { jsonrpc: "2.0", method: "notifications/initialized" },
-        "husk",
-        server,
-      ),
-    ).toEqual({ ok: true, accepted: true });
   }
-  expect(INTEGRATION_NOT_AVAILABLE).toBe("integration not available");
-  expect(seen).toEqual([]);
-
-  // No server and server "hd" go to the HD tools, as before.
-  const answered = (id: number) => ({
-    ok: true as const,
-    answer: { jsonrpc: "2.0" as const, id, result: { tools: [] } },
-  });
-  expect(await agent.callMcp("husk-1", "turn-1", list(10))).toEqual(
-    answered(10),
+  expect(seen.map((r) => [r.server, r.message])).toEqual(
+    servers.map((server, index) => [server, list(index)]),
   );
+  // A husk that is not on this host never reaches the handler.
   expect(
-    await agent.callMcp("husk-1", "turn-1", list(11), "host", "hd"),
-  ).toEqual(answered(11));
-  expect(seen.map((r) => [r.server, r.message])).toEqual([
-    [undefined, list(10)],
-    ["hd", list(11)],
-  ]);
+    await agent.callMcp("husk-other", "turn-1", list(9), "host", "notion"),
+  ).toEqual({
+    ok: false,
+    error: { code: "no-active-turn", message: "This host has no such husk." },
+  });
+  expect(seen.length).toBe(servers.length);
   // The connection stays open.
   expect(hub.isConnected("host-1")).toBe(true);
 });

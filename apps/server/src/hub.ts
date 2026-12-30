@@ -3,7 +3,6 @@ import {
   type ControlPlaneMessage,
   ControlPlaneMessageSchema,
   checkProtocolVersion,
-  DEFAULT_MCP_SERVER,
   decodeHostMessage,
   decodeStreamFrame,
   type EnvAnswer,
@@ -16,7 +15,6 @@ import {
   type HuskStateReport,
   type HuskWake,
   type HuskWakeResult,
-  huskMcpServer,
   type InstanceKind,
   type Job,
   PROTOCOL_VERSION,
@@ -76,8 +74,9 @@ export interface HubHandlers {
    */
   env(hostId: string, huskId: string): Promise<EnvAnswer>;
   /**
-   * Answers `husk.mcp` for a husk on this host (#370). The hub has checked
-   * that the husk is on this host.
+   * Answers `husk.mcp` for a husk on this host (#370), for the HD tools
+   * and for each integration (#495). The hub has checked that the husk is
+   * on this host.
    */
   mcp(hostId: string, request: HuskMcp): Promise<HuskMcpResult["response"]>;
   /**
@@ -113,35 +112,6 @@ interface Connection {
   timer?: ReturnType<typeof setInterval>;
   /** Frames are handled one at a time, in order. */
   queue: Promise<void>;
-}
-
-/**
- * The text of the JSON-RPC error for a `husk.mcp` call to an integration
- * (#920). The gateway (#495) does not exist yet, so only `hd` answers.
- */
-export const INTEGRATION_NOT_AVAILABLE = "integration not available";
-
-/** The JSON-RPC error code of `INTEGRATION_NOT_AVAILABLE`: "Method not found". */
-export const INTEGRATION_NOT_AVAILABLE_CODE = -32601;
-
-/**
- * The answer to a `husk.mcp` call whose `server` is not `hd` (#920): a
- * request gets the JSON-RPC error `INTEGRATION_NOT_AVAILABLE`, and a
- * notification is accepted and dropped. The call never reaches the HD tools.
- */
-function integrationNotAvailable(message: HuskMcp): HuskMcpResult["response"] {
-  if (!("id" in message.message)) return { ok: true, accepted: true };
-  return {
-    ok: true,
-    answer: {
-      jsonrpc: "2.0",
-      id: message.message.id,
-      error: {
-        code: INTEGRATION_NOT_AVAILABLE_CODE,
-        message: INTEGRATION_NOT_AVAILABLE,
-      },
-    },
-  };
 }
 
 /** The rule of `HostHub.isVmHost`, for one connection. */
@@ -901,11 +871,9 @@ export class HostHub {
               message: "This host has no such husk.",
             },
           }
-        : huskMcpServer(message) !== DEFAULT_MCP_SERVER
-          ? integrationNotAvailable(message)
-          : this.handlers
-            ? await this.handlers.mcp(hostId, message)
-            : unavailable("The control plane is starting.");
+        : this.handlers
+          ? await this.handlers.mcp(hostId, message)
+          : unavailable("The control plane is starting.");
     } catch (error) {
       this.log.error("husk mcp call failed", {
         hostId,

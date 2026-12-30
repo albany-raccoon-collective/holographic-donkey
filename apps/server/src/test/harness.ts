@@ -467,6 +467,8 @@ export async function startServer(
     agentLimits?: Partial<AgentLimits>;
     portalDomain?: string;
     mcpTools?: AppDeps["mcpTools"];
+    /** The integrations that the server serves (#495). Default: none. */
+    integrations?: Config["integrations"];
   } = {},
   kept?: Kept,
 ): Promise<Harness> {
@@ -504,6 +506,7 @@ export async function startServer(
     webDistDir: options.webDistDir,
     autoUpdateStatusFile: options.autoUpdateStatusFile,
     releaseFile: options.releaseFile,
+    integrations: options.integrations,
   };
   const github = new FakeGithub(() => clock.t);
   const anthropic = new FakeAnthropic();

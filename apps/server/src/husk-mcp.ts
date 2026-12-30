@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import type {
-  HuskMcp,
-  HuskMcpResult,
-  JsonRpcResponse,
+import {
+  type HuskMcp,
+  type HuskMcpResult,
+  huskMcpServer,
+  type IntegrationName,
+  type JsonRpcResponse,
 } from "@holographic-donkey/protocol";
 import type { HuskCallRates } from "./agent-limits.ts";
 import type { Db } from "./db.ts";
+import { type GatewayCaller, integrationNotAvailable } from "./integrations.ts";
 import type { Logger } from "./log.ts";
 import type { RpcOutcome } from "./mcp.ts";
 import { type McpCaller, toolError } from "./mcp-tools.ts";
@@ -57,6 +60,16 @@ export class HuskMcpCalls {
         caller: McpCaller,
         message: HuskMcp["message"],
       ) => Promise<RpcOutcome>;
+      /**
+       * Runs one JSON-RPC message for an integration (#495), as the sender of
+       * the running turn: `Integrations.call`. Absent: every integration
+       * gets "integration not available".
+       */
+      integration?: (
+        caller: GatewayCaller,
+        name: IntegrationName,
+        message: HuskMcp["message"],
+      ) => Promise<Answer>;
       /** The husk call rates (#371). */
       rates: HuskCallRates;
       /** Milliseconds, for the expiry of the kept answers. */
@@ -190,6 +203,21 @@ export class HuskMcpCalls {
           },
         };
       }
+    }
+    const server = huskMcpServer(request);
+    if (server !== "hd") {
+      // An integration (#495): only the grant of this turn's sender.
+      if (!this.deps.integration) return integrationNotAvailable(message);
+      return this.deps.integration(
+        {
+          userId: turn.sender_user_id,
+          threadId: turn.thread_id,
+          turnId: turn.id,
+          huskId: request.huskId,
+        },
+        server,
+        message,
+      );
     }
     const outcome = await this.deps.call(caller, message);
     if ("accepted" in outcome) return outcome;

@@ -12,6 +12,7 @@ import type { GithubEventStore, GithubPoller } from "./github-events.ts";
 import type { GithubSubscriptions } from "./github-subscriptions.ts";
 import type { HostHub } from "./hub.ts";
 import type { HuskServices } from "./husk-services.ts";
+import type { Integrations } from "./integrations.ts";
 import type { Kv } from "./kv.ts";
 import type { Logger } from "./log.ts";
 import type { PeerInbox } from "./peers.ts";
@@ -56,5 +57,7 @@ export interface Services {
   wakes: Wakes;
   /** The object store for husks (#773). */
   store: ObjectStore;
+  /** The integration gateway and its grants (#495). */
+  integrations: Integrations;
   now: () => Date;
 }

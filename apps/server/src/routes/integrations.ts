@@ -1,0 +1,210 @@
+import {
+  type IntegrationName,
+  IntegrationNameSchema,
+} from "@holographic-donkey/protocol";
+import { z } from "zod";
+import {
+  type AuthedCtx,
+  body,
+  HttpError,
+  json,
+  noContent,
+  type Route,
+} from "../http.ts";
+import {
+  IntegrationError,
+  type IntegrationView,
+  type ProjectIntegration,
+  USER_INTEGRATIONS,
+} from "../integrations.ts";
+import type { Services } from "../services.ts";
+import { ownedProject } from "./projects.ts";
+
+// The integration routes (#495), in the style of the secrets routes. The
+// answers hold states and names, never a grant value.
+
+/** The body of `PUT /api/projects/:id/integrations`. */
+const PutProjectIntegrationsSchema = z.strictObject({
+  integrations: z
+    .array(
+      z.strictObject({
+        name: IntegrationNameSchema,
+        /** False is read-only mode (#491 I4). */
+        write: z.boolean(),
+      }),
+    )
+    .refine(
+      (list) => new Set(list.map((item) => item.name)).size === list.length,
+      "Each integration may be in the list only one time.",
+    ),
+});
+
+const ConnectSchema = z.strictObject({});
+
+export interface IntegrationListResponse {
+  integrations: IntegrationView[];
+}
+
+export interface IntegrationConnectResponse {
+  /** The sign-in page of the integration. The browser goes there. */
+  url: string;
+}
+
+export interface ProjectIntegrationsResponse {
+  integrations: ProjectIntegration[];
+}
+
+export function integrationRoutes(s: Services): Route[] {
+  const authed = (ctx: unknown) => (ctx as AuthedCtx).auth;
+  /** A user integration name from the path, or 404. */
+  const userIntegration = (ctx: unknown): IntegrationName => {
+    const name = (ctx as AuthedCtx).params.name;
+    if (!(USER_INTEGRATIONS as readonly string[]).includes(name ?? "")) {
+      throw new HttpError("not-found", "No such integration.");
+    }
+    return name as IntegrationName;
+  };
+  const projectId = async (ctx: unknown) =>
+    (
+      await ownedProject(
+        s,
+        authed(ctx).user.id,
+        (ctx as AuthedCtx).params.id as string,
+      )
+    ).id as string;
+
+  return [
+    {
+      method: "GET",
+      pattern: "/api/integrations",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({
+          integrations: await s.integrations.list(authed(ctx).user.id),
+        } satisfies IntegrationListResponse),
+    },
+    {
+      method: "POST",
+      pattern: "/api/me/integrations/:name/connect",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        await body(ctx, ConnectSchema);
+        const name = userIntegration(ctx);
+        if (!s.integrations.available(name)) {
+          throw new HttpError(
+            "conflict",
+            `This server does not serve the ${name} integration.`,
+          );
+        }
+        const { user, session } = authed(ctx);
+        try {
+          return json({
+            url: await s.integrations.connect(user.id, session.id, name),
+          } satisfies IntegrationConnectResponse);
+        } catch (error) {
+          // Only a text that this server wrote: never a value.
+          s.log.warn("integration sign-in not started", {
+            integration: name,
+            errorName: error instanceof Error ? error.name : "unknown",
+            ...(error instanceof IntegrationError && { reason: error.message }),
+          });
+          throw new HttpError(
+            "conflict",
+            error instanceof IntegrationError
+              ? `The ${name} sign-in could not start: ${error.message}`
+              : `The ${name} sign-in could not start. Try again later.`,
+          );
+        }
+      },
+    },
+    {
+      // The integration sends the browser here with GET, which has no CSRF
+      // header. The single-use `state`, bound to this user and session,
+      // stands in for it, with PKCE.
+      method: "GET",
+      pattern: "/api/integrations/:name/callback",
+      access: ["active"],
+      handler: async (ctx) => {
+        const name = userIntegration(ctx);
+        const { user, session } = authed(ctx);
+        let result: "connected" | "denied" | "failed";
+        try {
+          result = await s.integrations.callback(
+            user.id,
+            session.id,
+            name,
+            ctx.url.searchParams,
+            ctx.ip,
+          );
+        } catch (error) {
+          s.log.warn("integration sign-in failed", {
+            integration: name,
+            errorName: error instanceof Error ? error.name : "unknown",
+          });
+          result = "failed";
+        }
+        return new Response(null, {
+          status: 303,
+          headers: {
+            Location: `/settings/integrations?integration=${name}&result=${result}`,
+          },
+        });
+      },
+    },
+    {
+      method: "DELETE",
+      pattern: "/api/me/integrations/:name",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        const name = userIntegration(ctx);
+        const removed = await s.integrations.disconnect(
+          authed(ctx).user.id,
+          name,
+          (ctx as AuthedCtx).ip,
+        );
+        if (!removed) {
+          throw new HttpError("not-found", `${name} is not connected.`);
+        }
+        return noContent();
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/api/projects/:id/integrations",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({
+          integrations: await s.integrations.projectIntegrations(
+            await projectId(ctx),
+          ),
+        } satisfies ProjectIntegrationsResponse),
+    },
+    {
+      method: "PUT",
+      pattern: "/api/projects/:id/integrations",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        const id = await projectId(ctx);
+        const input = await body(ctx, PutProjectIntegrationsSchema);
+        await s.integrations.setProjectIntegrations(id, input.integrations);
+        await s.audit.record({
+          action: "integration.project-changed",
+          actorUserId: authed(ctx).user.id,
+          ip: (ctx as AuthedCtx).ip,
+          details: {
+            projectId: id,
+            integrations: input.integrations
+              .map((item) => `${item.name}:${item.write ? "write" : "read"}`)
+              .join(","),
+          },
+        });
+        return json({
+          integrations: await s.integrations.projectIntegrations(id),
+        } satisfies ProjectIntegrationsResponse);
+      },
+    },
+  ];
+}

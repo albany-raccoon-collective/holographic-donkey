@@ -221,3 +221,34 @@ test("#786: MAX_TURNS_PER_HUSK sets the running turns of one husk, from 1 to 16;
     );
   }
 });
+
+test("#495: NOTION_INTEGRATION=on serves Notion at NOTION_MCP_URL, default https://mcp.notion.com/mcp; off or unset serves none", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+  };
+  expect((await loadConfig(base)).integrations).toEqual({});
+  expect(
+    (await loadConfig({ ...base, NOTION_INTEGRATION: "off" })).integrations,
+  ).toEqual({});
+  expect(
+    (await loadConfig({ ...base, NOTION_INTEGRATION: "on" })).integrations,
+  ).toEqual({ notion: { mcpUrl: "https://mcp.notion.com/mcp" } });
+  expect(
+    (
+      await loadConfig({
+        ...base,
+        NOTION_INTEGRATION: "on",
+        NOTION_MCP_URL: "https://notion.example/mcp",
+      })
+    ).integrations,
+  ).toEqual({ notion: { mcpUrl: "https://notion.example/mcp" } });
+  for (const bad of [
+    { NOTION_INTEGRATION: "yes" },
+    { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "http://notion.example/mcp" },
+    { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "https://u:p@notion.example/" },
+    { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "not a url" },
+  ]) {
+    await expect(loadConfig({ ...base, ...bad })).rejects.toThrow(ConfigError);
+  }
+});

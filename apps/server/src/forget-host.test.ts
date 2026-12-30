@@ -128,6 +128,27 @@ async function goneHost() {
   const queued = await send(alice, threadId, "Next");
   await h.app.services.turns.idle();
   expect((await turn(queued))?.status).toBe("queued");
+  // The husk has a git token, and the running turn its `gh` token.
+  const git = await host.agent.requestGithubToken(huskId as string, {
+    repo: REPO,
+    permission: "write",
+  });
+  if (!git.ok || git.kind !== "github") throw new Error("no git token");
+  await until(async () => {
+    const rows = await h.db.query(
+      "SELECT 1 FROM turn_tokens WHERE turn_id = $1 AND gh_token_sealed IS NOT NULL",
+      [running],
+    );
+    return rows.length === 1;
+  });
+  const [sealed] = await h.db.query<{ gh_token_sealed: string }>(
+    "SELECT gh_token_sealed FROM turn_tokens WHERE turn_id = $1",
+    [running],
+  );
+  const ghToken = await h.box.open(
+    sealed?.gh_token_sealed as string,
+    `gh:${running}`,
+  );
   host.agent.disconnect();
   await until(() => !h.app.services.hub.isConnected("host-1"));
   return {
@@ -137,6 +158,8 @@ async function goneHost() {
     huskId: huskId as string,
     running,
     queued,
+    gitToken: git.token,
+    ghToken,
   };
 }
 
@@ -190,7 +213,10 @@ test("an unknown host gets 404, and a connected host gets 409 host-connected wit
 
 test("a forget deletes the husks, fails their turns, posts a notice, and keeps the host row and token", async () => {
   const root = await admin();
-  const { alice, threadId, huskId, running, queued } = await goneHost();
+  const { alice, threadId, huskId, running, queued, gitToken, ghToken } =
+    await goneHost();
+  expect(h.github.revoked.map((r) => r.token)).not.toContain(gitToken);
+  expect(h.github.revoked.map((r) => r.token)).not.toContain(ghToken);
   // A subthread in the same husk, and one that is deleted.
   for (const [id, deleted] of [
     ["sub-1", null],
@@ -233,6 +259,23 @@ test("a forget deletes the husks, fails their turns, posts a notice, and keeps t
   );
   expect(tokens[0]?.revoked_at).not.toBeNull();
   expect(tokens[0]?.token_sealed).toBeNull();
+  // The husk's git token and the turn's `gh` token are revoked at GitHub,
+  // and their rows hold no token.
+  await until(() => {
+    const revoked = h.github.revoked.map((r) => r.token);
+    return revoked.includes(gitToken) && revoked.includes(ghToken);
+  });
+  expect(
+    await h.db.query("SELECT 1 FROM husk_git_tokens WHERE husk_id = $1", [
+      huskId,
+    ]),
+  ).toEqual([]);
+  expect(
+    await h.db.query(
+      "SELECT 1 FROM turn_tokens WHERE turn_id = $1 AND gh_token_sealed IS NOT NULL",
+      [running],
+    ),
+  ).toEqual([]);
   for (const id of [threadId, "sub-1"]) {
     expect(await notices(id)).toEqual([
       { message: FORGOT_HOST_MESSAGE, kind: HOST_FORGOTTEN_KIND },

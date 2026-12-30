@@ -53,7 +53,12 @@ import {
   usableThread,
   visibilityOf,
 } from "../thread-access.ts";
-import { type MessageFrom, type MessageVia, turnViews } from "../turns.ts";
+import {
+  type HuskViewStatus,
+  type MessageFrom,
+  type MessageVia,
+  turnViews,
+} from "../turns.ts";
 import { pendingWakeups, threadSubscriptions } from "../wakes.ts";
 import { defaultEffort, defaultModel } from "./me.ts";
 import { ownedProject } from "./projects.ts";
@@ -72,8 +77,8 @@ export async function threadView(
   threadId: string,
   settings: LifecycleSettings,
   viewerId: string | null,
-  /** True while a Delete husk runs for the husk (#780). */
-  isDeleting: (huskId: string) => boolean,
+  /** The deletes that run (#780) and the host status (#761) of husks. */
+  status: HuskViewStatus,
   wakesAt?: Date,
 ): Promise<Thread | undefined> {
   // A subthread shows the husk, the restore block, and the visibility of
@@ -143,7 +148,7 @@ export async function threadView(
           // A running Delete husk shows as `deleting` (#780) until the husk
           // is deleted, also while its stop runs.
           state:
-            husk.state !== "deleted" && isDeleting(husk.id as string)
+            husk.state !== "deleted" && status.isDeleting(husk.id as string)
               ? "deleting"
               : (husk.state as HuskViewState),
           lastUsedAt: new Date(lastUsed(husk)).toISOString(),
@@ -153,6 +158,9 @@ export async function threadView(
           // The kind of the husk's host, from its last register (#56 D8).
           // A husk always has a host; "vm" only covers a missing one.
           kind: (husk.host_instance_kind as InstanceKind | null) ?? "vm",
+          // If the husk's host is connected now, and since when it is not
+          // (#761). The view never names the host.
+          ...status.hostStatus((husk.host_id as string | null) ?? null),
         }
       : null,
     activeTurnId: active?.id ?? null,
@@ -215,7 +223,7 @@ async function foundView(
     threadId,
     s.config.lifecycle,
     viewerId,
-    (huskId) => s.turns.husks.isDeleting(huskId),
+    s.turns.viewStatus,
     wakes ? s.now() : undefined,
   );
   if (!thread) throw notFound();
@@ -655,7 +663,7 @@ async function publishThread(
       threadId,
       s.config.lifecycle,
       null,
-      (huskId) => s.turns.husks.isDeleting(huskId),
+      s.turns.viewStatus,
       s.now(),
     ),
   );

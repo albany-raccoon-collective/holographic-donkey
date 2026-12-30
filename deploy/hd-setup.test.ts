@@ -1176,12 +1176,36 @@ ensure_networks`,
 
 // Runs common_settings and ensure_networks as `install` does, on a machine
 // whose bridge br0 has the LAN address 192.168.1.20/24, and which has the
-// bridges incusbr0 and docker0, with the flags in `vars`. The real
-// ensure_acl runs; the stub of incus keeps each ACL in the file acl-<name>,
-// and logs each edit in `acl-log`. The install state stays between calls.
+// bridges incusbr0 and docker0, once for each list of flags in `cases`.
+// The real ensure_acl runs; the stub of incus keeps each ACL in the file
+// acl-<name>, and logs each edit of the case. The install state stays
+// between calls and between cases.
 // The address and route lists end with a blank line of 1 MiB, so an awk
 // that exits at the first match makes the stub fail with SIGPIPE (#397).
-function lanRun(vars = "") {
+// All cases run in one bash, each in its own subshell, so bash does not
+// start and read hd-setup again for each case (#961). After each case, the
+// result has a copy of the install state and of the hd-control ACL.
+function lanRuns(cases: string[]) {
+  const out = join(dir, "cases");
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(out);
+  const runs = cases
+    .map(
+      (vars, i) => `edit_log=${out}/edits-${i}
+: >"$edit_log"
+set +e
+(
+set -e
+${vars}
+common_settings
+ensure_networks
+) >${out}/out-${i} 2>&1
+printf '%s' "$?" >${out}/code-${i}
+set -e
+copy ${dir}/setup-state ${out}/state-${i}
+copy ${dir}/acl-hd-control ${out}/acl-${i}`,
+    )
+    .join("\n");
   const r = Bun.spawnSync(
     [
       "bash",
@@ -1192,7 +1216,13 @@ ${noNeedrestart()}
 deploy=${import.meta.dir} net='' changes=0 state=${dir}/setup-state
 lan_address='' lan_subnet='' host_id=hd-test commit='' branch=main remote_hosts=0
 control_ip=10.77.0.10
-${vars}
+# Copies the file $1 to $2 with builtins only, if $1 exists.
+copy() {
+  local lines
+  [[ -f $1 ]] || return 0
+  mapfile -t lines <"$1"
+  printf '%s\\n' "\${lines[@]}" >"$2"
+}
 ip() {
   case "$*" in
   "-4 route get 1.1.1.1") echo "1.1.1.1 via 192.168.1.1 dev br0 src 192.168.1.20 uid 0" ;;
@@ -1217,38 +1247,48 @@ incus() {
   case $3 in
   show) [[ -f ${dir}/acl-$4 ]] ;;
   create) touch ${dir}/acl-$4 ;;
-  edit) cat >${dir}/acl-$4; echo "edit $4" >>${dir}/acl-log ;;
+  edit) cat >${dir}/acl-$4; echo "edit $4" >>"$edit_log" ;;
   esac
 }
 repo_settings() { repo_url=https://example.invalid/hd.git; }
 ensure_bridge() { :; }; ensure_api() { :; }; put_unit() { :; }; put_text() { :; }
-common_settings
-ensure_networks`,
+${runs}`,
     ],
     { env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
   );
-  const log = join(dir, "acl-log");
-  const edits = existsSync(log) ? readFileSync(log, "utf8") : "";
-  if (existsSync(log)) rmSync(log);
-  return {
-    code: r.exitCode,
-    out: r.stdout.toString() + r.stderr.toString(),
-    edits,
-  };
+  if (r.exitCode !== 0) {
+    throw new Error(`lanRuns: bash failed: ${r.stderr.toString()}`);
+  }
+  const file = (name: string) =>
+    existsSync(join(out, name)) ? readFileSync(join(out, name), "utf8") : "";
+  return cases.map((_, i) => ({
+    code: file(`code-${i}`) === "" ? null : Number(file(`code-${i}`)),
+    out: file(`out-${i}`),
+    edits: file(`edits-${i}`),
+    state: file(`state-${i}`),
+    acl: file(`acl-${i}`),
+  }));
+}
+function lanRun(vars = "") {
+  const r = lanRuns([vars])[0];
+  if (!r) throw new Error("lanRun: no result");
+  return r;
 }
 
-// The sources of the rule for `port` in the rendered hd-control ACL.
-const aclSource = (port: string) => {
-  const text = readFileSync(join(dir, "acl-hd-control"), "utf8");
+// The sources of the rule for `port` in the rendered hd-control ACL, or in
+// the ACL text `text`.
+const aclSource = (
+  port: string,
+  text = readFileSync(join(dir, "acl-hd-control"), "utf8"),
+) => {
   const m = text.match(
     new RegExp(`source: "([^"]*)"\\n[^\\n]*\\n\\s*destination_port: "${port}"`),
   );
   return m?.[1];
 };
-const savedLan = () =>
-  readFileSync(join(dir, "setup-state"), "utf8")
-    .split("\n")
-    .filter((l) => l.startsWith("set LAN_"));
+// The LAN lines of the install state, or of the state text `text`.
+const savedLan = (text = readFileSync(join(dir, "setup-state"), "utf8")) =>
+  text.split("\n").filter((l) => l.startsWith("set LAN_"));
 
 test("--lan-subnet takes a list of private and link-local IPv4 subnets, and install keeps it", () => {
   const list =
@@ -1282,50 +1322,81 @@ test("install updates the ACL when the list of LAN subnets changes", () => {
   expect(r.edits).not.toContain("hd-husks");
 });
 
-test("--lan-subnet refuses public, open, and malformed entries before it saves or changes anything", () => {
-  expect(lanRun().code).toBe(0);
-  const notPrivate = "is not in a private or link-local range";
-  const notSubnet = "is not a subnet";
-  // Incus refuses an IPv6 source next to the IPv4 destination of hd-control.
-  const ipv6 =
-    "is an IPv6 subnet. The web UI listens only on the IPv4 LAN address, so give only IPv4 subnets.";
-  const cases: [string, string][] = [
-    ["0.0.0.0/0", notPrivate],
-    ["192.168.1.0/24,::/0", ipv6],
-    ["192.168.1.0/24,8.8.8.0/24", notPrivate],
-    // Just outside each private range, and a private range given too wide.
-    ["192.168.1.0/24,172.32.0.0/16", notPrivate],
-    ["192.168.1.0/24,172.15.0.0/16", notPrivate],
-    ["192.168.1.0/24,100.128.0.0/10", notPrivate],
-    ["192.168.1.0/24,11.0.0.0/8", notPrivate],
-    ["192.168.0.0/15", notPrivate],
-    ["192.168.1.0/24,100.64.0.0/9", notPrivate],
-    ["192.168.1.0/24,fd7a:115c:a1e0::/48", ipv6],
-    ["192.168.1.0/24,FE80::/10", ipv6],
-    ["192.168.1.0/24,fc00::/7", ipv6],
-    ["192.168.1.0/24,2001:db8::/32", ipv6],
-    ["192.168.1.0/24,192.168.2.1", notSubnet],
-    ["192.168.1.0/24,192.168.2.0/33", notSubnet],
-    ["192.168.1.0/24,192.168.256.0/24", notSubnet],
-    ["192.168.1.0/24,192.168.01.0/24", notSubnet],
-    ["192.168.1.0/24,::ffff:10.0.0.0/104", ipv6],
-    ["192.168.1.0/24, 10.0.0.0/8", "without spaces"],
-    ["192.168.1.0/24,,10.0.0.0/8", notSubnet],
-    ["192.168.1.0/24,10.0.0.0/8\n- action: allow", "without spaces"],
-    ["192.168.1.0/24,", "without spaces"],
-    // Private, but none contains the LAN address 192.168.1.20.
-    ["192.168.2.0/24,100.64.0.0/10", "contains the LAN address"],
-    ["192.168.1.0/28", "contains the LAN address"],
-  ];
-  for (const [list, why] of cases) {
-    const r = lanRun(`lan_subnet=$'${list.replaceAll("'", "\\'")}'`);
-    expect({ list, code: r.code }).toEqual({ list, code: 1 });
-    expect(r.out).toContain(why);
-    expect(r.edits).toBe("");
-    expect(savedLan()).toContain("set LAN_SUBNET=192.168.1.0/24");
-    expect(aclSource("443")).toBe("192.168.1.0/24");
-  }
-});
+const notPrivate = "is not in a private or link-local range";
+const notSubnet = "is not a subnet";
+// Incus refuses an IPv6 source next to the IPv4 destination of hd-control.
+const ipv6 =
+  "is an IPv6 subnet. The web UI listens only on the IPv4 LAN address, so give only IPv4 subnets.";
+// The entries that --lan-subnet refuses, in 4 groups. Each group is one test,
+// because each case starts about 35 processes in hd-setup, and the 24 cases
+// in one test took up to 19.5 s of the 20 s timeout under load (#961).
+const refused: [string, [string, string][]][] = [
+  [
+    "public entries, and private ranges given too wide",
+    [
+      ["0.0.0.0/0", notPrivate],
+      ["192.168.1.0/24,8.8.8.0/24", notPrivate],
+      // Just outside each private range, and a private range given too wide.
+      ["192.168.1.0/24,172.32.0.0/16", notPrivate],
+      ["192.168.1.0/24,172.15.0.0/16", notPrivate],
+      ["192.168.1.0/24,100.128.0.0/10", notPrivate],
+      ["192.168.1.0/24,11.0.0.0/8", notPrivate],
+      ["192.168.0.0/15", notPrivate],
+      ["192.168.1.0/24,100.64.0.0/9", notPrivate],
+    ],
+  ],
+  [
+    "IPv6 entries",
+    [
+      ["192.168.1.0/24,::/0", ipv6],
+      ["192.168.1.0/24,fd7a:115c:a1e0::/48", ipv6],
+      ["192.168.1.0/24,FE80::/10", ipv6],
+      ["192.168.1.0/24,fc00::/7", ipv6],
+      ["192.168.1.0/24,2001:db8::/32", ipv6],
+      ["192.168.1.0/24,::ffff:10.0.0.0/104", ipv6],
+    ],
+  ],
+  [
+    "malformed entries",
+    [
+      ["192.168.1.0/24,192.168.2.1", notSubnet],
+      ["192.168.1.0/24,192.168.2.0/33", notSubnet],
+      ["192.168.1.0/24,192.168.256.0/24", notSubnet],
+      ["192.168.1.0/24,192.168.01.0/24", notSubnet],
+      ["192.168.1.0/24, 10.0.0.0/8", "without spaces"],
+      ["192.168.1.0/24,,10.0.0.0/8", notSubnet],
+      ["192.168.1.0/24,10.0.0.0/8\n- action: allow", "without spaces"],
+      ["192.168.1.0/24,", "without spaces"],
+    ],
+  ],
+  [
+    "a list without the LAN address",
+    [
+      // Private, but none contains the LAN address 192.168.1.20.
+      ["192.168.2.0/24,100.64.0.0/10", "contains the LAN address"],
+      ["192.168.1.0/28", "contains the LAN address"],
+    ],
+  ],
+];
+for (const [group, cases] of refused) {
+  test(`--lan-subnet refuses ${group} before it saves or changes anything`, () => {
+    // The first run is the install. The cases run after it in the same bash.
+    const [install, ...runs] = lanRuns([
+      "",
+      ...cases.map(([list]) => `lan_subnet=$'${list.replaceAll("'", "\\'")}'`),
+    ]);
+    expect(install?.code).toBe(0);
+    expect(runs).toHaveLength(cases.length);
+    for (const [i, [list, why]] of cases.entries()) {
+      const r = runs[i];
+      expect({ list, code: r?.code }).toEqual({ list, code: 1 });
+      expect(r?.out).toContain(why);
+      expect(r?.edits).toBe("");
+      expect(savedLan(r?.state)).toContain("set LAN_SUBNET=192.168.1.0/24");
+      expect(aclSource("443", r?.acl)).toBe("192.168.1.0/24");
+    }
+  });
+}
 
 test("--lan-subnet refuses an entry that overlaps a bridge on the machine, and names the bridge", () => {
   expect(lanRun().code).toBe(0);
@@ -1336,12 +1407,13 @@ test("--lan-subnet refuses an entry that overlaps a bridge on the machine, and n
     ["192.168.1.0/24,10.200.0.0/16", "the bridge incusbr0 (10.200.5.1/24)"],
     ["192.168.1.0/24,172.16.0.0/12", "the bridge docker0 (172.17.0.1/16)"],
   ];
-  for (const [list, why] of cases) {
-    const r = lanRun(`lan_subnet=${list}`);
-    expect({ list, code: r.code }).toEqual({ list, code: 1 });
-    expect(r.out).toContain(why);
-    expect(r.edits).toBe("");
-    expect(savedLan()).toContain("set LAN_SUBNET=192.168.1.0/24");
+  const runs = lanRuns(cases.map(([list]) => `lan_subnet=${list}`));
+  for (const [i, [list, why]] of cases.entries()) {
+    const r = runs[i];
+    expect({ list, code: r?.code }).toEqual({ list, code: 1 });
+    expect(r?.out).toContain(why);
+    expect(r?.edits).toBe("");
+    expect(savedLan(r?.state)).toContain("set LAN_SUBNET=192.168.1.0/24");
   }
   // With --net 10.78, 10.77.1.0/24 is no hd bridge.
   expect(lanRun("net=10.78 lan_subnet=192.168.1.0/24,10.77.1.0/24").code).toBe(

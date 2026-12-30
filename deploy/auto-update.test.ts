@@ -1118,14 +1118,19 @@ test("the timer reads a review record only for a new candidate, and makes at mos
   expect(read("api").match(/approvals/g)).toHaveLength(1);
 
   // A run that waits for approval has no review yet, so it is not read.
-  // Forty checks in one hour, each with one call, stop at 30 calls.
+  // The state has 27 calls of the last hour. Five more checks, each with one
+  // call, stop at 30 calls. Each check starts about 20 processes, so the
+  // test does not make the first 27 calls with 27 checks (#960).
   rmSync(join(dir, "auto-update"), { force: true });
   rmSync(join(dir, "api"), { force: true });
-  sh("for i in $(seq 40); do auto_run; done", {
-    GATE_RUNS: gateRuns([gateRun({ status: "waiting" })]),
-  });
+  sh(
+    `now=$(date +%s); aset API_CALLS "$(for i in $(seq 27); do printf '%s ' "$now"; done)"
+for i in $(seq 5); do auto_run; done`,
+    { GATE_RUNS: gateRuns([gateRun({ status: "waiting" })]) },
+  );
   const api = read("api").trim().split("\n");
-  expect(api).toHaveLength(30);
+  expect(api).toHaveLength(3);
+  expect(value("API_CALLS")?.split(" ")).toHaveLength(30);
   expect(api.some((p) => p.includes("approvals"))).toBe(false);
   expect(value("LAST_RESULT")).toBe(
     "no update: the timer used its 30 GitHub API calls of the last hour. A later check goes on.",

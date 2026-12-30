@@ -318,12 +318,21 @@ test("the deadline timer fails the running and queued turns by itself", async ()
 test("a reconnect while the deadline fails the turns stops the fails", async () => {
   const { alice, threadId, host, turnId, runner } = await runningTurn();
   const queued = await send(alice, threadId, "Next");
-  await h.app.services.turns.idle();
+  const turns = h.app.services.turns;
+  await turns.idle();
+  const changed = turns.onThreadChanged;
+  // The disconnect sends a new view of the thread (#761) after a query.
+  // Wait for it, so that the hook below runs only at the end of the
+  // running turn (#991).
+  let viewed = false;
+  turns.onThreadChanged = (id) => {
+    changed?.(id);
+    if (id === threadId) viewed = true;
+  };
   await away(host);
+  await until(() => viewed);
   // The host registers again just after the running turn fails, before the
   // loop reaches the queued turn.
-  const turns = h.app.services.turns;
-  const changed = turns.onThreadChanged;
   let registered = false;
   turns.onThreadChanged = (id) => {
     changed?.(id);

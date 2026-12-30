@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   FORGOT_HOST_MESSAGE,
   ForgetHostResponseSchema,
@@ -528,3 +528,185 @@ test("the forget_host tool is for an admin's MCP token only, with the rules of t
     { hostId: "host-1", husks: 1, turns: 2, tokenId: "test-token-id" },
   ]);
 });
+
+test("a host that registers between the forget's commit and its last steps gets no pending job (#1013)", async () => {
+  const root = await admin();
+  const { host, huskId } = await goneHost();
+  void h.app.services.hub.jobs.run("host-1", `wake:${huskId}:window`, {
+    kind: "wake",
+    huskId,
+  });
+  await until(() =>
+    h.kvWrites.some((value) => value.includes(`wake:${huskId}:window`)),
+  );
+  // The host registers just after the forget commits, and its register
+  // resends the pending jobs before the forget goes on.
+  const db = h.db as Db;
+  const jobs = h.app.services.hub.jobs;
+  const original = db.transaction.bind(db);
+  const resend = jobs.resendPending.bind(jobs);
+  let resent: (() => void) | undefined;
+  jobs.resendPending = async (id) => {
+    await resend(id);
+    resent?.();
+  };
+  let registered = false;
+  db.transaction = (async (fn: (tx: Db) => Promise<unknown>) => {
+    let isForget = false;
+    const result = await original((tx) =>
+      fn({
+        ...tx,
+        query: async (text, params) => {
+          if (text.includes("UPDATE husks SET state = 'deleted', reason")) {
+            isForget = true;
+          }
+          return (await tx.query(text, params)) as never;
+        },
+      }),
+    );
+    if (isForget && !registered) {
+      registered = true;
+      const done = new Promise<void>((resolve) => {
+        resent = resolve;
+      });
+      await host.connect();
+      await done;
+    }
+    return result;
+  }) as never;
+  const before = host.jobs.length;
+  const reply = await forget(root, "host-1");
+  db.transaction = original;
+  jobs.resendPending = resend;
+  expect(registered).toBe(true);
+  expect(reply.status).toBe(200);
+  await h.app.services.turns.idle();
+  expect(host.jobs.slice(before).filter((job) => job.kind === "wake")).toEqual(
+    [],
+  );
+  expect(await husk(huskId)).toMatchObject({ state: "deleted", host_id: null });
+});
+
+test("a spawn that fails after the forget leaves the husk deleted, with no retry (#1013)", async () => {
+  const root = await admin();
+  const { alice, threadId } = await ownThread();
+  let failSpawn = false;
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+    host: {
+      hold: (job) => job.kind === "spawn" && !failSpawn,
+      fail: (job) =>
+        failSpawn && job.kind === "spawn"
+          ? { code: "internal", message: "disk full" }
+          : undefined,
+    },
+  });
+  const turnId = await send(alice, threadId);
+  await until(() =>
+    host.agent.runningJobIds.some((id) => id.startsWith("spawn:")),
+  );
+  const [row] = await h.db.query<{ id: string }>(
+    "SELECT id FROM husks WHERE thread_id = $1",
+    [threadId],
+  );
+  const huskId = row?.id as string;
+  host.agent.disconnect();
+  await until(() => !h.app.services.hub.isConnected("host-1"));
+  expect((await forget(root, "host-1")).body).toEqual({ husks: 1, turns: 1 });
+  expect(await husk(huskId)).toMatchObject({ state: "deleted", host_id: null });
+  // The host comes back, and its held spawn fails. The spawn waiter still
+  // waits, so it gets the error.
+  await host.connect();
+  failSpawn = true;
+  const spawns = () =>
+    [...host.agent.runs.keys()].filter((id) => id.startsWith("spawn:")).length;
+  const before = spawns();
+  host.agent.completeJobs();
+  await until(
+    async () =>
+      (await h.app.services.hub.jobs.stored(`spawn:${huskId}`))?.result !==
+      undefined,
+  );
+  await h.app.services.turns.idle();
+  expect(await husk(huskId)).toMatchObject({ state: "deleted", host_id: null });
+  expect(spawns()).toBe(before);
+  expect(
+    h.lines.some((line) => line.includes("spawn failed on a deleted husk")),
+  ).toBe(true);
+  expect((await turn(turnId))?.status).toBe("failed");
+});
+
+// PGlite has one connection, so a register cannot wait on the host row
+// while the forget holds it. The server-postgres check runs this.
+describe.skipIf(!process.env.HD_TEST_DATABASE_URL)(
+  "the forget and connect race, on Postgres",
+  () => {
+    const REGISTER_UPDATE =
+      "UPDATE hosts SET last_seen_at = now(), instance_kind = $2 WHERE id = $1";
+
+    test("a register after the last check waits for the forget's commit, and gets no pending job (#1013)", async () => {
+      const root = await admin();
+      const { host, huskId } = await goneHost();
+      void h.app.services.hub.jobs.run("host-1", `wake:${huskId}:race`, {
+        kind: "wake",
+        huskId,
+      });
+      await until(() =>
+        h.kvWrites.some((value) => value.includes(`wake:${huskId}:race`)),
+      );
+      // The forget stops after its last check of the connection, in its
+      // transaction, with the host row locked.
+      const jobs = h.app.services.hub.jobs;
+      const drop = jobs.dropPending.bind(jobs);
+      let stopped = () => {};
+      const atDrop = new Promise<void>((resolve) => {
+        stopped = resolve;
+      });
+      let go = () => {};
+      const goOn = new Promise<void>((resolve) => {
+        go = resolve;
+      });
+      jobs.dropPending = async (id) => {
+        stopped();
+        await goOn;
+        await drop(id);
+      };
+      const before = host.jobs.length;
+      const reply = forget(root, "host-1");
+      await atDrop;
+      // The host registers now. Its write of the host row waits for the lock.
+      await host.connect();
+      await until(
+        async () =>
+          (
+            await h.db.query(
+              `SELECT 1 FROM pg_stat_activity
+               WHERE application_name = current_setting('application_name')
+                 AND wait_event_type = 'Lock'
+                 AND query = $1`,
+              [REGISTER_UPDATE],
+            )
+          ).length === 1,
+      );
+      go();
+      expect((await reply).status).toBe(200);
+      jobs.dropPending = drop;
+      // The register goes on after the commit: the husk is unknown, and
+      // no pending job goes to the host.
+      await until(() =>
+        h.lines.some((line) =>
+          line.includes("host has a husk the control plane does not know"),
+        ),
+      );
+      await h.app.services.turns.idle();
+      expect(
+        host.jobs.slice(before).filter((job) => job.kind === "wake"),
+      ).toEqual([]);
+      expect(await husk(huskId)).toMatchObject({
+        state: "deleted",
+        host_id: null,
+      });
+      expect(h.app.services.hub.isConnected("host-1")).toBe(true);
+    });
+  },
+);

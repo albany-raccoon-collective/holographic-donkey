@@ -2130,7 +2130,8 @@ export class Turns {
    * that row, so the register waits for the end of the forget. The forget
    * checks the connection after it takes the lock, and again before the
    * commit: a host that registers during the forget gets "connected", and
-   * nothing changes.
+   * nothing changes. It drops the host's pending jobs before the commit,
+   * so a register that waits for the lock gets none of them (#1013).
    */
   async forgetHost(hostId: string): Promise<ForgetHostOutcome> {
     // The threads to lock come before the transaction. If a new thread
@@ -2299,6 +2300,12 @@ export class Turns {
         // The host can register while this runs: its register waits for
         // the row lock, so roll back and let it keep its husks.
         if (this.deps.hub.isConnected(hostId)) throw new HostConnectedAbort();
+        // No pending job goes to the host if it comes back: not a wake, not
+        // a spawn with a restore. Drop them before the commit (#1013): a
+        // register that comes after the check above waits for the row lock,
+        // and sends the pending jobs only after the commit. If the commit
+        // fails, the waiters of these jobs get their timeout.
+        await this.deps.hub.jobs.dropPending(hostId);
         done = { husks, owners };
         return { husks: husks.length, turns: ended.length };
       });
@@ -2329,9 +2336,6 @@ export class Turns {
       husks: husks.length,
       turns: ended.length,
     });
-    // No pending job goes to the host if it comes back: not a wake, not a
-    // spawn with a restore.
-    await this.deps.hub.jobs.dropPending(hostId);
     for (const turn of ended) {
       if (turn.gh) {
         this.revokeToken(
@@ -4056,13 +4060,25 @@ export class Turns {
       const errorText = (await this.secretMask(threadId)).text(
         result.error.message,
       );
-      await this.deps.db.query(
-        "UPDATE husks SET state = 'failed', reason = $2 WHERE id = $1",
+      const marked = await one(
+        this.deps.db,
+        `UPDATE husks SET state = 'failed', reason = $2
+         WHERE id = $1 AND state <> 'deleted' RETURNING id`,
         [huskId, errorText],
       );
       // The spawn may have cloned with a read token.
       await this.revokeGitTokens(huskId);
       this.onHuskDown?.(huskId);
+      if (!marked) {
+        // A forget of the host deleted the husk during the spawn (#1013).
+        // The husk stays deleted, and no retry spawns on the host.
+        this.deps.log.warn("spawn failed on a deleted husk", {
+          threadId,
+          huskId,
+        });
+        this.huskChanged(threadId);
+        return fail(`The husk did not start: ${errorText}`);
+      }
       if (result.error.code === "restore-failed") {
         // The host keeps the failed husk and the backup. Without keepBackup
         // is safe: the backup belongs to the old husk ID, which this does

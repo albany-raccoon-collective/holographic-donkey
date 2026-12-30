@@ -978,9 +978,69 @@ test("150 requests at the same time over two ports all get the page", async () =
   // load the time grows with the CPU share of this process (#935). A limit of
   // 10 s failed under load. 20 s stays far below the 30 s of PORTAL_WAIT_MS
   // and IDLE_CHANNEL_MS, so an open that waits for one of them still fails.
+  // A request that never got a reply ran into the test timeout (#966).
   expect(Date.now() - started).toBeLessThan(20_000);
   // Above PORTAL_WAIT_MS (30 s): a stall shows as a 503, not as a timeout.
 }, 40_000);
+
+test("a request does not get an idle portal socket that closed in the same tick (#966)", async () => {
+  const { alice, newThread } = await setup();
+  const portals = h.app.services.portals as unknown as {
+    agentFor(...args: unknown[]): http.Agent;
+    agents: Map<string, { agent: http.Agent }>;
+  };
+  const idle = () =>
+    [...portals.agents.values()].flatMap(({ agent }) =>
+      Object.values(agent.freeSockets).flat(),
+    );
+  // As when `releaseIdle` closes the idle socket of a port for an open of
+  // another port, in the tick in which a request of this port asks the agent
+  // for a socket. The agent sees the `close` only one tick later.
+  let closeIdle = false;
+  const agentFor = portals.agentFor.bind(portals);
+  portals.agentFor = (...args) => {
+    const agent = agentFor(...args) as http.Agent & {
+      addRequest(...args: unknown[]): void;
+    };
+    const addRequest = agent.addRequest.bind(agent);
+    agent.addRequest = (...args) => {
+      if (closeIdle) {
+        closeIdle = false;
+        // The agent looks for a closed socket only at the start of its free
+        // list, but takes the last one.
+        const free = idle();
+        expect(free).toHaveLength(2);
+        free.at(-1)?.destroy();
+      }
+      addRequest(...args);
+    };
+    return agent;
+  };
+  const threadId = await newThread();
+  await runningHusk(alice, threadId);
+  await register(alice, threadId, 3000);
+  const host = hostOf(threadId, 3000);
+  const cookie = await login(alice, host);
+  // The husk holds both replies until both requests arrive, so the two
+  // requests use two sockets.
+  slowGate.until = 2;
+  const first = await Promise.all([
+    portal("/slow-a", { host, cookie }),
+    portal("/slow-b", { host, cookie }),
+  ]);
+  expect(first.map((r) => r.status)).toEqual([200, 200]);
+  // A socket goes to the free list a tick after its reply.
+  await until(() => idle().length === 2);
+  closeIdle = true;
+  // Without `agentRemove`, the agent gives the closed socket, and the
+  // request never gets a reply.
+  const reply = await Promise.race([
+    portal("/second", { host, cookie }),
+    Bun.sleep(5_000).then(() => "no reply in 5 s"),
+  ]);
+  expect(typeof reply === "string" ? reply : reply.status).toBe(200);
+  expect(closeIdle).toBe(false);
+});
 
 test("an open that waits for a portal slot gets one when the look at `free` misses the idle socket (#886)", async () => {
   const { alice, newThread } = await setup();

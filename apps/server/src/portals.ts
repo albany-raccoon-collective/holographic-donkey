@@ -286,6 +286,12 @@ class ChannelSocket extends Duplex {
     for (const write of this.writes.splice(0)) {
       write.callback(new Error("the portal socket closed"));
     }
+    // The agent forgets a socket only on its `close`, one tick later, and
+    // until then `addRequest` can give this destroyed socket from its free
+    // list to a new request. That request then waits forever, because it
+    // missed the `close` (#966). `agentRemove` takes the socket out of the
+    // agent now.
+    this.emit("agentRemove");
     callback(error);
   }
 

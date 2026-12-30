@@ -1887,7 +1887,9 @@ export class Turns {
 
   /** After a host registers: reopen its channels and start waiting turns. */
   async hostRegistered(hostId: string): Promise<void> {
-    this.hostBack(hostId);
+    // The host can drop while its `register` runs. Then the drop recorded a
+    // new away entry, and that entry must stay (#984).
+    if (this.deps.hub.isConnected(hostId)) this.hostBack(hostId);
     this.hostStatusChanged(hostId);
     const threads = await this.deps.db.query<{ thread_id: string }>(
       "SELECT DISTINCT thread_id FROM turns WHERE status IN ('queued', 'running')",
@@ -1896,11 +1898,20 @@ export class Turns {
   }
 
   /**
-   * A registered host disconnected: start its deadline (#763). A host that
-   * is already away keeps the time it went away.
+   * A registered host disconnected: start its deadline (#763) from now. The
+   * hub calls this once for each drop of a registered connection, so the
+   * host came back after an older away entry. That entry is old, such as
+   * when the host drops while its `register` runs (#984): a new entry
+   * replaces it.
    */
   hostDisconnected(hostId: string): void {
-    if (this.deps.hub.isConnected(hostId) || this.away.has(hostId)) return;
+    if (this.deps.hub.isConnected(hostId)) return;
+    this.hostBack(hostId);
+    this.hostAway(hostId);
+  }
+
+  /** Records the host as away from now, and starts its deadline timer. */
+  private hostAway(hostId: string): void {
     const entry = { since: this.deps.now().getTime(), expired: false };
     this.away.set(hostId, entry);
     this.scheduleAway(hostId, this.awayTimerMs(entry));
@@ -1957,7 +1968,12 @@ export class Turns {
       `SELECT DISTINCT host_id FROM husks
        WHERE host_id IS NOT NULL AND state NOT IN ('deleted', 'failed')`,
     );
-    for (const { host_id } of hosts) this.hostDisconnected(host_id);
+    // A host that is already away keeps the time it went away.
+    for (const { host_id } of hosts) {
+      if (!this.deps.hub.isConnected(host_id) && !this.away.has(host_id)) {
+        this.hostAway(host_id);
+      }
+    }
   }
 
   /**

@@ -1224,6 +1224,31 @@ describe("models", () => {
   });
 });
 
+/**
+ * Counts the timers with a delay of `ms` that start from now until
+ * `restore`, such as the server's wait for `runner.accepts` (#617). A test
+ * that counts the waits does not depend on the load of the machine, as a
+ * check of the wall clock does (#983).
+ */
+function countTimers(ms: number) {
+  const real = globalThis.setTimeout;
+  let count = 0;
+  globalThis.setTimeout = ((
+    handler: () => void,
+    delay?: number,
+    ...rest: unknown[]
+  ) => {
+    if (delay === ms) count++;
+    return real(handler, delay, ...rest);
+  }) as unknown as typeof setTimeout;
+  return {
+    count: () => count,
+    restore: () => {
+      globalThis.setTimeout = real;
+    },
+  };
+}
+
 describe("efforts", () => {
   const send = (
     user: ActiveUser,
@@ -1449,13 +1474,19 @@ describe("efforts", () => {
     h = await startServer({ runnerAcceptsTimeoutMs: wait });
     const { alice, threadId } = await sharedThread();
     const { host, starts } = await recordingHost({ turnStartFields: null });
-    await send(alice, threadId);
-    await until(() => allDone(alice, threadId), wait + 3000);
-    const sentAt = Date.now();
-    await send(alice, threadId, { effort: null });
-    await until(() => allDone(alice, threadId));
+    const waits = countTimers(wait);
+    try {
+      await send(alice, threadId);
+      await until(() => allDone(alice, threadId), wait + 3000);
+      // The first turn.start waits once for the runner's report.
+      expect(waits.count()).toBe(1);
+      await send(alice, threadId, { effort: null });
+      await until(() => allDone(alice, threadId));
+    } finally {
+      waits.restore();
+    }
     // The second turn.start on the channel does not wait again.
-    expect(Date.now() - sentAt).toBeLessThan(wait);
+    expect(waits.count()).toBe(1);
     expect(starts()).toHaveLength(2);
     expect(starts().some((start) => "turnIdEnv" in start)).toBe(false);
     expect(starts().some((start) => "effort" in start)).toBe(false);
@@ -1480,14 +1511,22 @@ describe("efforts", () => {
     h = await startServer({ runnerAcceptsTimeoutMs: wait });
     const { alice, threadId } = await sharedThread();
     const { host, starts } = await recordingHost({ turnStartFields: null });
-    const first = await send(alice, threadId, { effort: "high" });
-    await until(() => allDone(alice, threadId), wait + 3000);
-    const sentAt = Date.now();
-    const second = await send(alice, threadId, { effort: "low" });
-    await until(() => allDone(alice, threadId));
+    const waits = countTimers(wait);
+    const ids: string[] = [];
+    try {
+      const first = await send(alice, threadId, { effort: "high" });
+      ids.push(first.body.turn.id);
+      await until(() => allDone(alice, threadId), wait + 3000);
+      // The first turn.start waits once for the runner's report.
+      expect(waits.count()).toBe(1);
+      const second = await send(alice, threadId, { effort: "low" });
+      ids.push(second.body.turn.id);
+      await until(() => allDone(alice, threadId));
+    } finally {
+      waits.restore();
+    }
     // The second turn.start on the channel does not wait again.
-    expect(Date.now() - sentAt).toBeLessThan(wait);
-    const ids = [first.body.turn.id, second.body.turn.id];
+    expect(waits.count()).toBe(1);
     expect(starts().map((start) => start.turnId)).toEqual(ids);
     expect(starts().some((start) => "effort" in start)).toBe(false);
     const runner = [...host.runners.values()][0];

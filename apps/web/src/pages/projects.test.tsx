@@ -8,6 +8,7 @@ import {
   setupDom,
   step,
   typeInto,
+  unmount,
 } from "../test-dom.tsx";
 import {
   GithubPage,
@@ -601,6 +602,47 @@ describe("project template", () => {
       expect(page.textContent).not.toContain("Edit husk size");
       expect(() => button(page, "Save husk size")).toThrow();
     });
+  });
+
+  test("the owner gets the project's integrations, and another user does not (#497)", async () => {
+    net.answer("GET /api/projects/proj-1/integrations", {
+      status: 200,
+      body: { integrations: [{ name: "notion", write: false }] },
+    });
+    net.answer("GET /api/integrations", {
+      status: 200,
+      body: {
+        integrations: [
+          {
+            name: "notion",
+            available: true,
+            state: "not-connected",
+            connectedAt: null,
+            lastUsedAt: null,
+          },
+        ],
+      },
+    });
+    const owner = await openProjects(me.id);
+    const section = owner.querySelector(
+      "details.project-integrations",
+    ) as HTMLDetailsElement;
+    expect(section.querySelector("summary")?.textContent).toBe("Integrations");
+    await step(() => {
+      section.open = true;
+      section.dispatchEvent(new Event("toggle"));
+    });
+    await settle();
+    expect(net.sent("GET /api/projects/proj-1/integrations")).toHaveLength(1);
+    expect(
+      owner.querySelector('[aria-label="Project integration Notion"]'),
+    ).not.toBeNull();
+    await unmount();
+
+    net = resetNetwork();
+    const other = await openProjects("user-bob");
+    expect(other.querySelector(".project-integrations")).toBeNull();
+    expect(net.sent("GET /api/projects/proj-1/integrations")).toHaveLength(0);
   });
 
   test("has no re-point control for a user who is not the owner", async () => {

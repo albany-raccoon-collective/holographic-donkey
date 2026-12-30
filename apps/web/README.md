@@ -68,6 +68,11 @@ Bob and Carol have no MCP tokens.
 On the Peers page (#709), Alice has the peer "chocolate-deploy" in mode Reply only, with a live token, linked to "Codeword notes" and "Run the husk smoke test", and four messages in its log.
 "Run the husk smoke test" has one turn from that peer, so it has the mark "From peer chocolate-deploy (outside HD)".
 Bob and Carol have no peers.
+Settings › Integrations (#497): Alice has Notion connected and used 2 hours ago, Bob's Notion sign-in ended, so it shows "Needs sign-in again", and Carol has no grant.
+Amp is "Not available yet" for each user, as on the server until #979.
+Connect needs reauthentication, then goes to `/dev/integration-approve`, which plays the part of the integration's sign-in page and sends the browser back with the result "connected"; add `&deny=1` to its URL for "denied".
+To see the other results, open `/settings/integrations?integration=notion&result=denied` or `result=failed`.
+The Integrations section of the `ceceradio/holographic-donkey` card has Notion on in read-only mode; `alice-kim/notes` has no integration on.
 Alice's default effort is High, and Bob and Carol have none, so their effort menu starts at "Claude Code default" (#225).
 
 The Services panel (#79) shows the husk's services report from the stream.
@@ -122,6 +127,7 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 | `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
 | `src/pages/store.tsx` | The project Store page, `/projects/:id/store` (#773): the keys of the project scope or of one thread's scope, with the project's usage; a value and its versions as text; and Delete, which asks first, for the project's owner only |
+| `src/pages/integrations.tsx` | Settings › Integrations (#497): each integration's state, Connect and Disconnect with reauthentication, and the callback result; and the Integrations section of a project card, for its owner |
 | `src/pages/peers.tsx` | Settings › Peers (#709): each peer's mode, linked threads, allowed senders, token, and message log |
 | `src/SearchPicker.tsx` | A search field that adds items to a chosen list, an ARIA combobox with at most 20 options (#884); Settings › Peers uses it for the linked threads |
 | `src/peerNames.ts` | The names of the reader's own peers, for the "From peer" mark, from one `GET /api/peers` |

@@ -249,6 +249,57 @@ describe("deleted threads (#717)", () => {
     }
   });
 
+  test("a husk view can say if its host is online, and since when it is offline (#761)", () => {
+    const husk = {
+      state: "running",
+      lastUsedAt: "2026-12-25T00:00:00.000Z",
+      stopsAt: null,
+      deletesAt: null,
+      restored: null,
+      kind: "vm",
+    } as const;
+    const online = { ...husk, hostOnline: true, hostOfflineSince: null };
+    const offline = {
+      ...husk,
+      hostOnline: false,
+      hostOfflineSince: "2026-12-30T08:00:00.000Z",
+    };
+    const offlineNoTime = {
+      ...husk,
+      hostOnline: false,
+      hostOfflineSince: null,
+    };
+    for (const view of [husk, online, offline, offlineNoTime]) {
+      expect(HuskViewSchema.parse(view)).toEqual(view);
+      expect(ThreadSchema.parse({ ...thread, husk: view }).husk).toEqual(view);
+    }
+    // An older server sends neither field, and its view has no host status.
+    const old = HuskViewSchema.parse(husk);
+    expect("hostOnline" in old).toBe(false);
+    expect("hostOfflineSince" in old).toBe(false);
+    // A thread with no husk has no host status.
+    expect(ThreadSchema.parse(thread).husk).toBeNull();
+    for (const bad of [
+      { ...husk, hostOnline: true },
+      { ...husk, hostOnline: false },
+      { ...husk, hostOfflineSince: null },
+      { ...husk, hostOfflineSince: "2026-12-30T08:00:00.000Z" },
+      { ...online, hostOfflineSince: "2026-12-30T08:00:00.000Z" },
+      { ...offline, hostOfflineSince: "yesterday" },
+      { ...offline, hostOnline: "false" },
+      { ...offline, hostOnline: null },
+      // The view never names the host or gives its address.
+      { ...offline, hostId: "host-1" },
+      { ...offline, hostName: "mac-mini" },
+      { ...offline, hostAddress: "192.0.2.10" },
+    ]) {
+      expect(HuskViewSchema.safeParse(bad).success).toBe(false);
+      expect(ThreadSchema.safeParse({ ...thread, husk: bad }).success).toBe(
+        false,
+      );
+    }
+  });
+
   test("deleting is a husk view state, and not a host state (#780)", () => {
     expect(HuskViewStateSchema.parse("deleting")).toBe("deleting");
     expect(HuskViewStateSchema.safeParse("deletin").success).toBe(false);

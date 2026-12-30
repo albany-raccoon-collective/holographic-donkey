@@ -171,22 +171,52 @@ export const HuskViewStateSchema = z.enum([
 export type HuskViewState = z.infer<typeof HuskViewStateSchema>;
 
 /** The thread's newest husk, as `Thread.husk` shows it. */
-export const HuskViewSchema = z.strictObject({
-  state: HuskViewStateSchema,
-  /** The later of the last agent work and the last interaction. */
-  lastUsedAt: TimestampSchema,
-  /** When a paused husk stops, if nobody uses it first. */
-  stopsAt: TimestampSchema.nullable(),
-  /** When a paused or stopped husk is deleted, if nobody uses it first. */
-  deletesAt: TimestampSchema.nullable(),
-  /** False: the husk could not restore the thread's earlier husk. */
-  restored: z.boolean().nullable(),
-  /**
-   * The instance kind of the host of the husk (#56 D8): `vm`, or `container`,
-   * which shares the host's kernel with the other husks there. Always sent.
-   */
-  kind: InstanceKindSchema,
-});
+export const HuskViewSchema = z
+  .strictObject({
+    state: HuskViewStateSchema,
+    /** The later of the last agent work and the last interaction. */
+    lastUsedAt: TimestampSchema,
+    /** When a paused husk stops, if nobody uses it first. */
+    stopsAt: TimestampSchema.nullable(),
+    /** When a paused or stopped husk is deleted, if nobody uses it first. */
+    deletesAt: TimestampSchema.nullable(),
+    /** False: the husk could not restore the thread's earlier husk. */
+    restored: z.boolean().nullable(),
+    /**
+     * The instance kind of the host of the husk (#56 D8): `vm`, or `container`,
+     * which shares the host's kernel with the other husks there. Always sent.
+     */
+    kind: InstanceKindSchema,
+    /**
+     * True if the husk's host is connected to the control plane now, and false
+     * if it is offline: not connected (#761). This is information only. An
+     * older server does not send it, and then the status is not known.
+     * The view never names the host or gives its address.
+     */
+    hostOnline: z.boolean().optional(),
+    /**
+     * Only where `hostOnline` is: since when the host is offline, or null if it
+     * is online. The time is the earliest the server knows: the disconnect, or
+     * the server's start if the host was not connected then. It can be null
+     * also while the host is offline, if the server does not know the time.
+     */
+    hostOfflineSince: TimestampSchema.nullable().optional(),
+  })
+  .refine(
+    (husk) =>
+      (husk.hostOnline === undefined) === (husk.hostOfflineSince === undefined),
+    {
+      message: "hostOnline and hostOfflineSince come together",
+      path: ["hostOfflineSince"],
+    },
+  )
+  .refine(
+    (husk) => husk.hostOnline !== true || husk.hostOfflineSince === null,
+    {
+      message: "An online host has no hostOfflineSince",
+      path: ["hostOfflineSince"],
+    },
+  );
 export type HuskView = z.infer<typeof HuskViewSchema>;
 
 /**
@@ -258,6 +288,10 @@ export const ThreadSchema = z
      */
     huskThreadId: IdSchema.nullable(),
     members: z.array(UserSchema),
+    /**
+     * Null for a thread with no husk, so it has no host status either (#761).
+     * A subthread shows the husk that it shares.
+     */
     husk: HuskViewSchema.nullable(),
     /** The running turn. */
     activeTurnId: IdSchema.nullable(),

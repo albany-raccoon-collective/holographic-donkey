@@ -11,6 +11,10 @@ export const UNLISTED = "100000000000000002";
 export const THREAD_IN_LISTED = "200000000000000001";
 /** A thread in `UNLISTED`: its `parent_id` is not on the allowlist. */
 export const THREAD_IN_UNLISTED = "200000000000000002";
+/** A category (type 4). */
+export const CATEGORY = "100000000000000003";
+/** A text channel in `CATEGORY`: its `parent_id` is the category, but it is no thread. */
+export const IN_CATEGORY = "100000000000000004";
 /** A DM channel. */
 export const DM = "300000000000000001";
 /** A channel that the bot cannot see (403). */
@@ -65,6 +69,20 @@ export class FakeDiscord {
         name: "another thread",
         guild_id: GUILD_ID,
         parent_id: UNLISTED,
+      },
+    ],
+    [
+      CATEGORY,
+      { id: CATEGORY, type: 4, name: "a category", guild_id: GUILD_ID },
+    ],
+    [
+      IN_CATEGORY,
+      {
+        id: IN_CATEGORY,
+        type: 0,
+        name: "in-category",
+        guild_id: GUILD_ID,
+        parent_id: CATEGORY,
       },
     ],
     [DM, { id: DM, type: 1 }],

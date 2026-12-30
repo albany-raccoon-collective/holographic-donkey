@@ -23,10 +23,12 @@ import {
 import {
   BOT_ID,
   BOT_TOKEN,
+  CATEGORY,
   DM,
   FakeDiscord,
   GUILD_ID,
   HIDDEN,
+  IN_CATEGORY,
   LISTED,
   THREAD_IN_LISTED,
   THREAD_IN_UNLISTED,
@@ -622,11 +624,56 @@ test("a call for a channel that is not on the allowlist fails, also for a thread
   expect(posts().map((r) => r.path)).toEqual([
     `/channels/${THREAD_IN_LISTED}/messages`,
   ]);
-  // An ID that is not a snowflake never goes into a path.
-  refused(
-    await tool(a, "discord_read_messages", { channelId: "../users/@me" }),
+  // An ID that is not a snowflake never goes into a path: the arguments
+  // check refuses it before any request.
+  const before = discord.requests.length;
+  for (const [name, args] of [
+    ["discord_read_messages", { channelId: "../users/@me" }],
+    ["discord_read_messages", { channelId: `${LISTED}/messages` }],
+    ["discord_read_messages", { channelId: LISTED, before: "../x" }],
+    ["discord_read_thread", { threadId: "1234" }],
+    ["discord_send_message", { channelId: "../users/@me", content: "x" }],
+    [
+      "discord_reply",
+      { channelId: LISTED, messageId: "../../users/@me", content: "x" },
+    ],
+  ] as const) {
+    expect({ name, args, text: refused(await tool(a, name, args)) }).toEqual({
+      name,
+      args,
+      text: expect.stringMatching(/^The arguments are not valid/),
+    });
+  }
+  expect(discord.requests.length).toBe(before);
+});
+
+test("a channel whose parent_id is an allowlisted category is no thread, so it is not allowed", async () => {
+  const { alice, p, s, tool } = await fixture({ write: true });
+  const put = await alice.client.req(
+    "PUT",
+    `/api/projects/${p}/integrations/discord/channels`,
+    { channelIds: [LISTED, CATEGORY] },
   );
-  expect(discord.requests.some((r) => r.path.includes(".."))).toBe(false);
+  expect(put.status).toBe(200);
+  discord.messages.set(IN_CATEGORY, [
+    userMessage("700000000000000009", "category words"),
+  ]);
+  const a = await runningTurn(alice, s);
+  discord.requests.length = 0;
+  for (const [name, args] of [
+    ["discord_read_messages", { channelId: IN_CATEGORY }],
+    ["discord_read_thread", { threadId: IN_CATEGORY }],
+    ["discord_send_message", { channelId: IN_CATEGORY, content: "x" }],
+  ] as const) {
+    const response = await tool(a, name, args);
+    expect({ name, text: refused(response) }).toEqual({
+      name,
+      text: NOT_ON_ALLOWLIST,
+    });
+    expect(JSON.stringify(response)).not.toContain("category words");
+  }
+  expect(messageReads()).toEqual([]);
+  expect(posts()).toEqual([]);
 });
 
 test("in read-only mode, tools/list has no send tools, and a send tools/call fails with nothing sent", async () => {

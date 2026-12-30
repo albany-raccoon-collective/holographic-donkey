@@ -15,6 +15,7 @@ import {
   NOTION_READ_TOOLS,
   REFRESH_MARGIN_MS,
   SIGN_IN_LIFE_MS,
+  UPSTREAM_FAILED_CODE,
 } from "./integrations.ts";
 import { FAKE_TOOLS, FakeNotion } from "./test/fake-notion.ts";
 import {
@@ -530,6 +531,97 @@ test("an upstream answer that holds the grant's access token is dropped", async 
   expect(JSON.stringify(response)).not.toContain(notion.access("alice"));
   expect(answerOf(response).error.message).toContain("dropped");
   expect(hostFrames.join("\n")).not.toContain(notion.access("alice"));
+});
+
+test("an upstream answer that holds the grant's refresh token, or the new access token after a 401 retry, is dropped", async () => {
+  const { alice, s, toolCall } = await fixture();
+  await connectNotion(alice, "alice");
+  const a = await runningTurn(alice, s);
+  const dropped = (response: HuskMcpResult["response"]) => {
+    expect(answerOf(response).error.code).toBe(UPSTREAM_FAILED_CODE);
+    expect(answerOf(response).error.message).toContain("dropped");
+    for (const value of notion.values) {
+      expect(JSON.stringify(response)).not.toContain(value);
+    }
+  };
+  notion.echoRefresh = true;
+  dropped(await toolCall(a.huskId, a.turnId, "notion-search"));
+  notion.echoRefresh = false;
+  // A 401 on the current token: the gateway refreshes, sends the call
+  // again, and that answer echoes the new access token.
+  notion.refused.add(notion.access("alice"));
+  notion.echoToken = true;
+  dropped(await toolCall(a.huskId, a.turnId, "notion-search"));
+  expect(notion.refreshes).toBe(1);
+  expect(notion.mcpCalls.length).toBe(3);
+  for (const value of notion.values) {
+    expect(hostFrames.join("\n")).not.toContain(value);
+  }
+});
+
+test("the MCP session of one sender's turn never goes with another sender's call", async () => {
+  const { alice, bob, s, host, rpc, toolCall } = await fixture();
+  await connectNotion(alice, "alice");
+  await connectNotion(bob, "bob");
+  const a = await runningTurn(alice, s);
+  await rpc(a.huskId, a.turnId, "initialize", {});
+  expect(toolText(await toolCall(a.huskId, a.turnId, "notion-search"))).toBe(
+    "ran notion-search for alice",
+  );
+  const aliceSession = notion.mcpCalls.at(-1)?.sessionId;
+  expect(aliceSession).toMatch(/^session-alice-/);
+  await finish(host, a.huskId, a.turnId);
+  // bob's turn on the same thread calls before its own initialize.
+  const b = await runningTurn(bob, s);
+  expect(toolText(await toolCall(b.huskId, b.turnId, "notion-search"))).toBe(
+    "ran notion-search for bob",
+  );
+  expect(notion.mcpCalls.at(-1)?.sessionId).toBeNull();
+  await rpc(b.huskId, b.turnId, "initialize", {});
+  await toolCall(b.huskId, b.turnId, "notion-fetch");
+  expect(notion.mcpCalls.at(-1)?.sessionId).toMatch(/^session-bob-/);
+  expect(notion.crossSessions).toBe(0);
+});
+
+test("the callback refuses a sign-in whose issuer is not the issuer of the integration now, with no token request", async () => {
+  const { alice } = await fixture();
+  // Connect one time, so the server knows the issuer and has a client.
+  await connectNotion(alice, "alice");
+  await reauth(h, alice);
+  const connect = await alice.client.req(
+    "POST",
+    "/api/me/integrations/notion/connect",
+    {},
+  );
+  const back = notion.approve(connect.body.url, "alice");
+  // The pending sign-in names another issuer, which has a client too.
+  const other = "https://other-issuer.example";
+  const redirect = `${WEB_ORIGIN}/api/integrations/notion/callback`;
+  await h.db.query("UPDATE integration_oauth_states SET issuer = $1", [other]);
+  await h.db.query(
+    "INSERT INTO integration_clients (issuer, redirect_uri, client_sealed, created_at) VALUES ($1, $2, $3, now())",
+    [
+      other,
+      redirect,
+      await h.box.seal(
+        JSON.stringify({ client_id: "client-other-test-token-not-real" }),
+        `integration-client:${other}|${redirect}`,
+      ),
+    ],
+  );
+  const before = notion.requests.filter((r) => r.path === "/token").length;
+  const reply = await alice.client.req(
+    "GET",
+    `/api/integrations/notion/callback?${back}`,
+  );
+  expect(
+    new URL(reply.headers.get("location") ?? "", WEB_ORIGIN).searchParams.get(
+      "result",
+    ),
+  ).toBe("failed");
+  expect(notion.requests.filter((r) => r.path === "/token").length).toBe(
+    before,
+  );
 });
 
 test("connect registers one client for each issuer and redirect URI, with PKCE S256, state, and resource", async () => {

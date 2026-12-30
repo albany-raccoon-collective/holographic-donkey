@@ -56,6 +56,12 @@ export class FakeNotion {
   issParameter = true;
   /** A tool result that echoes the caller's access token. */
   echoToken = false;
+  /** A tool result that echoes the caller's refresh token. */
+  echoRefresh = false;
+  /** The grant label of each MCP session ID that initialize gave. */
+  readonly sessionOwners = new Map<string, string>();
+  /** Requests that sent the session ID of another grant's session. */
+  crossSessions = 0;
   /** The MCP server answers with an event stream. */
   sse = false;
 
@@ -258,6 +264,13 @@ export class FakeNotion {
     if (!grant || this.refused.has(bearer)) {
       return new Response("unauthorized", { status: 401 });
     }
+    const session = req.headers.get("mcp-session-id");
+    const owner = session ? this.sessionOwners.get(session) : undefined;
+    if (session && owner !== grant.label) {
+      // A session of another user, or an unknown one.
+      this.crossSessions++;
+      return new Response("unknown session", { status: 404 });
+    }
     if (!("id" in message)) return new Response(null, { status: 202 });
     const answer = (result: Record<string, unknown>, headers = {}) => {
       const body = { jsonrpc: "2.0", id: message.id, result };
@@ -269,15 +282,18 @@ export class FakeNotion {
     };
     const params = (message.params ?? {}) as Record<string, unknown>;
     switch (message.method) {
-      case "initialize":
+      case "initialize": {
+        const id = `session-${grant.label}-${++this.serial}`;
+        this.sessionOwners.set(id, grant.label);
         return answer(
           {
             protocolVersion: "2025-11-25",
             capabilities: { tools: {} },
             serverInfo: { name: "fake-notion", version: "1" },
           },
-          { "mcp-session-id": `session-${grant.label}-${++this.serial}` },
+          { "mcp-session-id": id },
         );
+      }
       case "tools/list":
         return answer({
           tools: FAKE_TOOLS.map((name) => ({
@@ -292,7 +308,9 @@ export class FakeNotion {
               type: "text",
               text: this.echoToken
                 ? `ran ${params.name} for ${grant.label} with ${bearer}`
-                : `ran ${params.name} for ${grant.label}`,
+                : this.echoRefresh
+                  ? `ran ${params.name} for ${grant.label} with ${grant.refresh}`
+                  : `ran ${params.name} for ${grant.label}`,
             },
           ],
         });

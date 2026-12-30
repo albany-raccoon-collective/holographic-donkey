@@ -136,6 +136,7 @@ export function Shell({
     ["/settings/account", "Account"],
     ["/settings/security", "Security"],
     ["/settings/github", "GitHub"],
+    ["/settings/integrations", "Integrations"],
     ["/settings/peers", "Peers"],
   ];
   // A pinned public thread is in Pinned, from the default list, and not again

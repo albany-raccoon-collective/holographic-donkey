@@ -19,6 +19,7 @@ import {
 } from "../api.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
+import { ProjectIntegrations } from "./integrations.tsx";
 import { SecretsEditor } from "./secrets.tsx";
 
 /** Settings › GitHub: connect, see, and disconnect the GitHub account. */
@@ -318,6 +319,9 @@ export function ProjectsPage({ me }: { me: User }) {
                 · the keys that agents keep for this project
               </span>
             </p>
+            {project.ownerUserId === me.id && (
+              <ProjectIntegrations projectId={project.id} />
+            )}
             {project.ownerUserId === me.id && (
               <EditHuskSize project={project} onChanged={projects.reload} />
             )}

@@ -15,6 +15,7 @@ import {
   LoginPage,
   SecondFactorPage,
 } from "./pages/auth.tsx";
+import { IntegrationsPage } from "./pages/integrations.tsx";
 import { PeersPage } from "./pages/peers.tsx";
 import { GithubPage, ProjectsPage } from "./pages/projects.tsx";
 import { ReauthDialog, SecurityPage } from "./pages/security.tsx";
@@ -218,6 +219,8 @@ function ActivePage({
       return <SecurityPage />;
     case "/settings/github":
       return <GithubPage />;
+    case "/settings/integrations":
+      return <IntegrationsPage />;
     case "/settings/peers":
       return <PeersPage me={user} threads={threads} />;
     case "/admin":

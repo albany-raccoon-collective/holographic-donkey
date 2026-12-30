@@ -44,6 +44,9 @@ const server = Bun.serve<StreamData>({
       return new Response(null, { status: 204 });
     }
     if (pathname === "/dev/github-approve") return fake.approveGithub(request);
+    if (pathname === "/dev/integration-approve") {
+      return fake.approveIntegration(request);
+    }
     if (pathname === "/dev/events") {
       return (await staticFile("/dev/events.html")) ?? new Response(null);
     }

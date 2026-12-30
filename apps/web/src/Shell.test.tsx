@@ -202,6 +202,7 @@ describe("sidebar", () => {
     "/settings/account",
     "/settings/security",
     "/settings/github",
+    "/settings/integrations",
     "/settings/peers",
   ];
   test.each([

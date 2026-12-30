@@ -6,6 +6,7 @@ import {
   EffortSchema,
   EnvNameSchema,
   EnvValueSchema,
+  type GrantState,
   HUSK_DELETED_REASON,
   HUSK_WAKE_HEADER,
   isReservedEnvName,
@@ -15,6 +16,8 @@ import {
   type PeerMessageView,
   type PeerView,
   type PendingWakeup,
+  type ProjectIntegration,
+  PutProjectIntegrationsSchema,
   recordedAgentEvents,
   type ServicesReport,
   SetAdminThreadVisibilityRequestSchema,
@@ -28,6 +31,8 @@ import {
   turnEndedWakeHeader,
   UpdatePeerRequestSchema,
   type UsageResponse,
+  type UserIntegrationName,
+  UserIntegrationNameSchema,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import {
@@ -112,6 +117,8 @@ type FakeSession = {
   ip: string;
   reauthUntil: number;
   githubState: string | null;
+  /** The pending integration sign-in, as the server binds it to the session. */
+  integrationState: { name: UserIntegrationName; state: string } | null;
 };
 type FakeTurn = {
   id: string;
@@ -731,6 +738,50 @@ export function createFakeApi({
       reason: null,
     },
   });
+  /**
+   * Integration grants (#495, #497) by user, then by name. The fake keeps no
+   * token: only the state and the times, as `GET /api/integrations` shows.
+   * Only Notion is served; Amp is not available until #979.
+   */
+  const servedIntegrations = new Set<UserIntegrationName>(["notion"]);
+  const grants = new Map<
+    string,
+    Map<
+      UserIntegrationName,
+      { state: GrantState; connectedAt: string; lastUsedAt: string | null }
+    >
+  >([
+    [
+      "user-alice",
+      new Map([
+        [
+          "notion",
+          {
+            state: "connected",
+            connectedAt: iso(Date.now() - 9 * 24 * 60 * 60 * 1000),
+            lastUsedAt: iso(Date.now() - 2 * 60 * 60 * 1000),
+          },
+        ],
+      ]),
+    ],
+    [
+      "user-bob",
+      new Map([
+        [
+          "notion",
+          {
+            state: "needs-sign-in",
+            connectedAt: iso(Date.now() - 20 * 24 * 60 * 60 * 1000),
+            lastUsedAt: iso(Date.now() - 3 * 24 * 60 * 60 * 1000),
+          },
+        ],
+      ]),
+    ],
+  ]);
+  /** The integrations that each project's threads can use, by project ID. */
+  const projectIntegrations = new Map<string, ProjectIntegration[]>([
+    ["proj-1", [{ name: "notion", write: false }]],
+  ]);
   projects.set("proj-2", {
     id: "proj-2",
     repo: "alice-kim/notes",
@@ -1670,6 +1721,7 @@ export function createFakeApi({
       // authentication.
       reauthUntil: Date.now() + REAUTH_MS,
       githubState: null,
+      integrationState: null,
     };
     sessions.set(session.sid, session);
     return session;
@@ -3338,6 +3390,7 @@ export function createFakeApi({
     }
     projects.delete(project.id);
     secrets.delete(secretScope("project", project.id));
+    projectIntegrations.delete(project.id);
     return json(204, null);
   });
   route("GET", "/api/projects/:id/secrets", active, (c) => {
@@ -3365,6 +3418,123 @@ export function createFakeApi({
       const project = ownProject(c);
       if (!project) return notFound();
       return deleteSecret(secretScope("project", project.id), c.params[1]);
+    },
+    { reauth: true },
+  );
+
+  // Integrations (#495), with the server's reauth and owner rules.
+
+  const integrationName = (c: Ctx) => {
+    const parsed = UserIntegrationNameSchema.safeParse(c.params[0]);
+    return parsed.success ? parsed.data : null;
+  };
+  route("GET", "/api/integrations", active, (c) => {
+    const mine = grants.get(c.me().user.id);
+    return json(200, {
+      integrations: UserIntegrationNameSchema.options.map((name) => {
+        const grant = mine?.get(name);
+        return {
+          name,
+          available: servedIntegrations.has(name),
+          state: grant?.state ?? "not-connected",
+          connectedAt: grant?.connectedAt ?? null,
+          lastUsedAt: grant?.lastUsedAt ?? null,
+        };
+      }),
+    });
+  });
+  route(
+    "POST",
+    "/api/me/integrations/:name/connect",
+    active,
+    (c) => {
+      const name = integrationName(c);
+      if (!name) return notFound();
+      if (!servedIntegrations.has(name)) {
+        return fail(
+          409,
+          "conflict",
+          `This server does not serve the ${name} integration.`,
+        );
+      }
+      const state = randomToken(16);
+      c.me().session.integrationState = { name, state };
+      // The dev server answers `/dev/integration-approve` as if the user
+      // approved on the integration's sign-in page.
+      return json(200, {
+        url: `${webOrigin}/dev/integration-approve?name=${name}&state=${state}`,
+      });
+    },
+    { reauth: true },
+  );
+  route("GET", "/api/integrations/:name/callback", active, (c) => {
+    const name = integrationName(c);
+    if (!name) return notFound();
+    const { session, user } = c.me();
+    const pending = session.integrationState;
+    session.integrationState = null;
+    const ok =
+      pending?.name === name &&
+      pending.state === c.url.searchParams.get("state");
+    let result: "connected" | "denied" | "failed" = "failed";
+    if (ok && c.url.searchParams.get("error") === "access_denied") {
+      result = "denied";
+    } else if (ok && c.url.searchParams.get("code")) {
+      result = "connected";
+      const mine = grants.get(user.id) ?? new Map();
+      mine.set(name, {
+        state: "connected",
+        connectedAt: iso(),
+        lastUsedAt: null,
+      });
+      grants.set(user.id, mine);
+    }
+    return new Response(null, {
+      status: 303,
+      headers: {
+        ...SECURITY_HEADERS,
+        Location: `/settings/integrations?integration=${name}&result=${result}`,
+      },
+    });
+  });
+  route(
+    "DELETE",
+    "/api/me/integrations/:name",
+    active,
+    (c) => {
+      const name = integrationName(c);
+      if (!name || !grants.get(c.me().user.id)?.delete(name)) {
+        return fail(404, "not-found", `${name} is not connected.`);
+      }
+      return json(204, null);
+    },
+    { reauth: true },
+  );
+  route("GET", "/api/projects/:id/integrations", active, (c) => {
+    const project = ownProject(c);
+    if (!project) return notFound();
+    return json(200, {
+      integrations: projectIntegrations.get(project.id) ?? [],
+    });
+  });
+  route(
+    "PUT",
+    "/api/projects/:id/integrations",
+    active,
+    (c) => {
+      const project = ownProject(c);
+      if (!project) return notFound();
+      const parsed = PutProjectIntegrationsSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "The integrations list is wrong.", {
+          issues: parsed.error.issues.map((issue) => ({
+            path: issue.path.map(String),
+            message: issue.message,
+          })),
+        });
+      }
+      projectIntegrations.set(project.id, parsed.data.integrations);
+      return json(200, { integrations: parsed.data.integrations });
     },
     { reauth: true },
   );
@@ -4379,6 +4549,26 @@ export function createFakeApi({
      * Stands in for GitHub's authorize page: sends the browser to the
      * callback with its session's `state`, as if the user approved.
      */
+    /**
+     * Stands in for an integration's sign-in page: sends the browser to the
+     * callback with the `state` from the URL. `deny=1` acts as if the user
+     * said no.
+     */
+    approveIntegration(request: Request) {
+      const url = new URL(request.url);
+      const name = encodeURIComponent(url.searchParams.get("name") ?? "");
+      const state = encodeURIComponent(url.searchParams.get("state") ?? "");
+      const answer =
+        url.searchParams.get("deny") === "1"
+          ? "error=access_denied"
+          : "code=fake-code";
+      return new Response(null, {
+        status: 303,
+        headers: {
+          Location: `/api/integrations/${name}/callback?${answer}&state=${state}`,
+        },
+      });
+    },
     approveGithub(request: Request) {
       const state = sessionFrom(request)?.githubState ?? "none";
       return new Response(null, {

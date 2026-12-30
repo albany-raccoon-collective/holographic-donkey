@@ -1572,3 +1572,18 @@ button.link:hover:not(:disabled) {
 .picker-options [role="option"].active {
   background: var(--code-bg);
 }
+
+/* Integrations (#497). The badge text says the state, so color is not needed. */
+.badge.integration-connected {
+  background: #ebfbee;
+  color: var(--ok);
+}
+
+.badge.integration-needs-sign-in {
+  background: #fff9db;
+  color: #8a6100;
+}
+
+.project-integrations .check {
+  margin: 0;
+}

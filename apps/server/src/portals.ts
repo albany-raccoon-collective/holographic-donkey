@@ -286,6 +286,12 @@ class ChannelSocket extends Duplex {
     for (const write of this.writes.splice(0)) {
       write.callback(new Error("the portal socket closed"));
     }
+    // The agent forgets a socket only on its `close`, one tick later, and
+    // until then `addRequest` can give this destroyed socket from its free
+    // list to a new request. That request then waits forever, because it
+    // missed the `close` (#966). `agentRemove` takes the socket out of the
+    // agent now.
+    this.emit("agentRemove");
     callback(error);
   }
 
@@ -590,6 +596,12 @@ export class Portals {
   close(): void {
     for (const timer of this.releaseTimers.values()) clearInterval(timer);
     this.releaseTimers.clear();
+    // Each destroyed socket leaves its agent at once (`agentRemove`). The
+    // agent's `destroy` loops over its own lists by index, so it would skip
+    // every second socket. Thus destroy the sockets from a copy first.
+    for (const set of this.sockets.values()) {
+      for (const socket of [...set]) socket.destroy();
+    }
     for (const { agent } of this.agents.values()) agent.destroy();
     this.agents.clear();
     this.server.close();

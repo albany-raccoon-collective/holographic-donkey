@@ -530,6 +530,35 @@ bun apps/server/src/main.ts serve
 `admin create` makes the first account, and works only while no admin exists.
 Everyone else joins with an invite link from the admin.
 
+## Migrations
+
+Each migration is one SQL file in [`src/migrations/`](src/migrations/) (#967).
+`migrate` in `db.ts` runs at each start, and runs each file that the database does not have, in the order of the file names, each in its own transaction.
+The table `schema_migration_names` records the name of each file that ran.
+To add a migration:
+
+1. Add one file `src/migrations/YYYYMMDDTHHMM-<slug>.sql`, with the UTC time when you write it, such as `20261230T1415-thread-labels.sql`.
+   The slug has only `a-z`, `0-9`, and `-`.
+   Get the time stamp with `date -u +%Y%m%dT%H%M`.
+2. Start the file with `--` comments that give the issue number and what the change is for, then the SQL.
+3. Never edit, rename, or delete a file that has shipped. Add a new file instead.
+
+Two pull requests that each add a file do not conflict, and both files run on the next start, also if the later merge has the older time stamp.
+So a migration must not need a migration of another open pull request; such work waits until the other pull request merges.
+The files `0001-<slug>.sql` to `0048-<slug>.sql` are the migrations from before #967, when the version of a migration was its index in one array in `db.ts`.
+On the first start after #967, a database that has `schema_migrations` with versions 1..N gets the names of the first N files, with their `applied_at`, and none of them runs again.
+`schema_migrations` stays as it was, so the code from before #967 still runs after a rollback.
+`migrate` refuses to start, with an error that names the file, when:
+
+- a file name is not a legacy name or a time stamp name;
+- the legacy names have a gap, or a new file has a number name;
+- a migration that ran has no file, as after a rename;
+- `schema_migrations` has a gap in its versions;
+- a legacy migration did not run, but a later one did.
+
+An advisory lock makes two starts at the same time, such as `serve` and an `hd` command, run each migration once.
+The server runs from the repo checkout (`deploy/hd-server.service` runs `bun apps/server/src/main.ts`), so `migrate` reads the files from the directory next to `db.ts`, and nothing bundles them.
+
 ## HTTPS on the LAN
 
 The web UI needs HTTPS, also on the LAN, because the session cookie is `__Host-` and `Secure`, and passkeys need a secure origin.

@@ -321,7 +321,9 @@ test("no schema has a field for a grant, a token, or a secret, except the write-
   );
   expect(all.has("IntegrationConnectResponseSchema.url")).toBe(true);
   expect(all.has("DiscordBotResponseSchema.inviteUrl")).toBe(true);
-  expect(all.has("IntegrationListResponseSchema.discord.available")).toBe(true);
+  expect(all.has("IntegrationListResponseSchema.integrations[].name")).toBe(
+    true,
+  );
   // The token goes in only in the body of the admin's PUT (#496).
   expect(
     [...all].filter((path) =>

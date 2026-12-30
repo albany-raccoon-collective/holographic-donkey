@@ -557,11 +557,13 @@ async function finishAll(
 const wakeText = async (threadId: string) =>
   (await wakeTurns(threadId)).map((t) => t.text).join("\n\n");
 
-test("subscribe_threads with includeSubthreads wakes at each turn end of each subthread of a watched thread, at each depth, also a later one; the default covers only the watched thread (#924)", async () => {
+// The #924 tests are in two parts, each with its own server, so that the
+// wake turns of the first part do not wait in the husk of W in the second
+// part (#977).
+test("subscribe_threads with includeSubthreads wakes at each turn end of each subthread of a watched thread, at each depth, also a later one (#924)", async () => {
   const { alice, projectId, n, w, host } = await fixture();
   const call = await mcp(alice);
-  const plain = await newThread(alice, projectId, "Plain");
-  // The subscriptions come before the subthreads exist.
+  // The subscription comes before the subthreads exist.
   const made = await call("subscribe_threads", {
     threadId: n,
     watchThreadIds: [w],
@@ -570,11 +572,6 @@ test("subscribe_threads with includeSubthreads wakes at each turn end of each su
   expect(made.error).toBeUndefined();
   ThreadSubscriptionSchema.parse(made.subscriptions[0]);
   expect(made.subscriptions[0].includeSubthreads).toBe(true);
-  const def = await call("subscribe_threads", {
-    threadId: plain,
-    watchThreadIds: [w],
-  });
-  expect(def.subscriptions[0].includeSubthreads).toBe(false);
   expect(
     (await call("get_thread", { threadId: n })).thread.threadSubscriptions,
   ).toEqual(made.subscriptions);
@@ -632,17 +629,28 @@ test("subscribe_threads with includeSubthreads wakes at each turn end of each su
       outcome: "completed",
     }),
   );
-  const plainText = await wakeText(plain);
-  expect(plainText).toContain(answerOf(first));
-  expect(plainText).not.toContain(answerOf(s1.turn.id));
-  expect(plainText).not.toContain(answerOf(s2.turn.id));
   const s1Text = await wakeText(s1.thread.id);
   expect(s1Text).toContain(answerOf(s2.turn.id));
   expect(s1Text).not.toContain(answerOf(s1.turn.id));
   expect(s1Text).toContain(answerOf(first));
+});
 
-  // A second call without includeSubthreads gives the pair false: a later
-  // turn of S2 does not wake N, and a turn of W still does.
+test("subscribe_threads without includeSubthreads covers only the watched thread, also after a call with it (#924)", async () => {
+  const { alice, projectId, n, w, host } = await fixture();
+  const call = await mcp(alice);
+  const plain = await newThread(alice, projectId, "Plain");
+  const made = await call("subscribe_threads", {
+    threadId: n,
+    watchThreadIds: [w],
+    includeSubthreads: true,
+  });
+  expect(made.subscriptions[0].includeSubthreads).toBe(true);
+  const def = await call("subscribe_threads", {
+    threadId: plain,
+    watchThreadIds: [w],
+  });
+  expect(def.subscriptions[0].includeSubthreads).toBe(false);
+  // A second call without includeSubthreads gives the pair false.
   const renewed = await call("subscribe_threads", {
     threadId: n,
     watchThreadIds: [w],
@@ -650,13 +658,25 @@ test("subscribe_threads with includeSubthreads wakes at each turn end of each su
   expect(renewed.subscriptions).toEqual([
     { ...made.subscriptions[0], includeSubthreads: false },
   ]);
-  const later = await send(alice, s2.thread.id);
+
+  // A turn of a subthread wakes neither N nor plain, and a turn of W wakes
+  // both.
+  const sub = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Sub",
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  expect(sub.error).toBeUndefined();
+  expect(sub.thread.kind).toBe("subthread");
   const again = await send(alice, w);
-  await finishAll(host, [later, again]);
+  await finishAll(host, [sub.turn.id, again]);
   await delivered();
-  const after = await wakeText(n);
-  expect(after).not.toContain(answerOf(later));
-  expect(after).toContain(answerOf(again));
+  for (const threadId of [n, plain]) {
+    const text = await wakeText(threadId);
+    expect(text).not.toContain(answerOf(sub.turn.id));
+    expect(text).toContain(answerOf(again));
+  }
 });
 
 test("includeSubthreads: a subthread that the subscriber cannot read when its turn ends gives no wake (#924)", async () => {

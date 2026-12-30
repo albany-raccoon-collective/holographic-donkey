@@ -516,8 +516,10 @@ ufw_rule() {
 # address, such as 192.168.1.0/24 for 192.168.1.5/24, and an address without
 # /32.
 ufw_subnet() {
-  local prefix=${1##*/} n
-  n=$(($(ip4_number "${1%/*}") & $(ip4_mask "$prefix")))
+  local prefix=${1##*/} n m
+  ip4_number n "${1%/*}" || return 1
+  ip4_mask m "$prefix"
+  n=$((n & m))
   printf '%s.%s.%s.%s' $((n >> 24)) $((n >> 16 & 255)) $((n >> 8 & 255)) $((n & 255))
   ((prefix == 32)) || printf '/%s' "$prefix"
 }
@@ -1382,28 +1384,33 @@ save_limits() {
   save_setting HUSK_NESTED "${husk_nested#0}"
 }
 
-# The IPv4 address $1 (a.b.c.d, without leading zeros) as a number. Fails
-# for any other text.
+# Sets the variable $1 to the IPv4 address $2 (a.b.c.d, without leading
+# zeros) as a number. Fails for any other text, and then does not set $1.
+# The result goes into a variable and not to stdout, so the caller starts no
+# subshell (#972). The locals start with ip4_, so they do not hide the
+# variable of the caller.
 ip4_number() {
-  local o='(0|[1-9][0-9]{0,2})'
-  [[ $1 =~ ^$o\.$o\.$o\.$o$ ]] || return 1
-  local a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
-  ((a < 256 && b < 256 && c < 256 && d < 256)) || return 1
-  printf '%s' $(((a << 24) | (b << 16) | (c << 8) | d))
+  local ip4_o='(0|[1-9][0-9]{0,2})'
+  [[ $2 =~ ^$ip4_o\.$ip4_o\.$ip4_o\.$ip4_o$ ]] || return 1
+  local ip4_a=${BASH_REMATCH[1]} ip4_b=${BASH_REMATCH[2]} ip4_c=${BASH_REMATCH[3]} ip4_d=${BASH_REMATCH[4]}
+  ((ip4_a < 256 && ip4_b < 256 && ip4_c < 256 && ip4_d < 256)) || return 1
+  printf -v "$1" '%s' $(((ip4_a << 24) | (ip4_b << 16) | (ip4_c << 8) | ip4_d))
 }
 
-# The IPv4 netmask of the prefix length $1, as a number.
+# Sets the variable $1 to the IPv4 netmask of the prefix length $2, as a
+# number.
 ip4_mask() {
-  printf '%s' $((($1 == 0) ? 0 : ((0xffffffff << (32 - $1)) & 0xffffffff)))
+  printf -v "$1" '%s' $((($2 == 0) ? 0 : ((0xffffffff << (32 - $2)) & 0xffffffff)))
 }
 
 # Succeeds if the IPv4 subnets $1 and $2 (address/prefix) have an address in
 # common: their first bits, as many as the shorter prefix, are the same.
 subnets_overlap() {
-  local a=${1%/*} p=${1##*/} b=${2%/*} q=${2##*/} n m
+  local a=${1%/*} p=${1##*/} b=${2%/*} q=${2##*/} n m mask
   ((q < p)) && p=$q
-  n=$(ip4_number "$a") && m=$(ip4_number "$b") || return 1
-  (((n & $(ip4_mask "$p")) == (m & $(ip4_mask "$p"))))
+  ip4_number n "$a" && ip4_number m "$b" || return 1
+  ip4_mask mask "$p"
+  (((n & mask) == (m & mask)))
 }
 
 # Checks the LAN subnets $1, separated by commas, that the hd-control ACL
@@ -1416,9 +1423,9 @@ subnets_overlap() {
 # $3, one "<name> <address>/<prefix>" on each line: the instances on that
 # bridge would match the source of the web rule. Prints the reason and fails.
 lan_subnets_check() {
-  local entries=() entry address prefix n range base len has_lan=0
+  local entries=() entry address prefix n range base len mask has_lan=0
   local ranges4=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16)
-  ip4_number "$2" >/dev/null || {
+  ip4_number n "$2" || {
     echo "the LAN address $2 is not an IPv4 address."
     return 1
   }
@@ -1439,10 +1446,12 @@ lan_subnets_check() {
       echo "'$entry' is an IPv6 subnet. The web UI listens only on the IPv4 LAN address, so give only IPv4 subnets."
       return 1
     fi
-    if n=$(ip4_number "$address") && ((prefix <= 32)); then
+    if ip4_number n "$address" && ((prefix <= 32)); then
       for range in "${ranges4[@]}"; do
-        base=$(ip4_number "${range%/*}") len=${range#*/}
-        ((prefix >= len && (n & $(ip4_mask "$len")) == base)) && continue 2
+        ip4_number base "${range%/*}"
+        len=${range#*/}
+        ip4_mask mask "$len"
+        ((prefix >= len && (n & mask) == base)) && continue 2
       done
     else
       echo "'$entry' is not a subnet, such as 192.168.1.0/24."

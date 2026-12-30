@@ -296,7 +296,7 @@ test("a host agent with another protocol version is rejected with the version it
 });
 
 test("a version 17 host agent's register with no instanceKind gets register.rejected, and the hub reports refused-protocol", async () => {
-  expect(PROTOCOL_VERSION).toBe(20);
+  expect(PROTOCOL_VERSION).toBe(21);
   const [hostEnd, hubEnd] = createTransportPair();
   const received: unknown[] = [];
   let closed = false;
@@ -322,9 +322,9 @@ test("a version 17 host agent's register with no instanceKind gets register.reje
     {
       type: "register.rejected",
       reason: "incompatible-protocol",
-      requiredProtocolVersion: 20,
+      requiredProtocolVersion: 21,
       message:
-        "This control plane needs host protocol version 20, but the host agent speaks version 17. Upgrade the host agent.",
+        "This control plane needs host protocol version 21, but the host agent speaks version 17. Upgrade the host agent.",
     },
   ]);
   expect(hub.registration("host-1")).toBe("refused-protocol");

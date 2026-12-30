@@ -278,6 +278,43 @@ export async function restoreBackup(
   return true;
 }
 
+/** The longest restore failure reason that a log line holds. */
+export const RESTORE_REASON_MAX = 300;
+
+// Values that look like a token or a credential. The restore reason comes
+// from git and husk/backup.mjs, which do not print them, so this is only a
+// second line of defense.
+const SECRET_TEXT: [RegExp, string][] = [
+  [/hd[th]_[A-Za-z0-9_-]+/g, "[redacted]"],
+  [/hd_mcp_[A-Za-z0-9_-]+/g, "[redacted]"],
+  [/gh[opsur]_[A-Za-z0-9_]+/g, "[redacted]"],
+  [/github_pat_[A-Za-z0-9_]+/g, "[redacted]"],
+  [/sk-ant-[A-Za-z0-9_-]+/g, "[redacted]"],
+  [/\b(Basic|Bearer|token)\s+[A-Za-z0-9+/=._-]+/gi, "$1 [redacted]"],
+  // The user part of a URL, such as https://x-access-token:<token>@host.
+  [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[redacted]@"],
+];
+
+/**
+ * The reason of a failed restore, for a log line: only its first line, with
+ * no token, no URL credentials, and at most RESTORE_REASON_MAX characters.
+ * `token` is the clone token, which is removed also in its Basic form.
+ */
+export function restoreLogReason(message: string, token?: string): string {
+  let text = message.split("\n")[0]?.trim() ?? "";
+  if (token) {
+    for (const value of [token, btoa(`x-access-token:${token}`)]) {
+      text = text.replaceAll(value, "[redacted]");
+    }
+  }
+  for (const [pattern, replacement] of SECRET_TEXT) {
+    text = text.replace(pattern, replacement);
+  }
+  return text.length > RESTORE_REASON_MAX
+    ? `${text.slice(0, RESTORE_REASON_MAX)}...`
+    : text;
+}
+
 /** Removes a husk's backup file, if it has one. */
 export function removeBackup(file: string): void {
   rmSync(file, { force: true });

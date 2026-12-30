@@ -903,8 +903,9 @@ test.if(inGroup("b"))(
       );
       expect(postgres.stdout).not.toContain("pgdg");
       // A stand-in for Claude Code runs a non-interactive shell, as the Bash
-      // tool does, and finds bun by name. It also finds gh, and the turn's
-      // GH_TOKEN (#264). A bash that the runner starts can read husk-env.sh,
+      // tool does, and finds bun by name. It also finds gh, which is the
+      // wrapper (#269), and no GH_TOKEN, also when turn.start has a ghToken
+      // (#1003). A bash that the runner starts can read husk-env.sh,
       // because its stdin is a socket, so sh (dash) checks that
       // agent-runner.env alone gives XDG_RUNTIME_DIR and
       // DBUS_SESSION_BUS_ADDRESS for systemctl --user (#265).
@@ -912,7 +913,7 @@ test.if(inGroup("b"))(
       const probe = `#!/bin/sh
 printf %s "$PATH" > /tmp/claude-path
 bash -c 'command -v bun && bun --version' > /tmp/path-probe 2>&1
-bash -c 'gh --version | head -n 1; printf "%s\\n" "$GH_TOKEN"' > /tmp/gh-probe 2>&1
+bash -c 'command -v gh; gh --version 2>/dev/null | head -n 1; printf "%s\\n" "\${GH_TOKEN-<unset>}"' > /tmp/gh-probe 2>&1
 sh -c 'systemctl --user is-system-running' > /tmp/systemd-probe 2>&1
 IFS= read -r line
 echo '{"type":"system","subtype":"init","session_id":"session-sh","model":"fake"}'
@@ -958,7 +959,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sessio
         /^\/home\/husk\/\.bun\/bin\/bun\n\d+\.\d+\.\d+\n$/,
       );
       expect((await asRoot("cat /tmp/gh-probe")).stdout).toMatch(
-        /^gh version \d+\.\d+\.\d+ .*\ntest-gh-token-not-real\n$/,
+        /^\/usr\/local\/bin\/gh\ngh version \d+\.\d+\.\d+ .*\n<unset>\n$/,
       );
       expect((await asRoot("cat /tmp/systemd-probe")).stdout).toBe("running\n");
       // The stand-in got the recorded PATH, not the fallback list (#238).

@@ -131,8 +131,7 @@ async function gh(
     HD_GH_PATH: fakeGh,
     HD_GH_REPO_DIR: repoDir,
     HD_TURN_ID: TURN,
-    // The turn's GH_TOKEN from the agent runner: the first token.
-    GH_TOKEN: tokenOf(1),
+    // The agent runner gives the turn no GH_TOKEN (#1003).
   };
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined) delete base[name];
@@ -164,7 +163,7 @@ test("a turn that runs longer than its first token's life still runs gh", async 
   // The first token expires on GitHub, and the control plane has a new one.
   relay.generation = 2;
   setValid([2]);
-  // Without the wrapper, the turn's GH_TOKEN now fails.
+  // Without the wrapper, the first token now fails.
   expect(
     Bun.spawnSync([fakeGh, "pr", "list"], {
       env: { PATH: process.env.PATH ?? "", GH_TOKEN: tokenOf(1) },
@@ -203,31 +202,40 @@ test("each command asks for the gh token of the turn that HD_TURN_ID names, for 
 });
 
 test("with no turn, the wrapper asks for no token and runs gh as it is", async () => {
-  const run = await gh(["pr", "list"], {
-    HD_TURN_ID: undefined,
-    GH_TOKEN: undefined,
-  });
+  const run = await gh(["pr", "list"], { HD_TURN_ID: undefined });
   expect(asked).toEqual([]);
   expect(run.seen).toBe("<unset>");
   expect(run.code).toBe(1);
   expect(run.stderr).toBe("HTTP 401: Bad credentials\n");
 });
 
-test("a turn that is not running gets no token: the fallback is the turn's GH_TOKEN, with one line on stderr", async () => {
+/** The one line that the wrapper writes when it gets no token. */
+const noTokenLine = (reason: string) =>
+  `gh (holographic-donkey): no token from the relay (${reason}); gh runs with no turn token\n`;
+
+test("a turn that is not running gets no token: gh runs with no GH_TOKEN, after one line on stderr", async () => {
   relay.running = null;
   relay.generation = 2;
   setValid([1, 2]);
   const run = await gh(["pr", "list"]);
   expect(asked).toHaveLength(1);
-  // Not the relay's token: the environment's.
-  expect(run.seen).toBe(tokenOf(1));
-  expect(run.code).toBe(0);
+  // No token at all: the turn's environment has none (#1003).
+  expect(run.seen).toBe("<unset>");
+  expect(run.code).toBe(1);
   expect(run.stderr).toBe(
-    "gh (holographic-donkey): no token from the relay (No turn is running in this husk.); using the turn's GH_TOKEN\n",
+    `${noTokenLine("No turn is running in this husk.")}HTTP 401: Bad credentials\n`,
   );
 });
 
-test("a relay that cannot be reached or that refuses falls back to the turn's GH_TOKEN, with one line on stderr and no token in it", async () => {
+test("with no relay token, gh gets the environment as it is, such as a GH_TOKEN secret of the project", async () => {
+  relay.running = null;
+  const run = await gh(["pr", "list"], { GH_TOKEN: tokenOf(1) });
+  expect(run).toMatchObject({ code: 0, stdout: "ok: pr list\n" });
+  expect(run.seen).toBe(tokenOf(1));
+  expect(run.stderr).toBe(noTokenLine("No turn is running in this husk."));
+});
+
+test("a relay that cannot be reached or that refuses gives gh no token, with one line on stderr and no token in it", async () => {
   const unreachable = await gh(["pr", "list"], {
     HD_RELAY_SOCKET: join(dir, "missing.sock"),
   });
@@ -238,13 +246,15 @@ test("a relay that cannot be reached or that refuses falls back to the turn's GH
   };
   const refused = await gh(["pr", "list"]);
   for (const run of [unreachable, refused]) {
-    expect(run).toMatchObject({ code: 0, stdout: "ok: pr list\n" });
-    expect(run.seen).toBe(tokenOf(1));
-    expect(run.stderr.split("\n")).toHaveLength(2);
-    expect(run.stderr).toStartWith(
+    expect(run).toMatchObject({ code: 1, stdout: "" });
+    expect(run.seen).toBe("<unset>");
+    // The wrapper's one line, then the fake gh's refusal.
+    const [line, ghLine, end] = run.stderr.split("\n");
+    expect(line).toStartWith(
       "gh (holographic-donkey): no token from the relay (",
     );
-    expect(run.stderr).toEndWith("); using the turn's GH_TOKEN\n");
+    expect(line).toEndWith("); gh runs with no turn token");
+    expect([ghLine, end]).toEqual(["HTTP 401: Bad credentials", ""]);
     noToken(run.stderr);
   }
   expect(unreachable.stderr).toContain("cannot reach the token relay");
@@ -253,10 +263,10 @@ test("a relay that cannot be reached or that refuses falls back to the turn's GH
   );
 });
 
-test("a clone with no github.com origin gets no token and falls back", async () => {
+test("a clone with no github.com origin gets no token", async () => {
   const run = await gh(["pr", "list"], { HD_GH_REPO_DIR: dir });
   expect(asked).toEqual([]);
-  expect(run.seen).toBe(tokenOf(1));
+  expect(run.seen).toBe("<unset>");
   expect(run.stderr).toContain("has no github.com origin");
 });
 

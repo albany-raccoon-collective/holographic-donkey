@@ -469,20 +469,16 @@ test("each turn loads envFile into Claude Code's environment, and the file canno
   ]);
 });
 
-test("a turn's ghToken reaches only that turn's Claude Code as GH_TOKEN, and never the turn log or the arguments", async () => {
+test("a turn's ghToken never reaches Claude Code, the arguments, or the turn log (#1003)", async () => {
   const conn = connectTo(makeRunner());
   const token = "test-gh-token-not-real";
-  const turn = async (turnId: string, ghToken: string | null) => {
-    conn.send(start(turnId, "hello", null, null, ghToken));
-    await until(() => conn.ended(turnId).length === 1);
-    expect(conn.ended(turnId)[0]?.outcome).toEqual({ status: "completed" });
-    return claudeRuns().at(-1) as ClaudeRun;
-  };
-  const first = await turn("turn-gh-1", token);
-  expect(first.vars.GH_TOKEN).toBe(token);
-  expect(JSON.stringify(first.args)).not.toContain(token);
-  // The next turn has no token, and gets none from the turn before.
-  expect((await turn("turn-gh-2", null)).vars.GH_TOKEN).toBeUndefined();
+  conn.send(start("turn-gh-1", "hello", null, null, token));
+  await until(() => conn.ended("turn-gh-1").length === 1);
+  expect(conn.ended("turn-gh-1")[0]?.outcome).toEqual({ status: "completed" });
+  const run = claudeRuns().at(-1) as ClaudeRun;
+  expect(run.vars.GH_TOKEN).toBeUndefined();
+  expect(JSON.stringify(run.vars)).not.toContain(token);
+  expect(JSON.stringify(run.args)).not.toContain(token);
   const walk = (root: string): string[] =>
     readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
       const full = join(root, entry.name);
@@ -521,7 +517,7 @@ test("each turn's Claude Code gets its own turn ID as HD_TURN_ID, with or withou
   expect(await turn(second)).toBe("turn-env-b");
 });
 
-test("a turn's ghToken wins over a GH_TOKEN in envFile; without one, the file's value stays", async () => {
+test("a turn's ghToken does not replace a GH_TOKEN in envFile: the file's value stays (#1003)", async () => {
   const envFile = join(dir, "husk.env");
   writeFileSync(
     envFile,
@@ -531,9 +527,6 @@ test("a turn's ghToken wins over a GH_TOKEN in envFile; without one, the file's 
   const conn = connectTo(makeRunner({ envFile }));
   conn.send(start("turn-gh-1", "hello", null, null, "test-gh-token-not-real"));
   await until(() => conn.ended("turn-gh-1").length === 1);
-  expect(claudeRuns().at(-1)?.vars.GH_TOKEN).toBe("test-gh-token-not-real");
-  conn.send(start("turn-gh-2"));
-  await until(() => conn.ended("turn-gh-2").length === 1);
   expect(claudeRuns().at(-1)?.vars.GH_TOKEN).toBe("test-file-gh-not-real");
 });
 

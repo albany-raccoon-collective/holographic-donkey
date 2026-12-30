@@ -5,15 +5,16 @@
 // one process. So a turn that runs longer than its first token's life still
 // has gh: the control plane gives a new token when the old one expires soon.
 //
-// The token has the scope and identity of the turn's GH_TOKEN (#264, #755):
-// the project's repo, the turn's GitHub user, and `repoPermissions("gh")`.
+// The token is the turn's own gh token (#264, #755): the project's repo, the
+// turn's GitHub user, and `repoPermissions("gh")`. The turn's environment
+// has no GH_TOKEN (#1003), so this is the only path to it.
 // The control plane serves it only for the running turn that HD_TURN_ID
 // names. With no HD_TURN_ID, as in the shared terminal, the wrapper asks for
 // nothing and runs gh as it is.
 //
 // If the relay gives no token, the wrapper writes one line to stderr and runs
-// gh with the environment as it is, so the turn's GH_TOKEN from the agent
-// runner is the fallback (for one release, #269). The wrapper never writes a
+// gh with the environment as it is. The agent runner gives the turn no
+// GH_TOKEN (#1003), so gh then has no turn token. The wrapper never writes a
 // token to stdout, stderr, or a file.
 //
 // HD_GH_PATH overrides the real gh, HD_RELAY_SOCKET the relay socket, and
@@ -135,7 +136,7 @@ if (got.token) {
 } else {
   if (got.reason) {
     process.stderr.write(
-      `gh (holographic-donkey): no token from the relay (${got.reason}); using the turn's GH_TOKEN\n`,
+      `gh (holographic-donkey): no token from the relay (${got.reason}); gh runs with no turn token\n`,
     );
   }
   run(process.env);

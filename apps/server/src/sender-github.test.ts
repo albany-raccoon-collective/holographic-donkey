@@ -187,14 +187,15 @@ const notices = async (threadId: string) =>
 describe("the GitHub user of a turn (#755)", () => {
   test("on a public-read-write thread, a turn of a user who joined by a send gets gh and git tokens as that user", async () => {
     const f = await fixture({ visibility: "public-read-write" });
-    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
+    const { turnId, huskId } = await runningTurn(f, f.carol);
     // carol joined by the send.
     const member = await h.db.query(
       "SELECT 1 FROM thread_members WHERE thread_id = $1 AND user_id = $2",
       [f.threadId, f.carol.id],
     );
     expect(member).toHaveLength(1);
-    expect(await loginOf(runner.ghTokens.get(turnId))).toBe("carol-gh");
+    const carolGh = await turnGhToken(turnId);
+    expect(await loginOf(carolGh)).toBe("carol-gh");
     expect(await gitLogin(f, huskId, "write", turnId)).toBe("carol-gh");
     // One turn runs, so a request that names no turn gets the same user.
     expect(await gitLogin(f, huskId, "write")).toBe("carol-gh");
@@ -205,24 +206,22 @@ describe("the GitHub user of a turn (#755)", () => {
     expect(await gitLogin(f, huskId, "read", turnId)).toBe("carol-gh");
     // The turn's end revokes its gh token, as a user token.
     await finish(f, f.carol, turnId);
-    await until(() =>
-      h.github.revoked.some((r) => r.token === runner.ghTokens.get(turnId)),
-    );
+    await until(() => h.github.revoked.some((r) => r.token === carolGh));
     expect(h.github.revoked).toContainEqual({
-      token: runner.ghTokens.get(turnId) as string,
+      token: carolGh as string,
       identity: "creator",
     });
     // The creator's own turn on the thread acts as the creator.
     const own = await runningTurn(f, f.alice);
-    expect(await loginOf(runner.ghTokens.get(own.turnId))).toBe("alice-gh");
+    expect(await loginOf(await turnGhToken(own.turnId))).toBe("alice-gh");
     expect(await gitLogin(f, huskId, "write", own.turnId)).toBe("alice-gh");
   });
 
   for (const visibility of ["private", "public-read"] as const) {
     test(`on a ${visibility} thread, a turn of an invited member acts as the creator`, async () => {
       const f = await fixture({ visibility });
-      const { turnId, runner, huskId } = await runningTurn(f, f.bob);
-      expect(await loginOf(runner.ghTokens.get(turnId))).toBe("alice-gh");
+      const { turnId, huskId } = await runningTurn(f, f.bob);
+      expect(await loginOf(await turnGhToken(turnId))).toBe("alice-gh");
       expect(await gitLogin(f, huskId, "write", turnId)).toBe("alice-gh");
       expect(await gitLogin(f, huskId, "write")).toBe("alice-gh");
       expect(await notices(f.threadId)).toEqual([]);
@@ -234,8 +233,8 @@ describe("the GitHub user of a turn (#755)", () => {
       visibility: "public-read-write",
       carolGithub: false,
     });
-    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
-    expect(runner.ghTokens.get(turnId)).toBeNull();
+    const { turnId, huskId } = await runningTurn(f, f.carol);
+    expect(await turnGhToken(turnId)).toBeNull();
     for (const named of [turnId, undefined]) {
       for (const permission of ["read", "write"] as const) {
         expect(await git(f, huskId, permission, named)).toMatchObject({
@@ -270,16 +269,16 @@ describe("the GitHub user of a turn (#755)", () => {
       "/api/github/connection",
     );
     expect(removed.status).toBeLessThan(300);
-    const { turnId, runner } = await runningTurn(f, f.alice);
-    expect(runner.ghTokens.get(turnId)).toBeNull();
+    const { turnId } = await runningTurn(f, f.alice);
+    expect(await turnGhToken(turnId)).toBeNull();
     await h.app.services.turns.idle();
     expect(await notices(f.threadId)).toEqual([]);
   });
 
   test("a change to private while a turn runs keeps the turn's user; the next turn uses the new rule", async () => {
     const f = await fixture({ visibility: "public-read-write" });
-    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
-    const ghToken = runner.ghTokens.get(turnId);
+    const { turnId, huskId } = await runningTurn(f, f.carol);
+    const ghToken = await turnGhToken(turnId);
     await setVisibility(f.alice, f.threadId, "private");
     expect(await gitLogin(f, huskId, "write", turnId)).toBe("carol-gh");
     expect(await gitLogin(f, huskId, "write")).toBe("carol-gh");
@@ -288,7 +287,7 @@ describe("the GitHub user of a turn (#755)", () => {
     await finish(f, f.carol, turnId);
     // carol is a member now; on a private thread she acts as the creator.
     const next = await runningTurn(f, f.carol);
-    expect(await loginOf(runner.ghTokens.get(next.turnId))).toBe("alice-gh");
+    expect(await loginOf(await turnGhToken(next.turnId))).toBe("alice-gh");
     expect(await gitLogin(f, huskId, "write", next.turnId)).toBe("alice-gh");
   });
 
@@ -298,8 +297,8 @@ describe("the GitHub user of a turn (#755)", () => {
       visibility: "public-read-write",
       carolGithub: false,
     });
-    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
-    expect(runner.ghTokens.get(turnId)).toEqual(expect.any(String));
+    const { turnId, huskId } = await runningTurn(f, f.carol);
+    expect(await turnGhToken(turnId)).toEqual(expect.any(String));
     for (const named of [turnId, undefined]) {
       expect(await git(f, huskId, "write", named)).toMatchObject({
         ok: true,
@@ -325,6 +324,21 @@ async function gh(
   );
 }
 
+/**
+ * The turn's gh token in its sealed `turn_tokens` row, or null. The runner
+ * never gets it in `turn.start` (#1003), so the tests read it here. The
+ * turn's end wipes it, so read it before.
+ */
+async function turnGhToken(turnId: string): Promise<string | null> {
+  const [row] = await h.db.query(
+    "SELECT gh_token_sealed FROM turn_tokens WHERE turn_id = $1",
+    [turnId],
+  );
+  return row?.gh_token_sealed
+    ? h.box.open(row.gh_token_sealed as string, `gh:${turnId}`)
+    : null;
+}
+
 /** The gh tokens that GitHub made for users, in order. */
 const ghScoped = () => h.github.scoped.filter((s) => s.permission === "gh");
 
@@ -333,10 +347,13 @@ describe("the relay gh token for the gh wrapper (#269)", () => {
     ["public-read-write", "carol", "carol-gh"],
     ["private", "bob", "alice-gh"],
   ] as const) {
-    test(`a turn of ${sender} on a ${visibility} thread gets its own GH_TOKEN from the relay, and GitHub makes no new token`, async () => {
+    test(`a turn of ${sender} on a ${visibility} thread gets its gh token only from the relay, not in turn.start, and GitHub makes no new token`, async () => {
       const f = await fixture({ visibility });
       const { turnId, runner, huskId } = await runningTurn(f, f[sender]);
-      const ghToken = runner.ghTokens.get(turnId) as string;
+      const ghToken = (await turnGhToken(turnId)) as string;
+      // The turn's environment gets no GH_TOKEN (#1003).
+      expect(runner.ghTokens.has(turnId)).toBe(true);
+      expect(runner.ghTokens.get(turnId)).toBeNull();
       expect(ghScoped()).toEqual([
         expect.objectContaining({ token: ghToken, repo: REPO }),
       ]);
@@ -358,8 +375,8 @@ describe("the relay gh token for the gh wrapper (#269)", () => {
 
   test("a turn that runs longer than its first token's life still gets a gh token, as the same user, repo, and permission", async () => {
     const f = await fixture({ visibility: "public-read-write" });
-    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
-    const first = runner.ghTokens.get(turnId) as string;
+    const { turnId, huskId } = await runningTurn(f, f.carol);
+    const first = (await turnGhToken(turnId)) as string;
     const served: string[] = [];
     // Five hours in steps of 56 minutes: each step is within 5 minutes of
     // the expiry of the token before it, which lives 1 hour.
@@ -429,8 +446,8 @@ describe("the relay gh token for the gh wrapper (#269)", () => {
       visibility: "public-read-write",
       carolGithub: false,
     });
-    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
-    expect(runner.ghTokens.get(turnId)).toBeNull();
+    const { turnId, huskId } = await runningTurn(f, f.carol);
+    expect(await turnGhToken(turnId)).toBeNull();
     expect(await gh(f, huskId, turnId)).toMatchObject({
       ok: false,
       error: { code: "unavailable" },
@@ -444,8 +461,8 @@ describe("the relay gh token for the gh wrapper (#269)", () => {
       identity: "bot",
       visibility: "public-read-write",
     });
-    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
-    const first = runner.ghTokens.get(turnId) as string;
+    const { turnId, huskId } = await runningTurn(f, f.carol);
+    const first = (await turnGhToken(turnId)) as string;
     const bot = { kind: "bot", login: h.github.botLogin };
     expect(await gh(f, huskId, turnId)).toMatchObject({
       ok: true,

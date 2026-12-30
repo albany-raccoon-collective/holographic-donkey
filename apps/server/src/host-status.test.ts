@@ -178,6 +178,15 @@ test("a husk on a host that disconnected shows the host offline since the discon
   await until(() => h.app.services.hub.isConnected("host-1"));
   expect(await viewed(alice, threadId)).toMatchObject(ONLINE);
   expect(await mcpViewed(alice, threadId)).toMatchObject(ONLINE);
+
+  // A second disconnect gets its own time, not the time of the first.
+  h.advance(60_000);
+  const again = new Date(h.clock.t).toISOString();
+  await away(host);
+  expect(await viewed(alice, threadId)).toMatchObject({
+    hostOnline: false,
+    hostOfflineSince: again,
+  });
 });
 
 test("after a server restart, a host that is away is offline since the start, the time the deadline counts from", async () => {

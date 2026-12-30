@@ -147,7 +147,9 @@ describe("Settings › Integrations: states", () => {
   test("not available: says so, with no Connect button (#979)", async () => {
     const page = await openPage(notion("connected"), amp);
     const ampCard = card(page, "Amp");
-    expect(ampCard.textContent).toContain("Not available yet");
+    expect(
+      [...ampCard.querySelectorAll(".badge")].map((b) => b.textContent),
+    ).toEqual(["Not available yet"]);
     expect(ampCard.textContent).toContain(
       "This server does not have the Amp integration yet.",
     );

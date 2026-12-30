@@ -144,9 +144,12 @@ function IntegrationCard({
       <div className="row wrap">
         <strong className="grow">
           {label}
-          <span className={`badge integration-${state}`}>
-            {stateLabels[state]}
-          </span>
+          {/* With no grant, "Not available yet" says all. */}
+          {(available || state !== "not-connected") && (
+            <span className={`badge integration-${state}`}>
+              {stateLabels[state]}
+            </span>
+          )}
           {!available && <span className="badge">Not available yet</span>}
         </strong>
         {available && state !== "connected" && (

@@ -1,6 +1,9 @@
 import {
+  type IntegrationConnectResponse,
+  type IntegrationListResponse,
   type IntegrationName,
-  IntegrationNameSchema,
+  type ProjectIntegrationsResponse,
+  PutProjectIntegrationsSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import {
@@ -11,48 +14,14 @@ import {
   noContent,
   type Route,
 } from "../http.ts";
-import {
-  IntegrationError,
-  type IntegrationView,
-  type ProjectIntegration,
-  USER_INTEGRATIONS,
-} from "../integrations.ts";
+import { IntegrationError, USER_INTEGRATIONS } from "../integrations.ts";
 import type { Services } from "../services.ts";
 import { ownedProject } from "./projects.ts";
 
 // The integration routes (#495), in the style of the secrets routes. The
 // answers hold states and names, never a grant value.
 
-/** The body of `PUT /api/projects/:id/integrations`. */
-const PutProjectIntegrationsSchema = z.strictObject({
-  integrations: z
-    .array(
-      z.strictObject({
-        name: IntegrationNameSchema,
-        /** False is read-only mode (#491 I4). */
-        write: z.boolean(),
-      }),
-    )
-    .refine(
-      (list) => new Set(list.map((item) => item.name)).size === list.length,
-      "Each integration may be in the list only one time.",
-    ),
-});
-
 const ConnectSchema = z.strictObject({});
-
-export interface IntegrationListResponse {
-  integrations: IntegrationView[];
-}
-
-export interface IntegrationConnectResponse {
-  /** The sign-in page of the integration. The browser goes there. */
-  url: string;
-}
-
-export interface ProjectIntegrationsResponse {
-  integrations: ProjectIntegration[];
-}
 
 export function integrationRoutes(s: Services): Route[] {
   const authed = (ctx: unknown) => (ctx as AuthedCtx).auth;

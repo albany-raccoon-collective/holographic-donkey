@@ -542,6 +542,11 @@ test("with Notion and Amp on, Notion still registers its client with DCR, Amp do
 test("no Amp grant value, code, verifier, or state reaches the host agent, a log, a turn event, an audit row, Redis, an API answer, or an error text, and the grant is sealed at rest", async () => {
   const { alice, bob, s, host, rpc, toolCall } = await fixture();
   const signIn = await connectAmp(alice, "alice");
+  // The grant is sealed at rest.
+  expect(await grantRow(alice.id)).toMatchObject({
+    access_sealed: expect.stringMatching(/^v1\./),
+    refresh_sealed: expect.stringMatching(/^v1\./),
+  });
   amp.sse = true;
   const a = await runningTurn(alice, s);
   await rpc(a.huskId, a.turnId, "initialize", {});
@@ -573,6 +578,14 @@ test("no Amp grant value, code, verifier, or state reaches the host agent, a log
   const refusedCode = amp.approve(await startConnect(bob), "bob");
   refusedCode.set("code", "code-not-known-test-token-not-real");
   await callback(bob, refusedCode);
+  await finish(host, b.huskId, b.turnId);
+  // alice's grant ends with invalid_grant: the end path runs too.
+  const c = await runningTurn(alice, s);
+  expireAccess();
+  amp.failRefresh = true;
+  expect(
+    answerOf(await toolCall(c.huskId, c.turnId, "amp-tool")).error.code,
+  ).toBe(NOT_CONNECTED_CODE);
 
   const verifiers = amp.requests
     .filter((r) => r.path === "/token" && r.fields.code_verifier)
@@ -616,5 +629,4 @@ test("no Amp grant value, code, verifier, or state reaches the host agent, a log
       });
     }
   }
-  expect(places.grants).toContain('"access_sealed":"v1.');
 });

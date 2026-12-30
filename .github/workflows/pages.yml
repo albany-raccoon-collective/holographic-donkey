@@ -1,0 +1,47 @@
+name: Pages
+
+# Publishes the OAuth client ID metadata document (#992) on GitHub Pages.
+# The site has only one file: site/oauth/hd-oauth-client.json. The job copies
+# that file alone into a new folder and uploads only that folder.
+# This workflow has no pull_request trigger, so a pull request (also one from
+# a fork) cannot run it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+  workflow_dispatch:
+
+# No permissions at the top level. The job gets only what deploy-pages needs.
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the site with only the document
+        run: |
+          set -euo pipefail
+          mkdir -p _site/oauth
+          cp site/oauth/hd-oauth-client.json _site/oauth/hd-oauth-client.json
+          find _site -type f
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

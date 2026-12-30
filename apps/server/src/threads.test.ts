@@ -1771,63 +1771,6 @@ describe("GitHub tokens", () => {
     });
   });
 
-  for (const identity of ["creator", "bot"] as const) {
-    test(`a gh token request is refused with unavailable during a running turn, and mints nothing (#993, ${identity})`, async () => {
-      const { alice, threadId } = await sharedThread(identity);
-      const host = await connectHost(h, "host-1", {
-        runner: { autoComplete: false },
-      });
-      const turnId = crypto.randomUUID();
-      await alice.client.req("POST", `/api/threads/${threadId}/messages`, {
-        turnId,
-        text: "Open the PR",
-      });
-      await until(
-        async () => (await turns(alice, threadId))[0]?.status === "running",
-      );
-      // The turn's own GH_TOKEN (#264) is minted before the request.
-      await until(async () =>
-        identity === "bot"
-          ? h.github.minted.some((m) => m.permission === "gh")
-          : h.github.scoped.some((s) => s.permission === "gh"),
-      );
-      const [huskId] = [...host.agent.husks.keys()] as string[];
-      const scoped = h.github.scoped.length;
-      const minted = h.github.minted.length;
-      for (const named of [turnId, undefined]) {
-        const answer = await host.agent.requestGithubToken(
-          huskId as string,
-          { repo: REPO, permission: "gh" },
-          named,
-        );
-        expect(answer).toEqual({
-          ok: false,
-          error: {
-            code: "unavailable",
-            message: "The gh token is not served yet (#269). Use GH_TOKEN.",
-          },
-        });
-      }
-      expect(h.github.scoped.length).toBe(scoped);
-      expect(h.github.minted.length).toBe(minted);
-      expect(
-        await h.db.query(
-          "SELECT * FROM husk_git_tokens WHERE permission = 'gh'",
-        ),
-      ).toEqual([]);
-      // A git token is still served in the same turn.
-      expect(
-        await host.agent.requestGithubToken(huskId as string, {
-          repo: REPO,
-          permission: "read",
-        }),
-      ).toMatchObject({ ok: true, kind: "github" });
-      const runner = host.runnerFor(huskId as string);
-      await until(() => runner.running.has(turnId));
-      runner.finishTurns();
-    });
-  }
-
   test("after a re-point, a husk that asks with the old name gets a token for the new repo; a name the project never had is refused", async () => {
     const { alice, threadId, projectId } = await sharedThread("creator");
     const host = await connectHost(h, "host-1", {
@@ -2045,7 +1988,7 @@ describe("GitHub tokens", () => {
     huskId: string,
   ) => agent.requestGithubToken(huskId, { repo: REPO, permission: "read" });
 
-  test("a gh token request during the clone before a turn is refused with unavailable, and mints nothing (#993)", async () => {
+  test("a gh token request during the clone before a turn gets no token, and mints nothing (#993, #269)", async () => {
     const { host, huskId, turnId } = await creatingHusk();
     const scoped = h.github.scoped.length;
     const minted = h.github.minted.length;
@@ -2056,13 +1999,7 @@ describe("GitHub tokens", () => {
           { repo: REPO, permission: "gh" },
           named,
         ),
-      ).toEqual({
-        ok: false,
-        error: {
-          code: "unavailable",
-          message: "The gh token is not served yet (#269). Use GH_TOKEN.",
-        },
-      });
+      ).toMatchObject({ ok: false, error: { code: "no-active-turn" } });
     }
     expect(h.github.scoped.length).toBe(scoped);
     expect(h.github.minted.length).toBe(minted);

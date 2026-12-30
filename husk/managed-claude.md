@@ -80,13 +80,14 @@ It needs no token.
 
 ## GitHub CLI
 
-`gh` is installed. During your turn, `GH_TOKEN` gives it access to this project's repo only.
+`gh` is installed. During your turn, `/usr/local/bin/gh` gets a short-lived token for each command, with access to this project's repo only. So `gh` keeps working in a turn that runs longer than 1 hour.
+If the wrapper gets no token, it writes one line to stderr and uses the turn's `GH_TOKEN`.
 
 - Use `gh` to read and comment on issues, and to open, read, and comment on pull requests.
 - The token cannot push code. Push with `git push`, which gets its own token.
 - The token stops working when your turn ends, or earlier when it expires.
 - Do not write the token to a file or show it in output.
-- The shared terminal does not have `GH_TOKEN`, so a `gh` command in a tmux window fails.
+- The shared terminal has no turn and no `GH_TOKEN`, so a `gh` command in a tmux window fails.
 
 ## hd
 

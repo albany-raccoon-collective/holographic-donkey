@@ -310,3 +310,160 @@ describe("the GitHub user of a turn (#755)", () => {
     expect(await notices(f.threadId)).toEqual([]);
   });
 });
+
+/** A relay `gh` token request for the gh wrapper (#269). */
+async function gh(
+  f: Fixture,
+  huskId: string,
+  turnId?: string,
+  repo: string = REPO,
+) {
+  return f.host.agent.requestGithubToken(
+    huskId,
+    { repo, permission: "gh" },
+    turnId,
+  );
+}
+
+/** The gh tokens that GitHub made for users, in order. */
+const ghScoped = () => h.github.scoped.filter((s) => s.permission === "gh");
+
+describe("the relay gh token for the gh wrapper (#269)", () => {
+  for (const [visibility, sender, login] of [
+    ["public-read-write", "carol", "carol-gh"],
+    ["private", "bob", "alice-gh"],
+  ] as const) {
+    test(`a turn of ${sender} on a ${visibility} thread gets its own GH_TOKEN from the relay, and GitHub makes no new token`, async () => {
+      const f = await fixture({ visibility });
+      const { turnId, runner, huskId } = await runningTurn(f, f[sender]);
+      const ghToken = runner.ghTokens.get(turnId) as string;
+      expect(ghScoped()).toEqual([
+        expect.objectContaining({ token: ghToken, repo: REPO }),
+      ]);
+      for (let i = 0; i < 3; i++) {
+        const reply = await gh(f, huskId, turnId);
+        expect(reply).toMatchObject({
+          ok: true,
+          kind: "github",
+          token: ghToken,
+          identity: { kind: "creator", login },
+        });
+      }
+      // The same token: no new mint, no other repo, no other permission.
+      expect(ghScoped()).toHaveLength(1);
+      expect(await loginOf(ghToken)).toBe(login);
+      expect(h.github.revoked).toEqual([]);
+    });
+  }
+
+  test("a turn that runs longer than its first token's life still gets a gh token, as the same user, repo, and permission", async () => {
+    const f = await fixture({ visibility: "public-read-write" });
+    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
+    const first = runner.ghTokens.get(turnId) as string;
+    const served: string[] = [];
+    // Five hours in steps of 56 minutes: each step is within 5 minutes of
+    // the expiry of the token before it, which lives 1 hour.
+    for (let step = 0; step < 5; step++) {
+      h.advance(56 * 60 * 1000);
+      const reply = await gh(f, huskId, turnId);
+      if (!reply.ok || reply.kind !== "github") {
+        throw new Error(`no token: ${JSON.stringify(reply)}`);
+      }
+      expect(Date.parse(reply.expiresAt)).toBeGreaterThan(h.clock.t);
+      expect(reply.identity).toEqual({ kind: "creator", login: "carol-gh" });
+      expect(await loginOf(reply.token)).toBe("carol-gh");
+      // A second command in the same step gets the same token.
+      expect(await gh(f, huskId, turnId)).toMatchObject({ token: reply.token });
+      served.push(reply.token);
+    }
+    expect(new Set([first, ...served]).size).toBe(6);
+    // Every token is for the project's repo with the gh permission only.
+    expect(ghScoped().map((s) => s.token)).toEqual([first, ...served]);
+    // The clone's read token is the only other token.
+    expect(h.github.scoped.map((s) => [s.repo, s.permission])).toEqual([
+      [REPO, "read"],
+      ...Array(6).fill([REPO, "gh"]),
+    ]);
+    // Each replaced token is revoked; the last one goes at the turn's end.
+    await until(() => h.github.revoked.length === 5);
+    expect(h.github.revoked.map((r) => r.token)).toEqual([
+      first,
+      ...served.slice(0, -1),
+    ]);
+    // Postgres keeps the token sealed only.
+    expect(
+      JSON.stringify(await h.db.query("SELECT * FROM turn_tokens")),
+    ).not.toContain(served.at(-1) as string);
+    await finish(f, f.carol, turnId);
+    await until(() => h.github.revoked.length === 6);
+    expect(h.github.revoked.at(-1)).toEqual({
+      token: served.at(-1) as string,
+      identity: "creator",
+    });
+  });
+
+  test("no running turn gives no gh token: no turn named, another turn, an ended turn, or another repo", async () => {
+    const f = await fixture({ visibility: "public-read-write" });
+    const { turnId, huskId } = await runningTurn(f, f.carol);
+    const before = h.github.scoped.length;
+    const refused = (code: string) => ({ ok: false, error: { code } });
+    // The terminal names no turn, and gets no gh token.
+    expect(await gh(f, huskId)).toMatchObject(refused("no-active-turn"));
+    expect(await gh(f, huskId, crypto.randomUUID())).toMatchObject(
+      refused("no-active-turn"),
+    );
+    expect(await gh(f, huskId, turnId, "scratch-org/other-repo")).toMatchObject(
+      refused("repo-not-allowed"),
+    );
+    await finish(f, f.carol, turnId);
+    expect(await gh(f, huskId, turnId)).toMatchObject(
+      refused("no-active-turn"),
+    );
+    // A turn of another husk does not count either.
+    expect(await gh(f, "husk-not-here", turnId)).toMatchObject({ ok: false });
+    expect(h.github.scoped).toHaveLength(before);
+  });
+
+  test("a sender with no GitHub connection gets no gh token from the relay", async () => {
+    const f = await fixture({
+      visibility: "public-read-write",
+      carolGithub: false,
+    });
+    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
+    expect(runner.ghTokens.get(turnId)).toBeNull();
+    expect(await gh(f, huskId, turnId)).toMatchObject({
+      ok: false,
+      error: { code: "unavailable" },
+    });
+    // Not the creator's token in place of carol's.
+    expect(ghScoped()).toEqual([]);
+  });
+
+  test("a bot project's turn gets its own installation gh token, and a new one near its expiry", async () => {
+    const f = await fixture({
+      identity: "bot",
+      visibility: "public-read-write",
+    });
+    const { turnId, runner, huskId } = await runningTurn(f, f.carol);
+    const first = runner.ghTokens.get(turnId) as string;
+    const bot = { kind: "bot", login: h.github.botLogin };
+    expect(await gh(f, huskId, turnId)).toMatchObject({
+      ok: true,
+      token: first,
+      identity: bot,
+    });
+    const ghMints = () => h.github.minted.filter((m) => m.permission === "gh");
+    expect(ghMints()).toHaveLength(1);
+    h.advance(56 * 60 * 1000);
+    const next = await gh(f, huskId, turnId);
+    expect(next).toMatchObject({ ok: true, identity: bot });
+    if (!next.ok || next.kind !== "github") throw new Error("no token");
+    expect(next.token).not.toBe(first);
+    expect(ghMints()).toEqual([
+      { installationId: 77, repo: REPO, permission: "gh" },
+      { installationId: 77, repo: REPO, permission: "gh" },
+    ]);
+    await until(() => h.github.revoked.length === 1);
+    expect(h.github.revoked).toEqual([{ token: first, identity: "bot" }]);
+  });
+});

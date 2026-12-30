@@ -359,7 +359,11 @@ Each turn gets its own `gh` token (#264), which `turn.start` carries as `ghToken
 - When the turn ends, the server wipes it and revokes it on GitHub: `DELETE /installation/token` for the bot, and `DELETE /applications/{client_id}/token` for the creator.
   A failed revoke is logged as `gh token not revoked`, and the token lives until it expires.
 - GitHub expires it after 1 hour for the bot, and at the scoped token's `expires_at` for the creator (GitHub user tokens last at most 8 hours).
-  A turn that runs longer loses `gh`, but not git, which gets a new git token when the old one nears its expiry.
+  A turn that runs longer loses its `GH_TOKEN`, but not `gh`: the husk's `gh` wrapper gets the turn's token from the relay for each command (#269).
+- The relay serves `permission: "gh"` only for the running turn that `x-hd-turn-id` names, while its turn token is valid. A request that names no turn, a turn that does not run in the husk, and the clone before a turn get `no-active-turn`, and another repo gets `repo-not-allowed`.
+  It serves the turn's sealed token while it expires in more than `GIT_TOKEN_REFRESH_MS` (5 minutes) and is for the project's current repo and identity.
+  Else it makes a new one for the turn's GitHub user (#755), seals it in the same row (`gh_expires_at`, `gh_repo`, `gh_login`), and revokes the old one. The turn's end revokes the one in the row, as before.
+  A `gh` token never goes into `husk_git_tokens`.
 - If GitHub refuses the token, for example because the App has no Issues permission, the turn runs without `gh`, and the server logs `the turn runs without a gh token`.
 
 ## Optional turn.start fields

@@ -20,6 +20,7 @@ import {
   typeInto,
   unmount,
 } from "../test-dom.tsx";
+import { formatAgo, formatTime } from "../ui.tsx";
 import { NewThreadPage, ThreadView } from "./threads.tsx";
 
 setupDom();
@@ -3186,5 +3187,153 @@ describe("wakes (#771)", () => {
       }),
     );
     expect(panel(deleted.page)).toBeNull();
+  });
+});
+
+const HOUR = 60 * 60 * 1000;
+
+describe("host status (#761, option 2)", () => {
+  const husk = (change: Record<string, unknown>) =>
+    ({
+      ...(thread().husk as NonNullable<Thread["husk"]>),
+      ...change,
+    }) as NonNullable<Thread["husk"]>;
+  const notice = (page: Element) =>
+    page.querySelector(".thread-head .host-offline");
+  const offline = (sinceMs: number | null) =>
+    husk({
+      hostOnline: false,
+      hostOfflineSince:
+        sinceMs === null ? null : new Date(sinceMs).toISOString(),
+    });
+
+  test("an offline host shows since when, with the exact time on hover", async () => {
+    const since = Date.now() - 5 * 60_000 - 10_000;
+    const { page } = await openThread(thread({ husk: offline(since) }));
+    expect(notice(page)?.textContent).toBe(
+      "The husk's host is offline since 5 minutes ago.",
+    );
+    const time = notice(page)?.querySelector("time");
+    const iso = new Date(since).toISOString();
+    expect(time?.getAttribute("dateTime")).toBe(iso);
+    expect(time?.getAttribute("title")).toBe(formatTime(iso));
+  });
+
+  test("an offline host with no time says only that it is offline", async () => {
+    const { page } = await openThread(thread({ husk: offline(null) }));
+    expect(notice(page)?.textContent).toBe("The husk's host is offline.");
+    expect(notice(page)?.querySelector("time")).toBeNull();
+  });
+
+  test("an online host, or an older server with no fields, shows no notice", async () => {
+    const pages = [
+      await openThread(
+        thread({ husk: husk({ hostOnline: true, hostOfflineSince: null }) }),
+      ),
+      await openThread(thread({ husk: husk({}) })),
+      // The loose parser drops the refines, so a time with an online host
+      // shows nothing too.
+      await openThread(
+        thread({
+          husk: husk({
+            hostOnline: true,
+            hostOfflineSince: "2026-12-30T10:00:00.000Z",
+          }),
+        }),
+      ),
+    ];
+    for (const { page } of pages) {
+      expect(notice(page)).toBeNull();
+      expect(page.textContent).not.toContain("host is offline");
+    }
+  });
+
+  test("a deleted husk or a deleted thread shows no notice", async () => {
+    const pages = [
+      await openThread(
+        thread({ husk: { ...offline(Date.now()), state: "deleted" } }),
+      ),
+      await openThread(
+        thread({
+          husk: offline(Date.now()),
+          deletedAt: "2026-12-30T10:00:00.000Z",
+        }),
+      ),
+    ];
+    for (const { page } of pages) expect(notice(page)).toBeNull();
+  });
+
+  test("a reader who cannot write also sees the notice", async () => {
+    const { page } = await openThread(
+      thread({
+        husk: offline(null),
+        member: false,
+        visibility: "public-read",
+      }),
+    );
+    expect(notice(page)?.textContent).toBe("The husk's host is offline.");
+  });
+
+  test("the stream shows a disconnect and a connect with no reload", async () => {
+    const { page, socket } = await openThread(
+      thread({ husk: husk({ hostOnline: true, hostOfflineSince: null }) }),
+    );
+    expect(notice(page)).toBeNull();
+    const since = Date.now() - 2 * HOUR;
+    await step(() =>
+      socket.send({ type: "thread", thread: thread({ husk: offline(since) }) }),
+    );
+    expect(notice(page)?.textContent).toBe(
+      "The husk's host is offline since 2 hours ago.",
+    );
+    await step(() =>
+      socket.send({
+        type: "thread",
+        thread: thread({
+          husk: husk({ hostOnline: true, hostOfflineSince: null }),
+        }),
+      }),
+    );
+    expect(notice(page)).toBeNull();
+  });
+
+  test("the relative time moves on while the page stays open", async () => {
+    const since = Date.now() - 30_000;
+    const minuteTimers: (() => void)[] = [];
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = ((fn: () => void, ms?: number, ...rest: []) => {
+      if (ms === 60_000) minuteTimers.push(fn);
+      return realSetInterval(fn, ms, ...rest);
+    }) as typeof setInterval;
+    try {
+      const { page } = await openThread(thread({ husk: offline(since) }));
+      expect(notice(page)?.textContent).toBe(
+        "The husk's host is offline since just now.",
+      );
+      setSystemTime(new Date(since + 3 * 60_000));
+      await step(() => {
+        for (const tick of minuteTimers) tick();
+      });
+      expect(notice(page)?.textContent).toBe(
+        "The husk's host is offline since 3 minutes ago.",
+      );
+    } finally {
+      setSystemTime();
+      globalThis.setInterval = realSetInterval;
+    }
+  });
+});
+
+describe("formatAgo (#761)", () => {
+  const now = Date.parse("2026-12-30T12:00:00Z");
+  test("gives minutes, hours, and days, and just now for a time ahead", () => {
+    expect(formatAgo(now + 60_000, now)).toBe("just now");
+    expect(formatAgo(now - 59_000, now)).toBe("just now");
+    expect(formatAgo(now - 60_000, now)).toBe("1 minute ago");
+    expect(formatAgo(now - 59 * 60_000, now)).toBe("59 minutes ago");
+    expect(formatAgo(now - HOUR, now)).toBe("1 hour ago");
+    expect(formatAgo(now - 23 * HOUR - 59 * 60_000, now)).toBe("23 hours ago");
+    expect(formatAgo(now - 24 * HOUR, now)).toBe("1 day ago");
+    expect(formatAgo(now - 50 * HOUR, now)).toBe("2 days ago");
   });
 });

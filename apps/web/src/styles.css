@@ -1198,6 +1198,11 @@ button.link:hover:not(:disabled) {
   margin: 4px 0 0;
 }
 
+.husk-note.host-offline {
+  color: var(--warn);
+  font-weight: 600;
+}
+
 .status-queued.waiting,
 .turn-wait {
   color: var(--warn);

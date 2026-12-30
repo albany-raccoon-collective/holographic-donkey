@@ -136,6 +136,11 @@ type FakeHusk = {
   restored: boolean | null;
   /** The kind of the husk's host (#56 D8). The default is `vm`. */
   kind?: "vm" | "container";
+  /**
+   * Since when the husk's host is offline (#761), in milliseconds, or null if
+   * the time is not known. Absent: the host is online.
+   */
+  hostOfflineSince?: number | null;
 };
 type FakeThread = {
   id: string;
@@ -1075,11 +1080,17 @@ export function createFakeApi({
       ...rest,
     });
   // A paused husk keeps its last services report, which the panel marks.
+  // Its host is offline since 25 minutes (#761).
   seedThread(
     "thread-3",
     "Tidy the README",
     40 * MIN,
-    { state: "paused", lastUsedAt: Date.now() - 40 * MIN, restored: null },
+    {
+      state: "paused",
+      lastUsedAt: Date.now() - 40 * MIN,
+      restored: null,
+      hostOfflineSince: Date.now() - 25 * MIN,
+    },
     { services: servicesView(servicesReportExamples.everyState) },
   );
   // An archived thread (#460).
@@ -1617,6 +1628,12 @@ export function createFakeApi({
         restored: husk.restored,
         // The kind of the host of the husk (#56 D8, #759).
         kind: husk.kind ?? "vm",
+        // The host status (#761), as the server sends it on each view.
+        hostOnline: husk.hostOfflineSince === undefined,
+        hostOfflineSince:
+          husk.hostOfflineSince === undefined || husk.hostOfflineSince === null
+            ? null
+            : iso(husk.hostOfflineSince),
       },
       activeTurnId: t.activeTurnId,
       turnQueued: threadTurns(t).some((turn) => turn.status === "queued"),

@@ -108,6 +108,23 @@ export function formatTime(iso: string | null): string {
   });
 }
 
+/**
+ * A time before `now` as a relative text, such as "5 minutes ago". A time in
+ * the future, as from a clock that is ahead, shows as "just now".
+ */
+export function formatAgo(atMs: number, now: number): string {
+  const minutes = Math.floor((now - atMs) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return plural(minutes, "minute");
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return plural(hours, "hour");
+  return plural(Math.floor(hours / 24), "day");
+}
+
+function plural(count: number, unit: string): string {
+  return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
+}
+
 export function formatTokens(count: number): string {
   return count.toLocaleString("en-US");
 }

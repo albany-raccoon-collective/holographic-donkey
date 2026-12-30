@@ -151,7 +151,11 @@ function initial(): StreamState {
  * object, are not kept. The thread schema has refines since #611 (a subthread
  * has a `huskThreadId` and a `parentThreadId`, and a thread has no
  * `huskThreadId`), and the loose parser drops them, so the UI must not trust
- * that rule. The turn schema has no such checks.
+ * that rule. The husk view has refines since #971 (`hostOnline` and
+ * `hostOfflineSince` come together, and an online host has a null
+ * `hostOfflineSince`), and the loose parser drops them too, so the UI shows
+ * the host status only from `hostOnline === false` (#761). The turn schema
+ * has no such checks.
  */
 export function loose<T extends z.ZodType>(
   schema: T,

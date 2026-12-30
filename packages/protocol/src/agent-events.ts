@@ -272,11 +272,10 @@ export const TurnStartSchema = z.strictObject({
    */
   effort: EffortSchema.optional(),
   /**
-   * The turn's `gh` token (#264): issues and pull requests write and contents
-   * read, for the project's repo only. The runner sets it as `GH_TOKEN` in
-   * Claude Code's environment for this turn only, and never writes it to
-   * disk. The control plane revokes it when the turn ends. Null when the
-   * control plane could not make one; the turn then runs without `gh`.
+   * Not used. The control plane always sends null. The agent runner ignores
+   * this field. The turn's `gh` token reaches the husk only through the relay
+   * and the `gh` wrapper (#269, #1003). The field stays so that older runners
+   * still parse `turn.start`.
    */
   ghToken: z.string().min(1).nullable(),
   /**

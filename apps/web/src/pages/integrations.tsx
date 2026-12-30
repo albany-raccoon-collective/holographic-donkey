@@ -142,7 +142,11 @@ function DiscordCard({ integration }: { integration: DiscordIntegrationView }) {
         <strong className="grow">
           Discord
           <span className="badge">
-            {integration.available ? "Available" : "Not available yet"}
+            {integration.available
+              ? "Available"
+              : integration.problem
+                ? "Not available"
+                : "Not available yet"}
           </span>
         </strong>
       </div>
@@ -150,6 +154,7 @@ function DiscordCard({ integration }: { integration: DiscordIntegrationView }) {
         Set up by an admin. Agents use the server's Discord bot, not your
         account.
       </p>
+      <ProblemNote problem={integration.problem} />
     </li>
   );
 }
@@ -163,8 +168,10 @@ function IntegrationCard({
   action: ReturnType<typeof useAction>;
   onChanged: () => void;
 }) {
-  const { name, available, state } = integration;
+  const { name, available, state, problem } = integration;
   const label = labels[name];
+  // A bad server setting turns the integration off (#1024).
+  const canConnect = available && problem === undefined;
   const path = `/api/me/integrations/${encodeURIComponent(name)}`;
   const connect = () =>
     // A 409 `conflict` text tells why the sign-in could not start.
@@ -195,9 +202,13 @@ function IntegrationCard({
               {stateLabels[state]}
             </span>
           )}
-          {!available && <span className="badge">Not available yet</span>}
+          {!canConnect && (
+            <span className="badge">
+              {problem ? "Not available" : "Not available yet"}
+            </span>
+          )}
         </strong>
-        {available && state !== "connected" && (
+        {canConnect && state !== "connected" && (
           <button
             type="button"
             className="primary"
@@ -230,13 +241,23 @@ function IntegrationCard({
           sign in again.
         </p>
       )}
-      {!available && (
+      {!available && !problem && (
         <p className="muted small">
           This server does not have the {label} integration yet.
         </p>
       )}
+      <ProblemNote problem={problem} />
     </li>
   );
+}
+
+/**
+ * Why a bad server setting turned an integration off (#1024). React shows
+ * the text as plain text, never as HTML.
+ */
+function ProblemNote({ problem }: { problem: string | undefined }) {
+  if (!problem) return null;
+  return <p className="notice">Not available: {problem}</p>;
 }
 
 /**

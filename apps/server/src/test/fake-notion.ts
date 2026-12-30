@@ -31,6 +31,12 @@ export const FAKE_TOOLS = [
 ];
 
 export class FakeNotion {
+  /** The prefix of each token value, and the MCP server name. */
+  protected readonly kind: string = "notion";
+  /** The metadata has a registration endpoint, and `/register` works. */
+  protected readonly dcr: boolean = true;
+  /** The metadata says that the server takes CIMD clients. */
+  cimd = false;
   readonly requests: FakeNotionRequest[] = [];
   readonly registrations: Record<string, unknown>[] = [];
   private readonly codes = new Map<
@@ -111,6 +117,7 @@ export class FakeNotion {
       throw new Error("not the fake's authorize URL");
     if (q.get("code_challenge_method") !== "S256")
       throw new Error("no S256 challenge");
+    this.checkAuthorize(q);
     const code = `code-${label}-${++this.serial}`;
     this.codes.set(code, {
       label,
@@ -125,6 +132,9 @@ export class FakeNotion {
       iss: this.origin,
     });
   }
+
+  /** More checks of an authorize request, before the sign-in. */
+  protected checkAuthorize(_q: URLSearchParams): void {}
 
   start(): this {
     this.server = Bun.serve({
@@ -143,8 +153,8 @@ export class FakeNotion {
     const n = ++this.serial;
     const grant: Grant = {
       label,
-      access: `notion-access-${label}-${n}-test-token-not-real`,
-      refresh: `notion-refresh-${label}-${n}-test-token-not-real`,
+      access: `${this.kind}-access-${label}-${n}-test-token-not-real`,
+      refresh: `${this.kind}-refresh-${label}-${n}-test-token-not-real`,
       old: new Set(),
       ended: false,
     };
@@ -188,11 +198,13 @@ export class FakeNotion {
           issuer: this.origin,
           authorization_endpoint: `${this.origin}/authorize`,
           token_endpoint: `${this.origin}/token`,
-          registration_endpoint: `${this.origin}/register`,
+          ...(this.dcr && { registration_endpoint: `${this.origin}/register` }),
           code_challenge_methods_supported: ["S256"],
           authorization_response_iss_parameter_supported: this.issParameter,
+          client_id_metadata_document_supported: this.cimd,
         });
       case "/register": {
+        if (!this.dcr) return new Response("not found", { status: 404 });
         this.registrations.push(fields);
         return Response.json(
           {
@@ -239,8 +251,8 @@ export class FakeNotion {
           }
           const n = ++this.serial;
           grant.old.add(grant.refresh);
-          grant.access = `notion-access-${grant.label}-${n}-test-token-not-real`;
-          grant.refresh = `notion-refresh-${grant.label}-${n}-test-token-not-real`;
+          grant.access = `${this.kind}-access-${grant.label}-${n}-test-token-not-real`;
+          grant.refresh = `${this.kind}-refresh-${grant.label}-${n}-test-token-not-real`;
           return this.tokens(grant);
         }
         return Response.json(
@@ -289,7 +301,7 @@ export class FakeNotion {
           {
             protocolVersion: "2025-11-25",
             capabilities: { tools: {} },
-            serverInfo: { name: "fake-notion", version: "1" },
+            serverInfo: { name: `fake-${this.kind}`, version: "1" },
           },
           { "mcp-session-id": id },
         );

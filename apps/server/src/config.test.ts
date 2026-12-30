@@ -252,3 +252,59 @@ test("#495: NOTION_INTEGRATION=on serves Notion at NOTION_MCP_URL, default https
     await expect(loadConfig({ ...base, ...bad })).rejects.toThrow(ConfigError);
   }
 });
+
+test("#979: AMP_INTEGRATION=on serves Amp at https://ampcode.com/mcp with the CIMD client of OAUTH_CLIENT_ID_URL; without OAUTH_CLIENT_ID_URL the server does not start", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+  };
+  const cimd = "https://cimd.example/hd/oauth/hd-oauth-client.json";
+  expect(
+    (await loadConfig({ ...base, AMP_INTEGRATION: "off" })).integrations,
+  ).toEqual({});
+  expect(
+    (await loadConfig({ ...base, OAUTH_CLIENT_ID_URL: cimd })).integrations,
+  ).toEqual({});
+  expect(
+    (
+      await loadConfig({
+        ...base,
+        AMP_INTEGRATION: "on",
+        OAUTH_CLIENT_ID_URL: cimd,
+      })
+    ).integrations,
+  ).toEqual({ amp: { mcpUrl: "https://ampcode.com/mcp", clientIdUrl: cimd } });
+  expect(
+    (
+      await loadConfig({
+        ...base,
+        AMP_INTEGRATION: "on",
+        OAUTH_CLIENT_ID_URL: cimd,
+        NOTION_INTEGRATION: "on",
+      })
+    ).integrations,
+  ).toEqual({
+    notion: { mcpUrl: "https://mcp.notion.com/mcp" },
+    amp: { mcpUrl: "https://ampcode.com/mcp", clientIdUrl: cimd },
+  });
+  await expect(loadConfig({ ...base, AMP_INTEGRATION: "on" })).rejects.toThrow(
+    "AMP_INTEGRATION=on needs OAUTH_CLIENT_ID_URL",
+  );
+  for (const bad of [
+    { AMP_INTEGRATION: "yes", OAUTH_CLIENT_ID_URL: cimd },
+    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "" },
+    {
+      AMP_INTEGRATION: "on",
+      OAUTH_CLIENT_ID_URL: "http://cimd.example/a.json",
+    },
+    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "https://cimd.example/" },
+    {
+      AMP_INTEGRATION: "on",
+      OAUTH_CLIENT_ID_URL: "https://u:p@cimd.example/a.json",
+    },
+    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "https://cimd.example/a#x" },
+    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "not a url" },
+  ]) {
+    await expect(loadConfig({ ...base, ...bad })).rejects.toThrow(ConfigError);
+  }
+});

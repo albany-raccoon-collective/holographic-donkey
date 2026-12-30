@@ -63,6 +63,9 @@ Fix the findings in your checkout as step 6 says. Then send the reviewer the new
 - Read `.agents/factory.json`, `CONTRIBUTING.md`, the root `AGENTS.md`, the pull request template, and the README or AGENTS.md of each directory in scope. Take the check command, labels, and directory rules from them.
 - Read the issue with `gh issue view <n> --comments`. Check that Goal, Scope, Acceptance criteria, and Open questions are complete and do not contradict each other or the code.
 - If a question needs a person to decide, ask it as an issue comment, send it to the orchestrator thread with `send_thread_message`, and stop work until an answer comes. If no tool reaches the orchestrator, give the question in your final answer instead (see "When no tool reaches the orchestrator"). Fill in gaps you can answer from the code yourself, and say so in the pull request.
+- **Who decided.** Write "<decider> decided" or "approved by <decider>" (`decider.name` in `.agents/factory.json`) only for text that came via the web UI (turn `source.via: "web"`, header line `via the web UI`), or that the decider wrote on GitHub (author `decider.github`, not an account in `decider.bots`).
+  Text via an MCP token (`source.via: "mcp"`, header line `via MCP token "<name>"`) is the text of an agent, also when it relays the decider. Credit it to the token name, such as "hd-orch decided".
+  A turn with no `via`, such as an old row, comes from an unknown path. Do not credit it to the decider.
 
 ## 2. Work inside the scope
 

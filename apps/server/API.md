@@ -109,6 +109,8 @@ type Thread = {
     deletesAt: string | null; // when a paused or stopped husk is deleted, if nobody uses it first
     restored: boolean | null; // false: the husk could not restore its thread's earlier husk, so the agent does not remember earlier turns; null: no earlier husk of the thread ran a turn
     kind: "vm" | "container"; // the instance kind of the husk's host, from the host's last register (#56 D8, #758). "container": the husk shares the host's kernel with the other husks there.
+    hostOnline: boolean; // true if the husk's host is connected to the control plane now, false if not (#761). Information only. The view never names the host or gives its address.
+    hostOfflineSince: string | null; // null while the host is online. While it is offline: since when, the same time as the host-away deadline (#763) uses (the disconnect, or the server's start if the host was not connected then), or null if the server has no record of it. The stream sends a new thread view at each connect and disconnect of the host.
   } | null;
   activeTurnId: string | null; // the running turn
   turnQueued: boolean; // true if a turn is queued; the sidebar shows the thread under "Active" while activeTurnId is set or this is true (#460)

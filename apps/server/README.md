@@ -371,6 +371,9 @@ Tests set `hostAwayTimerMs` to run the timer often, and move the clock; the dead
 No turn becomes `running`, and no `wake` goes out, for a `running`, `paused`, or `stopped` husk whose host is not connected.
 Before the deadline, the turn stays `queued` with no `waiting`, and the next `register` starts it.
 After the deadline, the turn fails at once with the same reason.
+The husk view shows the host status from the same record (#761): `hostOnline` is true while the host is connected, and `hostOfflineSince` is the time the deadline counts from.
+A server start gives no time to a host with no live husks: it is offline, and its `hostOfflineSince` is null.
+At each register and disconnect of a host, the stream sends a new view to each thread whose husk view is a husk on that host.
 
 ## git tokens for husks
 

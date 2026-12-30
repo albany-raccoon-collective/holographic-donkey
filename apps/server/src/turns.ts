@@ -239,6 +239,20 @@ type InsertEvent = (event: AgentEvent) => Promise<StoredEvent>;
 
 export type { TurnStatus };
 
+/** The host status of a husk view (#761): `hostOnline` and `hostOfflineSince`. */
+export interface HostStatus {
+  hostOnline: boolean;
+  hostOfflineSince: string | null;
+}
+
+/** What a husk view reads from the server's memory (#780, #761). */
+export interface HuskViewStatus {
+  /** True while a Delete husk runs for the husk (#780). */
+  isDeleting(huskId: string): boolean;
+  /** The status of the husk's host, or of no host for a null ID. */
+  hostStatus(hostId: string | null): HostStatus;
+}
+
 export interface TurnsDeps {
   db: Db;
   box: SecretBox;
@@ -834,6 +848,11 @@ export class Turns {
   >();
   /** Called when a thread's husk or active turn changes. */
   onThreadChanged?: (threadId: string) => void;
+  /** What the husk views read from memory (#780, #761). */
+  readonly viewStatus: HuskViewStatus = {
+    isDeleting: (huskId) => this.husks.isDeleting(huskId),
+    hostStatus: (hostId) => this.hostStatus(hostId),
+  };
   /** Called when a husk becomes `stopped`, `deleted`, or `failed`. */
   onHuskDown?: (huskId: string) => void;
   /**
@@ -1860,6 +1879,7 @@ export class Turns {
   /** After a host registers: reopen its channels and start waiting turns. */
   async hostRegistered(hostId: string): Promise<void> {
     this.hostBack(hostId);
+    this.hostStatusChanged(hostId);
     const threads = await this.deps.db.query<{ thread_id: string }>(
       "SELECT DISTINCT thread_id FROM turns WHERE status IN ('queued', 'running')",
     );
@@ -1875,6 +1895,48 @@ export class Turns {
     const entry = { since: this.deps.now().getTime(), expired: false };
     this.away.set(hostId, entry);
     this.scheduleAway(hostId, this.awayTimerMs(entry));
+    this.hostStatusChanged(hostId);
+  }
+
+  /**
+   * The host status of a husk view (#761). A connected host is online. A host
+   * that is not connected is offline since the time that the host-away
+   * deadline (#763) uses: its disconnect, or the server's start. The time is
+   * null if the server has no away record of the host, such as before
+   * `startAwayDeadlines` or for a host with no live husks at the start.
+   */
+  hostStatus(hostId: string | null): HostStatus {
+    if (hostId !== null && this.deps.hub.isConnected(hostId)) {
+      return { hostOnline: true, hostOfflineSince: null };
+    }
+    const entry = hostId === null ? undefined : this.away.get(hostId);
+    return {
+      hostOnline: false,
+      hostOfflineSince: entry ? new Date(entry.since).toISOString() : null,
+    };
+  }
+
+  /**
+   * Sends the new view to the open pages of each thread whose husk view is
+   * a husk on the host (#761): the thread's newest husk, or the newest husk
+   * of its owner for a subthread, as `threadView` reads it.
+   */
+  private hostStatusChanged(hostId: string): void {
+    void this.deps.db
+      .query<{ id: string }>(
+        `SELECT t.id FROM threads t JOIN husks h
+           ON h.thread_id = ${huskOwnerOf("t")}
+         WHERE h.host_id = $1
+           AND h.id = (SELECT n.id FROM husks n WHERE n.thread_id = h.thread_id
+                       ORDER BY n.created_at DESC LIMIT 1)`,
+        [hostId],
+      )
+      .then((rows) => {
+        for (const { id } of rows) this.onThreadChanged?.(id);
+      })
+      .catch((error) =>
+        this.deps.log.error("host status views not sent", { hostId, error }),
+      );
   }
 
   /**

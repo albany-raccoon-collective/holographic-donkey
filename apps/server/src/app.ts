@@ -350,7 +350,7 @@ export function createApp(deps: AppDeps): App {
           threadId,
           config.lifecycle,
           null,
-          (huskId) => turns.husks.isDeleting(huskId),
+          turns.viewStatus,
           now(),
         ),
       )

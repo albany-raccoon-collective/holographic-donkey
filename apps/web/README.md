@@ -29,6 +29,7 @@ To finish the connection, open `/dev/github-approve` in the same browser; it pla
 A message with the word "markdown" gets a streamed Markdown reply with each element, a long code line, and hostile HTML and links (#486).
 
 Alice's threads show the husk lifecycle (#81): "Tidy the README" is paused, "Try a Bun upgrade" is stopped and is deleted in less than 3 days, "Speed up the tests" has a new husk that could not restore the earlier one, and the turn on "Find the flaky test" waits for room.
+The host of "Tidy the README" is offline since 25 minutes before the dev server started, so its thread page shows the host status (#761).
 The fake also archives "Try a Bun upgrade", so the sidebar shows it under Archived (#460).
 No thread is pinned at the start. To see Pinned (#784), use a row's pin icon (it shows on hover) or Pin on the thread page; the fake keeps each user's pins until the dev server stops.
 A pin of the subthread "Review the parser split" brings its whole group into Pinned (#782).

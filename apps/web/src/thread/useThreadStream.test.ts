@@ -179,6 +179,37 @@ describe("parseFrame (#38)", () => {
     expect(parseFrame(text({ type: "turn", turn: paused }))).toBeNull();
   });
 
+  test("keeps the host status of the husk, and drops the husk refines (#761)", () => {
+    for (const status of [
+      { hostOnline: true, hostOfflineSince: null },
+      { hostOnline: false, hostOfflineSince: at },
+      { hostOnline: false, hostOfflineSince: null },
+      // The strict schema refuses these, but the loose parser has no refines.
+      { hostOnline: true, hostOfflineSince: at },
+      { hostOnline: false },
+    ]) {
+      const withStatus = {
+        ...thread,
+        husk: { ...(thread.husk as object), ...status },
+      };
+      expect(parseFrame(text({ type: "thread", thread: withStatus }))).toEqual({
+        type: "thread",
+        thread: withStatus,
+      } as never);
+    }
+    for (const [path, to] of [
+      [["husk", "hostOnline"], "no"],
+      [["husk", "hostOfflineSince"], "yesterday"],
+    ] as const) {
+      const bad = changed(
+        { ...thread, husk: { ...thread.husk, hostOnline: false } },
+        [...path],
+        to,
+      );
+      expect(parseFrame(text({ type: "thread", thread: bad }))).toBeNull();
+    }
+  });
+
   test("skips text that is not a frame", () => {
     expect(parseFrame("not json")).toBeNull();
     expect(parseFrame(text({ type: "other" }))).toBeNull();

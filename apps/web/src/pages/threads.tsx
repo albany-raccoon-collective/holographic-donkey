@@ -22,6 +22,7 @@ import {
 import { MESSAGE_TEXT_MAX, THREAD_TITLE_MAX } from "../limits.ts";
 import { Link, navigate } from "../router.tsx";
 import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx";
+import { HostOfflineNotice } from "../thread/HostStatus.tsx";
 import { PendingWakeupsPanel } from "../thread/PendingWakeupsPanel.tsx";
 import { PinButton } from "../thread/Pin.tsx";
 import { ServicesPanel } from "../thread/ServicesPanel.tsx";
@@ -444,6 +445,8 @@ export function ThreadView({
             <PublicBadge visibility={thread.visibility} />
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
+          {/* Each reader sees the host status, as the kind (#761). */}
+          {showKind && husk && <HostOfflineNotice husk={husk} />}
           {writable && <HuskNote husk={husk} preparing={preparing} />}
           {showKind && husk?.kind === "container" && (
             <p className="husk-note muted small" role="note">

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type {
+  DiscordIntegrationView,
   IntegrationView,
   ProjectIntegration,
 } from "@holographic-donkey/protocol";
@@ -38,7 +39,12 @@ const amp: IntegrationView = {
   connectedAt: null,
   lastUsedAt: null,
 };
-const listOf = (...integrations: IntegrationView[]) => ({
+type ListEntry = IntegrationView | DiscordIntegrationView;
+const discord = (available: boolean): DiscordIntegrationView => ({
+  name: "discord",
+  available,
+});
+const listOf = (...integrations: ListEntry[]) => ({
   status: 200,
   body: { integrations },
 });
@@ -97,7 +103,7 @@ afterEach(() => {
   api.onReauthRequired = null;
 });
 
-async function openPage(...integrations: IntegrationView[]) {
+async function openPage(...integrations: ListEntry[]) {
   net.answer("GET /api/integrations", listOf(...integrations));
   const page = await render(<IntegrationsPage />);
   await settle();
@@ -155,6 +161,22 @@ describe("Settings › Integrations: states", () => {
     );
     expect(buttons(ampCard)).toEqual([]);
     expect(card(page, "Notion").textContent).not.toContain("Not available");
+  });
+
+  test("Discord (#496): set up by an admin, with its available state and no Connect or Disconnect", async () => {
+    let page = await openPage(notion("connected"), amp, discord(true));
+    let discordCard = card(page, "Discord");
+    expect(
+      [...discordCard.querySelectorAll(".badge")].map((b) => b.textContent),
+    ).toEqual(["Available"]);
+    expect(discordCard.textContent).toContain("Set up by an admin.");
+    expect(buttons(discordCard)).toEqual([]);
+    page = await openPage(notion("connected"), amp, discord(false));
+    discordCard = card(page, "Discord");
+    expect(
+      [...discordCard.querySelectorAll(".badge")].map((b) => b.textContent),
+    ).toEqual(["Not available yet"]);
+    expect(buttons(discordCard)).toEqual([]);
   });
 
   test("a grant of an integration that is not served can still be removed", async () => {
@@ -324,7 +346,7 @@ describe("project integrations", () => {
   const path = "/api/projects/proj-1/integrations";
   async function openProject(
     rows: ProjectIntegration[],
-    ...served: IntegrationView[]
+    ...served: ListEntry[]
   ) {
     net.answer(`GET ${path}`, { status: 200, body: { integrations: rows } });
     net.answer("GET /api/integrations", listOf(...served));
@@ -383,6 +405,16 @@ describe("project integrations", () => {
     expect(access(writes, "Notion")?.selectedOptions[0]?.textContent).toBe(
       "Read and write",
     );
+  });
+
+  test("Discord in the server list gets no project row here (#497 part 2)", async () => {
+    const page = await openProject([], notion("connected"), discord(true));
+    expect(
+      page.querySelector('li[aria-label="Project integration Discord"]'),
+    ).toBeNull();
+    expect(
+      page.querySelectorAll("li[aria-label^='Project integration']"),
+    ).toHaveLength(1);
   });
 
   test("turning one on asks for reauth first and starts read-only, and keeps other rows", async () => {

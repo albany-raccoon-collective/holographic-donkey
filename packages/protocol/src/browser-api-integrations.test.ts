@@ -188,29 +188,25 @@ describe("Discord schemas (#496)", () => {
   const id = "123456789012345678";
   const guild = "223456789012345678";
 
-  test("the list has Discord apart from the user integrations, with only available", () => {
+  test("the list has Discord with only name and available", () => {
     const body: IntegrationListResponse = {
-      ...list,
-      discord: { available: true },
+      integrations: [
+        ...list.integrations,
+        { name: "discord", available: true },
+      ],
     };
     expect(IntegrationListResponseSchema.parse(body)).toEqual(body);
     for (const bad of [
-      {},
-      { available: "yes" },
-      { available: true, state: "connected" },
-      { available: true, botToken: "test-token-not-real" },
+      { name: "discord" },
+      { name: "discord", available: "yes" },
+      { name: "discord", available: true, state: "connected" },
+      { name: "discord", available: true, botToken: "test-token-not-real" },
     ]) {
       expect(
-        IntegrationListResponseSchema.safeParse({ ...list, discord: bad })
+        IntegrationListResponseSchema.safeParse({ integrations: [bad] })
           .success,
       ).toBe(false);
     }
-    // Discord is never an entry of the user list.
-    expect(
-      IntegrationListResponseSchema.safeParse({
-        integrations: [{ name: "discord", available: true }],
-      }).success,
-    ).toBe(false);
   });
 
   test("the bot body and response", () => {

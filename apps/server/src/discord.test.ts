@@ -291,11 +291,10 @@ test("the admin sets the bot token: one check with /users/@me, sealed at rest, a
   const { admin, alice } = await fixture({ bot: false, channels: false });
   // Not set yet.
   let list = await alice.client.req("GET", "/api/integrations");
-  expect(list.body.discord).toEqual({ available: false });
-  expect(list.body.integrations.map((i: { name: string }) => i.name)).toEqual([
-    "notion",
-    "amp",
-  ]);
+  expect(list.body.integrations.at(-1)).toEqual({
+    name: "discord",
+    available: false,
+  });
   expect(
     (await admin.client.req("GET", "/api/admin/integrations/discord")).body,
   ).toEqual({ configured: false });
@@ -319,7 +318,10 @@ test("the admin sets the bot token: one check with /users/@me, sealed at rest, a
     (await admin.client.req("GET", "/api/admin/integrations/discord")).body,
   ).toEqual(expected);
   list = await alice.client.req("GET", "/api/integrations");
-  expect(list.body.discord).toEqual({ available: true });
+  expect(list.body.integrations.at(-1)).toEqual({
+    name: "discord",
+    available: true,
+  });
   const row = JSON.stringify(await h.db.query("SELECT * FROM discord_bot"));
   expect(row).toContain('"token_sealed":"v1.');
   expect(row).not.toContain(BOT_TOKEN);

@@ -47,22 +47,21 @@ export type IntegrationView = z.infer<typeof IntegrationViewSchema>;
 /**
  * Discord in `GET /api/integrations` (#496). Discord uses one bot for the
  * server, which an admin sets, so it has no state for each user and no
- * connect. It is not in the `integrations` list, which holds only the
- * integrations that a user connects. `available` is true only when the bot
- * token is set.
+ * connect. `available` is true only when the bot token is set.
  */
 export const DiscordIntegrationViewSchema = z.strictObject({
+  name: z.literal("discord"),
   available: z.boolean(),
 });
 export type DiscordIntegrationView = z.infer<
   typeof DiscordIntegrationViewSchema
 >;
 
-/** The response of `GET /api/integrations`. */
+/** The response of `GET /api/integrations`. Discord is the last entry. */
 export const IntegrationListResponseSchema = z.strictObject({
-  integrations: z.array(IntegrationViewSchema),
-  /** Added by #496. The server always sends it. */
-  discord: DiscordIntegrationViewSchema.optional(),
+  integrations: z.array(
+    z.union([IntegrationViewSchema, DiscordIntegrationViewSchema]),
+  ),
 });
 export type IntegrationListResponse = z.infer<
   typeof IntegrationListResponseSchema

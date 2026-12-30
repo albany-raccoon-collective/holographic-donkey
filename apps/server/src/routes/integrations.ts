@@ -67,7 +67,6 @@ export function integrationRoutes(s: Services): Route[] {
       handler: async (ctx) =>
         json({
           integrations: await s.integrations.list(authed(ctx).user.id),
-          discord: await s.integrations.discordView(),
         } satisfies IntegrationListResponse),
     },
     {

@@ -676,6 +676,7 @@ test("connect registers one client for each issuer and redirect URI, with PKCE S
   expect(list.body.integrations).toMatchObject([
     { name: "notion", available: true, state: "connected" },
     { name: "amp", available: false, state: "not-connected" },
+    { name: "discord", available: false },
   ]);
   const audits = await h.db.query<{ action: string; actor_user_id: string }>(
     "SELECT action, actor_user_id FROM audit_log WHERE action = 'integration.connected' ORDER BY id",

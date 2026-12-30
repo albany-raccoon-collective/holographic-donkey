@@ -17,6 +17,7 @@ import { Sessions } from "./auth/sessions.ts";
 import type { Config } from "./config.ts";
 import { type SecretBox, safeEqual, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
+import { Discord } from "./discord.ts";
 import {
   type SocketHooks,
   type StreamMessage,
@@ -235,6 +236,15 @@ export function createApp(deps: AppDeps): App {
     now,
     projectSecrets: (projectId) => secrets.projectValues(projectId),
   });
+  const discord = new Discord({
+    db,
+    box: deps.box,
+    log,
+    audit: partial.audit,
+    now,
+    apiUrl: config.integrations?.discord?.apiUrl,
+    fetch: deps.integrationFetch,
+  });
   const integrations = new Integrations({
     db,
     box: deps.box,
@@ -244,6 +254,7 @@ export function createApp(deps: AppDeps): App {
     config: config.integrations,
     now,
     fetch: deps.integrationFetch,
+    discord,
   });
   const turns = new Turns({
     db,
@@ -329,6 +340,7 @@ export function createApp(deps: AppDeps): App {
     wakes,
     store: new ObjectStore({ db, now }),
     integrations,
+    discord,
     githubEvents,
     githubPoller,
     githubSubscriptions,

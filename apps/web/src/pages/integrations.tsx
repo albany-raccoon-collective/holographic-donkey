@@ -1,4 +1,5 @@
 import {
+  type DiscordIntegrationView,
   type GrantState,
   type IntegrationConnectResponse,
   type IntegrationListResponse,
@@ -96,16 +97,44 @@ export function IntegrationsPage() {
       </p>
       <ErrorText error={list.error ?? action.error} />
       <ul className="cards">
-        {list.data?.integrations.map((integration) => (
-          <IntegrationCard
-            key={integration.name}
-            integration={integration}
-            action={action}
-            onChanged={list.reload}
-          />
-        ))}
+        {list.data?.integrations.map((integration) =>
+          integration.name === "discord" ? (
+            <DiscordCard key="discord" integration={integration} />
+          ) : (
+            <IntegrationCard
+              key={integration.name}
+              integration={integration}
+              action={action}
+              onChanged={list.reload}
+            />
+          ),
+        )}
       </ul>
     </>
+  );
+}
+
+/**
+ * Discord (#496): one bot for the server, which an admin sets. A user has
+ * nothing to connect, so the card has no button. The admin and project
+ * pages for Discord are #497 part 2.
+ */
+function DiscordCard({ integration }: { integration: DiscordIntegrationView }) {
+  return (
+    <li className="panel" aria-label="Integration Discord">
+      <div className="row wrap">
+        <strong className="grow">
+          Discord
+          <span className="badge">
+            {integration.available ? "Available" : "Not available yet"}
+          </span>
+        </strong>
+      </div>
+      <p className="muted small">
+        Set up by an admin. Agents use the server's Discord bot, not your
+        account.
+      </p>
+    </li>
   );
 }
 
@@ -251,7 +280,10 @@ function ProjectIntegrationsEditor({ projectId }: { projectId: string }) {
       <ErrorText error={project.error ?? server.error ?? action.error} />
       {rows && server.data && (
         <ul className="list">
-          {server.data.integrations.map(({ name, available }) => {
+          {server.data.integrations.flatMap((integration) => {
+            // Discord on a project is #497 part 2: its row stays as it is.
+            if (integration.name === "discord") return [];
+            const { name, available } = integration;
             const label = labels[name];
             const row = rows.find((item) => item.name === name) ?? null;
             return (

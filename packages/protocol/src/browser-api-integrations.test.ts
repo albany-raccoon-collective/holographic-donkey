@@ -2,13 +2,21 @@ import { describe, expect, test } from "bun:test";
 import type { z } from "zod";
 import * as integrations from "./browser-api-integrations.ts";
 import {
+  type DiscordBotResponse,
+  DiscordBotResponseSchema,
+  type DiscordChannelsResponse,
+  DiscordChannelsResponseSchema,
+  DiscordSnowflakeSchema,
   GrantStateSchema,
   type IntegrationConnectResponse,
   IntegrationConnectResponseSchema,
   type IntegrationListResponse,
   IntegrationListResponseSchema,
+  MAX_DISCORD_CHANNELS,
   type ProjectIntegrationsResponse,
   ProjectIntegrationsResponseSchema,
+  PutDiscordBotSchema,
+  PutDiscordChannelsSchema,
   PutProjectIntegrationsSchema,
   UserIntegrationNameSchema,
 } from "./browser-api-integrations.ts";
@@ -176,6 +184,89 @@ describe("PutProjectIntegrationsSchema", () => {
   });
 });
 
+describe("Discord schemas (#496)", () => {
+  const id = "123456789012345678";
+  const guild = "223456789012345678";
+
+  test("the list has Discord with only name and available", () => {
+    const body: IntegrationListResponse = {
+      integrations: [
+        ...list.integrations,
+        { name: "discord", available: true },
+      ],
+    };
+    expect(IntegrationListResponseSchema.parse(body)).toEqual(body);
+    for (const bad of [
+      { name: "discord" },
+      { name: "discord", available: "yes" },
+      { name: "discord", available: true, state: "connected" },
+      { name: "discord", available: true, botToken: "test-token-not-real" },
+    ]) {
+      expect(
+        IntegrationListResponseSchema.safeParse({ integrations: [bad] })
+          .success,
+      ).toBe(false);
+    }
+  });
+
+  test("the bot body and response", () => {
+    expect(
+      PutDiscordBotSchema.parse({ botToken: "test-token-not-real" }),
+    ).toEqual({ botToken: "test-token-not-real" });
+    for (const bad of [{}, { botToken: "" }, { botToken: "x".repeat(201) }]) {
+      expect(PutDiscordBotSchema.safeParse(bad).success).toBe(false);
+    }
+    const ok: DiscordBotResponse = {
+      configured: true,
+      botUserId: id,
+      botName: "HD bot",
+      inviteUrl: `https://discord.com/oauth2/authorize?client_id=${id}&scope=bot&permissions=1`,
+    };
+    expect(DiscordBotResponseSchema.parse(ok)).toEqual(ok);
+    expect(DiscordBotResponseSchema.parse({ configured: false })).toEqual({
+      configured: false,
+    });
+    expect(
+      DiscordBotResponseSchema.safeParse({
+        ...ok,
+        botToken: "test-token-not-real",
+      }).success,
+    ).toBe(false);
+  });
+
+  test("the channel allowlist: snowflakes, at most 50, each one time", () => {
+    const ok: DiscordChannelsResponse = {
+      channels: [{ id, name: "general", guildId: guild }],
+    };
+    expect(DiscordChannelsResponseSchema.parse(ok)).toEqual(ok);
+    expect(PutDiscordChannelsSchema.parse({ channelIds: [id] })).toEqual({
+      channelIds: [id],
+    });
+    const many = Array.from(
+      { length: MAX_DISCORD_CHANNELS + 1 },
+      (_, i) => `1${String(i).padStart(17, "0")}`,
+    );
+    expect(
+      PutDiscordChannelsSchema.safeParse({
+        channelIds: many.slice(0, MAX_DISCORD_CHANNELS),
+      }).success,
+    ).toBe(true);
+    for (const bad of [
+      { channelIds: many },
+      { channelIds: [id, id] },
+      { channelIds: ["../guilds/1"] },
+      { channelIds: ["1234"] },
+      { channelIds: [`${id}/messages`] },
+      {},
+    ]) {
+      expect(PutDiscordChannelsSchema.safeParse(bad).success).toBe(false);
+    }
+    expect(
+      DiscordSnowflakeSchema.safeParse("12345678901234567890").success,
+    ).toBe(true);
+  });
+});
+
 /** Each field path of a schema, such as `X.integrations[].name`. */
 function fields(
   schema: z.ZodType,
@@ -205,11 +296,16 @@ function fields(
     case "pipe":
       fields(def.in as z.ZodType, path, out);
       break;
+    case "union":
+      for (const option of def.options as z.ZodType[]) {
+        fields(option, path, out);
+      }
+      break;
   }
   return out;
 }
 
-test("no schema has a field for a grant, a token, or a secret", () => {
+test("no schema has a field for a grant, a token, or a secret, except the write-only Discord bot token body", () => {
   const all = new Set<string>();
   for (const [name, value] of Object.entries(integrations)) {
     if (name.endsWith("Schema") && typeof value === "object") {
@@ -224,9 +320,14 @@ test("no schema has a field for a grant, a token, or a secret", () => {
     true,
   );
   expect(all.has("IntegrationConnectResponseSchema.url")).toBe(true);
+  expect(all.has("DiscordBotResponseSchema.inviteUrl")).toBe(true);
+  expect(all.has("IntegrationListResponseSchema.integrations[].name")).toBe(
+    true,
+  );
+  // The token goes in only in the body of the admin's PUT (#496).
   expect(
     [...all].filter((path) =>
       /grant|token|secret|code|verifier|password|value|hash/i.test(path),
     ),
-  ).toEqual([]);
+  ).toEqual(["PutDiscordBotSchema.botToken"]);
 });

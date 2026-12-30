@@ -93,6 +93,13 @@ const THREAD_TYPES = new Set([10, 11, 12]);
 /** Discord channel types: a DM and a group DM. */
 const DM_TYPES = new Set([1, 3]);
 
+/**
+ * The channel types that can be on an allowlist: a text channel (0) and an
+ * announcement channel (5). A category, a voice channel, a forum, or a
+ * thread cannot be on it. A thread is allowed by its parent.
+ */
+const LISTABLE_TYPES = new Set([0, 5]);
+
 /** The MCP protocol version of `initialize` when the client gives none. */
 const DEFAULT_MCP_VERSION = "2025-06-18";
 
@@ -448,6 +455,12 @@ export class Discord {
           throw new DiscordRefusal(
             "invalid-request",
             `The channel ${id} is a direct message channel. Only server channels can be on the list.`,
+          );
+        }
+        if (!LISTABLE_TYPES.has(channel.data.type)) {
+          throw new DiscordRefusal(
+            "invalid-request",
+            `The channel ${id} is not a text or announcement channel. Only these can be on the list; a thread is allowed by its channel.`,
           );
         }
         found.push({

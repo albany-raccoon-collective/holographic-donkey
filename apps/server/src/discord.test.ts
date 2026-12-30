@@ -21,11 +21,13 @@ import {
   UPSTREAM_FAILED_CODE,
 } from "./integrations.ts";
 import {
+  ANNOUNCE,
   BOT_ID,
   BOT_TOKEN,
   CATEGORY,
   DM,
   FakeDiscord,
+  FORUM,
   GUILD_ID,
   HIDDEN,
   IN_CATEGORY,
@@ -35,6 +37,7 @@ import {
   UNLISTED,
   USER_ID,
   userMessage,
+  VOICE,
 } from "./test/fake-discord.ts";
 import {
   type ActiveUser,
@@ -437,6 +440,10 @@ test("the owner sets the allowlist with reauth; the server reads each channel on
     ["111111111111111111", "does not exist"],
     [HIDDEN, "cannot see"],
     [DM, "direct message"],
+    [CATEGORY, "not a text or announcement channel"],
+    [VOICE, "not a text or announcement channel"],
+    [FORUM, "not a text or announcement channel"],
+    [THREAD_IN_LISTED, "not a text or announcement channel"],
   ] as const) {
     const reply = await alice.client.req("PUT", path, {
       channelIds: [LISTED, id],
@@ -459,17 +466,17 @@ test("the owner sets the allowlist with reauth; the server reads each channel on
   expect((await alice.client.req("GET", path)).body).toEqual({ channels: [] });
   discord.requests.length = 0;
   const put = await alice.client.req("PUT", path, {
-    channelIds: [LISTED, THREAD_IN_LISTED],
+    channelIds: [LISTED, ANNOUNCE],
   });
   expect(put.status).toBe(200);
   const channels = [
     { id: LISTED, name: "general", guildId: GUILD_ID },
-    { id: THREAD_IN_LISTED, name: "a thread", guildId: GUILD_ID },
+    { id: ANNOUNCE, name: "news", guildId: GUILD_ID },
   ];
   expect(put.body).toEqual({ channels });
   expect(discord.requests.map((r) => r.path)).toEqual([
     `/channels/${LISTED}`,
-    `/channels/${THREAD_IN_LISTED}`,
+    `/channels/${ANNOUNCE}`,
   ]);
   expect((await alice.client.req("GET", path)).body).toEqual({ channels });
   expect(
@@ -480,7 +487,7 @@ test("the owner sets the allowlist with reauth; the server reads each channel on
     {
       integration: "discord",
       projectId: p,
-      channelIds: `${LISTED},${THREAD_IN_LISTED}`,
+      channelIds: `${LISTED},${ANNOUNCE}`,
     },
   ]);
 });
@@ -649,12 +656,12 @@ test("a call for a channel that is not on the allowlist fails, also for a thread
 
 test("a channel whose parent_id is an allowlisted category is no thread, so it is not allowed", async () => {
   const { alice, p, s, tool } = await fixture({ write: true });
-  const put = await alice.client.req(
-    "PUT",
-    `/api/projects/${p}/integrations/discord/channels`,
-    { channelIds: [LISTED, CATEGORY] },
+  // The PUT refuses a category, so the row goes in directly: the gateway
+  // must refuse also with such a row, such as one from before the PUT check.
+  await h.db.query(
+    "INSERT INTO project_discord_channels (project_id, channel_id, name, guild_id) VALUES ($1, $2, $3, $4)",
+    [p, CATEGORY, "a category", GUILD_ID],
   );
-  expect(put.status).toBe(200);
   discord.messages.set(IN_CATEGORY, [
     userMessage("700000000000000009", "category words"),
   ]);

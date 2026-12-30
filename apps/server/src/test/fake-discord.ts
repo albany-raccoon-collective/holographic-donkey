@@ -15,6 +15,12 @@ export const THREAD_IN_UNLISTED = "200000000000000002";
 export const CATEGORY = "100000000000000003";
 /** A text channel in `CATEGORY`: its `parent_id` is the category, but it is no thread. */
 export const IN_CATEGORY = "100000000000000004";
+/** An announcement channel (type 5). */
+export const ANNOUNCE = "100000000000000005";
+/** A voice channel (type 2). */
+export const VOICE = "100000000000000006";
+/** A forum channel (type 15). */
+export const FORUM = "100000000000000007";
 /** A DM channel. */
 export const DM = "300000000000000001";
 /** A channel that the bot cannot see (403). */
@@ -85,6 +91,9 @@ export class FakeDiscord {
         parent_id: CATEGORY,
       },
     ],
+    [ANNOUNCE, { id: ANNOUNCE, type: 5, name: "news", guild_id: GUILD_ID }],
+    [VOICE, { id: VOICE, type: 2, name: "voice", guild_id: GUILD_ID }],
+    [FORUM, { id: FORUM, type: 15, name: "forum", guild_id: GUILD_ID }],
     [DM, { id: DM, type: 1 }],
   ]);
   /** The messages of each channel, newest first. */

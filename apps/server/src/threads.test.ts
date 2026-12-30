@@ -53,6 +53,21 @@ afterEach(() => h.close());
 
 const REPO = "scratch-org/scratch-repo";
 
+/**
+ * The turn's gh token in its sealed `turn_tokens` row, or null. The runner
+ * never gets it in `turn.start` (#1003), so the tests read it here. The
+ * turn's end wipes it, so read it before.
+ */
+async function turnGhToken(turnId: string): Promise<string | null> {
+  const [row] = await h.db.query(
+    "SELECT gh_token_sealed FROM turn_tokens WHERE turn_id = $1",
+    [turnId],
+  );
+  return row?.gh_token_sealed
+    ? h.box.open(row.gh_token_sealed as string, `gh:${turnId}`)
+    : null;
+}
+
 async function connectGithub(user: ActiveUser, login: string) {
   h.github.reach.set(login, [
     {
@@ -1861,13 +1876,13 @@ describe("GitHub tokens", () => {
       // Each husk still gets the token of its own turn.
       expect(await ghAsk(a)).toMatchObject({
         ok: true,
-        token: a.runner.ghTokens.get(a.turnId),
+        token: await turnGhToken(a.turnId),
       });
     });
 
     test("after a re-point during the turn, the gh token is a new one for the new repo, and the old one is revoked", async () => {
       const t = await ghTurn();
-      const first = t.runner.ghTokens.get(t.turnId) as string;
+      const first = (await turnGhToken(t.turnId)) as string;
       expect(await ghAsk(t)).toMatchObject({ ok: true, token: first });
       const MOVED = "new-org/renamed-repo";
       h.github.reach.set("alice-gh", [
@@ -1900,7 +1915,7 @@ describe("GitHub tokens", () => {
 
     test("after a change from the creator to the bot during the turn, the gh token is the bot's, and the creator's is revoked", async () => {
       const t = await ghTurn("creator");
-      const first = t.runner.ghTokens.get(t.turnId) as string;
+      const first = (await turnGhToken(t.turnId)) as string;
       expect(await ghAsk(t)).toMatchObject({
         ok: true,
         token: first,
@@ -1950,7 +1965,7 @@ describe("GitHub tokens", () => {
 
     test("a turn that ends while GitHub makes its new gh token gets that token revoked, not served or kept", async () => {
       const t = await ghTurn();
-      const first = t.runner.ghTokens.get(t.turnId) as string;
+      const first = (await turnGhToken(t.turnId)) as string;
       // The first token expires soon, so the next request makes a new one.
       h.advance(56 * 60 * 1000);
       let release = () => {};
@@ -2066,7 +2081,8 @@ describe("GitHub tokens", () => {
         () => t.host.runners.get(t.huskId)?.running.has(t.turnId) === true,
       );
       const runner = t.host.runnerFor(t.huskId);
-      expect(runner.ghTokens.get(t.turnId)).toBe(relayToken);
+      // turn.start carries no gh token (#1003): the relay serves it.
+      expect(runner.ghTokens.get(t.turnId)).toBeNull();
       const [row] = await h.db.query<{ gh_token_sealed: string }>(
         "SELECT gh_token_sealed FROM turn_tokens WHERE turn_id = $1",
         [t.turnId],
@@ -2627,7 +2643,9 @@ describe("GitHub tokens", () => {
     const runner = [...host.runners.values()][0] as FakeAgentRunner;
     await until(async () => runner.running.has(first));
     // Bob sent it, but gh acts as alice, the creator, with gh access only.
-    const ghToken = runner.ghTokens.get(first);
+    const ghToken = await turnGhToken(first);
+    // turn.start carries no gh token (#1003): only the relay serves it.
+    expect(runner.ghTokens.get(first)).toBeNull();
     const ghScoped = () => h.github.scoped.filter((s) => s.permission === "gh");
     expect(ghScoped()).toEqual([
       expect.objectContaining({ token: ghToken, repo: REPO, permission: "gh" }),
@@ -2661,7 +2679,7 @@ describe("GitHub tokens", () => {
       text: "Again",
     });
     await until(async () => runner.running.has(second));
-    const next = runner.ghTokens.get(second);
+    const next = await turnGhToken(second);
     expect(next).toBe(ghScoped()[1]?.token as string);
     expect(next).not.toBe(ghToken);
     runner.finishTurns();
@@ -2687,8 +2705,10 @@ describe("GitHub tokens", () => {
       { installationId: 77, repo: REPO, permission: "gh" },
     ]);
     const runner = [...host.runners.values()][0];
+    // turn.start carries no gh token (#1003).
+    expect(runner?.ghTokens.get(turnId)).toBeNull();
     expect(h.github.revoked).toEqual([
-      { token: runner?.ghTokens.get(turnId) as string, identity: "bot" },
+      { token: expect.any(String), identity: "bot" },
     ]);
   });
 

@@ -2328,8 +2328,8 @@ export class Turns {
    * Answers a relay `gh` token request (#269) for the gh wrapper. It is
    * served only for the turn that the request names, while that turn runs
    * in the husk: a request that names no turn, or a turn that does not run
-   * there, gets `no-active-turn`. The token is the turn's own `gh` token,
-   * the same one as its `GH_TOKEN` (#264): the project's repo, the turn's
+   * there, gets `no-active-turn`. The token is the turn's own `gh` token
+   * (#264), which the turn start makes: the project's repo, the turn's
    * GitHub user (#755), and `repoPermissions("gh")`. When that token
    * expires within GIT_TOKEN_REFRESH_MS, or is for another repo or
    * identity, a new one replaces it in the turn's row and the old one is
@@ -2618,9 +2618,9 @@ export class Turns {
 
   /**
    * Makes the turn's `gh` token (#264) as the turn's GitHub user `user`
-   * (#755), and seals it in the turn's `turn_tokens` row, so a resent
-   * `turn.start` carries the same token. If GitHub refuses, the turn runs
-   * without `gh`. A turn of a sender who is not the creator and has no
+   * (#755), and seals it in the turn's `turn_tokens` row. Only the relay
+   * gives it to the husk's gh wrapper (#269); `turn.start` never carries it
+   * (#1003). If GitHub refuses, the turn runs without `gh`. A turn of a sender who is not the creator and has no
    * GitHub connection gets a notice.
    */
   private async mintGhToken(
@@ -4024,7 +4024,7 @@ export class Turns {
     // the backup clears the session of each thread in the husk (#613).
     const row = await one(
       this.deps.db,
-      `SELECT t.status, t.last_event_seq, tt.gh_token_sealed, th.claude_session_id
+      `SELECT t.status, t.last_event_seq, th.claude_session_id
        FROM turns t JOIN turn_tokens tt ON tt.turn_id = t.id
        JOIN threads th ON th.id = t.thread_id WHERE t.id = $1`,
       [turnId],
@@ -4040,12 +4040,6 @@ export class Turns {
            ORDER BY queued_at, id`,
           [huskId, turnId],
         );
-    const ghToken = row.gh_token_sealed
-      ? await this.deps.box.open(
-          row.gh_token_sealed as string,
-          ghContext(turnId),
-        )
-      : null;
     // The source thread of an agent message (#370), or the peer of a peer
     // message (#706), for its header line. Before the channel open: from
     // the open to the `unsent` mark of a resent turn.start, nothing waits,
@@ -4124,7 +4118,9 @@ export class Turns {
       model: turnModel(turn),
       // No effort is no key: an older runner refuses any unknown key.
       ...(effort === null ? {} : { effort }),
-      ghToken,
+      // The turn's gh token never goes into its environment (#1003): the
+      // husk's gh wrapper gets it from the relay for each command (#269).
+      ghToken: null,
       // The runner sets HD_TURN_ID, so the husk names its turn (#617).
       turnIdEnv: true,
       ...(integrations.length > 0 && { integrations }),

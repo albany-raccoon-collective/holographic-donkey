@@ -141,7 +141,8 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -yq nodejs
   # gh, from the official GitHub CLI apt repository (#264). It has no login: the
-  # agent runner gives each turn a GH_TOKEN.
+  # gh wrapper of the host agent gets a token from the relay for each command
+  # (#269).
   install -d -m 0755 /etc/apt/keyrings
   curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     -o /etc/apt/keyrings/githubcli-archive-keyring.gpg

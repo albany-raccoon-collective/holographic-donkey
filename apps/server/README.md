@@ -352,15 +352,16 @@ The integration gateway (#495) is in `src/integrations.ts`, and its routes are i
 
 ## gh tokens for turns
 
-Each turn gets its own `gh` token (#264), which `turn.start` carries as `ghToken`, and the agent runner sets as `GH_TOKEN` for that turn's Claude Code only.
+Each turn gets its own `gh` token (#264). Only the relay gives it to the husk's `gh` wrapper, for each command (#269).
+The turn's environment has no `GH_TOKEN`: `turn.start` always has `ghToken: null` (#1003).
 
 - The server makes it when the turn starts, after the turn is `running`, with the same identity as the git token: the thread's creator (a scoped user token) or the app's bot (an installation token).
 - It has Contents read, Issues write, and Pull requests write, for the project's repo only, so it cannot push.
-- The server seals it in the turn's `turn_tokens` row (`gh_token_sealed`), so a resent `turn.start` carries the same token.
+- The server seals it in the turn's `turn_tokens` row (`gh_token_sealed`), and the relay serves it from there.
 - When the turn ends, the server wipes it and revokes it on GitHub: `DELETE /installation/token` for the bot, and `DELETE /applications/{client_id}/token` for the creator.
   A failed revoke is logged as `gh token not revoked`, and the token lives until it expires.
 - GitHub expires it after 1 hour for the bot, and at the scoped token's `expires_at` for the creator (GitHub user tokens last at most 8 hours).
-  A turn that runs longer loses its `GH_TOKEN`, but not `gh`: the husk's `gh` wrapper gets the turn's token from the relay for each command (#269).
+  A turn that runs longer still has `gh`, because the relay makes a new token when the old one expires soon.
 - The relay serves `permission: "gh"` only for the running turn that `x-hd-turn-id` names, while its turn token is valid. A request that names no turn, a turn that does not run in the husk, and the clone before a turn get `no-active-turn`, and another repo gets `repo-not-allowed`.
   It serves the turn's sealed token while it expires in more than `GIT_TOKEN_REFRESH_MS` (5 minutes) and is for the project's current repo and identity.
   Else it makes a new one for the turn's GitHub user (#755), seals it in the same row (`gh_expires_at`, `gh_repo`, `gh_login`), and revokes the old one. The turn's end revokes the one in the row, as before.

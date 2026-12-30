@@ -28,7 +28,7 @@ export interface ReachableRepo {
 
 /**
  * What a husk token may do: `read` and `write` for git, and `gh` for the
- * turn's `GH_TOKEN` (#264). See `repoPermissions`.
+ * turn's token of the husk's gh wrapper (#264, #269). See `repoPermissions`.
  */
 export type RepoAccess = "read" | "write" | "gh";
 

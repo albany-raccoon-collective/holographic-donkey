@@ -74,10 +74,9 @@ The runner lists `turnIdEnv` in `runner.accepts`, which tells the control plane 
 
 Claude Code never gets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`; it gets only the turn token from `apiKeyHelper`.
 
-When `turn.start` has a `ghToken` (#264), the runner sets it as `GH_TOKEN` for that turn's Claude Code only, so `gh` works in the turn.
-It goes on fd 3 of the `perl` step, as the env file's entries do, so `setpriv` and the cgroup wrapper never get it, and it is not in a process's arguments.
-It comes after the env file's entries, so it wins over a `GH_TOKEN` secret; a turn without a `ghToken` keeps the secret's value.
-The runner never writes it to its turn log.
+The runner ignores the `ghToken` of `turn.start` (#1003), so the turn's `gh` token never goes into Claude Code's environment, its arguments, or the turn log.
+The husk's `gh` wrapper gets the turn's token from the relay for each command (#269).
+A `GH_TOKEN` secret in the env file stays as it is, as for every other secret.
 
 ## Secrets
 

@@ -73,6 +73,8 @@ Set `ANTHROPIC_BASE_URL` in husks to `https://<control plane>:<husk port>/model-
 To add a tool, add it to `mcpTools` with a name, a description, a Zod input object, a scope, and a handler.
 `callTool` caps each result at 20,000 characters (`MAX_RESULT_CHARS`), for every caller.
 A tool that returns a list uses `fitPage`, so that a page holds as many items as fit.
+`list_threads` makes the thread views of its page only, in rounds of 40, 80, and so on, until a round does not fit (#982).
+`GET /api/threads` and `list_threads` make the views of a list with `threadViews` in `routes/threads.ts`: one query for each kind of data, for all threads of the list.
 `store_list` makes its own pages, because its `nextAfter` can be a key of 256 characters, more than the room of `fitPage` (#773).
 `store.ts` holds the object store for husks (#773): the access rules of the `thread` and `project` scopes, the limits, the versions, and the purge with a thread delete and a project delete.
 `ci-rerun.ts` holds `rerun_failed_jobs` (#940): it runs only the failed jobs of a failed run of the thread's project repo, at most 2 times for each run (the table `ci_reruns`), with one-use GitHub App tokens that have only Actions read or Actions write.

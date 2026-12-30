@@ -559,6 +559,29 @@ test("an upstream answer that holds the grant's refresh token, or the new access
   }
 });
 
+test("after a 401 retry, an upstream answer that holds the new refresh token is dropped", async () => {
+  const { alice, s, toolCall } = await fixture();
+  await connectNotion(alice, "alice");
+  const a = await runningTurn(alice, s);
+  // A 401 on the current token: the gateway refreshes, which rotates the
+  // refresh token, and sends the call again. That answer echoes the NEW
+  // refresh token.
+  const old = new Set(notion.values);
+  notion.refused.add(notion.access("alice"));
+  notion.echoRefresh = true;
+  const response = await toolCall(a.huskId, a.turnId, "notion-search");
+  expect(notion.refreshes).toBe(1);
+  expect(notion.mcpCalls.length).toBe(2);
+  const fresh = notion.values.filter((value) => !old.has(value));
+  expect(fresh.some((value) => value.startsWith("notion-refresh-"))).toBe(true);
+  expect(answerOf(response).error.code).toBe(UPSTREAM_FAILED_CODE);
+  expect(answerOf(response).error.message).toContain("dropped");
+  for (const value of notion.values) {
+    expect(JSON.stringify(response)).not.toContain(value);
+    expect(hostFrames.join("\n")).not.toContain(value);
+  }
+});
+
 test("the MCP session of one sender's turn never goes with another sender's call", async () => {
   const { alice, bob, s, host, rpc, toolCall } = await fixture();
   await connectNotion(alice, "alice");

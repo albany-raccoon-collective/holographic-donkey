@@ -556,7 +556,8 @@ On the first start after #967, a database that has `schema_migrations` with vers
 - `schema_migrations` has a gap in its versions;
 - a legacy migration did not run, but a later one did.
 
-An advisory lock makes two starts at the same time, such as `serve` and an `hd` command, run each migration once.
+Two starts at the same time, such as `serve` and an `hd` command, run each migration once: each transaction inserts the name first, so the primary key makes the second start wait, then skip the migration.
+An advisory lock makes them create `schema_migration_names` and map the legacy versions once.
 The server runs from the repo checkout (`deploy/hd-server.service` runs `bun apps/server/src/main.ts`), so `migrate` reads the files from the directory next to `db.ts`, and nothing bundles them.
 
 ## HTTPS on the LAN

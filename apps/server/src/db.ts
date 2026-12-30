@@ -232,8 +232,8 @@ const LEGACY_NAME = /^(\d{4})-[a-z0-9]+(?:-[a-z0-9]+)*\.sql$/;
 const STAMP_NAME =
   /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})-[a-z0-9]+(?:-[a-z0-9]+)*\.sql$/;
 
-// The advisory lock that makes two starts at the same time run each
-// migration once.
+// The advisory lock that makes two starts at the same time create the table
+// of names and map the legacy versions once.
 const MIGRATION_LOCK =
   "SELECT pg_advisory_xact_lock(hashtext('hd-migrations'))";
 
@@ -352,18 +352,13 @@ export async function migrate(
   for (const migration of sorted) {
     if (applied.has(migration.name)) continue;
     await db.transaction(async (tx) => {
-      await tx.query(MIGRATION_LOCK);
-      // Another start can have run it while this one waited for the lock.
-      if (
-        await one(tx, "SELECT 1 FROM schema_migration_names WHERE name = $1", [
-          migration.name,
-        ])
-      )
-        return;
-      await tx.exec(migration.sql);
-      await tx.query("INSERT INTO schema_migration_names (name) VALUES ($1)", [
-        migration.name,
-      ]);
+      // The name first: if another start runs this migration now, the
+      // primary key makes this insert wait for it, then insert nothing.
+      const claimed = await tx.query(
+        "INSERT INTO schema_migration_names (name) VALUES ($1) ON CONFLICT (name) DO NOTHING RETURNING name",
+        [migration.name],
+      );
+      if (claimed.length > 0) await tx.exec(migration.sql);
     });
   }
 }

@@ -4,10 +4,12 @@ import {
   FakeHostAgent,
   type Frame,
   type HuskMcpResult,
+  type IntegrationName,
   type JsonRpcCall,
   type Transport,
   type TurnStart,
 } from "@holographic-donkey/protocol";
+import { type IntegrationsConfig, loadConfig } from "./config.ts";
 import {
   INTEGRATION_NOT_AVAILABLE,
   INTEGRATION_NOT_AVAILABLE_CODE,
@@ -126,6 +128,10 @@ async function fixture(
     write?: boolean;
     project?: boolean;
     server?: boolean;
+    /** The server's integrations, in place of Notion at the fake. */
+    integrations?: (notionUrl: string) => IntegrationsConfig;
+    /** The project's integrations, in place of `notion` only. */
+    projectIntegrations?: IntegrationName[];
     agentLimits?: Parameters<typeof startServer>[0] extends infer O
       ? O extends { agentLimits?: infer L }
         ? L
@@ -136,8 +142,11 @@ async function fixture(
   hostFrames = [];
   notion = new FakeNotion().start();
   h = await startServer({
-    integrations:
-      options.server === false ? {} : { notion: { mcpUrl: notion.mcpUrl } },
+    integrations: options.integrations
+      ? options.integrations(notion.mcpUrl)
+      : options.server === false
+        ? {}
+        : { notion: { mcpUrl: notion.mcpUrl } },
     agentLimits: options.agentLimits,
   });
   // The gateway's requests go to the fake through the app's own fetch.
@@ -154,7 +163,11 @@ async function fixture(
     const put = await alice.client.req(
       "PUT",
       `/api/projects/${p}/integrations`,
-      { integrations: [{ name: "notion", write: options.write === true }] },
+      {
+        integrations: (options.projectIntegrations ?? ["notion"]).map(
+          (name) => ({ name, write: options.write === true }),
+        ),
+      },
     );
     expect(put.status).toBe(200);
   }
@@ -906,4 +919,139 @@ test("a refresh that finds a fresh token from another refresh, after it takes th
   const current = (await grantRow(alice.id))?.access_sealed as string;
   await refresh(alice.id, "notion", current);
   expect(notion.refreshes).toBe(2);
+});
+
+// #1024: each bad integration setting, with a value that the test can look
+// for. The value must not be in a log line, a `problem`, or an API answer.
+const BAD_SETTINGS: {
+  env: Record<string, string>;
+  name: "notion" | "amp";
+  setting: string;
+  value?: string;
+}[] = [
+  {
+    env: { AMP_INTEGRATION: "on" },
+    name: "amp",
+    setting: "OAUTH_CLIENT_ID_URL",
+  },
+  {
+    env: {
+      AMP_INTEGRATION: "on",
+      OAUTH_CLIENT_ID_URL: "http://leak-cimd-7f3a.example/a.json",
+    },
+    name: "amp",
+    setting: "OAUTH_CLIENT_ID_URL",
+    value: "leak-cimd-7f3a",
+  },
+  {
+    env: { AMP_INTEGRATION: "leak-amp-9c1e" },
+    name: "amp",
+    setting: "AMP_INTEGRATION",
+    value: "leak-amp-9c1e",
+  },
+  {
+    env: { NOTION_INTEGRATION: "leak-notion-4b2d" },
+    name: "notion",
+    setting: "NOTION_INTEGRATION",
+    value: "leak-notion-4b2d",
+  },
+  {
+    env: {
+      NOTION_INTEGRATION: "on",
+      NOTION_MCP_URL: "http://leak-mcp-8e5f.example/mcp",
+    },
+    name: "notion",
+    setting: "NOTION_MCP_URL",
+    value: "leak-mcp-8e5f",
+  },
+];
+
+test("#1024: a bad integration setting turns only that integration off: a warn line and a problem that name the setting and never its value, no connect, and no calls", async () => {
+  for (const bad of BAD_SETTINGS) {
+    const loaded = (
+      await loadConfig({
+        WEB_ORIGIN: "https://hd.example.lan",
+        PORTAL_DOMAIN: "husks.example-portals.lan",
+        ...bad.env,
+      })
+    ).integrations;
+    const problem = loaded?.problems?.[bad.name];
+    expect(problem).toContain(bad.setting);
+    expect(loaded?.[bad.name]).toBeUndefined();
+    // Notion at the fake when Notion is not the bad one, as a good setting.
+    const other = bad.name === "notion" ? "amp" : "notion";
+    const { alice, s, host, rpc, toolCall } = await fixture({
+      integrations: (notionUrl) => ({
+        ...loaded,
+        ...(bad.name === "amp" && { notion: { mcpUrl: notionUrl } }),
+      }),
+      projectIntegrations: ["notion", "amp"],
+    });
+
+    const warns = h.lines
+      .map((line) => JSON.parse(line))
+      .filter((line) => line.message === "integration not available");
+    expect(warns).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        integration: bad.name,
+        problem,
+      }),
+    ]);
+
+    const list = await alice.client.req("GET", "/api/integrations");
+    expect(list.status).toBe(200);
+    const views = list.body.integrations as Record<string, unknown>[];
+    expect(views.find((v) => v.name === bad.name)).toMatchObject({
+      available: false,
+      problem,
+    });
+    expect("problem" in (views.find((v) => v.name === other) ?? {})).toBe(
+      false,
+    );
+    expect("problem" in (views.find((v) => v.name === "discord") ?? {})).toBe(
+      false,
+    );
+
+    const connect = await alice.client.req(
+      "POST",
+      `/api/me/integrations/${bad.name}/connect`,
+      {},
+    );
+    expect(connect.status).toBe(409);
+
+    if (bad.name === "amp") {
+      // Notion still works: connect, and a call in a turn.
+      await connectNotion(alice, "alice");
+      expect(
+        (await alice.client.req("GET", "/api/integrations")).body
+          .integrations[0],
+      ).toMatchObject({ name: "notion", available: true, state: "connected" });
+    }
+    const a = await runningTurn(alice, s);
+    expect(
+      answerOf(await rpc(a.huskId, a.turnId, "tools/list", undefined, bad.name))
+        .error,
+    ).toEqual({
+      code: INTEGRATION_NOT_AVAILABLE_CODE,
+      message: INTEGRATION_NOT_AVAILABLE,
+    });
+    if (bad.name === "amp") {
+      expect(
+        toolText(await toolCall(a.huskId, a.turnId, "notion-search")),
+      ).toBe("ran notion-search for alice");
+    } else {
+      expect(notion.mcpCalls).toEqual([]);
+    }
+    await finish(host, a.huskId, a.turnId);
+
+    if (bad.value) {
+      const answers = JSON.stringify([list.body, connect.body]);
+      for (const text of [...h.lines, problem, answers]) {
+        expect(text).not.toContain(bad.value);
+      }
+    }
+    await h.close();
+    notion.stop();
+  }
 });

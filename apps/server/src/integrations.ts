@@ -144,6 +144,8 @@ export interface IntegrationView {
   state: GrantState;
   connectedAt: string | null;
   lastUsedAt: string | null;
+  /** Why the integration is off: a bad setting (#1024). Never a value. */
+  problem?: string;
 }
 
 /** Discord in `GET /api/integrations` (#496): no state for each user. */
@@ -453,6 +455,9 @@ export class Integrations {
     );
     const users = USER_INTEGRATIONS.map((name): IntegrationView => {
       const row = rows.find((r) => r.integration === name);
+      const problem = this.available(name)
+        ? undefined
+        : this.deps.config?.problems?.[name];
       return {
         name,
         available: this.available(name),
@@ -461,6 +466,7 @@ export class Integrations {
         lastUsedAt: row?.last_used_at
           ? new Date(row.last_used_at).toISOString()
           : null,
+        ...(problem !== undefined && { problem }),
       };
     });
     const discord: DiscordView = {

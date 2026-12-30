@@ -245,6 +245,13 @@ export function createApp(deps: AppDeps): App {
     apiUrl: config.integrations?.discord?.apiUrl,
     fetch: deps.integrationFetch,
   });
+  // A bad integration setting turns that integration off (#1024): one warn
+  // line for each, with the setting name in the text and never its value.
+  for (const [integration, problem] of Object.entries(
+    config.integrations?.problems ?? {},
+  )) {
+    log.warn("integration not available", { integration, problem });
+  }
   const integrations = new Integrations({
     db,
     box: deps.box,

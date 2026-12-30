@@ -83,6 +83,11 @@ export interface IntegrationsConfig {
    * token. Absent: `https://discord.com/api/v10`. Only tests set it.
    */
   discord?: { apiUrl: string };
+  /**
+   * The integrations that are off because of a bad setting (#1024). The
+   * text names the setting. It never holds the value of a setting.
+   */
+  problems?: Partial<Record<"notion" | "amp", string>>;
 }
 
 /** The Notion MCP server of `NOTION_MCP_URL` when it is not set. */
@@ -119,22 +124,49 @@ function httpsUrl(value: string, key: string, path = false): string {
   return url.href;
 }
 
+/**
+ * The config or the problem of one integration (#1024). A bad setting of an
+ * integration turns that integration off; it does not stop the server. Each
+ * `ConfigError` text of the checks names the setting and never its value.
+ */
+function integration<T>(check: () => T | undefined): {
+  config?: T;
+  problem?: string;
+} {
+  try {
+    const config = check();
+    return config === undefined ? {} : { config };
+  } catch (error) {
+    if (error instanceof ConfigError) return { problem: error.message };
+    throw error;
+  }
+}
+
 function integrations(
   env: Record<string, string | undefined>,
 ): IntegrationsConfig {
   const config: IntegrationsConfig = {};
-  if (onOff(env, "NOTION_INTEGRATION")) {
-    config.notion = {
-      mcpUrl: httpsUrl(env.NOTION_MCP_URL || NOTION_MCP_URL, "NOTION_MCP_URL"),
-    };
-  }
-  if (onOff(env, "AMP_INTEGRATION")) {
+  const problems: NonNullable<IntegrationsConfig["problems"]> = {};
+  const notion = integration(() =>
+    onOff(env, "NOTION_INTEGRATION")
+      ? {
+          mcpUrl: httpsUrl(
+            env.NOTION_MCP_URL || NOTION_MCP_URL,
+            "NOTION_MCP_URL",
+          ),
+        }
+      : undefined,
+  );
+  if (notion.config) config.notion = notion.config;
+  if (notion.problem) problems.notion = notion.problem;
+  const amp = integration(() => {
+    if (!onOff(env, "AMP_INTEGRATION")) return undefined;
     if (!env.OAUTH_CLIENT_ID_URL) {
       throw new ConfigError(
-        "AMP_INTEGRATION=on needs OAUTH_CLIENT_ID_URL, the URL of the client ID metadata document.",
+        "OAUTH_CLIENT_ID_URL is not set. AMP_INTEGRATION=on needs it: the URL of the client ID metadata document.",
       );
     }
-    config.amp = {
+    return {
       mcpUrl: AMP_MCP_URL,
       clientIdUrl: httpsUrl(
         env.OAUTH_CLIENT_ID_URL,
@@ -142,7 +174,10 @@ function integrations(
         true,
       ),
     };
-  }
+  });
+  if (amp.config) config.amp = amp.config;
+  if (amp.problem) problems.amp = amp.problem;
+  if (Object.keys(problems).length > 0) config.problems = problems;
   return config;
 }
 

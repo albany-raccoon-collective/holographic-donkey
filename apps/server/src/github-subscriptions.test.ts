@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
+  type ClaudeCodeEvent,
   type FakeAgentRunnerOptions,
   PROTOCOL_VERSION,
+  type TurnStart,
 } from "@holographic-donkey/protocol";
 import {
   Client as McpClient,
@@ -12,10 +14,13 @@ import type { GithubEvent } from "./github-events.ts";
 import {
   eventTrust,
   formatMessage,
+  MAX_BATCH_WAIT_MS,
   MAX_MESSAGES_PER_HOUR,
   OUTSIDE_MARK,
+  onlyComment,
   SAME_ACCOUNT_MARK,
   UNTRUSTED_LINE,
+  writesComment,
 } from "./github-subscriptions.ts";
 import {
   type ActiveUser,
@@ -193,6 +198,116 @@ async function mcp(user: ActiveUser, scope: "read" | "send" = "send") {
       : result.structuredContent;
   };
   return { client, call };
+}
+
+const commentUrl = (id: number) =>
+  `https://github.com/${REPO}/issues/7#issuecomment-${id}`;
+
+/** A Bash call and its result, as Claude Code prints them. */
+function bash(
+  id: string,
+  command: string,
+  output: string | { type: "text"; text: string }[],
+): ClaudeCodeEvent[] {
+  return [
+    {
+      type: "assistant",
+      message: {
+        id: `msg-${id}`,
+        model: "claude-test",
+        content: [{ type: "tool_use", id, name: "Bash", input: { command } }],
+      },
+      parent_tool_use_id: null,
+    },
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content: output }],
+      },
+      parent_tool_use_id: null,
+    },
+  ];
+}
+
+/** The gh calls of a turn, by its message text (#941). */
+function ghCalls(start: TurnStart): ClaudeCodeEvent[] {
+  // The harness text of a person's message has a first line about its path
+  // (#939); the message is the last line.
+  const text = start.text.split("\n").at(-1);
+  if (text === "post") {
+    return [
+      ...bash("toolu_1", "gh issue comment 7 --body 'Done.'", commentUrl(41)),
+      ...bash(
+        "toolu_2",
+        "gh api repos/x/y/pulls/7/comments -f body=Fix -f path=a.ts -F line=3 --jq .html_url",
+        [
+          {
+            type: "text",
+            text: `https://github.com/${REPO}/pull/7#discussion_r42`,
+          },
+        ],
+      ),
+      ...bash(
+        "toolu_3",
+        "gh api repos/x/y/issues/7/comments",
+        JSON.stringify([{ html_url: commentUrl(43) }]),
+      ),
+      ...bash("toolu_4", `echo ${commentUrl(44)}`, commentUrl(44)),
+      ...bash("toolu_6", "gh pr comment 7 --body-file note.md", commentUrl(47)),
+      // Reads with a field, and a write with a read in one command (#963
+      // review).
+      ...bash(
+        "toolu_8",
+        'gh api graphql -f query=\'{ repository(owner: "o", name: "r") { issue(number: 7) { comments(last: 1) { nodes { url } } } } }\'',
+        JSON.stringify({ data: { nodes: [{ url: commentUrl(48) }] } }),
+      ),
+      ...bash(
+        "toolu_9",
+        "gh api --method GET repos/o/r/issues/7/comments -F per_page=100",
+        JSON.stringify([{ html_url: commentUrl(49) }]),
+      ),
+      ...bash(
+        "toolu_10",
+        "gh pr comment 7 --body ok && gh api repos/o/r/issues/7/comments --jq '.[].html_url'",
+        `${commentUrl(50)}\n${commentUrl(51)}\n${commentUrl(50)}`,
+      ),
+      ...bash(
+        "toolu_7",
+        "gh api -X POST repos/x/y/pulls/7/comments/42/replies --input reply.json",
+        `{"html_url":"https://github.com/${REPO}/pull/7#discussion_r46"}`,
+      ),
+    ];
+  }
+  if (text === "other") {
+    return bash("toolu_5", "gh issue comment 7 --body Hi", commentUrl(45));
+  }
+  return [];
+}
+
+/** Sends a message and waits until its turn ends. */
+async function sendAndEnd(user: ActiveUser, threadId: string, text: string) {
+  const sent = await user.client.req(
+    "POST",
+    `/api/threads/${threadId}/messages`,
+    { turnId: crypto.randomUUID(), text },
+  );
+  expect(sent.status).toBeLessThan(300);
+  await waitEnded(user, threadId);
+}
+
+/** Sends a message and waits until the runner has the running turn. */
+async function runningTurn(user: ActiveUser, threadId: string) {
+  await user.client.req("POST", `/api/threads/${threadId}/messages`, {
+    turnId: crypto.randomUUID(),
+    text: "work",
+  });
+  await until(async () => {
+    const turn = (await turnsOf(user, threadId))[0] as
+      | (TurnView & { startedAt: string | null })
+      | undefined;
+    return turn?.status === "running" && turn.startedAt !== null;
+  });
 }
 
 describe("access", () => {
@@ -482,23 +597,14 @@ describe("delivery", () => {
   test("events during a running turn make one message after it ends", async () => {
     const { alice, shared, host } = await fixture({ autoComplete: false });
     await subscribe(alice, shared);
-    await alice.client.req("POST", `/api/threads/${shared}/messages`, {
-      turnId: crypto.randomUUID(),
-      text: "work",
-    });
-    // The runner has the turn: it can finish it.
-    await until(async () => {
-      const turn = (await turnsOf(alice, shared))[0] as
-        | (TurnView & { startedAt: string | null })
-        | undefined;
-      return turn?.status === "running" && turn.startedAt !== null;
-    });
+    await runningTurn(alice, shared);
     await record(event());
     await tick();
     h.advance(JOIN);
     await record(event());
     await tick();
-    h.advance(5 * 60 * SECOND);
+    // Just under the longest batch wait (#941).
+    h.advance(MAX_BATCH_WAIT_MS - JOIN - 1);
     await tick();
     expect(await githubTurns(alice, shared)).toEqual([]);
     for (const runner of host.runners.values()) runner.finishTurns();
@@ -507,6 +613,48 @@ describe("delivery", () => {
     const sent = await githubTurns(alice, shared);
     expect(sent).toHaveLength(1);
     expect(blocks((sent[0] as TurnView).text)).toHaveLength(2);
+  });
+
+  test("a batch goes as its own queued turn 5 min after its first event, also while a turn runs (#941)", async () => {
+    const { alice, shared, host } = await fixture({ autoComplete: false });
+    await subscribe(alice, shared);
+    await runningTurn(alice, shared);
+    const first = h.clock.t;
+    await record(event({ excerpt: "first" }));
+    await tick();
+    h.advance(2 * 60 * SECOND);
+    await record(event({ excerpt: "second" }));
+    await tick();
+    // The batch counts from its first event, not from the last one.
+    h.clock.t = first + MAX_BATCH_WAIT_MS - 1;
+    await tick();
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    h.clock.t = first + MAX_BATCH_WAIT_MS;
+    await tick();
+    const sent = await githubTurns(alice, shared);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.status).toBe("queued");
+    const parts = blocks((sent[0] as TurnView).text);
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toContain("\nfirst\n");
+    expect(parts[1]).toContain("\nsecond\n");
+    // The person's turn still runs: the batch waits after it.
+    const all = await turnsOf(alice, shared);
+    expect(all.map((t) => [t.source, t.status])).toEqual([
+      [{ kind: "person", via: "web" }, "running"],
+      ["github", "queued"],
+    ]);
+    // A new event during the turns starts a new batch with its own wait.
+    const third = h.clock.t;
+    await record(event({ excerpt: "third" }));
+    await tick();
+    h.clock.t = third + MAX_BATCH_WAIT_MS - 1;
+    await tick();
+    expect(await githubTurns(alice, shared)).toHaveLength(1);
+    h.clock.t = third + MAX_BATCH_WAIT_MS;
+    await tick();
+    expect(await githubTurns(alice, shared)).toHaveLength(2);
+    for (const runner of host.runners.values()) runner.finishTurns();
   });
 
   test("the 13th message in an hour waits, and no event is lost", async () => {
@@ -1094,6 +1242,97 @@ describe("message text", () => {
     expect(parts[1]).not.toContain(SAME_ACCOUNT_MARK);
     expect(parts[1]).not.toContain(OUTSIDE_MARK);
     expect(parts[1]).toContain("\nbot comment\n");
+  });
+
+  test("a comment that a turn of the thread posted with gh does not wake it; other comments do (#941)", async () => {
+    const { alice, projectId, shared } = await fixture({ events: ghCalls });
+    const other = await newThread(alice, projectId);
+    const turnStart = h.clock.t;
+    // The turn posts comment 41 and review comment 42, lists comment 43
+    // with a gh api read, prints the URL of comment 44 with a command that
+    // is not a write, and has the URLs of comment 47 and review comment 46
+    // in the results of writes.
+    await sendAndEnd(alice, shared, "post");
+    // Another thread of the same login posts comment 45.
+    await sendAndEnd(alice, other, "other");
+    await subscribe(alice, shared, {
+      kinds: ["issue.comment", "pr.review_comment"],
+    });
+    const own = {
+      actor: "alice-gh",
+      at: new Date(turnStart),
+    } satisfies Partial<GithubEvent>;
+    await record(
+      event({ ...own, key: "comment:41", excerpt: "own 41" }),
+      event({
+        ...own,
+        key: "review-comment:42",
+        kind: "pr.review_comment",
+        excerpt: "own 42",
+      }),
+      // A person or another thread with the thread's login.
+      event({ ...own, key: "comment:43", excerpt: "listed 43" }),
+      event({ ...own, key: "comment:44", excerpt: "printed 44" }),
+      event({ ...own, key: "comment:45", excerpt: "other thread 45" }),
+      // The URL of comment 41 starts with the URL of comment 4.
+      event({ ...own, key: "comment:4", excerpt: "short 4" }),
+      // Listed by a gh api graphql read, a GET with a field, and a read
+      // after a write in one command.
+      event({ ...own, key: "comment:48", excerpt: "graphql 48" }),
+      event({ ...own, key: "comment:49", excerpt: "get 49" }),
+      event({ ...own, key: "comment:51", excerpt: "compound 51" }),
+      // The URL is in the result of a write, but another person wrote it.
+      event({ key: "comment:47", at: new Date(turnStart), excerpt: "dana 47" }),
+      // GitHub's time is long after the turn.
+      event({
+        ...own,
+        key: "review-comment:46",
+        kind: "pr.review_comment",
+        at: new Date(turnStart + 10 * 60 * SECOND),
+        excerpt: "late 46",
+      }),
+    );
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const text = ((await githubTurns(alice, shared))[0] as TurnView).text;
+    expect(text).not.toContain("own 41");
+    expect(text).not.toContain("own 42");
+    for (const excerpt of [
+      "listed 43",
+      "printed 44",
+      "other thread 45",
+      "short 4",
+      "graphql 48",
+      "get 49",
+      "compound 51",
+      "dana 47",
+      "late 46",
+    ]) {
+      expect(text).toContain(`\n${excerpt}\n`);
+    }
+    expect(blocks(text)).toHaveLength(9);
+  });
+
+  test("only own comments: no message, and a later comment by a person still wakes the thread (#941)", async () => {
+    const { alice, shared } = await fixture({ events: ghCalls });
+    await subscribe(alice, shared);
+    await sendAndEnd(alice, shared, "post");
+    await record(event({ actor: "Alice-GH", key: "comment:41" }));
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    expect(await h.db.query("SELECT 1 FROM github_deliveries")).toEqual([]);
+    await record(event({ excerpt: "from dana" }));
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const sent = await githubTurns(alice, shared);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.text).toContain("\nfrom dana\n");
   });
 
   test("a project with the bot identity marks the bot's events", async () => {
@@ -1744,6 +1983,53 @@ describe("the ci mode and status.changed (#925)", () => {
       expect(part).toContain("kind: status.changed");
       expect(part).toContain("result: failure");
     }
+  });
+});
+
+describe("writesComment (#941)", () => {
+  test("a gh comment command or a gh api write is a write; a gh api read and other commands are not", () => {
+    for (const command of [
+      "gh issue comment 7 --body x",
+      "gh pr comment 7 -F body.md",
+      "cd /w && gh api repos/o/r/issues/7/comments -f body=x",
+      "gh api repos/o/r/pulls/7/comments -F line=3 --raw-field body=x",
+      "gh api --method POST repos/o/r/issues/7/comments --input c.json",
+      "gh api -X PATCH repos/o/r/issues/comments/9 --field body=y",
+      "gh api -XPOST repos/o/r/issues/7/comments",
+      "gh api graphql -f query='mutation { addComment(input: {}) { clientMutationId } }'",
+      "gh api repos/o/r/issues/7/comments --jq .id; gh api -f body=x repos/o/r/issues/7/comments",
+    ]) {
+      expect([command, writesComment(command)]).toEqual([command, true]);
+    }
+    for (const command of [
+      "gh api repos/o/r/issues/7/comments",
+      "gh api repos/o/r/issues/7/comments --jq '.[].html_url'",
+      "gh issue view 7 --comments",
+      "gh pr view 7 --json comments",
+      "echo gh issue",
+      "gh api repos/o/r/issues/7/comments | grep -F issuecomment",
+      "gh api repos/o/r/issues/7/comments; cut -f 1 x",
+      "gh api graphql -f query='{ viewer { login } }'",
+      "gh api --method GET repos/o/r/issues/7/comments -F per_page=100",
+      "gh api -X GET repos/o/r/issues/7/comments -f per_page=100",
+    ]) {
+      expect([command, writesComment(command)]).toEqual([command, false]);
+    }
+  });
+
+  test("onlyComment names the one comment of a result, and none for two (#963 review)", () => {
+    expect(onlyComment(`${REPO}/issues/7#issuecomment-41\n`)).toBe(
+      "issuecomment-41",
+    );
+    // The same comment two times, as in a review comment's JSON.
+    expect(
+      onlyComment(
+        '{"html_url":"x/pull/7#discussion_r42","_links":{"html":{"href":"x/pull/7#discussion_r42"}}}',
+      ),
+    ).toBe("discussion_r42");
+    expect(onlyComment("x#issuecomment-41 x#issuecomment-410")).toBeUndefined();
+    expect(onlyComment("x#issuecomment-41 x#discussion_r41")).toBeUndefined();
+    expect(onlyComment("no comment")).toBeUndefined();
   });
 });
 

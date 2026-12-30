@@ -11,6 +11,7 @@ import type { AuditLog } from "./audit.ts";
 import type { IntegrationsConfig } from "./config.ts";
 import { randomToken, type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
+import type { Discord } from "./discord.ts";
 import type { Logger } from "./log.ts";
 
 // The integration gateway (#495, #491 I1 A1). A husk calls an integration
@@ -104,7 +105,7 @@ export const MAX_UPSTREAM_BYTES = 1024 * 1024;
 const OAUTH_TIMEOUT_MS = 15_000;
 
 /** The limit of one request to an upstream MCP server. */
-const MCP_TIMEOUT_MS = 55_000;
+export const MCP_TIMEOUT_MS = 55_000;
 
 /** The `client_name` of the dynamic client registration. */
 export const CLIENT_NAME = "Holographic Donkey";
@@ -119,6 +120,13 @@ export interface IntegrationView {
   state: GrantState;
   connectedAt: string | null;
   lastUsedAt: string | null;
+}
+
+/** Discord in `GET /api/integrations` (#496): no state for each user. */
+export interface DiscordView {
+  name: "discord";
+  /** True if an admin set the bot token. */
+  available: boolean;
 }
 
 export interface ProjectIntegration {
@@ -243,7 +251,7 @@ function safeUrl(value: string): boolean {
 }
 
 /** The JSON-RPC error answer for a request, or the drop of a notification. */
-function rpcError(message: Message, code: number, text: string): Answer {
+export function rpcError(message: Message, code: number, text: string): Answer {
   if (!("id" in message)) return { ok: true, accepted: true };
   return {
     ok: true,
@@ -261,7 +269,7 @@ export function integrationNotAvailable(message: Message): Answer {
 }
 
 /** A tool error result, as MCP gives it: the call ran, and failed. */
-function toolRefused(message: Message, text: string): Answer {
+export function toolRefused(message: Message, text: string): Answer {
   if (!("id" in message)) return { ok: true, accepted: true };
   return {
     ok: true,
@@ -273,6 +281,10 @@ function toolRefused(message: Message, text: string): Answer {
   };
 }
 
+/** The tool error of a write tool in read-only mode (#491 I4). */
+export const readOnlyRefusal = (name: string) =>
+  `The project uses ${name} in read-only mode, and this tool is not on the read list. The project owner can turn on writes.`;
+
 /** The S256 PKCE challenge of a verifier. */
 async function challengeOf(verifier: string): Promise<string> {
   const digest = await crypto.subtle.digest(
@@ -283,7 +295,7 @@ async function challengeOf(verifier: string): Promise<string> {
 }
 
 /** Reads at most `limit` bytes of a body, or undefined if it is longer. */
-async function readLimited(
+export async function readLimited(
   response: Response,
   limit: number,
 ): Promise<string | undefined> {
@@ -340,6 +352,8 @@ export interface IntegrationsDeps {
   now: () => Date;
   /** Tests send the OAuth and MCP requests to a fake here. */
   fetch?: typeof fetch;
+  /** The Discord integration (#496): its own MCP server and bot. */
+  discord?: Discord;
 }
 
 export class Integrations {
@@ -373,7 +387,7 @@ export class Integrations {
   // --- Storage views ---
 
   /** The integrations of one user, with their states. Never a value. */
-  async list(userId: string): Promise<IntegrationView[]> {
+  async list(userId: string): Promise<(IntegrationView | DiscordView)[]> {
     const rows = await this.deps.db.query<{
       integration: string;
       state: "connected" | "needs-sign-in";
@@ -384,7 +398,11 @@ export class Integrations {
        FROM integration_grants WHERE user_id = $1`,
       [userId],
     );
-    return USER_INTEGRATIONS.map((name) => {
+    const discord: DiscordView = {
+      name: "discord",
+      available: (await this.deps.discord?.available()) === true,
+    };
+    const users = USER_INTEGRATIONS.map((name): IntegrationView => {
       const row = rows.find((r) => r.integration === name);
       return {
         name,
@@ -396,6 +414,7 @@ export class Integrations {
           : null,
       };
     });
+    return [...users, discord];
   }
 
   /** The integrations that the threads of a project can use. */
@@ -436,9 +455,19 @@ export class Integrations {
   /**
    * The integrations for the `turn.start` of a turn (#493): each one that
    * this server serves, that the thread's project turned on, and that the
-   * sender has a connected grant for.
+   * sender has a connected grant for. Discord (#496) needs no grant: the bot
+   * is set and the project's allowlist is not empty.
    */
   async forTurn(
+    threadId: string,
+    senderUserId: string,
+  ): Promise<IntegrationName[]> {
+    const discord = (await this.deps.discord?.forThread(threadId)) === true;
+    const names = await this.grantedForTurn(threadId, senderUserId);
+    return discord ? [...names, "discord"] : names;
+  }
+
+  private async grantedForTurn(
     threadId: string,
     senderUserId: string,
   ): Promise<IntegrationName[]> {
@@ -1112,6 +1141,11 @@ export class Integrations {
     name: IntegrationName,
     message: Message,
   ): Promise<Answer> {
+    if (name === "discord") {
+      return this.deps.discord
+        ? this.deps.discord.call(caller, message)
+        : integrationNotAvailable(message);
+    }
     try {
       return await this.run(caller, name, message);
     } catch (error) {
@@ -1177,10 +1211,7 @@ export class Integrations {
         !(tool !== undefined && NOTION_READ_TOOLS.includes(tool))
       ) {
         await audit("refused");
-        return toolRefused(
-          message,
-          `The project uses ${name} in read-only mode, and this tool is not on the read list. The project owner can turn on writes.`,
-        );
+        return toolRefused(message, readOnlyRefusal(name));
       }
     }
 

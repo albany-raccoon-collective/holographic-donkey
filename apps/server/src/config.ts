@@ -68,6 +68,11 @@ export interface IntegrationsConfig {
     /** The Notion MCP server: `NOTION_MCP_URL`, default `https://mcp.notion.com/mcp`. */
     mcpUrl: string;
   };
+  /**
+   * The Discord HTTP API (#496). Discord is on when an admin sets the bot
+   * token. Absent: `https://discord.com/api/v10`. Only tests set it.
+   */
+  discord?: { apiUrl: string };
 }
 
 /** The Notion MCP server of `NOTION_MCP_URL` when it is not set. */

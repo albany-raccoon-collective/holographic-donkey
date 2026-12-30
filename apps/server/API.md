@@ -641,6 +641,30 @@ The integration gateway (#495, #491 I1 A1). A user connects an integration one t
 - **Audit.** `integration.connected`, `integration.removed`, `integration.project-changed`, and one `integration.call` row for each `tools/call`, with the integration, the tool name, the thread, the turn, the husk, and the status. Never the arguments or the result.
 - **No grant value** goes to a husk, the host agent, a log, a turn event, an audit row, or an error text. An upstream answer that holds the grant's token is dropped.
 
+### Discord
+
+Discord (#496, #491 I2 A, I3 A) uses one bot for the server, which an admin sets. It needs no grant for each user and has no connect. Each project lists the Discord channels that its threads can use. The control plane runs HD's own small set of Discord tools on the gateway path above. It calls only the Discord HTTP API (`https://discord.com/api/v10`), never the gateway (websocket).
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/admin/integrations/discord` | | `{ configured, botUserId?, botName?, inviteUrl? }` | Admin only. Never the token. |
+| `PUT /api/admin/integrations/discord` | `{ botToken }` | as `GET` | **(reauth)** Admin only. The server checks the token one time with `GET /users/@me`. 400 `invalid-request` when Discord gives 401 or the user is not a bot. 409 `conflict` when Discord could not answer. The token is stored sealed, like the Anthropic credential. |
+| `DELETE /api/admin/integrations/discord` | | 204 | **(reauth)** Admin only. Removes the token. The allowlists stay. |
+| `GET /api/projects/:id/integrations/discord/channels` | | `{ channels: { id, name, guildId }[] }` | Owner only. |
+| `PUT /api/projects/:id/integrations/discord/channels` | `{ channelIds: string[] }` | as `GET` | **(reauth)** Owner only. Replaces the allowlist. Each ID is a Discord snowflake (17 to 20 digits), at most 50, each one time. The server reads each channel one time with `GET /channels/{id}`. 400 for an unknown channel, a channel that the bot cannot see, or a DM. 409 when no bot is set. |
+
+- `inviteUrl` is `https://discord.com/oauth2/authorize?client_id=<botUserId>&scope=bot&permissions=274877975552`: View Channel, Send Messages, Read Message History, and Send Messages in Threads.
+- `GET /api/integrations` has `{ name: "discord", available }` as its last entry. `available` is true only when the bot token is set.
+- A project uses Discord only when its integrations list has `discord` and its allowlist is not empty, and the bot token is set. Else a husk call gets "integration not available", and `turn.start` does not name `discord`. `write` in the integrations list is the read-only switch.
+- **Tools.** `discord_list_channels` (the allowlist), `discord_read_messages` `{ channelId, limit? (1 to 50, default 25), before? }`, `discord_read_thread` `{ threadId, limit? }`, `discord_send_message` `{ channelId, content }`, and `discord_reply` `{ channelId, messageId, content }`. The two send tools run only with `write: true`.
+- **Allowlist.** A channel or thread is allowed only if its ID is on the allowlist, or it is a thread whose `parent_id` (read from Discord) is on the allowlist. Else the tool call gets a tool error, and no message is read or sent.
+- **Read-only mode.** `tools/list` has no send tools, and `tools/call` of a send tool gets the same tool error as Notion's read-only mode.
+- **Sent text** has `allowed_mentions: { parse: [] }` (a reply also has `replied_user: false`), so a message pings no one.
+- **Message Content intent.** If Discord gives empty text for a message of another user with no attachment, embed, or sticker, the read result has one `note` that the bot has no Message Content intent.
+- **Rate limits.** On 429, the server waits `retry_after` and sends the request one time again, but only if the wait is at most 5 seconds. A second 429, or a longer wait, gives the JSON-RPC error `-32002`. Each request has the gateway's time limit and size limit.
+- **Audit.** `integration.discord-token-set`, `integration.discord-token-removed`, `integration.discord-channels-changed`, and one `integration.call` row for each `tools/call`, with the tool, the channel ID, the Discord thread ID, the thread, the turn, the husk, the sender, and the status. Never the message text.
+- **The bot token** never goes to a husk, the host agent, a log, a turn event, an audit row, an error text, or an API answer. A Discord answer that holds it is dropped.
+
 ## Projects
 
 A project belongs to the user who made it. Only the owner can see or change it.

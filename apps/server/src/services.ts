@@ -6,6 +6,7 @@ import type { Sessions } from "./auth/sessions.ts";
 import type { Config } from "./config.ts";
 import type { SecretBox } from "./crypto.ts";
 import type { Db } from "./db.ts";
+import type { Discord } from "./discord.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import type { GithubEventStore, GithubPoller } from "./github-events.ts";
@@ -59,5 +60,7 @@ export interface Services {
   store: ObjectStore;
   /** The integration gateway and its grants (#495). */
   integrations: Integrations;
+  /** The Discord bot and the channel allowlists (#496). */
+  discord: Discord;
   now: () => Date;
 }

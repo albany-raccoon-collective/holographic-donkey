@@ -11,7 +11,8 @@ import { TimestampSchema } from "./projects.ts";
 
 /**
  * The integrations that a user can connect, in the order of
- * `GET /api/integrations`. Discord is not one of them (#496).
+ * `GET /api/integrations`. Discord is not one of them: see
+ * `DiscordIntegrationViewSchema` (#496).
  */
 export const UserIntegrationNameSchema = z.enum(["notion", "amp"]);
 export type UserIntegrationName = z.infer<typeof UserIntegrationNameSchema>;
@@ -43,9 +44,24 @@ export const IntegrationViewSchema = z.strictObject({
 });
 export type IntegrationView = z.infer<typeof IntegrationViewSchema>;
 
+/**
+ * Discord in `GET /api/integrations` (#496). Discord uses one bot for the
+ * server, which an admin sets, so it has no state for each user and no
+ * connect. `available` is true only when the bot token is set.
+ */
+export const DiscordIntegrationViewSchema = z.strictObject({
+  name: z.literal("discord"),
+  available: z.boolean(),
+});
+export type DiscordIntegrationView = z.infer<
+  typeof DiscordIntegrationViewSchema
+>;
+
 /** The response of `GET /api/integrations`. */
 export const IntegrationListResponseSchema = z.strictObject({
-  integrations: z.array(IntegrationViewSchema),
+  integrations: z.array(
+    z.union([IntegrationViewSchema, DiscordIntegrationViewSchema]),
+  ),
 });
 export type IntegrationListResponse = z.infer<
   typeof IntegrationListResponseSchema
@@ -91,4 +107,69 @@ export const PutProjectIntegrationsSchema = z.strictObject({
 });
 export type PutProjectIntegrationsRequest = z.infer<
   typeof PutProjectIntegrationsSchema
+>;
+
+// --- Discord (#496) ---
+
+/** A Discord ID (a snowflake): 17 to 20 digits. */
+export const DiscordSnowflakeSchema = z.string().regex(/^[0-9]{17,20}$/, {
+  message: "A Discord ID has 17 to 20 digits.",
+});
+
+/**
+ * The body of `PUT /api/admin/integrations/discord`. The token is write
+ * only: no answer gives it back.
+ */
+export const PutDiscordBotSchema = z.strictObject({
+  botToken: z.string().min(1).max(200),
+});
+export type PutDiscordBotRequest = z.infer<typeof PutDiscordBotSchema>;
+
+/**
+ * The response of `GET` and `PUT /api/admin/integrations/discord`. It never
+ * holds the token. The other fields are there only when `configured` is true.
+ */
+export const DiscordBotResponseSchema = z.strictObject({
+  configured: z.boolean(),
+  botUserId: DiscordSnowflakeSchema.optional(),
+  botName: z.string().optional(),
+  /** The URL that adds the bot to a Discord server, with the smallest permissions. */
+  inviteUrl: z.url().optional(),
+});
+export type DiscordBotResponse = z.infer<typeof DiscordBotResponseSchema>;
+
+/** The largest Discord channel allowlist of one project. */
+export const MAX_DISCORD_CHANNELS = 50;
+
+/** One channel on a project's Discord allowlist. */
+export const DiscordChannelSchema = z.strictObject({
+  id: DiscordSnowflakeSchema,
+  name: z.string(),
+  guildId: DiscordSnowflakeSchema,
+});
+export type DiscordChannel = z.infer<typeof DiscordChannelSchema>;
+
+/** The response of `GET` and `PUT /api/projects/:id/integrations/discord/channels`. */
+export const DiscordChannelsResponseSchema = z.strictObject({
+  channels: z.array(DiscordChannelSchema),
+});
+export type DiscordChannelsResponse = z.infer<
+  typeof DiscordChannelsResponseSchema
+>;
+
+/**
+ * The body of `PUT /api/projects/:id/integrations/discord/channels`. It
+ * replaces the allowlist. Each ID may be in the list only one time.
+ */
+export const PutDiscordChannelsSchema = z.strictObject({
+  channelIds: z
+    .array(DiscordSnowflakeSchema)
+    .max(MAX_DISCORD_CHANNELS)
+    .refine(
+      (list) => new Set(list).size === list.length,
+      "Each channel may be in the list only one time.",
+    ),
+});
+export type PutDiscordChannelsRequest = z.infer<
+  typeof PutDiscordChannelsSchema
 >;

@@ -1,11 +1,16 @@
 import {
+  type DiscordBotResponse,
+  type DiscordChannelsResponse,
   type IntegrationConnectResponse,
   type IntegrationListResponse,
   type IntegrationName,
   type ProjectIntegrationsResponse,
+  PutDiscordBotSchema,
+  PutDiscordChannelsSchema,
   PutProjectIntegrationsSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
+import { DiscordRefusal } from "../discord.ts";
 import {
   type AuthedCtx,
   body,
@@ -22,6 +27,18 @@ import { ownedProject } from "./projects.ts";
 // answers hold states and names, never a grant value.
 
 const ConnectSchema = z.strictObject({});
+
+/** A Discord refusal as an HTTP error. Its text never holds a value. */
+async function discordAnswer<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof DiscordRefusal) {
+      throw new HttpError(error.code, error.message);
+    }
+    throw error;
+  }
+}
 
 export function integrationRoutes(s: Services): Route[] {
   const authed = (ctx: unknown) => (ctx as AuthedCtx).auth;
@@ -173,6 +190,75 @@ export function integrationRoutes(s: Services): Route[] {
         return json({
           integrations: await s.integrations.projectIntegrations(id),
         } satisfies ProjectIntegrationsResponse);
+      },
+    },
+
+    // --- Discord (#496) ---
+    {
+      method: "GET",
+      pattern: "/api/admin/integrations/discord",
+      access: ["active"],
+      admin: true,
+      handler: async () =>
+        json((await s.discord.bot()) satisfies DiscordBotResponse),
+    },
+    {
+      method: "PUT",
+      pattern: "/api/admin/integrations/discord",
+      access: ["active"],
+      admin: true,
+      reauth: true,
+      handler: async (ctx) => {
+        const input = await body(ctx, PutDiscordBotSchema);
+        return json(
+          (await discordAnswer(() =>
+            s.discord.setToken(
+              input.botToken,
+              authed(ctx).user.id,
+              (ctx as AuthedCtx).ip,
+            ),
+          )) satisfies DiscordBotResponse,
+        );
+      },
+    },
+    {
+      method: "DELETE",
+      pattern: "/api/admin/integrations/discord",
+      access: ["active"],
+      admin: true,
+      reauth: true,
+      handler: async (ctx) => {
+        await s.discord.removeToken(authed(ctx).user.id, (ctx as AuthedCtx).ip);
+        return noContent();
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/api/projects/:id/integrations/discord/channels",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({
+          channels: await s.discord.channels(await projectId(ctx)),
+        } satisfies DiscordChannelsResponse),
+    },
+    {
+      method: "PUT",
+      pattern: "/api/projects/:id/integrations/discord/channels",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        const id = await projectId(ctx);
+        const input = await body(ctx, PutDiscordChannelsSchema);
+        return json({
+          channels: await discordAnswer(() =>
+            s.discord.setChannels(
+              id,
+              input.channelIds,
+              authed(ctx).user.id,
+              (ctx as AuthedCtx).ip,
+            ),
+          ),
+        } satisfies DiscordChannelsResponse);
       },
     },
   ];

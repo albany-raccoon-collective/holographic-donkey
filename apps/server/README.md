@@ -348,6 +348,7 @@ The integration gateway (#495) is in `src/integrations.ts`, and its routes are i
 - Notion uses dynamic client registration with the redirect URI `<WEB_ORIGIN>/api/integrations/notion/callback`. The server keeps one client for each issuer and redirect URI in `integration_clients`, so it registers one time. A new `WEB_ORIGIN` gives a new client, and each user must connect again.
 - Grants are in `integration_grants`, sealed with the credential key and bound to the user and the integration. A refresh holds the row `FOR UPDATE`.
 - The tests use a fake Notion (`src/test/fake-notion.ts`), never the real one.
+- Discord (#496) is in `src/discord.ts`: the admin's bot token (sealed in `discord_bot`), the channel allowlist of each project (`project_discord_channels`), and HD's own Discord tools. `Integrations.call` gives each `discord` message to it. The tests use a fake Discord API (`src/test/fake-discord.ts`), never the real one.
 
 ## gh tokens for turns
 

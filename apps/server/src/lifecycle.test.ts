@@ -3502,6 +3502,71 @@ test("a turn on a husk that is still creating after a spawn timeout joins the sa
   expect(fake.resumed.at(-1)).toBe("session-abc");
 });
 
+test("a husk that reports running after the late spawn check saw it creating still gets the spawn steps before the turn starts (#1018)", async () => {
+  const { alice, newThread } = await setup(SHORT, { jobTimeoutMs: 1_000 });
+  let holdSpawn = false;
+  const fake = await host({
+    hold: (job) => holdSpawn && job.kind === "spawn",
+  });
+  const threadId = await newThread();
+  await pausedThread(alice, threadId, fake);
+  const { id: first } = await huskOf(threadId);
+  for (const ms of [2_500, 30_000, 60_000]) {
+    h.advance(ms);
+    await sweep();
+  }
+  holdSpawn = true;
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "failed",
+  );
+  const { id: late, state } = await huskOf(threadId);
+  expect(state).toBe("creating");
+  holdSpawn = false;
+
+  // The host reports the husk running right after the late spawn check of
+  // the next turn read it as creating, and before the job result comes.
+  const query = h.db.query;
+  let reported = false;
+  h.db.query = (async (text: string, params?: unknown[]) => {
+    const rows = await query(text, params);
+    if (
+      !reported &&
+      text.includes("spawn_timed_out_at IS NOT NULL") &&
+      rows[0]?.state === "creating"
+    ) {
+      reported = true;
+      await h.app.services.turns.huskState("host-1", {
+        type: "husk.state",
+        huskId: late,
+        state: "running",
+        at: h.app.services.now().toISOString(),
+      });
+    }
+    return rows;
+  }) as typeof query;
+  const starts = fake.resumed.length;
+  try {
+    await send(alice, threadId);
+    await until(async () => (await turnsOf(alice, threadId)).length === 3);
+    await until(() => reported);
+  } finally {
+    h.db.query = query;
+  }
+  // The turn waits for the spawn result, so it gets no turn.start yet.
+  await Bun.sleep(100);
+  expect(fake.resumed).toHaveLength(starts);
+  fake.agent.completeJobs();
+  await until(() => fake.resumed.length === starts + 1);
+  expect(await huskRow(late)).toMatchObject({
+    state: "running",
+    restored: true,
+    spawn_timed_out_at: null,
+  });
+  expect((await huskRow(first))?.backup_host_id).toBeNull();
+  expect(fake.resumed.at(-1)).toBe("session-abc");
+});
+
 test("a late spawn that failed with another error fails its husk, and the next turn spawns a new husk (#902)", async () => {
   const { alice, fake, threadId, first, late } = await lateSpawnThread({
     failSpawn: true,

@@ -583,7 +583,10 @@ describe("pages and the result cap", () => {
 
   test("list_threads pages with offset, each page under the cap", async () => {
     const { alice, newThread } = await fixture();
-    for (let i = 0; i < 70; i++) {
+    // 34 threads with a long title fill one page, so 37 threads (35 and the
+    // 2 of the fixture) give 2 pages. Each list_threads call makes the view
+    // of each thread (#973), so more threads only make the test slower.
+    for (let i = 0; i < 35; i++) {
       await newThread(`${i} ${"t".repeat(190)}`);
     }
     const value = await token(alice);

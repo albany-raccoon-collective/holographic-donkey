@@ -92,6 +92,19 @@ export class JobQueue {
     }
   }
 
+  /**
+   * Forgets the pending jobs of a forgotten host (#1006), so that a register
+   * of the host does not get them again. A caller that waits for one of
+   * them gets its timeout. The stored jobs stay until they expire.
+   */
+  async dropPending(hostId: string): Promise<void> {
+    for (const jobId of Object.keys(
+      await this.kv.hgetall(pendingKey(hostId)),
+    )) {
+      await this.kv.hdel(pendingKey(hostId), jobId);
+    }
+  }
+
   /** The host a pending or finished job belongs to. */
   async hostOf(jobId: string): Promise<string | undefined> {
     return (await this.read(jobId))?.hostId;

@@ -2,6 +2,8 @@ import {
   type AgentEvent,
   CancelWakeupToolInputSchema,
   DeleteHuskToolResultSchema,
+  ForgetHostToolInputSchema,
+  ForgetHostToolResultSchema,
   ListThreadsToolInputSchema,
   ListWakeupsToolInputSchema,
   MAX_PENDING_WAKEUPS,
@@ -45,6 +47,7 @@ import {
   SubmitReviewInputSchema,
   submitReview,
 } from "./reviews.ts";
+import { forgetHost } from "./routes/admin.ts";
 import { listProjects, updateProject } from "./routes/projects.ts";
 import {
   archiveThread,
@@ -872,6 +875,34 @@ export function mcpTools(s: Services): McpTool[] {
         await retryRestore(s, caller.userId, threadId);
         await audited(s, "mcp.restore-retried", caller, threadId);
         return { thread: await getThread(s, caller.userId, threadId) };
+      },
+    },
+    {
+      name: "forget_host",
+      description: `Forget a host that is gone for good (admin only), with the rules of POST /api/admin/hosts/:id/forget. hostId: the id of the host, as in the Admin hosts page. Each husk on the host that is not deleted becomes deleted, each queued or running turn of those husks fails, and each of their threads gets a notice. Work that was not pushed to GitHub is lost: the next message to such a thread starts a new husk on another host, with no restore. The host row and its token stay. A host that is connected now gets host-connected, and nothing changes. An unknown host gets not-found. A user who is not an admin gets forbidden. An agent in a husk cannot call this: use an MCP token. Returns the count of husks that became deleted and of turns that failed.`,
+      input: ForgetHostToolInputSchema,
+      scope: "send",
+      handler: async (caller, args) => {
+        // An agent in a husk reads text from repos and tools. A forget loses
+        // work, and only a person starts it (#1006, #761 Q2 A).
+        if (caller.husk) {
+          throw new HttpError(
+            "forbidden",
+            "An agent in a husk cannot forget a host. An admin does it in the web UI or with an MCP token.",
+          );
+        }
+        const user = await s.db.query<{ is_admin: boolean }>(
+          "SELECT is_admin FROM users WHERE id = $1",
+          [caller.userId],
+        );
+        if (user[0]?.is_admin !== true) {
+          throw new HttpError("forbidden", "Only an admin can forget a host.");
+        }
+        const { hostId } = args as { hostId: string };
+        const result = await forgetHost(s, caller.userId, hostId, {
+          details: { tokenId: caller.tokenId as string },
+        });
+        return ForgetHostToolResultSchema.parse(result);
       },
     },
   ];

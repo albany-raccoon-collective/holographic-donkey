@@ -41,6 +41,7 @@ Like the server, the fake trims the new title and refuses one that is empty or o
 The fake's one connected host, `chocolate`, has no free CPU, so that turn waits until someone cancels it.
 The Admin page lists it next to `vanilla`, a host that is not connected (#60).
 The Admin page also shows a failed auto-update (#67).
+Each host that is not connected has Forget host (#1006): the first forget of `strawberry` answers 2 husks and 1 turn, and the next one 0 and 0. The first forget of `vanilla` gets 409 `host-connected`, as if it connected meanwhile, and then `vanilla` is connected. The fake changes no thread.
 Set `AUTO_UPDATE=on` to see auto-update on with no failure, or `AUTO_UPDATE=unknown` for a server that cannot read the status.
 The hosts `strawberry` and `mint` are there only for the auto-update of each host (#703): `chocolate` has a new report, `vanilla` has none, `strawberry` has a report that is 2 hours old, and `mint` has a failure with HTML in its text, which shows as text.
 A failed restore blocks "Port the parser to Rust" (#132), so each new message fails at once.

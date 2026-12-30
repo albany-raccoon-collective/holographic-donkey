@@ -41,6 +41,12 @@ export const IntegrationViewSchema = z.strictObject({
   connectedAt: TimestampSchema.nullable(),
   /** Null until the first call with the grant. */
   lastUsedAt: TimestampSchema.nullable(),
+  /**
+   * Why the integration is off. Present only when `available` is false
+   * because of a bad server setting (#1024). The text names the setting. It
+   * never holds the value of the setting.
+   */
+  problem: z.string().min(1).optional(),
 });
 export type IntegrationView = z.infer<typeof IntegrationViewSchema>;
 
@@ -52,6 +58,12 @@ export type IntegrationView = z.infer<typeof IntegrationViewSchema>;
 export const DiscordIntegrationViewSchema = z.strictObject({
   name: z.literal("discord"),
   available: z.boolean(),
+  /**
+   * Why the integration is off. Present only when `available` is false
+   * because of a bad server setting (#1024). The text names the setting. It
+   * never holds the value of the setting.
+   */
+  problem: z.string().min(1).optional(),
 });
 export type DiscordIntegrationView = z.infer<
   typeof DiscordIntegrationViewSchema

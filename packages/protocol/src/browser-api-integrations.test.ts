@@ -62,6 +62,42 @@ describe("IntegrationListResponseSchema", () => {
     expect(UserIntegrationNameSchema.options).toEqual(["notion", "amp"]);
   });
 
+  test("parses an integration with and without a problem (#1024)", () => {
+    const notion = list.integrations[0];
+    if (!notion) throw new Error("no example");
+    const problem = "OAUTH_CLIENT_ID_URL is not set.";
+    const off = { ...notion, available: false, problem };
+    const withProblem = { integrations: [off] };
+    expect(IntegrationListResponseSchema.parse(withProblem)).toEqual(
+      withProblem as IntegrationListResponse,
+    );
+    const discord = { name: "discord", available: false, problem };
+    expect(
+      IntegrationListResponseSchema.parse({ integrations: [discord] }),
+    ).toEqual({ integrations: [discord] } as IntegrationListResponse);
+    expect(
+      IntegrationListResponseSchema.parse({
+        integrations: [{ name: "discord", available: false }],
+      }).integrations[0],
+    ).not.toHaveProperty("problem");
+    expect(IntegrationListResponseSchema.parse(list)).toEqual(list);
+  });
+
+  test("refuses an empty or non-string problem (#1024)", () => {
+    const notion = list.integrations[0];
+    if (!notion) throw new Error("no example");
+    for (const bad of [
+      { ...notion, problem: "" },
+      { ...notion, problem: 1 },
+      { name: "discord", available: false, problem: "" },
+    ]) {
+      expect(
+        IntegrationListResponseSchema.safeParse({ integrations: [bad] })
+          .success,
+      ).toBe(false);
+    }
+  });
+
   test("refuses an unknown name, state, or field, and a bad time", () => {
     const notion = list.integrations[0];
     if (!notion) throw new Error("no example");

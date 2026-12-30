@@ -329,7 +329,12 @@ test("a reconnect while the deadline fails the turns stops the fails", async () 
     changed?.(id);
     if (!registered) {
       registered = true;
+      // As if the host is connected again: only a connected host is back.
+      const hub = h.app.services.hub;
+      const isConnected = hub.isConnected;
+      hub.isConnected = () => true;
       void turns.hostRegistered("host-1");
+      hub.isConnected = isConnected;
     }
   };
   h.advance(HOST_AWAY_DEADLINE_MS);
@@ -379,4 +384,68 @@ test("a queued turn that starts while the deadline fails the turns is not failed
   expect((await turn(turnId))?.status).toBe("failed");
   expect((await turn(queued))?.status).toBe("running");
   expect((await endedEvents(queued)).length).toBe(0);
+});
+
+test("a host that drops while its register runs gets a new away time and its deadline (#984)", async () => {
+  const { alice, threadId } = await ownThread();
+  // The fake host drops its connection when it reports its capacity after
+  // `register.accepted`, while the server's `register` still runs.
+  let drop = false;
+  const host = await connectHost(h, "host-1", {
+    runner: { autoComplete: false },
+    host: {
+      capacity: () => {
+        if (drop) queueMicrotask(() => host.agent.disconnect());
+        return {
+          cpus: { total: 16, free: 16 },
+          memoryMiB: { total: 63488, free: 63488 },
+          diskGiB: { total: 50, free: 50 },
+          gpus: [],
+        };
+      },
+    },
+  });
+  const turnId = await send(alice, threadId);
+  await until(async () => (await turn(turnId))?.started_at != null);
+  await away(host);
+
+  // The host connects again and drops during its `register`. The server's
+  // `registered` handler waits until the hub has seen the drop.
+  h.advance(HOST_AWAY_DEADLINE_MS / 2);
+  const dropped = new Date(h.clock.t).toISOString();
+  const hub = h.app.services.hub;
+  const handlers = hub.handlers;
+  if (!handlers) throw new Error("no hub handlers");
+  const registered = handlers.registered;
+  let ran = false;
+  hub.handlers = {
+    ...handlers,
+    registered: async (hostId) => {
+      await until(() => !hub.isConnected(hostId));
+      await registered(hostId);
+      ran = true;
+    },
+  };
+  drop = true;
+  void host.connect();
+  await until(() => ran);
+  hub.handlers = handlers;
+  expect(hub.isConnected("host-1")).toBe(false);
+
+  // The view shows the time of the new drop, not null and not the first one.
+  const view = await alice.client.req("GET", `/api/threads/${threadId}`);
+  expect(view.body.thread.husk).toMatchObject({
+    hostOnline: false,
+    hostOfflineSince: dropped,
+  });
+  // The deadline counts from the new drop.
+  h.advance(HOST_AWAY_DEADLINE_MS - 1);
+  expect(await sweep()).toEqual([]);
+  expect((await turn(turnId))?.status).toBe("running");
+  h.advance(1);
+  expect(await sweep()).toEqual(["host-1"]);
+  expect(await turn(turnId)).toMatchObject({
+    status: "failed",
+    reason: HOST_AWAY_REASON,
+  });
 });

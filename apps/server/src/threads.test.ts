@@ -4090,12 +4090,14 @@ describe("turn start timeout", () => {
     // After the limit from the first send, before the limit from the resend.
     await Bun.sleep(firstSent + limit + 200 - Date.now());
     expect((await turns(alice, threadId))[0].status).toBe("running");
-    // The resend has the turn's model and the same gh token too.
+    // The resend has the turn's model too. Neither send has the turn's gh
+    // token (#1003), which stays in its row for the relay.
     const ghToken = h.github.scoped.find((s) => s.permission === "gh")?.token;
     expect(ghToken).toBeDefined();
+    expect(await turnGhToken(turnId)).toBe(ghToken as string);
     expect(starts).toEqual([
-      expect.objectContaining({ turnId, model: "sonnet", ghToken }),
-      expect.objectContaining({ turnId, model: "sonnet", ghToken }),
+      expect.objectContaining({ turnId, model: "sonnet", ghToken: null }),
+      expect.objectContaining({ turnId, model: "sonnet", ghToken: null }),
     ]);
     channels[1]?.write(
       encodeLine({

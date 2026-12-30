@@ -339,6 +339,13 @@ const gitContext = (huskId: string, permission: string) =>
  */
 export const GIT_TOKEN_REFRESH_MS = 5 * 60 * 1000;
 
+/** A GitHub token that the server made, with its expiry and identity. */
+type MintedToken = {
+  token: string;
+  expiresAt: Date;
+  identity: { kind: GithubIdentityKind; login: string };
+};
+
 /** How long a write grant stays after its token expires (#776). */
 export const WRITE_GRANT_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -2252,14 +2259,7 @@ export class Turns {
     project: Row,
     access: RepoAccess,
     user: string,
-  ): Promise<
-    | {
-        token: string;
-        expiresAt: Date;
-        identity: { kind: GithubIdentityKind; login: string };
-      }
-    | { refused: string; noConnection?: true }
-  > {
+  ): Promise<MintedToken | { refused: string; noConnection?: true }> {
     const github = this.deps.github;
     if (!github) return { refused: "No GitHub App is configured." };
     if (project.github_identity === "bot") {
@@ -2334,6 +2334,8 @@ export class Turns {
    * expires within GIT_TOKEN_REFRESH_MS, or is for another repo or
    * identity, a new one replaces it in the turn's row and the old one is
    * revoked. The turn's end revokes the one in the row, as before.
+   * The turn-start mint saves under the same lock, and only into an empty
+   * row (#1002).
    */
   private async ghRelayToken(
     huskId: string,
@@ -2405,21 +2407,14 @@ export class Turns {
         turn.github_user as string,
       );
       if ("refused" in minted) return { refused: minted.refused };
-      const saved = await this.deps.db.query(
-        `UPDATE turn_tokens SET gh_token_sealed = $2, gh_identity = $3,
-           gh_expires_at = $4, gh_repo = $5, gh_login = $6
-         WHERE turn_id = $1 AND revoked_at IS NULL RETURNING turn_id`,
-        [
-          turnId,
-          await this.deps.box.seal(minted.token, ghContext(turnId)),
-          minted.identity.kind,
-          minted.expiresAt,
-          husk.repo,
-          minted.identity.login,
-        ],
+      const saved = await this.saveGhToken(
+        turnId,
+        minted,
+        husk.repo as string,
+        false,
       );
       // The turn ended while GitHub answered.
-      if (saved.length === 0) {
+      if (!saved) {
         this.revokeToken(minted.token, minted.identity.kind, "gh", { turnId });
         return { gone: true as const };
       }
@@ -2660,25 +2655,50 @@ export class Turns {
       }
       return;
     }
+    const ghToken = minted;
+    // The same lock as ghRelayToken (#1002). The turn is running while
+    // GitHub answers, so a relay request can save a gh token first. Then
+    // that token stays, because the husk can use it already, and this one
+    // is revoked. Without the lock, the relay could read an empty row,
+    // and then write over this token after this save.
+    const saved = await withKeyLock(this.ghLocks, turnId, () =>
+      this.saveGhToken(turnId, ghToken, thread.repo as string, true),
+    );
+    // The turn ended while GitHub answered, or the relay saved a token.
+    if (!saved) {
+      this.revokeToken(ghToken.token, ghToken.identity.kind, "gh", { turnId });
+      return;
+    }
+    await this.recordGithubLogin([thread.id as string], ghToken.identity);
+  }
+
+  /**
+   * Seals `token` in the `gh` columns of the turn's `turn_tokens` row, if
+   * the turn did not end. With `onlyIfEmpty`, only if the row has no `gh`
+   * token. Gives false if it saved nothing. Call it under `ghLocks`.
+   */
+  private async saveGhToken(
+    turnId: string,
+    token: MintedToken,
+    repo: string,
+    onlyIfEmpty: boolean,
+  ): Promise<boolean> {
     const saved = await this.deps.db.query(
       `UPDATE turn_tokens SET gh_token_sealed = $2, gh_identity = $3,
          gh_expires_at = $4, gh_repo = $5, gh_login = $6
-       WHERE turn_id = $1 AND revoked_at IS NULL RETURNING turn_id`,
+       WHERE turn_id = $1 AND revoked_at IS NULL${
+         onlyIfEmpty ? " AND gh_token_sealed IS NULL" : ""
+       } RETURNING turn_id`,
       [
         turnId,
-        await this.deps.box.seal(minted.token, ghContext(turnId)),
-        minted.identity.kind,
-        minted.expiresAt,
-        thread.repo,
-        minted.identity.login,
+        await this.deps.box.seal(token.token, ghContext(turnId)),
+        token.identity.kind,
+        token.expiresAt,
+        repo,
+        token.identity.login,
       ],
     );
-    // The turn ended while GitHub answered.
-    if (saved.length === 0) {
-      this.revokeToken(minted.token, minted.identity.kind, "gh", { turnId });
-      return;
-    }
-    await this.recordGithubLogin([thread.id as string], minted.identity);
+    return saved.length > 0;
   }
 
   /**

@@ -1,0 +1,13 @@
+{
+  "client_id": "https://albany-raccoon-collective.github.io/holographic-donkey/oauth/hd-oauth-client.json",
+  "client_name": "Holographic Donkey (chocolate)",
+  "client_uri": "https://github.com/albany-raccoon-collective/holographic-donkey",
+  "redirect_uris": [
+    "https://hd-chocolate.local/api/integrations/amp/callback",
+    "https://hd-chocolate.local/api/integrations/notion/callback"
+  ],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "application_type": "web"
+}

@@ -36,6 +36,9 @@ Keep the rules of "Subthreads in a husk" in `.agents/skills/implementing-issues/
 - Read the issue with `gh issue view <n> --comments`. Read the code, the plan doc, and the earlier issues and pull requests that the issue names.
 - Write the question in one sentence. Write what an answer must contain to be complete, such as a cause, a choice, or a number. Take this from the issue's Goal and Acceptance criteria.
 - If the question is not clear, or a person must decide what "complete" means, ask on the issue, send the question to the orchestrator thread with `send_thread_message`, and stop until an answer comes. If no tool reaches the orchestrator, give the question in your final answer instead.
+- **Who decided.** Write "<decider> decided" or "approved by <decider>" (`decider.name` in `.agents/factory.json`) only for text that came via the web UI (turn `source.via: "web"`, header line `via the web UI`), or that the decider wrote on GitHub (author `decider.github`, not an account in `decider.bots`).
+  Text via an MCP token (`source.via: "mcp"`, header line `via MCP token "<name>"`) is the text of an agent, also when it relays the decider. Credit it to the token name, such as "hd-orch decided".
+  A turn with no `via`, such as an old row, comes from an unknown path. Do not credit it to the decider.
 
 ## 2. Separate observations from guesses
 

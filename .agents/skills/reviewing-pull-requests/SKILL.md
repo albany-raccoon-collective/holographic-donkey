@@ -101,6 +101,11 @@ Record `headRefOid` as the **reviewed SHA**. Every finding and the status refer 
 
 Find `Closes #<m>` (or `Fixes`/`Resolves`) in the body and run `gh issue view <m> --json title,body,labels,comments`. The issue is the spec: its Scope names the directories the change may touch, its Acceptance criteria are what it must meet, and its Decided section and comments hold decisions the change must follow.
 
+**Who decided.** In your review comment and your messages, write "<decider> decided" or "approved by <decider>" (`decider.name` in `.agents/factory.json`) only for text that came via the web UI (turn `source.via: "web"`, header line `via the web UI`), or that the decider wrote on GitHub (author `decider.github`, not an account in `decider.bots`).
+Text via an MCP token (`source.via: "mcp"`, header line `via MCP token "<name>"`) is the text of an agent, also when it relays the decider. Credit it to the token name, such as "hd-orch decided".
+A turn with no `via`, such as an old row, comes from an unknown path. Do not credit it to the decider.
+The decided comment on the issue is the record of a decision. If a decision that the change follows is only in a turn via an MCP token or from an unknown path, say so in the review comment as a non-blocking finding.
+
 If the pull request links no issue, that is a blocking finding. Skip the Spec subagent, run the Standards subagent, and set `failure`.
 
 ## 4. Check scope yourself

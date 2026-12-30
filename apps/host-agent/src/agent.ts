@@ -74,6 +74,7 @@ import {
   DEFAULT_STATE_DIR,
   removeBackup,
   restoreBackup,
+  restoreLogReason,
   runResume,
   stateBackupDir,
   writeBackup,
@@ -892,6 +893,9 @@ export class HostAgent {
       if (job.restoreFrom) {
         // Only this step fails with restore-failed, so the control plane
         // can retry the restore (#132). The backup file stays.
+        // Each restore logs one line, so a host's log can count them (#1008).
+        const started = Date.now();
+        const what = `restore of husk ${huskId} from husk ${job.restoreFrom}`;
         try {
           restored = await restoreBackup(
             this.driver,
@@ -901,7 +905,13 @@ export class HostAgent {
             // the clone's token.
             answer.token,
           );
+          this.log(
+            `${what}: ok in ${Date.now() - started} ms${restored ? "" : " (no backup)"}`,
+          );
         } catch (error) {
+          this.log(
+            `${what}: failed in ${Date.now() - started} ms: ${restoreLogReason(errorMessage(error), answer.token)}`,
+          );
           throw new JobFailure("restore-failed", errorMessage(error));
         }
       }

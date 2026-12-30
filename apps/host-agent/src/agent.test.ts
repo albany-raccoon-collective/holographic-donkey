@@ -88,7 +88,13 @@ import {
 } from "./husk-files.ts";
 import { backupLimitBytes } from "./index.ts";
 import { JobStore } from "./job-store.ts";
-import { backupFile, RESUME_LOG, RESUME_WAIT_SECONDS } from "./lifecycle.ts";
+import {
+  backupFile,
+  RESTORE_REASON_MAX,
+  RESUME_LOG,
+  RESUME_WAIT_SECONDS,
+  restoreLogReason,
+} from "./lifecycle.ts";
 import {
   AGENT_PATH_TIMEOUT_MS,
   CHECKED_FILES,
@@ -496,13 +502,14 @@ async function stopAndKeepBackup(
 
 async function setupLocal(options: { backupLimitBytes?: number } = {}) {
   const host = localHusks();
+  const logs: string[] = [];
   const agent = new HostAgent({
     hostId: "chocolate",
     hostAgentVersion: "test",
     driver: host.driver,
     backupDir: host.backupDir,
     backupLimitBytes: options.backupLimitBytes,
-    log: () => {},
+    log: (message) => logs.push(message),
   });
   agents.push(agent);
   await agent.init();
@@ -510,7 +517,7 @@ async function setupLocal(options: { backupLimitBytes?: number } = {}) {
   const wire = link(cp);
   expect((await agent.connect(wire.hostEnd)).type).toBe("register.accepted");
   await settle();
-  return { ...host, agent, cp, wire };
+  return { ...host, agent, cp, wire, logs };
 }
 
 /** Leaves the five kinds of work that a backup keeps in husk-1. */
@@ -878,6 +885,140 @@ test("a restore whose pushed head is no longer on origin gives restore-failed an
   expect(readFileSync(file)).toEqual(backup);
   expect(readFileSync(host.fetches, "utf8")).toContain(
     `|fetch --quiet origin ${head}\n`,
+  );
+  // The log line gives the reason (#1008).
+  expect(host.logs.filter((l) => l.startsWith("restore of "))).toEqual([
+    expect.stringMatching(
+      new RegExp(
+        `^restore of husk husk-2 from husk husk-1: failed in \\d+ ms: the restore failed in the husk: commit ${head} is not in the repo$`,
+      ),
+    ),
+  ]);
+});
+
+/** The log lines of restores. */
+const restoreLines = (logs: string[]) =>
+  logs.filter((line) => line.startsWith("restore of "));
+
+test("each restore logs one line with ok and its duration, and no token or file content (#1008)", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  expect(restoreLines(host.logs)).toEqual([]);
+
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  // husk-1 has no backup now, so this restore has nothing to restore.
+  expect(
+    await cp.sendJob("chocolate", {
+      ...spawn,
+      huskId: "husk-3",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-3", restored: false },
+  });
+  // A spawn with no restoreFrom logs no restore line.
+  expect(
+    (await cp.sendJob("chocolate", { ...spawn, huskId: "husk-4" })).ok,
+  ).toBe(true);
+  expect(restoreLines(host.logs)).toEqual([
+    expect.stringMatching(
+      /^restore of husk husk-2 from husk husk-1: ok in \d+ ms$/,
+    ),
+    expect.stringMatching(
+      /^restore of husk husk-3 from husk husk-1: ok in \d+ ms \(no backup\)$/,
+    ),
+  ]);
+  const all = host.logs.join("\n");
+  for (const secret of [
+    "ghs_for_",
+    btoa("x-access-token:ghs_for_husk-2"),
+    "unpushed",
+    "untracked",
+    '{"turn":1}',
+  ]) {
+    expect(all).not.toContain(secret);
+  }
+});
+
+test("a failed restore logs one line with its reason, with no token, URL credentials, or file content (#1008)", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  await stopAndKeepBackup(cp, "husk-1");
+  const basic = btoa("x-access-token:ghs_for_husk-2");
+  // A husk is untrusted, so its error can hold anything. Dummy values only.
+  const error =
+    "git fetch failed: fatal: unable to access " +
+    "'https://x-access-token:ghs_for_husk-2@github.com/o/r/': " +
+    `Authorization: Basic ${basic} auth=${basic} ghp_${"x".repeat(36)} ` +
+    "https://user:pass-not-real@example.com/x\n" +
+    "file content line 1\nfile content line 2";
+  const exec = driver.exec.bind(driver);
+  driver.exec = (huskId, command, options) =>
+    command.includes("restore")
+      ? Promise.resolve({
+          exitCode: 1,
+          stdout: `${JSON.stringify({ error })}\n`,
+          stderr: "",
+        })
+      : exec(huskId, command, options);
+
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  const lines = restoreLines(host.logs);
+  expect(lines).toEqual([
+    expect.stringMatching(
+      /^restore of husk husk-2 from husk husk-1: failed in \d+ ms: the restore failed in the husk: git fetch failed: fatal: unable to access 'https:\/\/\[redacted\]@github\.com\/o\/r\/': /,
+    ),
+  ]);
+  for (const secret of [
+    "ghs_for_",
+    basic,
+    "ghp_",
+    "pass-not-real",
+    "file content",
+  ]) {
+    expect(lines[0]).not.toContain(secret);
+  }
+});
+
+test("restoreLogReason keeps one line of at most RESTORE_REASON_MAX characters, and removes tokens", () => {
+  expect(restoreLogReason("a\nb")).toBe("a");
+  const long = restoreLogReason("x".repeat(RESTORE_REASON_MAX + 50));
+  expect(long).toBe(`${"x".repeat(RESTORE_REASON_MAX)}...`);
+  expect(
+    restoreLogReason(
+      `t=plain-token-not-real b=${btoa("x-access-token:plain-token-not-real")}`,
+      "plain-token-not-real",
+    ),
+  ).toBe("t=[redacted] b=[redacted]");
+  expect(
+    restoreLogReason(
+      `hdt_${"a".repeat(43)} hdh_${"b".repeat(43)} hd_mcp_${"c".repeat(30)} ghs_${"d".repeat(36)} github_pat_${"e".repeat(40)} sk-ant-${"f".repeat(20)} Bearer abc.def token xyz`,
+    ),
+  ).toBe(
+    "[redacted] [redacted] [redacted] [redacted] [redacted] [redacted] Bearer [redacted] token [redacted]",
+  );
+  expect(restoreLogReason("see https://a:b@host/x and ssh://git@host/y")).toBe(
+    "see https://[redacted]@host/x and ssh://[redacted]@host/y",
   );
 });
 

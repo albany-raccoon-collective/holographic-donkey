@@ -86,6 +86,10 @@ const huskId = `incus-test-${Date.now()}`;
 // The stop, backup, and restore test spawns two husks of one thread.
 const stopId = `${huskId}-stop`;
 const restoreId = `${huskId}-restore`;
+// The test of a pushed head whose branch is gone (#716, #1008) spawns two
+// husks of one thread.
+const shaStopId = `${huskId}-sha-stop`;
+const shaRestoreId = `${huskId}-sha-restore`;
 // The memory test (#156) spawns its own 4 GiB husk.
 const memoryId = `${huskId}-memory`;
 const terminalId = `${huskId}-term`;
@@ -105,6 +109,8 @@ const testHusks = new Set([
   huskId,
   stopId,
   restoreId,
+  shaStopId,
+  shaRestoreId,
   memoryId,
   terminalId,
   restartId,
@@ -1345,6 +1351,148 @@ stat -c '%U:%G %a' /workspace`,
   },
   600_000,
 );
+
+// Two commits of REPO that only a pull request ref has: the heads of the
+// squash-merged pull requests #700 and #722, whose branches GitHub deleted.
+// #716 failed on the head of #700. The test token can only read, so the
+// test cannot push a branch and delete it; these commits are in the same
+// state as a pushed head after a squash merge.
+const SHA_ONLY_HEAD = "02ec6da9de163fecca47c7480b8095b420a9caf7";
+const SHA_ONLY_WORKTREE_HEAD = "4fd82882ddb67f3df172e85e9faa1ddb2f6ec0e1";
+
+test.if(inGroup("a"))(
+  "a restore in a real husk fetches by its SHA a pushed head and a pushed worktree head whose branches are gone, and logs one line (#716, #1008)",
+  async () => {
+    if (!githubToken) throw new Error("set HD_TEST_GITHUB_TOKEN");
+    const log: string[] = [];
+    const agent = new HostAgent({
+      hostId: "incus-test",
+      hostAgentVersion: "test",
+      driver,
+      backupDir,
+      log: (message) => log.push(message),
+    });
+    await agent.init();
+    const cp = new FakeControlPlane({ tokens, heartbeatIntervalMs: 60_000 });
+    const [hostEnd, cpEnd] = createTransportPair();
+    cp.accept(cpEnd);
+    expect((await agent.connect(hostEnd)).type).toBe("register.accepted");
+    const size = { cpus: 1, memoryMiB: 1024, diskGiB: 10 };
+    const spawnJob = (id: string, restoreFrom?: string): Job => ({
+      kind: "spawn",
+      huskId: id,
+      project: {
+        id: "project-1",
+        repo: REPO,
+        baseBranch: "main",
+        huskSize: size,
+        githubIdentity: "creator",
+        nestedIncus: false,
+      },
+      template,
+      size,
+      gpus: 0,
+      ...(restoreFrom ? { restoreFrom } : {}),
+    });
+    const sh = async (id: string, script: string) => {
+      const out = await driver.exec(id, ["bash", "-c", script], {
+        user: "husk",
+        cwd: "/workspace/repo",
+      });
+      if (out.exitCode !== 0) throw new Error(`${script}: ${out.stderr}`);
+      return out.stdout;
+    };
+    const head = SHA_ONLY_HEAD;
+    const worktreeHead = SHA_ONLY_WORKTREE_HEAD;
+    // The commit, its subject, and the status of the tree, of the repo and
+    // of the worktree.
+    const stateScript = `set -e
+git log -1 --format='%H %s'
+git branch --show-current
+git status --porcelain
+cd /workspace/worktrees/wt716
+git log -1 --format='%H %s'
+git branch --show-current
+git status --porcelain`;
+    try {
+      output(await cp.sendJob("incus-test", spawnJob(shaStopId)));
+      // As a thread does: it fetches and checks out the commits, and has
+      // pushed them, so its clone has a remote-tracking branch for each.
+      // First, no branch of origin has them, so only a fetch by the SHA can
+      // get them in the next husk.
+      await sh(
+        shaStopId,
+        `set -e
+git fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*'
+git fetch --quiet origin ${head} ${worktreeHead}
+test -z "$(git branch -r --contains ${head})"
+test -z "$(git branch -r --contains ${worktreeHead})"
+git checkout -qB hd-716-test ${head}
+git update-ref refs/remotes/origin/hd-716-test ${head}
+git worktree add -qB hd-716-sub /workspace/worktrees/wt716 ${worktreeHead}
+git update-ref refs/remotes/origin/hd-716-sub ${worktreeHead}`,
+      );
+      const before = await sh(shaStopId, stateScript);
+      expect(before.split("\n")).toEqual([
+        expect.stringMatching(new RegExp(`^${head} `)),
+        "hd-716-test",
+        expect.stringMatching(new RegExp(`^${worktreeHead} `)),
+        "hd-716-sub",
+        "",
+      ]);
+
+      output(
+        await cp.sendJob("incus-test", { kind: "stop", huskId: shaStopId }),
+      );
+      // The backup has no bundle: the commits were pushed.
+      const file = readFileSync(backupFile(backupDir, shaStopId));
+      const header = JSON.parse(file.subarray(0, file.indexOf(10)).toString());
+      const parts = header.parts.map((part: { name: string }) => part.name);
+      expect(parts).toContain("worktrees");
+      expect(parts).not.toContain("git");
+      output(
+        await cp.sendJob("incus-test", {
+          kind: "delete",
+          huskId: shaStopId,
+          keepBackup: true,
+        }),
+      );
+      expect(restoreLines(log)).toEqual([]);
+
+      expect(
+        output(
+          await cp.sendJob("incus-test", spawnJob(shaRestoreId, shaStopId)),
+        ),
+      ).toEqual({ kind: "spawn", huskId: shaRestoreId, restored: true });
+      // The same commits and branches, and a clean tree.
+      expect(await sh(shaRestoreId, stateScript)).toBe(before);
+      expect(restoreLines(log)).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `^restore of husk ${shaRestoreId} from husk ${shaStopId}: ok in \\d+ ms$`,
+          ),
+        ),
+      ]);
+      expect(log.join("\n").includes(githubToken)).toBe(false);
+
+      output(
+        await cp.sendJob("incus-test", {
+          kind: "delete",
+          huskId: shaRestoreId,
+        }),
+      );
+    } finally {
+      agent.stop();
+      if (log.length > 0) console.error(log.join("\n"));
+    }
+  },
+  600_000,
+);
+
+/** The host agent's log lines of restores (#1008). */
+function restoreLines(log: string[]): string[] {
+  return log.filter((line) => line.startsWith("restore of "));
+}
 
 test.if(inGroup("b"))(
   "a build gives .agents/setup the project's secrets, never in incus arguments, and the template has no env file",

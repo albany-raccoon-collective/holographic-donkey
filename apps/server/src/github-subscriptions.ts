@@ -788,8 +788,8 @@ export class GithubSubscriptions {
           ) as GithubEventKind[];
           const filtered = await this.filterMatches(tx, sub, event);
           if (!filtered) continue;
-          // A ci.completed subscription also gets status.changed for one
-          // protocol version (#925).
+          // Only the kinds in `kinds`: the #925 alias, where ci.completed
+          // also got status.changed, ended with protocol version 21 (#993).
           const wanted =
             githubSubscriptionGetsKind(kinds, event.kind) &&
             (sub.include_outside ||

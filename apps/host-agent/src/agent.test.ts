@@ -4761,6 +4761,78 @@ test("the git credential helper gets a read token for the project's repo and is 
   expect(wire.invalid).toEqual([]);
 });
 
+test("the gh wrapper asks the relay for the turn's gh token, and runs gh with it (#269)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-gh-"));
+  tempDirs.push(dir);
+  const socket = join(dir, "relay.sock");
+  const driver = new FakeDriver({
+    open: (huskId, command) =>
+      command.includes(HUSK_FILES.relayBridge)
+        ? spawnProcess(["node", join(HUSK_DIR, "relay-bridge.mjs"), socket])
+        : new FakeProcess(huskId, command),
+  });
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  await setup({ driver, cp });
+  await cp.sendJob("chocolate", spawn);
+  await relaySocket(socket);
+  // A clone with the project's origin, and a gh that prints whether it got
+  // the relay's token (it never prints the token).
+  const repoDir = join(dir, "repo");
+  Bun.spawnSync(["git", "init", "-q", repoDir]);
+  Bun.spawnSync([
+    "git",
+    "-C",
+    repoDir,
+    "remote",
+    "add",
+    "origin",
+    `https://github.com/${project.repo}.git`,
+  ]);
+  const fakeGh = join(dir, "gh");
+  writeFileSync(
+    fakeGh,
+    '#!/bin/sh\n[ "$GH_TOKEN" = ghs_for_husk-1 ] && echo relay || echo other\n',
+  );
+  chmodSync(fakeGh, 0o755);
+  const child = Bun.spawn(["node", join(HUSK_DIR, "gh.mjs"), "pr", "list"], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...withoutTurnId(process.env),
+      HD_RELAY_SOCKET: socket,
+      HD_GH_PATH: fakeGh,
+      HD_GH_REPO_DIR: repoDir,
+      HD_TURN_ID: "turn-7",
+      GH_TOKEN: "test-token-not-real",
+    },
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ stdout, stderr, code }).toEqual({
+    stdout: "relay\n",
+    stderr: "",
+    code: 0,
+  });
+  expect(asked.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    request: {
+      kind: "github",
+      repo: project.repo,
+      permission: "gh",
+      turnId: "turn-7",
+    },
+  });
+});
+
 test("POST /token sends the turn of the x-hd-turn-id header in token.request, the git helper sends HD_TURN_ID, and two headers or a bad value get 400 and reach nothing (#618)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "relay-turn-"));
   tempDirs.push(dir);
@@ -6489,6 +6561,24 @@ test("a POST /wake waits for a reconnect and goes again with its first wakeId; a
   expect((await agent.connect(last.hostEnd)).type).toBe("register.accepted");
   await settle();
   expect(cp.wakeRequests.map((w) => w.text)).toEqual(["done", "done"]);
+});
+
+test("installHuskFiles installs the gh wrapper in /opt, and /usr/local/bin/gh runs it with node (#269)", async () => {
+  const driver = new FakeDriver();
+  await installHuskFiles(driver, "husk-1");
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[4] === path);
+  const script = installed(HUSK_FILES.gh);
+  expect(script?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "gh.mjs")).text(),
+  );
+  expect(script?.command.at(-1)).toBe("644");
+  const wrapper = installed(HUSK_FILES.ghCommand);
+  expect(HUSK_FILES.ghCommand).toBe("/usr/local/bin/gh");
+  expect(wrapper?.options.stdin).toBe(
+    `#!/bin/sh\nexec node ${HUSK_FILES.gh} "$@"\n`,
+  );
+  expect(wrapper?.command.at(-1)).toBe("755");
 });
 
 test("installHuskFiles installs hd-wake in /opt, and /usr/local/bin/hd-wake runs it with node", async () => {

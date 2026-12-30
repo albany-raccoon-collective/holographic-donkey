@@ -9,6 +9,7 @@ import {
 } from "@holographic-donkey/protocol";
 import ampShim from "../../../husk/amp.mjs" with { type: "text" };
 import connectScript from "../../../husk/connect.mjs" with { type: "text" };
+import ghWrapperScript from "../../../husk/gh.mjs" with { type: "text" };
 import gitCredentialHelper from "../../../husk/git-credential-holographic-donkey.mjs" with {
   type: "text",
 };
@@ -55,6 +56,13 @@ export const HUSK_FILES = {
    * the relay's `POST /wake`. Any process can run it, also after its turn.
    */
   hdWakeCommand: HD_WAKE_PATH,
+  gh: `${HUSK_FILES_DIR}/gh.mjs`,
+  /**
+   * The `gh` wrapper (#269): gets the turn's GitHub token from the relay for
+   * each command, and runs the real `/usr/bin/gh` with it. It is earlier in
+   * PATH than `/usr/bin`.
+   */
+  ghCommand: "/usr/local/bin/gh",
   /**
    * Claude Code's managed policy CLAUDE.md on Linux. Claude Code loads it in
    * every session before the user and project files, and
@@ -83,6 +91,10 @@ const HD_WAKE_WRAPPER = `#!/bin/sh
 exec node ${HUSK_FILES.hdWake} "$@"
 `;
 
+const GH_WRAPPER = `#!/bin/sh
+exec node ${HUSK_FILES.gh} "$@"
+`;
+
 /** Every file installHuskFiles writes, with its text and mode. All are root's. */
 const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.relayBridge, relayBridge, "755"],
@@ -96,6 +108,8 @@ const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.hdMcpCommand, HD_MCP_WRAPPER, "755"],
   [HUSK_FILES.hdWake, hdWakeScript, "644"],
   [HUSK_FILES.hdWakeCommand, HD_WAKE_WRAPPER, "755"],
+  [HUSK_FILES.gh, ghWrapperScript, "644"],
+  [HUSK_FILES.ghCommand, GH_WRAPPER, "755"],
   [HUSK_FILES.managedClaudeMd, managedClaudeMd, "644"],
 ];
 

@@ -817,6 +817,8 @@ export class Turns {
   private readonly eventLocks = new Map<string, Promise<void>>();
   /** Git token reads, mints, and revokes of each husk run one at a time. */
   private readonly gitLocks = new Map<string, Promise<void>>();
+  /** The relay's `gh` token reads and mints of each turn run one at a time. */
+  private readonly ghLocks = new Map<string, Promise<void>>();
   private readonly caps: SenderCaps;
   /** Threads whose husk a portal starts with no turn. */
   private readonly portalStarts = new Set<string>();
@@ -2152,14 +2154,11 @@ export class Turns {
       };
     }
     const { repo, permission } = request.request;
-    // The `gh` token (#993) is not served yet: #269 adds its path, only for
-    // a running turn. It must never go to the git path below, which serves
-    // a clone before a turn runs and caches tokens for the husk.
+    // The `gh` token (#269) has its own path. It never goes to the git path
+    // below, which serves a clone before a turn runs and caches tokens for
+    // the husk.
     if (permission === "gh") {
-      return refuse(
-        "unavailable",
-        "The gh token is not served yet (#269). Use GH_TOKEN.",
-      );
+      return this.ghRelayToken(request.huskId, husk, repo, named);
     }
     // GitHub tokens, like turn tokens, are served only while a turn runs.
     // One exception: a spawn clones the repo before its turn runs. So a
@@ -2323,6 +2322,132 @@ export class Turns {
       row.visibility === "public-read-write"
       ? sender
       : (row.creator_user_id as string);
+  }
+
+  /**
+   * Answers a relay `gh` token request (#269) for the gh wrapper. It is
+   * served only for the turn that the request names, while that turn runs
+   * in the husk: a request that names no turn, or a turn that does not run
+   * there, gets `no-active-turn`. The token is the turn's own `gh` token,
+   * the same one as its `GH_TOKEN` (#264): the project's repo, the turn's
+   * GitHub user (#755), and `repoPermissions("gh")`. When that token
+   * expires within GIT_TOKEN_REFRESH_MS, or is for another repo or
+   * identity, a new one replaces it in the turn's row and the old one is
+   * revoked. The turn's end revokes the one in the row, as before.
+   */
+  private async ghRelayToken(
+    huskId: string,
+    husk: Row,
+    repo: string,
+    turnId: string | undefined,
+  ): Promise<TokenResponse["response"]> {
+    const refuse = (
+      code: "no-active-turn" | "repo-not-allowed" | "unavailable",
+      message: string,
+    ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
+    if (turnId === undefined) {
+      return refuse(
+        "no-active-turn",
+        "A gh token is served only for a turn that the request names (HD_TURN_ID).",
+      );
+    }
+    const turn = await one(
+      this.deps.db,
+      `SELECT t.thread_id, coalesce(tt.github_user_id, th.creator_user_id) AS github_user
+       FROM turns t JOIN threads th ON th.id = t.thread_id
+         JOIN turn_tokens tt ON tt.turn_id = t.id AND tt.revoked_at IS NULL
+           AND tt.expires_at > $3
+       WHERE t.husk_id = $1 AND t.id = $2 AND t.status = 'running'`,
+      [huskId, turnId, this.deps.now()],
+    );
+    if (!turn) {
+      return refuse("no-active-turn", "No turn is running in this husk.");
+    }
+    if (!repoAllowed(husk, repo)) {
+      return refuse(
+        "repo-not-allowed",
+        `This husk may only use ${husk.repo}, not ${repo}.`,
+      );
+    }
+    const served = await withKeyLock(this.ghLocks, turnId, async () => {
+      const old = await one(
+        this.deps.db,
+        `SELECT gh_token_sealed, gh_identity, gh_expires_at, gh_repo, gh_login
+         FROM turn_tokens WHERE turn_id = $1 AND revoked_at IS NULL`,
+        [turnId],
+      );
+      if (!old) return { gone: true as const };
+      if (
+        old.gh_token_sealed &&
+        old.gh_expires_at &&
+        old.gh_login &&
+        old.gh_repo === husk.repo &&
+        old.gh_identity === husk.github_identity &&
+        new Date(old.gh_expires_at as string).getTime() -
+          this.deps.now().getTime() >
+          GIT_TOKEN_REFRESH_MS
+      ) {
+        return {
+          token: await this.deps.box.open(
+            old.gh_token_sealed as string,
+            ghContext(turnId),
+          ),
+          expiresAt: new Date(old.gh_expires_at as string),
+          identity: {
+            kind: old.gh_identity as GithubIdentityKind,
+            login: old.gh_login as string,
+          },
+        };
+      }
+      const minted = await this.githubToken(
+        husk,
+        "gh",
+        turn.github_user as string,
+      );
+      if ("refused" in minted) return { refused: minted.refused };
+      const saved = await this.deps.db.query(
+        `UPDATE turn_tokens SET gh_token_sealed = $2, gh_identity = $3,
+           gh_expires_at = $4, gh_repo = $5, gh_login = $6
+         WHERE turn_id = $1 AND revoked_at IS NULL RETURNING turn_id`,
+        [
+          turnId,
+          await this.deps.box.seal(minted.token, ghContext(turnId)),
+          minted.identity.kind,
+          minted.expiresAt,
+          husk.repo,
+          minted.identity.login,
+        ],
+      );
+      // The turn ended while GitHub answered.
+      if (saved.length === 0) {
+        this.revokeToken(minted.token, minted.identity.kind, "gh", { turnId });
+        return { gone: true as const };
+      }
+      if (old.gh_token_sealed) {
+        this.revokeToken(
+          await this.deps.box.open(
+            old.gh_token_sealed as string,
+            ghContext(turnId),
+          ),
+          old.gh_identity as GithubIdentityKind,
+          "gh",
+          { turnId },
+        );
+      }
+      await this.recordGithubLogin([turn.thread_id as string], minted.identity);
+      return minted;
+    });
+    if ("gone" in served) {
+      return refuse("no-active-turn", "No turn is running in this husk.");
+    }
+    if ("refused" in served) return refuse("unavailable", served.refused);
+    return {
+      ok: true,
+      kind: "github",
+      token: served.token,
+      expiresAt: served.expiresAt.toISOString(),
+      identity: served.identity,
+    };
   }
 
   /**
@@ -2536,12 +2661,16 @@ export class Turns {
       return;
     }
     const saved = await this.deps.db.query(
-      `UPDATE turn_tokens SET gh_token_sealed = $2, gh_identity = $3
+      `UPDATE turn_tokens SET gh_token_sealed = $2, gh_identity = $3,
+         gh_expires_at = $4, gh_repo = $5, gh_login = $6
        WHERE turn_id = $1 AND revoked_at IS NULL RETURNING turn_id`,
       [
         turnId,
         await this.deps.box.seal(minted.token, ghContext(turnId)),
         minted.identity.kind,
+        minted.expiresAt,
+        thread.repo,
+        minted.identity.login,
       ],
     );
     // The turn ended while GitHub answered.

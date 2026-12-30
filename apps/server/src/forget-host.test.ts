@@ -283,23 +283,8 @@ test("the next message starts a new husk on another host with no restore, and th
      WHERE id = $1`,
     [threadId, new Date(h.clock.t)],
   );
-  const other = await recordingHost("host-2");
-  expect((await forget(root, "host-1")).status).toBe(200);
-  expect((await husk(huskId))?.backup_host_id).toBeNull();
-  expect((await husk("old-husk"))?.backup_host_id).toBeNull();
-  expect(
-    await h.db.query(
-      "SELECT restore_failed_at, restore_failed_message FROM threads WHERE id = $1",
-      [threadId],
-    ),
-  ).toEqual([{ restore_failed_at: null, restore_failed_message: null }]);
-  // A spawn on host-1 that was in flight times out after the forget, with
-  // no result. It does not hold the next turn.
-  await h.db.query(
-    `INSERT INTO husks (id, thread_id, host_id, state, spawn_timed_out_at)
-     VALUES ('late-husk', $1, NULL, 'deleted', $2)`,
-    [threadId, new Date(h.clock.t)],
-  );
+  // A spawn on host-1 that was in flight before the forget. It gets no
+  // result, and the forget drops it from the host's pending jobs.
   void h.app.services.hub.jobs.run("host-1", "spawn:late-husk", {
     kind: "spawn",
     huskId: "late-husk",
@@ -315,6 +300,26 @@ test("the next message starts a new husk on another host with no restore, and th
     size: { cpus: 1, memoryMiB: 1024, diskGiB: 10 },
     gpus: 0,
   } as Job);
+  await until(() =>
+    h.kvWrites.some((value) => value.includes("spawn:late-husk")),
+  );
+  const other = await recordingHost("host-2");
+  expect((await forget(root, "host-1")).status).toBe(200);
+  expect((await husk(huskId))?.backup_host_id).toBeNull();
+  expect((await husk("old-husk"))?.backup_host_id).toBeNull();
+  expect(
+    await h.db.query(
+      "SELECT restore_failed_at, restore_failed_message FROM threads WHERE id = $1",
+      [threadId],
+    ),
+  ).toEqual([{ restore_failed_at: null, restore_failed_message: null }]);
+  // That spawn times out after the forget, as a pump in flight writes it.
+  // It does not hold the next turn.
+  await h.db.query(
+    `INSERT INTO husks (id, thread_id, host_id, state, spawn_timed_out_at)
+     VALUES ('late-husk', $1, NULL, 'deleted', $2)`,
+    [threadId, new Date(h.clock.t)],
+  );
   const host1Jobs = host.jobs.length;
 
   const next = await send(alice, threadId, "Again");

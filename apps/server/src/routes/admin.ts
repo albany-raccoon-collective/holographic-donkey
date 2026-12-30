@@ -7,6 +7,8 @@ import {
   type Capacity,
   type CreateInviteResponse,
   EmptyRequestSchema,
+  ForgetHostRequestSchema,
+  type ForgetHostResponse,
   SetAdminThreadVisibilityRequestSchema,
   SetMaxConcurrentTurnsRequestSchema,
   type SetMaxConcurrentTurnsResponse,
@@ -17,6 +19,7 @@ import { autoUpdateInfo, readAutoUpdateStatus } from "../host-auto-update.ts";
 import {
   type AuthedCtx,
   body,
+  HttpError,
   json,
   noContent,
   notFound,
@@ -24,6 +27,35 @@ import {
 } from "../http.ts";
 import type { Services } from "../services.ts";
 import { createInvite } from "./auth.ts";
+
+/**
+ * Forgets a host that is gone for good (#1006), for the admin route and the
+ * MCP tool `forget_host`. The caller checks that the actor is an admin.
+ * 404 for an unknown host, and 409 `host-connected` for a host that is
+ * connected now. The audit row has the counts and `details`.
+ */
+export async function forgetHost(
+  s: Services,
+  actorUserId: string,
+  hostId: string,
+  audit: { ip?: string; details?: Record<string, string> } = {},
+): Promise<ForgetHostResponse> {
+  const outcome = await s.turns.forgetHost(hostId);
+  if (outcome === "not-found") throw notFound();
+  if (outcome === "connected") {
+    throw new HttpError(
+      "host-connected",
+      "The host is connected now. Only a host that is not connected can be forgotten.",
+    );
+  }
+  await s.audit.record({
+    action: "host.forgotten",
+    actorUserId,
+    ...(audit.ip !== undefined && { ip: audit.ip }),
+    details: { hostId, ...outcome, ...audit.details },
+  });
+  return outcome;
+}
 
 // Every admin route needs an active admin session with a recent authentication.
 const admin = { access: ["active" as const], admin: true, reauth: true };
@@ -152,6 +184,22 @@ export function adminRoutes(s: Services): Route[] {
             };
           }),
         } satisfies AdminHostListResponse);
+      },
+    },
+    {
+      // Only for a host that is gone for good: its husks are lost (#1006).
+      ...admin,
+      method: "POST",
+      pattern: "/api/admin/hosts/:id/forget",
+      handler: async (ctx) => {
+        await body(ctx, ForgetHostRequestSchema);
+        const result = await forgetHost(
+          s,
+          actor(ctx),
+          ctx.params.id as string,
+          { ip: ctx.ip },
+        );
+        return json(result satisfies ForgetHostResponse);
       },
     },
     {

@@ -61,6 +61,7 @@ export type AuditAction =
   | "admin.created"
   | "user.cap-changed"
   | "host.added"
+  | "host.forgotten"
   | "terminal.opened"
   | "terminal.closed";
 

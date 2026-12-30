@@ -6,8 +6,11 @@ import {
   AgentRunnerOutputLineSchema,
   type Effort,
   encodeLine,
+  FORGOT_HOST_MESSAGE,
+  type ForgetHostResponse,
   type GithubIdentityKind,
   generateTurnToken,
+  HOST_FORGOTTEN_KIND,
   HUSK_DELETED_REASON,
   type HuskSize,
   type HuskStateReport,
@@ -798,6 +801,15 @@ export const insertWakeTurn = (
     wake: MessageWake;
   },
 ) => insertTurn(tx, t);
+
+/**
+ * The outcome of `Turns.forgetHost` (#1006): the counts, or why nothing
+ * changed.
+ */
+export type ForgetHostOutcome = ForgetHostResponse | "not-found" | "connected";
+
+/** Rolls back a forget whose host registered during it (#1006). */
+class HostConnectedAbort extends Error {}
 
 export class Turns {
   readonly husks: Husks;
@@ -2103,6 +2115,257 @@ export class Turns {
     } finally {
       for (const threadId of threads) this.kick(threadId);
     }
+  }
+
+  /**
+   * Forgets a host that is gone for good (#1006). In one transaction: each
+   * husk on the host that is not deleted becomes deleted and no longer
+   * names the host, each backup on the host is forgotten, each queued or
+   * running turn of those husks fails with `FORGOT_HOST_MESSAGE`, and each
+   * of their threads gets a notice with the same text. The next message to
+   * such a thread starts a new husk on a connected host, with no restore.
+   * The host row and its token stay.
+   *
+   * The transaction locks the host's row. A `register` of the host writes
+   * that row, so the register waits for the end of the forget. The forget
+   * checks the connection after it takes the lock, and again before the
+   * commit: a host that registers during the forget gets "connected", and
+   * nothing changes.
+   */
+  async forgetHost(hostId: string): Promise<ForgetHostOutcome> {
+    // The threads to lock come before the transaction. If a new thread
+    // gets a husk or a turn on the host in between, try again with it.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const threads = await this.deps.db.query<{ id: string }>(
+        `SELECT t.id FROM threads t WHERE ${huskOwnerOf("t")} IN (
+           SELECT thread_id FROM husks
+           WHERE (host_id = $1 AND state <> 'deleted') OR backup_host_id = $1)
+         ORDER BY t.id`,
+        [hostId],
+      );
+      const outcome = await this.forgetHostOnce(
+        hostId,
+        threads.map((row) => row.id),
+      );
+      if (outcome !== "retry") return outcome;
+    }
+    throw new Error(`the threads of host ${hostId} did not stay the same`);
+  }
+
+  private async forgetHostOnce(
+    hostId: string,
+    threadIds: string[],
+  ): Promise<ForgetHostOutcome | "retry"> {
+    const now = this.deps.now();
+    const outcome: TurnOutcome = {
+      status: "failed",
+      reason: FORGOT_HOST_MESSAGE,
+    };
+    type Ended = {
+      threadId: string;
+      turnId: string;
+      sender: string;
+      stored: StoredEvent;
+      gh?: Row;
+    };
+    let done:
+      | { husks: { id: string; thread_id: string }[]; owners: string[] }
+      | undefined;
+    const ended: Ended[] = [];
+    let result: ForgetHostOutcome | "retry";
+    try {
+      result = await this.storeEventsOf(threadIds, async (tx, insertFor) => {
+        ended.length = 0;
+        const host = await one(
+          tx,
+          "SELECT id FROM hosts WHERE id = $1 FOR UPDATE",
+          [hostId],
+        );
+        if (!host) return "not-found";
+        if (this.deps.hub.isConnected(hostId)) return "connected";
+        // The thread rows first, in ID order, as a turn start takes them.
+        await tx.query(
+          "SELECT 1 FROM threads WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE",
+          [threadIds],
+        );
+        const husks = await tx.query<{ id: string; thread_id: string }>(
+          `SELECT id, thread_id FROM husks
+           WHERE host_id = $1 AND state <> 'deleted' ORDER BY id FOR UPDATE`,
+          [hostId],
+        );
+        const huskIds = husks.map((husk) => husk.id);
+        const backups = await tx.query<{ thread_id: string }>(
+          "SELECT DISTINCT thread_id FROM husks WHERE backup_host_id = $1",
+          [hostId],
+        );
+        const owners = [
+          ...new Set([
+            ...husks.map((husk) => husk.thread_id),
+            ...backups.map((row) => row.thread_id),
+          ]),
+        ];
+        const noticed = await tx.query<{ id: string }>(
+          `SELECT id FROM threads
+           WHERE ${huskOwnerOf()} = ANY($1::text[]) AND deleted_at IS NULL
+           ORDER BY id`,
+          [owners],
+        );
+        // The running turns of the husks, and the queued turns of each
+        // thread whose current husk is one of them.
+        const turns = await tx.query<{
+          id: string;
+          thread_id: string;
+          sender_user_id: string;
+        }>(
+          `SELECT t.id, t.thread_id, t.sender_user_id FROM turns t
+           WHERE t.status IN ('queued', 'running')
+             AND (t.husk_id = ANY($1::text[])
+               OR (t.status = 'queued'
+                 AND (${currentHuskId("t.thread_id")}) = ANY($1::text[])))
+           ORDER BY t.queued_at, t.id`,
+          [huskIds],
+        );
+        const locked = new Set(threadIds);
+        if (
+          owners.some((id) => !locked.has(id)) ||
+          noticed.some((row) => !locked.has(row.id)) ||
+          turns.some((turn) => !locked.has(turn.thread_id))
+        ) {
+          return "retry";
+        }
+        await tx.query(
+          `UPDATE husks SET state = 'deleted', reason = $2, host_id = NULL,
+             spawn_timed_out_at = NULL, updated_at = $3
+           WHERE id = ANY($1::text[])`,
+          [huskIds, FORGOT_HOST_MESSAGE, now],
+        );
+        // A backup lives only on the host that wrote it, so each backup on
+        // the host is lost: of these husks and of older husks.
+        await tx.query(
+          "UPDATE husks SET backup_host_id = NULL WHERE backup_host_id = $1",
+          [hostId],
+        );
+        // A restore block or retry names a backup on this host, or a backup
+        // that the next husk does not need: the next husk starts new.
+        await tx.query(
+          `UPDATE threads SET restore_failed_message = NULL,
+             restore_failed_at = NULL, restore_retried_at = NULL
+           WHERE id = ANY($1::text[])
+             AND (restore_failed_at IS NOT NULL OR restore_retried_at IS NOT NULL)`,
+          [owners],
+        );
+        for (const turn of turns) {
+          const rows = await tx.query(
+            `UPDATE turns SET status = 'failed', reason = $2, ended_at = $3
+             WHERE id = $1 AND status IN ('queued', 'running') RETURNING id`,
+            [turn.id, FORGOT_HOST_MESSAGE, now],
+          );
+          if (rows.length !== 1) continue;
+          await tx.query(
+            "UPDATE turn_tokens SET revoked_at = $2, token_sealed = NULL WHERE turn_id = $1",
+            [turn.id, now],
+          );
+          const gh = await one(
+            tx,
+            "SELECT gh_token_sealed, gh_identity FROM turn_tokens WHERE turn_id = $1",
+            [turn.id],
+          );
+          if (gh?.gh_token_sealed) {
+            await tx.query(
+              "UPDATE turn_tokens SET gh_token_sealed = NULL WHERE turn_id = $1",
+              [turn.id],
+            );
+          }
+          const stored = await this.storeEnded(
+            tx,
+            insertFor(turn.thread_id),
+            turn.id,
+            outcome,
+          );
+          ended.push({
+            threadId: turn.thread_id,
+            turnId: turn.id,
+            sender: turn.sender_user_id,
+            stored,
+            ...(gh?.gh_token_sealed ? { gh } : {}),
+          });
+        }
+        for (const { id } of noticed) {
+          await tx.query(
+            "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+            [id, FORGOT_HOST_MESSAGE, HOST_FORGOTTEN_KIND, now],
+          );
+        }
+        // The host can register while this runs: its register waits for
+        // the row lock, so roll back and let it keep its husks.
+        if (this.deps.hub.isConnected(hostId)) throw new HostConnectedAbort();
+        done = { husks, owners };
+        return { husks: husks.length, turns: ended.length };
+      });
+    } catch (error) {
+      if (error instanceof HostConnectedAbort) return "connected";
+      throw error;
+    }
+    if (typeof result === "string" || !done) return result;
+    await this.afterForget(hostId, done.husks, done.owners, ended);
+    return result;
+  }
+
+  /** The steps of a forget after its commit, in memory and on GitHub (#1006). */
+  private async afterForget(
+    hostId: string,
+    husks: { id: string; thread_id: string }[],
+    owners: string[],
+    ended: {
+      threadId: string;
+      turnId: string;
+      sender: string;
+      stored: StoredEvent;
+      gh?: Row;
+    }[],
+  ): Promise<void> {
+    this.deps.log.warn("host forgotten", {
+      hostId,
+      husks: husks.length,
+      turns: ended.length,
+    });
+    // No pending job goes to the host if it comes back: not a wake, not a
+    // spawn with a restore.
+    await this.deps.hub.jobs.dropPending(hostId);
+    for (const turn of ended) {
+      if (turn.gh) {
+        this.revokeToken(
+          await this.deps.box.open(
+            turn.gh.gh_token_sealed as string,
+            ghContext(turn.turnId),
+          ),
+          turn.gh.gh_identity as GithubIdentityKind,
+          "gh",
+          { turnId: turn.turnId },
+        );
+      }
+      clearTimeout(this.startTimers.get(turn.turnId));
+      this.startTimers.delete(turn.turnId);
+      this.refusals.delete(turn.turnId);
+      await this.publishEnded(turn.threadId, turn.stored);
+    }
+    for (const husk of husks) {
+      this.channels.get(husk.id)?.channel.close("host forgotten");
+      this.channels.delete(husk.id);
+      await this.revokeGitTokens(husk.id);
+      this.onHuskDown?.(husk.id);
+    }
+    for (const sender of new Set(ended.map((turn) => turn.sender))) {
+      await this.caps.kickSender(sender);
+    }
+    for (const ownerId of owners) {
+      this.huskChanged(ownerId);
+      this.kick(ownerId);
+    }
+    for (const threadId of new Set(ended.map((turn) => turn.threadId))) {
+      this.kick(threadId);
+    }
+    this.kickWaiting();
   }
 
   /** Answers `token.request` from a husk's helpers. */
@@ -3578,8 +3841,11 @@ export class Turns {
     const threadId = thread.id as string;
     const husk = await one(
       this.deps.db,
+      // A husk of a forgotten host has no host (#1006): its late spawn
+      // result never comes.
       `SELECT id, host_id, state FROM husks
        WHERE thread_id = $1 AND spawn_timed_out_at IS NOT NULL
+         AND host_id IS NOT NULL
        ORDER BY created_at DESC LIMIT 1`,
       [threadId],
     );
@@ -4603,27 +4869,54 @@ export class Turns {
     threadId: string,
     write: (tx: Db, insert: InsertEvent) => Promise<T>,
   ): Promise<T> {
-    return withKeyLock(this.eventLocks, threadId, async () => {
-      let stored: StoredEvent[] = [];
+    return this.storeEventsOf([threadId], (tx, insertFor) =>
+      write(tx, insertFor(threadId)),
+    );
+  }
+
+  /**
+   * As `storeEvents`, for the events of more than one thread in one
+   * transaction (#1006). It takes the event lock of each thread in
+   * `threadIds`, in ID order, so two calls cannot wait for each other.
+   * `insertFor` refuses a thread that is not in `threadIds`.
+   */
+  private storeEventsOf<T>(
+    threadIds: string[],
+    write: (tx: Db, insertFor: (threadId: string) => InsertEvent) => Promise<T>,
+  ): Promise<T> {
+    const ids = [...new Set(threadIds)].sort();
+    const locked = new Set(ids);
+    const run = async () => {
+      let stored: { threadId: string; item: StoredEvent }[] = [];
       const result = await this.deps.db.transaction((tx) => {
         stored = [];
-        return write(tx, async (event) => {
-          const row = await one<{ seq: string | number }>(
-            tx,
-            `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
-             RETURNING seq`,
-            [threadId, event.turnId, JSON.stringify(event)],
-          );
-          const item = { seq: Number(row?.seq), event };
-          stored.push(item);
-          return item;
+        return write(tx, (threadId) => {
+          if (!locked.has(threadId)) {
+            throw new Error(`no event lock for thread ${threadId}`);
+          }
+          return async (event) => {
+            const row = await one<{ seq: string | number }>(
+              tx,
+              `INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)
+               RETURNING seq`,
+              [threadId, event.turnId, JSON.stringify(event)],
+            );
+            const item = { seq: Number(row?.seq), event };
+            stored.push({ threadId, item });
+            return item;
+          };
         });
       });
-      for (const item of stored) {
+      for (const { threadId, item } of stored) {
         this.deps.events.publish(threadId, { type: "agent-event", ...item });
       }
       return result;
-    });
+    };
+    const lockedRun = ids.reduceRight<() => Promise<T>>(
+      (inner, id) => () => withKeyLock(this.eventLocks, id, inner),
+      run,
+    );
+    return lockedRun();
   }
 
   /** Sends the turn of a published `turn.ended` to browsers. */

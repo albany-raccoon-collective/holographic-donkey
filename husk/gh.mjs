@@ -111,10 +111,15 @@ async function turnToken() {
 }
 
 function run(env) {
-  const child = spawn(realGh, process.argv.slice(2), { stdio: "inherit", env });
+  // Set the handlers before the spawn (#1011). If the handlers come after
+  // it, a signal can come when gh already runs but the wrapper still has the
+  // default action. The wrapper then ends before gh, and gh runs on with no
+  // parent. A handler runs only from the event loop, so after `child` is set.
+  let child;
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) {
     process.on(signal, () => child.kill(signal));
   }
+  child = spawn(realGh, process.argv.slice(2), { stdio: "inherit", env });
   child.on("error", (error) => {
     process.stderr.write(`gh: cannot run ${realGh}: ${error.message}\n`);
     process.exit(127);

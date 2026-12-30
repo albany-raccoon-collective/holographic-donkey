@@ -269,9 +269,9 @@ test("a signal to the wrapper goes to gh, and the wrapper ends by the same signa
   // A gh that waits, and on SIGTERM records it and ends by SIGTERM.
   const waitingGh = join(dir, "gh-waits");
   const ready = join(dir, "gh-ready");
+  const sent = join(dir, "gh-sent");
   const got = join(dir, "gh-signal");
-  rmSync(ready, { force: true });
-  rmSync(got, { force: true });
+  for (const file of [ready, sent, got]) rmSync(file, { force: true });
   writeFileSync(
     waitingGh,
     `#!/bin/sh
@@ -281,7 +281,31 @@ while :; do sleep 0.05; done
 `,
   );
   chmodSync(waitingGh, 0o755);
-  const proc = Bun.spawn(["node", SCRIPT, "run", "watch"], {
+  // The signal must come in the worst place (#1011): gh runs, and the
+  // wrapper's spawn() has just returned. This hook holds the wrapper there
+  // until gh is ready and the test has sent the signal. A wrapper that sets
+  // its handlers only after the spawn ends by the default action there, and
+  // gh runs on with no parent. Under load this happened without the hook.
+  const hook = join(dir, "gh-spawn-hook.mjs");
+  writeFileSync(
+    hook,
+    `import childProcess from "node:child_process";
+import { existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const spawn = childProcess.spawn;
+const pause = new Int32Array(new SharedArrayBuffer(4));
+childProcess.spawn = (...args) => {
+  const child = spawn(...args);
+  const deadline = Date.now() + 5000;
+  while (!existsSync(${JSON.stringify(sent)}) && Date.now() < deadline) {
+    Atomics.wait(pause, 0, 0, 10);
+  }
+  return child;
+};
+syncBuiltinESMExports();
+`,
+  );
+  const proc = Bun.spawn(["node", "--import", hook, SCRIPT, "run", "watch"], {
     env: {
       PATH: process.env.PATH ?? "",
       HD_RELAY_SOCKET: socket,
@@ -296,7 +320,9 @@ while :; do sleep 0.05; done
   while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
   expect(existsSync(ready)).toBe(true);
   proc.kill("SIGTERM");
+  writeFileSync(sent, "sent\n");
   await proc.exited;
-  expect(readFileSync(got, "utf8")).toBe("TERM\n");
+  // gh got the signal and ended before the wrapper ended.
+  expect(existsSync(got) && readFileSync(got, "utf8")).toBe("TERM\n");
   expect(proc.signalCode).toBe("SIGTERM");
 }, 10_000);

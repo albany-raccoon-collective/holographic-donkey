@@ -184,6 +184,36 @@ describe("the Store page route (#773)", () => {
   });
 });
 
+describe("Admin › Integrations route (#497)", () => {
+  async function openAs(user: typeof alice) {
+    history.replaceState(null, "", "/admin/integrations");
+    net.answer("GET /api/session", {
+      status: 200,
+      body: { user, stage: "active", csrfToken: "t" },
+    });
+    net.answer("GET /api/threads", { status: 200, body: { threads: [] } });
+    net.answer("GET /api/admin/integrations/discord", {
+      status: 200,
+      body: { configured: false },
+    });
+    const page = await render(<App />);
+    await settle();
+    return page;
+  }
+
+  test("an admin gets the page", async () => {
+    const page = await openAs({ ...alice, isAdmin: true });
+    expect(page.querySelector("main h1")?.textContent).toBe("Integrations");
+    expect(net.sent("GET /api/admin/integrations/discord")).toHaveLength(1);
+  });
+
+  test("a user who is not an admin gets Not found, and the page sends no request", async () => {
+    const page = await openAs(alice);
+    expect(page.querySelector("main h1")?.textContent).toBe("Not found");
+    expect(net.sent("GET /api/admin/integrations/discord")).toHaveLength(0);
+  });
+});
+
 describe("logout (#709)", () => {
   test("drops the peer names, so the next user gets a new GET /api/peers", async () => {
     forgetPeerNames();

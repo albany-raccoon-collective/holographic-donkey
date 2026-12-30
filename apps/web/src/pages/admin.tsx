@@ -17,6 +17,7 @@ import {
   api,
   type HostInfo,
 } from "../api.ts";
+import { Link } from "../router.tsx";
 import { VisibilityForm } from "../thread/Visibility.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
@@ -54,6 +55,10 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
   return (
     <>
       <h1>Admin</h1>
+      <p>
+        <Link to="/admin/integrations">Integrations</Link>
+        <span className="muted"> · the Discord bot</span>
+      </p>
       <ErrorText error={data.error ?? action.error} />
       {data.data && <AutoUpdatePanel state={data.data[3].autoUpdate} />}
       <HostFailureWarnings hosts={hosts} />

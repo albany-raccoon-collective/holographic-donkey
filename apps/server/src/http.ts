@@ -58,6 +58,7 @@ const STATUS: Record<ErrorCode, number> = {
   "thread-deleted": 409,
   "husk-is-shared": 409,
   "husk-size-too-large": 409,
+  "host-connected": 409,
   "unsupported-media-type": 415,
   "result-too-large": 413,
   "store-value-too-large": 413,

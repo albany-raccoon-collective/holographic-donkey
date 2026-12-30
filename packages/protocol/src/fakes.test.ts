@@ -963,7 +963,7 @@ test("a version 17 host agent's register with no instanceKind gets register.reje
   const rejection: RegisterRejected = {
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 20,
+    requiredProtocolVersion: 21,
     message:
       "This control plane needs host protocol version 21, but the host agent speaks version 17. Upgrade the host agent.",
   };

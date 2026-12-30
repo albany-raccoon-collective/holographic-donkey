@@ -493,7 +493,7 @@ test("a host agent with protocol version 18 is refused with the text to upgrade 
   expect(reply).toEqual({
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 20,
+    requiredProtocolVersion: 21,
     message:
       "This control plane needs host protocol version 21, but the host agent speaks version 18. Upgrade the host agent.",
   });

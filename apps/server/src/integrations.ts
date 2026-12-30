@@ -25,13 +25,20 @@ import type { Logger } from "./log.ts";
 // a log, an audit row, a turn event, or an error text. Grants are sealed at
 // rest with the server's SecretBox, as the Anthropic credential is.
 //
-// Only Notion is built (#495). Notion uses dynamic client registration with
+// Notion (#495) uses dynamic client registration with
 // a redirect URI on the WEB_ORIGIN host, and one client for each issuer and
 // redirect URI. Notion rotates the refresh token at each refresh, and a
 // reuse of an old refresh token can end the grant. So one refresh of a grant
 // runs at a time: it holds the grant row FOR UPDATE, and it stores the new
 // access token and the new refresh token in one transaction. `invalid_grant`
 // ends the grant, and the gateway never tries that refresh again.
+//
+// Amp (#979) has no dynamic client registration. Its client is the client ID
+// metadata document (CIMD) at `OAUTH_CLIENT_ID_URL`: a public client with
+// PKCE S256 and no secret, and the `client_id` is that URL. So Amp has no
+// row in `integration_clients`. The sign-in asks for `openid
+// offline_access`, and the callback must have `iss`. Each other step is the
+// same as for Notion.
 
 type Answer = HuskMcpResult["response"];
 type Message = HuskMcp["message"];
@@ -64,6 +71,23 @@ export const NOTION_READ_TOOLS: readonly string[] = [
   "notion-get-user",
   "notion-get-self",
 ];
+
+/**
+ * The Amp tools that read-only mode shows and runs (#979). None is known to
+ * only read, so read-only mode refuses each Amp tool.
+ */
+export const AMP_READ_TOOLS: readonly string[] = [];
+
+/** The read list of each integration that a user connects. */
+const READ_TOOLS: Record<string, readonly string[]> = {
+  notion: NOTION_READ_TOOLS,
+  amp: AMP_READ_TOOLS,
+};
+
+/** The OAuth scopes of the sign-in, for an integration that needs them. */
+export const SIGN_IN_SCOPES: Record<string, string> = {
+  amp: "openid offline_access",
+};
 
 /**
  * The MCP methods that read-only mode sends on. `tools/call` goes on only
@@ -165,6 +189,7 @@ const AuthServerSchema = z.object({
   registration_endpoint: MetadataUrl.optional(),
   code_challenge_methods_supported: z.array(z.string()).optional(),
   authorization_response_iss_parameter_supported: z.boolean().optional(),
+  client_id_metadata_document_supported: z.boolean().optional(),
 });
 
 interface AuthServer {
@@ -173,6 +198,7 @@ interface AuthServer {
   tokenEndpoint: string;
   registrationEndpoint?: string;
   issParameter: boolean;
+  cimd: boolean;
 }
 
 const ClientSchema = z.object({
@@ -371,7 +397,34 @@ export class Integrations {
 
   /** The MCP URL of an integration that this server serves, or undefined. */
   private mcpUrl(name: string): string | undefined {
-    return name === "notion" ? this.deps.config?.notion?.mcpUrl : undefined;
+    if (name === "notion") return this.deps.config?.notion?.mcpUrl;
+    if (name === "amp") return this.deps.config?.amp?.mcpUrl;
+    return undefined;
+  }
+
+  /**
+   * The CIMD client of an integration (#979), or undefined for an
+   * integration that registers its client (Notion).
+   */
+  private cimdClient(name: string): Client | undefined {
+    const url = name === "amp" ? this.deps.config?.amp?.clientIdUrl : undefined;
+    return url ? { client_id: url } : undefined;
+  }
+
+  /**
+   * The client of a sign-in, a refresh, or a callback: the CIMD client, or
+   * the stored client of the issuer and redirect URI. Never registers one.
+   */
+  private async knownClient(
+    name: string,
+    issuer: string,
+    redirectUri: string,
+    db: Db = this.deps.db,
+  ): Promise<Client | undefined> {
+    return (
+      this.cimdClient(name) ??
+      (await this.storedClient(issuer, redirectUri, db))
+    );
   }
 
   /** True if this server serves the integration. */
@@ -471,7 +524,7 @@ export class Integrations {
     threadId: string,
     senderUserId: string,
   ): Promise<IntegrationName[]> {
-    if (!this.deps.config?.notion) return [];
+    if (!this.deps.config?.notion && !this.deps.config?.amp) return [];
     const rows = await this.deps.db.query<{ integration: string }>(
       `SELECT pi.integration FROM threads t
        JOIN project_integrations pi ON pi.project_id = t.project_id
@@ -589,6 +642,7 @@ export class Integrations {
       tokenEndpoint: m.token_endpoint,
       registrationEndpoint: m.registration_endpoint,
       issParameter: m.authorization_response_iss_parameter_supported === true,
+      cimd: m.client_id_metadata_document_supported === true,
     };
   }
 
@@ -721,7 +775,13 @@ export class Integrations {
     if (!mcpUrl) throw new IntegrationError(INTEGRATION_NOT_AVAILABLE);
     const server = await this.authServer(mcpUrl);
     const redirectUri = this.redirectUri(name);
-    const client = await this.client(server, redirectUri);
+    const cimd = this.cimdClient(name);
+    if (cimd && !server.cimd) {
+      throw new IntegrationError(
+        "The integration's authorization server does not take a client ID metadata document.",
+      );
+    }
+    const client = cimd ?? (await this.client(server, redirectUri));
     const state = randomToken(32);
     const stateHash = sha256(state);
     const verifier = randomToken(48);
@@ -757,6 +817,8 @@ export class Integrations {
     url.searchParams.set("code_challenge_method", "S256");
     url.searchParams.set("state", state);
     url.searchParams.set("resource", mcpUrl);
+    const scope = SIGN_IN_SCOPES[name];
+    if (scope) url.searchParams.set("scope", scope);
     return url.href;
   }
 
@@ -805,11 +867,15 @@ export class Integrations {
     }
     if (server.issuer !== pending.issuer) return "failed";
     // RFC 9207: the issuer in the callback must be the sign-in's issuer.
+    // A CIMD client (Amp) always needs it.
     const iss = params.get("iss");
-    if (iss !== null ? iss !== server.issuer : server.issParameter) {
+    const issRequired =
+      server.issParameter || this.cimdClient(name) !== undefined;
+    if (iss !== null ? iss !== server.issuer : issRequired) {
       return "failed";
     }
-    const client = await this.storedClient(
+    const client = await this.knownClient(
+      name,
       pending.issuer,
       pending.redirect_uri,
     );
@@ -1066,7 +1132,7 @@ export class Integrations {
       let client: Client | undefined;
       try {
         server = await this.authServer(mcpUrl);
-        client = await this.storedClient(row.issuer, row.redirect_uri, tx);
+        client = await this.knownClient(name, row.issuer, row.redirect_uri, tx);
       } catch (error) {
         this.logFailure("integration metadata read failed", name, error);
         return { kind: "failed" };
@@ -1208,7 +1274,7 @@ export class Integrations {
       }
       if (
         message.method === "tools/call" &&
-        !(tool !== undefined && NOTION_READ_TOOLS.includes(tool))
+        !(tool !== undefined && READ_TOOLS[name]?.includes(tool) === true)
       ) {
         await audit("refused");
         return toolRefused(message, readOnlyRefusal(name));
@@ -1268,7 +1334,7 @@ export class Integrations {
     let answer = sent.answer;
     if (answer === undefined) return { ok: true, accepted: true };
     if (!project.write && message.method === "tools/list") {
-      answer = readOnlyList(answer);
+      answer = readOnlyList(answer, READ_TOOLS[name] ?? []);
     }
     const isError =
       "result" in answer && (answer.result as { isError?: unknown }).isError;
@@ -1409,7 +1475,10 @@ type Sent =
   | { kind: "failed"; text: string };
 
 /** A `tools/list` answer with only the tools on the read list (#491 I4). */
-function readOnlyList(answer: JsonRpcResponse): JsonRpcResponse {
+function readOnlyList(
+  answer: JsonRpcResponse,
+  readTools: readonly string[],
+): JsonRpcResponse {
   if (!("result" in answer)) return answer;
   const tools = answer.result.tools;
   if (!Array.isArray(tools)) return answer;
@@ -1420,7 +1489,7 @@ function readOnlyList(answer: JsonRpcResponse): JsonRpcResponse {
       tools: tools.filter(
         (tool) =>
           typeof (tool as { name?: unknown })?.name === "string" &&
-          NOTION_READ_TOOLS.includes((tool as { name: string }).name),
+          readTools.includes((tool as { name: string }).name),
       ),
     },
   };

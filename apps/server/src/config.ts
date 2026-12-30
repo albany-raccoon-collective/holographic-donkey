@@ -69,6 +69,16 @@ export interface IntegrationsConfig {
     mcpUrl: string;
   };
   /**
+   * Amp, with `AMP_INTEGRATION=on` (#979). Amp has no dynamic client
+   * registration, so the client is the CIMD document at `clientIdUrl`.
+   */
+  amp?: {
+    /** The Amp MCP server. Always `https://ampcode.com/mcp`, except in tests. */
+    mcpUrl: string;
+    /** `OAUTH_CLIENT_ID_URL`: the URL of the client ID metadata document. */
+    clientIdUrl: string;
+  };
+  /**
    * The Discord HTTP API (#496). Discord is on when an admin sets the bot
    * token. Absent: `https://discord.com/api/v10`. Only tests set it.
    */
@@ -78,27 +88,62 @@ export interface IntegrationsConfig {
 /** The Notion MCP server of `NOTION_MCP_URL` when it is not set. */
 export const NOTION_MCP_URL = "https://mcp.notion.com/mcp";
 
-function integrations(
-  env: Record<string, string | undefined>,
-): IntegrationsConfig {
-  const on = env.NOTION_INTEGRATION;
-  if (on === undefined || on === "" || on === "off") return {};
-  if (on !== "on") {
-    throw new ConfigError("NOTION_INTEGRATION must be on or off.");
-  }
-  const mcpUrl = env.NOTION_MCP_URL || NOTION_MCP_URL;
+/** The Amp MCP server (#979). */
+export const AMP_MCP_URL = "https://ampcode.com/mcp";
+
+/** An `on` or `off` switch, default off. */
+function onOff(env: Record<string, string | undefined>, key: string): boolean {
+  const value = env[key];
+  if (value === undefined || value === "" || value === "off") return false;
+  if (value !== "on") throw new ConfigError(`${key} must be on or off.`);
+  return true;
+}
+
+/** An `https` URL with no user name, no password, and no fragment. */
+function httpsUrl(value: string, key: string, path = false): string {
   let url: URL;
   try {
-    url = new URL(mcpUrl);
+    url = new URL(value);
   } catch {
-    throw new ConfigError("NOTION_MCP_URL must be a URL.");
+    throw new ConfigError(`${key} must be a URL.`);
   }
   if (url.protocol !== "https:" || url.username || url.password || url.hash) {
     throw new ConfigError(
-      "NOTION_MCP_URL must be an https URL with no user name and no fragment.",
+      `${key} must be an https URL with no user name and no fragment.`,
     );
   }
-  return { notion: { mcpUrl: url.href } };
+  // A CIMD client ID must contain a path component (MCP authorization).
+  if (path && url.pathname === "/") {
+    throw new ConfigError(`${key} must have a path.`);
+  }
+  return url.href;
+}
+
+function integrations(
+  env: Record<string, string | undefined>,
+): IntegrationsConfig {
+  const config: IntegrationsConfig = {};
+  if (onOff(env, "NOTION_INTEGRATION")) {
+    config.notion = {
+      mcpUrl: httpsUrl(env.NOTION_MCP_URL || NOTION_MCP_URL, "NOTION_MCP_URL"),
+    };
+  }
+  if (onOff(env, "AMP_INTEGRATION")) {
+    if (!env.OAUTH_CLIENT_ID_URL) {
+      throw new ConfigError(
+        "AMP_INTEGRATION=on needs OAUTH_CLIENT_ID_URL, the URL of the client ID metadata document.",
+      );
+    }
+    config.amp = {
+      mcpUrl: AMP_MCP_URL,
+      clientIdUrl: httpsUrl(
+        env.OAUTH_CLIENT_ID_URL,
+        "OAUTH_CLIENT_ID_URL",
+        true,
+      ),
+    };
+  }
+  return config;
 }
 
 /**

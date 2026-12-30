@@ -338,6 +338,8 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY_FILE` | The GitHub App. Set its callback URL to `<WEB_ORIGIN>/api/github/callback`. |
 | `NOTION_INTEGRATION` | `on` serves the Notion integration (#495). Default `off`. |
 | `NOTION_MCP_URL` | The Notion MCP server, an `https` URL. Default `https://mcp.notion.com/mcp`. |
+| `AMP_INTEGRATION` | `on` serves the Amp integration at `https://ampcode.com/mcp` (#979). Default `off`. |
+| `OAUTH_CLIENT_ID_URL` | The `https` URL, with a path, of the client ID metadata document (CIMD) of the Amp client (#979). With `AMP_INTEGRATION=on` and no value, the server does not start. |
 
 ## Integrations
 
@@ -346,8 +348,10 @@ The integration gateway (#495) is in `src/integrations.ts`, and its routes are i
 - A husk's `husk.mcp` with a `server` other than `hd` goes to the gateway, after the turn check of `src/husk-mcp.ts` and the husk call rates.
 - The gateway uses only the grant of the sender of the call's turn. It sends each JSON-RPC message to the integration's MCP server (Streamable HTTP, JSON or an event stream), with that grant's access token and the MCP session of the turn.
 - Notion uses dynamic client registration with the redirect URI `<WEB_ORIGIN>/api/integrations/notion/callback`. The server keeps one client for each issuer and redirect URI in `integration_clients`, so it registers one time. A new `WEB_ORIGIN` gives a new client, and each user must connect again.
+- Amp (#979) has no dynamic client registration. Its client is the CIMD document at `OAUTH_CLIENT_ID_URL`, and the `client_id` is that URL: a public client with PKCE S256 and no secret. The document must list the redirect URI `<WEB_ORIGIN>/api/integrations/amp/callback`. The server never fetches the document and stores no Amp client.
 - Grants are in `integration_grants`, sealed with the credential key and bound to the user and the integration. A refresh holds the row `FOR UPDATE`.
 - The tests use a fake Notion (`src/test/fake-notion.ts`), never the real one.
+- The Amp tests use a fake Amp (`src/test/fake-amp.ts`), never `ampcode.com`.
 - Discord (#496) is in `src/discord.ts`: the admin's bot token (sealed in `discord_bot`), the channel allowlist of each project (`project_discord_channels`), and HD's own Discord tools. `Integrations.call` gives each `discord` message to it. The tests use a fake Discord API (`src/test/fake-discord.ts`), never the real one.
 
 ## gh tokens for turns

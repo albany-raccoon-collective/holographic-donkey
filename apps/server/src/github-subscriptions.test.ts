@@ -1,10 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import {
-  CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
-  type ClaudeCodeEvent,
-  type FakeAgentRunnerOptions,
-  PROTOCOL_VERSION,
-  type TurnStart,
+import type {
+  ClaudeCodeEvent,
+  FakeAgentRunnerOptions,
+  TurnStart,
 } from "@holographic-donkey/protocol";
 import {
   Client as McpClient,
@@ -1942,9 +1940,8 @@ describe("the ci mode and status.changed (#925)", () => {
     expect(part[0]).toContain("kind: status.changed");
     expect(part[0]).toContain("result: success");
     expect(part[0]).toContain(`sha: ${HEAD}`);
-    if (PROTOCOL_VERSION <= CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION) {
-      expect(await sentExcerpts(alice, shared)).toEqual([[passed.excerpt]]);
-    }
+    // The #925 alias ended with protocol version 21 (#993).
+    expect(await sentExcerpts(alice, shared)).toEqual([]);
   });
 
   test("settled: a commit status after the settled run of its head still comes", async () => {
@@ -1965,24 +1962,12 @@ describe("the ci mode and status.changed (#925)", () => {
     ]);
   });
 
-  test("a ci.completed subscription also gets status.changed while the alias constant says so", async () => {
+  test("a ci.completed subscription gets no status.changed; the #925 alias ended with protocol version 21 (#993)", async () => {
     const { alice, shared } = await fixture();
     await subscribe(alice, shared, { kinds: ["ci.completed"] });
-    const passed = status("failure");
-    await record(passed);
+    await record(status("failure"));
     await deliver(alice, shared);
-    const alias =
-      PROTOCOL_VERSION <= CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION;
-    expect(await sentExcerpts(alice, shared)).toEqual(
-      alias ? [[passed.excerpt]] : [],
-    );
-    if (alias) {
-      const part = blocks(
-        ((await githubTurns(alice, shared))[0] as TurnView).text,
-      )[0];
-      expect(part).toContain("kind: status.changed");
-      expect(part).toContain("result: failure");
-    }
+    expect(await sentExcerpts(alice, shared)).toEqual([]);
   });
 });
 

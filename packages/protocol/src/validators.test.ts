@@ -1526,6 +1526,48 @@ describe("the relay rejects malformed POST /token bodies", () => {
   }
 });
 
+describe("the permission gh of a GitHub token request (#993)", () => {
+  const repo = "ceceradio/holographic-donkey";
+  test("each schema accepts read, write, and gh", () => {
+    for (const permission of ["read", "write", "gh"]) {
+      expect(
+        GithubTokenRequestSchema.safeParse({ repo, permission }).success,
+      ).toBe(true);
+      expect(
+        RelayTokenRequestSchema.safeParse({ kind: "github", repo, permission })
+          .success,
+      ).toBe(true);
+      expect(
+        TokenRequestSchema.safeParse({
+          type: "token.request",
+          requestId: "r-1",
+          huskId: "husk-1",
+          request: { kind: "github", repo, permission, turnId: "turn-1" },
+        }).success,
+      ).toBe(true);
+    }
+  });
+  test("each schema refuses every other permission", () => {
+    for (const permission of ["admin", "GH", "gh ", "issues", "", null, 1]) {
+      expect(
+        GithubTokenRequestSchema.safeParse({ repo, permission }).success,
+      ).toBe(false);
+      expect(
+        RelayTokenRequestSchema.safeParse({ kind: "github", repo, permission })
+          .success,
+      ).toBe(false);
+      expect(
+        TokenRequestSchema.safeParse({
+          type: "token.request",
+          requestId: "r-1",
+          huskId: "husk-1",
+          request: { kind: "github", repo, permission },
+        }).success,
+      ).toBe(false);
+    }
+  });
+});
+
 test("the relay status follows the token response", () => {
   const error = (code: "no-active-turn" | "repo-not-allowed" | "unavailable") =>
     relayTokenStatus({ ok: false, error: { code, message: "no" } });

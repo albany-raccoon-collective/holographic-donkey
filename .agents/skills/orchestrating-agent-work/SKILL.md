@@ -177,7 +177,8 @@ From a husk call, `threadId` of `notify` and of `schedule_wakeup` is your own th
   A subscription ends after `expiresInDays` (default 7). Call `subscribe_threads` again before then for a thread that still works.
 - **`subscribe_github`**: subscribe to the GitHub events of each piece of work.
   Before a pull request exists, use the filter `{ type: "branch", branch: "<n>-<slug>" }` with the branch of the brief.
-  Give the kinds `pr.opened`, `pr.pushed`, `ci.completed`, `pr.review`, `issue.comment`, `pr.review_comment`, `pr.merged`, and `pr.closed`.
+  Give the kinds `pr.opened`, `pr.pushed`, `ci.completed`, `status.changed`, `pr.review`, `issue.comment`, `pr.review_comment`, `pr.merged`, and `pr.closed`.
+  Without `status.changed`, no `review/agent` wake comes: since protocol version 21, `ci.completed` has no commit statuses (#993). Make each older subscription again with `status.changed`.
   This filter matches the events of that branch, the `review/agent` status, and the comments and reviews on a pull request with that head branch.
   So you do not need a second subscription with a `number` filter for the pull request.
   For a brief that waits for the user, use `{ type: "number", number: <issue number> }` with `issue.comment`.
@@ -233,7 +234,7 @@ So keep the state in one of these places:
 Wait for every check that the merge rule in CONTRIBUTING.md names, also when the check is slow.
 For example, `test-incus` took about 17 minutes in the #918 trial, after all other checks were green.
 Do not merge before that check has its final result on the head SHA.
-`ci.completed` comes one time for each workflow run and for each commit status, so you can get more than one wake for one head.
+`ci.completed` comes one time for each workflow run, and `status.changed` one time for each commit status, so you can get more than one wake for one head.
 For a slow check, keep a fallback `schedule_wakeup`, for example 20 minutes, in case no wake comes.
 
 #### Stop the wakes before an archive

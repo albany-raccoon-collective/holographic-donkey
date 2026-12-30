@@ -904,10 +904,8 @@ type GithubSubscription = {
 A `number` filter matches the issue or PR of that number, and a CI result of that PR.
 A `branch` filter matches events with that branch, and comments and reviews on a tracked PR with that head branch.
 Only events that the server records after the subscription starts match.
-A subscription whose `kinds` has `ci.completed` also gets `status.changed`, while `PROTOCOL_VERSION` is at most `CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION` (20) of `packages/protocol` (#925).
-This alias keeps the `review/agent` wakes of a subscription from before #925.
-It also applies to a new subscription.
-To keep the commit statuses after the alias ends, add `status.changed` to `kinds`.
+A subscription whose `kinds` has `ci.completed` and not `status.changed` gets no commit status, such as `review/agent`. The #925 alias, where `ci.completed` also got `status.changed`, ended with `PROTOCOL_VERSION` 21 of `packages/protocol` (#993).
+To get commit statuses, add `status.changed` to `kinds`.
 An event that two subscriptions of one thread match goes to the thread one time.
 Known limit: that event is queued only for the older subscription.
 If the older subscription ends before the event is sent, the event is dropped, and the other subscription does not get it.

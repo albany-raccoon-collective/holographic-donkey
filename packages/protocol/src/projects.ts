@@ -88,10 +88,20 @@ export const TurnTokenResponseSchema = z.strictObject({
 });
 export type TurnTokenResponse = z.infer<typeof TurnTokenResponseSchema>;
 
-/** What the git credential helper in a husk asks for. */
+/**
+ * What the git credential helper (`read`, `write`) and the `gh` wrapper
+ * (`gh`, #269) in a husk ask for. A `gh` token is served only for a running
+ * turn, which the husk names with `HD_TURN_ID` in the relay header
+ * `x-hd-turn-id`. It has the same scope and identity as the turn's `GH_TOKEN`
+ * (#264, #755): the project's repo, the turn's GitHub user, and no more
+ * permission. `PROTOCOL_VERSION` 21 added `gh`: an older control plane cannot
+ * decode it and closes the host connection, so it refuses a version 21 host
+ * agent at `register`. Until #269, the control plane refuses `gh` with
+ * `unavailable`.
+ */
 export const GithubTokenRequestSchema = z.strictObject({
   repo: RepoSchema,
-  permission: z.enum(["read", "write"]),
+  permission: z.enum(["read", "write", "gh"]),
 });
 export type GithubTokenRequest = z.infer<typeof GithubTokenRequestSchema>;
 

@@ -243,17 +243,32 @@ test("#495: NOTION_INTEGRATION=on serves Notion at NOTION_MCP_URL, default https
       })
     ).integrations,
   ).toEqual({ notion: { mcpUrl: "https://notion.example/mcp" } });
-  for (const bad of [
-    { NOTION_INTEGRATION: "yes" },
-    { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "http://notion.example/mcp" },
-    { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "https://u:p@notion.example/" },
-    { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "not a url" },
-  ]) {
-    await expect(loadConfig({ ...base, ...bad })).rejects.toThrow(ConfigError);
+  // #1024: a bad setting turns Notion off with a problem; the server starts.
+  for (const [bad, problem] of [
+    [{ NOTION_INTEGRATION: "yes" }, "NOTION_INTEGRATION must be on or off."],
+    [
+      { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "http://notion.example/mcp" },
+      "NOTION_MCP_URL must be an https URL with no user name and no fragment.",
+    ],
+    [
+      {
+        NOTION_INTEGRATION: "on",
+        NOTION_MCP_URL: "https://u:p@notion.example/",
+      },
+      "NOTION_MCP_URL must be an https URL with no user name and no fragment.",
+    ],
+    [
+      { NOTION_INTEGRATION: "on", NOTION_MCP_URL: "not a url" },
+      "NOTION_MCP_URL must be a URL.",
+    ],
+  ] as const) {
+    expect((await loadConfig({ ...base, ...bad })).integrations).toEqual({
+      problems: { notion: problem },
+    });
   }
 });
 
-test("#979: AMP_INTEGRATION=on serves Amp at https://ampcode.com/mcp with the CIMD client of OAUTH_CLIENT_ID_URL; without OAUTH_CLIENT_ID_URL the server does not start", async () => {
+test("#979: AMP_INTEGRATION=on serves Amp at https://ampcode.com/mcp with the CIMD client of OAUTH_CLIENT_ID_URL; without OAUTH_CLIENT_ID_URL Amp is off (#1024)", async () => {
   const base = {
     WEB_ORIGIN: "https://hd.example.lan",
     PORTAL_DOMAIN: "husks.example-portals.lan",
@@ -287,23 +302,82 @@ test("#979: AMP_INTEGRATION=on serves Amp at https://ampcode.com/mcp with the CI
     notion: { mcpUrl: "https://mcp.notion.com/mcp" },
     amp: { mcpUrl: "https://ampcode.com/mcp", clientIdUrl: cimd },
   });
-  await expect(loadConfig({ ...base, AMP_INTEGRATION: "on" })).rejects.toThrow(
-    "AMP_INTEGRATION=on needs OAUTH_CLIENT_ID_URL",
-  );
+  const notSet =
+    "OAUTH_CLIENT_ID_URL is not set. AMP_INTEGRATION=on needs it: the URL of the client ID metadata document.";
+  const notHttps =
+    "OAUTH_CLIENT_ID_URL must be an https URL with no user name and no fragment.";
+  // #1024: a bad setting turns Amp off with a problem; Notion stays on.
+  for (const [bad, problem] of [
+    [{ AMP_INTEGRATION: "on" }, notSet],
+    [
+      { AMP_INTEGRATION: "yes", OAUTH_CLIENT_ID_URL: cimd },
+      "AMP_INTEGRATION must be on or off.",
+    ],
+    [{ AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "" }, notSet],
+    [
+      {
+        AMP_INTEGRATION: "on",
+        OAUTH_CLIENT_ID_URL: "http://cimd.example/a.json",
+      },
+      notHttps,
+    ],
+    [
+      { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "https://cimd.example/" },
+      "OAUTH_CLIENT_ID_URL must have a path.",
+    ],
+    [
+      {
+        AMP_INTEGRATION: "on",
+        OAUTH_CLIENT_ID_URL: "https://u:p@cimd.example/a.json",
+      },
+      notHttps,
+    ],
+    [
+      {
+        AMP_INTEGRATION: "on",
+        OAUTH_CLIENT_ID_URL: "https://cimd.example/a#x",
+      },
+      notHttps,
+    ],
+    [
+      { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "not a url" },
+      "OAUTH_CLIENT_ID_URL must be a URL.",
+    ],
+  ] as const) {
+    expect(
+      (await loadConfig({ ...base, NOTION_INTEGRATION: "on", ...bad }))
+        .integrations,
+    ).toEqual({
+      notion: { mcpUrl: "https://mcp.notion.com/mcp" },
+      problems: { amp: problem },
+    });
+  }
+  // Both bad: each integration has its own problem.
+  expect(
+    (
+      await loadConfig({
+        ...base,
+        NOTION_INTEGRATION: "maybe",
+        AMP_INTEGRATION: "on",
+      })
+    ).integrations,
+  ).toEqual({
+    problems: { notion: "NOTION_INTEGRATION must be on or off.", amp: notSet },
+  });
+});
+
+test("#1024: a bad core setting still stops the server, also with a bad integration setting", async () => {
+  const base = {
+    WEB_ORIGIN: "https://hd.example.lan",
+    PORTAL_DOMAIN: "husks.example-portals.lan",
+    NOTION_INTEGRATION: "maybe",
+    AMP_INTEGRATION: "on",
+  };
   for (const bad of [
-    { AMP_INTEGRATION: "yes", OAUTH_CLIENT_ID_URL: cimd },
-    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "" },
-    {
-      AMP_INTEGRATION: "on",
-      OAUTH_CLIENT_ID_URL: "http://cimd.example/a.json",
-    },
-    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "https://cimd.example/" },
-    {
-      AMP_INTEGRATION: "on",
-      OAUTH_CLIENT_ID_URL: "https://u:p@cimd.example/a.json",
-    },
-    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "https://cimd.example/a#x" },
-    { AMP_INTEGRATION: "on", OAUTH_CLIENT_ID_URL: "not a url" },
+    { WEB_ORIGIN: "http://hd.example.lan" },
+    { WEB_ORIGIN: undefined },
+    { MAX_TURNS_PER_HUSK: "0" },
+    { BUILD_TIMEOUT_MINUTES: "-1" },
   ]) {
     await expect(loadConfig({ ...base, ...bad })).rejects.toThrow(ConfigError);
   }

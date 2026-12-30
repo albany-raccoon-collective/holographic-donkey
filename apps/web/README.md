@@ -73,6 +73,10 @@ Amp is "Not available yet" for each user, as on the server until #979.
 Connect needs reauthentication, then goes to `/dev/integration-approve`, which plays the part of the integration's sign-in page and sends the browser back with the result "connected"; add `&deny=1` to its URL for "denied".
 To see the other results, open `/settings/integrations?integration=notion&result=denied` or `result=failed`.
 The Integrations section of the `ceceradio/holographic-donkey` card has Notion on in read-only mode; `alice-kim/notes` has no integration on.
+Admin › Integrations (`/admin/integrations`, linked from Admin) starts with the Discord bot "HD Helper" set; Remove makes it "Not set" until the dev server stops or an admin sets a token again.
+The fake keeps no token: any token is accepted, except a token with the word `bad`, which gets Discord's refusal.
+The Discord allowlist of `ceceradio/holographic-donkey` has `#general` (`1310000000000000001`).
+The fake also knows `#agents` (`1310000000000000002`), the announcement channel `#releases` (`1310000000000000003`), and the voice channel `1310000000000000004`, which the server refuses; any other ID is refused as unknown.
 Alice's default effort is High, and Bob and Carol have none, so their effort menu starts at "Claude Code default" (#225).
 
 The Services panel (#79) shows the husk's services report from the stream.

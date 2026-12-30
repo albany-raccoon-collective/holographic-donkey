@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type {
+  DiscordBotResponse,
+  DiscordChannel,
   DiscordIntegrationView,
   IntegrationView,
   ProjectIntegration,
@@ -13,8 +15,10 @@ import {
   settle,
   setupDom,
   step,
+  typeInto,
 } from "../test-dom.tsx";
 import {
+  AdminIntegrationsPage,
   IntegrationsPage,
   isWebUrl,
   ProjectIntegrations,
@@ -407,14 +411,19 @@ describe("project integrations", () => {
     );
   });
 
-  test("Discord in the server list gets no project row here (#497 part 2)", async () => {
+  test("the page shows the PUT answer, not the request (#995 review)", async () => {
     const page = await openProject([], notion("connected"), discord(true));
-    expect(
-      page.querySelector('li[aria-label="Project integration Discord"]'),
-    ).toBeNull();
-    expect(
-      page.querySelectorAll("li[aria-label^='Project integration']"),
-    ).toHaveLength(1);
+    // The server can change the list, for example drop a row that it does
+    // not serve. The page shows what the server kept.
+    answerPut([{ name: "discord", write: true }]);
+    await step(() => checkbox(page, "Notion").click());
+    await settle();
+    expect(net.sent(`PUT ${path}`).map((c) => c.body)).toEqual([
+      { integrations: [{ name: "notion", write: false }] },
+    ]);
+    expect(checkbox(page, "Notion").checked).toBe(false);
+    expect(checkbox(page, "Discord").checked).toBe(true);
+    expect(access(page, "Discord")?.value).toBe("write");
   });
 
   test("turning one on asks for reauth first and starts read-only, and keeps other rows", async () => {
@@ -467,5 +476,364 @@ describe("project integrations", () => {
     expect(row(page, "Amp").textContent).toContain("Not available yet");
     expect(checkbox(page, "Amp").disabled).toBe(true);
     expect(checkbox(page, "Notion").disabled).toBe(false);
+  });
+});
+
+// --- Discord (#497 part 2) ---
+
+const BOT_PATH = "/api/admin/integrations/discord";
+const botToken = "test-bot-token-not-real";
+const botSet: DiscordBotResponse = {
+  configured: true,
+  botUserId: "1300000000000000001",
+  botName: "HD Helper",
+  inviteUrl:
+    "https://discord.com/oauth2/authorize?client_id=1300000000000000001&scope=bot&permissions=274877975552",
+};
+
+describe("Admin › Integrations: the Discord bot", () => {
+  let realConfirm: typeof globalThis.confirm;
+  let confirmAnswer = true;
+  let asked: string[] = [];
+  beforeEach(() => {
+    realConfirm = globalThis.confirm;
+    confirmAnswer = true;
+    asked = [];
+    globalThis.confirm = (question?: string) => {
+      asked.push(String(question));
+      return confirmAnswer;
+    };
+  });
+  afterEach(() => {
+    globalThis.confirm = realConfirm;
+  });
+
+  async function openAdmin(bot: DiscordBotResponse) {
+    net.answer(`GET ${BOT_PATH}`, { status: 200, body: bot });
+    const page = await render(<AdminIntegrationsPage />);
+    await settle();
+    return page;
+  }
+  const tokenField = (page: Element) =>
+    page.querySelector('input[name="botToken"]') as HTMLInputElement;
+  async function submitToken(page: Element, value = botToken) {
+    await step(() => typeInto(tokenField(page), value));
+    await step(() =>
+      page
+        .querySelector("form")
+        ?.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        ),
+    );
+    await settle();
+  }
+  /** The token in any form on the page: text, attributes, or a field value. */
+  const shows = (page: Element, text: string) =>
+    page.innerHTML.includes(text) ||
+    [...page.querySelectorAll("input")].some((i) => i.value.includes(text));
+
+  test("not set: says so, with Set token and no Remove or invite link", async () => {
+    const page = await openAdmin({ configured: false });
+    const panel = page.querySelector('[aria-label="Discord bot"]') as Element;
+    expect(panel.querySelector(".badge")?.textContent).toBe("Not set");
+    expect(panel.textContent).toContain("No Discord bot is set.");
+    expect(buttons(panel)).toEqual(["Set token"]);
+    expect(panel.querySelector("a")).toBeNull();
+    expect(tokenField(page).type).toBe("password");
+    expect(tokenField(page).autocomplete).toBe("off");
+    // The GET needs no reauth.
+    expect(prompts).toBe(0);
+  });
+
+  test("set: the bot name, its ID, the invite link, Replace token, Remove, and the intent help", async () => {
+    const page = await openAdmin(botSet);
+    const panel = page.querySelector('[aria-label="Discord bot"]') as Element;
+    expect(panel.querySelector(".badge")?.textContent).toBe("Set");
+    expect(panel.textContent).toContain("HD Helper");
+    expect(panel.textContent).toContain("1300000000000000001");
+    const link = panel.querySelector("a") as HTMLAnchorElement;
+    expect(link.textContent).toBe("Add the bot to a Discord server");
+    expect(link.getAttribute("href")).toBe(botSet.inviteUrl as string);
+    expect(link.getAttribute("rel")).toBe("noreferrer");
+    expect(buttons(panel)).toEqual(["Replace token", "Remove"]);
+    expect(panel.textContent).toContain("turn on the Message Content intent");
+  });
+
+  test("an invite URL that is not a web page gets no link", async () => {
+    const page = await openAdmin({
+      ...botSet,
+      inviteUrl: "javascript:alert(1)",
+    });
+    expect(
+      page.querySelector('[aria-label="Discord bot"]')?.querySelector("a"),
+    ).toBeNull();
+  });
+
+  test("Set token asks for reauth before the PUT, sends the token, clears the field, and never shows the token", async () => {
+    const page = await openAdmin({ configured: false });
+    net.answer(`PUT ${BOT_PATH}`, { status: 200, body: botSet });
+    await submitToken(page);
+    expect(prompts).toBe(1);
+    expect(sentAtPrompt).toEqual([0]);
+    expect(net.sent(`PUT ${BOT_PATH}`).map((c) => c.body)).toEqual([
+      { botToken },
+    ]);
+    expect(tokenField(page).value).toBe("");
+    expect(shows(page, botToken)).toBe(false);
+    expect(page.textContent).toContain("HD Helper");
+    expect(buttons(page)).toEqual(["Replace token", "Remove"]);
+  });
+
+  test("a refused token shows the server's text, and the field is still cleared", async () => {
+    await reauthenticated();
+    const page = await openAdmin({ configured: false });
+    net.answer(`PUT ${BOT_PATH}`, {
+      status: 400,
+      body: {
+        error: {
+          code: "invalid-request",
+          message: "Discord refused the bot token.",
+        },
+      },
+    });
+    await submitToken(page);
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(
+      "Discord refused the bot token.",
+    );
+    expect(tokenField(page).value).toBe("");
+    expect(shows(page, botToken)).toBe(false);
+  });
+
+  test("a cancelled reauth sends no PUT, and the field is cleared", async () => {
+    confirmReauth = false;
+    const page = await openAdmin({ configured: false });
+    await submitToken(page);
+    expect(prompts).toBe(1);
+    expect(changesSent()).toBe(0);
+    expect(tokenField(page).value).toBe("");
+  });
+
+  test("an empty token sends nothing", async () => {
+    const page = await openAdmin({ configured: false });
+    await submitToken(page, "   ");
+    expect(prompts).toBe(0);
+    expect(changesSent()).toBe(0);
+  });
+
+  test("Remove asks first, then reauth, then sends DELETE and shows not set", async () => {
+    const page = await openAdmin(botSet);
+    net.answer(`DELETE ${BOT_PATH}`, { status: 204 });
+    await step(() => button(page, "Remove").click());
+    await settle();
+    expect(asked).toHaveLength(1);
+    expect(prompts).toBe(1);
+    expect(sentAtPrompt).toEqual([0]);
+    expect(net.sent(`DELETE ${BOT_PATH}`)).toHaveLength(1);
+    expect(page.querySelector(".badge")?.textContent).toBe("Not set");
+    expect(buttons(page)).toEqual(["Set token"]);
+  });
+
+  test("Remove sends nothing when the admin does not confirm, or cancels reauth", async () => {
+    confirmAnswer = false;
+    const page = await openAdmin(botSet);
+    await step(() => button(page, "Remove").click());
+    await settle();
+    expect(prompts).toBe(0);
+    expect(changesSent()).toBe(0);
+    confirmAnswer = true;
+    confirmReauth = false;
+    await step(() => button(page, "Remove").click());
+    await settle();
+    expect(prompts).toBe(1);
+    expect(changesSent()).toBe(0);
+    expect(page.textContent).toContain("HD Helper");
+  });
+});
+
+describe("project Discord settings and channel allowlist", () => {
+  const path = "/api/projects/proj-1/integrations";
+  const channelsPath = `${path}/discord/channels`;
+  const general: DiscordChannel = {
+    id: "1310000000000000001",
+    name: "general",
+    guildId: "1320000000000000001",
+  };
+  const agents: DiscordChannel = {
+    id: "1310000000000000002",
+    name: "agents",
+    guildId: "1320000000000000001",
+  };
+  async function openProject(
+    rows: ProjectIntegration[],
+    channels: DiscordChannel[],
+    available = true,
+  ) {
+    net.answer(`GET ${path}`, { status: 200, body: { integrations: rows } });
+    net.answer(
+      "GET /api/integrations",
+      listOf(notion("connected"), discord(available)),
+    );
+    net.answer(`GET ${channelsPath}`, { status: 200, body: { channels } });
+    const page = await render(<ProjectIntegrations projectId="proj-1" />);
+    await step(() => {
+      const details = page.querySelector("details") as HTMLDetailsElement;
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    await settle();
+    return page;
+  }
+  const discordRow = (page: Element) =>
+    page.querySelector(
+      'li[aria-label="Project integration Discord"]',
+    ) as Element;
+  const discordBox = (page: Element) =>
+    discordRow(page).querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement;
+  const editor = (page: Element) =>
+    page.querySelector(
+      'fieldset[aria-label="Discord channels"]',
+    ) as HTMLFieldSetElement;
+  const channelNames = (page: Element) =>
+    [...editor(page).querySelectorAll("li")].map(
+      (li) => li.querySelector("span")?.textContent,
+    );
+  const idField = (page: Element) =>
+    editor(page).querySelector(
+      'input[aria-label="Channel ID"]',
+    ) as HTMLInputElement;
+  async function addChannel(page: Element, id: string) {
+    await step(() => typeInto(idField(page), id));
+    await step(() => button(page, "Add channel").click());
+    await settle();
+  }
+  const answerChannels = (channels: DiscordChannel[]) =>
+    net.answer(`PUT ${channelsPath}`, { status: 200, body: { channels } });
+
+  test("Discord is a project row with on or off and read-only or read and write", async () => {
+    const page = await openProject([{ name: "discord", write: true }], []);
+    expect(discordBox(page).checked).toBe(true);
+    expect(
+      (discordRow(page).querySelector("select") as HTMLSelectElement).value,
+    ).toBe("write");
+    net.answer(`PUT ${path}`, { status: 200, body: { integrations: [] } });
+    await step(() => discordBox(page).click());
+    await settle();
+    expect(prompts).toBe(1);
+    expect(sentAtPrompt).toEqual([0]);
+    expect(net.sent(`PUT ${path}`).map((c) => c.body)).toEqual([
+      { integrations: [] },
+    ]);
+    expect(discordBox(page).checked).toBe(false);
+  });
+
+  test("bot not set: says that an admin must set it up, and the editor and the box are off", async () => {
+    const page = await openProject([], [general], false);
+    expect(editor(page).textContent).toContain(
+      "An admin must set up the Discord bot.",
+    );
+    expect(editor(page).disabled).toBe(true);
+    expect(discordBox(page).disabled).toBe(true);
+    // The list stays when the bot is removed, so it still shows.
+    expect(channelNames(page)).toEqual([`#general ${general.id}`]);
+  });
+
+  test("bot set: the editor is on, with no admin note", async () => {
+    const page = await openProject([], [general]);
+    expect(editor(page).disabled).toBe(false);
+    expect(editor(page).textContent).not.toContain("An admin must");
+    expect(discordBox(page).disabled).toBe(false);
+  });
+
+  test("an empty allowlist says so", async () => {
+    const page = await openProject([], []);
+    expect(editor(page).textContent).toContain("No channels yet.");
+    expect(channelNames(page)).toEqual([]);
+  });
+
+  test("with channels: each name and ID, with Remove", async () => {
+    const page = await openProject([], [general, agents]);
+    expect(channelNames(page)).toEqual([
+      `#general ${general.id}`,
+      `#agents ${agents.id}`,
+    ]);
+    expect(buttons(editor(page))).toEqual(["Remove", "Remove", "Add channel"]);
+  });
+
+  test("Add asks for reauth before the PUT, sends the whole list, shows the answer, and clears the field", async () => {
+    const page = await openProject([], [general]);
+    // The server's answer, with its names, is what the page shows.
+    answerChannels([general, { ...agents, name: "agents-from-discord" }]);
+    await addChannel(page, ` ${agents.id} `);
+    expect(prompts).toBe(1);
+    expect(sentAtPrompt).toEqual([0]);
+    expect(net.sent(`PUT ${channelsPath}`).map((c) => c.body)).toEqual([
+      { channelIds: [general.id, agents.id] },
+    ]);
+    expect(channelNames(page)).toEqual([
+      `#general ${general.id}`,
+      `#agents-from-discord ${agents.id}`,
+    ]);
+    expect(idField(page).value).toBe("");
+  });
+
+  test("a refused channel shows the server's 400 text, and keeps the list and the field", async () => {
+    await reauthenticated();
+    const page = await openProject([], [general]);
+    const voice = "1310000000000000004";
+    const refusal = `The channel ${voice} is not a text or announcement channel. Only these can be on the list; a thread is allowed by its channel.`;
+    net.answer(`PUT ${channelsPath}`, {
+      status: 400,
+      body: { error: { code: "invalid-request", message: refusal } },
+    });
+    await addChannel(page, voice);
+    expect(editor(page).querySelector('[role="alert"]')?.textContent).toBe(
+      refusal,
+    );
+    expect(channelNames(page)).toEqual([`#general ${general.id}`]);
+    expect(idField(page).value).toBe(voice);
+  });
+
+  test("Remove sends the list without the channel, with reauth", async () => {
+    const page = await openProject([], [general, agents]);
+    answerChannels([agents]);
+    await step(() =>
+      button(
+        editor(page).querySelector(
+          `li[aria-label="Discord channel general"]`,
+        ) as Element,
+        "Remove",
+      ).click(),
+    );
+    await settle();
+    expect(prompts).toBe(1);
+    expect(net.sent(`PUT ${channelsPath}`).map((c) => c.body)).toEqual([
+      { channelIds: [agents.id] },
+    ]);
+    expect(channelNames(page)).toEqual([`#agents ${agents.id}`]);
+  });
+
+  test("a cancelled reauth sends no PUT and keeps the list", async () => {
+    confirmReauth = false;
+    const page = await openProject([], [general]);
+    await addChannel(page, agents.id);
+    expect(prompts).toBe(1);
+    expect(net.sent(`PUT ${channelsPath}`)).toHaveLength(0);
+    expect(channelNames(page)).toEqual([`#general ${general.id}`]);
+  });
+
+  test("an ID that is not a snowflake, or one on the list already, sends nothing", async () => {
+    const page = await openProject([], [general]);
+    await addChannel(page, "general");
+    expect(editor(page).querySelector('[role="alert"]')?.textContent).toBe(
+      "A Discord channel ID has 17 to 20 digits.",
+    );
+    await addChannel(page, general.id);
+    expect(editor(page).querySelector('[role="alert"]')?.textContent).toBe(
+      "This channel is on the list already.",
+    );
+    expect(prompts).toBe(0);
+    expect(changesSent()).toBe(0);
   });
 });

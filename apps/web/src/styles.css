@@ -1587,3 +1587,16 @@ button.link:hover:not(:disabled) {
 .project-integrations .check {
   margin: 0;
 }
+
+/* The Discord channel allowlist of a project (#497 part 2). */
+.discord-channels {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin: 0.5rem 0 0;
+  padding: 0.5rem 0.75rem;
+}
+
+.discord-channels legend {
+  font-weight: 600;
+  padding: 0 0.25rem;
+}

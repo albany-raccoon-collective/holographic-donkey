@@ -2,6 +2,8 @@ import {
   type AgentEvent,
   CreatePeerRequestSchema,
   CreatePeerTokenRequestSchema,
+  type DiscordBotResponse,
+  type DiscordChannel,
   type Effort,
   EffortSchema,
   EnvNameSchema,
@@ -17,6 +19,8 @@ import {
   type PeerView,
   type PendingWakeup,
   type ProjectIntegration,
+  PutDiscordBotSchema,
+  PutDiscordChannelsSchema,
   PutProjectIntegrationsSchema,
   recordedAgentEvents,
   type ServicesReport,
@@ -781,6 +785,49 @@ export function createFakeApi({
   /** The integrations that each project's threads can use, by project ID. */
   const projectIntegrations = new Map<string, ProjectIntegration[]>([
     ["proj-1", [{ name: "notion", write: false }]],
+  ]);
+  /**
+   * The server's Discord bot (#496). The fake keeps no token, only whether
+   * one is set. A token with the word "bad" acts as a token that Discord
+   * refuses.
+   */
+  let discordBotSet = true;
+  const discordBot = (): DiscordBotResponse => {
+    if (!discordBotSet) return { configured: false };
+    const botUserId = "1300000000000000001";
+    return {
+      configured: true,
+      botUserId,
+      botName: "HD Helper",
+      inviteUrl: `https://discord.com/oauth2/authorize?client_id=${botUserId}&scope=bot&permissions=274877975552`,
+    };
+  };
+  /**
+   * The channels that the fake's Discord knows. A voice channel is
+   * refused, as the server refuses it.
+   */
+  const discordChannelsKnown = new Map<
+    string,
+    DiscordChannel & { type: number }
+  >(
+    [
+      ["1310000000000000001", "general", 0],
+      ["1310000000000000002", "agents", 0],
+      ["1310000000000000003", "releases", 5],
+      ["1310000000000000004", "standup", 2],
+    ].map(([id, name, type]) => [
+      id as string,
+      {
+        id: id as string,
+        name: name as string,
+        guildId: "1320000000000000001",
+        type: type as number,
+      },
+    ]),
+  );
+  /** The Discord channel allowlist of each project, by project ID. */
+  const discordAllowlists = new Map<string, string[]>([
+    ["proj-1", ["1310000000000000001"]],
   ]);
   projects.set("proj-2", {
     id: "proj-2",
@@ -3391,6 +3438,7 @@ export function createFakeApi({
     projects.delete(project.id);
     secrets.delete(secretScope("project", project.id));
     projectIntegrations.delete(project.id);
+    discordAllowlists.delete(project.id);
     return json(204, null);
   });
   route("GET", "/api/projects/:id/secrets", active, (c) => {
@@ -3431,16 +3479,19 @@ export function createFakeApi({
   route("GET", "/api/integrations", active, (c) => {
     const mine = grants.get(c.me().user.id);
     return json(200, {
-      integrations: UserIntegrationNameSchema.options.map((name) => {
-        const grant = mine?.get(name);
-        return {
-          name,
-          available: servedIntegrations.has(name),
-          state: grant?.state ?? "not-connected",
-          connectedAt: grant?.connectedAt ?? null,
-          lastUsedAt: grant?.lastUsedAt ?? null,
-        };
-      }),
+      integrations: [
+        ...UserIntegrationNameSchema.options.map((name) => {
+          const grant = mine?.get(name);
+          return {
+            name,
+            available: servedIntegrations.has(name),
+            state: grant?.state ?? "not-connected",
+            connectedAt: grant?.connectedAt ?? null,
+            lastUsedAt: grant?.lastUsedAt ?? null,
+          };
+        }),
+        { name: "discord" as const, available: discordBotSet },
+      ],
     });
   });
   route(
@@ -3535,6 +3586,100 @@ export function createFakeApi({
       }
       projectIntegrations.set(project.id, parsed.data.integrations);
       return json(200, { integrations: parsed.data.integrations });
+    },
+    { reauth: true },
+  );
+
+  // Discord (#496), with the server's admin, owner, and reauth rules.
+
+  route(
+    "GET",
+    "/api/admin/integrations/discord",
+    active,
+    () => json(200, discordBot()),
+    { admin: true },
+  );
+  route(
+    "PUT",
+    "/api/admin/integrations/discord",
+    active,
+    (c) => {
+      const parsed = PutDiscordBotSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "The bot token is wrong.");
+      }
+      if (parsed.data.botToken.includes("bad")) {
+        return fail(400, "invalid-request", "Discord refused the bot token.");
+      }
+      discordBotSet = true;
+      return json(200, discordBot());
+    },
+    { admin: true, reauth: true },
+  );
+  route(
+    "DELETE",
+    "/api/admin/integrations/discord",
+    active,
+    () => {
+      discordBotSet = false;
+      return json(204, null);
+    },
+    { admin: true, reauth: true },
+  );
+  const allowlistOf = (projectId: string): DiscordChannel[] =>
+    (discordAllowlists.get(projectId) ?? []).flatMap((id) => {
+      const known = discordChannelsKnown.get(id);
+      return known
+        ? [{ id: known.id, name: known.name, guildId: known.guildId }]
+        : [];
+    });
+  route(
+    "GET",
+    "/api/projects/:id/integrations/discord/channels",
+    active,
+    (c) => {
+      const project = ownProject(c);
+      if (!project) return notFound();
+      return json(200, { channels: allowlistOf(project.id) });
+    },
+  );
+  route(
+    "PUT",
+    "/api/projects/:id/integrations/discord/channels",
+    active,
+    (c) => {
+      const project = ownProject(c);
+      if (!project) return notFound();
+      const parsed = PutDiscordChannelsSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "The channel list is wrong.");
+      }
+      if (!discordBotSet) {
+        return fail(
+          409,
+          "conflict",
+          "No Discord bot is set. An admin sets it first.",
+        );
+      }
+      for (const id of parsed.data.channelIds) {
+        const known = discordChannelsKnown.get(id);
+        if (!known) {
+          return fail(
+            400,
+            "invalid-request",
+            `The channel ${id} does not exist, or the bot cannot see it.`,
+          );
+        }
+        if (known.type !== 0 && known.type !== 5) {
+          return fail(
+            400,
+            "invalid-request",
+            `The channel ${id} is not a text or announcement channel. Only these can be on the list; a thread is allowed by its channel.`,
+          );
+        }
+      }
+      discordAllowlists.set(project.id, parsed.data.channelIds);
+      return json(200, { channels: allowlistOf(project.id) });
     },
     { reauth: true },
   );

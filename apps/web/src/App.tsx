@@ -15,7 +15,10 @@ import {
   LoginPage,
   SecondFactorPage,
 } from "./pages/auth.tsx";
-import { IntegrationsPage } from "./pages/integrations.tsx";
+import {
+  AdminIntegrationsPage,
+  IntegrationsPage,
+} from "./pages/integrations.tsx";
 import { PeersPage } from "./pages/peers.tsx";
 import { GithubPage, ProjectsPage } from "./pages/projects.tsx";
 import { ReauthDialog, SecurityPage } from "./pages/security.tsx";
@@ -225,6 +228,9 @@ function ActivePage({
       return <PeersPage me={user} threads={threads} />;
     case "/admin":
       if (user.isAdmin) return <AdminPage currentUserId={user.id} />;
+      break;
+    case "/admin/integrations":
+      if (user.isAdmin) return <AdminIntegrationsPage />;
   }
   return (
     <>

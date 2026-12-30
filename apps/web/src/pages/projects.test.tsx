@@ -643,6 +643,7 @@ describe("project template", () => {
     const other = await openProjects("user-bob");
     expect(other.querySelector(".project-integrations")).toBeNull();
     expect(net.sent("GET /api/projects/proj-1/integrations")).toHaveLength(0);
+    expect(net.calls.filter((c) => c.path.includes("/discord/"))).toEqual([]);
   });
 
   test("has no re-point control for a user who is not the owner", async () => {

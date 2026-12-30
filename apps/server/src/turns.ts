@@ -2136,6 +2136,15 @@ export class Turns {
       };
     }
     const { repo, permission } = request.request;
+    // The `gh` token (#993) is not served yet: #269 adds its path, only for
+    // a running turn. It must never go to the git path below, which serves
+    // a clone before a turn runs and caches tokens for the husk.
+    if (permission === "gh") {
+      return refuse(
+        "unavailable",
+        "The gh token is not served yet (#269). Use GH_TOKEN.",
+      );
+    }
     // GitHub tokens, like turn tokens, are served only while a turn runs.
     // One exception: a spawn clones the repo before its turn runs. So a
     // creating husk whose thread has a queued turn gets a read token, and the

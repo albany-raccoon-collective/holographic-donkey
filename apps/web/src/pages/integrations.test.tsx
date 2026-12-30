@@ -183,6 +183,55 @@ describe("Settings › Integrations: states", () => {
     expect(buttons(discordCard)).toEqual([]);
   });
 
+  test("a bad setting (#1024): the problem as plain text, with no Connect button", async () => {
+    const problem = "OAUTH_CLIENT_ID_URL is not set. <b>bold</b>";
+    const page = await openPage(
+      notion("not-connected"),
+      { ...amp, problem },
+      { name: "discord", available: false, problem },
+    );
+    for (const label of ["Amp", "Discord"]) {
+      const off = card(page, label);
+      expect(
+        [...off.querySelectorAll(".badge")].map((b) => b.textContent),
+      ).toEqual(["Not available"]);
+      expect(off.querySelector(".notice")?.textContent).toBe(
+        `Not available: ${problem}`,
+      );
+      // The text is not HTML.
+      expect(off.querySelector("b")).toBeNull();
+      expect(off.textContent).not.toContain("yet");
+      expect(buttons(off)).toEqual([]);
+    }
+    expect(buttons(card(page, "Notion"))).toEqual(["Connect"]);
+    expect(card(page, "Notion").textContent).not.toContain("Not available");
+  });
+
+  test("a bad setting (#1024): no Connect even if the view says available, and a grant can still be removed", async () => {
+    const problem = "NOTION_MCP_URL must be an https URL.";
+    let page = await openPage({ ...notion("not-connected"), problem });
+    expect(buttons(card(page, "Notion"))).toEqual([]);
+    page = await openPage({ ...notion("needs-sign-in", false), problem });
+    const notionCard = card(page, "Notion");
+    expect(buttons(notionCard)).toEqual(["Disconnect"]);
+    expect(notionCard.querySelector(".notice:last-child")?.textContent).toBe(
+      `Not available: ${problem}`,
+    );
+  });
+
+  test("not available with no problem keeps its look (#1024)", async () => {
+    const page = await openPage(amp, discord(false));
+    const ampCard = card(page, "Amp");
+    expect(ampCard.textContent).toContain(
+      "This server does not have the Amp integration yet.",
+    );
+    expect(ampCard.textContent).not.toContain("Not available:");
+    expect(card(page, "Discord").textContent).not.toContain("Not available:");
+    expect(card(page, "Discord").querySelector(".badge")?.textContent).toBe(
+      "Not available yet",
+    );
+  });
+
   test("a grant of an integration that is not served can still be removed", async () => {
     const page = await openPage(notion("connected", false));
     expect(buttons(card(page, "Notion"))).toEqual(["Disconnect"]);

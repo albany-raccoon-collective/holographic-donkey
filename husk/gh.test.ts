@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -263,3 +264,39 @@ test("the wrapper gives gh its arguments and its exit code", async () => {
   const run = await gh(["run", "view", "--log", "a b"], { FAKE_GH_EXIT: "3" });
   expect(run).toMatchObject({ code: 3, stdout: "ok: run view --log a b\n" });
 });
+
+test("a signal to the wrapper goes to gh, and the wrapper ends by the same signal", async () => {
+  // A gh that waits, and on SIGTERM records it and ends by SIGTERM.
+  const waitingGh = join(dir, "gh-waits");
+  const ready = join(dir, "gh-ready");
+  const got = join(dir, "gh-signal");
+  rmSync(ready, { force: true });
+  rmSync(got, { force: true });
+  writeFileSync(
+    waitingGh,
+    `#!/bin/sh
+trap 'echo TERM > "${got}"; trap - TERM; kill -TERM $$' TERM
+echo ready > "${ready}"
+while :; do sleep 0.05; done
+`,
+  );
+  chmodSync(waitingGh, 0o755);
+  const proc = Bun.spawn(["node", SCRIPT, "run", "watch"], {
+    env: {
+      PATH: process.env.PATH ?? "",
+      HD_RELAY_SOCKET: socket,
+      HD_GH_PATH: waitingGh,
+      HD_GH_REPO_DIR: repoDir,
+      HD_TURN_ID: TURN,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const deadline = Date.now() + 5000;
+  while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(20);
+  expect(existsSync(ready)).toBe(true);
+  proc.kill("SIGTERM");
+  await proc.exited;
+  expect(readFileSync(got, "utf8")).toBe("TERM\n");
+  expect(proc.signalCode).toBe("SIGTERM");
+}, 10_000);

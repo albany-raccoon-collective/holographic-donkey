@@ -41,6 +41,7 @@ import {
   OLD_RUNNER_EFFORT_NOTICE,
   RESTORE_MESSAGE_MAX,
   RUNNER_NO_START_REASON,
+  TURN_TOKEN_TTL_MS,
   Turns,
 } from "./turns.ts";
 
@@ -1768,6 +1769,237 @@ describe("GitHub tokens", () => {
     expect(late).toMatchObject({
       ok: false,
       error: { code: "no-active-turn" },
+    });
+  });
+
+  describe("the relay gh token (#269)", () => {
+    /** alice's turn on a thread of a project with `identity`, running. */
+    async function ghTurn(identity: "creator" | "bot" = "creator") {
+      const shared = await sharedThread(identity);
+      const host = await connectHost(h, "host-1", {
+        runner: { autoComplete: false },
+      });
+      const turnId = crypto.randomUUID();
+      await shared.alice.client.req(
+        "POST",
+        `/api/threads/${shared.threadId}/messages`,
+        { turnId, text: "Open the PR" },
+      );
+      const runner = await runnerOf(host, shared.threadId, turnId);
+      const [husk] = await h.db.query<{ id: string }>(
+        "SELECT id FROM husks WHERE thread_id = $1",
+        [shared.threadId],
+      );
+      return { ...shared, host, turnId, runner, huskId: husk?.id as string };
+    }
+
+    /** The runner of the thread's husk, when it runs the turn. */
+    async function runnerOf(
+      host: Awaited<ReturnType<typeof connectHost>>,
+      threadId: string,
+      turnId: string,
+    ) {
+      let huskId = "";
+      await until(async () => {
+        const [row] = await h.db.query<{ id: string }>(
+          "SELECT id FROM husks WHERE thread_id = $1",
+          [threadId],
+        );
+        huskId = row?.id ?? "";
+        return huskId !== "" && host.runners.has(huskId);
+      });
+      const runner = host.runnerFor(huskId);
+      await until(() => runner.running.has(turnId));
+      return runner;
+    }
+
+    const ghAsk = (
+      t: Awaited<ReturnType<typeof ghTurn>>,
+      huskId = t.huskId,
+      turnId = t.turnId,
+    ) =>
+      t.host.agent.requestGithubToken(
+        huskId,
+        { repo: REPO, permission: "gh" },
+        turnId,
+      );
+
+    const ghMade = () =>
+      h.github.scoped.filter((s) => s.permission === "gh").length +
+      h.github.minted.filter((m) => m.permission === "gh").length;
+
+    test("a husk that names the running turn of another husk on the same host gets no gh token", async () => {
+      const a = await ghTurn();
+      const other = await a.alice.client.req("POST", "/api/threads", {
+        projectId: a.projectId,
+        title: "Other work",
+      });
+      expect(other.status).toBe(201);
+      const otherThread = other.body.thread.id as string;
+      const otherTurn = crypto.randomUUID();
+      await a.alice.client.req("POST", `/api/threads/${otherThread}/messages`, {
+        turnId: otherTurn,
+        text: "Other",
+      });
+      await runnerOf(a.host, otherThread, otherTurn);
+      const [otherHusk] = await h.db.query<{ id: string }>(
+        "SELECT id FROM husks WHERE thread_id = $1",
+        [otherThread],
+      );
+      expect(otherHusk?.id).not.toBe(a.huskId);
+      const made = ghMade();
+      // Husk A names the turn of husk B, and B names the turn of A.
+      expect(await ghAsk(a, a.huskId, otherTurn)).toMatchObject({
+        ok: false,
+        error: { code: "no-active-turn" },
+      });
+      expect(await ghAsk(a, otherHusk?.id as string, a.turnId)).toMatchObject({
+        ok: false,
+        error: { code: "no-active-turn" },
+      });
+      expect(ghMade()).toBe(made);
+      // Each husk still gets the token of its own turn.
+      expect(await ghAsk(a)).toMatchObject({
+        ok: true,
+        token: a.runner.ghTokens.get(a.turnId),
+      });
+    });
+
+    test("after a re-point during the turn, the gh token is a new one for the new repo, and the old one is revoked", async () => {
+      const t = await ghTurn();
+      const first = t.runner.ghTokens.get(t.turnId) as string;
+      expect(await ghAsk(t)).toMatchObject({ ok: true, token: first });
+      const MOVED = "new-org/renamed-repo";
+      h.github.reach.set("alice-gh", [
+        {
+          id: 9001,
+          repo: MOVED,
+          private: true,
+          defaultBranch: "main",
+          installationId: 88,
+        },
+      ]);
+      const moved = await t.alice.client.req(
+        "PATCH",
+        `/api/projects/${t.projectId}`,
+        { repo: MOVED },
+      );
+      expect(moved.status).toBe(200);
+      // The husk's clone still has the old name, which is allowed.
+      const after = await ghAsk(t);
+      if (!after.ok || after.kind !== "github") throw new Error("no token");
+      expect(after.token).not.toBe(first);
+      expect(h.github.scoped.at(-1)).toMatchObject({
+        token: after.token,
+        repo: MOVED,
+        permission: "gh",
+      });
+      await until(() => h.github.revoked.some((r) => r.token === first));
+      expect(await ghAsk(t)).toMatchObject({ token: after.token });
+    });
+
+    test("after a change from the creator to the bot during the turn, the gh token is the bot's, and the creator's is revoked", async () => {
+      const t = await ghTurn("creator");
+      const first = t.runner.ghTokens.get(t.turnId) as string;
+      expect(await ghAsk(t)).toMatchObject({
+        ok: true,
+        token: first,
+        identity: { kind: "creator", login: "alice-gh" },
+      });
+      const toBot = await t.alice.client.req(
+        "PATCH",
+        `/api/projects/${t.projectId}`,
+        { githubIdentity: "bot" },
+      );
+      expect(toBot.status).toBe(200);
+      const after = await ghAsk(t);
+      expect(after).toMatchObject({
+        ok: true,
+        identity: { kind: "bot", login: h.github.botLogin },
+      });
+      if (!after.ok || after.kind !== "github") throw new Error("no token");
+      expect(after.token).not.toBe(first);
+      expect(h.github.minted.at(-1)).toEqual({
+        installationId: 77,
+        repo: REPO,
+        permission: "gh",
+      });
+      await until(() => h.github.revoked.some((r) => r.token === first));
+      expect(h.github.revoked).toContainEqual({
+        token: first,
+        identity: "creator",
+      });
+    });
+
+    test("a running turn whose turn token expired gets no gh token", async () => {
+      const t = await ghTurn();
+      expect(await ghAsk(t)).toMatchObject({ ok: true });
+      h.advance(TURN_TOKEN_TTL_MS + 60_000);
+      const [turn] = await h.db.query(
+        "SELECT status FROM turns WHERE id = $1",
+        [t.turnId],
+      );
+      expect(turn?.status).toBe("running");
+      const made = ghMade();
+      expect(await ghAsk(t)).toMatchObject({
+        ok: false,
+        error: { code: "no-active-turn" },
+      });
+      expect(ghMade()).toBe(made);
+    });
+
+    test("a turn that ends while GitHub makes its new gh token gets that token revoked, not served or kept", async () => {
+      const t = await ghTurn();
+      const first = t.runner.ghTokens.get(t.turnId) as string;
+      // The first token expires soon, so the next request makes a new one.
+      h.advance(56 * 60 * 1000);
+      let release = () => {};
+      h.github.hold = new Promise((resolve) => {
+        release = resolve;
+      });
+      // Straight to Turns: the hub answers a host's frames in order, so a
+      // request through the host would hold back the runner's turn.ended.
+      const asked = h.app.services.turns.token("host-1", {
+        type: "token.request",
+        requestId: crypto.randomUUID(),
+        huskId: t.huskId,
+        request: {
+          kind: "github",
+          repo: REPO,
+          permission: "gh",
+          turnId: t.turnId,
+        },
+      });
+      await until(() => h.github.holding === 1);
+      await t.alice.client.req(
+        "POST",
+        `/api/threads/${t.threadId}/turns/${t.turnId}/cancel`,
+        {},
+      );
+      await until(
+        async () =>
+          (await turns(t.alice, t.threadId))[0]?.status === "cancelled",
+      );
+      release();
+      expect(await asked).toMatchObject({
+        ok: false,
+        error: { code: "no-active-turn" },
+      });
+      const made = h.github.scoped.filter((s) => s.permission === "gh");
+      expect(made).toHaveLength(2);
+      const late = made[1]?.token as string;
+      await until(() => h.github.revoked.length === 2);
+      expect(h.github.revoked).toEqual(
+        expect.arrayContaining([
+          { token: first, identity: "creator" },
+          { token: late, identity: "creator" },
+        ]),
+      );
+      expect(
+        await h.db.query(
+          "SELECT 1 FROM turn_tokens WHERE gh_token_sealed IS NOT NULL",
+        ),
+      ).toEqual([]);
     });
   });
 

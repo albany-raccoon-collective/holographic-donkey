@@ -66,6 +66,8 @@ export const ErrorCodeSchema = z.enum([
   "husk-is-shared",
   /** 409: a husk size that is larger than each registered host (#804). */
   "husk-size-too-large",
+  /** 409: a forget of a host that is connected now (#1006). */
+  "host-connected",
   "unsupported-media-type",
   "result-too-large",
   /** 413: a store value of more than `STORE_MAX_VALUE_BYTES` bytes (#773). */
@@ -606,6 +608,58 @@ export const AdminHostListResponseSchema = z.strictObject({
   hosts: z.array(HostInfoSchema),
 });
 export type AdminHostListResponse = z.infer<typeof AdminHostListResponseSchema>;
+
+/**
+ * `POST /api/admin/hosts/:id/forget` (#1006): admin only, with reauth, and an
+ * empty body. Use it only for a host that is gone for good. In one
+ * transaction, each husk on the host that is not deleted becomes deleted and
+ * no longer points at the host, so no `wake` or restore goes to the host
+ * again. Each queued or running turn of those husks fails with
+ * `FORGOT_HOST_MESSAGE`, and each of their threads gets a notice with the same
+ * text and the kind `HOST_FORGOTTEN_KIND`. The next message to such a thread
+ * starts a new husk on a host that is online, with no restore. The host row
+ * and its token stay.
+ * An unknown host gets 404 `not-found`. A host that is connected now gets 409
+ * `host-connected`, and nothing changes.
+ */
+export const ForgetHostRequestSchema = z.object({});
+export type ForgetHostRequest = z.input<typeof ForgetHostRequestSchema>;
+
+/**
+ * The answer of `POST /api/admin/hosts/:id/forget` (#1006).
+ * `husks`: how many husks became deleted.
+ * `turns`: how many queued or running turns failed.
+ * A second forget of the same host answers 0 and 0.
+ */
+export const ForgetHostResponseSchema = z.strictObject({
+  husks: z.int().min(0),
+  turns: z.int().min(0),
+});
+export type ForgetHostResponse = z.infer<typeof ForgetHostResponseSchema>;
+
+/**
+ * The input of the MCP tool `forget_host` (#1006): the `id` of the host, as in
+ * `GET /api/admin/hosts`. The tool is admin only and has the rules of
+ * `POST /api/admin/hosts/:id/forget`.
+ */
+export const ForgetHostToolInputSchema = z.object({
+  hostId: IdSchema,
+});
+export type ForgetHostToolInput = z.input<typeof ForgetHostToolInputSchema>;
+
+/** The result of the MCP tool `forget_host` (#1006): as the route's answer. */
+export const ForgetHostToolResultSchema = ForgetHostResponseSchema;
+export type ForgetHostToolResult = ForgetHostResponse;
+
+/**
+ * The reason of each turn that a forget of a host fails, and the message of
+ * the notice in each of its threads (#1006).
+ */
+export const FORGOT_HOST_MESSAGE =
+  "An admin forgot the husk's host. Work that was not pushed is lost.";
+
+/** The `ThreadNotice.kind` of the notice of a forget of a host (#1006). */
+export const HOST_FORGOTTEN_KIND = "host-forgotten";
 
 /** The auto-update state that `hd-setup` pushes into hd-control (#67). */
 export const AutoUpdateInfoSchema = z.strictObject({

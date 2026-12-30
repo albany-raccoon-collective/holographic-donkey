@@ -81,18 +81,7 @@ export async function threadView(
   status: HuskViewStatus,
   wakesAt?: Date,
 ): Promise<Thread | undefined> {
-  // A subthread shows the husk, the restore block, and the visibility of
-  // its owner (#613, #718).
-  const row = await one(
-    db,
-    `SELECT t.*, p.repo, o.visibility AS owner_visibility,
-       o.restore_failed_at AS husk_restore_failed_at,
-       o.restore_failed_message AS husk_restore_failed_message
-     FROM threads t JOIN projects p ON p.id = t.project_id
-     JOIN threads o ON o.id = ${huskOwnerOf("t")}
-     WHERE t.id = $1`,
-    [threadId],
-  );
+  const row = await one(db, `${VIEW_ROW_SQL} WHERE t.id = $1`, [threadId]);
   if (!row) return undefined;
   const huskThreadId = (row.husk_thread_id as string | null) ?? null;
   const members = await db.query(
@@ -102,16 +91,10 @@ export async function threadView(
   );
   const husk = await one(
     db,
-    `SELECT h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at,
-       ${WAKE_HOLD} AS wake_hold,
-       ho.instance_kind AS host_instance_kind
-     FROM husks h LEFT JOIN hosts ho ON ho.id = h.host_id
-     WHERE h.thread_id = $1 ORDER BY h.created_at DESC LIMIT 1`,
+    `SELECT ${VIEW_HUSK_SQL} WHERE h.thread_id = $1
+     ORDER BY h.created_at DESC, h.id DESC LIMIT 1`,
     [huskThreadId ?? threadId],
   );
-  const deadlines = husk ? idleDeadlines(husk, settings) : undefined;
-  const iso = (ms: number | null | undefined) =>
-    ms == null ? null : new Date(ms).toISOString();
   const active = await one<{ id: string }>(
     db,
     "SELECT id FROM turns WHERE thread_id = $1 AND status = 'running' LIMIT 1",
@@ -129,6 +112,177 @@ export async function threadView(
       [threadId],
     )
   ).reverse();
+  return buildView(
+    {
+      row,
+      members,
+      husk,
+      activeTurnId: active?.id ?? null,
+      turnQueued: queued !== undefined,
+      notices,
+    },
+    settings,
+    viewerId,
+    status,
+    wakesAt && {
+      pendingWakeups: await pendingWakeups(db, threadId),
+      threadSubscriptions: await threadSubscriptions(db, threadId, wakesAt),
+    },
+  );
+}
+
+/**
+ * The `Thread` views of the threads `threadIds` for the user `viewerId`, as
+ * `threadView` makes them without `wakesAt`, by thread ID (#982). It runs
+ * the same number of queries for each number of threads: one for each kind
+ * of data. A thread that does not exist has no entry.
+ */
+export async function threadViews(
+  db: Db,
+  threadIds: string[],
+  settings: LifecycleSettings,
+  viewerId: string | null,
+  status: HuskViewStatus,
+): Promise<Map<string, Thread>> {
+  const views = new Map<string, Thread>();
+  if (threadIds.length === 0) return views;
+  const ids = JSON.stringify(threadIds);
+  const inIds = "IN (SELECT jsonb_array_elements_text($1::text::jsonb))";
+  const rows = await db.query(`${VIEW_ROW_SQL} WHERE t.id ${inIds}`, [ids]);
+  const members = groupBy(
+    await db.query(
+      `SELECT m.thread_id AS view_thread_id, u.* FROM thread_members m
+       JOIN users u ON u.id = m.user_id
+       WHERE m.thread_id ${inIds}
+       ORDER BY m.thread_id, m.added_at, u.username`,
+      [ids],
+    ),
+  );
+  // The newest husk of each husk owner: the thread, or the owner of a
+  // subthread (#613).
+  const owners = JSON.stringify([
+    ...new Set(rows.map((row) => huskOwnerKey(row))),
+  ]);
+  const husks = new Map(
+    (
+      await db.query(
+        `SELECT DISTINCT ON (h.thread_id) ${VIEW_HUSK_SQL}
+         WHERE h.thread_id ${inIds}
+         ORDER BY h.thread_id, h.created_at DESC, h.id DESC`,
+        [owners],
+      )
+    ).map((husk) => [husk.thread_id as string, husk]),
+  );
+  const active = new Map(
+    (
+      await db.query<{ thread_id: string; id: string }>(
+        `SELECT DISTINCT ON (thread_id) thread_id, id FROM turns
+         WHERE thread_id ${inIds} AND status = 'running'`,
+        [ids],
+      )
+    ).map((turn) => [turn.thread_id, turn.id]),
+  );
+  const queued = new Set(
+    (
+      await db.query<{ thread_id: string }>(
+        `SELECT DISTINCT thread_id FROM turns
+         WHERE thread_id ${inIds} AND status = 'queued'`,
+        [ids],
+      )
+    ).map((turn) => turn.thread_id),
+  );
+  // The last 50 notices of each thread, oldest first.
+  const notices = groupBy(
+    await db.query(
+      `SELECT view_thread_id, message, kind, created_at FROM (
+         SELECT thread_id AS view_thread_id, id, message, kind, created_at,
+           row_number() OVER (PARTITION BY thread_id ORDER BY id DESC) AS n
+         FROM thread_notices WHERE thread_id ${inIds}
+       ) last WHERE n <= 50 ORDER BY view_thread_id, id`,
+      [ids],
+    ),
+  );
+  for (const row of rows) {
+    const id = row.id as string;
+    views.set(
+      id,
+      buildView(
+        {
+          row,
+          members: members.get(id) ?? [],
+          husk: husks.get(huskOwnerKey(row)),
+          activeTurnId: active.get(id) ?? null,
+          turnQueued: queued.has(id),
+          notices: notices.get(id) ?? [],
+        },
+        settings,
+        viewerId,
+        status,
+      ),
+    );
+  }
+  return views;
+}
+
+/**
+ * The thread row of a view. A subthread shows the husk, the restore block,
+ * and the visibility of its owner (#613, #718).
+ */
+const VIEW_ROW_SQL = `SELECT t.*, p.repo, o.visibility AS owner_visibility,
+       o.restore_failed_at AS husk_restore_failed_at,
+       o.restore_failed_message AS husk_restore_failed_message
+     FROM threads t JOIN projects p ON p.id = t.project_id
+     JOIN threads o ON o.id = ${huskOwnerOf("t")}`;
+
+/**
+ * The columns and the tables of the husk row of a view, with the husk's
+ * archive time and wake hold. The newest husk of the husk owner counts.
+ */
+const VIEW_HUSK_SQL = `h.*, ${huskArchivedAt("h.thread_id")} AS husk_archived_at,
+       ${WAKE_HOLD} AS wake_hold,
+       ho.instance_kind AS host_instance_kind
+     FROM husks h LEFT JOIN hosts ho ON ho.id = h.host_id`;
+
+/** The thread that owns the husk of the view row `row`. */
+const huskOwnerKey = (row: Row) =>
+  ((row.husk_thread_id as string | null) ?? row.id) as string;
+
+/** Rows by their `view_thread_id`, in their order, without that column. */
+function groupBy(rows: Row[]): Map<string, Row[]> {
+  const groups = new Map<string, Row[]>();
+  for (const { view_thread_id, ...row } of rows) {
+    const id = view_thread_id as string;
+    const group = groups.get(id);
+    if (group) group.push(row);
+    else groups.set(id, [row]);
+  }
+  return groups;
+}
+
+/** The data of one thread view, from `threadView` or `threadViews`. */
+interface ViewData {
+  row: Row;
+  members: Row[];
+  /** The newest husk of the husk owner. */
+  husk: Row | undefined;
+  activeTurnId: string | null;
+  turnQueued: boolean;
+  /** The last 50 notices, oldest first. */
+  notices: Row[];
+}
+
+function buildView(
+  data: ViewData,
+  settings: LifecycleSettings,
+  viewerId: string | null,
+  status: HuskViewStatus,
+  wakes?: Pick<Thread, "pendingWakeups" | "threadSubscriptions">,
+): Thread {
+  const { row, members, husk, notices } = data;
+  const huskThreadId = (row.husk_thread_id as string | null) ?? null;
+  const deadlines = husk ? idleDeadlines(husk, settings) : undefined;
+  const iso = (ms: number | null | undefined) =>
+    ms == null ? null : new Date(ms).toISOString();
   return {
     id: row.id as string,
     projectId: row.project_id as string,
@@ -163,8 +317,8 @@ export async function threadView(
           ...status.hostStatus((husk.host_id as string | null) ?? null),
         }
       : null,
-    activeTurnId: active?.id ?? null,
-    turnQueued: queued !== undefined,
+    activeTurnId: data.activeTurnId,
+    turnQueued: data.turnQueued,
     archivedAt: row.archived_at
       ? new Date(row.archived_at as string).toISOString()
       : null,
@@ -184,10 +338,7 @@ export async function threadView(
       kind: (notice.kind as string | null) ?? null,
       at: new Date(notice.created_at as string).toISOString(),
     })),
-    ...(wakesAt && {
-      pendingWakeups: await pendingWakeups(db, threadId),
-      threadSubscriptions: await threadSubscriptions(db, threadId, wakesAt),
-    }),
+    ...wakes,
     createdAt: new Date(row.created_at as string).toISOString(),
     updatedAt: new Date(row.updated_at as string).toISOString(),
   };
@@ -280,16 +431,31 @@ export async function listThreads(
   userId: string,
   filter: ListThreadsFilter = {},
 ) {
+  return listedViews(s, userId, await listedThreads(s, userId, filter));
+}
+
+/** A thread of a list, before its view (#982). */
+export interface ListedThread {
+  id: string;
+  your_turn: boolean;
+  pinned_at: string | Date | null;
+  archived_at: string | Date | null;
+}
+
+/**
+ * The threads that `listThreads` lists, in its order, without their views
+ * (#982). `list_threads` makes the views of its page only.
+ */
+export async function listedThreads(
+  s: Services,
+  userId: string,
+  filter: ListThreadsFilter = {},
+): Promise<ListedThread[]> {
   const deleted = filter.deleted ?? false;
   if (deleted && filter.public) throw deletedAndPublic();
-  type ListRow = {
-    id: string;
-    your_turn: boolean;
-    pinned_at: string | Date | null;
-  };
-  const rows = filter.public
-    ? await s.db.query<ListRow>(
-        `SELECT t.id, false AS your_turn, p.pinned_at FROM threads t
+  return filter.public
+    ? await s.db.query<ListedThread>(
+        `SELECT t.id, false AS your_turn, p.pinned_at, t.archived_at FROM threads t
          LEFT JOIN thread_pins p ON p.thread_id = t.id AND p.user_id = $1
          WHERE t.deleted_at IS NULL AND ${visibilityOf("t")} <> 'private'
            AND NOT EXISTS (SELECT 1 FROM thread_members m
@@ -297,9 +463,9 @@ export async function listThreads(
          ORDER BY t.created_at DESC, t.id`,
         [userId],
       )
-    : await s.db.query<ListRow>(
-        `SELECT id, your_turn, pinned_at FROM (
-           SELECT t.id, t.created_at, coalesce(
+    : await s.db.query<ListedThread>(
+        `SELECT id, your_turn, pinned_at, archived_at FROM (
+           SELECT t.id, t.created_at, t.archived_at, coalesce(
              NOT EXISTS (SELECT 1 FROM turns q WHERE q.thread_id = t.id
                          AND q.status IN ('queued', 'running'))
              AND (SELECT max(e.ended_at) FROM turns e WHERE e.thread_id = t.id)
@@ -309,7 +475,7 @@ export async function listThreads(
            LEFT JOIN thread_pins p ON p.thread_id = t.id AND p.user_id = $1
            WHERE m.user_id = $1 AND (t.deleted_at IS NOT NULL) = $2
            UNION ALL
-           SELECT t.id, t.created_at, false, p.pinned_at
+           SELECT t.id, t.created_at, t.archived_at, false, p.pinned_at
            FROM thread_pins p JOIN threads t ON t.id = p.thread_id
            WHERE $3 AND NOT $2 AND p.user_id = $1 AND t.deleted_at IS NULL
              AND ${visibilityOf("t")} <> 'private'
@@ -319,17 +485,36 @@ export async function listThreads(
          ORDER BY created_at DESC, id`,
         [userId, deleted, filter.withPins ?? false],
       );
-  const threads = [];
-  for (const row of rows) {
-    threads.push({
-      ...(await foundView(s, row.id, userId)),
+}
+
+/**
+ * The views of the listed threads `rows`, in their order, with "your turn"
+ * and the pin of the user (#982). It makes all views with a fixed number of
+ * queries. A thread that is gone since the list gets 404, as its view does.
+ */
+export async function listedViews(
+  s: Services,
+  userId: string,
+  rows: ListedThread[],
+) {
+  const views = await threadViews(
+    s.db,
+    rows.map((row) => row.id),
+    s.config.lifecycle,
+    userId,
+    s.turns.viewStatus,
+  );
+  return rows.map((row) => {
+    const view = views.get(row.id);
+    if (!view) throw notFound();
+    return {
+      ...view,
       yourTurn: row.your_turn,
       pinned: row.pinned_at !== null,
       pinnedAt:
         row.pinned_at === null ? null : new Date(row.pinned_at).toISOString(),
-    });
-  }
-  return threads;
+    };
+  });
 }
 
 /**

@@ -51,7 +51,8 @@ import {
   cancelTurn,
   deleteHusk,
   getThread,
-  listThreads,
+  listedThreads,
+  listedViews,
   MESSAGE_FIELDS,
   readEvents,
   retryRestore,
@@ -338,38 +339,32 @@ export function mcpTools(s: Services): McpTool[] {
           public: publicOnly,
           offset,
         } = args as z.output<typeof ListThreadsToolInputSchema>;
-        const threads = (
-          await listThreads(s, caller.userId, { deleted, public: publicOnly })
-        )
-          .filter((t) => deleted || (t.archivedAt !== null) === archived)
-          .map((t) => ({
-            id: t.id,
-            title: t.title,
-            kind: t.kind,
-            huskThreadId: t.huskThreadId,
-            parentThreadId: t.parentThreadId,
-            projectId: t.projectId,
-            repo: t.repo,
-            activeTurnId: t.activeTurnId,
-            turnQueued: t.turnQueued,
-            yourTurn: t.yourTurn,
-            archivedAt: t.archivedAt,
-            deletedAt: t.deletedAt,
-            visibility: t.visibility,
-            member: t.member,
-            huskState: t.husk?.state ?? null,
-            updatedAt: t.updatedAt,
-          }));
-        const rest = threads.slice(offset);
-        return fitPage(
-          rest,
-          (kept) => ({
-            threads: kept,
-            more: kept.length < rest.length,
-            nextOffset: offset + kept.length,
-          }),
-          cutItem,
-        );
+        const listed = (
+          await listedThreads(s, caller.userId, { deleted, public: publicOnly })
+        ).filter((t) => deleted || (t.archived_at !== null) === archived);
+        const rest = listed.slice(offset);
+        // Only the views of the page (#982): make them in rounds, until a
+        // round is not kept whole or no thread is left.
+        const threads: ReturnType<typeof listItem>[] = [];
+        let kept = 0;
+        const build = (page: unknown[]) => {
+          kept = page.length;
+          return {
+            threads: page,
+            more: page.length < rest.length,
+            nextOffset: offset + page.length,
+          };
+        };
+        for (let round = LIST_VIEW_ROUND; ; round *= 2) {
+          const next = rest.slice(threads.length, threads.length + round);
+          threads.push(
+            ...(await listedViews(s, caller.userId, next)).map(listItem),
+          );
+          const page = fitPage(threads, build, cutItem);
+          if (kept < threads.length || threads.length === rest.length) {
+            return page;
+          }
+        }
       },
     },
     {
@@ -1012,6 +1007,33 @@ function textEvent(seq: number, event: AgentEvent) {
 // 50,000 characters or 25,000 tokens to a file under ~/.claude/projects/.
 // A token holds at least one character, so 20,000 characters stay under
 // both limits. The cap is here, so every caller gets it: /mcp and #370.
+
+/**
+ * The threads of the first round of views of a `list_threads` page (#982).
+ * A page holds about 34 threads with a long title, and about 55 with a
+ * short title; each next round makes twice as many views.
+ */
+const LIST_VIEW_ROUND = 40;
+
+/** The fields of a thread in `list_threads`. */
+const listItem = (t: Awaited<ReturnType<typeof listedViews>>[number]) => ({
+  id: t.id,
+  title: t.title,
+  kind: t.kind,
+  huskThreadId: t.huskThreadId,
+  parentThreadId: t.parentThreadId,
+  projectId: t.projectId,
+  repo: t.repo,
+  activeTurnId: t.activeTurnId,
+  turnQueued: t.turnQueued,
+  yourTurn: t.yourTurn,
+  archivedAt: t.archivedAt,
+  deletedAt: t.deletedAt,
+  visibility: t.visibility,
+  member: t.member,
+  huskState: t.husk?.state ?? null,
+  updatedAt: t.updatedAt,
+});
 
 /** The most characters in the JSON text of one tool result. */
 export const MAX_RESULT_CHARS = 20_000;

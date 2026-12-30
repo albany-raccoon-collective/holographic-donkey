@@ -93,14 +93,15 @@ test("an existing database at the last legacy version runs no migration again an
   );
   const execs: string[] = [];
   await migrate(recording(db, execs));
-  expect(ranMigrations(execs, MIGRATIONS)).toEqual([]);
+  // Only the files after the legacy ones run, such as a new pull request's.
+  expect(ranMigrations(execs, MIGRATIONS)).toEqual(
+    MIGRATIONS.slice(LEGACY_MIGRATIONS).map((m) => m.name),
+  );
   const rows = await db.query<{ name: string; applied_at: Date }>(
     "SELECT name, applied_at FROM schema_migration_names ORDER BY name",
   );
-  expect(rows.map((row) => row.name)).toEqual(
-    MIGRATIONS.slice(0, LEGACY_MIGRATIONS).map((m) => m.name),
-  );
-  for (const row of rows)
+  expect(rows.map((row) => row.name)).toEqual(MIGRATIONS.map((m) => m.name));
+  for (const row of rows.slice(0, LEGACY_MIGRATIONS))
     expect(new Date(row.applied_at).toISOString()).toBe(
       LEGACY_TIME.toISOString(),
     );
@@ -116,7 +117,7 @@ test("an existing database at the last legacy version runs no migration again an
   const again: string[] = [];
   await migrate(recording(db, again));
   expect(ranMigrations(again, MIGRATIONS)).toEqual([]);
-  expect((await names(db)).length).toBe(LEGACY_MIGRATIONS);
+  expect((await names(db)).length).toBe(MIGRATIONS.length);
 });
 
 test("an existing database at an older legacy version maps its versions and runs only the rest", async () => {
@@ -161,6 +162,7 @@ test("two migrations added on two branches both run on the next start", async ()
   const both: string[] = [];
   await migrate(recording(legacy, both), [...MIGRATIONS, BRANCH_A, BRANCH_B]);
   expect(ranMigrations(both, [...MIGRATIONS, BRANCH_A, BRANCH_B])).toEqual([
+    ...MIGRATIONS.slice(LEGACY_MIGRATIONS).map((m) => m.name),
     BRANCH_B.name,
     BRANCH_A.name,
   ]);

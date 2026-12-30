@@ -54,6 +54,46 @@ export interface Config {
   github?: GithubAppConfig;
   lifecycle: LifecycleSettings;
   agentLimits: AgentLimits;
+  /**
+   * The integrations that this server serves (#495). An integration that is
+   * not here gets the JSON-RPC error "integration not available".
+   */
+  integrations?: IntegrationsConfig;
+}
+
+/** The integrations of the server, from the env (#495). */
+export interface IntegrationsConfig {
+  /** Notion, with `NOTION_INTEGRATION=on`. */
+  notion?: {
+    /** The Notion MCP server: `NOTION_MCP_URL`, default `https://mcp.notion.com/mcp`. */
+    mcpUrl: string;
+  };
+}
+
+/** The Notion MCP server of `NOTION_MCP_URL` when it is not set. */
+export const NOTION_MCP_URL = "https://mcp.notion.com/mcp";
+
+function integrations(
+  env: Record<string, string | undefined>,
+): IntegrationsConfig {
+  const on = env.NOTION_INTEGRATION;
+  if (on === undefined || on === "" || on === "off") return {};
+  if (on !== "on") {
+    throw new ConfigError("NOTION_INTEGRATION must be on or off.");
+  }
+  const mcpUrl = env.NOTION_MCP_URL || NOTION_MCP_URL;
+  let url: URL;
+  try {
+    url = new URL(mcpUrl);
+  } catch {
+    throw new ConfigError("NOTION_MCP_URL must be a URL.");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.hash) {
+    throw new ConfigError(
+      "NOTION_MCP_URL must be an https URL with no user name and no fragment.",
+    );
+  }
+  return { notion: { mcpUrl: url.href } };
 }
 
 /**
@@ -368,5 +408,6 @@ export async function loadConfig(
     github,
     lifecycle: lifecycle(env),
     agentLimits: agentLimits(env),
+    integrations: integrations(env),
   };
 }

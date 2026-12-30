@@ -33,9 +33,9 @@ The browser never reads these cookies. Do not keep any token in `localStorage`.
 
 A request with no valid session gets 401 `unauthenticated`. A request in the wrong stage gets 403 `second-factor-required`. A session expires after 7 days with no request, or 30 days after login.
 
-**Recent authentication.** Sensitive actions need a session that authenticated again in the last 10 minutes, with `POST /api/auth/reauth`. Without it, the server returns 403 `reauth-required`. A stolen session then cannot add its own passkey or make new recovery codes. The sensitive actions are marked **(reauth)** in the tables below: add or delete a passkey, TOTP setup and delete, new recovery codes, set or delete the Anthropic credential, make or revoke an MCP token, set or delete a secret, disconnect GitHub, and every admin route. Two exceptions: the first second factor in stage `enroll` needs no reauth, and `PUT /api/me/password` checks `currentPassword` instead. Login, a second-factor check, and invite accept also count as recent authentication.
+**Recent authentication.** Sensitive actions need a session that authenticated again in the last 10 minutes, with `POST /api/auth/reauth`. Without it, the server returns 403 `reauth-required`. A stolen session then cannot add its own passkey or make new recovery codes. The sensitive actions are marked **(reauth)** in the tables below: add or delete a passkey, TOTP setup and delete, new recovery codes, set or delete the Anthropic credential, make or revoke an MCP token, set or delete a secret, disconnect GitHub, connect or disconnect an integration, set a project's integrations, and every admin route. Two exceptions: the first second factor in stage `enroll` needs no reauth, and `PUT /api/me/password` checks `currentPassword` instead. Login, a second-factor check, and invite accept also count as recent authentication.
 
-**Logs** never contain passwords, session IDs, CSRF tokens, invite tokens, the GitHub `state` or `code`, turn tokens, GitHub tokens, Anthropic credentials, MCP token values, or secret values. The server logs a route's pattern, such as `/api/invites/:token`, not its path or query string.
+**Logs** never contain passwords, session IDs, CSRF tokens, invite tokens, the GitHub `state` or `code`, turn tokens, GitHub tokens, Anthropic credentials, MCP token values, secret values, integration OAuth tokens, integration client IDs, or the integration `state` or `code`. The server logs a route's pattern, such as `/api/invites/:token`, not its path or query string.
 
 **Access.** Every thread, project, and husk route checks that the user is a member or the owner. If the user has no access, or the item does not exist, the server returns 404 `not-found`, so a response never shows that another user's item exists. Admin routes return 403 `forbidden` for a user who is not an admin.
 
@@ -620,6 +620,26 @@ All admin routes need an `active` admin session with recent authentication **(re
 | `GET /api/github/callback?code&state` | | 303 to `/settings/github?connected=1`, or `?error=<code>` | GitHub sends the browser here. `state` is single use, bound to the session, and expires after 10 minutes. It replaces the CSRF token for this one route. |
 | `DELETE /api/github/connection` | | 204 | **(reauth)** |
 | `GET /api/github/repos` | | `{ repos: { repo, private, defaultBranch }[] }` | Repos that the user's connection and the app installation both reach. 409 `github-not-connected`. |
+
+## Integrations
+
+The integration gateway (#495, #491 I1 A1). A user connects an integration one time with OAuth, and the control plane keeps the grant, sealed like the Anthropic credential. A husk calls the integration with `hd-mcp --server <name>`, and each call uses the grant of the sender of the husk's running turn, never another grant. Only Notion is built: the server serves it with `NOTION_INTEGRATION=on`. Amp gets `available: false`.
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/integrations` | | `{ integrations: { name, available, state, connectedAt, lastUsedAt }[] }` | `name` is `notion` or `amp`. `state` is `not-connected`, `connected`, or `needs-sign-in` (the grant ended, such as after `invalid_grant`). No grant value. |
+| `POST /api/me/integrations/:name/connect` | `{}` | `{ url }` | **(reauth)** Send the browser to `url`, the integration's sign-in page. The first connect registers the server as an OAuth client of the integration's issuer (dynamic client registration) and keeps that client. The URL has PKCE S256, `state`, and `resource`. 409 `conflict` when the server does not serve the integration, or the integration's OAuth server could not be read. |
+| `GET /api/integrations/:name/callback?code&state&iss` | | 303 to `/settings/integrations?integration=<name>&result=connected\|denied\|failed` | The integration sends the browser here. `state` is single use, bound to the user and the session, and expires after 10 minutes. It replaces the CSRF token for this one route. `iss` must be the issuer, and must be there when the issuer says that it sends it (RFC 9207). |
+| `DELETE /api/me/integrations/:name` | | 204 | **(reauth)** Removes the grant. 404 when it is not connected. |
+| `GET /api/projects/:id/integrations` | | `{ integrations: { name, write }[] }` | Owner only. The integrations that the project's threads can use. `write: false` is read-only mode. |
+| `PUT /api/projects/:id/integrations` | `{ integrations: { name, write }[] }` | as `GET` | **(reauth)** Owner only. Replaces the list. A project with no row for an integration does not use it. |
+
+- **Turn start.** `turn.start` names an integration in `integrations` when the server serves it, the thread's project lists it, and the turn's sender has a `connected` grant.
+- **Husk calls.** A call with no running turn gets `no-active-turn`. A call for an integration that the server does not serve, or that the project does not list, gets the JSON-RPC error `-32601` "integration not available". A sender with no grant, or with a grant in `needs-sign-in`, gets the JSON-RPC error `-32001`. An upstream failure gets `-32002`. Each `tools/call` counts against the husk call rates.
+- **Read-only mode** (#491 I4). `tools/list` shows only the tools on the read list (`NOTION_READ_TOOLS` in `src/integrations.ts`), and `tools/call` of any other tool, also a new upstream tool, gets a tool error and does not reach the integration. A method that is not on the read-only method list gets `-32601`.
+- **Refresh.** An access token that expires in less than 5 minutes is refreshed before the call, and a 401 from the integration refreshes one time and sends the call again. One refresh of a grant runs at a time: it holds the grant row `FOR UPDATE`, and it stores the new access token and the new refresh token in one transaction. `invalid_grant` clears the tokens and sets `needs-sign-in`, and the server never tries that refresh again.
+- **Audit.** `integration.connected`, `integration.removed`, `integration.project-changed`, and one `integration.call` row for each `tools/call`, with the integration, the tool name, the thread, the turn, the husk, and the status. Never the arguments or the result.
+- **No grant value** goes to a husk, the host agent, a log, a turn event, an audit row, or an error text. An upstream answer that holds the grant's token is dropped.
 
 ## Projects
 

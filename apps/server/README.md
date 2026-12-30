@@ -334,6 +334,18 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `SENDER_HUSK_CALLS_PER_MINUTE` | The `tools/call` messages of the husks of one sender in any 60 seconds (#371). Default 120. |
 | `PEER_CALLS_PER_MINUTE` | The `tools/call` messages of one peer token on `/mcp` in any 60 seconds (#706). A call over it gets `rate-limited`. Default 60. |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY_FILE` | The GitHub App. Set its callback URL to `<WEB_ORIGIN>/api/github/callback`. |
+| `NOTION_INTEGRATION` | `on` serves the Notion integration (#495). Default `off`. |
+| `NOTION_MCP_URL` | The Notion MCP server, an `https` URL. Default `https://mcp.notion.com/mcp`. |
+
+## Integrations
+
+The integration gateway (#495) is in `src/integrations.ts`, and its routes are in `src/routes/integrations.ts`. API.md has the routes and the rules.
+
+- A husk's `husk.mcp` with a `server` other than `hd` goes to the gateway, after the turn check of `src/husk-mcp.ts` and the husk call rates.
+- The gateway uses only the grant of the sender of the call's turn. It sends each JSON-RPC message to the integration's MCP server (Streamable HTTP, JSON or an event stream), with that grant's access token and the MCP session of the turn.
+- Notion uses dynamic client registration with the redirect URI `<WEB_ORIGIN>/api/integrations/notion/callback`. The server keeps one client for each issuer and redirect URI in `integration_clients`, so it registers one time. A new `WEB_ORIGIN` gives a new client, and each user must connect again.
+- Grants are in `integration_grants`, sealed with the credential key and bound to the user and the integration. A refresh holds the row `FOR UPDATE`.
+- The tests use a fake Notion (`src/test/fake-notion.ts`), never the real one.
 
 ## gh tokens for turns
 
@@ -353,7 +365,7 @@ Each turn gets its own `gh` token (#264), which `turn.start` carries as `ghToken
 A husk keeps the agent runner it was made with, and an older runner refuses a `turn.start` with a field it does not know (#331).
 
 - The server sends `runner.hello` first on each new `agent-events` channel, and a newer runner answers with `runner.accepts` (#336).
-- The optional fields are `effort` and `turnIdEnv`.
+- The optional fields are `effort`, `turnIdEnv`, and `integrations` (#495).
 - Each `turn.start` has `turnIdEnv` (#617), so each waits for that answer, at most `RUNNER_ACCEPTS_TIMEOUT_MS` (5 s) and at most once for each channel.
 - The server leaves out each field that the runner did not name. If it leaves out `effort`, the turn runs at the default effort, and the thread gets a notice with `kind` `old-runner-effort`, at most once for each turn.
 - A stop during the wait ends the turn on the server, and no `turn.start` goes out, also for a resent `turn.start`.

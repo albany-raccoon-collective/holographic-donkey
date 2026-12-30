@@ -486,7 +486,7 @@ test("a late second answer to one requestId changes nothing: the call resolves o
 });
 
 test("a host agent with protocol version 18 is refused with the text to upgrade it", async () => {
-  expect(PROTOCOL_VERSION).toBe(20);
+  expect(PROTOCOL_VERSION).toBe(21);
   const host = new FakeHostAgent({ hostId: "chocolate", protocolVersion: 18 });
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
@@ -495,7 +495,7 @@ test("a host agent with protocol version 18 is refused with the text to upgrade 
     reason: "incompatible-protocol",
     requiredProtocolVersion: 20,
     message:
-      "This control plane needs host protocol version 20, but the host agent speaks version 18. Upgrade the host agent.",
+      "This control plane needs host protocol version 21, but the host agent speaks version 18. Upgrade the host agent.",
   });
 });
 

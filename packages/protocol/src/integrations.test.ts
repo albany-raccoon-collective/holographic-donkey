@@ -60,8 +60,8 @@ const huskMcp: HuskMcp = {
   message: toolsList,
 };
 
-test("the protocol version is 20", () => {
-  expect(PROTOCOL_VERSION).toBe(20);
+test("the protocol version is 21", () => {
+  expect(PROTOCOL_VERSION).toBe(21);
 });
 
 test("the server names are hd and the three integrations, and the default is hd", () => {

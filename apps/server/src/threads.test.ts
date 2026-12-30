@@ -2045,6 +2045,37 @@ describe("GitHub tokens", () => {
     huskId: string,
   ) => agent.requestGithubToken(huskId, { repo: REPO, permission: "read" });
 
+  test("a gh token request during the clone before a turn is refused with unavailable, and mints nothing (#993)", async () => {
+    const { host, huskId, turnId } = await creatingHusk();
+    const scoped = h.github.scoped.length;
+    const minted = h.github.minted.length;
+    for (const named of [undefined, turnId]) {
+      expect(
+        await host.agent.requestGithubToken(
+          huskId,
+          { repo: REPO, permission: "gh" },
+          named,
+        ),
+      ).toEqual({
+        ok: false,
+        error: {
+          code: "unavailable",
+          message: "The gh token is not served yet (#269). Use GH_TOKEN.",
+        },
+      });
+    }
+    expect(h.github.scoped.length).toBe(scoped);
+    expect(h.github.minted.length).toBe(minted);
+    expect(
+      await h.db.query("SELECT * FROM husk_git_tokens WHERE permission = 'gh'"),
+    ).toEqual([]);
+    // The clone itself still gets its read token.
+    expect(await readToken(host.agent, huskId)).toMatchObject({
+      ok: true,
+      kind: "github",
+    });
+  });
+
   test("a host gets no token and changes no state for a husk on another host", async () => {
     const { alice, threadId, host, huskId } = await creatingHusk();
     const other = await connectHost(h, "host-2");

@@ -8,7 +8,6 @@ import {
 } from "./browser-api.ts";
 import { ErrorCodeSchema } from "./browser-api-auth.ts";
 import {
-  CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
   GithubCiModeSchema,
   GithubEventKindSchema,
   type GithubSubscription,
@@ -622,8 +621,8 @@ describe("hd-wake: POST /wake, husk.wake, and husk.wake.result (W6)", () => {
     text: "done: 120 tests pass",
   };
 
-  test("the protocol version is 20", () => {
-    expect(PROTOCOL_VERSION).toBe(20);
+  test("the protocol version is 21", () => {
+    expect(PROTOCOL_VERSION).toBe(21);
   });
 
   test("the endpoint is POST /wake, with a body limit of 1 MiB", () => {
@@ -938,41 +937,21 @@ describe("the ci mode and the kind status.changed (#925)", () => {
     );
   });
 
-  test("a ci.completed subscription also gets status.changed in this protocol version", () => {
+  test("a ci.completed subscription does not get status.changed: the #925 alias ended with version 21 (#993)", () => {
+    expect(PROTOCOL_VERSION).toBe(21);
     expect(githubSubscriptionGetsKind(["ci.completed"], "status.changed")).toBe(
-      true,
-    );
-    expect(
-      githubSubscriptionGetsKind(
-        ["ci.completed"],
-        "status.changed",
-        CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
-      ),
-    ).toBe(true);
-    // Only status.changed: no other kind comes with ci.completed.
-    for (const kind of GithubEventKindSchema.options) {
-      if (kind === "ci.completed" || kind === "status.changed") continue;
-      expect(githubSubscriptionGetsKind(["ci.completed"], kind)).toBe(false);
-    }
-    // A subscription without ci.completed does not get status.changed.
-    expect(githubSubscriptionGetsKind(["pr.pushed"], "status.changed")).toBe(
       false,
     );
-  });
-
-  test("the alias ends after one protocol version", () => {
-    expect(CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION).toBe(20);
+    // No other kind comes with ci.completed either.
+    for (const kind of GithubEventKindSchema.options) {
+      if (kind === "ci.completed") continue;
+      expect(githubSubscriptionGetsKind(["ci.completed"], kind)).toBe(false);
+    }
     expect(
       githubSubscriptionGetsKind(
-        ["ci.completed"],
+        ["ci.completed", "status.changed"],
         "status.changed",
-        CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION + 1,
       ),
-    ).toBe(false);
-    // When PROTOCOL_VERSION goes above the last version, this test fails:
-    // remove the alias in that change, and tell the skill (#923).
-    expect(PROTOCOL_VERSION).toBeLessThanOrEqual(
-      CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION,
-    );
+    ).toBe(true);
   });
 });

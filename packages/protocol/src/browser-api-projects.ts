@@ -6,7 +6,6 @@ import {
   RepoSchema,
   TimestampSchema,
 } from "./projects.ts";
-import { PROTOCOL_VERSION } from "./versioning.ts";
 
 // The browser ↔ control plane API, stage 2 (#626): projects, setup
 // templates, GitHub, portals, GitHub subscriptions, and secrets.
@@ -236,8 +235,8 @@ export type AddPortalRequest = z.input<typeof AddPortalRequestSchema>;
  * deployment that ended, with its outcome in the text (#771).
  * `ci.completed`: a workflow run that ended (see `GithubCiModeSchema`).
  * `status.changed`: a commit status, such as `review/agent`, that got a new
- * state (#925). Before #925, `ci.completed` also covered commit statuses; see
- * `githubSubscriptionGetsKind()`.
+ * state (#925). Before #925, `ci.completed` also covered commit statuses; up
+ * to `PROTOCOL_VERSION` 20 it still did (#993).
  */
 export const GithubEventKindSchema = z.enum([
   "issue.opened",
@@ -257,30 +256,16 @@ export const GithubEventKindSchema = z.enum([
 export type GithubEventKind = z.infer<typeof GithubEventKindSchema>;
 
 /**
- * The last `PROTOCOL_VERSION` in which a subscription to `ci.completed` also
- * gets `status.changed` (#925). This alias keeps the `review/agent` wakes of
- * the subscriptions that were made before `status.changed` existed. Remove
- * the alias in the change that raises `PROTOCOL_VERSION` above this value.
- */
-export const CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION = 20;
-
-/**
  * True if a subscription with `kinds` gets an event of kind `kind`: `kinds`
- * has `kind`, or `kind` is `status.changed`, `kinds` has `ci.completed`, and
- * `protocolVersion` is at most `CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION`
- * (#925).
+ * has `kind`. The #925 alias, where `ci.completed` also got `status.changed`,
+ * ended with `PROTOCOL_VERSION` 21 (#993): add `status.changed` to `kinds`
+ * for commit statuses such as `review/agent`.
  */
 export function githubSubscriptionGetsKind(
   kinds: readonly GithubEventKind[],
   kind: GithubEventKind,
-  protocolVersion: number = PROTOCOL_VERSION,
 ): boolean {
-  if (kinds.includes(kind)) return true;
-  return (
-    kind === "status.changed" &&
-    kinds.includes("ci.completed") &&
-    protocolVersion <= CI_COMPLETED_GETS_STATUS_LAST_PROTOCOL_VERSION
-  );
+  return kinds.includes(kind);
 }
 
 /**

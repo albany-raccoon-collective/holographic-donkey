@@ -94,9 +94,10 @@ export type TurnTokenResponse = z.infer<typeof TurnTokenResponseSchema>;
  * turn, which the husk names with `HD_TURN_ID` in the relay header
  * `x-hd-turn-id`. It has the same scope and identity as the turn's `GH_TOKEN`
  * (#264, #755): the project's repo, the turn's GitHub user, and no more
- * permission. An older host agent or control plane refuses `gh`; the wrapper
- * then uses the turn's `GH_TOKEN`. Until #269, the control plane refuses
- * `gh` with `unavailable`.
+ * permission. `PROTOCOL_VERSION` 21 added `gh`: an older control plane cannot
+ * decode it and closes the host connection, so it refuses a version 21 host
+ * agent at `register`. Until #269, the control plane refuses `gh` with
+ * `unavailable`.
  */
 export const GithubTokenRequestSchema = z.strictObject({
   repo: RepoSchema,

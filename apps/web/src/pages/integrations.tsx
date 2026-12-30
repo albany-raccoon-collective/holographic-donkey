@@ -330,7 +330,7 @@ export function AdminIntegrationsPage() {
         {bot && (
           <form className="row wrap" onSubmit={setToken}>
             <input
-              className="grow"
+              className="grow discord-token"
               type="password"
               name="botToken"
               aria-label="Bot token"
@@ -423,7 +423,7 @@ function ProjectIntegrationsEditor({ projectId }: { projectId: string }) {
       </p>
       <ErrorText error={project.error ?? server.error ?? action.error} />
       {rows && server.data && (
-        <ul className="list">
+        <ul className="list project-integration-list">
           {server.data.integrations.map((integration) => {
             const { name, available } = integration;
             const label = projectLabels[name];

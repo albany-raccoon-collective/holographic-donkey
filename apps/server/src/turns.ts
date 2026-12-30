@@ -3630,6 +3630,12 @@ export class Turns {
       `SELECT * FROM husks WHERE id = (${currentHuskId("$1")})`,
       [threadId],
     );
+    // lateSpawn saw this husk creating, but the host reported it after that
+    // read (#1018). The turn must not start before the late spawn steps, so
+    // lateSpawn reads the husk again and applies them.
+    if (husk?.spawn_timed_out_at && husk.host_id && husk.state !== "creating") {
+      return this.ensureHusk(thread, key);
+    }
     const fail = (reason: string): HuskOutcome => ({ failed: reason });
     // A husk on a host that is not connected gets no turn (#763): the turn
     // waits for the host until its deadline, then fails at once. No job goes

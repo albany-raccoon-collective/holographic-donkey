@@ -38,10 +38,12 @@ export const WorkflowRunIdSchema = z.int().min(1);
 
 /**
  * The input of the MCP tool `rerun_failed_jobs`. The tool takes the repo from
- * the calling thread's project: from a husk, the caller's own thread; with an
- * MCP token, the token's thread. The schema is strict, unlike the other tool
- * inputs: a call that gives a repo or a job gets `invalid-request`, so that a
- * caller does not think that it can run a job of another repo again.
+ * the project of the calling thread: the thread of the running turn in the
+ * husk. Only a turn in a husk has a thread. An MCP token has no thread, so a
+ * call with an MCP token gets `invalid-request`. The schema is strict, unlike
+ * the other tool inputs: a call that gives a repo or a job gets
+ * `invalid-request`, so that a caller does not think that it can run a job of
+ * another repo again.
  */
 export const RerunFailedJobsToolInputSchema = z.strictObject({
   runId: WorkflowRunIdSchema,

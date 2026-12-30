@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { createTestDb, type Db, MIGRATIONS, one } from "./db.ts";
+import {
+  createTestDb,
+  type Db,
+  MIGRATIONS,
+  type Migration,
+  one,
+} from "./db.ts";
 import { startServer } from "./test/harness.ts";
 
 async function currentSchema(db: Db): Promise<string> {
@@ -226,7 +232,7 @@ test("the migration to one git token for each user keeps the rows from before it
   const db = await createTestDb();
   try {
     const step = MIGRATIONS.findIndex((m) =>
-      m.includes("PRIMARY KEY (husk_id, permission, user_id)"),
+      m.sql.includes("PRIMARY KEY (husk_id, permission, user_id)"),
     );
     expect(step).toBeGreaterThan(0);
     // A schema of its own, in one transaction, so it has one connection.
@@ -236,7 +242,7 @@ test("the migration to one git token for each user keeps the rows from before it
         `CREATE SCHEMA ${schema}; SET LOCAL search_path TO ${schema}`,
       );
       for (const migration of MIGRATIONS.slice(0, step))
-        await tx.exec(migration);
+        await tx.exec(migration.sql);
       const expires = new Date(Date.now() + 3_600_000);
       for (const [husk, permission, identity, user] of [
         ["husk-1", "write", "bot", null],
@@ -249,7 +255,7 @@ test("the migration to one git token for each user keeps the rows from before it
           [husk, permission, identity, expires, user],
         );
       }
-      await tx.exec(MIGRATIONS[step] as string);
+      await tx.exec((MIGRATIONS[step] as Migration).sql);
       // Each user of a husk and permission now has a row of their own.
       await tx.query(
         `INSERT INTO husk_git_tokens (husk_id, permission, token_sealed, identity, login, repo, expires_at, user_id)

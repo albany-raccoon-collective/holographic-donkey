@@ -2001,6 +2001,108 @@ describe("GitHub tokens", () => {
         ),
       ).toEqual([]);
     });
+
+    /**
+     * Starts alice's turn with the turn-start gh mint held (#1002). Gives
+     * the turn, its husk, the host, and `release` for that hold.
+     */
+    async function heldStart() {
+      const shared = await sharedThread("creator");
+      let release = () => {};
+      h.github.hold = new Promise((resolve) => {
+        release = resolve;
+      });
+      const host = await connectHost(h, "host-1", {
+        runner: { autoComplete: false },
+      });
+      const turnId = crypto.randomUUID();
+      await shared.alice.client.req(
+        "POST",
+        `/api/threads/${shared.threadId}/messages`,
+        { turnId, text: "Open the PR" },
+      );
+      await until(() => h.github.holding === 1);
+      const [turn] = await h.db.query<{ status: string; husk_id: string }>(
+        "SELECT status, husk_id FROM turns WHERE id = $1",
+        [turnId],
+      );
+      expect(turn?.status).toBe("running");
+      return {
+        ...shared,
+        host,
+        turnId,
+        huskId: turn?.husk_id as string,
+        release,
+      };
+    }
+
+    /** A relay gh request for `turnId`, straight to Turns. */
+    const relayAsk = (huskId: string, turnId: string) =>
+      h.app.services.turns.token("host-1", {
+        type: "token.request",
+        requestId: crypto.randomUUID(),
+        huskId,
+        request: { kind: "github", repo: REPO, permission: "gh", turnId },
+      });
+
+    /** The checks after both gh tokens are made: one live, one revoked. */
+    async function oneLive(
+      t: Awaited<ReturnType<typeof heldStart>>,
+      relayToken: string,
+    ) {
+      const gh = () => h.github.scoped.filter((s) => s.permission === "gh");
+      await until(() => gh().length === 2);
+      const made = gh();
+      const startToken = made.find((m) => m.token !== relayToken)
+        ?.token as string;
+      await until(() => h.github.revoked.length === 1);
+      await h.app.services.turns.idle();
+      // The turn-start token is revoked; the relay's token stays, and the
+      // turn starts with it.
+      expect(h.github.revoked).toEqual([
+        { token: startToken, identity: "creator" },
+      ]);
+      await until(
+        () => t.host.runners.get(t.huskId)?.running.has(t.turnId) === true,
+      );
+      const runner = t.host.runnerFor(t.huskId);
+      expect(runner.ghTokens.get(t.turnId)).toBe(relayToken);
+      const [row] = await h.db.query<{ gh_token_sealed: string }>(
+        "SELECT gh_token_sealed FROM turn_tokens WHERE turn_id = $1",
+        [t.turnId],
+      );
+      expect(
+        await h.box.open(row?.gh_token_sealed as string, `gh:${t.turnId}`),
+      ).toBe(relayToken);
+    }
+
+    test("a relay gh token made while the turn-start mint waits stays, and the turn-start token is revoked (#1002)", async () => {
+      const t = await heldStart();
+      // Only the turn-start mint waits; the relay's mint does not.
+      h.github.hold = undefined;
+      const asked = await relayAsk(t.huskId, t.turnId);
+      if (!asked.ok || asked.kind !== "github") throw new Error("no token");
+      t.release();
+      await oneLive(t, asked.token);
+    });
+
+    test("a turn-start mint that ends while the relay makes a gh token does not write over it (#1002)", async () => {
+      const t = await heldStart();
+      let releaseRelay = () => {};
+      h.github.hold = new Promise((resolve) => {
+        releaseRelay = resolve;
+      });
+      // The relay reads the empty row, and then waits for GitHub.
+      const asked = relayAsk(t.huskId, t.turnId);
+      await until(() => h.github.holding === 2);
+      t.release();
+      // Time for a turn-start save that does not wait for the relay's lock.
+      for (let i = 0; i < 20; i++) await Bun.sleep(1);
+      releaseRelay();
+      const answer = await asked;
+      if (!answer.ok || answer.kind !== "github") throw new Error("no token");
+      await oneLive(t, answer.token);
+    });
   });
 
   test("after a re-point, a husk that asks with the old name gets a token for the new repo; a name the project never had is refused", async () => {

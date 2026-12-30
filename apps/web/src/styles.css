@@ -1601,7 +1601,7 @@ button.link:hover:not(:disabled) {
   padding: 0 0.25rem;
 }
 
-.project-integration-list > li {
+.project-integrations .project-integration-list > li {
   flex-direction: column;
   align-items: stretch;
 }

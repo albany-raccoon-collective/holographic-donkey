@@ -3187,6 +3187,42 @@ export function createFakeApi({
     () => json(200, { hosts: fakeHosts }),
     admin,
   );
+  // Forget a host that is not connected (#1006). `strawberry` has 2 husks and
+  // 1 running turn of them, so its first forget answers 2 and 1, and the next
+  // one 0 and 0, as on the server. The first forget of `vanilla` gets 409
+  // `host-connected`, as if it connected meanwhile, and then it is connected.
+  // The fake changes no thread.
+  const forgetCounts = new Map([["strawberry", { husks: 2, turns: 1 }]]);
+  const strawberry = fakeHosts.find((h) => h.id === "strawberry");
+  if (strawberry) strawberry.husks = 2;
+  route(
+    "POST",
+    "/api/admin/hosts/:id/forget",
+    active,
+    (c) => {
+      const host = fakeHosts.find((h) => h.id === c.params[0]);
+      if (!host) return notFound();
+      if (host.id === "vanilla" && !host.connected) {
+        Object.assign(host, {
+          connected: true,
+          connectedSince: iso(Date.now()),
+          registration: "accepted",
+        });
+      }
+      if (host.connected) {
+        return fail(
+          409,
+          "host-connected",
+          "The host is connected now. Only a host that is not connected can be forgotten.",
+        );
+      }
+      const counts = forgetCounts.get(host.id) ?? { husks: 0, turns: 0 };
+      forgetCounts.delete(host.id);
+      host.husks = 0;
+      return json(200, counts);
+    },
+    admin,
+  );
   route(
     "GET",
     "/api/admin/invites",

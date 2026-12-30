@@ -5,6 +5,8 @@ import {
   type AdminThreadVisibilityResponse,
   type AdminUserListResponse,
   type CreateInviteResponse,
+  type ForgetHostRequest,
+  type ForgetHostResponse,
   MAX_CONCURRENT_TURNS_LIMIT,
   type SetAdminThreadVisibilityRequest,
   type SetMaxConcurrentTurnsRequest,
@@ -13,6 +15,7 @@ import {
 import { type FormEvent, useState } from "react";
 import {
   type AdminUser,
+  ApiError,
   type AutoUpdateInfo,
   api,
   type HostInfo,
@@ -46,6 +49,12 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
   } | null>(null);
   const [copied, setCopied] = useState(false);
   const action = useAction();
+  // The host that the forget dialog is open for, and the last forget result.
+  const [forgetting, setForgetting] = useState<string | null>(null);
+  const [forgot, setForgot] = useState<{
+    hostId: string;
+    result: ForgetHostResponse;
+  } | null>(null);
   const users = data.data?.[0].users ?? [];
   const invites = data.data?.[1].invites ?? [];
   const hosts = data.data?.[2].hosts ?? [];
@@ -191,6 +200,7 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
               <th>Disk free</th>
               <th>GPUs free</th>
               <th className="num">Husks</th>
+              <th />
             </tr>
           </thead>
           <tbody>
@@ -211,10 +221,41 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
                 </td>
                 <CapacityCells capacity={host.capacity} />
                 <td className="num">{host.husks}</td>
+                <td className="num">
+                  {!host.connected && (
+                    <button
+                      type="button"
+                      className="danger small"
+                      onClick={() => {
+                        setForgot(null);
+                        setForgetting(host.id);
+                      }}
+                    >
+                      Forget host
+                    </button>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
+        {forgot && (
+          <p className="ok small" role="status">
+            {forgotText(forgot.hostId, forgot.result)}
+          </p>
+        )}
+        {forgetting && (
+          <ForgetHostDialog
+            hostId={forgetting}
+            onClose={() => setForgetting(null)}
+            onForgot={(result) => {
+              setForgetting(null);
+              setForgot({ hostId: forgetting, result });
+              data.reload();
+            }}
+            onConnected={data.reload}
+          />
+        )}
         {data.data && hosts.length === 0 && (
           <p className="muted">
             No hosts yet. Add one with <code>hd host add</code>.
@@ -286,6 +327,84 @@ export function AdminPage({ currentUserId }: { currentUserId: string }) {
         </table>
       </section>
     </>
+  );
+}
+
+/** The text of the forget dialog: what a forget deletes and what it keeps. */
+export const FORGET_HOST_WARNING =
+  "Use this only for a host that is gone for good. Each husk on this host is deleted. Work in these husks that was not pushed to GitHub is lost. Queued and running turns of these husks fail. The next message to each of their threads starts a new husk on another host, from the commits on GitHub. The host stays in this list with its token.";
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** The result line after a forget, with the counts of the server's answer. */
+export function forgotText(hostId: string, result: ForgetHostResponse) {
+  return `Forgot host ${hostId}: ${plural(result.husks, "husk")} deleted, ${plural(result.turns, "turn")} failed.`;
+}
+
+/**
+ * Asks the admin to confirm, then forgets a host that is not connected
+ * (#1006). The route needs recent authentication. If the host connected
+ * meanwhile, the server answers 409 `host-connected`: the dialog shows its
+ * text, and the page loads the hosts again, so the button goes away.
+ */
+function ForgetHostDialog({
+  hostId,
+  onClose,
+  onForgot,
+  onConnected,
+}: {
+  hostId: string;
+  onClose: () => void;
+  onForgot: (result: ForgetHostResponse) => void;
+  onConnected: () => void;
+}) {
+  const action = useAction();
+  const forget = () =>
+    action.run(async () => {
+      try {
+        const result = await api.sensitive(() =>
+          api.post<ForgetHostResponse>(
+            `/api/admin/hosts/${encodeURIComponent(hostId)}/forget`,
+            {} satisfies ForgetHostRequest,
+          ),
+        );
+        onForgot(result);
+      } catch (cause) {
+        if (cause instanceof ApiError && cause.code === "host-connected") {
+          onConnected();
+        }
+        throw cause;
+      }
+    });
+  return (
+    <div className="overlay">
+      <div
+        className="dialog panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="forget-host-title"
+      >
+        <h2 id="forget-host-title">
+          Forget host <code>{hostId}</code>?
+        </h2>
+        <p>{FORGET_HOST_WARNING}</p>
+        <ErrorText error={action.error} />
+        <div className="row">
+          <span className="grow" />
+          <button type="button" disabled={action.busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={action.busy}
+            onClick={forget}
+          >
+            Forget host
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 

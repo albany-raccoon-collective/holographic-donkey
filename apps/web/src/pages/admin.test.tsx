@@ -13,7 +13,7 @@ import {
   PUBLIC_READ_WARNING,
   PUBLIC_WRITE_WARNING,
 } from "../thread/Visibility.tsx";
-import { AdminPage } from "./admin.tsx";
+import { AdminPage, FORGET_HOST_WARNING, forgotText } from "./admin.tsx";
 
 setupDom();
 
@@ -405,5 +405,125 @@ describe("default thread visibility (#718)", () => {
     expect(section?.querySelector("[role=alert]")).not.toBeNull();
     expect(section?.querySelector("select")).toBeNull();
     expect(page.textContent).toContain("Invite links");
+  });
+});
+
+describe("forget a host that is not connected (#1006)", () => {
+  const forgetPath = "POST /api/admin/hosts/vanilla/forget";
+  const dialog = (page: Element) => page.querySelector('[role="dialog"]');
+  const hostRow = (page: Element, id: string) => {
+    const found = [...page.querySelectorAll("tr")].find(
+      (tr) => tr.querySelector("td")?.textContent === id,
+    );
+    if (!found) throw new Error(`no host row for ${id}`);
+    return found;
+  };
+  // The page with a connected host and a host that is not connected.
+  const open = () =>
+    hostsPage([host("chocolate", null, true), host("vanilla", null, false)]);
+  async function openDialog(page: Element) {
+    await step(() => button(hostRow(page, "vanilla"), "Forget host").click());
+    const found = dialog(page);
+    if (!found) throw new Error("no dialog");
+    return found;
+  }
+  // The answers for the reload of the page after a forget.
+  function answerReload(hosts: unknown[]) {
+    net.answer("GET /api/admin/users", { status: 200, body: { users: [] } });
+    net.answer("GET /api/admin/invites", {
+      status: 200,
+      body: { invites: [] },
+    });
+    net.answer("GET /api/admin/hosts", { status: 200, body: { hosts } });
+    net.answer("GET /api/admin/auto-update", {
+      status: 200,
+      body: { autoUpdate: null },
+    });
+  }
+
+  test("only a host that is not connected has the button", async () => {
+    const { page } = await open();
+    expect(() => button(hostRow(page, "vanilla"), "Forget host")).not.toThrow();
+    expect(() => button(hostRow(page, "chocolate"), "Forget host")).toThrow();
+  });
+
+  test("the dialog says that unpushed work is lost, and Cancel sends nothing", async () => {
+    const { page } = await open();
+    const confirm = await openDialog(page);
+    expect(confirm.textContent).toContain("Forget host vanilla?");
+    expect(confirm.textContent).toContain(FORGET_HOST_WARNING);
+    expect(FORGET_HOST_WARNING).toContain(
+      "Work in these husks that was not pushed to GitHub is lost.",
+    );
+    expect(FORGET_HOST_WARNING).toContain(
+      "The next message to each of their threads starts a new husk on another host",
+    );
+    await step(() => button(confirm, "Cancel").click());
+    expect(dialog(page)).toBeNull();
+    expect(net.sent(forgetPath)).toHaveLength(0);
+  });
+
+  test("Forget host asks for reauthentication first, and a refusal sends nothing", async () => {
+    const { page } = await open();
+    let asked = 0;
+    let allow = false;
+    api.onReauthRequired = async () => {
+      asked++;
+      return allow;
+    };
+    const confirm = await openDialog(page);
+    await step(() => button(confirm, "Forget host").click());
+    await settle();
+    expect(asked).toBe(1);
+    expect(net.sent(forgetPath)).toHaveLength(0);
+    expect(confirm.querySelector('[role="alert"]')).not.toBeNull();
+    allow = true;
+    net.answer(forgetPath, { status: 200, body: { husks: 0, turns: 0 } });
+    answerReload([host("chocolate", null, true), host("vanilla", null, false)]);
+    await step(() => button(confirm, "Forget host").click());
+    await settle();
+    // The forget asked, then the reload of the page asked again, since the
+    // fake server sends no reauthUntil.
+    expect(asked).toBe(3);
+    expect(net.sent(forgetPath)).toEqual([
+      { method: "POST", path: "/api/admin/hosts/vanilla/forget", body: {} },
+    ]);
+  });
+
+  test("after the forget, the page shows the counts and loads the hosts again", async () => {
+    const { page } = await open();
+    const confirm = await openDialog(page);
+    net.answer(forgetPath, { status: 200, body: { husks: 3, turns: 1 } });
+    answerReload([host("chocolate", null, true), host("vanilla", null, false)]);
+    const before = net.sent("GET /api/admin/hosts").length;
+    await step(() => button(confirm, "Forget host").click());
+    await settle();
+    expect(dialog(page)).toBeNull();
+    expect(page.querySelector('[role="status"]')?.textContent).toBe(
+      "Forgot host vanilla: 3 husks deleted, 1 turn failed.",
+    );
+    expect(net.sent("GET /api/admin/hosts")).toHaveLength(before + 1);
+    expect(forgotText("h", { husks: 1, turns: 0 })).toBe(
+      "Forgot host h: 1 husk deleted, 0 turns failed.",
+    );
+  });
+
+  test("a 409 host-connected shows the server's text, and the reload hides the button", async () => {
+    const { page } = await open();
+    const confirm = await openDialog(page);
+    const text =
+      "The host is connected now. Only a host that is not connected can be forgotten.";
+    net.answer(forgetPath, {
+      status: 409,
+      body: { error: { code: "host-connected", message: text } },
+    });
+    answerReload([host("chocolate", null, true), host("vanilla", null, true)]);
+    await step(() => button(confirm, "Forget host").click());
+    await settle();
+    expect(dialog(page)?.querySelector('[role="alert"]')?.textContent).toBe(
+      text,
+    );
+    expect(page.querySelector('[role="status"]')).toBeNull();
+    expect(() => button(hostRow(page, "vanilla"), "Forget host")).toThrow();
   });
 });

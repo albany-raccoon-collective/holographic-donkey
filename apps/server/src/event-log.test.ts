@@ -640,3 +640,71 @@ test("events older than the keep time are deleted", async () => {
   await h.app.services.wakes.tick();
   expect(await eventsOf(w)).toEqual([]);
 });
+
+test("a GitHub batch of another subscriber does not join the wake turn of the thread's creator, so nobody pays for a wake of another user", async () => {
+  const { alice, n, w, host } = await fixture();
+  const bob = await activeUser(h, "bob");
+  await bob.client.req("PUT", "/api/me/anthropic-credential", {
+    kind: "api-key",
+    value: "sk-ant-api03-test-token-not-real-bob",
+  });
+  await alice.client.req("POST", `/api/threads/${n}/members`, {
+    username: "bob",
+  });
+  const sub = await bob.client.req(
+    "POST",
+    `/api/threads/${n}/github-subscriptions`,
+    { kinds: ["issue.comment"] },
+  );
+  expect(sub.status).toBe(201);
+  await watch(alice, n, w, ["ended"]);
+  const busy = await send(alice, n);
+  await running(busy);
+  const watched = await send(alice, w);
+  await finish(host, watched);
+  await delivered();
+  await h.app.services.githubEvents.record([
+    {
+      key: "comment:bob",
+      kind: "issue.comment",
+      repo: REPO,
+      number: 7,
+      sha: null,
+      branch: null,
+      prNumbers: [],
+      actor: "dana",
+      authorAssociation: "COLLABORATOR",
+      url: `https://github.com/${REPO}/issues/7#issuecomment-11`,
+      at: new Date(h.clock.t),
+      excerpt: "For bob.",
+    },
+  ]);
+  await h.app.services.githubSubscriptions.tick();
+  h.advance(JOIN);
+  await h.app.services.githubSubscriptions.tick();
+  const queued = () =>
+    turnsOf(n).then((turns) => turns.filter((t) => t.status === "queued"));
+  // alice's wake turn does not get bob's batch: it waits.
+  expect((await queued()).map((t) => t.senderUserId)).toEqual([alice.id]);
+  expect((await queued())[0]?.text).not.toContain("For bob.");
+  // After 5 min it is its own turn, with bob as the sender.
+  h.advance(5 * 60 * SECOND);
+  await h.app.services.githubSubscriptions.tick();
+  const after = await queued();
+  expect(after.map((t) => t.senderUserId)).toEqual([alice.id, bob.id]);
+  expect(after[1]?.text).toContain("For bob.");
+  for (const runner of host.runners.values()) runner.finishTurns();
+});
+
+test("the end of a subscription does not wake an archived thread", async () => {
+  const { alice, n, w } = await fixture();
+  await watch(alice, n, w, ["ended"]);
+  const archived = await alice.client.req("POST", `/api/threads/${n}/archive`);
+  expect(archived.status).toBeLessThan(300);
+  h.advance(DAY);
+  await delivered();
+  expect(
+    (await eventsOf(n)).filter((event) => event.kind === "subscription.ended"),
+  ).toHaveLength(1);
+  expect(await wakeTurns(n)).toEqual([]);
+});

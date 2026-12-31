@@ -201,11 +201,12 @@ async function mcp(user: ActiveUser, scope: "read" | "send" = "send") {
 const commentUrl = (id: number) =>
   `https://github.com/${REPO}/issues/7#issuecomment-${id}`;
 
-/** A Bash call and its result, as Claude Code prints them. */
+/** A Bash call (or a call of the tool `name`) and its result, as Claude Code prints them. */
 function bash(
   id: string,
   command: string,
   output: string | { type: "text"; text: string }[],
+  name = "Bash",
 ): ClaudeCodeEvent[] {
   return [
     {
@@ -213,7 +214,7 @@ function bash(
       message: {
         id: `msg-${id}`,
         model: "claude-test",
-        content: [{ type: "tool_use", id, name: "Bash", input: { command } }],
+        content: [{ type: "tool_use", id, name, input: { command } }],
       },
       parent_tool_use_id: null,
     },
@@ -269,6 +270,13 @@ function ghCalls(start: TurnStart): ClaudeCodeEvent[] {
         "toolu_10",
         "gh pr comment 7 --body ok && gh api repos/o/r/issues/7/comments --jq '.[].html_url'",
         `${commentUrl(50)}\n${commentUrl(51)}\n${commentUrl(50)}`,
+      ),
+      // A tool that is not a shell, with a `command` input (#1084).
+      ...bash(
+        "toolu_11",
+        "gh issue comment 7 --body 'Done.'",
+        commentUrl(52),
+        "mcp__x__run",
       ),
       ...bash(
         "toolu_7",
@@ -1321,6 +1329,8 @@ describe("message text", () => {
         event({ ...own, key: "comment:48", excerpt: "graphql 48" }),
         event({ ...own, key: "comment:49", excerpt: "get 49" }),
         event({ ...own, key: "comment:51", excerpt: "compound 51" }),
+        // The URL is in the result of a tool that is not a shell.
+        event({ ...own, key: "comment:52", excerpt: "not shell 52" }),
         // The URL is in the result of a write, but another person wrote it.
         event({
           key: "comment:47",
@@ -1351,12 +1361,13 @@ describe("message text", () => {
         "graphql 48",
         "get 49",
         "compound 51",
+        "not shell 52",
         "dana 47",
         "late 46",
       ]) {
         expect(text).toContain(`\n${excerpt}\n`);
       }
-      expect(blocks(text)).toHaveLength(9);
+      expect(blocks(text)).toHaveLength(10);
     });
   }
 

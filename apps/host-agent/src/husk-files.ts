@@ -255,6 +255,26 @@ else
   git clone --quiet --branch="$branch" -- "https://github.com/$repo.git" "$dir"
 fi`;
 
+/** A project that has a repo and a base branch. */
+export type ProjectWithRepo<P extends Pick<Project, "repo" | "baseBranch">> =
+  P & { repo: string; baseBranch: string };
+
+/**
+ * Gives the project back if it has a repo, and throws if it has none.
+ * `PROTOCOL_VERSION` 22 lets `repo` be null (#1032), but the control plane
+ * sends no such project yet. Part 2 of #1032 adds the husk with no repo.
+ */
+export function requireRepo<
+  P extends Pick<Project, "id" | "repo" | "baseBranch">,
+>(project: P): ProjectWithRepo<P> {
+  if (project.repo === null || project.baseBranch === null) {
+    throw new Error(
+      `project ${project.id} has no repo, and this host agent cannot run a job for a project with no repo yet`,
+    );
+  }
+  return project as ProjectWithRepo<P>;
+}
+
 /**
  * Clones the project's repo into REPO_DIR as the husk user, with a token the
  * control plane gave for this clone only. Without a token, clones anonymously.
@@ -262,7 +282,7 @@ fi`;
 export async function cloneRepo(
   driver: HuskDriver,
   huskId: string,
-  project: Pick<Project, "repo" | "baseBranch">,
+  project: { repo: string; baseBranch: string },
   token?: string,
 ): Promise<void> {
   if (project.baseBranch.startsWith("-")) {

@@ -48,6 +48,7 @@ import {
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
+  requireRepo,
 } from "./husk-files.ts";
 
 /**
@@ -224,9 +225,10 @@ export async function buildProjectTemplate(
       buildId,
       "the base VM's agent-runner.service",
     );
-    log(`cloning ${job.project.repo} at ${job.baseCommit}`);
-    await cloneRepo(driver, buildId, job.project, await cloneToken());
-    await checkout(driver, buildId, job);
+    const project = requireRepo(job.project);
+    log(`cloning ${project.repo} at ${job.baseCommit}`);
+    await cloneRepo(driver, buildId, project, await cloneToken());
+    await checkout(driver, buildId, project.baseBranch, job);
     if (job.project.nestedIncus) await installIncus(driver, buildId, log);
     let entries: EnvEntry[];
     try {
@@ -320,9 +322,9 @@ export async function pruneTemplates(
 async function checkout(
   driver: HuskDriver,
   buildId: string,
+  baseBranch: string,
   job: BuildTemplateJob,
 ): Promise<void> {
-  const { baseBranch } = job.project;
   const output = await driver.exec(
     buildId,
     ["git", "checkout", "--quiet", "--force", "-B", baseBranch, job.baseCommit],

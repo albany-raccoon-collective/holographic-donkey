@@ -41,6 +41,7 @@ const STATUS: Record<ErrorCode, number> = {
   "username-taken": 409,
   "last-second-factor": 409,
   "github-not-connected": 409,
+  "project-has-no-repo": 409,
   "anthropic-credential-missing": 409,
   "turn-ended": 409,
   "project-has-threads": 409,

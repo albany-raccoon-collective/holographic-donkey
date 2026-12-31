@@ -241,7 +241,7 @@ function PeerFields({
           onChange={(threadIds) => setForm({ ...form, threadIds })}
           idOf={(thread) => thread.id}
           nameOf={(thread) => thread.title}
-          searchText={(thread) => [thread.title, thread.repo, thread.id]}
+          searchText={(thread) => [thread.title, thread.repo ?? "", thread.id]}
           describe={(thread) => (
             <>
               {thread.title} <span className="muted small">{thread.repo}</span>

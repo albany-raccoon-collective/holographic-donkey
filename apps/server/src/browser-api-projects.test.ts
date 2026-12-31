@@ -101,7 +101,7 @@ describe("API shapes, stage 2 (#626)", () => {
       201,
       CreateProjectResponseSchema,
     );
-    expect(created.branchRules.status).toBe("read");
+    expect(created.branchRules?.status).toBe("read");
     // No host is connected, so no build started yet.
     expect(created.project.template).toBeNull();
     const id = created.project.id;
@@ -172,6 +172,38 @@ describe("API shapes, stage 2 (#626)", () => {
     expect(ProjectViewSchema.safeParse({ ...project, extra: 1 }).success).toBe(
       false,
     );
+  });
+
+  test("a create with no repo is refused until part 3 of #1032, and makes no project", async () => {
+    const alice = await activeUser(h, "alice");
+    await connectGithub(alice, "alice-gh");
+    const refused = await alice.client.req("POST", "/api/projects", {
+      name: "Scratch",
+    });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toMatchObject({
+      error: { code: "invalid-request", message: "repo: a repo is required." },
+    });
+    const list = parsed(
+      await alice.client.req("GET", "/api/projects"),
+      200,
+      ProjectListResponseSchema,
+    );
+    expect(list.projects).toEqual([]);
+    // A project with a repo gets a null name, as the projects table has no name yet.
+    const created = parsed(
+      await alice.client.req("POST", "/api/projects", {
+        repo: REPO,
+        name: "HD",
+      }),
+      201,
+      CreateProjectResponseSchema,
+    );
+    expect(created.project).toMatchObject({
+      name: null,
+      repo: REPO,
+      baseBranch: "main",
+    });
   });
 
   test("portal, GitHub subscription, and secret responses parse with the shared strict schemas", async () => {

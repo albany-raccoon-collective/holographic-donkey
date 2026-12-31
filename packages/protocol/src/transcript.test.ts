@@ -213,6 +213,19 @@ describe("raw", () => {
   // A string of n ASCII characters has a JSON text of n + 2 bytes.
   const sized = (bytes: number) => "a".repeat(bytes - 2);
 
+  test("the raw limit is 64 KiB, as D-Q3 decided", () => {
+    expect(TRANSCRIPT_RAW_MAX_BYTES).toBe(65536);
+    // A literal boundary, not one computed from the constant.
+    const fits = "a".repeat(65536 - 2);
+    const over = "a".repeat(65536 - 1);
+    expect(
+      TranscriptEventSchema.safeParse({ ...good.raw, value: fits }).success,
+    ).toBe(true);
+    expect(
+      TranscriptEventSchema.safeParse({ ...good.raw, value: over }).success,
+    ).toBe(false);
+  });
+
   test("a raw value of exactly 64 KiB parses", () => {
     const value = sized(TRANSCRIPT_RAW_MAX_BYTES);
     expect(rawValueBytes(value)).toBe(TRANSCRIPT_RAW_MAX_BYTES);

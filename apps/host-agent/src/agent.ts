@@ -62,6 +62,7 @@ import {
   ENV_FILE_TIMEOUT_MS,
   HUSK_FILES,
   installHuskFiles,
+  noRepoMessage,
   REPO_DIR,
   requireRepo,
   setGitIdentity,
@@ -131,8 +132,8 @@ export const HUSK_WAKE_FAILED_CHANNEL_REASON = "The husk's wake failed.";
  */
 export const MAX_HUSK_CHANNELS = 64;
 /** The error of a nested Incus job on a container host (#809 part 2). */
-export const nestedIncusMessage = (repo: string): string =>
-  `Project ${repo} has nested Incus on, and this host runs container husks, which cannot run nested Incus. Only a VM host can build or run its husks.`;
+export const nestedIncusMessage = (project: string): string =>
+  `Project ${project} has nested Incus on, and this host runs container husks, which cannot run nested Incus. Only a VM host can build or run its husks.`;
 export const TOO_MANY_CHANNELS_REASON = `The husk has too many open channels (limit ${MAX_HUSK_CHANNELS}).`;
 export const NO_TERMINAL_REASON =
   "This husk was made from a template without the terminal. Start a new thread to get a husk with a terminal.";
@@ -698,6 +699,11 @@ export class HostAgent {
 
   private runJob(jobId: string, job: Job): Promise<JobOutput> {
     if (job.kind === "build-template") {
+      // The control plane sends no build for a project with no repo
+      // (#1032). This is the second guard, before the build VM is made.
+      if (job.project.repo === null) {
+        throw new JobFailure("internal", noRepoMessage(job.project.id));
+      }
       this.refuseNestedIncus(job);
       // One build at a time on this host; the others wait here.
       return this.withLock(BUILD_LOCK, async () => {
@@ -898,7 +904,7 @@ export class HostAgent {
       throw new JobFailure("invalid-state", `husk ${huskId} already exists`);
     }
     this.refuseNestedIncus(job);
-    const project = requireRepo(job.project);
+    const { project } = job;
     if (job.gpus > 0) {
       throw new JobFailure(
         "no-capacity",
@@ -914,25 +920,36 @@ export class HostAgent {
         refused = error instanceof JobFailure && error.code === "no-capacity";
         throw error;
       });
-      await installHuskFiles(this.driver, huskId);
-      // The clone token is thrown away after the clone and the restore;
-      // later git commands get their own tokens through the credential helper.
-      const answer = await this.requestToken(huskId, {
-        kind: "github",
-        repo: project.repo,
-        permission: "read",
+      await installHuskFiles(this.driver, huskId, {
+        hasRepo: project.repo !== null,
       });
-      if (!answer.ok) {
-        throw new Error(
-          `no token to clone ${project.repo}: ${answer.error.message}`,
-        );
+      // A project with no repo (#1032) gets no clone token, no clone, and
+      // no git author. /workspace/repo stays the empty directory of the base
+      // VM, and the agent runner works there.
+      let cloneToken: string | undefined;
+      if (project.repo !== null) {
+        const withRepo = requireRepo(project);
+        // The clone token is thrown away after the clone and the restore;
+        // later git commands get their own tokens through the credential
+        // helper.
+        const answer = await this.requestToken(huskId, {
+          kind: "github",
+          repo: withRepo.repo,
+          permission: "read",
+        });
+        if (!answer.ok) {
+          throw new Error(
+            `no token to clone ${withRepo.repo}: ${answer.error.message}`,
+          );
+        }
+        await cloneRepo(this.driver, huskId, withRepo, answer.token);
+        // The commit author is the identity that the husk pushes as (#650).
+        if (answer.kind !== "github") {
+          throw new Error(`the answer for ${withRepo.repo} has no identity`);
+        }
+        await setGitIdentity(this.driver, huskId, answer.identity.login);
+        cloneToken = answer.token;
       }
-      await cloneRepo(this.driver, huskId, project, answer.token);
-      // The commit author is the identity that the husk pushes as (#650).
-      if (answer.kind !== "github") {
-        throw new Error(`the answer for ${job.project.repo} has no identity`);
-      }
-      await setGitIdentity(this.driver, huskId, answer.identity.login);
       if (job.restoreFrom) {
         // Only this step fails with restore-failed, so the control plane
         // can retry the restore (#132). The backup file stays.
@@ -945,15 +962,15 @@ export class HostAgent {
             huskId,
             this.backupFile(job.restoreFrom),
             // The relay does not run yet, so a fetch in the restore needs
-            // the clone's token.
-            answer.token,
+            // the clone's token. A husk with no repo has none.
+            cloneToken,
           );
           this.log(
             `${what}: ok in ${Date.now() - started} ms${restored ? "" : " (no backup)"}`,
           );
         } catch (error) {
           this.log(
-            `${what}: failed in ${Date.now() - started} ms: ${restoreLogReason(errorMessage(error), answer.token)}`,
+            `${what}: failed in ${Date.now() - started} ms: ${restoreLogReason(errorMessage(error), cloneToken)}`,
           );
           throw new JobFailure("restore-failed", errorMessage(error));
         }

@@ -130,6 +130,8 @@ async function gh(
     HD_RELAY_SOCKET: socket,
     HD_GH_PATH: fakeGh,
     HD_GH_REPO_DIR: repoDir,
+    // A path with no file: the husk has a repo.
+    HD_NO_REPO_MARKER: join(dir, "no-repo"),
     HD_TURN_ID: TURN,
     // The agent runner gives the turn no GH_TOKEN (#1003).
   };
@@ -268,6 +270,21 @@ test("a clone with no github.com origin gets no token", async () => {
   expect(asked).toEqual([]);
   expect(run.seen).toBe("<unset>");
   expect(run.stderr).toContain("has no github.com origin");
+});
+
+test("a husk of a project with no repo asks for no token, and says why (#1032)", async () => {
+  const marker = join(dir, "no-repo-marker");
+  writeFileSync(marker, "");
+  try {
+    const run = await gh(["issue", "list"], { HD_NO_REPO_MARKER: marker });
+    expect(asked).toEqual([]);
+    expect(run.seen).toBe("<unset>");
+    expect(run.stderr).toBe(
+      "gh (holographic-donkey): no token from the relay (this husk's project has no repo); gh runs with no turn token\nHTTP 401: Bad credentials\n",
+    );
+  } finally {
+    rmSync(marker, { force: true });
+  }
 });
 
 test("the wrapper gives gh its arguments and its exit code", async () => {

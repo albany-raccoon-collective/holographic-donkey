@@ -73,10 +73,11 @@ export const NOTION_READ_TOOLS: readonly string[] = [
 ];
 
 /**
- * The Amp tools that read-only mode shows and runs (#979). None is known to
- * only read, so read-only mode refuses each Amp tool.
+ * The Amp tools that read-only mode shows and runs (#979, #1022). The source
+ * is the Amp tool description, read 2026-12-31 (#1022). Only `orbs` reads and
+ * changes nothing. `puck` and `new_puck_conversation` stay refused.
  */
-export const AMP_READ_TOOLS: readonly string[] = [];
+export const AMP_READ_TOOLS: readonly string[] = ["orbs"];
 
 /** The read list of each integration that a user connects. */
 const READ_TOOLS: Record<string, readonly string[]> = {

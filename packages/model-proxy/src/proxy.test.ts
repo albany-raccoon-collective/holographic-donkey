@@ -193,6 +193,15 @@ function liveToken(
   return token;
 }
 
+/** The error of an answer in Anthropic's shape. */
+async function errorOf(
+  response: Response,
+): Promise<{ type: string; message: string }> {
+  return (
+    (await response.json()) as { error: { type: string; message: string } }
+  ).error;
+}
+
 test("answers HEAD /api/hello without a token", async () => {
   const response = await proxy(
     new Request("http://cp.lan/model/api/hello", { method: "HEAD" }),
@@ -495,7 +504,7 @@ describe("the harness of the turn (#1063)", () => {
       const token = liveToken(`turn-${harness}-none`, "user-none", harness);
       const response = await call(token);
       expect(response.status).toBe(401);
-      expect((await response.json()).error.message).toBe(
+      expect((await errorOf(response)).message).toBe(
         harnessNeedsApiKeyMessage(harness),
       );
       expect(upstreamCalls).toHaveLength(0);
@@ -542,7 +551,7 @@ describe("the opencode title request block (#1035 Q8)", () => {
     for (const system of [prompt, [{ type: "text", text: prompt }]]) {
       const response = await call(oc, { body: titleBody(system) });
       expect(response.status).toBe(400);
-      expect((await response.json()).error.type).toBe("invalid_request_error");
+      expect((await errorOf(response)).type).toBe("invalid_request_error");
     }
     expect(upstreamCalls).toHaveLength(0);
     expect(rejections).toHaveLength(0);

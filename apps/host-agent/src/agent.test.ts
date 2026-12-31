@@ -397,16 +397,19 @@ function localHusks() {
   const repo = (huskId: string) => join(root, huskId, "repo");
   const home = (huskId: string) => join(root, huskId, "home");
   const worktrees = (huskId: string) => join(root, huskId, "worktrees");
+  const marker = (huskId: string) => join(root, huskId, "no-repo");
   const map = (huskId: string, arg: string) =>
-    arg === REPO_DIR
-      ? repo(huskId)
-      : arg === WORKTREES_DIR
-        ? worktrees(huskId)
-        : arg === "/home/husk"
-          ? home(huskId)
-          : arg === RESUME_LOG
-            ? join(home(huskId), "resume.log")
-            : arg;
+    arg === HUSK_FILES.noRepoMarker
+      ? marker(huskId)
+      : arg === REPO_DIR
+        ? repo(huskId)
+        : arg === WORKTREES_DIR
+          ? worktrees(huskId)
+          : arg === "/home/husk"
+            ? home(huskId)
+            : arg === RESUME_LOG
+              ? join(home(huskId), "resume.log")
+              : arg;
   const runs: { huskId: string; command: string[] }[] = [];
   const hooks: { beforeRestore?: (huskId: string) => void } = {};
   // A git that plays a private repo: a fetch without the clone's auth
@@ -434,6 +437,15 @@ exec '${Bun.which("git")}' "$@"
         (command[0] === "node" && command.includes("--input-type=module")) ||
         (command[0] === "bash" && command.includes(RESUME_LOG)) ||
         (command[0] === "rm" && command.some((a) => a.includes("hd-backup-")));
+      if (command[0] === "sh" && command.includes(HUSK_FILES.noRepoMarker)) {
+        // A husk with no repo (#1032): a new VM from the base image, with
+        // an empty /workspace/repo, and the marker that the spawn installs.
+        rmSync(join(root, huskId), { recursive: true, force: true });
+        mkdirSync(home(huskId), { recursive: true });
+        mkdirSync(repo(huskId), { recursive: true });
+        writeFileSync(marker(huskId), "");
+        hooks.beforeRestore?.(huskId);
+      }
       if (command[0] === "bash" && command.includes(project.repo)) {
         // A new VM starts empty.
         rmSync(join(root, huskId), { recursive: true, force: true });
@@ -1458,6 +1470,352 @@ test("a restore that fails gives restore-failed and keeps the backup", async () 
     state: "failed",
   });
   expect(wire.invalid).toEqual([]);
+});
+
+const noRepoProject = { ...project, repo: null, baseBranch: null };
+const noRepoSpawn: Job = { ...spawn, project: noRepoProject };
+
+/** The header line of a backup file. */
+function backupHeader(file: string): Record<string, unknown> {
+  const data = readFileSync(file);
+  return JSON.parse(data.subarray(0, data.indexOf(10)).toString());
+}
+
+test("a spawn of a project with no repo asks for no token, clones nothing, sets no git author, and installs the managed CLAUDE.md with no repo (#1032)", async () => {
+  const driver = new FakeDriver();
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  const { wire } = await setup({ driver, cp });
+  expect(await cp.sendJob("chocolate", noRepoSpawn)).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
+  });
+  expect(asked.filter((r) => r.request.kind === "github")).toEqual([]);
+  const commands = driver.execs.map((e) => e.command);
+  expect(commands.some((c) => c[0] === "git" && c.includes("clone"))).toBe(
+    false,
+  );
+  expect(
+    commands.some(
+      (c) => c.includes("--global") && c.some((a) => a.startsWith("user.")),
+    ),
+  ).toBe(false);
+  expect(
+    commands.some((c) => c.join(" ").includes("git clone --quiet --branch")),
+  ).toBe(false);
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[0] === "sh" && e.command[4] === path);
+  expect(installed(HUSK_FILES.managedClaudeMd)?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "managed-claude-no-repo.md")).text(),
+  );
+  expect(installed(HUSK_FILES.noRepoMarker)?.options).toMatchObject({
+    user: "root",
+    stdin: "",
+  });
+  // The relay runs, so the hd tools work.
+  expect(
+    driver.processes.some((p) =>
+      (p as FakeProcess).command.includes(HUSK_FILES.relayBridge),
+    ),
+  ).toBe(true);
+  expect(driver.husks.get("husk-1")?.state).toBe("running");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a spawn of a project with a repo installs the managed CLAUDE.md with the repo and no marker (#1032)", async () => {
+  const driver = new FakeDriver();
+  await setup({ driver }).then(({ cp }) => cp.sendJob("chocolate", spawn));
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[0] === "sh" && e.command[4] === path);
+  expect(installed(HUSK_FILES.managedClaudeMd)?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "managed-claude.md")).text(),
+  );
+  expect(installed(HUSK_FILES.noRepoMarker)).toBeUndefined();
+  expect(
+    driver.execs.some((e) => e.command.includes(HUSK_FILES.noRepoMarker)),
+  ).toBe(false);
+});
+
+/** Leaves files, a git repo with no origin, a worktree, and a session in a husk with no repo. */
+function makeNoRepoWork(host: ReturnType<typeof localHusks>) {
+  const repo = host.repo("husk-1");
+  writeFileSync(join(repo, "notes.md"), "notes\n");
+  mkdirSync(join(repo, "src/deep"), { recursive: true });
+  writeFileSync(join(repo, "src/deep/run.sh"), "#!/bin/sh\n");
+  chmodSync(join(repo, "src/deep/run.sh"), 0o755);
+  // The agent made a git repo of its own, with no origin.
+  host.git(repo, "init", "-q", "-b", "work");
+  host.git(repo, "add", "notes.md");
+  host.git(repo, "commit", "-qm", "local commit");
+  mkdirSync(join(repo, ".amp/in/orb-backup"), { recursive: true });
+  writeFileSync(join(repo, ".amp/in/orb-backup/kept.txt"), "orb\n");
+  const sub = join(host.worktrees("husk-1"), "thread-2");
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(sub, "draft.txt"), "draft\n");
+  const session = join(host.home("husk-1"), ".claude/projects/-workspace-repo");
+  mkdirSync(session, { recursive: true });
+  writeFileSync(join(session, "session.jsonl"), '{"turn":1}\n');
+  // Symlinks out of the husk's directories: none is followed.
+  writeFileSync(join(host.root, "outside.txt"), "outside secret\n");
+  symlinkSync(join(host.root, "outside.txt"), join(repo, "escape"));
+  symlinkSync(host.root, join(sub, "escape-dir"));
+}
+
+test("a stop and a restore of a husk with no repo keep the session, the files, its own git repo, and the worktree files, and follow no symlink (#1032)", async () => {
+  const host = await setupLocal();
+  const { cp, wire } = host;
+  expect((await cp.sendJob("chocolate", noRepoSpawn)).ok).toBe(true);
+  makeNoRepoWork(host);
+
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (!stopped.ok || stopped.output.kind !== "stop")
+    throw new Error("stop failed");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(stopped.output.backup).toEqual({
+    bytes: statSync(file).size,
+    dropped: [],
+  });
+  expect(backupHeader(file)).toMatchObject({
+    version: 1,
+    mode: "files",
+    branch: null,
+    head: null,
+  });
+  expect(backupPartNames(file)).toEqual([
+    "untracked",
+    "session",
+    "orb-backup",
+    "worktree-untracked",
+  ]);
+  expect(readFileSync(file).includes("outside secret")).toBe(false);
+  // The orb-backup files are only in their own part, not also in untracked.
+  expect(readFileSync(file).toString().split('"path":"kept.txt"').length).toBe(
+    2,
+  );
+  expect(readFileSync(file).includes("orb-backup/kept.txt")).toBe(false);
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+
+  expect(
+    await cp.sendJob("chocolate", {
+      ...noRepoSpawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  const repo = host.repo("husk-2");
+  expect(readFileSync(join(repo, "notes.md"), "utf8")).toBe("notes\n");
+  expect(statSync(join(repo, "src/deep/run.sh")).mode & 0o100).toBe(0o100);
+  expect(host.git(repo, "log", "-1", "--format=%s")).toBe("local commit");
+  expect(host.git(repo, "branch", "--show-current")).toBe("work");
+  expect(readFileSync(join(repo, ".amp/in/orb-backup/kept.txt"), "utf8")).toBe(
+    "orb\n",
+  );
+  expect(
+    readFileSync(join(host.worktrees("husk-2"), "thread-2/draft.txt"), "utf8"),
+  ).toBe("draft\n");
+  expect(
+    readFileSync(
+      join(
+        host.home("husk-2"),
+        ".claude/projects/-workspace-repo/session.jsonl",
+      ),
+      "utf8",
+    ),
+  ).toBe('{"turn":1}\n');
+  // Symlinks are not kept, and no staging directory stays.
+  expect(existsSync(join(repo, "escape"))).toBe(false);
+  expect(
+    existsSync(join(host.worktrees("husk-2"), "thread-2/escape-dir")),
+  ).toBe(false);
+  expect(readdirSync(repo).filter((n) => n.startsWith(".hd-restore-"))).toEqual(
+    [],
+  );
+  expect(existsSync(file)).toBe(false);
+  // No token request and no fetch: the restore needs no origin.
+  expect(existsSync(host.fetches)).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a backup of a husk with no repo over the limit drops the files of the work directories first, and keeps the session (#1032)", async () => {
+  const host = await setupLocal({ backupLimitBytes: backupLimitBytes("1") });
+  const { cp } = host;
+  expect((await cp.sendJob("chocolate", noRepoSpawn)).ok).toBe(true);
+  makeNoRepoWork(host);
+  const big = Buffer.alloc(2 * 1024 * 1024, 7);
+  writeFileSync(join(host.repo("husk-1"), "big.bin"), big);
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (!stopped.ok || stopped.output.kind !== "stop")
+    throw new Error("stop failed");
+  expect(stopped.output.backup?.dropped).toEqual(["untracked"]);
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).toEqual(["session", "orb-backup"]);
+});
+
+test("a restore refuses a backup of the other mode and a file name that exists, gives restore-failed, and keeps the backup (#1032)", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  // A backup of a husk with a repo does not go into a husk with no repo.
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  const withRepo = backupFile(host.backupDir, "husk-1");
+  const withRepoData = readFileSync(withRepo);
+  const intoNoRepo = await cp.sendJob("chocolate", {
+    ...noRepoSpawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(intoNoRepo.ok).toBe(false);
+  if (intoNoRepo.ok) throw new Error("the spawn did not fail");
+  expect(intoNoRepo.error).toEqual({
+    code: "restore-failed",
+    message:
+      "the restore failed in the husk: the backup is of a husk with a repo, and this husk has no repo",
+  });
+  expect(readFileSync(withRepo)).toEqual(withRepoData);
+
+  // A backup of a husk with no repo does not go into a husk with a repo.
+  expect(
+    (await cp.sendJob("chocolate", { ...noRepoSpawn, huskId: "husk-3" })).ok,
+  ).toBe(true);
+  writeFileSync(join(host.repo("husk-3"), "notes.md"), "notes\n");
+  await stopAndKeepBackup(cp, "husk-3");
+  const noRepo = backupFile(host.backupDir, "husk-3");
+  const noRepoData = readFileSync(noRepo);
+  const intoRepo = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-4",
+    restoreFrom: "husk-3",
+  });
+  if (intoRepo.ok) throw new Error("the spawn did not fail");
+  expect(intoRepo.error).toEqual({
+    code: "restore-failed",
+    message:
+      "the restore failed in the husk: the backup is of a husk with no repo, and this husk has a repo",
+  });
+
+  // A name that exists in the work directory is not replaced.
+  host.hooks.beforeRestore = (huskId) => {
+    if (huskId === "husk-5") {
+      writeFileSync(join(host.repo(huskId), "notes.md"), "newer\n");
+    }
+  };
+  const collides = await cp.sendJob("chocolate", {
+    ...noRepoSpawn,
+    huskId: "husk-5",
+    restoreFrom: "husk-3",
+  });
+  if (collides.ok) throw new Error("the spawn did not fail");
+  expect(collides.error.code).toBe("restore-failed");
+  expect(collides.error.message).toContain("notes.md exists");
+  expect(readFileSync(join(host.repo("husk-5"), "notes.md"), "utf8")).toBe(
+    "newer\n",
+  );
+  expect(readFileSync(noRepo)).toEqual(noRepoData);
+});
+
+test("a restore into a husk with no repo refuses a backup header with a head, a git part, or an unknown mode (#1032)", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  const file = backupFile(host.backupDir, "husk-1");
+  const cases: [Record<string, unknown>, string][] = [
+    [
+      { mode: "files", branch: null, head: "a".repeat(40), parts: [] },
+      "a backup with no repo has a head or a branch",
+    ],
+    [
+      {
+        mode: "files",
+        branch: null,
+        head: null,
+        parts: [{ name: "git", bytes: 0 }],
+      },
+      "a backup with no repo has the part git",
+    ],
+    [
+      { mode: "other", branch: null, head: null, parts: [] },
+      "unknown backup mode",
+    ],
+  ];
+  let n = 2;
+  for (const [header, reason] of cases) {
+    mkdirSync(host.backupDir, { recursive: true });
+    writeFileSync(file, `${JSON.stringify({ version: 1, ...header })}\n`);
+    const result = await cp.sendJob("chocolate", {
+      ...noRepoSpawn,
+      huskId: `husk-${n++}`,
+      restoreFrom: "husk-1",
+    });
+    if (result.ok) throw new Error("the spawn did not fail");
+    expect(result.error).toEqual({
+      code: "restore-failed",
+      message: `the restore failed in the husk: ${reason}`,
+    });
+    expect(existsSync(file)).toBe(true);
+  }
+});
+
+test("a build-template job of a project with no repo fails with project-has-no-repo before the build VM is made (#1032)", async () => {
+  const actions: string[] = [];
+  const driver = buildDriver({ before: (action) => void actions.push(action) });
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  await setup({ driver, cp });
+  const result = await cp.sendJob(
+    "chocolate",
+    { ...build(COMMIT_A), project: noRepoProject },
+    "b1",
+  );
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message:
+        "project-has-no-repo: project project-1 has no repo, so it has no clone and no template build",
+    },
+  });
+  expect(actions).toEqual([]);
+  expect(driver.execs).toEqual([]);
+  expect(asked).toEqual([]);
+});
+
+test("the nested Incus refusal of a project with no repo names the project ID (#1032)", async () => {
+  const container = buildDriver();
+  const { cp } = await setup({ driver: container, instanceKind: "container" });
+  const result = await cp.sendJob("chocolate", {
+    ...noRepoSpawn,
+    project: { ...noRepoProject, nestedIncus: true },
+  });
+  expect(result).toEqual({
+    ok: false,
+    error: { code: "internal", message: nestedIncusMessage("project-1") },
+  });
+  expect(nestedIncusMessage("project-1")).toStartWith(
+    "Project project-1 has nested Incus on,",
+  );
 });
 
 test("a spawn that fails after its restore ended stops the VM and keeps it, because the restore removed the backup file (#1029)", async () => {

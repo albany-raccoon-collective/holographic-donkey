@@ -539,10 +539,24 @@ test("the sweeper does not delete a husk whose thread has a pending wakeup or an
   await sweep();
   expect((await huskOf(threadId)).state).toBe("stopped");
 
-  // When the subscription expires, the sweeper deletes the husk.
+  // When the subscription expires, its end wakes the thread one time
+  // (#1044). After that turn, nothing holds the husk, so the sweeper
+  // deletes it.
   h.advance(24 * 60 * 60_000);
   await wakes.tick();
+  await until(async () => {
+    await wakes.tick();
+    fake.finish();
+    const last = await lastTurn(alice, threadId);
+    return last?.source?.kind === "wake" && last.status === "completed";
+  });
+  for (const step of [2_500, 30_000]) {
+    h.advance(step);
+    await sweep();
+  }
+  expect((await huskOf(threadId)).state).toBe("stopped");
   expect((await threadOf(alice, threadId)).husk.deletesAt).not.toBeNull();
+  h.advance(60_000);
   await sweep();
   expect(fake.agent.husks.get(huskId)).toBe("deleted");
 });

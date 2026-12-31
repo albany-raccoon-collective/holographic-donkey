@@ -15,6 +15,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { type FormEvent, type ReactNode, useState } from "react";
 import { ApiError, api, errorText, type Thread } from "../api.ts";
+import { GuideLink } from "../guide.tsx";
 import { forgetPeerNames } from "../peerNames.ts";
 import { Link } from "../router.tsx";
 import { SearchPicker } from "../SearchPicker.tsx";
@@ -103,6 +104,9 @@ export function PeersPage({
   return (
     <>
       <h1>Peers</h1>
+      <p className="muted">
+        <GuideLink page="peers.md">Read the guide</GuideLink>.
+      </p>
       <section className="panel">
         <p className="muted">
           A peer is a Claude Code session outside HD, such as a deploy agent on

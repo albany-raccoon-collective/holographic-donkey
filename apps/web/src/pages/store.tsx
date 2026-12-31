@@ -15,6 +15,7 @@ import {
   type Thread,
   type User,
 } from "../api.ts";
+import { GuideLink } from "../guide.tsx";
 import { Link } from "../router.tsx";
 import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
 
@@ -108,7 +109,7 @@ export function StorePage({
       <p className="notice">
         Agents in husks keep notes and state here with the store tools. This
         page reads the keys, and the project's owner can delete them.{" "}
-        {STORE_DATA_NOTE}
+        {STORE_DATA_NOTE} <GuideLink page="store.md">Read the guide</GuideLink>.
       </p>
       <div className="row wrap bottom">
         <Field label="Scope">

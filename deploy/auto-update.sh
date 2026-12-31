@@ -18,13 +18,18 @@
 #     success or the commit has no run of that workflow. Only check runs from
 #     GitHub Actions count.
 #  4. Waits until no turn is running, for 1 hour at most. The wait start is in
-#     a file, so a reboot does not reset it. It does not wait if the target
-#     keeps the host protocol version of the deployed commit and needrestart
-#     lists no incus unit: running turns ride through the restart (#772, see
-#     rides_through). If the update restarts incusd for a new library, it
-#     also waits for the CI jobs on the runners of this host, in the same
-#     wait (#862, see running_ci_jobs). After that restart, it deletes the
-#     runner containers that ran before it (#914, see delete_old_runners).
+#     a file, so a reboot does not reset it. A new target starts a new wait,
+#     but the update starts 3 hours after the first wait start at the latest
+#     (#1071, see wait_deadline). It does not wait if the target keeps the
+#     host protocol version of the deployed commit: running turns ride
+#     through the restart (#772, see rides_through). Then it does not restart
+#     incusd for a new library, but records that the restart is due, and a
+#     later check does it (#1071, see restart_check). If an update that waits
+#     restarts incusd for a new library, it also waits for the CI jobs on the
+#     runners of this host, in the same wait (#862, see running_ci_jobs), and
+#     drains the runners (#1071, see drain_runners). After that restart, it
+#     deletes the runner containers that ran before it (#914, see
+#     delete_old_runners).
 #  5. Updates, and checks that the services answer. If not, it restores the
 #     pre-update dump that this run made, installs the old commit, and turns
 #     auto-update off.
@@ -57,6 +62,18 @@
 # auto-update off.
 
 auto_max_wait=${HD_AUTO_MAX_WAIT:-3600}
+# The hard cap of a wait in seconds, from the first wait start (#1071). A new
+# target starts a new wait of auto_max_wait, but the update starts at this
+# cap at the latest, also when the target changes.
+auto_wait_cap=${HD_AUTO_WAIT_CAP:-10800}
+# The longest time in seconds that a restart of incusd that only needrestart
+# asks for waits for a check with no turn and no CI job (#1071). After it,
+# the run drains the CI runners and waits for idle for auto_max_wait.
+auto_restart_defer=${HD_AUTO_RESTART_DEFER:-86400}
+# The drain file of the CI runners (#1071). While it exists, the runner slot
+# loops on this host make no new runner container. /run is empty after a
+# reboot, and a reboot also restarts incusd.
+ci_drain_file=${HD_CI_DRAIN_FILE:-/run/hd-ci-drain}
 # 0 turns off the ride through (#772): the update then always waits for idle.
 auto_ride_through=${HD_AUTO_RIDE_THROUGH:-1}
 # The file in the repo that gives the host protocol version.
@@ -482,19 +499,76 @@ find_approved() {
   fi
 }
 
+# Sets auto_deadline to the end of a wait in epoch seconds: the wait start $1
+# of this target plus auto_max_wait, but not after the first wait start $2
+# plus auto_wait_cap (#1071). Either one can be empty; with both empty,
+# auto_deadline is empty.
+wait_deadline() {
+  auto_deadline=''
+  if [[ -n ${1:-} ]]; then auto_deadline=$(($1 + auto_max_wait)); fi
+  [[ -n ${2:-} ]] || return 0
+  if [[ -z $auto_deadline ]] || (($2 + auto_wait_cap < auto_deadline)); then
+    auto_deadline=$(($2 + auto_wait_cap))
+  fi
+}
+
 # Decides on the wait for idle. Sets auto_idle to go (no turn runs), wait, or
 # force (turns still run after the maximum wait).
 # $1: the number of running turns. $2: the wait start in epoch seconds, or
-# nothing. $3: now. The caller checks that each one is a number.
+# nothing. $3: now. $4: the first wait start, for the cap, or nothing. The
+# caller checks that each one is a number.
 decide_idle() {
-  local running=$1 since=$2 now=$3
+  local running=$1 since=$2 now=$3 first=${4:-}
   if ((running == 0)); then
     auto_idle='go'
-  elif [[ -n $since ]] && ((now - since >= auto_max_wait)); then
-    auto_idle='force'
-  else
-    auto_idle='wait'
+    return 0
   fi
+  auto_idle='wait'
+  wait_deadline "$since" "$first"
+  if [[ -n $auto_deadline ]] && ((now >= auto_deadline)); then auto_idle='force'; fi
+}
+
+# Reads the wait of the target $1 (#1071): sets auto_since to its wait start
+# and auto_first to the first wait start, or each to nothing. A wait start
+# belongs to one target, so a new target starts a new wait. The first wait
+# start stays, so the cap holds across target changes.
+wait_read() {
+  if [[ $(aget WAIT_TARGET) != "$1" ]]; then aunset WAIT_SINCE; fi
+  auto_since=$(aget_number WAIT_SINCE)
+  auto_first=$(aget_number WAIT_FIRST)
+}
+
+# Records the start of a wait for the target $1 at $2, if it has none, and
+# the first wait start, if there is none. Sets auto_since and auto_first.
+wait_start() {
+  if [[ -z $auto_since ]]; then
+    auto_since=$2
+    aset WAIT_SINCE "$2"
+    aset WAIT_TARGET "$1"
+  fi
+  if [[ -z $auto_first ]]; then
+    auto_first=$2
+    aset WAIT_FIRST "$2"
+  fi
+  wait_deadline "$auto_since" "$auto_first"
+}
+
+# Ends the wait: the update starts, or no update is due.
+wait_end() {
+  aunset WAIT_SINCE
+  aunset WAIT_TARGET
+  aunset WAIT_FIRST
+}
+
+# Pauses the wait at $1 (now): no target waits in this check, for example
+# because the checks of a new target still run. The first wait start stays
+# for auto_wait_cap, so a pause does not reset the cap.
+wait_pause() {
+  local first
+  aunset WAIT_SINCE
+  aunset WAIT_TARGET
+  first=$(aget_number WAIT_FIRST)
+  if [[ -n $first ]] && (($1 - first >= auto_wait_cap)); then aunset WAIT_FIRST; fi
 }
 
 # The text of the wait for $1 running turns and $auto_ci CI jobs (#862),
@@ -539,11 +613,11 @@ protocol_version() {
 # A restart takes some seconds, and a running turn survives it (#305), if the
 # host protocol stays the same. Sets auto_version to the version. Returns 1,
 # and the update waits for idle, if HD_AUTO_RIDE_THROUGH is 0, if a version
-# cannot be read, if the versions differ, or if the update restarts incusd
-# for a new library (held_restart, #797): that restart cuts the running husk
-# turns.
+# cannot be read, or if the versions differ. A restart of incusd that only
+# needrestart asks for does not stop the ride through: the update defers it
+# (#1071, see restart_due).
 rides_through() {
-  local old new unit
+  local old new
   auto_version=''
   [[ $auto_ride_through != 0 ]] || return 1
   if ! old=$(protocol_version "$1") || ! new=$(protocol_version "$2"); then
@@ -552,10 +626,6 @@ rides_through() {
   fi
   if [[ $old != "$new" ]]; then
     say "The update changes the host protocol version from $old to $new. It waits for idle."
-    return 1
-  fi
-  if unit=$(held_incus); then
-    say "needrestart says that $unit uses an old library, so the update restarts incusd. It waits for idle."
     return 1
   fi
   auto_version=$new
@@ -586,13 +656,19 @@ held_incus() {
 # $ci_runner_projects. It skips a PID that exits while it reads it. It uses
 # no Incus API, no GitHub API, and no token, and only bash builtins (#848).
 running_ci_jobs() {
-  local count=0 dir comm line path seg project found
+  ci_workers
+  printf '%s\n' "${#ci_worker_list[@]}"
+}
+
+# Sets ci_worker_list to one entry "<project> <container>" for each
+# Runner.Worker process in the cgroup of a runner container, as
+# running_ci_jobs counts them. A container that runs a job has an entry.
+ci_workers() {
+  local dir comm line path seg project found
   local -a projects segs
+  ci_worker_list=()
   read -ra projects <<<"$ci_runner_projects"
-  if ((${#projects[@]} == 0)); then
-    printf '0\n'
-    return 0
-  fi
+  ((${#projects[@]})) || return 0
   for dir in "$proc_root"/[0-9]*; do
     comm=''
     { IFS= read -r comm <"$dir/comm"; } 2>/dev/null || [[ -n $comm ]] || continue
@@ -605,13 +681,14 @@ running_ci_jobs() {
       IFS=/ read -ra segs <<<"$path"
       for seg in "${segs[@]}"; do
         for project in "${projects[@]}"; do
-          if [[ $seg == "lxc.payload.${project}_"* ]]; then found=1; fi
+          if [[ -z $found && $seg == "lxc.payload.${project}_"* ]]; then
+            found="$project ${seg#"lxc.payload.${project}_"}"
+          fi
         done
       done
     done 2>/dev/null <"$dir/cgroup" || true
-    if [[ -n $found ]]; then count=$((count + 1)); fi
+    if [[ -n $found ]]; then ci_worker_list+=("$found"); fi
   done
-  printf '%s\n' "$count"
 }
 
 # Sets auto_ci to the number of running CI jobs if the update restarts
@@ -1045,16 +1122,165 @@ held_restarts() {
 # library. The install then restarts the host agent, so it connects to the
 # new incusd. Fails, with the result of the run, if incusd does not answer.
 # If the restart is of incusd, it also deletes the CI runner containers that
-# ran before the restart (#914, see runner_containers).
+# ran before the restart (#914, see runner_containers), and ends the drain
+# and the due restart (#1071).
+# With $1 = defer, the update did not wait for idle (a ride through): it
+# restarts no incus unit, and records that the restart of incusd is due at
+# $2 (now), see restart_due.
 held_restart() {
+  local mode=${1:-} unit
   local -a before=()
   ensure_needrestart || say "Warning: cannot write $needrestart_conf."
-  if held_incus >/dev/null; then mapfile -t before < <(runner_containers); fi
+  if [[ $mode == defer ]]; then
+    if unit=$(held_incus); then restart_due "$unit" "$2"; fi
+    restart_held_units skip-incus || true
+    return 0
+  fi
+  if held_incus >/dev/null; then
+    mapfile -t before < <(runner_containers)
+    drain_start "$(date +%s)"
+  fi
   if ! restart_held_units; then
+    drain_end
     auto_result "error: incusd does not answer after its restart for a new library. The update did not start. The next check tries again."
     return 1
   fi
-  if [[ -n $incus_restarted ]]; then delete_old_runners "${before[@]}"; fi
+  if [[ -n $incus_restarted ]]; then
+    delete_old_runners "${before[@]}"
+    say "Restart done: incusd runs with the new library."
+    aunset RESTART_DUE
+    aunset RESTART_WAIT
+  fi
+  drain_end
+}
+
+# --- The drain of the CI runners before a restart of incusd (#1071) ---------
+#
+# A restart of incusd cuts the CI jobs in the runner containers. While the
+# drain is on, $ci_drain_file exists, and the runner slot loops on this host
+# make no new runner container. Each check during the drain deletes each
+# runner container that runs no CI job (no Runner.Worker, see ci_workers),
+# so an idle runner takes no next job. A running job continues to its end.
+# New jobs wait in GitHub, and start after the restart, when the drain ends
+# and the loops make new containers. With an empty HD_CI_RUNNER_PROJECTS
+# there is no drain.
+
+# Turns the drain on at $1 (now), if it is off.
+drain_start() {
+  local -a projects
+  read -ra projects <<<"$ci_runner_projects"
+  ((${#projects[@]})) || return 0
+  [[ ! -e $ci_drain_file ]] || return 0
+  if ! printf '%s\n' "$1" >"$ci_drain_file"; then
+    say "Warning: cannot write the drain file $ci_drain_file, so the runner slot loops can start new CI jobs."
+    return 0
+  fi
+  aset DRAIN_SINCE "$1"
+  say "Drain start: the runner slot loops make no new CI runner container while $ci_drain_file exists. Each running CI job continues to its end."
+}
+
+# Turns the drain on at $1 (now), and deletes each runner container that
+# runs no CI job. A failed list or delete writes one log line.
+drain_runners() {
+  local entry project name
+  local -a containers
+  local -A busy=()
+  drain_start "$1"
+  [[ -e $ci_drain_file ]] || return 0
+  # The list first, then /proc: a job that starts between the two keeps
+  # its container.
+  mapfile -t containers < <(runner_containers)
+  ((${#containers[@]})) || return 0
+  ci_workers
+  for entry in "${ci_worker_list[@]}"; do busy[$entry]=1; done
+  for entry in "${containers[@]}"; do
+    [[ -n $entry && -z ${busy[$entry]:-} ]] || continue
+    project=${entry%% *}
+    name=${entry#* }
+    if incus delete -f --project "$project" "$name" >/dev/null 2>&1; then
+      say "Drain: deleted the CI runner container $name in the Incus project $project: it runs no CI job, so it takes no next job."
+    else
+      say "Warning: cannot delete the CI runner container $name in the Incus project $project."
+    fi
+  done
+}
+
+# Turns the drain off, if it is on: the loops make runner containers again.
+drain_end() {
+  [[ -e $ci_drain_file || -n $(aget DRAIN_SINCE) ]] || return 0
+  rm -f "$ci_drain_file" || say "Warning: cannot remove the drain file $ci_drain_file."
+  aunset DRAIN_SINCE
+  say "Drain end: the runner slot loops make CI runner containers again."
+}
+
+# --- A restart of incusd that only needrestart asks for (#1071) ------------
+#
+# When an update rides through (no host protocol change), it deploys at once
+# and does not restart incusd for a new library. It records RESTART_DUE. A
+# later check (restart_check) restarts incusd when no turn and no CI job
+# runs. After auto_restart_defer, it drains the runners and waits for idle
+# for auto_max_wait at most (RESTART_WAIT), then restarts incusd. An update
+# that waits for idle for its own reason restarts incusd in its window.
+
+# Records that the restart of incusd for the unit $1 is due since $2, if it
+# is not due yet.
+restart_due() {
+  local due
+  due=$(aget_number RESTART_DUE)
+  if [[ -z $due ]]; then
+    due=$2
+    aset RESTART_DUE "$2"
+  fi
+  say "Restart due since $(date -u -d "@$due" '+%F %T UTC'): needrestart says that $1 uses an old library. The update does not wait for it. incusd restarts at the first check with no turn and no CI job, or after a drain of the CI runners from $(date -u -d "@$((due + auto_restart_defer))" '+%F %T UTC')."
+}
+
+# The check of a due restart, in a check of the timer that did not update
+# and does not wait for an update. $1 is now, $2 the number of running
+# turns, or nothing if the check cannot count them. Fails only if incusd
+# does not answer after the restart.
+restart_check() {
+  local now=$1 running=$2 due wait unit ci
+  due=$(aget_number RESTART_DUE)
+  if [[ -z $due ]]; then
+    aunset RESTART_WAIT
+    drain_end
+    return 0
+  fi
+  if ! unit=$(held_incus); then
+    say "needrestart lists no incus unit now, so the restart of incusd that was due since $(date -u -d "@$due" '+%F %T UTC') is not needed."
+    aunset RESTART_DUE
+    aunset RESTART_WAIT
+    drain_end
+    return 0
+  fi
+  if ! is_number "$running"; then
+    say "Cannot count the running turns, so the due restart of incusd waits for the next check."
+    return 0
+  fi
+  ci=$(running_ci_jobs)
+  wait=$(aget_number RESTART_WAIT)
+  if ((running + ci == 0)); then
+    say "No turn and no CI job runs. The restart of incusd that is due since $(date -u -d "@$due" '+%F %T UTC') starts now."
+  elif [[ -n $wait ]] && ((now - wait >= auto_max_wait)); then
+    say "$running turn(s) and $ci CI job(s) still run after the maximum wait. The due restart of incusd starts now. It can cut $ci CI job(s)."
+  elif ((now - due >= auto_restart_defer)); then
+    if [[ -z $wait ]]; then
+      wait=$now
+      aset RESTART_WAIT "$now"
+    fi
+    drain_runners "$now"
+    auto_result "waiting: $running turn(s) and $ci CI job(s) run. The restart of incusd for a new library, due since $(date -u -d "@$due" '+%F %T UTC'), starts when no turn and no CI job run, at the latest at $(date -u -d "@$((wait + auto_max_wait))" '+%F %T UTC')."
+    return 0
+  else
+    drain_end
+    say "The restart of incusd is due since $(date -u -d "@$due" '+%F %T UTC'): $running turn(s) and $ci CI job(s) run. It starts at the first check with no turn and no CI job, or after a drain from $(date -u -d "@$((due + auto_restart_defer))" '+%F %T UTC')."
+    return 0
+  fi
+  if ! held_restart; then
+    auto_result "error: incusd does not answer after its due restart for a new library. The next check tries again."
+    return 1
+  fi
+  auto_result "restarted incusd for a new library, due since $(date -u -d "@$due" '+%F %T UTC')"
 }
 
 # --- CI runner containers after a restart of incusd (#914) -----------------
@@ -1117,10 +1343,11 @@ delete_old_runners() {
 }
 
 # Restarts the held units that use an old library, and logs each one. Call
-# it only when the update has waited for idle. Fails only if incusd does not
-# answer after its restart. Sets incus_restarted to 1 if it restarted incus.
+# it only when the update has waited for idle, or with $1 = skip-incus,
+# which restarts no incus unit (#1071). Fails only if incusd does not answer
+# after its restart. Sets incus_restarted to 1 if it restarted incus.
 restart_held_units() {
-  local out unit units
+  local out unit units mode=${1:-}
   incus_restarted=''
   [[ -x $needrestart_bin ]] || return 0
   if ! out=$("$needrestart_bin" -b 2>/dev/null); then
@@ -1134,6 +1361,7 @@ restart_held_units() {
     return 0
   fi
   for unit in "${units[@]}"; do
+    if [[ $mode == skip-incus && $unit == incus.* ]]; then continue; fi
     say "Restart $unit: needrestart says that it uses an old library."
     systemctl restart "$unit" || say "Warning: cannot restart $unit."
     if [[ $unit == incus.* ]]; then incus_restarted=1; fi
@@ -1184,10 +1412,31 @@ auto_run() {
     say "Another update runs. This check stops."
     return 0
   fi
-  local now deployed remote head checks='' runs='' passed='' running since updating
+  local now
   now=$(date +%s)
   aset LAST_CHECK "$now"
   host_free_check
+  auto_after=''
+  auto_check "$now" || return
+  auto_after_check "$now" running_turns
+}
+
+# After a check that returned 0 (#1071): if it did not update and does not
+# wait for an update, it checks a due restart of incusd. $1 is now, $2 the
+# command that prints the number of running turns.
+auto_after_check() {
+  local running=''
+  case $auto_after in
+  applied | waiting) return 0 ;;
+  esac
+  if [[ -n $(aget RESTART_DUE) ]]; then running=$("$2") || running=''; fi
+  restart_check "$1" "$running"
+}
+
+# The body of auto_run. Sets auto_after to applied when it ran an update, to
+# waiting when an update waits for idle, or leaves it empty.
+auto_check() {
+  local now=$1 deployed remote head checks='' runs='' passed='' running updating
 
   # An update that a reboot or a kill stopped in the middle can have run
   # migrate. A new try would dump that database, and a rollback would
@@ -1221,7 +1470,7 @@ auto_run() {
   fi
   say "Deployed: ${deployed:0:12}. Head of $gh_repo $branch: ${head:0:12}."
   if [[ $head == "$deployed" ]]; then
-    aunset WAIT_SINCE
+    wait_end
     aunset PENDING
     aunset PENDING_RUN
     auto_result "no update: up to date at ${head:0:12}"
@@ -1247,7 +1496,7 @@ auto_run() {
     aunset PENDING_RUN
   fi
   if [[ -z $auto_approved ]]; then
-    aunset WAIT_SINCE
+    wait_pause "$now"
     auto_result "no update: $auto_reason"
     return 0
   fi
@@ -1263,8 +1512,9 @@ auto_run() {
   fi
   decide_commit "$deployed" "$auto_approved" "$checks" "$runs" "$passed"
   if [[ -z $auto_target ]]; then
-    # A wait start belongs to one target. A later target starts a new wait.
-    aunset WAIT_SINCE
+    # A wait start belongs to one target. A later target starts a new wait,
+    # but the cap from the first wait start stays (#1071).
+    wait_pause "$now"
     auto_result "no update: $auto_reason"
     return 0
   fi
@@ -1275,7 +1525,8 @@ auto_run() {
 
   if rides_through "$deployed" "$auto_target"; then
     say "No wait: the update keeps host protocol version $auto_version."
-    auto_apply "$deployed" "$auto_target"
+    auto_after=applied
+    auto_apply "$deployed" "$auto_target" defer "$now"
     return
   fi
   if ! running=$(running_turns) || ! is_number "$running"; then
@@ -1283,30 +1534,33 @@ auto_run() {
     return 1
   fi
   ci_jobs_to_wait_for
-  since=$(aget_number WAIT_SINCE)
-  decide_idle "$((running + ${auto_ci:-0}))" "$since" "$now"
+  wait_read "$auto_target"
+  decide_idle "$((running + ${auto_ci:-0}))" "$auto_since" "$now" "$auto_first"
   case $auto_idle in
   wait)
-    if [[ -z $since ]]; then
-      since=$now
-      aset WAIT_SINCE "$now"
-    fi
-    auto_result "waiting: $(idle_text "$running" '') The update to ${auto_target:0:12} starts when $(idle_none), at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')."
+    wait_start "$auto_target" "$now"
+    # The update restarts incusd in this window: drain the runners (#1071).
+    if [[ -n $auto_ci ]]; then drain_runners "$now"; else drain_end; fi
+    auto_after=waiting
+    auto_result "waiting: $(idle_text "$running" '') The update to ${auto_target:0:12} starts when $(idle_none), at the latest at $(date -u -d "@$auto_deadline" '+%F %T UTC')."
     return 0
     ;;
   force) idle_forced "$running" ;;
   go) say "No turn runs${auto_ci:+ and no CI job runs}." ;;
   esac
+  auto_after=applied
   auto_apply "$deployed" "$auto_target"
 }
 
 # Updates from $1 to $2, and rolls back if the update or the services fail.
+# $3 = defer and $4 = now: the update did not wait for idle, so it defers a
+# restart of incusd (see held_restart).
 auto_apply() {
   local old=$1 new=$2 why='' dump kept moved made_dump=''
-  aunset WAIT_SINCE
+  wait_end
   dump=$backups/pre-update-${old:0:12}-${new:0:12}.dump
   say "Update from ${old:0:12} to ${new:0:12}."
-  if ! held_restart; then return 1; fi
+  if ! held_restart "${3:-}" "${4:-}"; then return 1; fi
   if ! git -C "$src" checkout --quiet --detach "$new"; then
     auto_result "error: cannot check out ${new:0:12} in $src"
     return 1
@@ -1386,10 +1640,21 @@ auto_run_host() {
     say "Another update runs. This check stops."
     return 0
   fi
-  local now deployed answer target running since updating refused='' wait=1 unit
+  local now
   now=$(date +%s)
   aset LAST_CHECK "$now"
   host_free_check
+  auto_after='' rel_running=''
+  auto_check_host "$now" || return
+  auto_after_check "$now" host_running_turns
+}
+
+# The running turns of this host in the last answer of the control plane.
+host_running_turns() { printf '%s\n' "$rel_running"; }
+
+# The body of auto_run_host, with auto_after as in auto_check.
+auto_check_host() {
+  local now=$1 deployed answer target running updating refused='' wait=1 unit mode=''
 
   updating=$(aget UPDATING)
   if [[ -n $updating ]]; then
@@ -1422,13 +1687,13 @@ auto_run_host() {
   target=$rel_commit running=$rel_running
   if [[ $rel_registration == refused-protocol ]]; then refused=1; fi
   if [[ -z $target ]]; then
-    aunset WAIT_SINCE
+    wait_pause "$now"
     auto_result "no update: the control plane publishes no release"
     return 0
   fi
   say "Deployed in hd-host: ${deployed:0:12}. The control plane runs ${target:0:12}."
   if [[ $target == "$deployed" ]]; then
-    aunset WAIT_SINCE
+    wait_end
     aunset PENDING
     aunset PENDING_RUN
     auto_result "no update: up to date at ${target:0:12}, the commit of the control plane"
@@ -1439,12 +1704,12 @@ auto_run_host() {
     return 1
   fi
   if ! commit_on_branch "$target"; then
-    aunset WAIT_SINCE
+    wait_pause "$now"
     auto_result "no update: ${target:0:12} is not on origin/$branch"
     return 0
   fi
   if ! commit_is_newer "$deployed" "$target"; then
-    aunset WAIT_SINCE
+    wait_pause "$now"
     auto_result "no update: ${target:0:12} is not newer than the deployed commit ${deployed:0:12}"
     return 0
   fi
@@ -1465,7 +1730,7 @@ auto_run_host() {
   fi
   # An approval of a commit also approves the commits before it.
   if [[ -z $auto_approved ]] || ! commit_is_newer "$target" "$auto_approved"; then
-    aunset WAIT_SINCE
+    wait_pause "$now"
     local why="no update: ${target:0:12} has no approval in $approval_env"
     if [[ -n $auto_pending ]]; then
       why+=". ${auto_pending:0:12} waits for approval: https://github.com/$gh_repo/actions/runs/$auto_pending_run"
@@ -1488,40 +1753,40 @@ auto_run_host() {
     fi
   elif rides_through "$deployed" "$target"; then
     say "No wait: the update keeps host protocol version $auto_version."
-    wait=''
+    wait='' mode=defer
   fi
   if [[ -n $wait ]]; then
-    # A wait start belongs to one target. A new target starts a new wait.
-    if [[ $(aget WAIT_TARGET) != "$target" ]]; then aunset WAIT_SINCE; fi
+    # A wait start belongs to one target. A new target starts a new wait,
+    # but the cap from the first wait start stays (#1071).
     ci_jobs_to_wait_for
-    since=$(aget_number WAIT_SINCE)
-    decide_idle "$((running + ${auto_ci:-0}))" "$since" "$now"
+    wait_read "$target"
+    decide_idle "$((running + ${auto_ci:-0}))" "$auto_since" "$now" "$auto_first"
     case $auto_idle in
     wait)
-      if [[ -z $since ]]; then
-        since=$now
-        aset WAIT_SINCE "$now"
-        aset WAIT_TARGET "$target"
-      fi
-      auto_result "waiting: $(idle_text "$running" ' on this host') The update to ${target:0:12} starts when $(idle_none), at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')."
+      wait_start "$target" "$now"
+      # The update restarts incusd in this window: drain the runners.
+      if [[ -n $auto_ci ]]; then drain_runners "$now"; else drain_end; fi
+      auto_after=waiting
+      auto_result "waiting: $(idle_text "$running" ' on this host') The update to ${target:0:12} starts when $(idle_none), at the latest at $(date -u -d "@$auto_deadline" '+%F %T UTC')."
       return 0
       ;;
     force) idle_forced "$running" ;;
     go) say "No turn runs on this host${auto_ci:+ and no CI job runs}." ;;
     esac
   fi
-  auto_apply_host "$deployed" "$target" "$refused"
+  auto_after=applied
+  auto_apply_host "$deployed" "$target" "$refused" "$mode" "$now"
 }
 
 # Updates hd-host from $1 to $2, and rolls back if the install or the health
 # check fails. $3 is not empty if the control plane refused the host agent of
-# $1 before the update.
+# $1 before the update. $4 = defer and $5 = now: the update did not wait for
+# idle, so it defers a restart of incusd (see held_restart).
 auto_apply_host() {
   local old=$1 new=$2 refused=$3 why=''
-  aunset WAIT_SINCE
-  aunset WAIT_TARGET
+  wait_end
   say "Update hd-host from ${old:0:12} to ${new:0:12}."
-  if ! held_restart; then return 1; fi
+  if ! held_restart "${4:-}" "${5:-}"; then return 1; fi
   if ! git -C "$src" checkout --quiet --detach "$new"; then
     auto_result "error: cannot check out ${new:0:12} in $src"
     return 1
@@ -1677,6 +1942,7 @@ auto_update_off() {
     unmade "unit $unit"
   done
   systemctl daemon-reload
+  if [[ -z $stuck ]]; then drain_end; fi
   if [[ -n $stuck ]]; then
     say "The timer is off, but the check still runs after $auto_off_wait seconds, so hd-auto-update.service stays. Look at journalctl -u hd-auto-update. When the check ends, run again: sudo deploy/hd-setup auto-update off"
     return 1
@@ -1825,7 +2091,16 @@ auto_status() {
   fi
   since=$(aget_number WAIT_SINCE)
   if [[ -n $since ]]; then
-    say "waiting for idle since $(date -u -d "@$since" '+%F %T UTC'); updates at the latest at $(date -u -d "@$((since + auto_max_wait))" '+%F %T UTC')"
+    wait_deadline "$since" "$(aget_number WAIT_FIRST)"
+    say "waiting for idle since $(date -u -d "@$since" '+%F %T UTC'); updates at the latest at $(date -u -d "@$auto_deadline" '+%F %T UTC')"
+  fi
+  since=$(aget_number RESTART_DUE)
+  if [[ -n $since ]]; then
+    say "restart of incusd for a new library due since $(date -u -d "@$since" '+%F %T UTC'); it waits for a check with no turn and no CI job, and drains the CI runners from $(date -u -d "@$((since + auto_restart_defer))" '+%F %T UTC')"
+  fi
+  since=$(aget_number DRAIN_SINCE)
+  if [[ -n $since ]]; then
+    say "drain of the CI runners since $(date -u -d "@$since" '+%F %T UTC'): the runner slot loops make no new container while $ci_drain_file exists"
   fi
   if [[ -f $state_dir/auto-update.failed ]]; then
     say "FAILED: $(cat "$state_dir/auto-update.failed")"

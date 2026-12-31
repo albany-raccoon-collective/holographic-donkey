@@ -22,7 +22,11 @@
 //     worktree-changes    a file archive: for each <id>, its changes diff
 //     worktree-untracked  a file archive: for each <id>, its untracked diff
 //     opencode            <home>/.local/share/opencode/: the data folder of
-//                         opencode 1.19.6, with its DB opencode.db (#1065)
+//                         opencode 1.19.6, with its DB opencode.db (and
+//                         -wal, -shm), storage/, and repos/ (#1065). Never
+//                         auth.json, which can hold a credential. Not
+//                         snapshot/, log/, or tool-output/, which opencode
+//                         makes again and which can be large (#1112).
 //     pi-session          <home>/.pi/agent/sessions/: the session folder of
 //                         pi 0.73.1 (#1065)
 //   A missing session, opencode, or pi-session folder gives no part.
@@ -77,11 +81,19 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 const SESSION = [".claude", "projects", "-workspace-repo"];
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
-/** The parts of a backup from folders under <home>, with their paths. */
+/**
+ * The parts of a backup from folders under <home>, with their paths and
+ * the paths in them that the backup skips (see `archive`).
+ */
 const HOME_PARTS = [
-  ["session", SESSION],
-  ["opencode", [".local", "share", "opencode"]],
-  ["pi-session", [".pi", "agent", "sessions"]],
+  ["session", SESSION, new Set()],
+  [
+    "opencode",
+    [".local", "share", "opencode"],
+    // auth.json never leaves the husk (#1112). The folders are made again.
+    new Set(["auth.json", "snapshot", "log", "tool-output"]),
+  ],
+  ["pi-session", [".pi", "agent", "sessions"], new Set()],
 ];
 /** The parts of a backup with no repo (#1032). */
 const FILES_PARTS = [
@@ -210,8 +222,8 @@ function isRealDir(base, parts) {
 
 /**
  * Writes the regular files under `root` to `file`. Returns the size, or -1
- * over `limit`. It does not go into a directory whose path from `root` is
- * in `skip`.
+ * over `limit`. It does not go into a directory, and does not read a file,
+ * whose path from `root` is in `skip`.
  */
 function archive(root, file, limit, skip = new Set()) {
   const fd = openSync(file, "w", 0o600);
@@ -225,9 +237,10 @@ function archive(root, file, limit, skip = new Set()) {
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name);
       const rel = prefix ? `${prefix}/${name}` : name;
+      if (skip.has(rel)) continue;
       const stat = lstatSync(path);
       if (stat.isDirectory()) {
-        if (!skip.has(rel)) walk(path, rel);
+        walk(path, rel);
         continue;
       }
       if (!stat.isFile()) continue;
@@ -397,9 +410,9 @@ function existsOrLink(path) {
  * directories are real.
  */
 function archiveSessionParts(parts, dir, repo, home, limit) {
-  for (const [name, path] of HOME_PARTS) {
+  for (const [name, path, skip] of HOME_PARTS) {
     if (isRealDir(home, path)) {
-      parts[name] = archive(join(home, ...path), join(dir, name), limit);
+      parts[name] = archive(join(home, ...path), join(dir, name), limit, skip);
     }
   }
   if (isRealDir(repo, ORB_BACKUP)) {

@@ -1752,7 +1752,21 @@ function makeHarnessWork(host: ReturnType<typeof localHusks>) {
   const opencode = join(home, OPENCODE_DATA);
   mkdirSync(join(opencode, "storage/session"), { recursive: true });
   writeFileSync(join(opencode, "opencode.db"), "opencode db\n");
+  writeFileSync(join(opencode, "opencode.db-wal"), "opencode wal\n");
+  writeFileSync(join(opencode, "opencode.db-shm"), "opencode shm\n");
   writeFileSync(join(opencode, "storage/session/s1.json"), '{"id":"s1"}\n');
+  mkdirSync(join(opencode, "repos/r1"), { recursive: true });
+  writeFileSync(join(opencode, "repos/r1/HEAD"), "ref: main\n");
+  // Never in a backup (#1112): a credential, and folders that opencode
+  // makes again.
+  writeFileSync(
+    join(opencode, "auth.json"),
+    '{"anthropic":{"type":"api","key":"test-token-not-real"}}\n',
+  );
+  for (const skipped of ["snapshot/p1", "log", "tool-output"]) {
+    mkdirSync(join(opencode, skipped), { recursive: true });
+    writeFileSync(join(opencode, skipped, "x"), `skipped ${skipped}\n`);
+  }
   const pi = join(home, PI_SESSIONS, "--workspace-repo--");
   mkdirSync(pi, { recursive: true });
   writeFileSync(join(pi, "s1.jsonl"), '{"type":"session"}\n');
@@ -1775,6 +1789,9 @@ test("a stop and a restore keep the opencode and pi-session parts, with a repo a
     const file = backupFile(host.backupDir, "husk-1");
     expect(backupPartNames(file).slice(-2)).toEqual(["opencode", "pi-session"]);
     expect(readFileSync(file).includes("outside secret")).toBe(false);
+    expect(readFileSync(file).includes("test-token-not-real")).toBe(false);
+    expect(readFileSync(file).includes("auth.json")).toBe(false);
+    expect(readFileSync(file).includes("skipped ")).toBe(false);
     expect(
       await cp.sendJob("chocolate", {
         ...job,
@@ -1796,6 +1813,21 @@ test("a stop and a restore keep the opencode and pi-session parts, with a repo a
         "utf8",
       ),
     ).toBe('{"id":"s1"}\n');
+    for (const [name, text] of [
+      ["opencode.db-wal", "opencode wal\n"],
+      ["opencode.db-shm", "opencode shm\n"],
+      ["repos/r1/HEAD", "ref: main\n"],
+    ] as const) {
+      expect(readFileSync(join(home, OPENCODE_DATA, name), "utf8")).toBe(text);
+    }
+    // No auth.json, snapshot/, log/, or tool-output/ comes back (#1112).
+    expect(readdirSync(join(home, OPENCODE_DATA)).sort()).toEqual([
+      "opencode.db",
+      "opencode.db-shm",
+      "opencode.db-wal",
+      "repos",
+      "storage",
+    ]);
     expect(readFileSync(join(pi, "s1.jsonl"), "utf8")).toBe(
       '{"type":"session"}\n',
     );

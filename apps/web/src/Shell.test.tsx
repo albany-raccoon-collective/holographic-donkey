@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { Thread, User } from "./api.ts";
+import { guideUrl } from "./guide.tsx";
 import { navigate, useLocation } from "./router.tsx";
 import { COLLAPSED_PREF, Shell } from "./Shell.tsx";
 import {
@@ -206,8 +207,8 @@ describe("sidebar", () => {
     "/settings/peers",
   ];
   test.each([
-    [false, settings],
-    [true, [...settings, "/admin"]],
+    [false, [...settings, guideUrl("README.md")]],
+    [true, [...settings, "/admin", guideUrl("README.md")]],
   ])("lists the other pages (admin: %p)", async (isAdmin, expected) => {
     const page = await open([], { ...alice, isAdmin });
     const links = [...page.querySelectorAll("[aria-label=Pages] a")];
@@ -240,8 +241,15 @@ describe("sidebar", () => {
     expect(text).toContain(hostile("title"));
     expect(text).toContain(hostile("repo"));
     expect(page.querySelectorAll("img, script, iframe")).toHaveLength(0);
-    for (const link of page.querySelectorAll("[href]"))
-      expect(link.getAttribute("href")?.startsWith("/")).toBe(true);
+    // The links are the app's own paths, and the Help link to the guide, which
+    // opens in a new tab with noopener.
+    for (const link of page.querySelectorAll("[href]")) {
+      const href = link.getAttribute("href") ?? "";
+      if (href === guideUrl("README.md")) {
+        expect(link.getAttribute("target")).toBe("_blank");
+        expect(link.getAttribute("rel")).toBe("noopener");
+      } else expect(href.startsWith("/")).toBe(true);
+    }
   });
 });
 

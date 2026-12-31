@@ -104,6 +104,11 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
 /** How long the wake of a paused husk in a `stop` waits for the guest (#1052). */
 export const DEFAULT_STOP_WAKE_TIMEOUT_MS = 120_000;
+/**
+ * How long the probe of the guest waits after the backup of a `stop`
+ * failed (#1057).
+ */
+export const DEFAULT_STOP_PROBE_TIMEOUT_MS = 30_000;
 /** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
 const BUILD_LOCK = "build:";
 /** How long `hd-services ensure` may run after a spawn or a start. */
@@ -271,6 +276,13 @@ export interface HostAgentOptions {
    * waits for the driver's boot limit.
    */
   stopWakeTimeoutMs?: number;
+  /**
+   * How long the probe `true` in the guest waits after the backup of a
+   * `stop` failed (#1057). If it fails or times out, the guest does not
+   * answer, and the stop force-stops the VM with no new backup. Default
+   * `DEFAULT_STOP_PROBE_TIMEOUT_MS`.
+   */
+  stopProbeTimeoutMs?: number;
   /** How long a `POST /mcp` call waits for an answer, across reconnects. Default `MCP_TIMEOUT_MS`. */
   mcpTimeoutMs?: number;
   /** How long a `POST /wake` call waits for an answer, across reconnects. Default `WAKE_TIMEOUT_MS`. */
@@ -814,15 +826,13 @@ export class HostAgent {
                 answered = await this.wakeForStop(huskId);
               }
               if (answered) {
-                backup = await writeBackup(
-                  this.driver,
-                  huskId,
-                  this.backupFile(huskId),
-                  this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
-                );
-                // The guest answered, so its work is in the new backup, or
-                // it has no repo to back up.
-                removeBackup(this.unbackedFile(huskId));
+                const written = await this.backupForStop(huskId);
+                if (written !== false) {
+                  backup = written;
+                  // The guest answered, so its work is in the new backup,
+                  // or it has no repo to back up.
+                  removeBackup(this.unbackedFile(huskId));
+                }
               }
               this.stopRelay(huskId);
               this.stopWatcher(huskId);
@@ -1057,6 +1067,54 @@ export class HostAgent {
     }
     this.setState(huskId, "running");
     return true;
+  }
+
+  /**
+   * Writes the backup of a running husk for its stop. If the backup fails,
+   * one probe `true` tells if the guest answers, with a limit of
+   * `stopProbeTimeoutMs` (#1057). If the guest answers, the backup failed
+   * for another reason, such as the size limit, so the error goes to the
+   * job, and the VM keeps running. If the guest does not answer, this
+   * returns false: the stop then force-stops the VM with no new backup,
+   * as for a paused husk whose wake failed (#1052). The marker file is
+   * written, and the last backup file stays. An `IncusLostError` from the
+   * backup or the probe goes to the job, because it is a fault of the host.
+   */
+  private async backupForStop(huskId: string): Promise<Backup | null | false> {
+    try {
+      return await writeBackup(
+        this.driver,
+        huskId,
+        this.backupFile(huskId),
+        this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
+      );
+    } catch (error) {
+      // A lost Incus connection is a fault of the host, not of the guest.
+      if (error instanceof IncusLostError) throw error;
+      if (await this.guestAnswers(huskId)) throw error;
+      this.log(
+        `husk ${huskId} stops with no backup, because its guest does not answer after its backup failed: ${errorMessage(error)}`,
+      );
+      markUnbacked(this.unbackedFile(huskId));
+      return false;
+    }
+  }
+
+  /** True if `true` runs in the guest of the husk inside `stopProbeTimeoutMs` (#1057). */
+  private async guestAnswers(huskId: string): Promise<boolean> {
+    try {
+      const output = await this.driver.exec(huskId, ["true"], {
+        user: "root",
+        timeoutMs:
+          this.options.stopProbeTimeoutMs ?? DEFAULT_STOP_PROBE_TIMEOUT_MS,
+      });
+      return output.exitCode === 0;
+    } catch (error) {
+      // A lost Incus connection tells nothing about the guest, so the job
+      // fails with it, and the VM keeps running.
+      if (error instanceof IncusLostError) throw error;
+      return false;
+    }
   }
 
   /**

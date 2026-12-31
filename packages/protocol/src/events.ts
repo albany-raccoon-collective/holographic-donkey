@@ -77,6 +77,17 @@ export type SubscriptionEndReason = z.infer<typeof SubscriptionEndReasonSchema>;
 const NoticeKindSchema = z.string().min(1).max(64);
 
 /**
+ * A GitHub login: letters, digits, and `-`, with `[bot]` at the end for an
+ * app. It goes on a line outside the quote, so it cannot hold free text.
+ */
+export const GithubLoginSchema = z
+  .string()
+  .max(100)
+  .regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/, {
+    message: "A GitHub login has letters, digits, and -.",
+  });
+
+/**
  * The author of a GitHub event. `inside`: GitHub lists the author as owner,
  * member, or collaborator, or the author is the app's bot. Only an inside
  * author can have text. `outside`: no login and no text.
@@ -84,7 +95,7 @@ const NoticeKindSchema = z.string().min(1).max(64);
 export const GithubEventAuthorSchema = z.discriminatedUnion("trust", [
   z.strictObject({
     trust: z.literal("inside"),
-    login: z.string().min(1).max(100),
+    login: GithubLoginSchema,
     /** The quoted text, such as a comment body, or null if the event has none. */
     text: z.string().max(EVENT_TEXT_MAX_CHARS).nullable(),
   }),
@@ -102,7 +113,10 @@ export const DiscordEventAuthorSchema = z.discriminatedUnion("trust", [
     trust: z.literal("linked"),
     discordUserId: DiscordSnowflakeSchema,
     userId: IdSchema,
-    /** The Discord name. It is Discord text, so it is data too. */
+    /**
+     * The Discord name. It is Discord text, so it is data too.
+     * `formatEventLines()` does not print it.
+     */
     name: z.string().max(100),
     text: z.string().max(EVENT_TEXT_MAX_CHARS),
   }),
@@ -412,8 +426,11 @@ function oneLine(text: string): string {
  * The lines of a wake or answer text with events. The server writes each
  * line. Text from GitHub or Discord is only between the line
  * `<<<quote <boundary>` and the line `quote <boundary>>>`. An outside or
- * unlinked author gives only the kind, the link, and the mark. Other short
- * fields with outside text, such as a Discord name, are on one line. Throws
+ * unlinked author gives only the kind, the link, and the mark. No other
+ * line has free text from GitHub or Discord: a linked Discord author gives
+ * the Discord user ID and the HD user ID, not the Discord name, and an
+ * inside GitHub author gives the login, which has only the characters of a
+ * GitHub login (`GithubLoginSchema`). Throws
  * if `boundary` is shorter than 16 characters, is not hex, or is in a
  * quote: the caller then makes a new random boundary.
  */
@@ -448,7 +465,8 @@ export function formatEventLines(
     if (event.author.trust === "inside") {
       lines.push(`author: ${oneLine(event.author.login)}`);
     } else {
-      lines.push(`author: ${oneLine(event.author.name)}`);
+      // The Discord name is Discord text: it is not in a line (#1059 review).
+      lines.push(`discord user: ${event.author.discordUserId}`);
       lines.push(`hd user: ${event.author.userId}`);
     }
     const quote = quotes[index];

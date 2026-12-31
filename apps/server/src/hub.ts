@@ -641,6 +641,11 @@ export class HostHub {
     // such as `templates.prune`, goes before `register.accepted`.
     connection.registered = true;
     connection.registeredAt = this.now();
+    // Set with the register, so a sweep after `register.accepted` reads
+    // this list (#1029).
+    connection.reported = new Map(
+      message.husks.map((husk) => [husk.huskId, husk.state]),
+    );
     connection.instanceKind = message.instanceKind;
     this.refusedProtocol.delete(connection.hostId);
     this.send(connection, {
@@ -661,9 +666,6 @@ export class HostHub {
       hostAgentVersion: message.hostAgentVersion,
       husks: message.husks.length,
     });
-    connection.reported = new Map(
-      message.husks.map((husk) => [husk.huskId, husk.state]),
-    );
     await this.reconcile(connection.hostId, message.husks);
     await this.jobs.resendPending(connection.hostId);
     await this.handlers?.registered(connection.hostId);

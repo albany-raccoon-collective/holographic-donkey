@@ -201,6 +201,7 @@ describe("the MCP protocol", () => {
         "store_list",
         "test_crash",
         "test_missing",
+        "wait_events",
       ].sort(),
     );
     const listProjects = listed.tools.find((t) => t.name === "list_projects");

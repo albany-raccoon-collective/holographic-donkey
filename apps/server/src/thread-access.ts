@@ -44,6 +44,17 @@ export const canWriteSql = (alias: string, userParam: string) =>
         AND ${visibilityOf(alias)} = 'public-read-write'))`;
 
 /**
+ * The SQL condition that the user `userParam` can read the `threads` row
+ * `alias`, as `usableThread` with `read`: a member, also of a deleted
+ * thread, or any user when the thread is not deleted and is not private.
+ */
+export const canReadSql = (alias: string, userParam: string) =>
+  `(EXISTS (SELECT 1 FROM thread_members rm
+            WHERE rm.thread_id = ${alias}.id AND rm.user_id = ${userParam})
+    OR (${alias}.deleted_at IS NULL
+        AND ${visibilityOf(alias)} <> 'private'))`;
+
+/**
  * The thread if the user is a member; otherwise 404, as for a missing one.
  * Nobody can add or remove a member of a deleted thread, so its members now
  * are its members at the delete (#717). A `write` to a deleted thread gets

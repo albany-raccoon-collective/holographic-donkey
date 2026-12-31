@@ -14,6 +14,7 @@ import {
 import { type Db, one, type Row } from "./db.ts";
 import type { GithubEventKind } from "./github-events.ts";
 import { eventRow, eventTrust } from "./github-subscriptions.ts";
+import { canReadSql } from "./thread-access.ts";
 
 // The event log (#1036 part 2, #1044). Each change writes one `hd_events`
 // row in its own transaction: the triggers of the migration
@@ -88,9 +89,49 @@ export async function sequenceEvents(db: Db, now: Date): Promise<number> {
   });
 }
 
-/** Runs `sequenceEvents` until no event is left with no seq. */
-export async function sequenceAll(db: Db, now: Date): Promise<void> {
-  while ((await sequenceEvents(db, now)) === SEQUENCE_PAGE) {}
+/**
+ * Runs `sequenceEvents` until no event is left with no seq. Returns the
+ * count of events that got a seq.
+ */
+export async function sequenceAll(db: Db, now: Date): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const count = await sequenceEvents(db, now);
+    total += count;
+    if (count < SEQUENCE_PAGE) return total;
+  }
+}
+
+/**
+ * The waits of `wait_events` (#1045), in memory. Each run of
+ * `sequenceAll` that gives seqs wakes all of them (`Wakes`).
+ */
+export class EventFeed {
+  private waits = new Set<() => void>();
+
+  /**
+   * A promise that resolves at the next `notify`. Call it before the read
+   * that it guards, so that no event falls between them.
+   */
+  next(): { woken: Promise<void>; cancel: () => void } {
+    let wake = () => {};
+    const woken = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    this.waits.add(wake);
+    return { woken, cancel: () => this.waits.delete(wake) };
+  }
+
+  notify(): void {
+    const waits = this.waits;
+    this.waits = new Set();
+    for (const wake of waits) wake();
+  }
+
+  /** How many waits are open, for tests. */
+  get size(): number {
+    return this.waits.size;
+  }
 }
 
 /** The seq of the newest event that has one, or 0. */
@@ -231,11 +272,28 @@ export async function endedThreadSubscriptions(
   }
 }
 
-/** Deletes the events older than `EVENT_KEEP_MS`. */
+/** The seq of the oldest event in the log that has one, or null. */
+export async function oldestSeq(db: Db): Promise<number | null> {
+  const row = await one<{ seq: string | number | null }>(
+    db,
+    "SELECT min(seq) AS seq FROM hd_events",
+  );
+  return row?.seq === null || row?.seq === undefined ? null : Number(row.seq);
+}
+
+/**
+ * Deletes the events older than `EVENT_KEEP_MS`, and each event with a
+ * lower seq than one of them. So the log always holds all events after
+ * its oldest seq, and a reader whose cursor is below the oldest seq knows
+ * that it missed events (`wait_events` `expired`, #1045). An event with no
+ * seq stays until it gets one.
+ */
 export async function pruneEvents(db: Db, now: Date): Promise<void> {
-  await db.query("DELETE FROM hd_events WHERE created_at < $1", [
-    new Date(now.getTime() - EVENT_KEEP_MS),
-  ]);
+  await db.query(
+    `DELETE FROM hd_events
+     WHERE seq <= (SELECT max(seq) FROM hd_events WHERE created_at < $1)`,
+    [new Date(now.getTime() - EVENT_KEEP_MS)],
+  );
 }
 
 /**
@@ -254,20 +312,83 @@ export async function readEvents(
   },
 ): Promise<HdEvent[]> {
   const rows = await db.query(
-    `SELECT e.*, g.seq AS g_seq, g.key AS g_key, g.kind AS g_kind, g.repo AS g_repo,
+    `${EVENT_SELECT}
+     WHERE e.seq > $1 AND ($3::text IS NULL OR e.thread_id = $3)
+     ORDER BY e.seq LIMIT $2`,
+    [options.after, options.limit, options.threadId ?? null],
+  );
+  return views(rows, options.botLogin);
+}
+
+/**
+ * The events with a seq in `(after, upTo]` that the user `userId` can read
+ * now and that the filters keep, oldest first, at most `limit`
+ * (`wait_events`, #1045). The access check is the one of `read_events`
+ * for each event of a thread (`canReadSql`): a member, or any user for a
+ * thread that is not deleted and not private. An event of a project with
+ * no thread, such as a GitHub event, is only for the project's owner, as
+ * `list_projects`. `threadIds` keeps only the events of these threads;
+ * `projectId` only the events of this project; `kinds` only these kinds.
+ * `rows` counts the rows that the read got, also a GitHub event whose
+ * `github_events` row is gone and that is not in `events`; `lastSeq` is
+ * the seq of the last one, or `after`.
+ */
+export async function readVisibleEvents(
+  db: Db,
+  options: {
+    userId: string;
+    after: number;
+    upTo: number;
+    limit: number;
+    threadIds?: readonly string[];
+    projectId?: string;
+    kinds?: readonly string[];
+    botLogin: string | undefined;
+  },
+): Promise<{ events: HdEvent[]; rows: number; lastSeq: number }> {
+  const rows = await db.query(
+    `${EVENT_SELECT}
+     WHERE e.seq > $1 AND e.seq <= $2
+       AND ($4::text IS NULL OR e.thread_id IN (SELECT jsonb_array_elements_text($4::text::jsonb)))
+       AND ($5::text IS NULL OR e.project_id = $5)
+       AND ($6::text IS NULL OR e.kind IN (SELECT jsonb_array_elements_text($6::text::jsonb)))
+       AND CASE WHEN e.thread_id IS NULL
+         THEN EXISTS (SELECT 1 FROM projects p
+                      WHERE p.id = e.project_id AND p.owner_user_id = $7
+                        AND p.deleted_at IS NULL)
+         ELSE EXISTS (SELECT 1 FROM threads t
+                      WHERE t.id = e.thread_id AND ${canReadSql("t", "$7")})
+       END
+     ORDER BY e.seq LIMIT $3`,
+    [
+      options.after,
+      options.upTo,
+      options.limit,
+      options.threadIds ? JSON.stringify(options.threadIds) : null,
+      options.projectId ?? null,
+      options.kinds ? JSON.stringify(options.kinds) : null,
+      options.userId,
+    ],
+  );
+  return {
+    events: views(rows, options.botLogin),
+    rows: rows.length,
+    lastSeq: Number(rows.at(-1)?.seq ?? options.after),
+  };
+}
+
+const EVENT_SELECT = `SELECT e.*, g.seq AS g_seq, g.key AS g_key, g.kind AS g_kind, g.repo AS g_repo,
        g.number AS g_number, g.sha AS g_sha, g.branch AS g_branch,
        g.pr_numbers AS g_pr_numbers, g.actor AS g_actor,
        g.author_association AS g_author_association, g.url AS g_url,
        g.excerpt AS g_excerpt
      FROM hd_events e
-     LEFT JOIN github_events g ON e.thread_id IS NULL AND g.seq = (e.data->>'githubSeq')::bigint
-     WHERE e.seq > $1 AND ($3::text IS NULL OR e.thread_id = $3)
-     ORDER BY e.seq LIMIT $2`,
-    [options.after, options.limit, options.threadId ?? null],
-  );
+     LEFT JOIN github_events g ON e.thread_id IS NULL AND g.seq = (e.data->>'githubSeq')::bigint`;
+
+function views(rows: Row[], botLogin: string | undefined): HdEvent[] {
   const events: HdEvent[] = [];
   for (const row of rows) {
-    const event = eventView(row, options.botLogin);
+    const event = eventView(row, botLogin);
     if (event) events.push(event);
   }
   return events;

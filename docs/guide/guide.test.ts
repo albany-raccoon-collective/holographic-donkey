@@ -88,8 +88,9 @@ describe("user guide pages", () => {
     });
   }
 
-  test("each link in the index goes to a page", () => {
-    const links = [...index.matchAll(/\]\(([^)#]+\.md)\)/g)].map((m) => m[1]);
+  test("each link to a guide page in the index goes to a page", () => {
+    // Links with a "/" go out of docs/guide, such as ../../PLAN.md.
+    const links = [...index.matchAll(/\]\(([^)#/]+\.md)\)/g)].map((m) => m[1]);
     for (const link of links) {
       expect(pages).toContain(link as string);
     }

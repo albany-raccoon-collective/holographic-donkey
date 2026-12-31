@@ -206,7 +206,7 @@ test("a spawn that fails at the boot wait, and whose VM boots later, does not ru
     expect.objectContaining({
       huskId,
       message:
-        "reconcile deleted a replaced, failed, or deleted husk on which no turn ran",
+        "reconcile deleted a replaced, failed, or deleted husk that holds no work",
     }),
   ]);
   // Only the husk ID: no thread, host, or project.
@@ -331,7 +331,7 @@ test("a husk whose row is deleted, and on which a turn ran, is stopped and never
     expect.objectContaining({
       huskId,
       message:
-        "reconcile stopped a replaced, failed, or deleted husk on which a turn ran",
+        "reconcile stopped a replaced, failed, or deleted husk that holds work",
     }),
   ]);
   // Many sweeps later, it is still not deleted.
@@ -378,6 +378,64 @@ test("a replaced husk with a running VM is deleted if no turn ran on it, and sto
   expect((await huskRow(ran)).state).toBe("stopped");
   expect((await huskRow(empty)).state).toBe("deleted");
   expect(kinds(fake.jobs, newer)).toEqual([]);
+});
+
+test("a failed or replaced husk that holds restored work, on which no turn ran, is stopped by the reconcile, not deleted (#1056)", async () => {
+  const { newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  // A spawn restored an earlier husk's backup into each of these husks,
+  // and consumed that backup, so the VM has the only copy of the work.
+  const failed = await insertHusk(threadId, "failed", 70_000);
+  const replaced = await insertHusk(threadId, "paused", 60_000);
+  await h.db.query(
+    "UPDATE husks SET restored = true WHERE id = ANY($1::text[])",
+    [[failed, replaced]],
+  );
+  // The same husk with no restored work is deleted.
+  const empty = await insertHusk(threadId, "paused", 50_000);
+  const newer = await insertHusk(threadId, "stopped", -1_000);
+  expect((await newestHusk(threadId)).id).toBe(newer);
+  await fake.restart({
+    [failed]: "running",
+    [replaced]: "running",
+    [empty]: "running",
+    [newer]: "stopped",
+  });
+  await until(
+    () =>
+      fake.agent.husks.get(failed) === "stopped" &&
+      fake.agent.husks.get(replaced) === "stopped" &&
+      fake.agent.husks.get(empty) === "deleted",
+  );
+  await until(() => reconcileLines().length === 3);
+  expect(kinds(fake.jobs, failed)).toEqual(["stop"]);
+  expect(kinds(fake.jobs, replaced)).toEqual(["stop"]);
+  expect(kinds(fake.jobs, empty)).toEqual(["delete"]);
+  expect((await huskRow(failed)).state).toBe("failed");
+  expect((await huskRow(replaced)).state).toBe("stopped");
+  for (const huskId of [failed, replaced]) {
+    expect(reconcileLines()).toContainEqual(
+      expect.objectContaining({
+        huskId,
+        message:
+          "reconcile stopped a replaced, failed, or deleted husk that holds work",
+      }),
+    );
+  }
+  // Many sweeps later, the failed husk is not deleted. The sweeper can
+  // delete the stopped, replaced husk, but only with its backup.
+  for (let i = 0; i < 5; i++) {
+    h.advance(120_000);
+    await sweep();
+  }
+  expect(kinds(fake.jobs, failed)).not.toContain("delete");
+  for (const job of fake.jobs) {
+    if (job.kind === "delete" && job.huskId === replaced) {
+      expect(job).toMatchObject({ keepBackup: true });
+    }
+  }
+  expect(fake.agent.backups.has(replaced)).toBe(true);
 });
 
 test("the reconcile never stops a husk while a turn of its thread runs (#1029)", async () => {

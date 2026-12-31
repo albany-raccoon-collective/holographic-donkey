@@ -182,17 +182,20 @@ export function reconcileAction(
   // A deleted row with a VM is more awake than its row, as a failed one.
   if (!moreAwake(vm, state === "deleted" ? "failed" : state)) return undefined;
   if (state === "failed" || state === "deleted" || row.replaced) {
-    return row.ran ? "stop" : "delete";
+    return row.has_work ? "stop" : "delete";
   }
   return state === "paused" ? "pause" : "stop";
 }
 
 /**
- * SQL that is true if a turn ran on the husk `h` (#1029): a turn started in
- * it, or its work time moved after its create.
+ * SQL that is true if the husk `h` holds work (#1029, #1056): a turn started
+ * in it, its work time moved after its create, or a spawn restored the work
+ * of an earlier husk into it. A restore consumes the earlier backup, so the
+ * VM can have the only copy of that work. Each rule that removes a VM
+ * without a backup uses this test.
  */
-const HUSK_RAN = `(EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
-  OR h.last_work_at <> h.last_interaction_at)`;
+const HUSK_HOLDS_WORK = `(EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
+  OR h.last_work_at <> h.last_interaction_at OR h.restored IS TRUE)`;
 
 /**
  * The reason of a delete that the host refused because no backup has the
@@ -686,8 +689,8 @@ export class Husks {
    *   current husk whose row is stopped is stopped.
    * - A husk whose row is failed or deleted, or that is replaced (not the
    *   current husk of its thread), and whose VM is more awake than its
-   *   row, is deleted if no turn ran on it, else stopped. A delete keeps
-   *   the husk's backup. A stop of a failed or deleted husk does not change
+   *   row, is deleted if it holds no work (`HUSK_HOLDS_WORK`), else
+   *   stopped. A delete keeps the husk's backup. A stop of a failed or deleted husk does not change
    *   its row, so a person can restore it from the host or delete it.
    *
    * A husk with no row on this host, a creating, pending, or running row,
@@ -721,7 +724,7 @@ export class Husks {
       this.deps.db,
       `SELECT h.id, h.thread_id, h.state, h.spawn_timed_out_at,
          h.id IS DISTINCT FROM (${currentHuskId("h.thread_id")}) AS replaced,
-         ${HUSK_RAN} AS ran,
+         ${HUSK_HOLDS_WORK} AS has_work,
          CASE WHEN h.id IS DISTINCT FROM (${currentHuskId("h.thread_id")})
            THEN EXISTS (SELECT 1 FROM turns q WHERE q.husk_id = h.id
              AND q.status IN ('queued', 'running'))
@@ -760,9 +763,9 @@ export class Husks {
       action === "pause"
         ? "paused a husk whose row is paused"
         : action === "delete"
-          ? "deleted a replaced, failed, or deleted husk on which no turn ran"
+          ? "deleted a replaced, failed, or deleted husk that holds no work"
           : dead || row.replaced
-            ? "stopped a replaced, failed, or deleted husk on which a turn ran"
+            ? "stopped a replaced, failed, or deleted husk that holds work"
             : "stopped a husk whose row is stopped";
     this.deps.log.info(`reconcile ${what}`, { huskId });
     this.deps.onThreadChanged(row.thread_id as string);
@@ -1133,10 +1136,10 @@ export class Husks {
   /**
    * After the host refused a delete with `keepBackup` with `invalid-state`
    * (#1052): the husk stopped while its guest did not answer, so no backup
-   * has its work. A husk on which no turn ran, and that holds no restored
-   * work, has nothing to keep: it gets a delete without `keepBackup`. Any
-   * other husk stays, stopped, with `NO_BACKUP_DELETE_REASON`, so a VM in
-   * which a turn ran is never removed without a backup.
+   * has its work. A husk that holds no work (`HUSK_HOLDS_WORK`) has nothing
+   * to keep: it gets a delete without `keepBackup`. Any other husk stays,
+   * stopped, with `NO_BACKUP_DELETE_REASON`, so a VM that holds work is
+   * never removed without a backup.
    */
   private async deleteUnbacked(
     huskId: string,
@@ -1144,7 +1147,7 @@ export class Husks {
   ): Promise<true | { error: string }> {
     const husk = await one(
       this.deps.db,
-      `SELECT (${HUSK_RAN} OR h.restored IS TRUE) AS has_work
+      `SELECT ${HUSK_HOLDS_WORK} AS has_work
        FROM husks h WHERE h.id = $1`,
       [huskId],
     );
@@ -1177,7 +1180,7 @@ export class Husks {
       "UPDATE husks SET backup_host_id = NULL WHERE id = $1",
       [huskId],
     );
-    this.deps.log.info("deleted a husk with no backup on which no turn ran", {
+    this.deps.log.info("deleted a husk with no backup that holds no work", {
       huskId,
     });
     await this.deps.huskState(hostId, {

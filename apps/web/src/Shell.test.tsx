@@ -32,6 +32,7 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     id,
     projectId: "proj-1",
     repo: "owner/repo",
+    projectName: null,
     title: `Title ${id}`,
     creatorUserId: alice.id,
     members: [alice],
@@ -164,6 +165,18 @@ describe("sidebar", () => {
     const [a, b] = page.querySelectorAll(".sidebar-thread");
     expect(a?.textContent).toBe("Title aNo repo· No husk yet");
     expect(b?.textContent).toBe("Title bowner/repo· No husk yet");
+  });
+
+  test("a thread shows its project name, else its repo (#1077)", async () => {
+    const page = await open([
+      thread("a", { repo: null, projectName: "Notes" }),
+      thread("b", { repo: "owner/repo", projectName: "HD" }),
+      thread("c", { repo: "owner/repo", projectName: null }),
+    ]);
+    const [a, b, c] = page.querySelectorAll(".sidebar-thread");
+    expect(a?.textContent).toBe("Title aNotes· No husk yet");
+    expect(b?.textContent).toBe("Title bHD· No husk yet");
+    expect(c?.textContent).toBe("Title cowner/repo· No husk yet");
   });
 
   test("marks a child subthread with Subthread, and a child thread has no mark (#615)", async () => {

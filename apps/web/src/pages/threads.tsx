@@ -44,7 +44,7 @@ import {
   ModelSelect,
   modelLabel,
   projectLabel,
-  threadRepoLabel,
+  threadProjectLabel,
   useAction,
   useLoad,
 } from "../ui.tsx";
@@ -421,7 +421,7 @@ export function ThreadView({
             }
           />
           <div className="muted">
-            {threadRepoLabel(thread)} ·{" "}
+            {threadProjectLabel(thread)} ·{" "}
             {/* Each reader of the thread can read the project store (#859). */}
             <Link
               to={`/projects/${encodeURIComponent(thread.projectId)}/store`}

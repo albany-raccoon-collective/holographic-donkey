@@ -7,6 +7,7 @@ import {
   type Job,
   ProjectListResponseSchema,
   ProjectResponseSchema,
+  ThreadSchema,
 } from "@holographic-donkey/protocol";
 import { callTool, mcpTools } from "./mcp-tools.ts";
 import {
@@ -578,5 +579,50 @@ describe("tools that need a repo", () => {
     expect(listed.threads).toEqual([
       expect.objectContaining({ id: f.threadId, repo: null }),
     ]);
+  });
+});
+
+describe("the thread view gives the project name (#1077)", () => {
+  /** The thread in the thread list and in the single-thread view. */
+  async function views(owner: ActiveUser, threadId: string) {
+    const listed = await owner.client.req("GET", "/api/threads");
+    expect(listed.status).toBe(200);
+    const one = await owner.client.req("GET", `/api/threads/${threadId}`);
+    expect(one.status).toBe(200);
+    return [
+      ThreadSchema.parse(
+        listed.body.threads.find((t: { id: string }) => t.id === threadId),
+      ),
+      ThreadSchema.parse(one.body.thread),
+    ];
+  }
+
+  test("a thread of a project with no repo gives its name and null as repo", async () => {
+    const alice = await user();
+    const project = await noRepoProject(alice, "Notes");
+    const threadId = await newThread(alice, project.project.id);
+    for (const view of await views(alice, threadId)) {
+      expect(view).toMatchObject({ projectName: "Notes", repo: null });
+    }
+  });
+
+  test("a thread of a project with a repo gives the name, or null for a project with no name", async () => {
+    const alice = await user();
+    await connectGithub(alice, "alice-gh");
+    for (const [name, projectName] of [
+      ["HD", "HD"],
+      [undefined, null],
+    ] as const) {
+      const reply = await alice.client.req("POST", "/api/projects", {
+        repo: REPO,
+        ...(name === undefined ? {} : { name }),
+      });
+      expect(reply.status).toBe(201);
+      const created = CreateProjectResponseSchema.parse(reply.body);
+      const threadId = await newThread(alice, created.project.id);
+      for (const view of await views(alice, threadId)) {
+        expect(view).toMatchObject({ projectName, repo: REPO });
+      }
+    }
   });
 });

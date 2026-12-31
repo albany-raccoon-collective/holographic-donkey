@@ -272,6 +272,11 @@ export const ThreadSchema = z
     projectId: IdSchema,
     /** The project's repo, or null for a project with no repo (#1032). */
     repo: z.string().nullable(),
+    /**
+     * The name of the thread's project, or null for a project with no name
+     * (#1077). A project with no repo always has a name.
+     */
+    projectName: z.string().nullable(),
     title: z.string(),
     creatorUserId: IdSchema,
     /**

@@ -5,6 +5,7 @@ import {
   AgentRunnerInputSchema,
   AgentRunnerOutputLineSchema,
   type Effort,
+  type EventKind,
   encodeLine,
   FORGOT_HOST_MESSAGE,
   type ForgetHostResponse,
@@ -28,6 +29,7 @@ import {
   SecretMask,
   type SecretMaskEntry,
   type StreamChannel,
+  type ThreadWakeEvent,
   type TokenRequest,
   type TokenResponse,
   type TranscriptEvent,
@@ -384,7 +386,7 @@ export async function turnViews(
   const rows = await db.query(
     `SELECT t.*, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
        m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
-       m.wake_turn_id, m.wake_wakeup_id, m.via, m.via_token_id, m.via_token_name,
+       m.wake_turn_id, m.wake_wakeup_id, m.wake_event_kind, m.wake_event_seq, m.via, m.via_token_id, m.via_token_name,
        coalesce(sum(u.input_tokens), 0)::bigint AS input_tokens,
        coalesce(sum(u.output_tokens), 0)::bigint AS output_tokens,
        coalesce(sum(u.cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens,
@@ -394,7 +396,7 @@ export async function turnViews(
      WHERE ${where}
      GROUP BY t.id, m.text, m.source, m.source_thread_id, m.source_turn_id, m.hop_count,
        m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
-       m.wake_turn_id, m.wake_wakeup_id, m.via, m.via_token_id, m.via_token_name
+       m.wake_turn_id, m.wake_wakeup_id, m.wake_event_kind, m.wake_event_seq, m.via, m.via_token_id, m.via_token_name
      ORDER BY t.queued_at, t.id`,
     params,
   );
@@ -453,7 +455,14 @@ export type MessageVia =
 export type MessageWake =
   | { kind: "turn-ended"; threadId: string; turnId: string }
   | { kind: "timer"; wakeupId: string }
-  | { kind: "husk" };
+  | { kind: "husk" }
+  | { kind: "event"; eventKind: EventKind; seq: number };
+
+/** The notify thread of a call with `notify`, and the events that wake it (#771, #1044). */
+export interface NotifyTarget {
+  threadId: string;
+  on: ThreadWakeEvent[];
+}
 
 /** The peer message of a turn that a peer made (#706). */
 export interface MessagePeer {
@@ -518,6 +527,13 @@ export const turnSource = (row: Row): TurnSource => {
             wake: "timer",
             wakeupId: row.wake_wakeup_id as string,
           };
+        case "event":
+          return {
+            kind: "wake",
+            wake: "event",
+            eventKind: row.wake_event_kind as EventKind,
+            seq: Number(row.wake_event_seq),
+          };
         default:
           return { kind: "wake", wake: "husk" };
       }
@@ -538,7 +554,7 @@ export async function turnSources(
   const rows = await db.query(
     `SELECT m.turn_id, m.source, m.source_thread_id, m.source_turn_id,
        m.source_peer_ref, m.peer_in_reply_to, m.wake_kind, m.wake_thread_id,
-       m.wake_turn_id, m.wake_wakeup_id, m.via, m.via_token_id, m.via_token_name
+       m.wake_turn_id, m.wake_wakeup_id, m.wake_event_kind, m.wake_event_seq, m.via, m.via_token_id, m.via_token_name
      FROM messages m
      WHERE m.turn_id IN (SELECT jsonb_array_elements_text($1::text::jsonb))`,
     [JSON.stringify(turnIds)],
@@ -734,8 +750,8 @@ async function insertTurn(
     hopCount?: number;
     /** For a wake turn (#771): its source. */
     wake?: MessageWake;
-    /** The notify thread of a call with `notify` (#771, W1). */
-    notifyThreadId?: string;
+    /** The notify thread of a call with `notify` (#771, W1), and its `on` (#1044). */
+    notifyThreadId?: NotifyTarget;
     /** The path of a person's message (#939), from the auth of its request. */
     via?: MessageVia;
   },
@@ -753,8 +769,9 @@ async function insertTurn(
   const inserted = await tx.query(
     `INSERT INTO messages (turn_id, thread_id, sender_user_id, text, source, source_thread_id, source_turn_id, hop_count,
        source_peer_id, source_peer_ref, source_peer_message_id, peer_in_reply_to,
-       wake_kind, wake_thread_id, wake_turn_id, wake_wakeup_id, via, via_token_id, via_token_name)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+       wake_kind, wake_thread_id, wake_turn_id, wake_wakeup_id, via, via_token_id, via_token_name,
+       wake_event_kind, wake_event_seq)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
      ON CONFLICT (turn_id) DO NOTHING RETURNING turn_id`,
     [
       t.turnId,
@@ -775,19 +792,22 @@ async function insertTurn(
       via?.via ?? null,
       via?.via === "mcp" ? via.tokenId : null,
       via?.via === "mcp" ? via.tokenName : null,
+      wake?.kind === "event" ? wake.eventKind : null,
+      wake?.kind === "event" ? wake.seq : null,
     ],
   );
   if (inserted.length === 0) return false;
   await tx.query(
-    `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort, notify_thread_id)
-     VALUES ($1, $2, $3, 'queued', $4, $5, $6)`,
+    `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort, notify_thread_id, notify_on)
+     VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7::text::jsonb)`,
     [
       t.turnId,
       t.threadId,
       t.senderUserId,
       t.model,
       t.effort,
-      t.notifyThreadId ?? null,
+      t.notifyThreadId?.threadId ?? null,
+      JSON.stringify(t.notifyThreadId?.on ?? ["ended"]),
     ],
   );
   return true;
@@ -804,7 +824,9 @@ export const insertWakeTurn = (
     model: ModelChoice | null;
     effort: Effort | null;
     hopCount: number;
-    wake: MessageWake;
+    /** The wake source, or none for a message of GitHub events (#1044). */
+    wake?: MessageWake;
+    source?: "github";
   },
 ) => insertTurn(tx, t);
 
@@ -904,7 +926,21 @@ export class Turns {
   /** Called after a turn end is published (#771): the wakes deliver. */
   onTurnEnded?: () => void;
 
+  /** The job timeout of the next jobs: `deps.jobTimeoutMs` until a test sets it. */
+  private jobTimeoutMs: number | undefined;
+
+  /**
+   * A test seam (#1103): sets the job timeout of the jobs that start after
+   * the call, here and in `husks`, for all job kinds. `undefined` gives the
+   * default of each job. Only tests call it.
+   */
+  setJobTimeoutMs(ms: number | undefined): void {
+    this.jobTimeoutMs = ms;
+    this.husks.setJobTimeoutMs(ms);
+  }
+
   constructor(private readonly deps: TurnsDeps) {
+    this.jobTimeoutMs = deps.jobTimeoutMs;
     this.husks = new Husks({
       db: deps.db,
       hub: deps.hub,
@@ -943,7 +979,7 @@ export class Turns {
     model: ModelChoice | null,
     effort: Effort | null,
     from?: MessageFrom,
-    notifyThreadId?: string,
+    notifyThreadId?: NotifyTarget,
     via?: MessageVia,
   ) {
     const created = await this.deps.db.transaction(async (tx) => {
@@ -998,58 +1034,6 @@ export class Turns {
       turn: await this.queued(threadId, senderUserId, turnId, created),
       created,
     };
-  }
-
-  /**
-   * Queues a message of GitHub events (#579). `prepare` runs in the
-   * transaction that holds the thread's row lock, after the check that the
-   * thread is not archived or deleted and has no queued or running turn.
-   * With `whenBusy`, a queued or running turn does not stop it, and the
-   * message waits as a queued turn after them (#941).
-   * It returns the message, or undefined to send nothing. Unlike `send`,
-   * this does not unarchive the thread. An archive takes the same row lock,
-   * so it either sees this turn, or this sees the archive. Returns the turn
-   * ID, or undefined if nothing was sent.
-   */
-  async sendFromGithub(
-    threadId: string,
-    prepare: (
-      tx: Db,
-      turnId: string,
-    ) => Promise<
-      | {
-          senderUserId: string;
-          text: string;
-          model: ModelChoice | null;
-          effort: Effort | null;
-        }
-      | undefined
-    >,
-    options: { whenBusy?: boolean } = {},
-  ): Promise<string | undefined> {
-    const turnId = crypto.randomUUID();
-    const sent = await this.deps.db.transaction(async (tx) => {
-      const thread = await one(
-        tx,
-        "SELECT archived_at, deleted_at FROM threads WHERE id = $1 FOR UPDATE",
-        [threadId],
-      );
-      if (!thread || thread.archived_at || thread.deleted_at) return undefined;
-      if (!options.whenBusy) {
-        const busy = await tx.query(
-          "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
-          [threadId],
-        );
-        if (busy.length > 0) return undefined;
-      }
-      const message = await prepare(tx, turnId);
-      if (!message) return undefined;
-      await insertTurn(tx, { ...message, threadId, turnId, source: "github" });
-      return message;
-    });
-    if (!sent) return undefined;
-    await this.queued(threadId, sent.senderUserId, turnId, true);
-    return turnId;
   }
 
   /**
@@ -1135,7 +1119,7 @@ export class Turns {
     effort: Effort | null,
     from?: MessageFrom,
     subthread?: SubthreadPlace,
-    notifyThreadId?: string,
+    notifyThreadId?: NotifyTarget,
     via?: MessageVia,
   ) {
     const db = this.deps.db;
@@ -3560,7 +3544,7 @@ export class Turns {
         // each time, so a retry after a failure sends the delete again.
         const result = await runJob(
           this.deps.hub,
-          this.deps.jobTimeoutMs,
+          this.jobTimeoutMs,
           backup.backup_host_id,
           `delete:${backup.id}:${crypto.randomUUID()}`,
           { kind: "delete", huskId: backup.id },
@@ -3815,7 +3799,7 @@ export class Turns {
     // The same job ID on a retry, so the host spawns the husk once.
     const result = await runJob(
       this.deps.hub,
-      this.deps.jobTimeoutMs,
+      this.jobTimeoutMs,
       hostId,
       `spawn:${huskId}`,
       {
@@ -3937,7 +3921,7 @@ export class Turns {
       this.deps.hub.hold(hostId, huskId, { size: job.size, gpus: job.gpus });
       const waited = await runJob(
         this.deps.hub,
-        this.deps.jobTimeoutMs,
+        this.jobTimeoutMs,
         hostId,
         jobId,
         job,
@@ -3991,7 +3975,7 @@ export class Turns {
   ): Promise<void> {
     const deleted = await runJob(
       this.deps.hub,
-      this.deps.jobTimeoutMs,
+      this.jobTimeoutMs,
       hostId,
       `delete:${huskId}`,
       { kind: "delete", huskId },

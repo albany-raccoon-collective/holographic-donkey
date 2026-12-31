@@ -519,6 +519,15 @@ With no subscription, it sends no request.
 - Readers read only `GithubEventStore`.
   A webhook relay can replace the poller later and write to the same store.
 
+## Event log
+
+`event-log.ts` holds the event log (#1036 part 2, #1044).
+- Each change writes one `hd_events` row in its own transaction: the triggers of the migration `20261231T1900-event-log.sql` for turns, subthreads, husks, notices, GitHub subscriptions, and GitHub events, and `endedThreadSubscriptions` for thread subscriptions.
+- A new row has no `seq`. `sequenceEvents` gives the seqs in order under the row lock of `hd_event_state`, so a reader with a cursor never misses an event that commits late.
+- The same transaction queues the wakes of each event in `event_wakes`, and moves the cursor (`after_seq`) of each thread subscription that it matched.
+- `Wakes.tick` gives the seqs, delivers the outbox and `event_wakes`, and deletes the events older than 7 days.
+- `thread_subscriptions.on_events` and `turns.notify_on` hold the `on` of a subscription and of a notify (#1095). The turn-end outbox reads them too, so an `on` with no `ended` gives no turn-end wake.
+
 ## GitHub subscriptions
 
 `github-subscriptions.ts` holds the GitHub subscriptions of threads and sends their events to the threads as messages (#579).
@@ -533,7 +542,8 @@ With no subscription, it sends no request.
   The poller reads them from the issues list, `GET /pulls/{n}`, and the runs list, and keeps them for each tracked pull request.
 - `tick` runs every 5 s, and soon after the store records new events.
 - The matcher skips an own comment of the thread (#941): it reads the thread's `turn_events` for a `tool.result` with the comment's URL, and the `tool.call` of that result with `toolKind: "shell"` for a command that writes a comment. It reads old rows of the Claude Code shape through `fromClaudeCode()` (#1084).
-- A batch whose first row waited 5 min goes with `sendFromGithub`'s `whenBusy`, so it is queued after the thread's queued or running turns (#941).
+- A message goes through `Wakes.wakeIn` (#1044): it joins a queued wake turn of the subscriber, else it makes a turn only when the thread is idle or its first row waited 5 min (#941), and the thread is under the hourly cap.
+- Each GitHub event is also in the event log, as one `hd_events` row for each project of its repo; the message names its `seq` for the overflow line.
 
 ## Setup templates
 

@@ -1,23 +1,40 @@
 import {
   cutWakeText,
+  type EventKind,
+  type HdEvent,
   HUSK_WAKE_HEADER,
   HUSK_WAKES_PER_HOUR,
   type HuskWake,
   type HuskWakeResult,
+  huskStateWakeHeader,
   MAX_PENDING_WAKEUPS,
   type Notify,
+  noticeWakeHeader,
   type PendingWakeup,
+  subscriptionEndedWakeHeader,
+  subthreadWakeHeader,
   type ThreadSubscription,
+  type ThreadWakeEvent,
   timerWakeHeader,
   turnEndedWakeHeader,
+  turnStartedWakeHeader,
+  turnWaitingWakeHeader,
   WAKE_MAX_LINES,
   WAKEUP_MAX_SECONDS,
   WAKEUP_MIN_SECONDS,
   type WakeTurnOutcome,
   wakeDroppedLine,
+  wakeOverflowLine,
 } from "@holographic-donkey/protocol";
 import type { AgentLimits } from "./config.ts";
 import { type Db, one, type Row } from "./db.ts";
+import {
+  endedThreadSubscriptions,
+  eventView,
+  lastSeq,
+  pruneEvents,
+  sequenceAll,
+} from "./event-log.ts";
 import { HttpError, notFound } from "./http.ts";
 import { moveIdleWakeups } from "./idle-wakeups.ts";
 import { withKeyLock } from "./key-lock.ts";
@@ -25,7 +42,12 @@ import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
 import { threadDeleted, usableThread } from "./thread-access.ts";
 import { transcriptOf } from "./transcript.ts";
-import { insertWakeTurn, type MessageWake, type Turns } from "./turns.ts";
+import {
+  insertWakeTurn,
+  type MessageWake,
+  type NotifyTarget,
+  type Turns,
+} from "./turns.ts";
 
 // Wakes (#771). A wake queues one turn in its notify thread, sent as that
 // thread's creator, so it is billed to the creator and counts against the
@@ -75,16 +97,45 @@ export interface WakeCaller {
   husk?: { threadId: string; turnId: string };
 }
 
-/** One wake: its line, and the hop count that it gives the turn. */
-interface WakeLine {
+/**
+ * One wake: its line, and the hop count that it gives the turn. A line of
+ * the event log has `seq`, its lowest seq, and `events`, the count of its
+ * events (default 1). When it does not fit in a full wake turn, its events
+ * stay in the log, and the overflow line names a cursor before them
+ * (#1044). A line with no seq, such as a timer or `hd-wake`, is dropped and
+ * counted, as before.
+ */
+export interface WakeLine {
   text: string;
   hop: number;
+  seq?: number;
+  events?: number;
 }
 
-/** What a wake did: queued a new turn, joined one, or was dropped. */
+/**
+ * What a wake did: queued a new turn, joined one, or was dropped. `not-now`:
+ * no wake turn was queued, and `mayCreate` said not to make one.
+ */
 export type WakeOutcome =
   | { turnId: string; created: boolean }
-  | { dropped: "deleted" | "hop-limit" };
+  | { dropped: "deleted" | "hop-limit" | "not-now" };
+
+/** The source of a message of GitHub events (#579), which joins wake turns too (#1044). */
+export interface GithubWake {
+  kind: "github";
+}
+
+/** The options of `wakeIn` for a message of GitHub events (#1044). */
+export interface WakeInOptions {
+  /**
+   * The sender of the turn: a queued wake turn joins only with the same
+   * sender, so a wake is never billed to another user. Default: the
+   * thread's creator.
+   */
+  senderUserId?: string;
+  /** Asked when no wake turn of the sender is queued: false makes no new turn. */
+  mayCreate?: () => Promise<boolean>;
+}
 
 export interface WakesDeps {
   db: Db;
@@ -104,6 +155,9 @@ export function subscriptionView(row: Row): ThreadSubscription {
     threadId: row.thread_id as string,
     watchThreadId: row.watch_thread_id as string,
     includeSubthreads: row.include_subthreads === true,
+    on: (typeof row.on_events === "string"
+      ? JSON.parse(row.on_events)
+      : (row.on_events ?? ["ended"])) as ThreadWakeEvent[],
     subscriberUserId: row.subscriber_user_id as string,
     createdAt: iso(row.created_at),
     expiresAt: iso(row.expires_at),
@@ -195,14 +249,15 @@ export class Wakes {
   // W1: notify.
 
   /**
-   * The notify thread of a call with `notify`, or undefined without it.
-   * From a husk call, it defaults to the calling thread. From an MCP token,
-   * it is required. The caller must be a member of it and able to write it.
+   * The notify thread of a call with `notify`, with its `on` (#1044), or
+   * undefined without it. From a husk call, it defaults to the calling
+   * thread. From an MCP token, it is required. The caller must be a member
+   * of it and able to write it.
    */
   async notifyThread(
     caller: WakeCaller,
     notify: Notify | undefined,
-  ): Promise<string | undefined> {
+  ): Promise<NotifyTarget | undefined> {
     if (!notify) return undefined;
     const threadId = notify.threadId ?? caller.husk?.threadId;
     if (!threadId) {
@@ -212,7 +267,7 @@ export class Wakes {
       );
     }
     await wakeMember(this.deps.db, caller.userId, threadId);
-    return threadId;
+    return { threadId, on: [...notify.on] };
   }
 
   // W1: thread subscriptions.
@@ -232,6 +287,8 @@ export class Wakes {
       watchThreadIds: string[];
       expiresInDays: number;
       includeSubthreads?: boolean;
+      /** The wake events (#1044). Default `["ended"]`. */
+      on?: ThreadWakeEvent[];
     },
   ): Promise<ThreadSubscription[]> {
     const db = this.deps.db;
@@ -251,19 +308,23 @@ export class Wakes {
       now.getTime() + input.expiresInDays * 24 * HOUR_MS,
     );
     const rows = await db.transaction(async (tx) => {
-      await tx.query(
-        "DELETE FROM thread_subscriptions WHERE thread_id = $1 AND expires_at <= $2",
+      const expired = await tx.query(
+        "DELETE FROM thread_subscriptions WHERE thread_id = $1 AND expires_at <= $2 RETURNING *",
         [notify.id, now],
       );
+      await endedThreadSubscriptions(tx, expired, "expired", now);
+      // The cursor of a new subscription starts at the newest event (#1044).
+      const after = await lastSeq(tx);
       const made: Row[] = [];
       for (const watchId of input.watchThreadIds) {
         const row = await one(
           tx,
-          `INSERT INTO thread_subscriptions (id, thread_id, watch_thread_id, subscriber_user_id, created_at, expires_at, include_subthreads)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+          `INSERT INTO thread_subscriptions (id, thread_id, watch_thread_id, subscriber_user_id, created_at, expires_at, include_subthreads, after_seq, on_events)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb)
            ON CONFLICT (thread_id, watch_thread_id) DO UPDATE SET
              expires_at = EXCLUDED.expires_at,
-             include_subthreads = EXCLUDED.include_subthreads
+             include_subthreads = EXCLUDED.include_subthreads,
+             on_events = EXCLUDED.on_events
            RETURNING *`,
           [
             crypto.randomUUID(),
@@ -273,6 +334,8 @@ export class Wakes {
             now,
             expiresAt,
             input.includeSubthreads === true,
+            after,
+            JSON.stringify(input.on ?? ["ended"]),
           ],
         );
         if (row) made.push(row);
@@ -293,13 +356,18 @@ export class Wakes {
       caller.userId,
       input.threadId,
     );
-    const rows = await this.deps.db.query<{ watch_thread_id: string }>(
-      `DELETE FROM thread_subscriptions WHERE thread_id = $1
-         AND watch_thread_id IN (SELECT jsonb_array_elements_text($2::text::jsonb))
-         AND expires_at > $3
-       RETURNING watch_thread_id`,
-      [notify.id, JSON.stringify(input.watchThreadIds), this.deps.now()],
-    );
+    const now = this.deps.now();
+    const rows = await this.deps.db.transaction(async (tx) => {
+      const ended = await tx.query(
+        `DELETE FROM thread_subscriptions WHERE thread_id = $1
+           AND watch_thread_id IN (SELECT jsonb_array_elements_text($2::text::jsonb))
+           AND expires_at > $3
+         RETURNING *`,
+        [notify.id, JSON.stringify(input.watchThreadIds), now],
+      );
+      await endedThreadSubscriptions(tx, ended, "unsubscribed", now);
+      return ended as { watch_thread_id: string }[];
+    });
     if (rows.length > 0) this.deps.turns.onThreadChanged?.(notify.id as string);
     const ended = new Set(rows.map((row) => row.watch_thread_id));
     return input.watchThreadIds.filter((id) => ended.has(id));
@@ -471,20 +539,25 @@ export class Wakes {
 
   /**
    * Queues the wakes in the thread, in the transaction `tx`. It locks the
-   * thread's row first, as a message does, then the queued wake turn's row. A wake turn that is queued in
-   * the thread gets the lines, until it has `WAKE_MAX_LINES`; then one last
-   * line counts the dropped ones. Else a new wake turn has the lines, with
-   * the thread's creator as its sender, and the thread is unarchived. The
-   * turn's source is the source of its first wake. Lines over the hop limit
-   * are dropped. A wake that is queued, also one that joins a queued turn,
-   * moves the idle wakeups of the thread (#942), but not the wakeup that
-   * fires it. Call `turns.wakeQueued` after the commit.
+   * thread's row first, as a message does, then the queued wake turn's row.
+   * A wake turn of the same sender that is queued in the thread gets the
+   * lines, until it has `WAKE_MAX_LINES`. Else a new wake turn has the
+   * lines, with the sender (default: the thread's creator), and the thread
+   * is unarchived. The turn's source is the source of its first wake; a
+   * `github` source gives a message of GitHub events (#579, #1044). Lines
+   * over the hop limit are dropped. A line that does not fit is dropped and
+   * counted, if it has no seq; the events of a line with a seq stay in the
+   * event log, and the last line of the turn names a cursor before them
+   * (`wakeOverflowLine`, #1044). A wake that is queued, also one that joins
+   * a queued turn, moves the idle wakeups of the thread (#942), but not the
+   * wakeup that fires it. Call `turns.wakeQueued` after the commit.
    */
   async wakeIn(
     tx: Db,
     threadId: string,
     lines: WakeLine[],
-    wake: MessageWake,
+    wake: MessageWake | GithubWake,
+    options: WakeInOptions = {},
   ): Promise<WakeOutcome> {
     // FOR NO KEY UPDATE, not FOR UPDATE: it waits for a message, an
     // archive, and a delete, which take FOR UPDATE, and for other wakes. A
@@ -501,6 +574,20 @@ export class Wakes {
     const kept = lines.filter((line) => line.hop <= max);
     if (kept.length === 0) return { dropped: "hop-limit" };
     const hop = Math.max(...kept.map((line) => line.hop));
+    const sender = options.senderUserId ?? (thread.creator_user_id as string);
+    // FOR UPDATE of the turn row: the pump's update to running waits for
+    // this commit, and then `sendStart` reads the new text. A turn that is
+    // running already gets no more lines.
+    const queued = await one(
+      tx,
+      `SELECT w.*, t.id FROM wake_turns w JOIN turns t ON t.id = w.turn_id
+       WHERE w.thread_id = $1 AND t.status = 'queued' AND t.sender_user_id = $2
+       ORDER BY t.queued_at, t.id LIMIT 1 FOR UPDATE OF t, w`,
+      [threadId, sender],
+    );
+    if (!queued && options.mayCreate && !(await options.mayCreate())) {
+      return { dropped: "not-now" };
+    }
     // From here the wake is queued, so it moves the idle wakeups (#942),
     // under the thread's row lock, as a turn start does.
     await moveIdleWakeups(
@@ -509,56 +596,84 @@ export class Wakes {
       this.deps.now(),
       wake.kind === "timer" ? wake.wakeupId : undefined,
     );
-    // FOR UPDATE of the turn row: the pump's update to running waits for
-    // this commit, and then `sendStart` reads the new text. A turn that is
-    // running already gets no more lines.
-    const queued = await one(
-      tx,
-      `SELECT w.*, t.id FROM wake_turns w JOIN turns t ON t.id = w.turn_id
-       WHERE w.thread_id = $1 AND t.status = 'queued'
-       ORDER BY t.queued_at, t.id LIMIT 1 FOR UPDATE OF t, w`,
-      [threadId],
-    );
+    const room = queued
+      ? Math.max(0, WAKE_MAX_LINES - Number(queued.lines))
+      : WAKE_MAX_LINES;
+    const fits = kept.slice(0, room);
+    const rest = kept.slice(room);
+    const full: Full = {
+      dropped: Number(queued?.dropped ?? 0),
+      overflow: Number(queued?.overflow ?? 0),
+      overflowAfter:
+        queued?.overflow_after == null ? null : Number(queued.overflow_after),
+    };
+    for (const line of rest) {
+      if (line.seq === undefined) {
+        full.dropped += 1;
+        continue;
+      }
+      full.overflow += line.events ?? 1;
+      const before = line.seq - 1;
+      full.overflowAfter =
+        full.overflowAfter === null
+          ? before
+          : Math.min(full.overflowAfter, before);
+    }
+    const joined = fits.map((line) => line.text);
     if (queued) {
       const turnId = queued.turn_id as string;
-      const room = Math.max(0, WAKE_MAX_LINES - Number(queued.lines));
-      const joined = kept.slice(0, room).map((line) => line.text);
-      const dropped = Number(queued.dropped) + kept.length - joined.length;
       const body = [queued.body as string, ...joined].join("\n\n");
       await tx.query(
-        "UPDATE wake_turns SET lines = $2, dropped = $3, body = $4 WHERE turn_id = $1",
-        [turnId, Number(queued.lines) + joined.length, dropped, body],
+        `UPDATE wake_turns SET lines = $2, dropped = $3, body = $4, overflow = $5, overflow_after = $6
+         WHERE turn_id = $1`,
+        [
+          turnId,
+          Number(queued.lines) + joined.length,
+          full.dropped,
+          body,
+          full.overflow,
+          full.overflowAfter,
+        ],
       );
       await tx.query(
         "UPDATE messages SET text = $2, hop_count = greatest(hop_count, $3) WHERE turn_id = $1",
-        [turnId, withDropped(body, dropped), hop],
+        [turnId, withDropped(body, full), hop],
       );
       return { turnId, created: false };
     }
-    const sender = thread.creator_user_id as string;
     const turnId = crypto.randomUUID();
-    const first = kept.slice(0, WAKE_MAX_LINES).map((line) => line.text);
-    const dropped = kept.length - first.length;
-    const body = first.join("\n\n");
+    const body = joined.join("\n\n");
     await insertWakeTurn(tx, {
       threadId,
       senderUserId: sender,
       turnId,
-      text: withDropped(body, dropped),
+      text: withDropped(body, full),
       model: await defaultModel(tx, sender),
       effort: await defaultEffort(tx, sender),
       hopCount: hop,
-      wake,
+      ...(wake.kind === "github" ? { source: "github" as const } : { wake }),
     });
     await tx.query(
-      "INSERT INTO wake_turns (turn_id, thread_id, lines, dropped, body) VALUES ($1, $2, $3, $4, $5)",
-      [turnId, threadId, first.length, dropped, body],
+      `INSERT INTO wake_turns (turn_id, thread_id, lines, dropped, body, overflow, overflow_after)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        turnId,
+        threadId,
+        joined.length,
+        full.dropped,
+        body,
+        full.overflow,
+        full.overflowAfter,
+      ],
     );
-    // A wake unarchives the thread, as a message does (W5).
-    await tx.query(
-      "UPDATE threads SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL",
-      [threadId],
-    );
+    // A wake unarchives the thread, as a message does (W5). A message of
+    // GitHub events does not: its delivery skips an archived thread.
+    if (wake.kind !== "github") {
+      await tx.query(
+        "UPDATE threads SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL",
+        [threadId],
+      );
+    }
     return { turnId, created: true };
   }
 
@@ -608,14 +723,17 @@ export class Wakes {
        SELECT n.thread_id, t.thread_id, t.id, $2, $3 FROM turns t
        CROSS JOIN LATERAL (
          SELECT t.notify_thread_id AS thread_id WHERE t.notify_thread_id IS NOT NULL
+           AND t.notify_on @> '["ended"]'
          UNION
          SELECT s.thread_id FROM thread_subscriptions s
          WHERE s.watch_thread_id = t.thread_id AND s.expires_at > $3
+           AND s.on_events @> '["ended"]'
          UNION
          SELECT s.thread_id FROM thread_subscriptions s
          JOIN up ON up.id = s.watch_thread_id
          WHERE up.id <> t.thread_id AND s.include_subthreads
            AND s.thread_id <> t.thread_id AND s.expires_at > $3
+           AND s.on_events @> '["ended"]'
        ) n
        WHERE t.id = $1
        ON CONFLICT (thread_id, turn_id) DO NOTHING`,
@@ -757,6 +875,11 @@ export class Wakes {
 
   // The delivery.
 
+  /** Gives the seqs to the events of the log that have none (#1044). */
+  sequence(): Promise<void> {
+    return sequenceAll(this.deps.db, this.deps.now());
+  }
+
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => this.kick(), this.deps.intervalMs ?? 5000);
@@ -790,8 +913,10 @@ export class Wakes {
       try {
         do {
           this.again = false;
+          await sequenceAll(this.deps.db, this.deps.now());
           await this.fireDue();
           await this.deliverOutbox();
+          await this.deliverEvents();
           await this.prune();
         } while (this.again);
       } finally {
@@ -803,10 +928,16 @@ export class Wakes {
 
   private async prune(): Promise<void> {
     const now = this.deps.now();
-    await this.deps.db.query(
-      "DELETE FROM thread_subscriptions WHERE expires_at <= $1",
-      [now],
-    );
+    await this.deps.db.transaction(async (tx) => {
+      const expired = await tx.query(
+        "DELETE FROM thread_subscriptions WHERE expires_at <= $1 RETURNING *",
+        [now],
+      );
+      await endedThreadSubscriptions(tx, expired, "expired", now);
+      // Their events get a seq in the next round of this tick.
+      if (expired.length > 0) this.again = true;
+    });
+    await pruneEvents(this.deps.db, now);
     await this.deps.db.query("DELETE FROM husk_wakes WHERE created_at < $1", [
       new Date(now.getTime() - HUSK_WAKE_KEEP_MS),
     ]);
@@ -904,10 +1035,19 @@ export class Wakes {
         "SELECT creator_user_id FROM threads WHERE id = $1 FOR NO KEY UPDATE",
         [threadId],
       );
+      // A row whose turn.ended event has no seq yet waits for the next
+      // tick, so that its line can name the seq (#1044). A row from before
+      // the event log has no event.
       const rows = await tx.query(
-        `DELETE FROM wake_outbox WHERE id IN (
-           SELECT id FROM wake_outbox WHERE thread_id = $1 ORDER BY id LIMIT 200)
-         RETURNING *`,
+        `WITH gone AS (
+           DELETE FROM wake_outbox WHERE id IN (
+             SELECT o.id FROM wake_outbox o
+             LEFT JOIN hd_events e ON e.key = 'turn:' || o.turn_id || ':ended'
+             WHERE o.thread_id = $1 AND (e.id IS NULL OR e.seq IS NOT NULL)
+             ORDER BY o.id LIMIT 200)
+           RETURNING *)
+         SELECT gone.*, e.seq AS event_seq FROM gone
+         LEFT JOIN hd_events e ON e.key = 'turn:' || gone.turn_id || ':ended'`,
         [threadId],
       );
       rows.sort((a, b) => Number(a.id) - Number(b.id));
@@ -946,6 +1086,7 @@ export class Wakes {
         lines.push({
           text: text ? `${header}\n${text}` : header,
           hop: Number(watched.hop_count ?? 0) + 1,
+          ...(row.event_seq == null ? {} : { seq: Number(row.event_seq) }),
         });
         source ??= { kind: "turn-ended", threadId: watchId, turnId };
       }
@@ -953,11 +1094,196 @@ export class Wakes {
       return this.wakeIn(tx, threadId, lines, source);
     });
   }
+
+  /** Delivers the event wakes (#1044) of each thread, oldest first. */
+  private async deliverEvents(): Promise<void> {
+    const threads = await this.deps.db.query<{ thread_id: string }>(
+      `SELECT thread_id FROM event_wakes GROUP BY thread_id ORDER BY min(event_seq) LIMIT 500`,
+    );
+    for (const { thread_id } of threads) {
+      try {
+        await this.deliverEventsTo(thread_id);
+      } catch (error) {
+        this.deps.log.error("event wake failed", {
+          threadId: thread_id,
+          error,
+        });
+      }
+    }
+  }
+
+  /**
+   * Queues the event wakes of one thread, in one transaction with the
+   * thread's row lock, and deletes their `event_wakes` rows. An event of a
+   * thread that the woken thread's creator cannot read now is dropped. A
+   * `subscription.ended` does not wake an archived thread, so that it does
+   * not unarchive it.
+   */
+  private async deliverEventsTo(threadId: string): Promise<void> {
+    await this.wake(threadId, async (tx) => {
+      const thread = await one(
+        tx,
+        "SELECT creator_user_id, archived_at FROM threads WHERE id = $1 FOR NO KEY UPDATE",
+        [threadId],
+      );
+      const rows = await tx.query(
+        `WITH gone AS (
+           DELETE FROM event_wakes WHERE (thread_id, event_seq) IN (
+             SELECT thread_id, event_seq FROM event_wakes WHERE thread_id = $1
+             ORDER BY event_seq LIMIT 200)
+           RETURNING event_seq)
+         SELECT e.* FROM gone JOIN hd_events e ON e.seq = gone.event_seq
+         ORDER BY e.seq`,
+        [threadId],
+      );
+      if (!thread || rows.length === 0) return undefined;
+      const lines: WakeLine[] = [];
+      let source: MessageWake | undefined;
+      for (const row of rows) {
+        const event = eventView(row, undefined);
+        if (!event || event.threadId === null) continue;
+        if (event.kind === "subscription.ended" && thread.archived_at) continue;
+        if (event.threadId !== threadId) {
+          try {
+            await usableThread(
+              tx,
+              thread.creator_user_id as string,
+              event.threadId,
+              "read",
+            );
+          } catch (error) {
+            if (error instanceof HttpError) continue;
+            throw error;
+          }
+        }
+        const line = await eventLine(tx, event);
+        if (!line) continue;
+        lines.push({ ...line, seq: event.seq });
+        source ??= {
+          kind: "event",
+          eventKind: event.kind as EventKind,
+          seq: event.seq,
+        };
+      }
+      if (!source) return undefined;
+      return this.wakeIn(tx, threadId, lines, source);
+    });
+  }
 }
 
-/** The text of a wake turn: its kept lines, and the dropped line if it dropped some. */
-function withDropped(body: string, dropped: number): string {
-  return dropped > 0 ? `${body}\n\n${wakeDroppedLine(dropped)}` : body;
+/**
+ * The wake line of one HD event (#1044): its fixed header, and for a
+ * notice the notice text. Its hop count is the hop count of the turn plus
+ * 1, for a turn event, or else of the newest turn of the event's thread
+ * that started, plus 1, as for `hd-wake`.
+ */
+async function eventLine(
+  tx: Db,
+  event: HdEvent,
+): Promise<{ text: string; hop: number } | undefined> {
+  if (event.threadId === null) return undefined;
+  const thread = await one(tx, "SELECT title FROM threads WHERE id = $1", [
+    event.threadId,
+  ]);
+  if (!thread) return undefined;
+  const title = thread.title as string;
+  const threadId = event.threadId;
+  const hopOf = async (turnId?: string) => {
+    const row = turnId
+      ? await one<{ hop_count: number }>(
+          tx,
+          "SELECT hop_count FROM messages WHERE turn_id = $1",
+          [turnId],
+        )
+      : await one<{ hop_count: number }>(
+          tx,
+          `SELECT m.hop_count FROM turns t JOIN messages m ON m.turn_id = t.id
+           WHERE t.thread_id = $1 AND t.started_at IS NOT NULL
+           ORDER BY t.started_at DESC, t.id DESC LIMIT 1`,
+          [threadId],
+        );
+    return row ? Number(row.hop_count) + 1 : 0;
+  };
+  switch (event.kind) {
+    case "turn.started":
+      return {
+        text: turnStartedWakeHeader({ turnId: event.turnId, title, threadId }),
+        hop: await hopOf(event.turnId),
+      };
+    case "turn.waiting":
+      return {
+        text: turnWaitingWakeHeader({
+          turnId: event.turnId,
+          title,
+          threadId,
+          waiting: event.waiting,
+        }),
+        hop: await hopOf(event.turnId),
+      };
+    case "subthread.created": {
+      const sub = await one(tx, "SELECT title FROM threads WHERE id = $1", [
+        event.subthreadId,
+      ]);
+      return {
+        text: subthreadWakeHeader({
+          title,
+          threadId,
+          subthreadTitle: (sub?.title as string | undefined) ?? "",
+          subthreadId: event.subthreadId,
+        }),
+        hop: await hopOf(),
+      };
+    }
+    case "husk.state":
+      return {
+        text: huskStateWakeHeader({
+          title,
+          threadId,
+          huskId: event.huskId,
+          state: event.state,
+        }),
+        hop: await hopOf(),
+      };
+    case "thread.notice":
+      return {
+        text: `${noticeWakeHeader({ title, threadId, kind: event.noticeKind })}\n${cutWakeText(event.message)}`,
+        hop: await hopOf(),
+      };
+    case "subscription.ended":
+      return {
+        text: subscriptionEndedWakeHeader({
+          subscriptionId: event.subscriptionId,
+          source: event.source,
+          reason: event.reason,
+        }),
+        hop: await hopOf(),
+      };
+    default:
+      return undefined;
+  }
+}
+
+/** What did not fit in a full wake turn. */
+interface Full {
+  /** The lines with no seq that were dropped. */
+  dropped: number;
+  /** The events that stay in the event log. */
+  overflow: number;
+  /** The cursor before the lowest seq of those events. */
+  overflowAfter: number | null;
+}
+
+/**
+ * The text of a wake turn: its kept lines, the dropped line if it dropped
+ * some, and the overflow line if events did not fit (#1044).
+ */
+function withDropped(body: string, full: Full): string {
+  const parts = [body];
+  if (full.dropped > 0) parts.push(wakeDroppedLine(full.dropped));
+  if (full.overflow > 0 && full.overflowAfter !== null) {
+    parts.push(wakeOverflowLine(full.overflow, full.overflowAfter));
+  }
+  return parts.join("\n\n");
 }
 
 /** Keeps the answer of one `hd-wake` call, for a repeat and the rate limit. */

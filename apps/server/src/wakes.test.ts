@@ -744,7 +744,10 @@ test("a subscription ends at its expiry", async () => {
   const turnId = await send(alice, w);
   await finish(host, turnId);
   await delivered();
-  expect(await wakeTurns(n)).toEqual([]);
+  // No turn-end wake: only the end of the subscription wakes N (#1044).
+  expect((await wakeTurns(n)).map((t) => t.source)).toEqual([
+    expect.objectContaining({ wake: "event", eventKind: "subscription.ended" }),
+  ]);
   expect(await h.db.query("SELECT 1 FROM thread_subscriptions")).toEqual([]);
 });
 
@@ -771,7 +774,10 @@ test("an includeSubthreads subscription ends at its expiry for the subthreads to
   h.advance(24 * HOUR);
   await finishAll(host, [sub.turn.id]);
   await delivered();
-  expect(await wakeTurns(n)).toEqual([]);
+  // No turn-end wake: only the end of the subscription wakes N (#1044).
+  expect((await wakeTurns(n)).map((t) => t.source)).toEqual([
+    expect.objectContaining({ wake: "event", eventKind: "subscription.ended" }),
+  ]);
 });
 
 test("a wakeup fires once at its time with its header; a retry, list_wakeups, get_thread, cancel_wakeup, and the limits", async () => {

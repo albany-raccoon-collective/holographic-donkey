@@ -17,18 +17,19 @@ import {
 } from "./github-events.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { Logger } from "./log.ts";
-import { defaultEffort, defaultModel } from "./routes/me.ts";
 import { joinThread, threadDeleted, usableThread } from "./thread-access.ts";
 import { transcriptOf } from "./transcript.ts";
 import type { Turns } from "./turns.ts";
+import type { Wakes } from "./wakes.ts";
 
 // GitHub subscriptions of threads (#579). A thread member subscribes a
 // thread to events of its project's repo. The matcher reads the event store
 // after its saved cursor and queues each matching event for its thread, in
 // the transaction that moves the cursor. The delivery sends the waiting
 // events of a thread as one message, with the subscriber as sender, 30 s
-// after the first one and when the thread has no queued or running turn,
-// or 5 min after the first one as its own queued turn (#941). A comment
+// after the first one. The message joins a queued wake turn of the
+// subscriber (#1044); else it is a new turn when the thread has no queued
+// or running turn, or 5 min after the first event (#941). A comment
 // that a turn of the thread posted does not wake the thread (#941).
 // The message text is the server's: event text is quoted between random
 // boundary lines, and the text of outside authors is never in it.
@@ -161,7 +162,7 @@ interface EventRow {
   pendingRuns?: number | null;
 }
 
-function eventRow(row: Row): EventRow {
+export function eventRow(row: Row): EventRow {
   return {
     seq: Number(row.seq),
     kind: row.kind as GithubEventKind,
@@ -440,6 +441,8 @@ export function formatMessage(
 export interface GithubSubscriptionsDeps {
   db: Db;
   turns: Turns;
+  /** The wake path that each message of GitHub events takes (#1044). */
+  wakes: Pick<Wakes, "wakeIn" | "sequence">;
   log: Logger;
   /** The app's bot login, or undefined with no GitHub App. */
   botLogin: () => string | undefined;
@@ -722,6 +725,9 @@ export class GithubSubscriptions {
           this.again = false;
           await this.endExpired();
           while (await this.match()) {}
+          // The events get their seqs of the event log first, so that each
+          // message names them (#1044).
+          await this.deps.wakes.sequence();
           await this.deliverDue();
         } while (this.again);
       } finally {
@@ -1040,14 +1046,26 @@ export class GithubSubscriptions {
   }
 
   /**
-   * Sends the waiting events of one subscriber as one message, if the
-   * thread is idle or the batch is `overdue`, and the thread is under the
-   * hourly limit. The events are marked sent in the transaction that
-   * inserts the message.
+   * Sends the waiting events of one subscriber as one message, in the
+   * transaction that marks them sent. The message joins a queued wake turn
+   * of the subscriber in the thread (#1044), so that a burst from GitHub
+   * and the other sources gives one turn. With no such turn, it is a new
+   * turn only if the thread is idle or the batch is `overdue`, and the
+   * thread got less than `MAX_MESSAGES_PER_HOUR` turns with GitHub events
+   * in the last hour. A join makes no turn, so the hourly cap does not
+   * stop it. An archived or deleted thread gets nothing.
    */
   private async deliver(threadId: string, overdue: boolean): Promise<void> {
     const now = this.deps.now();
-    const send = async (tx: Db, turnId: string) => {
+    const outcome = await this.deps.db.transaction(async (tx) => {
+      // The row lock of `wakeIn`. An archive takes FOR UPDATE, so it either
+      // sees this turn, or this sees the archive.
+      const thread = await one(
+        tx,
+        "SELECT archived_at, deleted_at FROM threads WHERE id = $1 FOR NO KEY UPDATE",
+        [threadId],
+      );
+      if (!thread || thread.archived_at || thread.deleted_at) return undefined;
       // Events of a subscriber who left are never sent.
       await tx.query(
         `DELETE FROM github_deliveries d USING github_subscriptions s
@@ -1056,17 +1074,13 @@ export class GithubSubscriptions {
                            WHERE m.thread_id = d.thread_id AND m.user_id = s.subscriber_user_id)`,
         [threadId],
       );
-      const sent = await one<{ n: string | number }>(
-        tx,
-        `SELECT count(DISTINCT turn_id) AS n FROM github_deliveries
-         WHERE thread_id = $1 AND turn_id IS NOT NULL AND delivered_at > $2`,
-        [threadId, new Date(now.getTime() - RATE_WINDOW_MS)],
-      );
-      if (Number(sent?.n) >= MAX_MESSAGES_PER_HOUR) return undefined;
       const rows = await tx.query(
-        `SELECT d.subscription_id, s.subscriber_user_id, e.* FROM github_deliveries d
+        `SELECT d.subscription_id, s.subscriber_user_id, e.*, he.seq AS hd_seq
+         FROM github_deliveries d
          JOIN github_subscriptions s ON s.id = d.subscription_id
          JOIN github_events e ON e.seq = d.event_seq
+         JOIN threads t ON t.id = d.thread_id
+         LEFT JOIN hd_events he ON he.key = 'github:' || e.seq || ':' || t.project_id
          WHERE d.thread_id = $1 AND d.turn_id IS NULL
          ORDER BY d.event_seq`,
         [threadId],
@@ -1090,27 +1104,65 @@ export class GithubSubscriptions {
           random: this.deps.random,
         },
       );
+      const seqs = mine
+        .map((row) => row.hd_seq)
+        .filter((seq) => seq !== null && seq !== undefined)
+        .map(Number);
+      const result = await this.deps.wakes.wakeIn(
+        tx,
+        threadId,
+        [
+          {
+            text,
+            // A message of GitHub events has hop count 0 (#371).
+            hop: 0,
+            ...(seqs.length === mine.length
+              ? { seq: Math.min(...seqs), events: mine.length }
+              : {}),
+          },
+        ],
+        { kind: "github" },
+        {
+          senderUserId: sender,
+          mayCreate: async () => {
+            if (!overdue) {
+              const busy = await tx.query(
+                "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
+                [threadId],
+              );
+              if (busy.length > 0) return false;
+            }
+            const sent = await one<{ n: string | number }>(
+              tx,
+              `SELECT count(DISTINCT turn_id) AS n FROM github_deliveries
+               WHERE thread_id = $1 AND turn_id IS NOT NULL AND delivered_at > $2`,
+              [threadId, new Date(now.getTime() - RATE_WINDOW_MS)],
+            );
+            return Number(sent?.n) < MAX_MESSAGES_PER_HOUR;
+          },
+        },
+      );
+      if (!("turnId" in result)) return undefined;
       await tx.query(
         `UPDATE github_deliveries SET turn_id = $2, delivered_at = $3
          WHERE thread_id = $1 AND turn_id IS NULL
            AND event_seq IN (SELECT jsonb_array_elements_text($4::text::jsonb)::bigint)`,
         [
           threadId,
-          turnId,
+          result.turnId,
           now,
           JSON.stringify(mine.map((row) => Number(row.seq))),
         ],
       );
-      return {
-        senderUserId: sender,
-        text,
-        model: await defaultModel(tx, sender),
-        effort: await defaultEffort(tx, sender),
-      };
-    };
-    await this.deps.turns.sendFromGithub(threadId, send, {
-      whenBusy: overdue,
+      return result;
     });
+    if (outcome) {
+      await this.deps.turns.wakeQueued(
+        threadId,
+        outcome.turnId,
+        outcome.created,
+      );
+    }
   }
 
   /**

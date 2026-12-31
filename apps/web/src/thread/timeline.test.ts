@@ -60,7 +60,7 @@ describe("old events", () => {
   // field names of the new types (`output` in place of `content`, and the
   // usage as `TranscriptUsage`).
   const usage = { input: 4, output: 124, cacheRead: 18039, cacheWrite: 18208 };
-  const before = [
+  const before: ReturnType<typeof view> = [
     {
       status: "completed",
       usage,

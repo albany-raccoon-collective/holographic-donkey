@@ -595,7 +595,7 @@ export class GithubPoller implements GithubEventSource {
     const events = pending.flatMap((item): GithubEvent[] => {
       const name = item.environment?.name;
       if (!name) return [];
-      const prNumbers = (run.pull_requests ?? []).map((pr) => pr.number);
+      const prNumbers = runPrNumbers(poll.watched.repo, run);
       return [
         {
           key: `waiting:${run.id}:${run.run_attempt ?? 1}:${item.environment?.id ?? name}`,
@@ -1437,8 +1437,40 @@ function commentEvent(
   };
 }
 
+/**
+ * The branch of a merge-queue run: `gh-readonly-queue/<base>/pr-<n>-<sha>`
+ * (#1046). The base can hold slashes, so the PR part is read from the end.
+ */
+const MERGE_QUEUE_BRANCH =
+  /^gh-readonly-queue\/.+\/pr-([1-9][0-9]{0,9})-[0-9a-f]{40,64}$/;
+
+/**
+ * The pull request of a merge-queue branch, or null for another branch.
+ * GitHub gives a merge-queue run no `pull_requests`, so its branch is the
+ * only link to its PR (#1046).
+ */
+export function mergeQueuePr(branch: string | null): number | null {
+  const match = branch?.match(MERGE_QUEUE_BRANCH);
+  const number = match ? Number(match[1]) : Number.NaN;
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+/**
+ * The pull requests of a run. A merge-queue run has none from GitHub, so
+ * its branch gives its PR (#1046), but only when the branch is in the repo
+ * itself: a fork can name its own branch like a merge-queue branch.
+ */
+function runPrNumbers(repo: string, run: RunItem): number[] {
+  const numbers = (run.pull_requests ?? []).map((pr) => pr.number);
+  if (numbers.length > 0) return numbers;
+  const head = run.head_repository?.full_name;
+  if (!head || head.toLowerCase() !== repo.toLowerCase()) return [];
+  const queued = mergeQueuePr(run.head_branch);
+  return queued === null ? [] : [queued];
+}
+
 function runEvent(repo: string, run: RunItem): GithubEvent {
-  const prNumbers = (run.pull_requests ?? []).map((pr) => pr.number);
+  const prNumbers = runPrNumbers(repo, run);
   return {
     key: `run:${run.id}:${run.run_attempt ?? 1}`,
     kind: "ci.completed",

@@ -13,6 +13,7 @@ import {
   EXCERPT_MAX,
   GithubEventStore,
   GithubPoller,
+  mergeQueuePr,
   type WatchedRepo,
 } from "./github-events.ts";
 import { createLogger } from "./log.ts";
@@ -1460,6 +1461,71 @@ describe("GithubPoller limits and skips", () => {
     for (let n = 1; n <= 5; n++) {
       expect(tracked).not.toContain(n);
       expect(reviews.has(n)).toBe(false);
+    }
+  });
+});
+
+describe("GithubPoller merge-queue runs (#1046)", () => {
+  const base = "a".repeat(40);
+  const queueRun = (branch: string, headRepo = "o/r") =>
+    Object.assign(addRun("completed"), {
+      head_branch: branch,
+      head_repository: { full_name: headRepo },
+      head_sha: "e".repeat(40),
+      conclusion: "failure",
+      pull_requests: [],
+    });
+
+  test("a merge-queue run in the repo maps to its PR, and a fork run or another branch does not", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    const queued = queueRun(`gh-readonly-queue/main/pr-42-${base}`);
+    const nested = queueRun(`gh-readonly-queue/release/v2/pr-43-${base}`);
+    const fork = queueRun(`gh-readonly-queue/main/pr-44-${base}`, "f/r");
+    const plain = queueRun("feature");
+    // GitHub's own PR list wins over the branch.
+    const listed = Object.assign(
+      queueRun(`gh-readonly-queue/main/pr-45-${base}`),
+      { pull_requests: [{ number: 46 }] },
+    );
+    await p.poll();
+    const runs = new Map(
+      (await store.since()).map((event) => [event.key, event]),
+    );
+    const of = (run: Obj) => runs.get(`run:${run.id}:1`);
+    expect(of(queued)).toMatchObject({
+      kind: "ci.completed",
+      number: 42,
+      prNumbers: [42],
+      branch: `gh-readonly-queue/main/pr-42-${base}`,
+      headRepo: "o/r",
+    });
+    expect(of(nested)).toMatchObject({ number: 43, prNumbers: [43] });
+    expect(of(fork)).toMatchObject({ number: null, prNumbers: [] });
+    expect(of(plain)).toMatchObject({ number: null, prNumbers: [] });
+    expect(of(listed)).toMatchObject({ number: 46, prNumbers: [46] });
+  });
+
+  test("mergeQueuePr reads only the merge-queue branch form", () => {
+    const sha = "0123456789abcdef".repeat(4);
+    expect(
+      mergeQueuePr(`gh-readonly-queue/main/pr-1033-${sha.slice(0, 40)}`),
+    ).toBe(1033);
+    expect(mergeQueuePr(`gh-readonly-queue/a/b/c/pr-7-${sha}`)).toBe(7);
+    for (const branch of [
+      null,
+      "main",
+      `gh-readonly-queue/pr-7-${sha.slice(0, 40)}`,
+      `gh-readonly-queue/main/pr-0-${sha.slice(0, 40)}`,
+      `gh-readonly-queue/main/pr-07-${sha.slice(0, 40)}`,
+      `gh-readonly-queue/main/pr-7-${sha.slice(0, 39)}`,
+      `gh-readonly-queue/main/pr-7-${sha.slice(0, 40).toUpperCase()}`,
+      `gh-readonly-queue/main/pr-7-${sha.slice(0, 40)}-x`,
+      `x/gh-readonly-queue/main/pr-7-${sha.slice(0, 40)}`,
+      `gh-readonly-queue/main/pr-12345678901-${sha.slice(0, 40)}`,
+    ]) {
+      expect(mergeQueuePr(branch)).toBeNull();
     }
   });
 });

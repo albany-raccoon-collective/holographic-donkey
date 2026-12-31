@@ -508,6 +508,7 @@ With no subscription, it sends no request.
   For each new close, it reads `GET /issues/{n}` for the person who closed it.
   An item in the overlap that the poller handled before gets no more reads.
 - Event kinds: `issue.opened`, `issue.closed`, `issue.comment`, `pr.opened`, `pr.closed`, `pr.merged`, `pr.review`, `pr.review_comment`, `ci.completed` (a completed Actions run), `pr.pushed`, `deploy.waiting`, `deploy.completed`, and `status.changed` (a commit status of `success`, `failure`, or `error`, #925).
+- GitHub gives a merge-queue run no `pull_requests`. When a run's head is in the repo itself and its branch is `gh-readonly-queue/<base>/pr-<n>-<sha>`, the poller gives the run PR `n` as its number and pull request (#1046), so a subscription on that PR sees a merge-queue CI failure.
 - For the `ci.completed` of a run, the store also keeps `pending_runs`: the other runs of the same head in `github_poll_runs` when the poller stored the event (#925). The `settled` ci mode of a subscription uses it.
 - Each event has a unique key, the kind, the repo, the number, the SHA and branch if it has them, the pull request numbers of a CI result, the actor, `author_association`, the link, the time, and an excerpt of at most 500 characters.
 - The store removes NUL characters from the text, because Postgres text cannot hold them.

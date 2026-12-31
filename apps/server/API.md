@@ -931,6 +931,8 @@ type GithubSubscription = {
 **Match.** An event matches a subscription if the event is of the project's repo, its kind is in `kinds`, and it passes the filter.
 A `number` filter matches the issue or PR of that number, and a CI result of that PR.
 A `branch` filter matches events with that branch, and comments and reviews on a tracked PR with that head branch.
+A merge-queue run (branch `gh-readonly-queue/<base>/pr-<n>-<sha>` in the repo itself) is a CI result of PR `n` (#1046): a `number` filter on `n` matches it, and a `branch` filter matches it when PR `n` is tracked with that head branch.
+A run on a fork with such a branch name is not a CI result of PR `n`.
 Only events that the server records after the subscription starts match.
 A subscription whose `kinds` has `ci.completed` and not `status.changed` gets no commit status, such as `review/agent`. The #925 alias, where `ci.completed` also got `status.changed`, ended with `PROTOCOL_VERSION` 21 of `packages/protocol` (#993).
 To get commit statuses, add `status.changed` to `kinds`.
@@ -950,8 +952,9 @@ If the older subscription ends before the event is sent, the event is dropped, a
 - Known limit: a run that the poller has not seen yet does not count. For example, a workflow that starts only after another workflow ends, or a re-run that the poller reads after the end of the other run. Its end then wakes the thread again only if it did not pass.
 - A run event from before #925 has no count, and goes as in `each-run`.
 
-**Delivery.** A matched event waits 30 seconds after the first waiting event of the thread was recorded, so that more events can join.
-The server sends the waiting events as one message when 30 seconds have passed and the thread has no queued or running turn.
+**Delivery.** A matched event waits after the first waiting event of the thread was recorded, so that more events can join.
+The wait is 10 seconds when the thread has no queued or running turn, and else 30 seconds (#1046).
+The server sends the waiting events as one message when the wait has passed and the thread has no queued or running turn.
 Events during a turn wait, and go as one message after the turn ends.
 A batch waits at most 5 minutes after its first waiting event was recorded (#941).
 Then the server sends it as its own queued turn, also while a turn of the thread is queued or running, and that turn starts after them.

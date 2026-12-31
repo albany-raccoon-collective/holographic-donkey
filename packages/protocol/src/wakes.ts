@@ -115,8 +115,11 @@ export function wakeOverflowLine(count: number, afterSeq: number): string {
 }
 
 /**
- * The events that a thread subscription or `notify` can ask for (#1036).
- * Part 2 of #1036 puts them in `NotifySchema` and `subscribe_threads`.
+ * The events that a thread subscription or `notify` can ask for (#1036):
+ * `NotifySchema.on`, `SubscribeThreadsToolInputSchema.on`, and
+ * `ThreadSubscriptionSchema.on` (#1095). `subscription.ended` is not one of
+ * them: it needs no opt-in, because the server always wakes the thread that
+ * owns the subscription (`subscriptionEndedWakeHeader()`).
  * - `started`: a turn started (`turnStartedWakeHeader()`).
  * - `ended`: a turn ended (`turnEndedWakeHeader()`).
  * - `waiting`: a queued turn started to wait (`turnWaitingWakeHeader()`).
@@ -250,9 +253,21 @@ export const WakeTurnSourceSchema = z.discriminatedUnion("wake", [
 ]);
 export type WakeTurnSource = z.infer<typeof WakeTurnSourceSchema>;
 
-/** The events that `notify` asks for. Only `ended`: the turn completed, failed, or was cancelled. */
-export const NotifyEventSchema = z.enum(["ended"]);
-export type NotifyEvent = z.infer<typeof NotifyEventSchema>;
+/**
+ * The events that `notify` asks for: an alias of `ThreadWakeEventSchema`
+ * (#1095). Before #1095, it was only `ended`.
+ */
+export const NotifyEventSchema = ThreadWakeEventSchema;
+export type NotifyEvent = ThreadWakeEvent;
+
+/** A list of wake events: at least 1, and each event at most once. */
+const WakeEventListSchema = z
+  .array(ThreadWakeEventSchema)
+  .min(1)
+  // The enum and this rule limit the length.
+  .refine((events) => new Set(events).size === events.length, {
+    message: "Each event can be in on only once.",
+  });
 
 /**
  * The `notify` input of `start_thread`, `start_subthread`, and `send_message`
@@ -261,16 +276,15 @@ export type NotifyEvent = z.infer<typeof NotifyEventSchema>;
  * `threadId` defaults to the calling thread. From an MCP token, `threadId`
  * is required, and the token's user must be a member of that thread and
  * able to write it.
+ *
+ * `on` names the events of the called thread that wake thread `threadId`
+ * (#1095): each `ThreadWakeEvent`, at least 1, each at most once. A server
+ * without #1044 wakes only for `ended`. `subscription.ended` needs no
+ * opt-in: the server always wakes the thread that owns the subscription.
  */
 export const NotifySchema = z.object({
   threadId: IdSchema.optional(),
-  on: z
-    .array(NotifyEventSchema)
-    .min(1)
-    // The enum and this rule limit the length, also when the enum gets more events.
-    .refine((events) => new Set(events).size === events.length, {
-      message: "Each event can be in on only once.",
-    }),
+  on: WakeEventListSchema,
 });
 export type Notify = z.input<typeof NotifySchema>;
 
@@ -286,10 +300,10 @@ const WatchThreadIdsSchema = z
   });
 
 /**
- * `subscribe_threads` (W1): wake thread `threadId` at each turn end of each
- * thread in `watchThreadIds`. The caller must be able to read each watched
+ * `subscribe_threads` (W1): wake thread `threadId` for each event in `on`
+ * (by default, each turn end) of each thread in `watchThreadIds`. The caller must be able to read each watched
  * thread, and to write `threadId`. A thread that `threadId` already watches
- * gets the new expiry and the new `includeSubthreads`.
+ * gets the new expiry, the new `includeSubthreads`, and the new `on`.
  *
  * With `includeSubthreads: true` (#924), the subscription also covers each
  * subthread of a watched thread, at each depth, also a subthread that starts
@@ -297,11 +311,20 @@ const WatchThreadIdsSchema = z
  * the subscriber must be able to read the subthread when its turn ends, else
  * no wake comes. The wake names the subthread in its source and header. The
  * default (`false`) covers only the watched threads, as before #924.
+ *
+ * `on` (#1095) names the events of each watched thread that wake thread
+ * `threadId`: each `ThreadWakeEvent`, at least 1, each at most once. The
+ * default is `["ended"]`, so a call without `on` is as before #1095. A second
+ * call for a thread that `threadId` already watches replaces the `on` of the
+ * subscription; it does not add to it. A server without #1044 wakes only for
+ * `ended`. `subscription.ended` needs no opt-in: the server always wakes the
+ * thread that owns the subscription.
  */
 export const SubscribeThreadsToolInputSchema = z.object({
   threadId: IdSchema,
   watchThreadIds: WatchThreadIdsSchema,
   includeSubthreads: z.boolean().default(false),
+  on: WakeEventListSchema.default(["ended"]),
   expiresInDays: z
     .int()
     .min(1)
@@ -322,8 +345,9 @@ export type UnsubscribeThreadsToolInput = z.input<
 >;
 
 /**
- * One active thread subscription (W1): thread `threadId` wakes at each turn
- * end in thread `watchThreadId`. Each pair of threads has at most one.
+ * One active thread subscription (W1): thread `threadId` wakes for each
+ * event in `on` in thread `watchThreadId`, by default at each turn end. Each
+ * pair of threads has at most one.
  */
 export const ThreadSubscriptionSchema = z.strictObject({
   id: IdSchema,
@@ -335,6 +359,11 @@ export const ThreadSubscriptionSchema = z.strictObject({
    * (#924). A server without #924 does not send it: absent is false.
    */
   includeSubthreads: z.boolean().optional(),
+  /**
+   * The events of `watchThreadId` that wake `threadId` (#1095). A server
+   * without #1095 does not send it: absent is `["ended"]`.
+   */
+  on: WakeEventListSchema.optional(),
   /** The sender of each wake turn: the notify thread's creator, as `Turn.senderUserId` shows. */
   subscriberUserId: IdSchema,
   createdAt: TimestampSchema,

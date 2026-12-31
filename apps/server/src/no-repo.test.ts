@@ -446,9 +446,10 @@ describe("husks of a project with no repo", () => {
     expect(githubTokens()).toEqual([]);
     expect(await h.db.query("SELECT * FROM husk_git_tokens")).toEqual([]);
     expect(await h.db.query("SELECT * FROM git_write_grants")).toEqual([]);
-    expect(
-      await host.agent.requestToken(huskId, { kind: "turn", turnId }),
-    ).toMatchObject({ ok: true, kind: "turn" });
+    expect(await host.agent.requestTurnToken(huskId, turnId)).toMatchObject({
+      ok: true,
+      kind: "turn",
+    });
   });
 });
 

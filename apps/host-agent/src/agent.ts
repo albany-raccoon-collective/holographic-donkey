@@ -171,8 +171,18 @@ export const MCP_TIMEOUT_MS = 60_000;
  * plane after a later reconnect.
  */
 export const WAKE_TIMEOUT_MS = 60_000;
-/** How often a registered host agent reads its capacity (#593). */
+/**
+ * How often a registered host agent reads its capacity (#593) and the
+ * Incus states of its husks (#1038).
+ */
 const CAPACITY_INTERVAL_MS = 60_000;
+
+/** The states that a drift read changes, from and to (#1038). */
+const DRIFT_STATES: ReadonlySet<HuskState> = new Set<HuskState>([
+  "running",
+  "paused",
+  "stopped",
+]);
 
 /** A WebSocket close reason holds at most 123 bytes, so every channel close reason must fit. */
 export const TERMINAL_STALLED_REASON =
@@ -396,6 +406,13 @@ export class HostAgent {
     }
   >();
   private readonly locks = new Map<string, Promise<unknown>>();
+  /**
+   * How many lifecycle jobs each husk took its lock for. A drift read
+   * changes no husk whose count changed while it read the Incus list.
+   */
+  private readonly lockCounts = new Map<string, number>();
+  /** True while a drift read runs, so two reads never overlap. */
+  private readingDrift = false;
   private heartbeat?: unknown;
   private capacityTimer?: ReturnType<typeof setInterval>;
   private lastFrameAt = 0;
@@ -533,7 +550,9 @@ export class HostAgent {
         this.accepted = true;
         this.startHeartbeat(message.heartbeatIntervalMs);
         this.startCapacityTimer();
-        void this.sendCapacity(true);
+        // Read the Incus states again after each reconnect, before the
+        // first capacity report (#1038).
+        void this.readDrift().then(() => this.sendCapacity(true));
         for (const [jobId, result] of this.store.unacked()) {
           this.sendResult(jobId, result);
         }
@@ -634,8 +653,63 @@ export class HostAgent {
     const transport = this.transport;
     this.capacityTimer = setInterval(() => {
       if (!transport || transport !== this.transport) return;
-      void this.sendCapacity();
+      void this.readDrift().then(() => this.sendCapacity());
     }, this.options.capacityIntervalMs ?? CAPACITY_INTERVAL_MS);
+  }
+
+  /**
+   * Reads the Incus states and, for each husk whose VM state differs from
+   * the host agent's state, sets the Incus state and sends `husk.state`
+   * (#1038). An `incusd` restart can start a frozen VM again, and the host
+   * agent sees no job for it.
+   *
+   * It changes only a husk that is `running`, `paused`, or `stopped` in both,
+   * that had no lifecycle job (no lock) when the read started, and that took
+   * no lock while the list was read. A VM that the host agent does not know, or that is gone,
+   * is not changed: the server reconcile handles it (#1029). If the list
+   * cannot be read, such as when Incus lost its connection, nothing changes.
+   */
+  private async readDrift(): Promise<void> {
+    if (this.readingDrift || this.stopped) return;
+    this.readingDrift = true;
+    try {
+      const before = new Map(this.lockCounts);
+      // A job that holds the lock now can end during the read, with no new
+      // lock, so the list can be older than its result.
+      const lockedBefore = new Set(this.locks.keys());
+      let listed: { huskId: string; state: HuskState }[];
+      try {
+        listed = await this.driver.list();
+      } catch (error) {
+        this.log(`cannot read the husk states: ${errorMessage(error)}`);
+        return;
+      }
+      let changed = false;
+      for (const { huskId, state } of listed) {
+        const old = this.husks.get(huskId);
+        if (old === undefined || old === state) continue;
+        if (!DRIFT_STATES.has(old) || !DRIFT_STATES.has(state)) continue;
+        if (lockedBefore.has(huskId) || this.locks.has(huskId)) continue;
+        if (this.lockCounts.get(huskId) !== before.get(huskId)) continue;
+        this.log(
+          `husk ${huskId} is ${state} in Incus but was ${old} in the host agent; it is ${state} now`,
+        );
+        if (state === "running") {
+          this.startRelay(huskId);
+          this.startWatcher(huskId);
+        } else if (state === "stopped") {
+          this.stopRelay(huskId);
+          this.stopWatcher(huskId);
+          // A stopped husk runs no services, so its old report is wrong.
+          this.forgetServices(huskId);
+        }
+        this.setState(huskId, state);
+        changed = true;
+      }
+      if (changed) this.roomChanged();
+    } finally {
+      this.readingDrift = false;
+    }
   }
 
   private async sendCapacity(force = false): Promise<void> {
@@ -1293,6 +1367,7 @@ export class HostAgent {
 
   /** Runs lifecycle jobs for one husk one after another. */
   private withLock<T>(huskId: string, fn: () => Promise<T>): Promise<T> {
+    this.lockCounts.set(huskId, (this.lockCounts.get(huskId) ?? 0) + 1);
     const previous = this.locks.get(huskId) ?? Promise.resolve();
     const next = previous.then(fn, fn);
     this.locks.set(huskId, next);

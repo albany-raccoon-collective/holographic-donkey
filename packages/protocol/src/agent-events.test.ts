@@ -2,19 +2,27 @@ import { expect, test } from "bun:test";
 import {
   AgentEventSchema,
   ClaudeCodeEventSchema,
+  ClaudeCodeTurnEventSchema,
   TurnEventSchema,
 } from "./agent-events.ts";
 import { recordedAgentEvents, streamJsonExamples } from "./fixtures.ts";
 
 for (const [name, example] of Object.entries(streamJsonExamples)) {
   test(`the #3 example ${name} parses and passes through unchanged`, () => {
-    const result = TurnEventSchema.safeParse({
+    const result = ClaudeCodeTurnEventSchema.safeParse({
       type: "turn.event",
       turnId: "turn-1",
       event: example,
     });
     expect(result.success).toBe(true);
     expect(result.data?.event as unknown).toEqual(example);
+    expect(
+      TurnEventSchema.safeParse({
+        type: "turn.event",
+        turnId: "turn-1",
+        event: example,
+      }).success,
+    ).toBe(true);
   });
 }
 
@@ -58,7 +66,7 @@ test("the recorded stream parses and covers several turns, a tool call, and a fa
   expect(started).toHaveLength(3);
 
   const blocks = recordedAgentEvents.flatMap((e) =>
-    e.type === "turn.event" && e.event.type === "assistant"
+    e.type === "turn.event" && "event" in e && e.event.type === "assistant"
       ? (e.event.message as { content: { type: string }[] }).content
       : [],
   );
@@ -72,17 +80,19 @@ test("the recorded stream parses and covers several turns, a tool call, and a fa
     (e) =>
       e.type === "turn.event" &&
       e.turnId === "turn-3" &&
+      "event" in e &&
       e.event.type === "result",
   );
   expect(
     failedResult?.type === "turn.event" &&
+      "event" in failedResult &&
       (failedResult.event as { is_error: boolean }).is_error,
   ).toBe(true);
 });
 
 test("the recorded stream's running cost never goes down", () => {
   const costs = recordedAgentEvents.flatMap((e) =>
-    e.type === "turn.event" && e.event.type === "result"
+    e.type === "turn.event" && "event" in e && e.event.type === "result"
       ? [e.event.total_cost_usd as number]
       : [],
   );

@@ -4,6 +4,7 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   AgentRunnerOutputLineSchema,
+  type ClaudeCodeTurnEvent,
   type Effort,
   encodeLine,
   FORGOT_HOST_MESSAGE,
@@ -4617,7 +4618,10 @@ export class Turns {
             event.seq - 1,
           );
         }
-        const raw = event.event as Record<string, unknown>;
+        const raw = (event as ClaudeCodeTurnEvent).event as Record<
+          string,
+          unknown
+        >;
         if (
           raw.type === "system" &&
           raw.subtype === "init" &&
@@ -4985,7 +4989,9 @@ export class Turns {
   ): Promise<AgentEvent> {
     return {
       ...event,
-      event: (await this.secretMask(threadId)).json(event.event),
+      event: (await this.secretMask(threadId)).json(
+        (event as ClaudeCodeTurnEvent).event,
+      ),
     };
   }
 

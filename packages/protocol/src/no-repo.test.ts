@@ -43,8 +43,8 @@ const view: ProjectView = {
   template: null,
 };
 
-test("PROTOCOL_VERSION is 22, because the host job's project can have no repo", () => {
-  expect(PROTOCOL_VERSION).toBe(22);
+test("PROTOCOL_VERSION is 23: 22 made the host job's project able to have no repo", () => {
+  expect(PROTOCOL_VERSION).toBe(23);
 });
 
 describe("the host job's project", () => {

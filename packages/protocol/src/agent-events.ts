@@ -2,6 +2,7 @@ import { z } from "zod";
 import { DEFAULT_HARNESS, type Harness, HarnessSchema } from "./harness.ts";
 import { IntegrationNameSchema } from "./host-protocol.ts";
 import { IdSchema } from "./projects.ts";
+import { TRANSCRIPT_EVENTS_MAX, TranscriptEventSchema } from "./transcript.ts";
 
 // Claude Code stream-json events, as Claude Code 2.1.337 prints them with
 // `--output-format stream-json --verbose`. Only the fields the web UI needs are
@@ -528,20 +529,52 @@ export const TurnStartedSchema = z.strictObject({
 });
 export type TurnStarted = z.infer<typeof TurnStartedSchema>;
 
-/** One Claude Code event, unchanged. `seq` counts events of one turn from 1. */
-export const TurnEventSchema = z.strictObject({
+/**
+ * One harness line of a turn. `seq` counts the lines of one turn from 1.
+ * It has one of two shapes (#1060, #1082):
+ *
+ * - `event`: one Claude Code event, unchanged (`ClaudeCodeTurnEventSchema`).
+ *   A runner before `PROTOCOL_VERSION` 23 sends only this shape, and a husk
+ *   keeps the runner it was made with. Read it through `fromClaudeCode()`.
+ * - `events`: the `TranscriptEvent` list of one harness line, 1 to
+ *   `TRANSCRIPT_EVENTS_MAX` (`TranscriptTurnEventSchema`). One line can give
+ *   more than one event, such as a Claude Code `user` line with 2
+ *   `tool_result` blocks. One `seq` stays one harness line, so the replay,
+ *   `turn.dropped`, and `afterSeq` rules do not change.
+ *
+ * Use `turnTranscript()` (in `transcript-claude-code.ts`) to read both shapes as `TranscriptEvent`.
+ */
+export const ClaudeCodeTurnEventSchema = z.strictObject({
   type: z.literal("turn.event"),
   turnId: IdSchema,
   /** Per-turn sequence number, from 1. Optional only for events stored before protocol v11. */
   seq: z.int().min(1).optional(),
   event: ClaudeCodeEventSchema,
 });
+export type ClaudeCodeTurnEvent = z.infer<typeof ClaudeCodeTurnEventSchema>;
+
+/** A `turn.event` with the neutral transcript events of one harness line. */
+export const TranscriptTurnEventSchema = z.strictObject({
+  type: z.literal("turn.event"),
+  turnId: IdSchema,
+  /** Per-turn sequence number, from 1. */
+  seq: z.int().min(1).optional(),
+  events: z.array(TranscriptEventSchema).min(1).max(TRANSCRIPT_EVENTS_MAX),
+});
+export type TranscriptTurnEvent = z.infer<typeof TranscriptTurnEventSchema>;
+
+/** One `turn.event` of either shape. */
+export const TurnEventSchema = z.union([
+  ClaudeCodeTurnEventSchema,
+  TranscriptTurnEventSchema,
+]);
 export type TurnEvent = z.infer<typeof TurnEventSchema>;
 
 /** A `turn.event` as the runner sends it on `agent-events`: `seq` is required. */
-export const RunnerTurnEventSchema = TurnEventSchema.extend({
-  seq: z.int().min(1),
-});
+export const RunnerTurnEventSchema = z.union([
+  ClaudeCodeTurnEventSchema.extend({ seq: z.int().min(1) }),
+  TranscriptTurnEventSchema.extend({ seq: z.int().min(1) }),
+]);
 export type RunnerTurnEvent = z.infer<typeof RunnerTurnEventSchema>;
 
 /**
@@ -578,7 +611,7 @@ export const AgentRunnerInputSchema = z.discriminatedUnion("type", [
 export type AgentRunnerInput = z.infer<typeof AgentRunnerInputSchema>;
 
 /** The turn messages the agent runner sends to the control plane on `agent-events`. */
-export const AgentRunnerOutputSchema = z.discriminatedUnion("type", [
+export const AgentRunnerOutputSchema = z.union([
   TurnStartedSchema,
   RunnerTurnEventSchema,
   TurnDroppedSchema,
@@ -590,14 +623,14 @@ export type AgentRunnerOutput = z.infer<typeof AgentRunnerOutputSchema>;
  * Every line the agent runner sends on `agent-events`: a turn message, or
  * `runner.accepts` in answer to `runner.hello`.
  */
-export const AgentRunnerOutputLineSchema = z.discriminatedUnion("type", [
+export const AgentRunnerOutputLineSchema = z.union([
   ...AgentRunnerOutputSchema.options,
   RunnerAcceptsSchema,
 ]);
 export type AgentRunnerOutputLine = z.infer<typeof AgentRunnerOutputLineSchema>;
 
 /** What the control plane stores and forwards to browsers. */
-export const AgentEventSchema = z.discriminatedUnion("type", [
+export const AgentEventSchema = z.union([
   TurnStartedSchema,
   TurnEventSchema,
   TurnEndedSchema,

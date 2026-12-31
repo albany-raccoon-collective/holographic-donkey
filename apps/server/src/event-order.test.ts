@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   type AgentEvent,
+  type ClaudeCodeTurnEvent,
   encodeLine,
   type StreamChannel,
 } from "@holographic-donkey/protocol";
@@ -170,7 +171,8 @@ function holdTurnEventInsert(match: (event: AgentEvent) => boolean) {
 
 const isLate = (event: AgentEvent) =>
   event.type === "turn.event" &&
-  (event.event as { status?: string }).status === "late";
+  ((event as ClaudeCodeTurnEvent).event as { status?: string }).status ===
+    "late";
 
 /** The event lock map of the thread's writers, if the server has one. */
 const eventLocks = () =>
@@ -354,7 +356,7 @@ test("a failed event transaction releases the thread's lock, and the next event 
   expect(
     all.map((e) =>
       e.event.type === "turn.event"
-        ? (e.event.event as { status?: string }).status
+        ? ((e.event as ClaudeCodeTurnEvent).event as { status?: string }).status
         : e.event.type,
     ),
   ).toEqual(["turn.started", "late", "next"]);
@@ -437,7 +439,7 @@ test("after a refused line, the lines already queued on its channel are not stor
   expect(
     all.map((e) =>
       e.event.type === "turn.event"
-        ? (e.event.event as { status?: string }).status
+        ? ((e.event as ClaudeCodeTurnEvent).event as { status?: string }).status
         : e.event.type,
     ),
   ).toEqual(["turn.started", "late", "next"]);
@@ -469,7 +471,9 @@ function failInserts(fail: (status: string) => boolean) {
           if (text.startsWith("INSERT INTO turn_events")) {
             const event = JSON.parse(String(params?.[2])) as AgentEvent;
             if (event.type === "turn.event") {
-              const value = (event.event as { status?: unknown }).status;
+              const value = (
+                (event as ClaudeCodeTurnEvent).event as { status?: unknown }
+              ).status;
               if (typeof value === "string") status = value;
             }
           }
@@ -500,7 +504,7 @@ function failLateInserts(fail: () => boolean) {
 const statuses = (events: Stored[]) =>
   events.map((e) =>
     e.event.type === "turn.event"
-      ? (e.event.event as { status?: string }).status
+      ? ((e.event as ClaudeCodeTurnEvent).event as { status?: string }).status
       : e.event.type,
   );
 

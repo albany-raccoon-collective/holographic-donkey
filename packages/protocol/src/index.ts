@@ -18,6 +18,8 @@ export * from "./json-rpc.ts";
 export * from "./projects.ts";
 export * from "./secret-mask.ts";
 export * from "./store.ts";
+export * from "./transcript.ts";
+export * from "./transcript-claude-code.ts";
 export * from "./versioning.ts";
 export * from "./wakes.ts";
 export * from "./wire.ts";

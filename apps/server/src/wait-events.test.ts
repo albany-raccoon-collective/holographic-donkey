@@ -147,7 +147,8 @@ test("an event after the cursor comes at once; with none, the call waits and ret
   await sequence();
   const start = Date.now();
   const first = await call({ after: 0 });
-  expect(Date.now() - start).toBeLessThan(2000);
+  // Far below the default wait of 25 s, also on a busy machine.
+  expect(Date.now() - start).toBeLessThan(10_000);
   expect(first.value.events).toEqual([
     expect.objectContaining({
       kind: "thread.notice",
@@ -286,6 +287,102 @@ test("a user gets no event of a thread or a project that the user cannot read", 
     (await asAlice({ after: 0, timeoutSeconds: 0, threadIds: [w] })).value
       .events,
   ).toHaveLength(2);
+});
+
+test("a subthread has the visibility of the thread that owns its husk, as with read_events", async () => {
+  const { alice, bob, projectId, w } = await fixture();
+  const asBob = await mcp(bob);
+  // Only the visibility of the owner thread counts, as in `usableThread`.
+  const sub = crypto.randomUUID();
+  await h.db.query(
+    `INSERT INTO threads (id, project_id, creator_user_id, title, husk_thread_id, parent_thread_id, created_at, updated_at)
+     VALUES ($1, $2, $3, 'Sub', $4, $4, $5, $5)`,
+    [sub, projectId, alice.id, w, new Date(h.clock.t)],
+  );
+  await h.db.query(
+    "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
+    [sub, alice.id],
+  );
+  await notice(sub, "Subthread notice.");
+  await sequence();
+  const messages = async (args: Record<string, unknown>) =>
+    (
+      await asBob({
+        after: 0,
+        timeoutSeconds: 0,
+        kinds: ["thread.notice"],
+        ...args,
+      })
+    ).value.events?.map((e: { message: string }) => e.message);
+  expect(await messages({})).toEqual([]);
+  await reauth(h, alice);
+  const visibility = async (value: string) =>
+    expect(
+      (
+        await alice.client.req("PATCH", `/api/threads/${w}/visibility`, {
+          visibility: value,
+        })
+      ).status,
+    ).toBe(200);
+  // A visibility change also writes the subthread rows. So that the test
+  // shows which row counts, the subthread row gets the other value.
+  const ownRow = (value: string) =>
+    h.db.query("UPDATE threads SET visibility = $2 WHERE id = $1", [
+      sub,
+      value,
+    ]);
+  await visibility("public-read");
+  await ownRow("private");
+  expect(await messages({})).toEqual(["Subthread notice."]);
+  expect(await messages({ threadIds: [sub] })).toEqual(["Subthread notice."]);
+  await visibility("private");
+  await ownRow("public-read");
+  expect(await messages({})).toEqual([]);
+  expect(
+    (await asBob({ after: 0, timeoutSeconds: 0, threadIds: [sub] })).value.error
+      .code,
+  ).toBe("not-found");
+});
+
+test("kinds and projectId keep only their events", async () => {
+  const { alice, projectId, w } = await fixture();
+  const call = await mcp(alice);
+  const other = await alice.client.req("POST", "/api/projects", {
+    name: "Notes",
+  });
+  expect(other.status).toBe(201);
+  const otherId = other.body.project.id as string;
+  const x = await newThread(alice, otherId, "Other");
+  await notice(w, "In A.");
+  await notice(x, "In B.");
+  await h.app.services.githubEvents.record([
+    {
+      kind: "issue.comment",
+      repo: REPO,
+      number: 7,
+      sha: null,
+      branch: null,
+      prNumbers: [],
+      url: `https://github.com/${REPO}/issues/7#issuecomment-1`,
+      at: new Date(h.clock.t),
+      key: "comment:1",
+      actor: "dana",
+      authorAssociation: "COLLABORATOR",
+      excerpt: "A project event.",
+    },
+  ]);
+  await sequence();
+  const read = async (args: Record<string, unknown>) =>
+    (await call({ after: 0, timeoutSeconds: 0, ...args })).value.events.map(
+      (e: { kind: string; message?: string }) => e.message ?? e.kind,
+    );
+  expect(await read({})).toEqual(["In A.", "In B.", "issue.comment"]);
+  expect(await read({ kinds: ["issue.comment"] })).toEqual(["issue.comment"]);
+  expect(await read({ kinds: ["thread.notice"] })).toEqual(["In A.", "In B."]);
+  expect(await read({ kinds: ["turn.ended"] })).toEqual([]);
+  expect(await read({ projectId })).toEqual(["In A.", "issue.comment"]);
+  expect(await read({ projectId: otherId })).toEqual(["In B."]);
+  expect(await read({ threadIds: [x] })).toEqual(["In B."]);
 });
 
 test("GitHub text is only between boundary lines; an outside author gives only the kind, the link, and the mark", async () => {

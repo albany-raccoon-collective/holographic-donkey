@@ -474,7 +474,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "wait_events",
-      description: `Wait for events in the HD event log (#1036): turn starts, turn ends, waiting turns, new subthreads, husk states, notices, ended subscriptions, and the GitHub and Discord events of your projects. Give after: the cursor of your last answer, 0 for the oldest event in the log, or "now" for only new events. The answer has the events after it, oldest first, at most limit; if none is there yet, the call waits up to timeoutSeconds (at most ${WAIT_EVENTS_MAX_SECONDS}) for one. Give the answer's cursor as after in the next call; call again at once while more is true. Delivery is at least once: drop an event whose seq you already have. expired true means that the log (${EVENT_KEEP_DAYS} days) no longer has some events after your cursor: read the state again, as with get_thread. You get only the events of threads that you can read (as read_events) and the project events, such as GitHub events, of projects that you own. threadIds, projectId, and kinds limit the events more. The text block quotes GitHub and Discord text only between boundary lines; outside authors give only the kind, the link, and a mark. ${UNTRUSTED}`,
+      description: `Wait for events in the HD event log (#1036): turn starts, turn ends, waiting turns, new subthreads, husk states, notices, ended subscriptions, and the GitHub and Discord events of your projects. Give after: the cursor of your last answer, 0 for the start of the log, or "now" for only new events. The answer has the events after it, oldest first, at most limit; if none is there yet, the call waits up to timeoutSeconds (at most ${WAIT_EVENTS_MAX_SECONDS}) for one. Give the answer's cursor as after in the next call; call again at once while more is true. Delivery is at least once: drop an event whose seq you already have. expired true means that the log (${EVENT_KEEP_DAYS} days) no longer has some events after your cursor: read the state again, as with get_thread. You get only the events of threads that you can read (as read_events) and the project events, such as GitHub events, of projects that you own. threadIds, projectId, and kinds limit the events more. A cursor is for one set of filters: the cursor moves past the events that the filters remove, so keep the same filters between calls. The text block quotes GitHub and Discord text only between boundary lines; outside authors give only the kind, the link, and a mark. ${UNTRUSTED}`,
       input: WaitEventsToolInputSchema,
       scope: "read",
       handler: async (caller, args) =>
@@ -1317,9 +1317,16 @@ async function runTool<C>(
   }
   try {
     const value = capped(await tool.handler(caller, parsed.data));
-    // A cut value has no text form: its JSON is the text.
-    const text = tool.text && value.cut !== true ? tool.text(value) : undefined;
-    return result(value, undefined, text);
+    if (!tool.text) return result(value);
+    // A tool with its own text keeps the value under the cap. A cut value
+    // has no safe text form, so the call fails.
+    if (value.cut === true) {
+      throw new HttpError(
+        "result-too-large",
+        `The result is longer than ${MAX_RESULT_CHARS} characters.`,
+      );
+    }
+    return result(value, undefined, tool.text(value));
   } catch (error) {
     if (error instanceof HttpError) return toolError(error);
     onError(error);

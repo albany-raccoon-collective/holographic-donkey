@@ -841,6 +841,66 @@ test("a spawn asks for a read token for its project's repo before it returns, an
   });
 });
 
+test("a spawn of a project with no repo asks for no clone token, and runs (#1032)", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate" });
+  const asked: string[] = [];
+  const cp = new FakeControlPlane({
+    tokens: ({ huskId }) => {
+      asked.push(huskId);
+      return {
+        ok: false,
+        error: { code: "project-has-no-repo", message: "no repo" },
+      };
+    },
+  });
+  await connect(host, cp);
+  const noRepo = {
+    ...spawn,
+    project: { ...project, repo: null, baseBranch: null },
+  };
+  expect(await cp.sendJob("chocolate", noRepo, "job-1")).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
+  });
+  expect(asked).toEqual([]);
+  expect(host.husks.get("husk-1")).toBe("running");
+  // A project with a repo still asks, and the refusal fails its spawn.
+  const refused = await cp.sendJob(
+    "chocolate",
+    { ...spawn, huskId: "husk-2" },
+    "job-2",
+  );
+  expect(refused.ok).toBe(false);
+  expect(asked).toEqual(["husk-2"]);
+});
+
+test("a build of a project with no repo gets project-has-no-repo for each GitHub token (#1032)", async () => {
+  const host = new FakeHostAgent({ hostId: "chocolate", autoComplete: false });
+  const cp = new FakeControlPlane();
+  await connect(host, cp);
+  const build = cp.sendJob(
+    "chocolate",
+    {
+      kind: "build-template",
+      project: { ...project, repo: null, baseBranch: null },
+      baseCommit: "0123456789abcdef0123456789abcdef01234567",
+      secretsVersion: 0,
+    },
+    "build-1",
+  );
+  await settle();
+  const answer = await host.requestGithubToken("build-1", {
+    repo: project.repo,
+    permission: "read",
+  });
+  expect(answer.ok ? answer.kind : answer.error).toEqual({
+    code: "project-has-no-repo",
+    message: "build build-1 is for a project with no repo",
+  });
+  host.completeJobs();
+  await build;
+});
+
 test("env requests reach the control plane and come back with the test's entries", async () => {
   const host = new FakeHostAgent({ hostId: "chocolate" });
   const seen: string[] = [];
@@ -937,7 +997,7 @@ test("the fake host agent sends its instance kind in register, vm by default", a
 });
 
 test("a version 17 host agent's register with no instanceKind gets register.rejected from the fake control plane", async () => {
-  expect(PROTOCOL_VERSION).toBe(21);
+  expect(PROTOCOL_VERSION).toBe(22);
   const cp = new FakeControlPlane();
   const [hostEnd, cpEnd] = createTransportPair();
   cp.accept(cpEnd);
@@ -963,9 +1023,9 @@ test("a version 17 host agent's register with no instanceKind gets register.reje
   const rejection: RegisterRejected = {
     type: "register.rejected",
     reason: "incompatible-protocol",
-    requiredProtocolVersion: 21,
+    requiredProtocolVersion: 22,
     message:
-      "This control plane needs host protocol version 21, but the host agent speaks version 17. Upgrade the host agent.",
+      "This control plane needs host protocol version 22, but the host agent speaks version 17. Upgrade the host agent.",
   };
   expect(received).toEqual([rejection]);
   expect(cp.rejections).toEqual([rejection]);
@@ -981,7 +1041,7 @@ test("a host agent with the protocol version before this one is rejected", async
   const cp = new FakeControlPlane();
   const reply = await connect(host, cp);
   expect(reply.type).toBe("register.rejected");
-  expect(PROTOCOL_VERSION).toBe(21);
+  expect(PROTOCOL_VERSION).toBe(22);
 });
 
 test("the control plane receives each husk.services report the host agent sends", async () => {

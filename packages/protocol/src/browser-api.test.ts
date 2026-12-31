@@ -139,6 +139,15 @@ test("a turn can wait for the husk", () => {
   ]);
 });
 
+test("a thread of a project with no repo has a null repo (#1032)", () => {
+  const plain = { ...thread, repo: null };
+  expect(ThreadSchema.parse(plain)).toEqual(plain);
+  expect(ThreadSchema.parse(thread)).toEqual(thread);
+  const { repo: _, ...noRepoKey } = thread;
+  expect(ThreadSchema.safeParse(noRepoKey).success).toBe(false);
+  expect(ThreadSchema.safeParse({ ...thread, repo: 1 }).success).toBe(false);
+});
+
 test("thread-has-subthreads is an error code", () => {
   expect(ErrorCodeSchema.parse("thread-has-subthreads")).toBe(
     "thread-has-subthreads",

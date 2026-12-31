@@ -38,8 +38,16 @@ export type TemplateView = z.infer<typeof TemplateViewSchema>;
  */
 export const ProjectViewSchema = z.strictObject({
   id: IdSchema,
-  repo: z.string(),
-  baseBranch: z.string(),
+  /**
+   * The name that the creator gave (#1032), or null. The web UI, the sidebar,
+   * and `list_projects` show it where they show the repo, and show the repo
+   * when it is null.
+   */
+  name: z.string().nullable(),
+  /** The GitHub repo as `owner/name`, or null for a project with no repo (#1032). */
+  repo: z.string().nullable(),
+  /** The base branch, or null for a project with no repo (#1032). */
+  baseBranch: z.string().nullable(),
   huskSize: HuskSizeSchema,
   githubIdentity: GithubIdentityKindSchema,
   /** The template installs Incus, so husks can launch VMs (#422). */
@@ -90,14 +98,20 @@ export const ProjectResponseSchema = z.strictObject({
 });
 export type ProjectResponse = z.infer<typeof ProjectResponseSchema>;
 
-/** `POST /api/projects`. */
+/**
+ * `POST /api/projects`. `branchRules` is null for a project with no repo
+ * (#1032), because it has no base branch.
+ */
 export const CreateProjectResponseSchema = z.strictObject({
   project: ProjectViewSchema,
-  branchRules: BranchRulesSchema,
+  branchRules: BranchRulesSchema.nullable(),
 });
 export type CreateProjectResponse = z.infer<typeof CreateProjectResponseSchema>;
 
-/** `GET /api/projects/:id/branch-rules`. */
+/**
+ * `GET /api/projects/:id/branch-rules`. A project with no repo gets the
+ * error `project-has-no-repo` (#1032).
+ */
 export const BranchRulesResponseSchema = z.strictObject({
   branchRules: BranchRulesSchema,
 });
@@ -106,20 +120,66 @@ export type BranchRulesResponse = z.infer<typeof BranchRulesResponseSchema>;
 /** A branch name in a project request. */
 export const BranchNameSchema = z.string().min(1).max(255);
 
+/** The most characters in a project name (#1032). */
+export const MAX_PROJECT_NAME_LENGTH = 100;
+
+/** A project name: 1 to `MAX_PROJECT_NAME_LENGTH` characters after trim. */
+export const ProjectNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MAX_PROJECT_NAME_LENGTH);
+
 /**
  * `POST /api/projects`. Without `baseBranch`, the repo's default branch.
  * Without `huskSize`, the default size, or a larger one with `nestedIncus`.
+ * Without `repo`, the project has no repo (#1032): `name` is then required,
+ * and `baseBranch`, `githubIdentity`, and `nestedIncus: true` are an error,
+ * because they need a repo. With `repo`, `name` is optional.
  */
-export const CreateProjectRequestSchema = z.object({
-  repo: RepoSchema,
-  baseBranch: BranchNameSchema.optional(),
-  huskSize: HuskSizeSchema.optional(),
-  githubIdentity: GithubIdentityKindSchema.optional(),
-  nestedIncus: z.boolean().optional(),
-});
+export const CreateProjectRequestSchema = z
+  .object({
+    name: ProjectNameSchema.optional(),
+    repo: RepoSchema.optional(),
+    baseBranch: BranchNameSchema.optional(),
+    huskSize: HuskSizeSchema.optional(),
+    githubIdentity: GithubIdentityKindSchema.optional(),
+    nestedIncus: z.boolean().optional(),
+  })
+  .superRefine((input, ctx) => {
+    if (input.repo !== undefined) return;
+    if (input.name === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["name"],
+        message: "a project with no repo needs a name",
+      });
+    }
+    for (const key of ["baseBranch", "githubIdentity"] as const) {
+      if (input[key] !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: [key],
+          message: `${key} needs a repo`,
+        });
+      }
+    }
+    if (input.nestedIncus === true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["nestedIncus"],
+        message: "nestedIncus needs a repo",
+      });
+    }
+  });
 export type CreateProjectRequest = z.input<typeof CreateProjectRequestSchema>;
 
-/** `PATCH /api/projects/:id`. A field that is not sent does not change. */
+/**
+ * `PATCH /api/projects/:id`. A field that is not sent does not change. For a
+ * project with no repo (#1032), the server refuses `repo` with
+ * `project-has-no-repo`, because a repo cannot be added later, and refuses
+ * `nestedIncus: true`.
+ */
 export const UpdateProjectRequestSchema = z.object({
   repo: RepoSchema.optional(),
   baseBranch: BranchNameSchema.optional(),

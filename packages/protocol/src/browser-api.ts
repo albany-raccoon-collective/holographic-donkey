@@ -270,7 +270,8 @@ export const ThreadSchema = z
   .strictObject({
     id: IdSchema,
     projectId: IdSchema,
-    repo: z.string(),
+    /** The project's repo, or null for a project with no repo (#1032). */
+    repo: z.string().nullable(),
     title: z.string(),
     creatorUserId: IdSchema,
     /**

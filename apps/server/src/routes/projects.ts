@@ -41,6 +41,8 @@ const NESTED_SIZE = { cpus: 4, memoryMiB: 8192, diskGiB: 30 };
 
 export const toProject = (row: Row): Omit<ProjectView, "template"> => ({
   id: row.id as string,
+  // The projects table gets a name column in part 3 of #1032.
+  name: (row.name as string | null | undefined) ?? null,
   repo: row.repo as string,
   baseBranch: row.base_branch as string,
   huskSize: row.husk_size as HuskSize,
@@ -323,6 +325,13 @@ export function projectRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         const input = await body(ctx, CreateProjectRequestSchema);
+        // A project with no repo comes in part 3 of #1032. Until then, a
+        // create needs a repo, as before.
+        if (input.repo === undefined) {
+          throw new HttpError("invalid-request", "repo: a repo is required.", {
+            issues: [{ path: ["repo"], message: "a repo is required." }],
+          });
+        }
         const found = await reachable(s, user(ctx).id, input.repo);
         const nested = input.nestedIncus ?? false;
         const size = input.huskSize ?? (nested ? NESTED_SIZE : DEFAULT_SIZE);

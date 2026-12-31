@@ -51,6 +51,12 @@ export const ErrorCodeSchema = z.enum([
   "project-has-threads",
   "thread-has-subthreads",
   "repo-mismatch",
+  /**
+   * 409: the tool or route needs a repo, but the project has none (#1032),
+   * such as `submit_review`, `subscribe_github`, `rerun_failed_jobs`, the
+   * base branch rules, a template rebuild, or a re-point.
+   */
+  "project-has-no-repo",
   "too-many-secrets",
   "portal-limit",
   /** 409: the user has `MAX_PINS` pins, and pins one more thread (#784). */

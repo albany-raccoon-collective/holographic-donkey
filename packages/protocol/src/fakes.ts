@@ -631,14 +631,18 @@ export class FakeHostAgent {
         }
         this.setState(job.huskId, "creating");
         // Like the real host agent, ask for a token to clone the repo (#64).
-        const clone = await this.requestGithubToken(job.huskId, {
-          repo: job.project.repo,
-          permission: "read",
-        });
-        if (!clone.ok) {
-          const reason = `no token to clone ${job.project.repo}: ${clone.error.message}`;
-          this.setState(job.huskId, "failed", `spawn failed: ${reason}`);
-          return fail("internal", reason);
+        // A project with no repo has no clone, so no token (#1032).
+        const repo = job.project.repo;
+        if (repo !== null) {
+          const clone = await this.requestGithubToken(job.huskId, {
+            repo,
+            permission: "read",
+          });
+          if (!clone.ok) {
+            const reason = `no token to clone ${repo}: ${clone.error.message}`;
+            this.setState(job.huskId, "failed", `spawn failed: ${reason}`);
+            return fail("internal", reason);
+          }
         }
         if (
           job.restoreFrom !== undefined &&
@@ -801,7 +805,11 @@ export class FakeControlPlane {
   private readonly channels = new Map<string, Channels>();
   private readonly pending = new Map<string, PendingJob>();
   /** Each `build-template` job sent, by job ID, for the token rule. */
-  private readonly builds = new Map<string, { hostId: string; repo: string }>();
+  /** The running builds. A build of a project with no repo gets no token (#1032). */
+  private readonly builds = new Map<
+    string,
+    { hostId: string; repo: string | null }
+  >();
   private readonly heartbeatTimers = new Map<
     Transport,
     ReturnType<typeof setInterval>
@@ -1087,6 +1095,15 @@ export class FakeControlPlane {
         error: {
           code: "no-active-turn",
           message: `build ${message.huskId} is not running on this host`,
+        },
+      };
+    }
+    if (build.repo === null) {
+      return {
+        ok: false,
+        error: {
+          code: "project-has-no-repo",
+          message: `build ${message.huskId} is for a project with no repo`,
         },
       };
     }

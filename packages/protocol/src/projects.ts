@@ -35,21 +35,33 @@ export type HuskSize = z.infer<typeof HuskSizeSchema>;
 export const GithubIdentityKindSchema = z.enum(["creator", "bot"]);
 export type GithubIdentityKind = z.infer<typeof GithubIdentityKindSchema>;
 
-/** One repo a user connected, with the settings its husks use. */
-export const ProjectSchema = z.strictObject({
-  id: IdSchema,
-  repo: RepoSchema,
-  baseBranch: z.string().min(1),
-  huskSize: HuskSizeSchema,
-  githubIdentity: GithubIdentityKindSchema,
-  /**
-   * Nested Incus (#417), off by default. When true, `build-template` installs
-   * Incus from Zabbly in the template, so the project's husks can launch VMs
-   * inside the husk. The test VMs use the husk's own size. `husk-base` does
-   * not change.
-   */
-  nestedIncus: z.boolean(),
-});
+/**
+ * A project, with the settings its husks use. `repo` and `baseBranch` are
+ * both null for a project with no repo (#1032): its husks start from the
+ * base image with an empty `/workspace/repo`, and get no clone and no
+ * GitHub token. `PROTOCOL_VERSION` 22 made them nullable.
+ */
+export const ProjectSchema = z
+  .strictObject({
+    id: IdSchema,
+    /** The GitHub repo, or null for a project with no repo. */
+    repo: RepoSchema.nullable(),
+    /** The base branch, or null for a project with no repo. */
+    baseBranch: z.string().min(1).nullable(),
+    huskSize: HuskSizeSchema,
+    githubIdentity: GithubIdentityKindSchema,
+    /**
+     * Nested Incus (#417), off by default. When true, `build-template` installs
+     * Incus from Zabbly in the template, so the project's husks can launch VMs
+     * inside the husk. The test VMs use the husk's own size. `husk-base` does
+     * not change.
+     */
+    nestedIncus: z.boolean(),
+  })
+  .refine((p) => (p.repo === null) === (p.baseBranch === null), {
+    message: "repo and baseBranch are both null or both set",
+    path: ["baseBranch"],
+  });
 export type Project = z.infer<typeof ProjectSchema>;
 
 /**

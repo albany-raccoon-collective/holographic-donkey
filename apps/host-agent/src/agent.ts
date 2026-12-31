@@ -63,6 +63,7 @@ import {
   HUSK_FILES,
   installHuskFiles,
   REPO_DIR,
+  requireRepo,
   setGitIdentity,
   writeEnvFile,
   writeHuskIdentity,
@@ -678,7 +679,10 @@ export class HostAgent {
   private refuseNestedIncus(job: Extract<Job, { project: unknown }>): void {
     if (!job.project.nestedIncus) return;
     if ((this.options.instanceKind ?? "vm") !== "container") return;
-    throw new JobFailure("internal", nestedIncusMessage(job.project.repo));
+    throw new JobFailure(
+      "internal",
+      nestedIncusMessage(job.project.repo ?? job.project.id),
+    );
   }
 
   private runJob(jobId: string, job: Job): Promise<JobOutput> {
@@ -696,7 +700,7 @@ export class HostAgent {
           cloneToken: async () => {
             const answer = await this.requestToken(jobId, {
               kind: "github",
-              repo: job.project.repo,
+              repo: requireRepo(job.project).repo,
               permission: "read",
             });
             if (!answer.ok) {
@@ -866,6 +870,7 @@ export class HostAgent {
       throw new JobFailure("invalid-state", `husk ${huskId} already exists`);
     }
     this.refuseNestedIncus(job);
+    const project = requireRepo(job.project);
     if (job.gpus > 0) {
       throw new JobFailure(
         "no-capacity",
@@ -886,15 +891,15 @@ export class HostAgent {
       // later git commands get their own tokens through the credential helper.
       const answer = await this.requestToken(huskId, {
         kind: "github",
-        repo: job.project.repo,
+        repo: project.repo,
         permission: "read",
       });
       if (!answer.ok) {
         throw new Error(
-          `no token to clone ${job.project.repo}: ${answer.error.message}`,
+          `no token to clone ${project.repo}: ${answer.error.message}`,
         );
       }
-      await cloneRepo(this.driver, huskId, job.project, answer.token);
+      await cloneRepo(this.driver, huskId, project, answer.token);
       // The commit author is the identity that the husk pushes as (#650).
       if (answer.kind !== "github") {
         throw new Error(`the answer for ${job.project.repo} has no identity`);

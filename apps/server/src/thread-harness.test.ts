@@ -75,11 +75,11 @@ const caller = (owner: ActiveUser): McpCaller => ({
   tokenName: "test-token",
 });
 
-// biome-ignore lint/suspicious/noExplicitAny: a JSON tool result
 async function tool(
   owner: ActiveUser,
   name: string,
   args: unknown,
+  // biome-ignore lint/suspicious/noExplicitAny: a JSON tool result
 ): Promise<any> {
   const result = await callTool(
     mcpTools(h.app.services),

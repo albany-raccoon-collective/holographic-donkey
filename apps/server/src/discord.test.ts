@@ -502,13 +502,20 @@ test("with no bot, the allowlist cannot get a channel", async () => {
   expect(reply.status).toBe(409);
 });
 
-test("Discord is used only with the bot, the project's discord entry, and a non-empty allowlist; turn.start names it only then", async () => {
-  for (const options of [
-    { bot: false },
-    { project: false },
-    { channels: false },
-    {},
-  ]) {
+// One test for each option set, so that each gets its own timeout (#1101).
+test.each(
+  [{ bot: false }, { project: false }, { channels: false }, {}].map(
+    (options) =>
+      [
+        Object.keys(options).length === 0
+          ? "all on"
+          : `${Object.keys(options)[0]} off`,
+        options,
+      ] as const,
+  ),
+)(
+  "Discord is used only with the bot, the project's discord entry, and a non-empty allowlist; turn.start names it only then (%s)",
+  async (_case, options) => {
     const { alice, s, host, rpc, tool } = await fixture(options);
     const a = await runningTurn(alice, s);
     await until(() => host.starts.some((x) => x.turnId === a.turnId));
@@ -540,8 +547,8 @@ test("Discord is used only with the bot, the project's discord entry, and a non-
     }
     await h.close();
     discord.stop();
-  }
-});
+  },
+);
 
 test("a call with no running turn gets no-active-turn, and nothing reaches Discord", async () => {
   const { alice, s, host, rpc, tool } = await fixture({ write: true });

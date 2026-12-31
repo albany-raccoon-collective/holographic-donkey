@@ -903,7 +903,21 @@ export class Turns {
   /** Called after a turn end is published (#771): the wakes deliver. */
   onTurnEnded?: () => void;
 
+  /** The job timeout of the next jobs: `deps.jobTimeoutMs` until a test sets it. */
+  private jobTimeoutMs: number | undefined;
+
+  /**
+   * A test seam (#1103): sets the job timeout of the jobs that start after
+   * the call, here and in `husks`, for all job kinds. `undefined` gives the
+   * default of each job. Only tests call it.
+   */
+  setJobTimeoutMs(ms: number | undefined): void {
+    this.jobTimeoutMs = ms;
+    this.husks.setJobTimeoutMs(ms);
+  }
+
   constructor(private readonly deps: TurnsDeps) {
+    this.jobTimeoutMs = deps.jobTimeoutMs;
     this.husks = new Husks({
       db: deps.db,
       hub: deps.hub,
@@ -3559,7 +3573,7 @@ export class Turns {
         // each time, so a retry after a failure sends the delete again.
         const result = await runJob(
           this.deps.hub,
-          this.deps.jobTimeoutMs,
+          this.jobTimeoutMs,
           backup.backup_host_id,
           `delete:${backup.id}:${crypto.randomUUID()}`,
           { kind: "delete", huskId: backup.id },
@@ -3814,7 +3828,7 @@ export class Turns {
     // The same job ID on a retry, so the host spawns the husk once.
     const result = await runJob(
       this.deps.hub,
-      this.deps.jobTimeoutMs,
+      this.jobTimeoutMs,
       hostId,
       `spawn:${huskId}`,
       {
@@ -3936,7 +3950,7 @@ export class Turns {
       this.deps.hub.hold(hostId, huskId, { size: job.size, gpus: job.gpus });
       const waited = await runJob(
         this.deps.hub,
-        this.deps.jobTimeoutMs,
+        this.jobTimeoutMs,
         hostId,
         jobId,
         job,
@@ -3990,7 +4004,7 @@ export class Turns {
   ): Promise<void> {
     const deleted = await runJob(
       this.deps.hub,
-      this.deps.jobTimeoutMs,
+      this.jobTimeoutMs,
       hostId,
       `delete:${huskId}`,
       { kind: "delete", huskId },

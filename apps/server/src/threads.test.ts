@@ -4101,8 +4101,10 @@ describe("turn start timeout", () => {
   test("turn.start sent again after a reconnect waits the full limit again", async () => {
     await h.close();
     // Longer than the 1 s reopen delay, so the resend comes before the
-    // first wait ends.
-    const limit = 1500;
+    // first wait ends. 6 s, not 1.5 s, so that the reopen and the resend
+    // end in the first wait, and turn.started in the second, also under
+    // the load of a parallel run (#1101).
+    const limit = 6000;
     h = await startServer({ turnStartTimeoutMs: limit });
     const { alice, threadId } = await sharedThread();
     const turnId = crypto.randomUUID();
@@ -4143,7 +4145,7 @@ describe("turn start timeout", () => {
       async () => (await turns(alice, threadId))[0]?.startedAt !== null,
     );
     expect((await turns(alice, threadId))[0].status).toBe("running");
-  }, 15_000);
+  }, 30_000);
 
   test("a turn.started that comes as the wait ends keeps the turn running", async () => {
     await h.close();

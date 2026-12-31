@@ -792,3 +792,56 @@ test("a fatal close code stops the gateway, and a heartbeat with no ACK resumes"
   ).toBe(true);
   for (const line of h.lines) expect(line).not.toContain(BOT_TOKEN);
 });
+
+test("a Discord thread that the server does not know yet: THREAD_CREATE gives its parent, else one read of the channel", async () => {
+  const { alice, s } = await fixture();
+  await subscribe(alice, s);
+  await connected();
+  const viaEvent = "200000000000000011";
+  const viaRead = "200000000000000012";
+  gateway.dispatch("THREAD_CREATE", {
+    id: viaEvent,
+    type: 11,
+    guild_id: GUILD_ID,
+    parent_id: LISTED,
+  });
+  discord.channels.set(viaRead, {
+    id: viaRead,
+    type: 11,
+    guild_id: GUILD_ID,
+    parent_id: LISTED,
+  });
+  const before = discord.requests.length;
+  await send(mention(idAt(1_000), viaEvent));
+  expect(discord.to("GET", `/channels/${viaEvent}`)).toHaveLength(0);
+  await send(mention(idAt(2_000), viaRead));
+  await send(mention(idAt(3_000), viaRead));
+  // One read, then the parent is known.
+  expect(discord.to("GET", `/channels/${viaRead}`)).toHaveLength(1);
+  expect(discord.requests.length).toBe(before + 1);
+  await delivered();
+  expect((await discordEvents()).map((event) => event.data.channelId)).toEqual([
+    viaEvent,
+    viaRead,
+    viaRead,
+  ]);
+});
+
+test("the match queues a wake only for a subscription whose kinds have the event's kind", async () => {
+  const { alice, projectId, s } = await fixture();
+  const all = await newThread(alice, projectId, "All messages");
+  await subscribe(alice, s);
+  await subscribe(alice, all, ["discord.message"]);
+  await recordDiscordMessage(
+    h.db,
+    { id: idAt(1_000), channelId: LISTED, guildId: GUILD_ID },
+    "discord.message",
+    LISTED,
+    new Date(h.clock.t),
+  );
+  await h.app.services.wakes.sequence();
+  const queued = await h.db.query<{ thread_id: string }>(
+    "SELECT thread_id FROM event_wakes",
+  );
+  expect(queued.map((row) => row.thread_id)).toEqual([all]);
+});

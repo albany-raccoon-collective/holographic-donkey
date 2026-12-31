@@ -200,8 +200,11 @@ type FakeThread = {
 };
 type FakeProject = {
   id: string;
-  repo: string;
-  baseBranch: string;
+  /** The name that the creator gave, or null (#1032). */
+  name: string | null;
+  /** Null for a project with no repo (#1032). */
+  repo: string | null;
+  baseBranch: string | null;
   huskSize: { cpus: number; memoryMiB: number; diskGiB: number };
   githubIdentity: "creator" | "bot";
   nestedIncus: boolean;
@@ -728,6 +731,7 @@ export function createFakeApi({
   );
   projects.set("proj-1", {
     id: "proj-1",
+    name: null,
     repo: "ceceradio/holographic-donkey",
     baseBranch: "main",
     huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
@@ -831,6 +835,7 @@ export function createFakeApi({
   ]);
   projects.set("proj-2", {
     id: "proj-2",
+    name: null,
     repo: "alice-kim/notes",
     baseBranch: "trunk",
     huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
@@ -1709,7 +1714,7 @@ export function createFakeApi({
     return {
       id: t.id,
       projectId: t.projectId,
-      repo: projects.get(t.projectId)?.repo ?? "",
+      repo: projects.get(t.projectId)?.repo ?? null,
       title: t.title,
       creatorUserId: t.creatorUserId,
       members: t.memberIds.map((id) => publicUser(userOf(id))),
@@ -3335,6 +3340,13 @@ export function createFakeApi({
 
   // Projects.
 
+  // As the server's refusal for a project with no repo (#1032).
+  const noRepo = (what: string) =>
+    fail(
+      409,
+      "project-has-no-repo",
+      `${what} needs a repo, and this project has no repo.`,
+    );
   const ownProject = (c: Ctx) => {
     const project = c.params[0] ? projects.get(c.params[0]) : undefined;
     return project?.ownerUserId === c.me().user.id ? project : null;
@@ -3348,6 +3360,46 @@ export function createFakeApi({
   );
   route("POST", "/api/projects", active, (c) => {
     const { user } = c.me();
+    const name = str(c.body, "name")?.trim() || null;
+    if (name !== null && name.length > 100) {
+      return fail(400, "invalid-request", "A name has at most 100 characters.");
+    }
+    // A project with no repo (#1032): a name, no GitHub, and no build.
+    if (c.body.repo === undefined) {
+      if (name === null) {
+        return fail(
+          400,
+          "invalid-request",
+          "A project with no repo needs a name.",
+        );
+      }
+      for (const key of ["baseBranch", "githubIdentity"]) {
+        if (c.body[key] !== undefined) {
+          return fail(400, "invalid-request", `${key} needs a repo`);
+        }
+      }
+      if (c.body.nestedIncus === true) {
+        return fail(400, "invalid-request", "nestedIncus needs a repo");
+      }
+      const project: FakeProject = {
+        id: newId("proj"),
+        name,
+        repo: null,
+        baseBranch: null,
+        huskSize: (c.body.huskSize as FakeProject["huskSize"]) ?? {
+          cpus: 2,
+          memoryMiB: 4096,
+          diskGiB: 20,
+        },
+        githubIdentity: "creator",
+        nestedIncus: false,
+        ownerUserId: user.id,
+        createdAt: iso(),
+        template: null,
+      };
+      projects.set(project.id, project);
+      return json(201, { project, branchRules: null });
+    }
     if (!github.has(user.id)) {
       return fail(409, "github-not-connected", "Connect GitHub first.");
     }
@@ -3355,6 +3407,7 @@ export function createFakeApi({
     if (!repo) return fail(403, "repo-not-reachable", NOT_REACHABLE);
     const project: FakeProject = {
       id: newId("proj"),
+      name,
       repo: repo.repo,
       baseBranch: str(c.body, "baseBranch") || repo.defaultBranch,
       huskSize:
@@ -3378,6 +3431,7 @@ export function createFakeApi({
   route("GET", "/api/projects/:id/branch-rules", active, (c) => {
     const project = ownProject(c);
     if (!project) return notFound();
+    if (project.repo === null) return noRepo("Branch rules");
     const read = { status: "read", forcePushBypass: [], deletionBypass: [] };
     const branchRules =
       project.id === "proj-1"
@@ -3405,6 +3459,12 @@ export function createFakeApi({
   route("PATCH", "/api/projects/:id", active, (c) => {
     const project = ownProject(c);
     if (!project) return notFound();
+    if (project.repo === null) {
+      for (const key of ["repo", "baseBranch"]) {
+        if (c.body[key] !== undefined) return noRepo(key);
+      }
+      if (c.body.nestedIncus === true) return noRepo("Nested Incus");
+    }
     // A re-point (#208): the same GitHub repo, by its ID, under a new name.
     const name = str(c.body, "repo");
     const moved = name ? findRepo(name) : undefined;
@@ -3456,6 +3516,7 @@ export function createFakeApi({
   route("POST", "/api/projects/:id/rebuild", active, (c) => {
     const project = ownProject(c);
     if (!project) return notFound();
+    if (project.repo === null) return noRepo("A rebuild");
     // A build that already runs is not started again.
     if (project.template?.state !== "building") buildTemplate(project);
     return json(202, { project });
@@ -3896,7 +3957,9 @@ export function createFakeApi({
     const thread: FakeThread = {
       id: newId("thread"),
       projectId: project.id,
-      title: str(c.body, "title")?.trim() || `New thread on ${project.repo}`,
+      title:
+        str(c.body, "title")?.trim() ||
+        `New thread on ${project.name ?? project.repo}`,
       creatorUserId: user.id,
       memberIds: [user.id],
       husk: null,

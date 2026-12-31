@@ -156,6 +156,16 @@ describe("sidebar", () => {
     expect(b?.getAttribute("aria-current")).toBe("page");
   });
 
+  test("a thread of a project with no repo shows No repo (#1032)", async () => {
+    const page = await open([
+      thread("a", { repo: null }),
+      thread("b", { repo: "owner/repo" }),
+    ]);
+    const [a, b] = page.querySelectorAll(".sidebar-thread");
+    expect(a?.textContent).toBe("Title aNo repo· No husk yet");
+    expect(b?.textContent).toBe("Title bowner/repo· No husk yet");
+  });
+
   test("marks a child subthread with Subthread, and a child thread has no mark (#615)", async () => {
     const page = await open([
       thread("owner"),

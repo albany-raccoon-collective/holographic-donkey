@@ -361,6 +361,8 @@ const errorTexts: Partial<Record<ErrorCode, string>> = {
     "This invite link does not work. It was used, it expired, or an admin deleted it.",
   "github-not-connected": "Connect GitHub first.",
   "repo-not-reachable": "The GitHub App cannot reach this repository.",
+  "project-has-no-repo":
+    "This project has no GitHub repository, so this action is not available.",
   "anthropic-credential-missing":
     "Add your Anthropic credential in Account settings before you send a message.",
   "last-second-factor":

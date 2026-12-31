@@ -580,6 +580,34 @@ describe("the project Store page (#773)", () => {
     );
   });
 
+  test("the owner of a project with a name sees the name (#1032)", async () => {
+    net.answer(`GET /api/projects/${P}`, {
+      status: 200,
+      body: {
+        project: { id: P, name: "Scratch", repo: null, ownerUserId: alice.id },
+      },
+    });
+    net.answer(`GET ${BASE}`, { status: 200, body: listed() });
+    const page = await open(alice);
+    expect(page.querySelector("h1")?.textContent).toBe("Store of Scratch");
+  });
+
+  test("a reader who is not the owner, with only threads with no repo, sees no label (#1032)", async () => {
+    project(false);
+    net.answer(`GET ${BASE}`, { status: 200, body: listed() });
+    const page = await render(
+      <StorePage
+        projectId={P}
+        me={dave}
+        threads={
+          [{ id: "thread-a", projectId: P, repo: null }] as unknown as Thread[]
+        }
+      />,
+    );
+    await settle();
+    expect(page.querySelector("h1")?.textContent).toBe("Store");
+  });
+
   test("a user with no access sees the server's error", async () => {
     project(false);
     net.answer(`GET ${BASE}`, {

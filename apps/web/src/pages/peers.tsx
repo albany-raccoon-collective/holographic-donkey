@@ -19,7 +19,14 @@ import { GuideLink } from "../guide.tsx";
 import { forgetPeerNames } from "../peerNames.ts";
 import { Link } from "../router.tsx";
 import { SearchPicker } from "../SearchPicker.tsx";
-import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
+import {
+  ErrorText,
+  Field,
+  formatTime,
+  threadRepoLabel,
+  useAction,
+  useLoad,
+} from "../ui.tsx";
 
 /** The lifetimes that the server takes for a peer token. */
 type ExpiryDays = (typeof MCP_TOKEN_EXPIRY_DAYS)[number];
@@ -248,7 +255,8 @@ function PeerFields({
           searchText={(thread) => [thread.title, thread.repo ?? "", thread.id]}
           describe={(thread) => (
             <>
-              {thread.title} <span className="muted small">{thread.repo}</span>
+              {thread.title}{" "}
+              <span className="muted small">{threadRepoLabel(thread)}</span>
             </>
           )}
           // With no threads, "You have no threads." is the one empty state.

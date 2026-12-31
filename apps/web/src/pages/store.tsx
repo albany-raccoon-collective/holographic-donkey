@@ -17,7 +17,14 @@ import {
 } from "../api.ts";
 import { GuideLink } from "../guide.tsx";
 import { Link } from "../router.tsx";
-import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
+import {
+  ErrorText,
+  Field,
+  formatTime,
+  projectLabel,
+  useAction,
+  useLoad,
+} from "../ui.tsx";
 
 // The project Store page (#773, part 3): the keys of the project scope, or
 // of the thread scope of one thread of the project, with the project's
@@ -68,10 +75,11 @@ export function StorePage({
   const projectThreads = (threads ?? []).filter(
     (thread) => thread.projectId === projectId,
   );
+  // The project's name or repo (#1032). A thread has only the repo.
   const repo =
     project.data === null
       ? projectThreads[0]?.repo
-      : project.data?.project.repo;
+      : project.data && projectLabel(project.data.project);
   const threadTitle = (id: string | null) =>
     projectThreads.find((thread) => thread.id === id)?.title ?? null;
 

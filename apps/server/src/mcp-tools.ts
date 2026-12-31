@@ -1,6 +1,7 @@
 import {
   type AgentEvent,
   CancelWakeupToolInputSchema,
+  type ClaudeCodeTurnEvent,
   DeleteHuskToolResultSchema,
   ForgetHostToolInputSchema,
   ForgetHostToolResultSchema,
@@ -1021,7 +1022,7 @@ function textEvent(seq: number, event: AgentEvent) {
       outcome: event.outcome,
     };
   }
-  const inner = event.event as {
+  const inner = (event as ClaudeCodeTurnEvent).event as {
     type?: unknown;
     message?: { content?: unknown };
   };

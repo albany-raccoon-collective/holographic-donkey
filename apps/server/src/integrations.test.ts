@@ -966,8 +966,14 @@ const BAD_SETTINGS: {
   },
 ];
 
-test("#1024: a bad integration setting turns only that integration off: a warn line and a problem that name the setting and never its value, no connect, and no calls", async () => {
-  for (const bad of BAD_SETTINGS) {
+// One test for each case, so that each case gets its own timeout (#1101).
+test.each(
+  BAD_SETTINGS.map(
+    (bad) => [`${bad.setting} ${bad.value ? "bad" : "missing"}`, bad] as const,
+  ),
+)(
+  "#1024: a bad integration setting turns only that integration off: a warn line and a problem that name the setting and never its value, no connect, and no calls (%s)",
+  async (_case, bad) => {
     const loaded = (
       await loadConfig({
         WEB_ORIGIN: "https://hd.example.lan",
@@ -1026,7 +1032,11 @@ test("#1024: a bad integration setting turns only that integration off: a warn l
       expect(
         (await alice.client.req("GET", "/api/integrations")).body
           .integrations[0],
-      ).toMatchObject({ name: "notion", available: true, state: "connected" });
+      ).toMatchObject({
+        name: "notion",
+        available: true,
+        state: "connected",
+      });
     }
     const a = await runningTurn(alice, s);
     expect(
@@ -1053,5 +1063,5 @@ test("#1024: a bad integration setting turns only that integration off: a warn l
     }
     await h.close();
     notion.stop();
-  }
-});
+  },
+);

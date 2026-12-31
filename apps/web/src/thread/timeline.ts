@@ -1,6 +1,8 @@
 import {
   type AgentEvent,
   AgentEventSchema,
+  type ClaudeCodeEvent,
+  type ClaudeCodeTurnEvent,
   type Usage as ClaudeUsage,
   type ContentBlock,
   type TurnOutcome,
@@ -124,12 +126,12 @@ function applyEvent(timeline: Timeline, event: AgentEvent): Timeline {
       return applyClaudeEvent(
         ensureTurn(timeline, event.turnId),
         event.turnId,
-        event.event,
+        (event as ClaudeCodeTurnEvent).event,
       );
   }
 }
 
-type ClaudeEvent = Extract<AgentEvent, { type: "turn.event" }>["event"];
+type ClaudeEvent = ClaudeCodeEvent;
 
 function applyClaudeEvent(
   timeline: Timeline,

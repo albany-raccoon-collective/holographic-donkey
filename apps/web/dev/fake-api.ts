@@ -1,5 +1,6 @@
 import {
   type AgentEvent,
+  type ClaudeCodeTurnEvent,
   CreatePeerRequestSchema,
   CreatePeerTokenRequestSchema,
   type DiscordBotResponse,
@@ -2082,7 +2083,10 @@ export function createFakeApi({
         return;
       }
       emit(thread, event);
-      const raw = event.type === "turn.event" ? (event.event as Body) : null;
+      const raw =
+        event.type === "turn.event"
+          ? ((event as ClaudeCodeTurnEvent).event as Body)
+          : null;
       if (raw?.type === "result") {
         next.usage = recordedUsage(raw.usage as Record<string, unknown>);
         broadcast(thread, { type: "turn", turn: next });

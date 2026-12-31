@@ -22,6 +22,7 @@ import {
   type AgentRunnerOutputLine,
   AgentRunnerOutputLineSchema,
   AgentRunnerOutputSchema,
+  type ClaudeCodeTurnEvent,
   ENV_TOTAL_MAX_BYTES,
   ENV_VALUE_MAX_BYTES,
   EnvNameSchema,
@@ -191,7 +192,7 @@ test("a turn sends turn.started, each event unchanged, and turn.ended", async ()
     senderUserId: "user-a",
   });
   const events = conn.messages.flatMap((m) =>
-    m.type === "turn.event" ? [m.event] : [],
+    m.type === "turn.event" ? [(m as ClaudeCodeTurnEvent).event] : [],
   );
   // An unknown event type passes through; a line that is not an event does not.
   expect(events.map((e) => e.type)).toEqual([
@@ -1669,7 +1670,10 @@ test("a running turn survives a closed channel, replays missed events in order, 
   expect(
     second.messages.map((m) =>
       m.type === "turn.event"
-        ? [m.seq, (m.event as { status?: string }).status]
+        ? [
+            m.seq,
+            ((m as ClaudeCodeTurnEvent).event as { status?: string }).status,
+          ]
         : [m.type],
     ),
   ).toEqual([

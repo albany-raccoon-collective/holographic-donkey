@@ -351,7 +351,21 @@ export class Husks {
     { action: LifecycleAction; key: string; count: number }
   >();
 
-  constructor(private readonly deps: HusksDeps) {}
+  /** The job timeout of the next jobs: `deps.jobTimeoutMs` until a test sets it. */
+  private jobTimeoutMs: number | undefined;
+
+  constructor(private readonly deps: HusksDeps) {
+    this.jobTimeoutMs = deps.jobTimeoutMs;
+  }
+
+  /**
+   * A test seam (#1103): sets the job timeout of the jobs that start after
+   * the call, for all job kinds. `undefined` gives the default of each job.
+   * Only tests call it.
+   */
+  setJobTimeoutMs(ms: number | undefined): void {
+    this.jobTimeoutMs = ms;
+  }
 
   /**
    * Records an interaction with the thread's husk, such as a message, a
@@ -446,7 +460,7 @@ export class Husks {
     const refused = this.refusedWakes.get(name) ?? 0;
     const result = await runJob(
       this.deps.hub,
-      this.deps.jobTimeoutMs,
+      this.jobTimeoutMs,
       hostId,
       `wake:${name}${refused > 0 ? `:${refused}` : ""}`,
       { kind: "wake", huskId },
@@ -747,7 +761,7 @@ export class Husks {
       // host, so the work stays there.
       const result = await runJob(
         this.deps.hub,
-        this.deps.jobTimeoutMs,
+        this.jobTimeoutMs,
         hostId,
         `stop:${huskId}:${crypto.randomUUID()}`,
         { kind: "stop", huskId },
@@ -1096,7 +1110,7 @@ export class Husks {
         : { kind: action, huskId };
     const result = await runJob(
       this.deps.hub,
-      this.deps.jobTimeoutMs,
+      this.jobTimeoutMs,
       hostId,
       `${action}:${huskId}:${crypto.randomUUID()}`,
       job,
@@ -1161,7 +1175,7 @@ export class Husks {
     }
     const result = await runJob(
       this.deps.hub,
-      this.deps.jobTimeoutMs,
+      this.jobTimeoutMs,
       hostId,
       `delete:${huskId}:${crypto.randomUUID()}`,
       { kind: "delete", huskId },

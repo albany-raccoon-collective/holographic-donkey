@@ -72,7 +72,7 @@ The `hd` MCP server has these tools for threads and husks:
 
 - `start_thread`: `projectId`, `title` (optional), `turnId` (a new UUID), `text`, and optional `model`, `effort`, `notify`, and `harness`.
   To start an `opencode` or `pi` thread, give `harness: "opencode"` or `harness: "pi"`. `POST /api/threads` takes the same `harness`.
-- `send_message`: `threadId`, `turnId`, `text`, and the same optional fields.
+- `send_message`: `threadId`, `turnId`, `text`, and optional `model`, `effort`, and `notify`.
 - `list_threads`: `archived`, `deleted`, `public`, and `offset` for the next page.
 - `get_thread`: `threadId`. It gives the husk state, the turns, and the notices.
 - `read_events`: `threadId`, `afterSeq`, and `view` (`"text"` keeps only the main parts).

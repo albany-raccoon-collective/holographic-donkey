@@ -628,7 +628,7 @@ describe("hd-wake: POST /wake, husk.wake, and husk.wake.result (W6)", () => {
   };
 
   test("the protocol version is 21", () => {
-    expect(PROTOCOL_VERSION).toBe(22);
+    expect(PROTOCOL_VERSION).toBe(23);
   });
 
   test("the endpoint is POST /wake, with a body limit of 1 MiB", () => {
@@ -944,7 +944,7 @@ describe("the ci mode and the kind status.changed (#925)", () => {
   });
 
   test("a ci.completed subscription does not get status.changed: the #925 alias ended with version 21 (#993)", () => {
-    expect(PROTOCOL_VERSION).toBe(22);
+    expect(PROTOCOL_VERSION).toBe(23);
     expect(githubSubscriptionGetsKind(["ci.completed"], "status.changed")).toBe(
       false,
     );

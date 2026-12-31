@@ -37,6 +37,7 @@ const thread: Thread = {
   id: "thread-1",
   projectId: "proj-1",
   repo: "owner/repo",
+  projectName: null,
   title: "A thread",
   creatorUserId: "user-alice",
   parentThreadId: null,

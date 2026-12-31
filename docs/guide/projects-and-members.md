@@ -34,7 +34,8 @@ A project with no repo is for work that needs no repo, such as a short research 
 - Backup, restore, pause, stop, and delete work as for other husks.
 - You cannot add a repo to it later.
 - The actions that need a repo refuse it with the error `project-has-no-repo`: base branch rules, **Rebuild**, a re-point, `submit_review`, `subscribe_github`, and `rerun_failed_jobs`.
-- In the sidebar and on the thread page, a thread of this project shows **No repo**.
+- In the sidebar, on the thread page, and on the **Peers** page, a thread of this project shows the project name.
+- A thread of a project with a repo shows the project name, or the repo if the project has no name.
 
 ### Roles
 

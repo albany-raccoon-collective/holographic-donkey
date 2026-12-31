@@ -22,6 +22,7 @@ export function threadFixture(change: Partial<Thread> = {}): Thread {
     id: "thread-1",
     projectId: "proj-1",
     repo: "owner/repo",
+    projectName: null,
     title: "Thread one",
     creatorUserId: aliceUser.id,
     members: [aliceUser],

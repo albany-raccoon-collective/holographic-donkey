@@ -54,6 +54,7 @@ function thread(change: Partial<Thread> = {}): Thread {
     id: "thread-1",
     projectId: "proj-1",
     repo: "owner/repo",
+    projectName: null,
     title: hostile("thread title"),
     creatorUserId: alice.id,
     members: [alice, mallory],
@@ -2801,6 +2802,16 @@ describe("a thread of a project with no repo (#1032)", () => {
       "owner/repo · Store",
     );
     expect(page.querySelector(".github-subscriptions")).not.toBeNull();
+  });
+
+  test("the header shows the project name, else the repo (#1077)", async () => {
+    const named = await openThread(
+      thread({ repo: null, projectName: "Notes" }),
+    );
+    await settle();
+    expect(named.page.querySelector(".thread-head")?.textContent).toContain(
+      "Notes · Store",
+    );
   });
 
   test("Start fresh does not name GitHub for a thread with no repo", async () => {

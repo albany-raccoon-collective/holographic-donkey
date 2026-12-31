@@ -10,6 +10,7 @@ import {
   errorText,
   type ModelChoice,
   type Project,
+  type Thread,
 } from "./api.ts";
 
 export type Loaded<T> = {
@@ -30,12 +31,12 @@ export const projectLabel = (project: Pick<Project, "name" | "repo">) =>
   project.name ?? project.repo ?? NO_REPO_LABEL;
 
 /**
- * The label of a thread's project (#1032). A thread has the repo of its
- * project and not its name, so a thread of a project with no repo shows
- * "No repo".
+ * The label of a thread's project (#1077): the project's name, else its
+ * repo, as `projectLabel` gives it.
  */
-export const threadRepoLabel = (thread: { repo: string | null }) =>
-  thread.repo ?? NO_REPO_LABEL;
+export const threadProjectLabel = (
+  thread: Pick<Thread, "projectName" | "repo">,
+) => projectLabel({ name: thread.projectName, repo: thread.repo });
 
 /** Loads data when `deps` change, and again on `reload()`. */
 export function useLoad<T>(

@@ -135,6 +135,11 @@ export type CapacityMessage = z.infer<typeof CapacityMessageSchema>;
 export const SpawnJobSchema = z.strictObject({
   kind: z.literal("spawn"),
   huskId: HuskIdSchema,
+  /**
+   * The husk's project. With a null `repo` (#1032), the host agent asks for
+   * no clone token, clones nothing, and sets no git author:
+   * `/workspace/repo` stays the empty directory of the base image.
+   */
   project: ProjectSchema,
   /** The stopped template instance to copy, such as the project's setup snapshot. */
   template: z.string().min(1),
@@ -217,6 +222,9 @@ export const ExecJobSchema = z.strictObject({
  *
  * `.agents/setup` gets the project's secrets as environment variables. The
  * host agent gets them with `env.request`, never from this job.
+ *
+ * The control plane never sends this job for a project with no repo
+ * (#1032). The host agent refuses such a job as a second guard.
  */
 export const BuildTemplateJobSchema = z.strictObject({
   kind: z.literal("build-template"),
@@ -302,7 +310,10 @@ export const JobOutputSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("stop"),
     huskId: HuskIdSchema,
-    /** `null` if the host agent wrote no backup, such as for a husk with no repo. */
+    /**
+     * `null` if the host agent wrote no backup. A husk of a project with no
+     * repo (#1032) also gets a backup: its session and its files.
+     */
     backup: BackupSchema.nullable(),
   }),
   HuskJobOutputSchema("delete"),
@@ -650,8 +661,17 @@ export const TokenRequestSchema = z.strictObject({
 });
 export type TokenRequest = z.infer<typeof TokenRequestSchema>;
 
+/**
+ * Why the control plane refuses a token request. `project-has-no-repo`
+ * (#1032): a GitHub token for a husk of a project with no repo.
+ */
 export const TokenErrorSchema = z.strictObject({
-  code: z.enum(["no-active-turn", "repo-not-allowed", "unavailable"]),
+  code: z.enum([
+    "no-active-turn",
+    "repo-not-allowed",
+    "project-has-no-repo",
+    "unavailable",
+  ]),
   message: z.string().min(1),
 });
 

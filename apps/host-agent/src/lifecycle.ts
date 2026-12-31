@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -60,6 +61,28 @@ const READ_TIMEOUT_MS = 2 * 60_000;
 export function backupFile(dir: string, huskId: string): string {
   const hash = new Bun.CryptoHasher("sha256").update(huskId).digest("hex");
   return join(dir, `${hash}.backup`);
+}
+
+/**
+ * The marker file of a husk that stopped while its guest did not answer
+ * (#1052). The stop wrote no backup, so the VM disk holds work that no
+ * backup has. A `delete` with `keepBackup` then fails, so the VM is not
+ * removed without a backup.
+ */
+export function unbackedFile(dir: string, huskId: string): string {
+  const hash = new Bun.CryptoHasher("sha256").update(huskId).digest("hex");
+  return join(dir, `${hash}.unbacked`);
+}
+
+/** Writes the marker file `unbackedFile`. */
+export function markUnbacked(file: string): void {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${new Date().toISOString()}\n`);
+}
+
+/** True if the marker file `unbackedFile` exists. */
+export function isUnbacked(file: string): boolean {
+  return existsSync(file);
 }
 
 function backupCommand(args: string[]): string[] {

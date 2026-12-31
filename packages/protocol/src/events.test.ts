@@ -14,6 +14,7 @@ import {
   DISCORD_DEFAULT_KINDS,
   DiscordEventKindSchema,
   EventCursorSchema,
+  type EventKind,
   EventKindSchema,
   HdEventKindSchema,
 } from "./event-kinds.ts";
@@ -236,8 +237,8 @@ describe("HdEventSchema", () => {
 
   test("a linked Discord author needs an HD user", () => {
     const { userId: _, ...author } = (
-      discordLinked as Extract<HdEvent, { kind: "discord.mention" }>
-    ).author as { userId: string };
+      discordLinked as unknown as { author: { userId: string } }
+    ).author;
     expect(HdEventSchema.safeParse({ ...discordLinked, author }).success).toBe(
       false,
     );
@@ -267,7 +268,7 @@ describe("wait_events", () => {
       limit: WAIT_EVENTS_MAX_LIMIT,
       threadIds: ["t-1", "t-2"],
       projectId: "p-1",
-      kinds: ["turn.ended", "discord.mention"],
+      kinds: ["turn.ended", "discord.mention"] as EventKind[],
     };
     expect(WaitEventsToolInputSchema.parse(input)).toEqual(input);
   });
@@ -291,7 +292,7 @@ describe("wait_events", () => {
 
   test("parses a result and refuses a bad one", () => {
     const result = {
-      events: [hdEvents[0], discordOutside],
+      events: [hdEvents[0] as HdEvent, discordOutside],
       cursor: 9,
       more: false,
       expired: false,
@@ -355,7 +356,7 @@ describe("subscribe_discord", () => {
       subscriberUserId: "user-1",
       guildId: SNOW,
       channelId: CHANNEL,
-      kinds: ["discord.mention"],
+      kinds: ["discord.mention" as const],
       createdAt: T,
       expiresAt: T,
       endedAt: null,
@@ -461,7 +462,7 @@ describe("event wakes", () => {
       wake: "event",
       eventKind: "discord.mention",
       seq: 4,
-    };
+    } as const;
     expect(WakeTurnSourceSchema.parse(source)).toEqual(source);
     expect(TurnSourceSchema.parse(source)).toEqual(source);
     expect(

@@ -341,7 +341,7 @@ function fields(
   return out;
 }
 
-test("no schema has a field for a grant, a token, or a secret, except the write-only Discord bot token body", () => {
+test("no schema has a field for a grant, a token, or a secret, except the write-only Discord bot token and link code bodies", () => {
   const all = new Set<string>();
   for (const [name, value] of Object.entries(integrations)) {
     if (name.endsWith("Schema") && typeof value === "object") {
@@ -360,10 +360,12 @@ test("no schema has a field for a grant, a token, or a secret, except the write-
   expect(all.has("IntegrationListResponseSchema.integrations[].name")).toBe(
     true,
   );
-  // The token goes in only in the body of the admin's PUT (#496).
+  // The token goes in only in the body of the admin's PUT (#496). The
+  // one-time link code of `/hd link` goes in only in the body of the user's
+  // POST (#1036 Q5). No response has either one.
   expect(
     [...all].filter((path) =>
       /grant|token|secret|code|verifier|password|value|hash/i.test(path),
     ),
-  ).toEqual(["PutDiscordBotSchema.botToken"]);
+  ).toEqual(["PostDiscordLinkSchema.code", "PutDiscordBotSchema.botToken"]);
 });

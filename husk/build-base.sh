@@ -164,7 +164,9 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   npm install -g @anthropic-ai/claude-code@2.1.337
   # opencode and pi (#1065). Before a bump, run the opt-in real tests of the
   # opencode harness (#1066) and the pi harness (#1069). Keep the version of
-  # @opencode-ai/plugin below the same as opencode-ai.
+  # @opencode-ai/plugin below the same as opencode-ai. At each opencode bump,
+  # check the allowlist of the opencode backup part (HOME_PARTS in
+  # husk/backup.mjs) against the files in its data folder (#1112).
   npm install -g opencode-ai@1.19.6 @mariozechner/pi-coding-agent@0.73.1
   # The catalog that opencode reads in place of a fetch of models.dev
   # (OPENCODE_MODELS_PATH, set by the opencode harness).

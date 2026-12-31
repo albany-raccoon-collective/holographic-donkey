@@ -1757,8 +1757,8 @@ function makeHarnessWork(host: ReturnType<typeof localHusks>) {
   writeFileSync(join(opencode, "storage/session/s1.json"), '{"id":"s1"}\n');
   mkdirSync(join(opencode, "repos/r1"), { recursive: true });
   writeFileSync(join(opencode, "repos/r1/HEAD"), "ref: main\n");
-  // Never in a backup (#1112): a credential, and folders that opencode
-  // makes again.
+  // Never in a backup (#1112): credentials, folders that opencode makes
+  // again, and a file that the allowlist does not name.
   writeFileSync(
     join(opencode, "auth.json"),
     '{"anthropic":{"type":"api","key":"test-token-not-real"}}\n',
@@ -1771,6 +1771,10 @@ function makeHarnessWork(host: ReturnType<typeof localHusks>) {
     mkdirSync(join(opencode, skipped), { recursive: true });
     writeFileSync(join(opencode, skipped, "x"), `skipped ${skipped}\n`);
   }
+  writeFileSync(join(opencode, "x.json"), "skipped unknown file\n");
+  // A name of the allowlist deeper in a folder that is not on it.
+  mkdirSync(join(opencode, "plans/storage"), { recursive: true });
+  writeFileSync(join(opencode, "plans/storage/p"), "skipped deep\n");
   const pi = join(home, PI_SESSIONS, "--workspace-repo--");
   mkdirSync(pi, { recursive: true });
   writeFileSync(join(pi, "s1.jsonl"), '{"type":"session"}\n');
@@ -1825,7 +1829,7 @@ test("a stop and a restore keep the opencode and pi-session parts, with a repo a
     ] as const) {
       expect(readFileSync(join(home, OPENCODE_DATA, name), "utf8")).toBe(text);
     }
-    // No auth.json, snapshot/, log/, or tool-output/ comes back (#1112).
+    // Only the names of the allowlist come back (#1112).
     expect(readdirSync(join(home, OPENCODE_DATA)).sort()).toEqual([
       "opencode.db",
       "opencode.db-shm",
@@ -1851,7 +1855,8 @@ test("a stop and a restore keep the opencode and pi-session parts, with a repo a
 test("an opencode or pi-session part over the limit fails the stop, as a session over the limit does (#1065)", async () => {
   const limit = backupLimitBytes("1");
   for (const [name, path] of [
-    ["opencode", OPENCODE_DATA],
+    // In storage/: the opencode part keeps only its allowlist (#1112).
+    ["opencode", `${OPENCODE_DATA}/storage`],
     ["pi-session", PI_SESSIONS],
     ["session", ".claude/projects/-workspace-repo"],
   ] as const) {

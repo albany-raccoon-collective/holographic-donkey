@@ -21,13 +21,12 @@
 //                         <repo> at <worktrees>/<id>
 //     worktree-changes    a file archive: for each <id>, its changes diff
 //     worktree-untracked  a file archive: for each <id>, its untracked diff
-//     opencode            <home>/.local/share/opencode/: the data folder of
-//                         opencode 1.19.6, with its DB opencode.db (and
-//                         -wal, -shm), storage/, and repos/ (#1065). Never
-//                         auth.json or mcp-auth.json, which can hold
-//                         credentials. Not
-//                         snapshot/, log/, or tool-output/, which opencode
-//                         makes again and which can be large (#1112).
+//     opencode            only opencode.db, opencode.db-wal, opencode.db-shm,
+//                         storage/, and repos/ in <home>/.local/share/opencode/,
+//                         the data folder of opencode 1.19.6 (#1065). Nothing
+//                         else in it, such as auth.json and mcp-auth.json,
+//                         which hold credentials, or a file that a later
+//                         opencode adds (#1112).
 //     pi-session          <home>/.pi/agent/sessions/: the session folder of
 //                         pi 0.73.1 (#1065)
 //   A missing session, opencode, or pi-session folder gives no part.
@@ -83,20 +82,27 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 const SESSION = [".claude", "projects", "-workspace-repo"];
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
 /**
- * The parts of a backup from folders under <home>, with their paths and
- * the paths in them that the backup skips (see `archive`).
+ * The parts of a backup from folders under <home>, with their paths and the
+ * only top-level names in them that the backup keeps, or null for all (see
+ * `archive`).
  */
 const HOME_PARTS = [
-  ["session", SESSION, new Set()],
+  ["session", SESSION, null],
   [
     "opencode",
     [".local", "share", "opencode"],
-    // auth.json (provider logins) and mcp-auth.json (MCP OAuth tokens and
-    // client secrets) never leave the husk (#1112). opencode makes the
-    // folders again.
-    new Set(["auth.json", "mcp-auth.json", "snapshot", "log", "tool-output"]),
+    // An allowlist, so no credential file (auth.json, mcp-auth.json) and
+    // no file that a later opencode adds leaves the husk (#1112). Check it
+    // at each opencode bump (husk/build-base.sh).
+    new Set([
+      "opencode.db",
+      "opencode.db-wal",
+      "opencode.db-shm",
+      "storage",
+      "repos",
+    ]),
   ],
-  ["pi-session", [".pi", "agent", "sessions"], new Set()],
+  ["pi-session", [".pi", "agent", "sessions"], null],
 ];
 /** The parts of a backup with no repo (#1032). */
 const FILES_PARTS = [
@@ -225,10 +231,11 @@ function isRealDir(base, parts) {
 
 /**
  * Writes the regular files under `root` to `file`. Returns the size, or -1
- * over `limit`. It does not go into a directory, and does not read a file,
- * whose path from `root` is in `skip`.
+ * over `limit`. It does not go into a directory whose path from `root` is
+ * in `skip`. If `only` is a set, it keeps only the files and directories
+ * directly in `root` whose names are in it.
  */
-function archive(root, file, limit, skip = new Set()) {
+function archive(root, file, limit, skip = new Set(), only = null) {
   const fd = openSync(file, "w", 0o600);
   let bytes = 0;
   const write = (data) => {
@@ -240,10 +247,10 @@ function archive(root, file, limit, skip = new Set()) {
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name);
       const rel = prefix ? `${prefix}/${name}` : name;
-      if (skip.has(rel)) continue;
+      if (only && !prefix && !only.has(name)) continue;
       const stat = lstatSync(path);
       if (stat.isDirectory()) {
-        walk(path, rel);
+        if (!skip.has(rel)) walk(path, rel);
         continue;
       }
       if (!stat.isFile()) continue;
@@ -413,9 +420,15 @@ function existsOrLink(path) {
  * directories are real.
  */
 function archiveSessionParts(parts, dir, repo, home, limit) {
-  for (const [name, path, skip] of HOME_PARTS) {
+  for (const [name, path, only] of HOME_PARTS) {
     if (isRealDir(home, path)) {
-      parts[name] = archive(join(home, ...path), join(dir, name), limit, skip);
+      parts[name] = archive(
+        join(home, ...path),
+        join(dir, name),
+        limit,
+        new Set(),
+        only,
+      );
     }
   }
   if (isRealDir(repo, ORB_BACKUP)) {

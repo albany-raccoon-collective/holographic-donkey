@@ -1192,29 +1192,88 @@ describe("the projects list and the project page (#1093)", () => {
     expect(() => button(page, "Delete")).toThrow();
   });
 
-  test("the page reads the project again while its template builds, and stops when it is ready", async () => {
-    const realSetInterval = globalThis.setInterval;
-    let tick: (() => void) | undefined;
-    globalThis.setInterval = ((fn: () => void) => {
-      tick = fn;
-      return 1;
+  /**
+   * Records each poll timer (BUILD_POLL_MS) that the page starts and clears.
+   * `live()` gives the timers that run now.
+   */
+  function fakePollTimers() {
+    const realSet = globalThis.setInterval;
+    const realClear = globalThis.clearInterval;
+    const timers = new Map<number, () => void>();
+    const started: number[] = [];
+    let next = 1000;
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      if (ms !== 5000) return realSet(fn, ms);
+      const id = next++;
+      timers.set(id, fn);
+      started.push(id);
+      return id;
     }) as unknown as typeof setInterval;
+    globalThis.clearInterval = ((id: number) => {
+      if (!timers.delete(id)) realClear(id);
+    }) as unknown as typeof clearInterval;
+    return {
+      started,
+      live: () => [...timers.values()],
+      restore() {
+        globalThis.setInterval = realSet;
+        globalThis.clearInterval = realClear;
+      },
+    };
+  }
+  const building = () =>
+    project({ template: { ...project().template, state: "building" } });
+
+  test("the page reads the project again while its template builds, and stops when it is ready", async () => {
+    const timers = fakePollTimers();
     try {
-      const page = await openPage(
-        project({ template: { ...project().template, state: "building" } }),
-      );
+      // A ready template starts no poll.
+      await openPage(project());
+      expect(timers.started).toHaveLength(0);
+      await unmount();
+
+      net = resetNetwork();
+      const page = await openPage(building());
       expect(page.textContent).toContain("Building at commit 9f3c2a1");
-      expect(tick).toBeDefined();
+      expect(timers.started).toHaveLength(1);
+      expect(timers.live()).toHaveLength(1);
       net.answer("GET /api/projects/proj-1", {
         status: 200,
         body: { project: project() },
       });
-      await step(() => tick?.());
+      await step(() => timers.live()[0]?.());
       await settle();
       expect(net.sent("GET /api/projects/proj-1")).toHaveLength(2);
       expect(page.textContent).toContain("Ready at commit 9f3c2a1");
+      expect(timers.live()).toHaveLength(0);
     } finally {
-      globalThis.setInterval = realSetInterval;
+      timers.restore();
+    }
+  });
+
+  test("the list reads the projects again while a row's template builds, and stops when it is ready", async () => {
+    const timers = fakePollTimers();
+    try {
+      await openList([project(), scratch]);
+      expect(timers.started).toHaveLength(0);
+      await unmount();
+
+      net = resetNetwork();
+      const page = await openList([building(), scratch]);
+      expect(rows(page)[0]?.textContent).toContain("Template building");
+      expect(timers.started).toHaveLength(1);
+      expect(timers.live()).toHaveLength(1);
+      net.answer("GET /api/projects", {
+        status: 200,
+        body: { projects: [project(), scratch] },
+      });
+      await step(() => timers.live()[0]?.());
+      await settle();
+      expect(net.sent("GET /api/projects")).toHaveLength(2);
+      expect(rows(page)[0]?.textContent).not.toContain("Template building");
+      expect(timers.live()).toHaveLength(0);
+    } finally {
+      timers.restore();
     }
   });
 });

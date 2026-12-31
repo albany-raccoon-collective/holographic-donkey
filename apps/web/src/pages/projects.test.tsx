@@ -651,4 +651,175 @@ describe("project template", () => {
     expect(page.textContent).not.toContain("Repository moved or renamed");
     expect(() => button(page, "Re-point")).toThrow();
   });
+
+  describe("a project with no repo (#1032)", () => {
+    const noRepo = {
+      ...project(me.id),
+      name: "Scratch",
+      repo: null,
+      baseBranch: null,
+      template: null,
+    };
+
+    async function openNoRepo(ownerUserId = me.id, connected = true) {
+      net.answer("GET /api/projects", {
+        status: 200,
+        body: { projects: [{ ...noRepo, ownerUserId }] },
+      });
+      net.answer(
+        "GET /api/github/repos",
+        connected
+          ? {
+              status: 200,
+              body: {
+                repos: [
+                  { repo: "owner/repo", private: false, defaultBranch: "main" },
+                ],
+              },
+            }
+          : {
+              status: 409,
+              body: {
+                error: {
+                  code: "github-not-connected",
+                  message: "Connect GitHub first.",
+                },
+              },
+            },
+      );
+      const page = await render(<ProjectsPage me={me} />);
+      await settle();
+      return page;
+    }
+
+    const card = (page: Element) =>
+      page.querySelector("ul.cards > li") as HTMLElement;
+
+    test("the card shows the name, and hides the panels that need a repo", async () => {
+      const page = await openNoRepo();
+      const item = card(page);
+      expect(item.querySelector("strong")?.textContent).toBe("Scratch");
+      expect(item.textContent).toContain(
+        "No repo: each husk starts with an empty work directory",
+      );
+      expect(item.textContent).toContain("2 CPUs, 4 GiB memory, 20 GiB disk");
+      expect(item.textContent).not.toContain("Base branch");
+      expect(item.textContent).not.toContain("pushes as");
+      expect(item.textContent).not.toContain("Setup template");
+      expect(item.textContent).not.toContain("Repository moved or renamed");
+      expect(item.querySelector(".nested-incus")).toBeNull();
+      expect(item.querySelector(".branch-warning")).toBeNull();
+      expect(() => button(item, "Rebuild")).toThrow();
+      expect(() => button(item, "Re-point")).toThrow();
+      // The panels that need no repo stay.
+      expect(item.textContent).toContain("Edit husk size");
+      expect(item.textContent).toContain("Store");
+      // The page asks GitHub for nothing about this project.
+      expect(net.sent("GET /api/projects/proj-1/branch-rules")).toHaveLength(0);
+    });
+
+    test("a project with a repo and a name shows the name and the repo", async () => {
+      net.answer("GET /api/projects", {
+        status: 200,
+        body: { projects: [{ ...project(me.id), name: "Main app" }] },
+      });
+      const page = await render(<ProjectsPage me={me} />);
+      await settle();
+      expect(card(page).querySelector("strong")?.textContent).toBe(
+        "Main app owner/repo",
+      );
+      expect(card(page).textContent).toContain("Base branch main");
+    });
+
+    test("New project with No repo sends only the name and the size", async () => {
+      const page = await openNoRepo();
+      const form = page.querySelector("form") as HTMLFormElement;
+      const radio = (label: string) =>
+        [...form.querySelectorAll("label.check")]
+          .find((l) => l.textContent?.startsWith(label))
+          ?.querySelector("input") as HTMLInputElement;
+      const nameInput = () =>
+        [...form.querySelectorAll("label")]
+          .find((l) => l.textContent?.startsWith("Name"))
+          ?.querySelector("input") as HTMLInputElement;
+      // With a repo, the name is optional.
+      expect(nameInput().required).toBe(false);
+      await step(() => radio("No repo").click());
+      expect(nameInput().required).toBe(true);
+      expect(nameInput().maxLength).toBe(100);
+      expect(form.querySelector("select")).toBeNull();
+      expect(form.textContent).not.toContain("Base branch");
+      expect(form.textContent).not.toContain("Push to GitHub as");
+      expect(form.textContent).not.toContain("Nested Incus");
+      expect(form.querySelector('input[type="checkbox"]')).toBeNull();
+
+      await step(() => typeInto(nameInput(), "  Scratch  "));
+      net.answer("POST /api/projects", {
+        status: 201,
+        body: { project: noRepo, branchRules: null },
+      });
+      await step(() => button(form, "Create project").click());
+      await settle();
+      expect(net.sent("POST /api/projects").map((r) => r.body)).toEqual([
+        {
+          name: "Scratch",
+          huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+        },
+      ]);
+      expect(nameInput().value).toBe("");
+    });
+
+    test("with no GitHub connection, the form makes a project with no repo", async () => {
+      const page = await openNoRepo(me.id, false);
+      expect(page.querySelector(".notice")?.textContent).toContain(
+        "You can make a project with no repo now.",
+      );
+      const form = page.querySelector("form") as HTMLFormElement;
+      expect(form).not.toBeNull();
+      expect(form.textContent).not.toContain("Source");
+      expect(form.querySelector("select")).toBeNull();
+      const input = form.querySelector("input:not([type])") as HTMLInputElement;
+      expect(input.required).toBe(true);
+      await step(() => typeInto(input, "Notes"));
+      net.answer("POST /api/projects", {
+        status: 201,
+        body: { project: noRepo, branchRules: null },
+      });
+      await step(() => button(form, "Create project").click());
+      await settle();
+      expect(net.sent("POST /api/projects").map((r) => r.body)).toEqual([
+        {
+          name: "Notes",
+          huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+        },
+      ]);
+    });
+
+    test("New project with a repo and a name sends the name, and with no name sends none", async () => {
+      const page = await openProjects(me.id);
+      const form = page.querySelector("form") as HTMLFormElement;
+      const select = form.querySelector("select") as HTMLSelectElement;
+      await step(() => {
+        select.value = "owner/repo";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      const input = form.querySelector("input:not([type])") as HTMLInputElement;
+      await step(() => typeInto(input, "Main app"));
+      net.answer("POST /api/projects", {
+        status: 201,
+        body: { project: project(me.id) },
+      });
+      await step(() => button(form, "Create project").click());
+      await settle();
+      expect(net.sent("POST /api/projects").map((r) => r.body)).toEqual([
+        {
+          name: "Main app",
+          repo: "owner/repo",
+          huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+          githubIdentity: "creator",
+          nestedIncus: false,
+        },
+      ]);
+    });
+  });
 });

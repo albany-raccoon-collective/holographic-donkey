@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   AdminHostListResponseSchema,
   HuskViewSchema,
+  ProjectViewSchema,
   UsageResponseSchema,
 } from "@holographic-donkey/protocol";
 import {
@@ -20,6 +21,7 @@ import {
   errorText,
   type Project,
   passkeyErrorText,
+  type Thread,
 } from "./api.ts";
 
 const ORIGIN = "http://localhost";
@@ -1066,6 +1068,56 @@ describe("error texts (#625)", () => {
     expect(passkeyErrorText(new ApiError(403, "forbidden", "x"))).toBe(
       errorText(new ApiError(403, "forbidden", "x")),
     );
+  });
+});
+
+describe("error texts (#1032)", () => {
+  test("project-has-no-repo says that the project has no repo", () => {
+    expect(
+      errorText(
+        new ApiError(409, "project-has-no-repo", "The project has no repo."),
+      ),
+    ).toBe(
+      "This project has no GitHub repository, so this action is not available.",
+    );
+  });
+});
+
+describe("fake API projects with no repo (#1032)", () => {
+  test("bob, with no GitHub, makes one; the routes that need a repo refuse it", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    const { project, branchRules } = await api.post<{
+      project: Project;
+      branchRules: unknown;
+    }>("/api/projects", { name: "Scratch" });
+    expect(project.name).toBe("Scratch");
+    expect(project.repo).toBeNull();
+    expect(project.baseBranch).toBeNull();
+    expect(project.template).toBeNull();
+    expect(branchRules).toBeNull();
+    expect(ProjectViewSchema.parse(project)).toEqual(project);
+    const code = (call: Promise<unknown>) =>
+      call.then(
+        () => null,
+        (cause: unknown) => (cause as ApiError).code,
+      );
+    const path = `/api/projects/${project.id}`;
+    expect(await code(api.get(`${path}/branch-rules`))).toBe(
+      "project-has-no-repo",
+    );
+    expect(await code(api.post(`${path}/rebuild`, {}))).toBe(
+      "project-has-no-repo",
+    );
+    expect(await code(api.patch(path, { nestedIncus: true }))).toBe(
+      "project-has-no-repo",
+    );
+    expect(await code(api.post("/api/projects", {}))).toBe("invalid-request");
+    const { thread } = await api.post<{ thread: Thread }>("/api/threads", {
+      projectId: project.id,
+    });
+    expect(thread.repo).toBeNull();
+    expect(thread.title).toBe("New thread on Scratch");
   });
 });
 

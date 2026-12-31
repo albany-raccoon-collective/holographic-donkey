@@ -21,7 +21,7 @@ import {
   type Section,
   threadState,
 } from "./threadGroups.ts";
-import { ErrorText, useLoad } from "./ui.tsx";
+import { ErrorText, threadRepoLabel, useLoad } from "./ui.tsx";
 
 /**
  * The page with the sidebar: the user's threads in groups, and the other
@@ -507,7 +507,7 @@ function ThreadLink({
             {stateMark}
           </span>
         )}
-        <span className="sidebar-repo">{thread.repo}</span>
+        <span className="sidebar-repo">{threadRepoLabel(thread)}</span>
         <span>
           · {thread.deletedAt ? "Deleted" : huskLabel(thread.husk, false)}
         </span>

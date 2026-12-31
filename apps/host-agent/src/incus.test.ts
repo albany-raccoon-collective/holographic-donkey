@@ -507,8 +507,12 @@ test.if(inGroup("a"))(
       expect([opencodeVersion.exitCode, opencodeVersion.stdout.trim()]).toEqual(
         [0, opencodePin],
       );
+      // pi 0.73.1 prints its version on stderr.
       const piVersion = await exec(["pi", "--version"]);
-      expect([piVersion.exitCode, piVersion.stdout.trim()]).toEqual([0, piPin]);
+      expect([
+        piVersion.exitCode,
+        `${piVersion.stdout}${piVersion.stderr}`.trim(),
+      ]).toEqual([0, piPin]);
       const plugin = await exec([
         "node",
         "-p",

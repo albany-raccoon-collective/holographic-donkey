@@ -56,6 +56,7 @@ import {
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import {
   AWAKE_LIMIT_MESSAGE,
+  DEFAULT_STOP_PROBE_TIMEOUT_MS,
   DEFAULT_STOP_WAKE_TIMEOUT_MS,
   type HeartbeatClock,
   HostAgent,
@@ -72,6 +73,7 @@ import {
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import {
+  type ExecOutput,
   INCUS_LOST_REASON,
   IncusLostError,
   JobFailure,
@@ -258,6 +260,7 @@ async function setup(
     heartbeatClock?: HeartbeatClock;
     backupDir?: string;
     stopWakeTimeoutMs?: number;
+    stopProbeTimeoutMs?: number;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -277,6 +280,7 @@ async function setup(
     heartbeatClock: options.heartbeatClock,
     backupDir: options.backupDir,
     stopWakeTimeoutMs: options.stopWakeTimeoutMs,
+    stopProbeTimeoutMs: options.stopProbeTimeoutMs,
   });
   agents.push(agent);
   await agent.init();
@@ -2034,6 +2038,190 @@ test("the wake in a stop waits for the guest for the stop limit, and a wake for 
   expect(other.wakes).toEqual([
     { huskId: "husk-1", options: { guestTimeoutMs: 5_000 } },
   ]);
+});
+
+/**
+ * Makes the backup exec of husk-1 fail as in a guest that does not answer,
+ * and answers the probe `true` with `probe` (#1057).
+ */
+function deadBackup(
+  driver: FakeDriver,
+  probe: () => Promise<ExecOutput>,
+): void {
+  const exec = driver.exec.bind(driver);
+  driver.exec = async (huskId, command, options) => {
+    if (huskId !== "husk-1") return exec(huskId, command, options);
+    if (command.length === 1 && command[0] === "true") {
+      driver.execs.push({ huskId, command, options });
+      return probe();
+    }
+    if (command[0] === "node") {
+      driver.execs.push({ huskId, command, options });
+      throw new JobFailure(
+        "timeout",
+        "the command in husk-1 did not end within 600000 ms",
+      );
+    }
+    return exec(huskId, command, options);
+  };
+}
+
+const probeTimeout = () =>
+  Promise.reject(
+    new JobFailure("timeout", "the command in husk-1 did not end in time"),
+  );
+
+test("a stop of a running husk whose backup fails and whose guest does not answer the probe stops the VM with no new backup, writes the marker, and keeps the old backup (#1057)", async () => {
+  const host = await setupLocal();
+  const { cp, driver, agent, logs } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  // A stop and a wake leave an old backup file.
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  const file = backupFile(host.backupDir, "husk-1");
+  const old = readFileSync(file);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(agent.huskState("husk-1")).toBe("running");
+  const stops = driver.calls.get("stop:husk-1") ?? 0;
+  deadBackup(driver, probeTimeout);
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toEqual({
+    ok: true,
+    output: { kind: "stop", huskId: "husk-1", backup: null },
+  });
+  // The driver's stop force-stops the VM and sets the stopped limits.
+  expect(driver.calls.get("stop:husk-1")).toBe(stops + 1);
+  expect(driver.husks.get("husk-1")).toMatchObject({
+    state: "stopped",
+    shrunk: true,
+  });
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(readFileSync(file).equals(old)).toBe(true);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(true);
+  // One probe as root, with the default limit of 30 s.
+  const probes = driver.execs.filter(
+    (e) => e.command.length === 1 && e.command[0] === "true",
+  );
+  expect(probes).toEqual([
+    {
+      huskId: "husk-1",
+      command: ["true"],
+      options: { user: "root", timeoutMs: 30_000 },
+    },
+  ]);
+  expect(DEFAULT_STOP_PROBE_TIMEOUT_MS).toBe(30_000);
+  expect(
+    logs.filter((line) => line.startsWith("husk husk-1 stops with no backup")),
+  ).toEqual([
+    "husk husk-1 stops with no backup, because its guest does not answer after its backup failed: the command in husk-1 did not end within 600000 ms",
+  ]);
+  // A running husk is not paused again.
+  expect(driver.calls.get("pause:husk-1")).toBeUndefined();
+  // The marker makes a delete with keepBackup fail, as in #1052.
+  const kept = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(kept).toMatchObject({ ok: false, error: { code: "invalid-state" } });
+  expect(driver.calls.get("remove:husk-1")).toBeUndefined();
+});
+
+test("a stop of a running husk whose backup fails and whose guest answers the probe fails with the backup error, and the VM keeps running (#1057)", async () => {
+  const host = await setupLocal();
+  const { cp, driver, agent, logs } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  const file = backupFile(host.backupDir, "husk-1");
+  const old = readFileSync(file);
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  const stops = driver.calls.get("stop:husk-1") ?? 0;
+  deadBackup(driver, async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toEqual({
+    ok: false,
+    error: {
+      code: "timeout",
+      message: "the command in husk-1 did not end within 600000 ms",
+    },
+  });
+  expect(driver.calls.get("stop:husk-1")).toBe(stops);
+  expect(driver.husks.get("husk-1")?.state).toBe("running");
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(readFileSync(file).equals(old)).toBe(true);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(false);
+  expect(
+    driver.execs.filter(
+      (e) => e.command.length === 1 && e.command[0] === "true",
+    ),
+  ).toHaveLength(1);
+  expect(
+    logs.filter((line) => line.startsWith("husk husk-1 stops with no backup")),
+  ).toEqual([]);
+});
+
+test("a probe that exits with an error counts as a guest that does not answer, and the probe uses stopProbeTimeoutMs (#1057)", async () => {
+  const driver = new FakeDriver();
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-probe-"));
+  const { cp, agent } = await setup({
+    driver,
+    backupDir,
+    stopProbeTimeoutMs: 5_000,
+  });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  deadBackup(driver, async () => ({
+    exitCode: 255,
+    stdout: "",
+    stderr: "Error: VM agent isn't currently running",
+  }));
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toEqual({
+    ok: true,
+    output: { kind: "stop", huskId: "husk-1", backup: null },
+  });
+  expect(driver.husks.get("husk-1")?.state).toBe("stopped");
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(existsSync(unbackedFile(backupDir, "husk-1"))).toBe(true);
+  expect(
+    driver.execs
+      .filter((e) => e.command.length === 1 && e.command[0] === "true")
+      .map((e) => e.options.timeoutMs),
+  ).toEqual([5_000]);
+});
+
+test("a stop of a running husk whose guest does not answer and whose force-stop fails does not pause the VM, and the husk stays running (#1057)", async () => {
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (action === "stop") throw new Error("incus stop failed");
+    },
+  });
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-probe-"));
+  const { cp, agent } = await setup({ driver, backupDir });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  deadBackup(driver, probeTimeout);
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toMatchObject({
+    ok: false,
+    error: { message: "incus stop failed" },
+  });
+  expect(driver.calls.get("pause:husk-1")).toBeUndefined();
+  expect(driver.husks.get("husk-1")?.state).toBe("running");
+  expect(agent.huskState("husk-1")).toBe("running");
 });
 
 test("a restore exec that times out gives restore-failed and keeps the backup", async () => {

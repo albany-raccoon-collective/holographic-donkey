@@ -6,6 +6,7 @@ import {
   type Thread,
   type User,
 } from "./api.ts";
+import { GuideLink } from "./guide.tsx";
 import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
@@ -279,6 +280,7 @@ export function Shell({
           <h2 className="sidebar-label">Settings</h2>
           {links.map(([to, label]) => navLink(to, label))}
           {user.isAdmin && navLink("/admin", "Admin")}
+          <GuideLink page="README.md">Help</GuideLink>
           <div className="sidebar-user">
             <span className="grow muted">{user.displayName}</span>
             <button type="button" className="link" onClick={onLogout}>

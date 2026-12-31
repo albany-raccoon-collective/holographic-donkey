@@ -500,7 +500,16 @@ async function stopAndKeepBackup(
   await cp.sendJob("chocolate", { kind: "delete", huskId, keepBackup: true });
 }
 
-async function setupLocal(options: { backupLimitBytes?: number } = {}) {
+async function setupLocal(
+  options: {
+    backupLimitBytes?: number;
+    env?: ConstructorParameters<typeof FakeControlPlane>[0] extends infer O
+      ? O extends { env?: infer E }
+        ? E
+        : never
+      : never;
+  } = {},
+) {
   const host = localHusks();
   const logs: string[] = [];
   const agent = new HostAgent({
@@ -513,7 +522,7 @@ async function setupLocal(options: { backupLimitBytes?: number } = {}) {
   });
   agents.push(agent);
   await agent.init();
-  const cp = new FakeControlPlane({ tokens: projectTokens });
+  const cp = new FakeControlPlane({ tokens: projectTokens, env: options.env });
   const wire = link(cp);
   expect((await agent.connect(wire.hostEnd)).type).toBe("register.accepted");
   await settle();
@@ -1449,6 +1458,70 @@ test("a restore that fails gives restore-failed and keeps the backup", async () 
     state: "failed",
   });
   expect(wire.invalid).toEqual([]);
+});
+
+test("a spawn that fails after its restore ended stops the VM and keeps it, because the restore removed the backup file (#1029)", async () => {
+  const host = await setupLocal({
+    env: (request) =>
+      request.huskId === "husk-2"
+        ? { ok: false, error: { code: "unavailable", message: "env broke" } }
+        : { ok: true, entries: [], portalUrl: null, threadId: null },
+  });
+  const { cp, driver, agent } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(existsSync(file)).toBe(true);
+
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(result.ok).toBe(false);
+  // The restore ended, so the backup file is gone, and the VM holds the
+  // work: it is stopped, not removed.
+  expect(existsSync(file)).toBe(false);
+  expect(driver.husks.get("husk-2")?.state).toBe("stopped");
+  expect(driver.calls.get("remove:husk-2")).toBeUndefined();
+  expect(agent.huskState("husk-2")).toBe("failed");
+  expect(readFileSync(join(host.repo("husk-2"), "feature.txt"), "utf8")).toBe(
+    "unpushed\n",
+  );
+});
+
+test("a stop of a paused husk whose wake fails pauses the VM again, so it does not run while the husk is paused (#1029)", async () => {
+  let failWake = false;
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (action !== "wake" || !failWake) return;
+      // As `incus start` that unfroze the VM, then a guest that did not answer.
+      const husk = driver.husks.get("husk-1");
+      if (husk) husk.state = "running";
+      throw new JobFailure(
+        "timeout",
+        "VM husk-1 did not answer incus exec within 600000 ms",
+      );
+    },
+  });
+  const { cp, agent } = await setup({ driver });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  failWake = true;
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toMatchObject({ ok: false, error: { code: "timeout" } });
+  expect(driver.husks.get("husk-1")?.state).toBe("paused");
+  expect(agent.huskState("husk-1")).toBe("paused");
+  // The next stop wakes the VM from paused again.
+  failWake = false;
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  expect(driver.calls.get("wake:husk-1")).toBe(2);
 });
 
 test("a restore exec that times out gives restore-failed and keeps the backup", async () => {
@@ -3070,6 +3143,56 @@ test("a failed spawn reports the husk as failed with a reason", async () => {
   const failed = cp.stateReports.at(-1);
   expect(failed?.state).toBe("failed");
   expect(failed?.reason).toContain("repository not found");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a spawn whose VM does not answer in the boot time limit removes the VM, so it cannot boot later and run with no husk (#1029)", async () => {
+  // As the Incus driver does: the copy and `incus start` made the VM, then
+  // the wait for the guest agent timed out.
+  const driver: FakeDriver = new FakeDriver({
+    before: (action, huskId) => {
+      if (action !== "spawn") return;
+      driver.husks.set(huskId, {
+        state: "running",
+        template: "template-project-1",
+        size: project.huskSize,
+      });
+      throw new JobFailure(
+        "timeout",
+        `VM ${huskId} did not answer incus exec within 600000 ms`,
+      );
+    },
+  });
+  const { cp, agent, wire } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result).toMatchObject({ ok: false, error: { code: "timeout" } });
+  expect(driver.husks.has("husk-1")).toBe(false);
+  expect(driver.calls.get("remove:husk-1")).toBe(1);
+  // The husk stays failed with its reason; the control plane keeps it.
+  expect(agent.huskState("husk-1")).toBe("failed");
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    state: "failed",
+  });
+  expect(cp.stateReports.at(-1)?.reason).toContain("did not answer");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a spawn whose VM removal fails after a failed spawn logs it and still fails the husk (#1029)", async () => {
+  const logs: string[] = [];
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (action === "spawn") throw new Error("the copy broke");
+      if (action === "remove") throw new Error("incus delete broke");
+    },
+  });
+  const { cp, wire } = await setup({ driver, log: (m) => logs.push(m) });
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result.ok).toBe(false);
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(logs).toContain(
+    "could not remove the VM of husk husk-1 after its spawn failed: incus delete broke",
+  );
   expect(wire.invalid).toEqual([]);
 });
 

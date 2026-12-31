@@ -20,6 +20,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../api.ts";
+import { GuideLink } from "../guide.tsx";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
@@ -105,6 +106,9 @@ export function IntegrationsPage() {
   return (
     <>
       <h1>Integrations</h1>
+      <p className="muted">
+        <GuideLink page="integrations.md">Read the guide</GuideLink>.
+      </p>
       {resultBanner(result)}
       <p className="muted">
         Agents in the threads you send to can use an integration that you

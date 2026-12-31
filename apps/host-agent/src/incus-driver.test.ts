@@ -768,6 +768,60 @@ esac
   }
 });
 
+for (const status of ["Running", "Frozen", "Stopped"] as const) {
+  test(`a wake of a VM that is ${status} ${status === "Running" ? "does not run incus start, which fails on a running VM," : "runs incus start"} and waits for the guest (#1029)`, async () => {
+    const name = vmName("husk-1");
+    const path = join(dir, `incus-wake-${status}`);
+    writeFileSync(
+      path,
+      `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/${name}"*) echo '{"name":"${name}","status":"${status}","config":{}}' ;;
+  *" start "*) if [ ${status} = Running ]; then echo 'Error: The instance is already running' >&2; exit 1; fi ;;
+esac
+`,
+    );
+    chmodSync(path, 0o755);
+    writeFileSync(log, "");
+    const driver = new IncusDriver({ project: "p", incus: path });
+    await driver.wake("husk-1");
+    const calls = readFileSync(log, "utf8");
+    expect(calls.includes(` start -- ${name}`)).toBe(status !== "Running");
+    expect(calls).toContain(` -- ${name} -- true`);
+  });
+}
+
+test("list gives only the VMs whose name is the VM name of their husk ID, never a template or the base VM (#1029)", async () => {
+  const husk = vmName("husk-1");
+  const instances = [
+    { name: husk, status: "Running", config: { "user.hd.husk-id": "husk-1" } },
+    {
+      name: "tpl-project-1",
+      status: "Stopped",
+      config: { "user.hd.husk-id": "husk-2" },
+    },
+    {
+      name: "husk-base",
+      status: "Running",
+      config: { "user.hd.husk-id": "husk-3" },
+    },
+    { name: "husk-other", status: "Running", config: {} },
+  ];
+  const incus = join(dir, "incus-list-1029");
+  writeFileSync(
+    incus,
+    `#!/bin/sh
+case "$*" in
+  *"/1.0/instances?recursion=1"*) echo '${JSON.stringify(instances)}' ;;
+esac
+`,
+  );
+  chmodSync(incus, 0o755);
+  const driver = new IncusDriver({ project: "p", incus });
+  expect(await driver.list()).toEqual([{ huskId: "husk-1", state: "running" }]);
+});
+
 test("a spawn becomes no-capacity only when Incus refuses the copy for the project quota (#669)", async () => {
   const name = vmName("husk-1");
   const errors: [string, string | undefined][] = [

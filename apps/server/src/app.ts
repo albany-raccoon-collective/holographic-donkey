@@ -373,6 +373,7 @@ export function createApp(deps: AppDeps): App {
     },
     capacity: (hostId) => turns.capacityReported(hostId),
     disconnected: (hostId) => turns.hostDisconnected(hostId),
+    reconcileHusks: (hostId) => turns.husks.reconcile(hostId),
   };
   // A restart counts as a disconnect of each host with husks (#763).
   void turns

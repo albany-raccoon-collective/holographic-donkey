@@ -12,6 +12,7 @@ import {
   type HuskMcp,
   type HuskMcpResult,
   type HuskServicesReport,
+  type HuskState,
   type HuskStateReport,
   type HuskWake,
   type HuskWakeResult,
@@ -91,6 +92,12 @@ export interface HubHandlers {
   capacity(hostId: string): void;
   /** Called after a host registers and its pending jobs are resent. */
   registered(hostId: string): Promise<void>;
+  /**
+   * Called after a host registers, with its husks in `reportedHusks`. The
+   * handler brings each husk VM to the state of its row (#1029). The hub
+   * does not wait for it.
+   */
+  reconcileHusks?(hostId: string): Promise<void>;
   disconnected(hostId: string): void;
 }
 
@@ -105,6 +112,11 @@ interface Connection {
   capacity?: Capacity;
   /** The instance kind from `register` (#56 D7). It cannot change on a connection. */
   instanceKind?: InstanceKind;
+  /**
+   * The state of each husk that the host reported on this connection: the
+   * `register` list, then each `husk.state` (#1029).
+   */
+  reported: Map<string, HuskState>;
   /** Open channels on this connection. */
   channels: Map<number, StreamChannel>;
   nextChannelId: number;
@@ -112,6 +124,21 @@ interface Connection {
   timer?: ReturnType<typeof setInterval>;
   /** Frames are handled one at a time, in order. */
   queue: Promise<void>;
+}
+
+/**
+ * True when a host reports a husk in a state that is more awake than the
+ * state of its row: a failed row with any live state, a stopped row with a
+ * paused or running VM, or a paused row with a running VM (#1029). A
+ * `creating` report counts as awake, as Incus reports a VM that starts.
+ */
+export function moreAwake(reported: string, row: string): boolean {
+  const awake = ["creating", "running"];
+  if (row === "failed") return reported !== "failed" && reported !== "deleted";
+  if (row === "stopped")
+    return reported === "paused" || awake.includes(reported);
+  if (row === "paused") return awake.includes(reported);
+  return false;
 }
 
 /** The rule of `HostHub.isVmHost`, for one connection. */
@@ -220,6 +247,7 @@ export class HostHub {
       hostId,
       transport,
       registered: false,
+      reported: new Map(),
       channels: new Map(),
       nextChannelId: 1,
       lastHeardAt: this.now(),
@@ -346,6 +374,19 @@ export class HostHub {
   isVmHost(hostId: string): boolean {
     const connection = this.connections.get(hostId);
     return connection !== undefined && runsVms(connection);
+  }
+
+  /**
+   * The husks that a connected and registered host reported, with the state
+   * of its last report for each (#1029). A deleted husk is not in it.
+   */
+  reportedHusks(hostId: string): { huskId: string; state: HuskState }[] {
+    const connection = this.connections.get(hostId);
+    if (!connection?.registered) return [];
+    return [...connection.reported].map(([huskId, state]) => ({
+      huskId,
+      state,
+    }));
   }
 
   /** The hosts that are connected and registered. */
@@ -600,6 +641,11 @@ export class HostHub {
     // such as `templates.prune`, goes before `register.accepted`.
     connection.registered = true;
     connection.registeredAt = this.now();
+    // Set with the register, so a sweep after `register.accepted` reads
+    // this list (#1029).
+    connection.reported = new Map(
+      message.husks.map((husk) => [husk.huskId, husk.state]),
+    );
     connection.instanceKind = message.instanceKind;
     this.refusedProtocol.delete(connection.hostId);
     this.send(connection, {
@@ -623,6 +669,13 @@ export class HostHub {
     await this.reconcile(connection.hostId, message.husks);
     await this.jobs.resendPending(connection.hostId);
     await this.handlers?.registered(connection.hostId);
+    // Jobs can take minutes, so the register does not wait for them.
+    void this.handlers?.reconcileHusks?.(connection.hostId).catch((error) =>
+      this.log.error("husk reconcile failed", {
+        hostId: connection.hostId,
+        error,
+      }),
+    );
   }
 
   /** Sends `register.rejected` if the host's protocol version is not ours. */
@@ -678,7 +731,14 @@ export class HostHub {
         });
         continue;
       }
-      if (known.state !== husk.state) {
+      // A VM that is more awake than its paused, stopped, or failed row
+      // keeps the row's state: `reconcileHusks` brings the VM to the row's
+      // state, or deletes or stops it (#1029). Before, the row took the
+      // VM's state, so a failed husk ran again with no turn.
+      if (
+        known.state !== husk.state &&
+        !moreAwake(husk.state, known.state as string)
+      ) {
         await this.handlers?.huskState(hostId, {
           type: "husk.state",
           huskId: husk.huskId,
@@ -740,6 +800,9 @@ export class HostHub {
         return;
       }
       case "husk.state": {
+        if (message.state === "deleted")
+          connection.reported.delete(message.huskId);
+        else connection.reported.set(message.huskId, message.state);
         const husk = await one(
           this.db,
           "SELECT 1 FROM husks WHERE id = $1 AND host_id = $2",

@@ -3,7 +3,9 @@ import {
   AgentRunnerInputSchema,
   AgentRunnerOutputLineSchema,
   CLAUDE_CODE_CAPABILITIES,
+  type HarnessCapabilities,
   HarnessCapabilitiesSchema,
+  type RunnerAccepts,
   RunnerAcceptsSchema,
   type RunnerHarness,
   runnerAcceptsHarness,
@@ -50,16 +52,17 @@ const start: TurnStart = {
   ghToken: null,
 };
 
+const opencodeCapabilities: HarnessCapabilities = {
+  subscriptionCredential: false,
+  nativeMcp: true,
+  projectMcpJson: false,
+  worktreeSubagents: false,
+  textDeltas: true,
+  efforts: ["high", "max"],
+};
 const opencode: RunnerHarness = {
   id: "opencode",
-  capabilities: {
-    subscriptionCredential: false,
-    nativeMcp: true,
-    projectMcpJson: false,
-    worktreeSubagents: false,
-    textDeltas: true,
-    efforts: ["high", "max"],
-  },
+  capabilities: opencodeCapabilities,
 };
 
 describe("HarnessSchema", () => {
@@ -123,7 +126,7 @@ describe("turn.start harness", () => {
 
 describe("runner.accepts harnesses", () => {
   test("parses a report with harnesses and capabilities", () => {
-    const report = {
+    const report: RunnerAccepts = {
       type: "runner.accepts",
       turnStartFields: ["harness"],
       harnesses: [
@@ -135,7 +138,7 @@ describe("runner.accepts harnesses", () => {
     expect(AgentRunnerOutputLineSchema.parse(report)).toEqual(report);
     expect(runnerHarnesses(RunnerAcceptsSchema.parse(report))).toEqual([
       { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
-      { id: "opencode", capabilities: opencode.capabilities },
+      { id: "opencode", capabilities: opencodeCapabilities },
     ]);
   });
 
@@ -145,7 +148,7 @@ describe("runner.accepts harnesses", () => {
       turnStartFields: ["effort"],
     });
     expect(old.harnesses).toBeUndefined();
-    const only = [
+    const only: ReturnType<typeof runnerHarnesses> = [
       { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
     ];
     expect(runnerHarnesses(old)).toEqual(only);
@@ -187,7 +190,7 @@ describe("runner.accepts harnesses", () => {
           id: "pi",
           futureField: 1,
           capabilities: {
-            ...opencode.capabilities,
+            ...opencodeCapabilities,
             nativeMcp: false,
             efforts: ["low", "ultra"],
             futureCapability: true,
@@ -200,7 +203,7 @@ describe("runner.accepts harnesses", () => {
       {
         id: "pi",
         capabilities: {
-          ...opencode.capabilities,
+          ...opencodeCapabilities,
           nativeMcp: false,
           efforts: ["low"],
         },
@@ -218,12 +221,10 @@ describe("runner.accepts harnesses", () => {
       { ...good, harnesses: null },
       { ...good, harnesses: "opencode" },
       { ...good, harnesses: [opencode, opencode] },
-      { ...good, harnesses: [{ id: "", capabilities: opencode.capabilities }] },
+      { ...good, harnesses: [{ id: "", capabilities: opencodeCapabilities }] },
       {
         ...good,
-        harnesses: [
-          { id: "x".repeat(65), capabilities: opencode.capabilities },
-        ],
+        harnesses: [{ id: "x".repeat(65), capabilities: opencodeCapabilities }],
       },
       { ...good, harnesses: [{ id: "opencode" }] },
       {
@@ -240,7 +241,7 @@ describe("runner.accepts harnesses", () => {
   });
 
   test("refuses bad capabilities", () => {
-    const caps = opencode.capabilities;
+    const caps = opencodeCapabilities;
     const bads: unknown[] = [
       { ...caps, nativeMcp: "yes" },
       { ...caps, subscriptionCredential: undefined },

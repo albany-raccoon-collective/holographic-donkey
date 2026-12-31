@@ -429,7 +429,7 @@ describe("Discord link and router", () => {
       enabled: true,
       projectId: "p-discord",
       threadId: "t-router",
-      billedUserId: "user-admin",
+      threadCreatorUserId: "user-admin",
     };
     expect(DiscordRouterViewSchema.parse(router)).toEqual(router);
     expect(
@@ -437,11 +437,27 @@ describe("Discord link and router", () => {
         enabled: false,
         projectId: null,
         threadId: null,
-        billedUserId: null,
+        threadCreatorUserId: null,
       }).enabled,
     ).toBe(false);
     expect(
       DiscordRouterViewSchema.safeParse({ ...router, rateLimit: 10 }).success,
+    ).toBe(false);
+    // The router thread and its creator (the payer) come together.
+    expect(
+      DiscordRouterViewSchema.safeParse({
+        ...router,
+        threadCreatorUserId: null,
+      }).success,
+    ).toBe(false);
+    expect(
+      DiscordRouterViewSchema.safeParse({ ...router, threadId: null }).success,
+    ).toBe(false);
+    expect(
+      DiscordRouterViewSchema.safeParse({
+        ...router,
+        billedUserId: "user-admin",
+      }).success,
     ).toBe(false);
     expect(PutDiscordRouterSchema.parse({ enabled: false })).toEqual({
       enabled: false,
@@ -450,7 +466,7 @@ describe("Discord link and router", () => {
     expect(
       PutDiscordRouterSchema.safeParse({
         enabled: true,
-        billedUserId: "user-2",
+        threadCreatorUserId: "user-2",
       }).success,
     ).toBe(false);
   });

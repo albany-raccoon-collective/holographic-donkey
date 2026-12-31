@@ -236,33 +236,54 @@ export type DiscordLinkResponse = z.infer<typeof DiscordLinkResponseSchema>;
 export const DISCORD_PROJECT_NAME = "Discord";
 
 /**
- * The router settings (Q6), in the response of `GET` and
- * `PUT /api/admin/integrations/discord/router`. When the bot is configured,
- * the integration makes the project `DISCORD_PROJECT_NAME` (with no repo,
- * #1032) and its one router thread, which is public to all users. Each
- * mention of the bot in an allowlisted channel with no Discord subscription
- * goes to the router thread. No user makes or manages the project.
+ * The router settings (Q6, and the decision on #1043: B for both), in the
+ * response of `GET` and `PUT /api/admin/integrations/discord/router`. When
+ * the bot is configured, the integration makes the project
+ * `DISCORD_PROJECT_NAME` (with no repo, #1032). No user makes or manages the
+ * project. The first `PUT` with `enabled: true` makes its one router thread,
+ * which is public to all users. The creator of that thread is the admin of
+ * that `PUT`: never a system user, and never no creator.
  *
- * Billing (credential line): each router turn is billed to
- * `billedUserId`, the admin who turned the router on. That `PUT` with
- * `enabled: true` is the action of that admin to pay for the router. The
+ * Channels: each mention of the bot in a channel with no Discord
+ * subscription goes to the router thread. This is so in each channel that
+ * the bot can see, also in a channel that is not on the allowlist of a
+ * project. The allowlist is only for Discord subscriptions
+ * (`subscribe_discord`). Discord text in a router wake is data, between
+ * boundary lines, as in each other wake (`formatEventLines()`).
+ *
+ * Billing (credential line): each router turn is billed to the router
+ * thread's creator, `threadCreatorUserId`. The `PUT` that made the thread is
+ * the action of that admin to pay for the router. A later `PUT` that turns
+ * the router off and on again, also by another admin, does not change the
+ * payer. The payer changes only when the router thread is made again. The
  * Discord author never pays, and never chooses who pays.
  * - `enabled`: false stops all router turns at once. No rate limits apply
  *   (Q8), so this switch is the stop.
- * - `projectId` and `threadId`: null until the integration made them.
- * - `billedUserId`: null while the router was never on.
+ * - `projectId`: null until the integration made the project.
+ * - `threadId` and `threadCreatorUserId`: both null until the first `PUT`
+ *   with `enabled: true` made the router thread, then both set.
  */
-export const DiscordRouterViewSchema = z.strictObject({
-  enabled: z.boolean(),
-  projectId: IdSchema.nullable(),
-  threadId: IdSchema.nullable(),
-  billedUserId: IdSchema.nullable(),
-});
+export const DiscordRouterViewSchema = z
+  .strictObject({
+    enabled: z.boolean(),
+    projectId: IdSchema.nullable(),
+    threadId: IdSchema.nullable(),
+    threadCreatorUserId: IdSchema.nullable(),
+  })
+  .refine(
+    (view) => (view.threadId === null) === (view.threadCreatorUserId === null),
+    {
+      message: "threadId and threadCreatorUserId are both null or both set.",
+      path: ["threadCreatorUserId"],
+    },
+  );
 export type DiscordRouterView = z.infer<typeof DiscordRouterViewSchema>;
 
 /**
  * The body of `PUT /api/admin/integrations/discord/router`. Only an admin
- * can call it. `enabled: true` makes the caller `billedUserId`.
+ * can call it. The first call with `enabled: true` makes the router thread,
+ * with the caller as its creator, who pays for each router turn. A later
+ * call does not change the creator.
  */
 export const PutDiscordRouterSchema = z.strictObject({ enabled: z.boolean() });
 export type PutDiscordRouterRequest = z.infer<typeof PutDiscordRouterSchema>;

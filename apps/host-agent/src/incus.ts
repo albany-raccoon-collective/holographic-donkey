@@ -382,12 +382,18 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
 
   async list(): Promise<{ huskId: string; state: HuskState }[]> {
     const instances = (await this.query("/1.0/instances?recursion=1")) as {
+      name: string;
       status: string;
       config: Record<string, string>;
     }[];
+    // Only a VM with the name of its husk ID is a husk, never a template
+    // (`tpl-*`) or the base VM (#1029). The control plane acts on each
+    // husk in this list.
     return instances.flatMap((instance) => {
       const huskId = instance.config[HUSK_ID_KEY];
-      return huskId ? [{ huskId, state: huskState(instance.status) }] : [];
+      return huskId && instance.name === vmName(huskId)
+        ? [{ huskId, state: huskState(instance.status) }]
+        : [];
     });
   }
 
@@ -531,7 +537,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
 
   async wake(huskId: string): Promise<void> {
     const name = vmName(huskId);
-    const { config } = await this.existing(huskId);
+    const { status, config } = await this.existing(huskId);
     const saved = config[SIZE_KEY];
     if (saved) {
       const { cpu, memory } = JSON.parse(saved) as {
@@ -566,8 +572,11 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       });
       await this.run(["config", "unset", "--", name, SIZE_KEY]);
     }
-    // `incus start` resumes a frozen VM and boots a stopped one.
-    await this.run(["start", "--", name]);
+    // `incus start` resumes a frozen VM and boots a stopped one. It fails
+    // on a VM that runs, and a VM can run while the host agent has it as
+    // paused, such as after Incus started it again (#1029). Then a stop
+    // and a delete must not fail, so only wait for the guest.
+    if (status !== "Running") await this.run(["start", "--", name]);
     await this.waitForAgent(name);
     await this.waitForDns(name);
   }

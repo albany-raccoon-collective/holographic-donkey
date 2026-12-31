@@ -789,7 +789,17 @@ export class HostAgent {
             // A stop of a stopped husk only makes sure of the shrink.
             if (this.husks.get(huskId) !== "stopped") {
               if (this.husks.get(huskId) === "paused") {
-                await this.driver.wake(huskId);
+                await this.driver.wake(huskId).catch(async (error) => {
+                  // `incus start` can unfreeze the VM before the wait for
+                  // its guest fails. Freeze it again, so it does not run
+                  // while the husk is paused (#1029).
+                  await this.driver.pause(huskId).catch((pauseError) => {
+                    this.log(
+                      `could not pause husk ${huskId} again after its wake for a stop failed: ${errorMessage(pauseError)}`,
+                    );
+                  });
+                  throw error;
+                });
                 this.setState(huskId, "running");
               }
               backup = await writeBackup(
@@ -928,6 +938,25 @@ export class HostAgent {
         this.roomChanged(false);
         void this.sendCapacity(true);
         throw error;
+      }
+      // A spawn can fail after Incus made the VM, as when the guest does
+      // not answer within the boot time limit. The VM then boots later and
+      // runs with no husk that uses it (#1029). No turn ran in it, so
+      // remove it. But a restore that ended removed its backup file, so
+      // then the VM holds the only copy of the work: stop it and keep it.
+      // The husk stays failed, so the control plane keeps the reason.
+      if (restored) {
+        await this.driver.stop(huskId).catch((stopError) => {
+          this.log(
+            `could not stop the VM of husk ${huskId} after its spawn failed: ${errorMessage(stopError)}`,
+          );
+        });
+      } else {
+        await this.driver.remove(huskId).catch((removeError) => {
+          this.log(
+            `could not remove the VM of husk ${huskId} after its spawn failed: ${errorMessage(removeError)}`,
+          );
+        });
       }
       this.setState(huskId, "failed", `spawn failed: ${errorMessage(error)}`);
       this.roomChanged(false);

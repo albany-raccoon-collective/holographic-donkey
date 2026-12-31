@@ -211,9 +211,12 @@ export interface BranchProtection {
 /**
  * Whether a husk or a build may ask for a token with `requested`: the
  * project's repo, or one of its earlier names, which clones made before a
- * re-point still use. The token is always for the current repo.
+ * re-point still use. The token is always for the current repo. False for a
+ * project with no repo.
  */
 export function repoAllowed(project: Row, requested: string): boolean {
+  // A project with no repo (#1032) allows no repo. Callers refuse it first.
+  if (project.repo === null) return false;
   const names = [
     project.repo as string,
     ...(project.previous_repos as string[]),

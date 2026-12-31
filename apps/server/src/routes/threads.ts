@@ -286,7 +286,7 @@ function buildView(
   return {
     id: row.id as string,
     projectId: row.project_id as string,
-    repo: row.repo as string,
+    repo: (row.repo as string | null) ?? null,
     title: row.title as string,
     creatorUserId: row.creator_user_id as string,
     /** The thread whose agent started this thread in a husk call, or null (#370). */

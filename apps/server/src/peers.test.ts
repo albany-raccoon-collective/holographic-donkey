@@ -989,6 +989,30 @@ describe("the peer tools", () => {
     });
   });
 
+  test('a message from a thread of a project with no repo has repo "" in its meta, so an older peer-channel parses it (#1032)', async () => {
+    const { alice } = await fixture();
+    const made = await alice.client.req("POST", "/api/projects", {
+      name: "Notes",
+    });
+    expect(made.status).toBe(201);
+    const thread = await newThread(alice, made.body.project.id, "No repo");
+    const peer = await makePeer(alice, {
+      mode: "reply-only",
+      threadIds: [thread],
+    });
+    const { call } = await mcpClient(peer.value);
+    const turnId = await personTurn(alice, thread);
+    const sent = await sendToPeer(alice.id, thread, turnId, peer.id);
+    expect(sent.message.id).toEqual(expect.any(String));
+    const got = await call("peer_receive", { waitSeconds: 0 });
+    expect(got.messages).toHaveLength(1);
+    expect(got.messages[0].meta).toMatchObject({
+      threadId: thread,
+      projectId: made.body.project.id,
+      repo: "",
+    });
+  });
+
   test("peer_receive returns within waitSeconds plus 1 s with no message, and at once when a message comes; an acked message is not returned again", async () => {
     const { alice, t } = await fixture();
     const peer = await makePeer(alice, { mode: "reply-only", threadIds: [t] });

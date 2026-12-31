@@ -504,6 +504,12 @@ export class GithubSubscriptions {
       "SELECT repo, installation_id FROM projects WHERE id = $1",
       [thread.project_id],
     );
+    if (project && project.repo === null) {
+      throw new HttpError(
+        "project-has-no-repo",
+        "The project has no repo, so it has no GitHub events.",
+      );
+    }
     if (!this.deps.hasGithub() || !project?.installation_id) {
       throw new HttpError(
         "github-unavailable",

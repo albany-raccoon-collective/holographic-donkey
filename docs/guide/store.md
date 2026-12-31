@@ -40,7 +40,7 @@ A project delete deletes the keys of the project.
 
 ### In the web UI
 
-To open the Store page, click **Store** on a project card on the Projects page, or next to the repo name at the top of a thread.
+To open the Store page, click **Store** on a project page, or next to the project name at the top of a thread.
 
 1. In **Scope**, select **The project (each thread)** or one **Thread:** of the project.
 2. Optional: in **Keys that start with**, type a prefix, such as `notes/`.
@@ -113,6 +113,6 @@ An audit row never holds the value.
 - `apps/server/src/mcp-tools.ts`: the `store_put`, `store_get`, `store_list`, and `store_delete` tools
 - `packages/protocol/src/store.ts`: limits, key rules, and tool inputs and results
 - `apps/web/src/pages/store.tsx`: the Store page
-- `apps/web/src/pages/projects.tsx`: the Store link on a project card
+- `apps/web/src/pages/projects.tsx`: the Store link on a project page
 - `apps/web/src/pages/threads.tsx`: the Store link on a thread
 - `apps/server/API.md`: the Object store section

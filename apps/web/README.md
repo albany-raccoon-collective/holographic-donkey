@@ -73,7 +73,7 @@ Settings › Integrations (#497): Alice has Notion connected and used 2 hours ag
 Amp is "Not available yet" for each user, as on the server until #979.
 Connect needs reauthentication, then goes to `/dev/integration-approve`, which plays the part of the integration's sign-in page and sends the browser back with the result "connected"; add `&deny=1` to its URL for "denied".
 To see the other results, open `/settings/integrations?integration=notion&result=denied` or `result=failed`.
-The Integrations section of the `ceceradio/holographic-donkey` card has Notion on in read-only mode; `alice-kim/notes` has no integration on.
+The Integrations section of the `ceceradio/holographic-donkey` project page has Notion on in read-only mode; `alice-kim/notes` has no integration on.
 Admin › Integrations (`/admin/integrations`, linked from Admin) starts with the Discord bot "HD Helper" set; Remove makes it "Not set" until the dev server stops or an admin sets a token again.
 The fake keeps no token: any token is accepted, except a token with the word `bad`, which gets Discord's refusal.
 The Discord allowlist of `ceceradio/holographic-donkey` has `#general` (`1310000000000000001`).
@@ -111,7 +111,7 @@ It is in the sidebar's Deleted section, which starts collapsed and loads its thr
 Its page shows the history read-only, with no composer and no husk actions, and only Alice sees Undelete.
 Like the server, the fake keeps a deleted thread, and each write to it gets 409 `thread-deleted`.
 A deleted subthread cannot be undeleted, so the fake answers its Undelete with the server's message.
-The Store page of `ceceradio/holographic-donkey` (#773), from Store on its Projects card, has two keys in the project scope: `notes/plan.md` with three versions and HTML in its text, which shows as text, and the file `logo.bin`, which shows as base64. The scope "Thread: Codeword notes" has `state.json`.
+The Store page of `ceceradio/holographic-donkey` (#773), from Store on its project page, has two keys in the project scope: `notes/plan.md` with three versions and HTML in its text, which shows as text, and the file `logo.bin`, which shows as base64. The scope "Thread: Codeword notes" has `state.json`.
 Bob is a member of "Codeword notes", so he reads the store at `/projects/proj-1/store`, but he gets no Delete, and the fake answers his delete with 403, as the server does.
 Each thread page has a link "Store" next to the repo name (#859), so Bob gets to the page from "Codeword notes", and the page takes the repo name from that thread.
 Alice left "Bob's old spike" after she sent a turn there, so her Usage panel names it with the mark "Left" and no link.
@@ -127,12 +127,12 @@ Alice left "Bob's old spike" after she sent a turn there, so her Usage panel nam
 | `src/api.ts` | The API client: the CSRF token in memory, the reauthentication prompt and retry, and error texts |
 | `src/thread/timeline.ts` | Turns agent events, each checked with `AgentEventSchema`, into the turns the thread view shows |
 | `src/thread/useThreadStream.tsx` | The thread stream WebSocket, with reconnects from the last `seq` |
-| `src/pages/` | The screens, and `secrets.tsx`, the secrets editor that Account settings and each project card share |
+| `src/pages/` | The screens, and `secrets.tsx`, the secrets editor that Account settings and each project page share |
 | `src/thread/terminalSocket.ts` | The terminal WebSocket: input, output, resize frames, and the texts for each wait and close |
 | `src/thread/GithubSubscriptionsPanel.tsx` | The thread's GitHub subscriptions, each with Remove (#580) |
 | `src/thread/SourceMark.tsx` | The mark on a message that a person did not write, such as "From GitHub" (#580) or "From another thread" (#372) |
 | `src/pages/store.tsx` | The project Store page, `/projects/:id/store` (#773): the keys of the project scope or of one thread's scope, with the project's usage; a value and its versions as text; and Delete, which asks first, for the project's owner only |
-| `src/pages/integrations.tsx` | Settings › Integrations (#497): each integration's state, Connect and Disconnect with reauthentication, and the callback result; and the Integrations section of a project card, for its owner |
+| `src/pages/integrations.tsx` | Settings › Integrations (#497): each integration's state, Connect and Disconnect with reauthentication, and the callback result; and the Integrations section of a project page, for its owner |
 | `src/pages/peers.tsx` | Settings › Peers (#709): each peer's mode, linked threads, allowed senders, token, and message log |
 | `src/SearchPicker.tsx` | A search field that adds items to a chosen list, an ARIA combobox with at most 20 options (#884); Settings › Peers uses it for the linked threads |
 | `src/peerNames.ts` | The names of the reader's own peers, for the "From peer" mark, from one `GET /api/peers` |

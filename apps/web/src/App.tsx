@@ -20,7 +20,7 @@ import {
   IntegrationsPage,
 } from "./pages/integrations.tsx";
 import { PeersPage } from "./pages/peers.tsx";
-import { GithubPage, ProjectsPage } from "./pages/projects.tsx";
+import { GithubPage, ProjectPage, ProjectsPage } from "./pages/projects.tsx";
 import { ReauthDialog, SecurityPage } from "./pages/security.tsx";
 import { StorePage } from "./pages/store.tsx";
 import { NewThreadPage, ThreadPage } from "./pages/threads.tsx";
@@ -211,11 +211,22 @@ function ActivePage({
       />
     );
   }
+  const project = segment(path.match(/^\/projects\/([^/]+)$/)?.[1]);
+  if (project) {
+    return (
+      <ProjectPage
+        key={project}
+        projectId={project}
+        me={user}
+        threads={threads}
+      />
+    );
+  }
   switch (path) {
     case "/":
       return <NewThreadPage />;
     case "/projects":
-      return <ProjectsPage me={user} />;
+      return <ProjectsPage threads={threads} />;
     case "/settings/account":
       return <AccountPage onLoggedOut={onLoggedOut} />;
     case "/settings/security":

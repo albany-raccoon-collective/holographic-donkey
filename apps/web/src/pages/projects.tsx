@@ -1,9 +1,10 @@
 import { MAX_PROJECT_NAME_LENGTH } from "@holographic-donkey/protocol";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import {
   ApiError,
   api,
   type BranchBypass,
+  type BranchRules,
   type BranchRulesResponse,
   type CreateProjectRequest,
   errorText,
@@ -14,16 +15,20 @@ import {
   type HuskSize,
   type Project,
   type ProjectListResponse,
+  type ProjectResponse,
   type Thread,
   type UpdateProjectRequest,
   type User,
 } from "../api.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
+import { ThreadLink } from "../Shell.tsx";
 import {
   ErrorText,
   Field,
   formatTime,
+  NO_REPO_LABEL,
   projectLabel,
+  threadProjectLabel,
   useAction,
   useLoad,
 } from "../ui.tsx";
@@ -241,122 +246,101 @@ const nestedSize = (size: HuskSize): HuskSize => ({
 
 const NESTED_INCUS_HELP = `Agents in the husk use a restricted Incus project. They can run VMs and unprivileged containers in the husk, but they cannot see what the project's setup script made as root, and they cannot set Incus project limits. The husk uses a larger size: at least ${NESTED_SIZE.cpus} CPUs, ${NESTED_SIZE.memoryMiB / 1024} GiB memory, and ${NESTED_SIZE.diskGiB} GiB disk.`;
 
-export function ProjectsPage({ me }: { me: User }) {
-  const projects = useLoad(
-    () => api.get<ProjectListResponse>("/api/projects"),
-    [],
-  );
-  const action = useAction();
-  const building = projects.data?.projects.some(
-    (project) => project.template?.state === "building",
-  );
-  const { reload } = projects;
+/** Reads the projects again while `building` is true, as long as it is shown. */
+function usePollWhileBuilding(building: boolean, reload: () => void) {
   useEffect(() => {
     // The API sends no event when a build ends, so read the projects again.
     if (!building) return;
     const timer = setInterval(reload, BUILD_POLL_MS);
     return () => clearInterval(timer);
   }, [building, reload]);
+}
+
+/** Starts a thread in the project, then opens it. */
+function useNewThread() {
+  const action = useAction();
+  const start = (projectId: string) =>
+    action.run(async () => {
+      const { thread } = await api.post<{ thread: Thread }>("/api/threads", {
+        projectId,
+      });
+      navigate(`/threads/${encodeURIComponent(thread.id)}`);
+    });
+  return { ...action, start };
+}
+
+/** The open threads of a project: not archived and not deleted. */
+const openThreadCount = (threads: Thread[], projectId: string) =>
+  threads.filter(
+    (thread) =>
+      thread.projectId === projectId && !thread.archivedAt && !thread.deletedAt,
+  ).length;
+
+export const projectPath = (projectId: string) =>
+  `/projects/${encodeURIComponent(projectId)}`;
+
+/** The Projects page (#1093): one compact row for each project. */
+export function ProjectsPage({ threads }: { threads: Thread[] | undefined }) {
+  const projects = useLoad(
+    () => api.get<ProjectListResponse>("/api/projects"),
+    [],
+  );
+  const newThread = useNewThread();
+  const [creating, setCreating] = useState(false);
+  usePollWhileBuilding(
+    projects.data?.projects.some(
+      (project) => project.template?.state === "building",
+    ) ?? false,
+    projects.reload,
+  );
   return (
     <>
-      <h1>Projects</h1>
-      <NewProject onCreated={projects.reload} />
-      <ErrorText error={projects.error ?? action.error} />
-      <ul className="cards">
-        {projects.data?.projects.map((project) => (
-          <li key={project.id} className="panel">
-            <div className="row">
-              <strong className="grow">
-                {projectLabel(project)}
-                {project.name && project.repo !== null && (
-                  <span className="muted small"> {project.repo}</span>
-                )}
-              </strong>
+      <div className="row page-head">
+        <h1 className="grow">Projects</h1>
+        {!creating && (
+          <button type="button" onClick={() => setCreating(true)}>
+            New project
+          </button>
+        )}
+      </div>
+      {creating && (
+        <NewProject
+          onCreated={() => {
+            setCreating(false);
+            projects.reload();
+          }}
+          onCancel={() => setCreating(false)}
+        />
+      )}
+      <ErrorText error={projects.error ?? newThread.error} />
+      <ul className="project-list">
+        {projects.data?.projects.map((project) => {
+          const count = openThreadCount(threads ?? [], project.id);
+          return (
+            <li key={project.id} className="project-row">
+              <Link to={projectPath(project.id)} className="project-row-link">
+                <strong className="project-row-name">
+                  {projectLabel(project)}
+                </strong>
+                <span className="muted small project-row-repo">
+                  {project.repo ?? NO_REPO_LABEL}
+                </span>
+                <span className="muted small project-row-count">
+                  {count} open {count === 1 ? "thread" : "threads"}
+                </span>
+                <ProjectBadges project={project} />
+              </Link>
               <button
                 type="button"
-                className="primary"
-                disabled={action.busy}
-                onClick={() =>
-                  action.run(async () => {
-                    const { thread } = await api.post<{ thread: Thread }>(
-                      "/api/threads",
-                      { projectId: project.id },
-                    );
-                    navigate(`/threads/${encodeURIComponent(thread.id)}`);
-                  })
-                }
+                className="primary small"
+                disabled={newThread.busy}
+                onClick={() => newThread.start(project.id)}
               >
                 New thread
               </button>
-              <button
-                type="button"
-                className="danger"
-                disabled={action.busy}
-                onClick={() =>
-                  action.run(async () => {
-                    await api.delete(
-                      `/api/projects/${encodeURIComponent(project.id)}`,
-                    );
-                    projects.reload();
-                  })
-                }
-              >
-                Delete
-              </button>
-            </div>
-            {project.repo === null ? (
-              // A project with no repo (#1032) has no base branch, no
-              // pushes, no setup template, and no nested Incus.
-              <div className="muted">
-                No repo: each husk starts with an empty work directory · husk{" "}
-                {project.huskSize.cpus} CPUs,{" "}
-                {project.huskSize.memoryMiB / 1024} GiB memory,{" "}
-                {project.huskSize.diskGiB} GiB disk
-              </div>
-            ) : (
-              <>
-                <div className="muted">
-                  Base branch <code>{project.baseBranch}</code> · husk{" "}
-                  {project.huskSize.cpus} CPUs,{" "}
-                  {project.huskSize.memoryMiB / 1024} GiB memory,{" "}
-                  {project.huskSize.diskGiB} GiB disk · pushes as{" "}
-                  {project.githubIdentity === "creator"
-                    ? "the thread's creator"
-                    : "the GitHub App bot"}
-                </div>
-                <BranchRulesWarning project={project} />
-                <TemplateStatus
-                  project={project}
-                  isOwner={project.ownerUserId === me.id}
-                  onRebuilt={projects.reload}
-                />
-                <NestedIncusSetting
-                  project={project}
-                  isOwner={project.ownerUserId === me.id}
-                  onChanged={projects.reload}
-                />
-              </>
-            )}
-            <ProjectSecrets projectId={project.id} />
-            <p>
-              <Link to={`/projects/${encodeURIComponent(project.id)}/store`}>
-                Store
-              </Link>{" "}
-              <span className="muted">
-                · the keys that agents keep for this project
-              </span>
-            </p>
-            {project.ownerUserId === me.id && (
-              <ProjectIntegrations projectId={project.id} />
-            )}
-            {project.ownerUserId === me.id && (
-              <EditHuskSize project={project} onChanged={projects.reload} />
-            )}
-            {project.ownerUserId === me.id && project.repo !== null && (
-              <RepointProject project={project} onRepointed={projects.reload} />
-            )}
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
       {projects.data?.projects.length === 0 && (
         <p className="muted">No projects yet.</p>
@@ -365,19 +349,348 @@ export function ProjectsPage({ me }: { me: User }) {
   );
 }
 
+/** The badges of a row: only for a state that needs attention. */
+function ProjectBadges({ project }: { project: Project }) {
+  const state = project.template?.state;
+  return (
+    <>
+      {state === "building" && (
+        <span className="badge running">Template building</span>
+      )}
+      {state === "failed" && (
+        <span className="badge refused">Template failed</span>
+      )}
+      {project.repo !== null && <BranchRulesBadge project={project} />}
+    </>
+  );
+}
+
+function BranchRulesBadge({ project }: { project: Project }) {
+  const rules = useBranchRules(project);
+  if (!rules || !branchRulesNeedWarning(rules)) return null;
+  return <span className="badge refused">Branch rules</span>;
+}
+
+/** The sections of the project page, in order, with their anchors. */
+const SECTIONS = {
+  threads: "Threads",
+  overview: "Overview",
+  template: "Setup template",
+  nested: "Nested Incus",
+  secrets: "Secrets",
+  store: "Store",
+  integrations: "Integrations",
+  settings: "Settings",
+  danger: "Danger zone",
+} as const;
+type SectionKey = keyof typeof SECTIONS;
+const sectionId = (key: SectionKey) => `project-${key}`;
+
+function Section({ id, children }: { id: SectionKey; children: ReactNode }) {
+  return (
+    <section
+      className="panel project-section"
+      id={sectionId(id)}
+      aria-labelledby={`${sectionId(id)}-heading`}
+    >
+      <h2 id={`${sectionId(id)}-heading`}>{SECTIONS[id]}</h2>
+      {children}
+    </section>
+  );
+}
+
+function SectionMenu({ keys }: { keys: SectionKey[] }) {
+  return (
+    <nav className="section-menu" aria-label="Sections">
+      {keys.map((key) => (
+        <a key={key} href={`#${sectionId(key)}`}>
+          {SECTIONS[key]}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
 /**
- * A warning when GitHub does not block force-push or deletion on the
- * project's base branch, or when the server cannot read its rules (#43).
- * It informs; the project works the same.
+ * The page of one project (#1093), at `/projects/:id`. Only the owner can
+ * read the project (`GET /api/projects/:id` answers 404 to another user). A
+ * member of a thread of the project gets a short page with the project's
+ * threads and its store, as the Store page does (#859).
  */
-function BranchRulesWarning({ project }: { project: Project }) {
-  const rules = useLoad(
+export function ProjectPage({
+  projectId,
+  me,
+  threads,
+}: {
+  projectId: string;
+  me: User;
+  threads: Thread[] | undefined;
+}) {
+  const loaded = useLoad(
+    () =>
+      api
+        .get<ProjectResponse>(`/api/projects/${encodeURIComponent(projectId)}`)
+        .catch((cause: unknown) => {
+          if (cause instanceof ApiError && cause.status === 404) return null;
+          throw cause;
+        }),
+    [projectId],
+  );
+  const project = loaded.data?.project;
+  usePollWhileBuilding(project?.template?.state === "building", loaded.reload);
+  const newThread = useNewThread();
+  const projectThreads = (threads ?? []).filter(
+    (thread) => thread.projectId === projectId,
+  );
+
+  if (loaded.data === undefined) {
+    return <ErrorText error={loaded.error} />;
+  }
+  if (!project) {
+    const first = projectThreads[0];
+    if (!first) {
+      return (
+        <>
+          <h1>Project not found</h1>
+          <p>
+            No project with this ID is yours, and none of your threads is in it.{" "}
+            <Link to="/projects">Open Projects</Link>
+          </p>
+        </>
+      );
+    }
+    // Another user's project, with a thread that the reader is a member of.
+    return (
+      <>
+        <h1>{threadProjectLabel(first)}</h1>
+        <p className="muted">
+          {first.repo ?? NO_REPO_LABEL} · Only the project owner can see its
+          settings.
+        </p>
+        <SectionMenu keys={["threads", "store"]} />
+        <Section id="threads">
+          <ProjectThreads threads={projectThreads} me={me} />
+        </Section>
+        <Section id="store">
+          <StoreLink projectId={projectId} />
+        </Section>
+      </>
+    );
+  }
+
+  const isOwner = project.ownerUserId === me.id;
+  const hasRepo = project.repo !== null;
+  const keys: SectionKey[] = [
+    "threads",
+    "overview",
+    ...(hasRepo ? (["template", "nested"] as const) : []),
+    "secrets",
+    "store",
+    ...(isOwner ? (["integrations", "settings"] as const) : []),
+    "danger",
+  ];
+  return (
+    <>
+      <div className="row page-head">
+        <div className="grow">
+          <h1>{projectLabel(project)}</h1>
+          <p className="muted">{project.repo ?? NO_REPO_LABEL}</p>
+        </div>
+        <button
+          type="button"
+          className="primary"
+          disabled={newThread.busy}
+          onClick={() => newThread.start(project.id)}
+        >
+          New thread
+        </button>
+      </div>
+      <ErrorText error={loaded.error ?? newThread.error} />
+      <SectionMenu keys={keys} />
+      <Section id="threads">
+        <ProjectThreads threads={projectThreads} me={me} />
+      </Section>
+      <Section id="overview">
+        {hasRepo ? (
+          <>
+            <div className="muted">
+              Base branch <code>{project.baseBranch}</code> · husk{" "}
+              {project.huskSize.cpus} CPUs, {project.huskSize.memoryMiB / 1024}{" "}
+              GiB memory, {project.huskSize.diskGiB} GiB disk · pushes as{" "}
+              {project.githubIdentity === "creator"
+                ? "the thread's creator"
+                : "the GitHub App bot"}
+            </div>
+            <BranchRulesWarning project={project} />
+          </>
+        ) : (
+          // A project with no repo (#1032) has no base branch, no pushes,
+          // no setup template, and no nested Incus.
+          <div className="muted">
+            No repo: each husk starts with an empty work directory · husk{" "}
+            {project.huskSize.cpus} CPUs, {project.huskSize.memoryMiB / 1024}{" "}
+            GiB memory, {project.huskSize.diskGiB} GiB disk
+          </div>
+        )}
+      </Section>
+      {hasRepo && (
+        <>
+          <Section id="template">
+            <TemplateStatus
+              project={project}
+              isOwner={isOwner}
+              onRebuilt={loaded.reload}
+            />
+          </Section>
+          <Section id="nested">
+            <NestedIncusSetting
+              project={project}
+              isOwner={isOwner}
+              onChanged={loaded.reload}
+            />
+          </Section>
+        </>
+      )}
+      <Section id="secrets">
+        <ProjectSecrets projectId={project.id} />
+      </Section>
+      <Section id="store">
+        <StoreLink projectId={project.id} />
+      </Section>
+      {isOwner && (
+        <>
+          <Section id="integrations">
+            <ProjectIntegrations projectId={project.id} />
+          </Section>
+          <Section id="settings">
+            <EditHuskSize project={project} onChanged={loaded.reload} />
+            {hasRepo && (
+              <RepointProject project={project} onRepointed={loaded.reload} />
+            )}
+          </Section>
+        </>
+      )}
+      <Section id="danger">
+        <DeleteProject projectId={project.id} />
+      </Section>
+    </>
+  );
+}
+
+function StoreLink({ projectId }: { projectId: string }) {
+  return (
+    <p>
+      <Link to={`${projectPath(projectId)}/store`}>Store</Link>{" "}
+      <span className="muted">
+        · the keys that agents keep for this project
+      </span>
+    </p>
+  );
+}
+
+/**
+ * The reader's threads of the project, newest first, as rows of the
+ * sidebar. Archived threads show only after "Show archived".
+ */
+function ProjectThreads({ threads, me }: { threads: Thread[]; me: User }) {
+  const [showArchived, setShowArchived] = useState(false);
+  const newestFirst = [...threads].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+  const archived = newestFirst.filter((thread) => thread.archivedAt);
+  const shown = showArchived
+    ? newestFirst
+    : newestFirst.filter((thread) => !thread.archivedAt);
+  return (
+    <>
+      {shown.length === 0 ? (
+        <p className="muted">
+          {archived.length > 0
+            ? "No open threads."
+            : "You have no threads in this project."}
+        </p>
+      ) : (
+        <ul className="project-threads">
+          {shown.map((thread) => (
+            <li key={thread.id}>
+              <ThreadLink
+                thread={thread}
+                me={me}
+                path=""
+                mark={thread.archivedAt !== null}
+                onNavigate={() => undefined}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      {archived.length > 0 && (
+        <button
+          type="button"
+          className="small"
+          aria-pressed={showArchived}
+          onClick={() => setShowArchived(!showArchived)}
+        >
+          {showArchived
+            ? "Hide archived"
+            : `Show archived (${archived.length})`}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** Delete, with the server's text when the project still has threads. */
+function DeleteProject({ projectId }: { projectId: string }) {
+  const action = useAction();
+  return (
+    <>
+      <p className="muted small">
+        Delete the project's threads first. A deleted project cannot come back.
+      </p>
+      <button
+        type="button"
+        className="danger"
+        disabled={action.busy}
+        onClick={() =>
+          action.run(async () => {
+            await api.delete(`/api/projects/${encodeURIComponent(projectId)}`);
+            navigate("/projects");
+          })
+        }
+      >
+        Delete
+      </button>
+      <ErrorText error={action.error} />
+    </>
+  );
+}
+
+/** The project's base branch rules (#43), or undefined while they load. */
+function useBranchRules(project: Project) {
+  return useLoad(
     () =>
       api.get<BranchRulesResponse>(
         `/api/projects/${encodeURIComponent(project.id)}/branch-rules`,
       ),
     [project.id, project.repo, project.baseBranch],
   ).data?.branchRules;
+}
+
+/** True when `BranchRulesWarning` shows a warning for these rules. */
+function branchRulesNeedWarning(rules: BranchRules): boolean {
+  if (rules.status !== "read") return true;
+  if (!rules.fullCheck) return true;
+  return !rules.forcePushBlocked || !rules.deletionBlocked;
+}
+
+/**
+ * A warning when GitHub does not block force-push or deletion on the
+ * project's base branch, or when the server cannot read its rules (#43).
+ * It informs; the project works the same.
+ */
+function BranchRulesWarning({ project }: { project: Project }) {
+  const rules = useBranchRules(project);
   if (!rules) return null;
   const branch = <code>{project.baseBranch}</code>;
   const fix = (
@@ -739,7 +1052,13 @@ function RepointProject({
   );
 }
 
-function NewProject({ onCreated }: { onCreated: () => void }) {
+function NewProject({
+  onCreated,
+  onCancel,
+}: {
+  onCreated: () => void;
+  onCancel: () => void;
+}) {
   const repos = useLoad(
     () => api.get<GithubReposResponse>("/api/github/repos"),
     [],
@@ -942,6 +1261,9 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
         <div>
           <button type="submit" className="primary" disabled={action.busy}>
             Create project
+          </button>{" "}
+          <button type="button" onClick={onCancel}>
+            Cancel
           </button>
         </div>
       </form>

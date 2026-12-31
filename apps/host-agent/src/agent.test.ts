@@ -2201,6 +2201,44 @@ test("a probe that exits with an error counts as a guest that does not answer, a
   ).toEqual([5_000]);
 });
 
+test("a lost Incus connection in the backup or the probe of a stop fails the job, and the VM keeps running with no marker (#1057)", async () => {
+  for (const where of ["backup", "probe"] as const) {
+    const driver = new FakeDriver();
+    const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-probe-"));
+    const { cp, agent } = await setup({ driver, backupDir });
+    expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+    const lost = new IncusLostError("husk-1", "Error: connection refused");
+    deadBackup(driver, () => Promise.reject(lost));
+    if (where === "backup") {
+      const exec = driver.exec.bind(driver);
+      driver.exec = async (huskId, command, options) => {
+        if (command[0] === "node") {
+          driver.execs.push({ huskId, command, options });
+          throw lost;
+        }
+        return exec(huskId, command, options);
+      };
+    }
+    const stopped = await cp.sendJob("chocolate", {
+      kind: "stop",
+      huskId: "husk-1",
+    });
+    expect(stopped).toMatchObject({
+      ok: false,
+      error: { message: lost.message },
+    });
+    expect(driver.calls.get("stop:husk-1")).toBeUndefined();
+    expect(driver.husks.get("husk-1")?.state).toBe("running");
+    expect(agent.huskState("husk-1")).toBe("running");
+    expect(existsSync(unbackedFile(backupDir, "husk-1"))).toBe(false);
+    expect(
+      driver.execs.filter(
+        (e) => e.command.length === 1 && e.command[0] === "true",
+      ),
+    ).toHaveLength(where === "probe" ? 1 : 0);
+  }
+});
+
 test("a stop of a running husk whose guest does not answer and whose force-stop fails does not pause the VM, and the husk stays running (#1057)", async () => {
   const driver = new FakeDriver({
     before: (action) => {

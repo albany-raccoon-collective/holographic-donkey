@@ -1077,7 +1077,8 @@ export class HostAgent {
    * job, and the VM keeps running. If the guest does not answer, this
    * returns false: the stop then force-stops the VM with no new backup,
    * as for a paused husk whose wake failed (#1052). The marker file is
-   * written, and the last backup file stays.
+   * written, and the last backup file stays. An `IncusLostError` from the
+   * backup or the probe goes to the job, because it is a fault of the host.
    */
   private async backupForStop(huskId: string): Promise<Backup | null | false> {
     try {
@@ -1088,6 +1089,8 @@ export class HostAgent {
         this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
       );
     } catch (error) {
+      // A lost Incus connection is a fault of the host, not of the guest.
+      if (error instanceof IncusLostError) throw error;
       if (await this.guestAnswers(huskId)) throw error;
       this.log(
         `husk ${huskId} stops with no backup, because its guest does not answer after its backup failed: ${errorMessage(error)}`,
@@ -1106,7 +1109,10 @@ export class HostAgent {
           this.options.stopProbeTimeoutMs ?? DEFAULT_STOP_PROBE_TIMEOUT_MS,
       });
       return output.exitCode === 0;
-    } catch {
+    } catch (error) {
+      // A lost Incus connection tells nothing about the guest, so the job
+      // fails with it, and the VM keeps running.
+      if (error instanceof IncusLostError) throw error;
       return false;
     }
   }

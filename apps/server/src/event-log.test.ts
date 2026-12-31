@@ -785,3 +785,126 @@ test("notify and subscribe_threads with on and no ended give only the events the
   expect(xLines.some((line) => line.includes(") ended: "))).toBe(false);
   for (const runner of host.runners.values()) runner.finishTurns();
 });
+
+test("a full wake turn counts a turn end and a GitHub batch in the overflow line, and none of them is dropped", async () => {
+  const { alice, n, w, host } = await fixture();
+  const github = await alice.client.req(
+    "POST",
+    `/api/threads/${n}/github-subscriptions`,
+    { kinds: ["issue.comment"] },
+  );
+  expect(github.status).toBe(201);
+  await watch(alice, n, w, ["notice", "ended"]);
+  // N is busy, so its wake turn stays queued while more wakes join it.
+  const busy = await send(alice, n);
+  await running(busy);
+  for (let i = 0; i < WAKE_MAX_LINES; i++) await notice(w, `notice ${i}`, null);
+  await delivered();
+  const queuedWake = async () =>
+    (await wakeTurns(n)).filter((t) => t.status === "queued");
+  expect(await queuedWake()).toHaveLength(1);
+  // A turn end of W, then a GitHub batch: the turn is full.
+  const ended = await send(alice, w);
+  await finish(host, ended);
+  await delivered();
+  await h.app.services.githubEvents.record([
+    {
+      key: "comment:full",
+      kind: "issue.comment",
+      repo: REPO,
+      number: 7,
+      sha: null,
+      branch: null,
+      prNumbers: [],
+      actor: "dana",
+      authorAssociation: "COLLABORATOR",
+      url: `https://github.com/${REPO}/issues/7#issuecomment-12`,
+      at: new Date(h.clock.t),
+      excerpt: "Late comment.",
+    },
+  ]);
+  await h.app.services.githubSubscriptions.tick();
+  h.advance(JOIN);
+  await h.app.services.githubSubscriptions.tick();
+  const [turn] = (await queuedWake()) as [TurnRow];
+  const parts = turn.text.split("\n\n");
+  expect(parts).toHaveLength(WAKE_MAX_LINES + 1);
+  const log = await eventsOf();
+  const endEvent = log.find(
+    (event) => event.kind === "turn.ended" && event.turnId === ended,
+  ) as HdEvent;
+  const githubEvent = log.find(
+    (event) => event.kind === "issue.comment",
+  ) as HdEvent;
+  expect(parts.at(-1)).toBe(
+    wakeOverflowLine(2, Math.min(endEvent.seq, githubEvent.seq) - 1),
+  );
+  expect(turn.text).not.toContain("Late comment.");
+  // The batch is marked with this turn, and both events are in the log
+  // after the cursor.
+  const sent = await h.db.query<{ turn_id: string }>(
+    "SELECT turn_id FROM github_deliveries WHERE thread_id = $1",
+    [n],
+  );
+  expect(sent).toEqual([{ turn_id: turn.id }]);
+  const after = (
+    await eventsOf(undefined, Math.min(endEvent.seq, githubEvent.seq) - 1)
+  ).map((event) => event.seq);
+  expect(after).toContain(endEvent.seq);
+  expect(after).toContain(githubEvent.seq);
+  for (const runner of host.runners.values()) runner.finishTurns();
+});
+
+test("a turn-end wake waits for the seq of its event", async () => {
+  const { alice, n, w, host } = await fixture();
+  await watch(alice, n, w, ["ended"]);
+  const turnId = await send(alice, w);
+  await finish(host, turnId);
+  await delivered();
+  expect(await wakeTurns(n)).toHaveLength(1);
+  // As if the outbox row committed after the seqs were given in a tick.
+  await h.db.query("UPDATE hd_events SET seq = NULL WHERE key = $1", [
+    `turn:${turnId}:ended`,
+  ]);
+  await h.db.query(
+    "INSERT INTO wake_outbox (thread_id, watch_thread_id, turn_id, outcome, created_at) VALUES ($1, $2, $3, 'completed', $4)",
+    [n, w, turnId, new Date(h.clock.t)],
+  );
+  const wakes = h.app.services.wakes as unknown as {
+    deliverOutbox(): Promise<void>;
+  };
+  await wakes.deliverOutbox();
+  const before = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
+  expect(before.filter((line) => line.includes(turnId))).toHaveLength(1);
+  expect(await h.db.query("SELECT 1 FROM wake_outbox")).toHaveLength(1);
+  await delivered();
+  // The wake came after the seq, and its block names the turn end.
+  const lines = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
+  expect(lines.filter((line) => line.includes(turnId))).toHaveLength(2);
+  expect(await h.db.query("SELECT 1 FROM wake_outbox")).toHaveLength(0);
+});
+
+test("an event of a thread that the woken thread's creator can no longer read gives no wake", async () => {
+  const { alice, n } = await fixture();
+  const bob = await activeUser(h, "bob");
+  const project = await bob.client.req("POST", "/api/projects", {
+    name: "Bob's notes",
+  });
+  expect(project.status).toBe(201);
+  const bobs = await newThread(bob, project.body.project.id, "Bob's");
+  await reauth(h, bob);
+  await bob.client.req("PATCH", `/api/threads/${bobs}/visibility`, {
+    visibility: "public-read",
+  });
+  await watch(alice, n, bobs, ["notice"]);
+  await notice(bobs, "seen", null);
+  await delivered();
+  expect(await wakeTurns(n)).toHaveLength(1);
+  await bob.client.req("PATCH", `/api/threads/${bobs}/visibility`, {
+    visibility: "private",
+  });
+  await notice(bobs, "hidden", null);
+  await delivered();
+  const lines = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
+  expect(lines.map((line) => line.split("\n")[1])).toEqual(["seen"]);
+});

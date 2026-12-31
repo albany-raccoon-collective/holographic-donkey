@@ -49,7 +49,7 @@ Share a thread only with people you trust with these secrets.
 ### In the web UI
 
 For personal secrets, open **Settings › Account**, then go to **Secrets**.
-For project secrets, open **Projects**, then open **Secrets** on the project card.
+For project secrets, open **Projects**, then open the project, and open **Secrets** on its page.
 
 1. In **Name**, type the name, such as `NPM_TOKEN`.
 2. In **Value**, type the value. For a value with more than one line, select **Multi-line value**.

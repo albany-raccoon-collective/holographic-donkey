@@ -463,7 +463,8 @@ const STATE_MARKS: Record<Section, string | null> = {
 const groupId = (name: string) =>
   `sidebar-group-${name.toLowerCase().replace(/ /g, "-")}`;
 
-function ThreadLink({
+/** One thread row, as the sidebar shows it. The project page uses it too (#1093). */
+export function ThreadLink({
   thread,
   me,
   path,

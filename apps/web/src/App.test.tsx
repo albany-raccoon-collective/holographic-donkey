@@ -12,6 +12,7 @@ import {
   step,
   typeInto,
 } from "./test-dom.tsx";
+import { threadFixture } from "./test-fixtures.ts";
 
 setupDom();
 
@@ -182,6 +183,49 @@ describe("the Store page route (#773)", () => {
       "The project (each thread)",
       "Thread: In the project",
     ]);
+  });
+});
+
+describe("the project page route (#1093)", () => {
+  test("/projects/:id opens the project page, with the sidebar's threads of the project", async () => {
+    history.replaceState(null, "", "/projects/proj%2F1");
+    net.answer("GET /api/session", {
+      status: 200,
+      body: { user: alice, stage: "active", csrfToken: "t" },
+    });
+    net.answer("GET /api/threads", {
+      status: 200,
+      body: {
+        threads: [
+          threadFixture({ id: "t-1", projectId: "proj/1", title: "In it" }),
+          threadFixture({ id: "t-2", projectId: "proj-2", title: "Not in it" }),
+        ],
+      },
+    });
+    net.answer("GET /api/projects/proj%2F1", {
+      status: 200,
+      body: {
+        project: {
+          id: "proj/1",
+          name: "Main app",
+          repo: null,
+          baseBranch: null,
+          huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+          githubIdentity: "creator",
+          nestedIncus: false,
+          ownerUserId: alice.id,
+          createdAt: "2026-12-10T00:00:00Z",
+          template: null,
+        },
+      },
+    });
+    const page = await render(<App />);
+    await settle();
+    expect(page.querySelector("main h1")?.textContent).toBe("Main app");
+    const titles = [
+      ...page.querySelectorAll("main #project-threads .sidebar-title"),
+    ].map((t) => t.textContent);
+    expect(titles).toEqual(["In it"]);
   });
 });
 

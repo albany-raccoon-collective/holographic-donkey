@@ -421,7 +421,11 @@ export function ThreadView({
             }
           />
           <div className="muted">
-            {threadProjectLabel(thread)} ·{" "}
+            {/* The project page (#1093). */}
+            <Link to={`/projects/${encodeURIComponent(thread.projectId)}`}>
+              {threadProjectLabel(thread)}
+            </Link>{" "}
+            ·{" "}
             {/* Each reader of the thread can read the project store (#859). */}
             <Link
               to={`/projects/${encodeURIComponent(thread.projectId)}/store`}

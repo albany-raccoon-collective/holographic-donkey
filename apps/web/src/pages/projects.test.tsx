@@ -10,10 +10,12 @@ import {
   typeInto,
   unmount,
 } from "../test-dom.tsx";
+import { aliceUser, threadFixture } from "../test-fixtures.ts";
 import {
   GithubPage,
   githubAppSetupPrompt,
   isGithubUrl,
+  ProjectPage,
   ProjectsPage,
 } from "./projects.tsx";
 
@@ -189,33 +191,60 @@ describe("project template", () => {
     nestedIncus = false,
     template?: Record<string, unknown>,
   ) {
-    net.answer("GET /api/projects", {
+    net.answer("GET /api/projects/proj-1", {
       status: 200,
       body: {
-        projects: [
-          {
-            ...project(ownerUserId, nestedIncus),
-            ...(template && { template }),
-          },
-        ],
+        project: {
+          ...project(ownerUserId, nestedIncus),
+          ...(template && { template }),
+        },
       },
     });
-    net.answer("GET /api/github/repos", {
-      status: 200,
-      body: {
-        repos: [{ repo: "owner/repo", private: false, defaultBranch: "main" }],
-      },
-    });
-    const page = await render(<ProjectsPage me={me} />);
+    const page = await render(
+      <ProjectPage projectId="proj-1" me={me} threads={[]} />,
+    );
     await settle();
     return page;
   }
 
-  test("each project card links to its Store page (#773)", async () => {
-    const page = await openProjects(me.id);
-    const link = [...page.querySelectorAll("a")].find(
-      (a) => a.textContent === "Store",
+  /** The Projects list, with the New project form open. */
+  async function openNewProject(
+    projects: unknown[] = [project(me.id)],
+    connected = true,
+  ) {
+    net.answer("GET /api/projects", { status: 200, body: { projects } });
+    net.answer(
+      "GET /api/github/repos",
+      connected
+        ? {
+            status: 200,
+            body: {
+              repos: [
+                { repo: "owner/repo", private: false, defaultBranch: "main" },
+              ],
+            },
+          }
+        : {
+            status: 409,
+            body: {
+              error: {
+                code: "github-not-connected",
+                message: "Connect GitHub first.",
+              },
+            },
+          },
     );
+    const page = await render(<ProjectsPage threads={[]} />);
+    await settle();
+    await step(() => button(page, "New project").click());
+    await settle();
+    return page;
+  }
+
+  test("the project page links to its Store page (#773)", async () => {
+    const page = await openProjects(me.id);
+    const link = page.querySelector("#project-store a");
+    expect(link?.textContent).toBe("Store");
     expect(link?.getAttribute("href")).toBe("/projects/proj-1/store");
   });
 
@@ -291,9 +320,9 @@ describe("project template", () => {
       status: 200,
       body: { project: { ...project(me.id), repo: "owner/new-name" } },
     });
-    net.answer("GET /api/projects", {
+    net.answer("GET /api/projects/proj-1", {
       status: 200,
-      body: { projects: [{ ...project(me.id), repo: "owner/new-name" }] },
+      body: { project: { ...project(me.id), repo: "owner/new-name" } },
     });
     await step(() => typeInto(input, "owner/new-name"));
     await step(() => button(page, "Re-point").click());
@@ -305,7 +334,7 @@ describe("project template", () => {
     ]);
     expect(page.querySelector('[role="alert"]')).toBeNull();
     expect(input.value).toBe("");
-    expect(page.querySelector("strong")?.textContent).toBe("owner/new-name");
+    expect(page.querySelector("h1")?.textContent).toBe("owner/new-name");
   });
 
   describe("base branch rules (#43)", () => {
@@ -450,9 +479,9 @@ describe("project template", () => {
         status: 200,
         body: { project: project(me.id, true) },
       });
-      net.answer("GET /api/projects", {
+      net.answer("GET /api/projects/proj-1", {
         status: 200,
-        body: { projects: [project(me.id, true)] },
+        body: { project: project(me.id, true) },
       });
       await step(() => toggle(page).click());
       await settle();
@@ -487,7 +516,7 @@ describe("project template", () => {
     });
 
     test("New project sends the setting and at least the nested husk size", async () => {
-      const page = await openProjects(me.id);
+      const page = await openNewProject();
       const form = page.querySelector("form") as HTMLFormElement;
       const select = form.querySelector("select") as HTMLSelectElement;
       await step(() => {
@@ -579,9 +608,9 @@ describe("project template", () => {
         status: 200,
         body: { project: big },
       });
-      net.answer("GET /api/projects", {
+      net.answer("GET /api/projects/proj-1", {
         status: 200,
-        body: { projects: [big] },
+        body: { project: big },
       });
       await step(() => button(page, "Save husk size").click());
       await settle();
@@ -661,44 +690,25 @@ describe("project template", () => {
       template: null,
     };
 
-    async function openNoRepo(ownerUserId = me.id, connected = true) {
-      net.answer("GET /api/projects", {
+    async function openNoRepo(ownerUserId = me.id) {
+      net.answer("GET /api/projects/proj-1", {
         status: 200,
-        body: { projects: [{ ...noRepo, ownerUserId }] },
+        body: { project: { ...noRepo, ownerUserId } },
       });
-      net.answer(
-        "GET /api/github/repos",
-        connected
-          ? {
-              status: 200,
-              body: {
-                repos: [
-                  { repo: "owner/repo", private: false, defaultBranch: "main" },
-                ],
-              },
-            }
-          : {
-              status: 409,
-              body: {
-                error: {
-                  code: "github-not-connected",
-                  message: "Connect GitHub first.",
-                },
-              },
-            },
+      const page = await render(
+        <ProjectPage projectId="proj-1" me={me} threads={[]} />,
       );
-      const page = await render(<ProjectsPage me={me} />);
       await settle();
       return page;
     }
 
-    const card = (page: Element) =>
-      page.querySelector("ul.cards > li") as HTMLElement;
-
-    test("the card shows the name, and hides the panels that need a repo", async () => {
+    test("the page shows the name, and hides the sections that need a repo", async () => {
       const page = await openNoRepo();
-      const item = card(page);
-      expect(item.querySelector("strong")?.textContent).toBe("Scratch");
+      const item = page;
+      expect(item.querySelector("h1")?.textContent).toBe("Scratch");
+      expect(item.querySelector("h1 + p")?.textContent).toBe("No repo");
+      expect(item.querySelector("#project-template")).toBeNull();
+      expect(item.querySelector("#project-nested")).toBeNull();
       expect(item.textContent).toContain(
         "No repo: each husk starts with an empty work directory",
       );
@@ -719,20 +729,21 @@ describe("project template", () => {
     });
 
     test("a project with a repo and a name shows the name and the repo", async () => {
-      net.answer("GET /api/projects", {
+      net.answer("GET /api/projects/proj-1", {
         status: 200,
-        body: { projects: [{ ...project(me.id), name: "Main app" }] },
+        body: { project: { ...project(me.id), name: "Main app" } },
       });
-      const page = await render(<ProjectsPage me={me} />);
-      await settle();
-      expect(card(page).querySelector("strong")?.textContent).toBe(
-        "Main app owner/repo",
+      const page = await render(
+        <ProjectPage projectId="proj-1" me={me} threads={[]} />,
       );
-      expect(card(page).textContent).toContain("Base branch main");
+      await settle();
+      expect(page.querySelector("h1")?.textContent).toBe("Main app");
+      expect(page.querySelector("h1 + p")?.textContent).toBe("owner/repo");
+      expect(page.textContent).toContain("Base branch main");
     });
 
     test("New project with No repo sends only the name and the size", async () => {
-      const page = await openNoRepo();
+      const page = await openNewProject([]);
       const form = page.querySelector("form") as HTMLFormElement;
       const radio = (label: string) =>
         [...form.querySelectorAll("label.check")]
@@ -766,11 +777,13 @@ describe("project template", () => {
           huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
         },
       ]);
-      expect(nameInput().value).toBe("");
+      // The form closes, and the list loads again.
+      expect(page.querySelector("form")).toBeNull();
+      expect(net.sent("GET /api/projects")).toHaveLength(2);
     });
 
     test("with no GitHub connection, the form makes a project with no repo", async () => {
-      const page = await openNoRepo(me.id, false);
+      const page = await openNewProject([], false);
       expect(page.querySelector(".notice")?.textContent).toContain(
         "You can make a project with no repo now.",
       );
@@ -796,7 +809,7 @@ describe("project template", () => {
     });
 
     test("New project with a repo and a name sends the name, and with no name sends none", async () => {
-      const page = await openProjects(me.id);
+      const page = await openNewProject();
       const form = page.querySelector("form") as HTMLFormElement;
       const select = form.querySelector("select") as HTMLSelectElement;
       await step(() => {
@@ -821,5 +834,387 @@ describe("project template", () => {
         },
       ]);
     });
+  });
+});
+
+describe("the projects list and the project page (#1093)", () => {
+  const me = aliceUser;
+  const project = (change: Record<string, unknown> = {}) => ({
+    id: "proj-1",
+    name: null,
+    repo: "owner/repo",
+    baseBranch: "main",
+    huskSize: { cpus: 2, memoryMiB: 4096, diskGiB: 20 },
+    githubIdentity: "creator",
+    nestedIncus: false,
+    ownerUserId: me.id,
+    createdAt: "2026-12-10T00:00:00Z",
+    template: {
+      state: "ready",
+      commit: "9f3c2a1b7e6d5c4b",
+      builtAt: "2026-12-10T00:00:00Z",
+      reason: null,
+    },
+    ...change,
+  });
+  const scratch = project({
+    id: "proj-2",
+    name: "Scratch",
+    repo: null,
+    baseBranch: null,
+    template: null,
+  });
+  const threads = [
+    threadFixture({ id: "t-1", title: "Open one" }),
+    threadFixture({
+      id: "t-2",
+      title: "Old one",
+      createdAt: "2026-12-11T00:00:00Z",
+      archivedAt: "2026-12-11T00:00:00Z",
+    }),
+    threadFixture({
+      id: "t-3",
+      title: "Newer one",
+      createdAt: "2026-12-12T00:00:00Z",
+    }),
+    threadFixture({ id: "t-4", projectId: "proj-2", repo: null }),
+  ];
+  const protectedRules = {
+    branchRules: {
+      status: "read",
+      forcePushBlocked: true,
+      deletionBlocked: true,
+      forcePushBypass: [],
+      deletionBypass: [],
+      fullCheck: true,
+    },
+  };
+
+  async function openList(projects: unknown[] = [project(), scratch]) {
+    net.answer("GET /api/projects", { status: 200, body: { projects } });
+    net.answer("GET /api/projects/proj-1/branch-rules", {
+      status: 200,
+      body: protectedRules,
+    });
+    const page = await render(<ProjectsPage threads={threads} />);
+    await settle();
+    return page;
+  }
+
+  async function openPage(
+    body: Record<string, unknown> | null,
+    projectId = "proj-1",
+    list = threads,
+  ) {
+    net.answer(
+      `GET /api/projects/${projectId}`,
+      body
+        ? { status: 200, body: { project: body } }
+        : {
+            status: 404,
+            body: { error: { code: "not-found", message: "Not found." } },
+          },
+    );
+    net.answer(`GET /api/projects/${projectId}/branch-rules`, {
+      status: 200,
+      body: protectedRules,
+    });
+    const page = await render(
+      <ProjectPage projectId={projectId} me={me} threads={list} />,
+    );
+    await settle();
+    return page;
+  }
+
+  const rows = (page: Element) => [
+    ...page.querySelectorAll<HTMLElement>("li.project-row"),
+  ];
+  /** The section headings, after a check that the menu lists the same ones. */
+  const headings = (page: Element) => {
+    const names = [
+      ...page.querySelectorAll("section.project-section > h2"),
+    ].map((h) => h.textContent);
+    const menu = [...page.querySelectorAll("nav.section-menu a")].map(
+      (a) => a.textContent,
+    );
+    expect(menu).toEqual(names);
+    return names;
+  };
+
+  test("the list has one row for each project, with its name, repo, and open thread count", async () => {
+    const page = await openList();
+    const [first, second] = rows(page) as [HTMLElement, HTMLElement];
+    expect(rows(page)).toHaveLength(2);
+    expect(first.querySelector(".project-row-name")?.textContent).toBe(
+      "owner/repo",
+    );
+    expect(first.querySelector(".project-row-repo")?.textContent).toBe(
+      "owner/repo",
+    );
+    // t-1 and t-3; the archived t-2 does not count.
+    expect(first.querySelector(".project-row-count")?.textContent).toBe(
+      "2 open threads",
+    );
+    expect(second.querySelector(".project-row-name")?.textContent).toBe(
+      "Scratch",
+    );
+    expect(second.querySelector(".project-row-repo")?.textContent).toBe(
+      "No repo",
+    );
+    expect(second.querySelector(".project-row-count")?.textContent).toBe(
+      "1 open thread",
+    );
+    // Nothing needs attention, so no badge.
+    expect(page.querySelectorAll(".badge")).toHaveLength(0);
+    // The settings are on the project page now.
+    expect(page.textContent).not.toContain("Setup template");
+    expect(() => button(page, "Delete")).toThrow();
+    // The New project form opens only on request.
+    expect(page.querySelector("form")).toBeNull();
+    await step(() => button(page, "New project").click());
+    expect(page.querySelector("form")).not.toBeNull();
+    await step(() => button(page, "Cancel").click());
+    expect(page.querySelector("form")).toBeNull();
+  });
+
+  test("a click on a row opens the project page", async () => {
+    history.replaceState(null, "", "/projects");
+    const page = await openList();
+    const link = rows(page)[1]?.querySelector("a") as HTMLAnchorElement;
+    expect(link.getAttribute("href")).toBe("/projects/proj-2");
+    await step(() => link.click());
+    expect(location.pathname).toBe("/projects/proj-2");
+  });
+
+  test("a row has a badge for a template that builds or failed, and for a branch rules warning", async () => {
+    const page = await openList([
+      project({ template: { ...project().template, state: "building" } }),
+      project({
+        id: "proj-3",
+        template: { ...project().template, state: "failed" },
+      }),
+    ]);
+    // proj-3 has no branch rules answer: the read fails, so no badge.
+    expect(rows(page)[0]?.textContent).toContain("Template building");
+    expect(rows(page)[1]?.textContent).toContain("Template failed");
+    await unmount();
+
+    net = resetNetwork();
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: { projects: [project()] },
+    });
+    net.answer("GET /api/projects/proj-1/branch-rules", {
+      status: 200,
+      body: { branchRules: { status: "unknown" } },
+    });
+    const warned = await render(<ProjectsPage threads={threads} />);
+    await settle();
+    expect(warned.querySelector(".badge")?.textContent).toBe("Branch rules");
+    await unmount();
+
+    // Rules that the server read only in part also need attention (#295).
+    net = resetNetwork();
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: { projects: [project()] },
+    });
+    net.answer("GET /api/projects/proj-1/branch-rules", {
+      status: 200,
+      body: {
+        branchRules: { ...protectedRules.branchRules, fullCheck: false },
+      },
+    });
+    const partial = await render(<ProjectsPage threads={threads} />);
+    await settle();
+    expect(partial.querySelector(".badge")?.textContent).toBe("Branch rules");
+  });
+
+  test("New thread on the list and on the project page starts a thread in that project", async () => {
+    history.replaceState(null, "", "/projects");
+    const list = await openList();
+    net.answer("POST /api/threads", {
+      status: 201,
+      body: { thread: threadFixture({ id: "t-new", projectId: "proj-2" }) },
+    });
+    await step(() =>
+      button(rows(list)[1] as HTMLElement, "New thread").click(),
+    );
+    await settle();
+    expect(net.sent("POST /api/threads").map((r) => r.body)).toEqual([
+      { projectId: "proj-2" },
+    ]);
+    expect(location.pathname).toBe("/threads/t-new");
+    await unmount();
+
+    net = resetNetwork();
+    const page = await openPage(project());
+    net.answer("POST /api/threads", {
+      status: 201,
+      body: { thread: threadFixture({ id: "t-new2" }) },
+    });
+    await step(() => button(page, "New thread").click());
+    await settle();
+    expect(net.sent("POST /api/threads").map((r) => r.body)).toEqual([
+      { projectId: "proj-1" },
+    ]);
+    expect(location.pathname).toBe("/threads/t-new2");
+  });
+
+  test("the owner's page has each section in order, with a menu of anchors", async () => {
+    const page = await openPage(project());
+    const all = [
+      "Threads",
+      "Overview",
+      "Setup template",
+      "Nested Incus",
+      "Secrets",
+      "Store",
+      "Integrations",
+      "Settings",
+      "Danger zone",
+    ];
+    expect(headings(page)).toEqual(all);
+    const menu = [
+      ...page.querySelectorAll<HTMLAnchorElement>("nav.section-menu a"),
+    ];
+    expect(menu.map((a) => a.textContent)).toEqual(all);
+    for (const a of menu) {
+      expect(
+        page.querySelector(a.getAttribute("href") as string),
+      ).not.toBeNull();
+    }
+    expect(page.querySelector("#project-settings")?.textContent).toContain(
+      "Edit husk size",
+    );
+    expect(page.querySelector("#project-settings")?.textContent).toContain(
+      "Repository moved or renamed",
+    );
+    // Delete is only in the danger zone.
+    const deletes = [...page.querySelectorAll("button")].filter(
+      (b) => b.textContent === "Delete",
+    );
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]?.closest("section")?.id).toBe("project-danger");
+  });
+
+  test("a project that the user does not own has no owner-only sections", async () => {
+    const page = await openPage(project({ ownerUserId: "user-bob" }));
+    expect(headings(page)).toEqual([
+      "Threads",
+      "Overview",
+      "Setup template",
+      "Nested Incus",
+      "Secrets",
+      "Store",
+      "Danger zone",
+    ]);
+    expect(page.textContent).not.toContain("Edit husk size");
+    expect(page.querySelector(".project-integrations")).toBeNull();
+  });
+
+  test("a project with no repo has no template, nested Incus, or re-point section", async () => {
+    const page = await openPage(scratch, "proj-2");
+    expect(headings(page)).toEqual([
+      "Threads",
+      "Overview",
+      "Secrets",
+      "Store",
+      "Integrations",
+      "Settings",
+      "Danger zone",
+    ]);
+    expect(page.textContent).not.toContain("Repository moved or renamed");
+    expect(page.textContent).toContain("Edit husk size");
+  });
+
+  test("the threads section lists the project's threads newest first, and archived ones on request", async () => {
+    const page = await openPage(project());
+    const titles = () =>
+      [...page.querySelectorAll("#project-threads .sidebar-title")].map(
+        (t) => t.textContent,
+      );
+    expect(titles()).toEqual(["Newer one", "Open one"]);
+    const link = page.querySelector("#project-threads a") as HTMLAnchorElement;
+    expect(link.getAttribute("href")).toBe("/threads/t-3");
+    await step(() => button(page, "Show archived (1)").click());
+    expect(titles()).toEqual(["Newer one", "Old one", "Open one"]);
+    await step(() => button(page, "Hide archived").click());
+    expect(titles()).toEqual(["Newer one", "Open one"]);
+  });
+
+  test("Delete shows the server's text when the project has threads, and opens the list when it works", async () => {
+    history.replaceState(null, "", "/projects/proj-1");
+    const page = await openPage(project());
+    net.answer("DELETE /api/projects/proj-1", {
+      status: 409,
+      body: {
+        error: {
+          code: "project-has-threads",
+          message: "Delete the project's threads first.",
+        },
+      },
+    });
+    await step(() => button(page, "Delete").click());
+    await settle();
+    expect(
+      page.querySelector('#project-danger [role="alert"]')?.textContent,
+    ).toBe("Delete the threads of this project first.");
+    expect(location.pathname).toBe("/projects/proj-1");
+    net.answer("DELETE /api/projects/proj-1", { status: 204 });
+    await step(() => button(page, "Delete").click());
+    await settle();
+    expect(location.pathname).toBe("/projects");
+  });
+
+  test("an unknown project ID shows a not found text", async () => {
+    const page = await openPage(null, "proj-404");
+    expect(page.querySelector("h1")?.textContent).toBe("Project not found");
+    expect(page.querySelector("a")?.getAttribute("href")).toBe("/projects");
+  });
+
+  test("another user's project with a thread of the reader shows its threads and store only", async () => {
+    const shared = [
+      threadFixture({
+        id: "t-9",
+        projectId: "proj-9",
+        projectName: "Bob's app",
+        repo: "bob/app",
+        title: "Shared one",
+      }),
+    ];
+    const page = await openPage(null, "proj-9", shared);
+    expect(page.querySelector("h1")?.textContent).toBe("Bob's app");
+    expect(page.textContent).toContain("Only the project owner can see");
+    expect(headings(page)).toEqual(["Threads", "Store"]);
+    expect(page.textContent).toContain("Shared one");
+    expect(() => button(page, "New thread")).toThrow();
+    expect(() => button(page, "Delete")).toThrow();
+  });
+
+  test("the page reads the project again while its template builds, and stops when it is ready", async () => {
+    const realSetInterval = globalThis.setInterval;
+    let tick: (() => void) | undefined;
+    globalThis.setInterval = ((fn: () => void) => {
+      tick = fn;
+      return 1;
+    }) as unknown as typeof setInterval;
+    try {
+      const page = await openPage(
+        project({ template: { ...project().template, state: "building" } }),
+      );
+      expect(page.textContent).toContain("Building at commit 9f3c2a1");
+      expect(tick).toBeDefined();
+      net.answer("GET /api/projects/proj-1", {
+        status: 200,
+        body: { project: project() },
+      });
+      await step(() => tick?.());
+      await settle();
+      expect(net.sent("GET /api/projects/proj-1")).toHaveLength(2);
+      expect(page.textContent).toContain("Ready at commit 9f3c2a1");
+    } finally {
+      globalThis.setInterval = realSetInterval;
+    }
   });
 });

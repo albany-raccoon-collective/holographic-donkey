@@ -77,19 +77,31 @@ To make a project with no repo:
 4. Optional: set **CPUs**, **Memory (MiB)**, and **Disk (GiB)**.
 5. Click **Create project**.
 
-Each project card shows its settings, the base branch rules, and the setup template state.
-The card of a project with no repo shows only its husk size, and has no **Rebuild**, no nested Incus setting, and no **Repository moved or renamed**.
-On a project card, you can:
+**Projects** lists each project in one row: the name, the repo or **No repo**, and the number of your open threads in it.
+A row shows a badge only when the project needs attention: **Template building**, **Template failed**, or **Branch rules**.
+Click **New thread** on a row to start a thread in that project.
+Click **New project** to open the form, and **Cancel** to close it.
+Click a row to open the project page, at `/projects/<id>`.
 
-- Click **New thread** to start a thread.
-- Click **Rebuild** to build the setup template again at the head of the base branch.
-- Open **Edit husk size**, set the size, and click **Save husk size**.
-- Open **Repository moved or renamed**, enter the new name, and click **Re-point**. It must be the same GitHub repo.
-- Open **Secrets** to set project secrets. Refer to [Secrets](secrets.md).
-- Click **Store** to read the project's store. Refer to [The store](store.md).
-- Click **Delete** to delete the project. You must delete its threads first.
+The project page has **New thread** in its header, a menu of its sections, and these sections in this order:
 
-If GitHub does not block force-push and deletion on the base branch, the card shows a warning.
+- **Threads**: your threads of the project, newest first. Click **Show archived** to see the archived ones too.
+- **Overview**: the base branch, the husk size, the push identity, and the base branch rules warning.
+- **Setup template**: the template state. Click **Rebuild** to build it again at the head of the base branch.
+- **Nested Incus**: the nested Incus setting.
+- **Secrets**: open it to set project secrets. Refer to [Secrets](secrets.md).
+- **Store**: a link to the project's store. Refer to [The store](store.md).
+- **Integrations**: the integrations of the project. Refer to [Integrations](integrations.md).
+- **Settings**: open **Edit husk size**, set the size, and click **Save husk size**. Open **Repository moved or renamed**, enter the new name, and click **Re-point**. It must be the same GitHub repo.
+- **Danger zone**: click **Delete** to delete the project. You must delete its threads first.
+
+A project with no repo has no **Setup template**, no **Nested Incus**, and no **Repository moved or renamed**.
+Only the owner sees **Integrations** and **Settings**.
+On a thread page, the project name in the header opens the project page.
+A member of a thread in a project of another user sees only **Threads** and **Store** on the project page.
+For a project ID that is not yours and has none of your threads, the page shows **Project not found**.
+
+If GitHub does not block force-push and deletion on the base branch, **Overview** shows a warning.
 Add a repository ruleset on GitHub that blocks them, with no bypass list.
 
 To share a thread, open the thread, then open **Members**.
@@ -139,6 +151,6 @@ Members use `POST /api/threads/:id/members` with `{ username }` and `DELETE /api
 - `apps/server/src/mcp-tools.ts`: `list_projects`, `update_project`, and `start_thread`
 - `packages/protocol/src/projects.ts`: project view and husk size schema
 - `packages/protocol/src/browser-api-projects.ts`: project requests and `update_project` input
-- `apps/web/src/pages/projects.tsx`: the Projects page
+- `apps/web/src/pages/projects.tsx`: the Projects list and the project page
 - `apps/web/src/pages/threads.tsx`: the Members panel of a thread
 - `apps/server/API.md`: the Projects section

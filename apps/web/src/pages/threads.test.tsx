@@ -2814,6 +2814,17 @@ describe("a thread of a project with no repo (#1032)", () => {
     );
   });
 
+  test("the project name in the header links to the project page (#1093)", async () => {
+    const { page } = await openThread(
+      thread({ projectId: "proj/9", repo: null, projectName: "Notes" }),
+    );
+    await settle();
+    const link = [...page.querySelectorAll(".thread-head a")].find(
+      (a) => a.textContent === "Notes",
+    );
+    expect(link?.getAttribute("href")).toBe("/projects/proj%2F9");
+  });
+
   test("Start fresh does not name GitHub for a thread with no repo", async () => {
     const { page } = await openThread(
       thread({

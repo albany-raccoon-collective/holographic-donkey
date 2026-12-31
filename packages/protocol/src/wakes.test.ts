@@ -45,6 +45,7 @@ import {
   MAX_PENDING_WAKEUPS,
   MAX_WATCH_THREADS,
   NOTIFY_FIELDS,
+  NotifyEventSchema,
   NotifySchema,
   type PendingWakeup,
   PendingWakeupListSchema,
@@ -54,6 +55,8 @@ import {
   SubscribeThreadsToolInputSchema,
   type ThreadSubscription,
   ThreadSubscriptionListSchema,
+  ThreadSubscriptionSchema,
+  ThreadWakeEventSchema,
   timerWakeHeader,
   turnEndedWakeHeader,
   UnsubscribeThreadsResultSchema,
@@ -198,7 +201,7 @@ describe("notify on start_thread, start_subthread, and send_message (W1)", () =>
     for (const notify of [
       { on: [] },
       {},
-      { on: ["started"] },
+      { on: ["paused"] },
       { on: ["ended", "ended"] },
       { on: "ended" },
       { threadId: "", on: ["ended"] },
@@ -238,6 +241,7 @@ describe("subscribe_threads and unsubscribe_threads (W1)", () => {
       threadId: "thread-1",
       watchThreadIds: ["thread-2"],
       includeSubthreads: false,
+      on: ["ended"],
       expiresInDays: 7,
     });
     for (const days of [1, 30]) {
@@ -954,5 +958,81 @@ describe("the ci mode and the kind status.changed (#925)", () => {
         "status.changed",
       ),
     ).toBe(true);
+  });
+});
+
+describe("notify and subscribe_threads ask for the wake events of #1036 (#1095)", () => {
+  const base = { threadId: "thread-1", watchThreadIds: ["thread-2"] };
+  const events = ThreadWakeEventSchema.options;
+
+  test("NotifyEventSchema is an alias of ThreadWakeEventSchema", () => {
+    expect(NotifyEventSchema).toBe(ThreadWakeEventSchema);
+  });
+
+  test("notify.on takes each wake event, and all of them at once", () => {
+    for (const event of events) {
+      expect(NotifySchema.parse({ on: [event] })).toEqual({ on: [event] });
+    }
+    expect(NotifySchema.parse({ on: [...events] })).toEqual({
+      on: [...events],
+    });
+  });
+
+  test("notify.on refuses a repeat and an empty list", () => {
+    for (const on of [[], ["started", "started"], ["husk", "ended", "husk"]]) {
+      expect(ok(NotifySchema, { on })).toBe(false);
+    }
+  });
+
+  test("subscribe_threads without on parses as [ended]", () => {
+    expect(SubscribeThreadsToolInputSchema.parse(base).on).toEqual(["ended"]);
+  });
+
+  test("subscribe_threads takes on with each wake event", () => {
+    for (const event of events) {
+      expect(
+        SubscribeThreadsToolInputSchema.parse({ ...base, on: [event] }).on,
+      ).toEqual([event]);
+    }
+    expect(
+      SubscribeThreadsToolInputSchema.parse({
+        ...base,
+        on: ["started", "notice"],
+      }).on,
+    ).toEqual(["started", "notice"]);
+  });
+
+  test("subscribe_threads refuses a repeat, an empty list, and an unknown event", () => {
+    for (const on of [[], ["ended", "ended"], ["paused"], "ended", null]) {
+      expect(ok(SubscribeThreadsToolInputSchema, { ...base, on })).toBe(false);
+    }
+    const result = SubscribeThreadsToolInputSchema.safeParse({
+      ...base,
+      on: ["waiting", "waiting"],
+    });
+    expect(result.error?.issues.map((issue) => issue.message)).toContain(
+      "Each event can be in on only once.",
+    );
+  });
+
+  test("unsubscribe_threads has no on: the server drops it", () => {
+    expect(
+      UnsubscribeThreadsToolInputSchema.parse({ ...base, on: ["started"] }),
+    ).toEqual(base);
+  });
+
+  test("the subscription view parses with and without on", () => {
+    const views: ThreadSubscription[] = [
+      subscription,
+      { ...subscription, on: ["ended"] },
+      { ...subscription, on: ["started", "subthread", "husk"] },
+    ];
+    for (const view of views) {
+      expect(ThreadSubscriptionSchema.parse(view)).toEqual(view);
+    }
+    expect(ThreadSubscriptionSchema.parse(subscription).on).toBeUndefined();
+    for (const on of [[], ["ended", "ended"], ["paused"]]) {
+      expect(ok(ThreadSubscriptionSchema, { ...subscription, on })).toBe(false);
+    }
   });
 });

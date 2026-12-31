@@ -1485,6 +1485,8 @@ export class Turns {
       threadId: row.thread_id as string,
       senderUserId: row.sender_user_id as string,
       expiresAt: iso(row.expires_at) as string,
+      // Each thread runs Claude Code until the harness parts of #1035.
+      harness: "claude-code",
     };
   }
 

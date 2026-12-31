@@ -24,6 +24,7 @@ export function threadFixture(change: Partial<Thread> = {}): Thread {
     repo: "owner/repo",
     projectName: null,
     title: "Thread one",
+    harness: "claude-code",
     creatorUserId: aliceUser.id,
     members: [aliceUser],
     husk: {

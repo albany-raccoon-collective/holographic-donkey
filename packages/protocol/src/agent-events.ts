@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_HARNESS, type Harness, HarnessSchema } from "./harness.ts";
 import { IntegrationNameSchema } from "./host-protocol.ts";
 import { IdSchema } from "./projects.ts";
 
@@ -234,6 +235,53 @@ export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
 export const EffortSchema = z.enum(["low", "medium", "high", "xhigh", "max"]);
 export type Effort = z.infer<typeof EffortSchema>;
 
+/**
+ * What a harness can do in a husk (#1035, #1062). The runner reports it for
+ * each harness in `runner.accepts`, and the control plane and the web use it
+ * to hide or turn off what the harness cannot do. It comes from code in the
+ * husk, so it is never the base of a credential decision: the model proxy
+ * decides with `harnessAllowsSubscription` and the turn token's `harness`.
+ *
+ * It is `z.object`, not strict, so that a field from a newer runner does not
+ * fail to parse; the control plane drops it. `efforts` is a list of strings
+ * for the same reason; `runnerHarnesses` keeps only the known levels.
+ */
+export const HarnessCapabilitiesSchema = z.object({
+  /** The harness may use a sender's subscription (OAuth) credential. */
+  subscriptionCredential: z.boolean(),
+  /** The harness has MCP, so it gets the `hd` tools and the integrations as MCP servers. */
+  nativeMcp: z.boolean(),
+  /** The harness loads the repo's `.mcp.json` servers. */
+  projectMcpJson: z.boolean(),
+  /** The harness has in-turn subagents that can work in their own git worktree. */
+  worktreeSubagents: z.boolean(),
+  /** The harness streams text deltas while the model writes. */
+  textDeltas: z.boolean(),
+  /** The effort levels that the harness can use. */
+  efforts: z.array(z.string().min(1).max(64)).max(16),
+});
+export type HarnessCapabilities = Omit<
+  z.infer<typeof HarnessCapabilitiesSchema>,
+  "efforts"
+> & { efforts: Effort[] };
+
+/** The capabilities of `claude-code`, and of a runner that reports no `harnesses`. */
+export const CLAUDE_CODE_CAPABILITIES: HarnessCapabilities = {
+  subscriptionCredential: true,
+  nativeMcp: true,
+  projectMcpJson: true,
+  worktreeSubagents: true,
+  textDeltas: true,
+  efforts: [...EffortSchema.options],
+};
+
+/** One harness in `runner.accepts`. */
+export const RunnerHarnessSchema = z.object({
+  id: z.string().min(1).max(64),
+  capabilities: HarnessCapabilitiesSchema,
+});
+export type RunnerHarness = z.infer<typeof RunnerHarnessSchema>;
+
 /** One turn's replay cursor in `turn.resume`. */
 export const TurnCursorSchema = z.strictObject({
   turnId: IdSchema,
@@ -300,8 +348,24 @@ export const TurnStartSchema = z.strictObject({
       message: "Each integration may be in the list only one time.",
     })
     .optional(),
+  /**
+   * The harness that runs the turn (#1062): the harness of the thread.
+   * Absent means `claude-code`, so a message from an older control plane
+   * still parses (`turnHarness`). The control plane sends it only to a
+   * runner that lists `harness` in `turnStartFields`. It must not send a
+   * turn whose harness is not `claude-code` to a runner that does not list
+   * that harness in `harnesses` of `runner.accepts`
+   * (`runnerAcceptsHarness`), because `withAcceptedFields` drops the field
+   * for an older runner, which then runs Claude Code.
+   */
+  harness: HarnessSchema.optional(),
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
+
+/** The harness of a `turn.start`: its `harness`, or `claude-code` if absent. */
+export function turnHarness(start: Pick<TurnStart, "harness">): Harness {
+  return start.harness ?? DEFAULT_HARNESS;
+}
 
 /**
  * Every optional field of `turn.start` (#336). A runner refuses a
@@ -314,6 +378,7 @@ export const TURN_START_OPTIONAL_FIELDS = [
   "effort",
   "turnIdEnv",
   "integrations",
+  "harness",
 ] as const;
 export type TurnStartOptionalField =
   (typeof TURN_START_OPTIONAL_FIELDS)[number];
@@ -344,11 +409,67 @@ export type RunnerHello = z.infer<typeof RunnerHelloSchema>;
  * not know. The runner sends it only after `runner.hello`, because an older
  * control plane closes the channel on a line it cannot parse.
  */
-export const RunnerAcceptsSchema = z.strictObject({
+export const RunnerAcceptsSchema = z.object({
   type: z.literal("runner.accepts"),
   turnStartFields: z.array(z.string().min(1).max(64)).max(64),
+  /**
+   * The harnesses that the runner can run, each with its capabilities
+   * (#1062). Absent means only `claude-code` with
+   * `CLAUDE_CODE_CAPABILITIES`, as from a runner before #1062
+   * (`runnerHarnesses`). Each `id` is a string, not a `Harness`, so a newer
+   * runner's report does not fail to parse; the control plane ignores an
+   * `id` it does not know. Each `id` may be in the list only one time.
+   *
+   * A control plane before #1062 parsed `runner.accepts` strictly and
+   * refuses a report with this field. From #1062 on, `runner.accepts` and
+   * each harness in it are `z.object`, not strict: the control plane drops a
+   * field that it does not know, so a newer runner can add one.
+   */
+  harnesses: z
+    .array(RunnerHarnessSchema)
+    .max(16)
+    .refine((list) => new Set(list.map((h) => h.id)).size === list.length, {
+      message: "Each harness may be in the list only one time.",
+    })
+    .optional(),
 });
 export type RunnerAccepts = z.infer<typeof RunnerAcceptsSchema>;
+
+/**
+ * The harnesses of a runner's `runner.accepts` that this control plane
+ * knows, with their capabilities. Pass null if the runner sent no
+ * `runner.accepts`. A report with no `harnesses` gives only `claude-code`.
+ * Each effort that this control plane does not know is left out.
+ */
+export function runnerHarnesses(
+  accepts: Pick<RunnerAccepts, "harnesses"> | null,
+): { id: Harness; capabilities: HarnessCapabilities }[] {
+  if (!accepts?.harnesses) {
+    return [{ id: DEFAULT_HARNESS, capabilities: CLAUDE_CODE_CAPABILITIES }];
+  }
+  const result: { id: Harness; capabilities: HarnessCapabilities }[] = [];
+  for (const entry of accepts.harnesses) {
+    const id = HarnessSchema.safeParse(entry.id);
+    if (!id.success) continue;
+    const efforts = entry.capabilities.efforts.flatMap((effort) => {
+      const known = EffortSchema.safeParse(effort);
+      return known.success ? [known.data] : [];
+    });
+    result.push({
+      id: id.data,
+      capabilities: { ...entry.capabilities, efforts },
+    });
+  }
+  return result;
+}
+
+/** True if the runner of `accepts` can run `harness` (see `runnerHarnesses`). */
+export function runnerAcceptsHarness(
+  accepts: Pick<RunnerAccepts, "harnesses"> | null,
+  harness: Harness,
+): boolean {
+  return runnerHarnesses(accepts).some((entry) => entry.id === harness);
+}
 
 /**
  * Removes each optional field from `start` that `accepted` does not name.

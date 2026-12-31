@@ -43,6 +43,7 @@ const STATUS: Record<ErrorCode, number> = {
   "github-not-connected": 409,
   "project-has-no-repo": 409,
   "anthropic-credential-missing": 409,
+  "harness-needs-api-key": 409,
   "turn-ended": 409,
   "project-has-threads": 409,
   "thread-has-subthreads": 409,

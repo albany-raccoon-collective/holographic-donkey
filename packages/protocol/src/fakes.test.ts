@@ -4,7 +4,9 @@ import {
   type AgentRunnerOutput,
   type AgentRunnerOutputLine,
   AgentRunnerOutputLineSchema,
+  CLAUDE_CODE_CAPABILITIES,
   HUSK_PAUSED_REASON,
+  type RunnerHarness,
   type TurnStart,
   withAcceptedFields,
 } from "./agent-events.ts";
@@ -1227,12 +1229,14 @@ describe("turns over an agent-events channel", () => {
     options: {
       detachTimeoutMs?: number;
       turnStartFields?: readonly string[] | null;
+      harnesses?: RunnerHarness[];
     } = {},
   ) {
     const runner = new FakeAgentRunner({
       autoComplete: false,
       detachTimeoutMs: options.detachTimeoutMs,
       turnStartFields: options.turnStartFields,
+      harnesses: options.harnesses,
     });
     const host = new FakeHostAgent({
       hostId: "chocolate",
@@ -1375,7 +1379,7 @@ describe("turns over an agent-events channel", () => {
     ]);
     expect(events.received[0]).toEqual({
       type: "runner.accepts",
-      turnStartFields: ["effort", "turnIdEnv", "integrations"],
+      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
     });
     expect(runner.efforts.get("turn-1")).toBe("high");
     expect(runner.refusedStarts).toEqual([]);
@@ -1404,6 +1408,62 @@ describe("turns over an agent-events channel", () => {
     await settle();
     expect(older.runner.refusedStarts).toEqual(["turn-1"]);
     expect(older.runner.integrations.has("turn-1")).toBe(false);
+  });
+
+  test("a runner reports its harnesses, starts a turn of each, and refuses a harness it does not list (#1062)", async () => {
+    const opencode: RunnerHarness = {
+      id: "opencode",
+      capabilities: {
+        ...CLAUDE_CODE_CAPABILITIES,
+        subscriptionCredential: false,
+        projectMcpJson: false,
+        worktreeSubagents: false,
+        efforts: ["high", "max"],
+      },
+    };
+    const { runner, cp } = await setup({
+      harnesses: [
+        { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
+        opencode,
+      ],
+    });
+    const events = openEvents(cp);
+    events.channel.write(encodeLine({ type: "runner.hello" }));
+    events.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+    events.channel.write(encodeLine({ ...start, harness: "opencode" }));
+    events.channel.write(encodeLine({ ...start, turnId: "turn-2" }));
+    events.channel.write(
+      encodeLine({ ...start, turnId: "turn-3", harness: "pi" }),
+    );
+    await settle();
+    expect(events.received[0]).toEqual({
+      type: "runner.accepts",
+      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+      harnesses: [
+        { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
+        opencode,
+      ],
+    });
+    expect(runner.harnesses.get("turn-1")).toBe("opencode");
+    expect(runner.harnesses.get("turn-2")).toBe("claude-code");
+    expect(runner.refusedStarts).toEqual(["turn-3"]);
+
+    // A runner before #1062 reports no harnesses and runs only claude-code.
+    const older = await setup();
+    const olderEvents = openEvents(older.cp);
+    olderEvents.channel.write(encodeLine({ type: "runner.hello" }));
+    olderEvents.channel.write(encodeLine({ type: "turn.resume", turns: [] }));
+    olderEvents.channel.write(encodeLine({ ...start, harness: "opencode" }));
+    olderEvents.channel.write(
+      encodeLine({ ...start, turnId: "turn-2", harness: "claude-code" }),
+    );
+    await settle();
+    expect(olderEvents.received[0]).toEqual({
+      type: "runner.accepts",
+      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+    });
+    expect(older.runner.refusedStarts).toEqual(["turn-1"]);
+    expect(older.runner.harnesses.get("turn-2")).toBe("claude-code");
   });
 
   test("an old runner sends no report and ignores a turn.start with effort, but starts one without it", async () => {

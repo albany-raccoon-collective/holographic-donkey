@@ -32,6 +32,7 @@ const claims = (
   threadId: "thread-1",
   senderUserId,
   expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
+  harness: "claude-code",
 });
 
 // The SSE body of one Messages API call, split across chunks the way a

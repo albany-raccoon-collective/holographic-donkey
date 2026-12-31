@@ -289,6 +289,8 @@ function buildView(
     repo: (row.repo as string | null) ?? null,
     projectName: (row.project_name as string | null) ?? null,
     title: row.title as string,
+    // Each thread runs Claude Code until the harness parts of #1035.
+    harness: "claude-code",
     creatorUserId: row.creator_user_id as string,
     /** The thread whose agent started this thread in a husk call, or null (#370). */
     parentThreadId: (row.parent_thread_id as string | null) ?? null,

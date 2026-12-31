@@ -182,10 +182,30 @@ export function reconcileAction(
   // A deleted row with a VM is more awake than its row, as a failed one.
   if (!moreAwake(vm, state === "deleted" ? "failed" : state)) return undefined;
   if (state === "failed" || state === "deleted" || row.replaced) {
-    return row.ran ? "stop" : "delete";
+    return row.has_work ? "stop" : "delete";
   }
   return state === "paused" ? "pause" : "stop";
 }
+
+/**
+ * SQL that is true if the husk `h` holds work (#1029, #1056): a turn started
+ * in it, its work time moved after its create, or a spawn restored the work
+ * of an earlier husk into it. A restore consumes the earlier backup, so the
+ * VM can have the only copy of that work. Each rule that removes a VM
+ * without a backup uses this test.
+ */
+const HUSK_HOLDS_WORK = `(EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
+  OR h.last_work_at <> h.last_interaction_at OR h.restored IS TRUE)`;
+
+/**
+ * The reason of a delete that the host refused because no backup has the
+ * husk's work (#1052), and a turn ran in the husk or it holds restored work.
+ */
+export const NO_BACKUP_DELETE_REASON =
+  "The guest of the husk did not answer when it stopped, so no backup has its work. The host keeps the stopped VM with the work on its disk. Send a message to start the husk again. Its next stop writes a backup.";
+
+/** How many failed stops or deletes in a row stop the sweeper's tries of a husk (#1052). */
+export const LIFECYCLE_FAILURE_LIMIT = 3;
 
 /** The lifecycle action for a husk in each state, if the husk is idle. */
 const NEXT_ACTION: Record<string, LifecycleAction> = {
@@ -319,6 +339,17 @@ export class Husks {
    * In memory: a restart ends it.
    */
   private readonly deleting = new Map<string, symbol>();
+  /**
+   * The failed stops and deletes in a row of the sweeper and eviction, for
+   * each husk (#1052), with the row's `failureKey` at the last failure. At
+   * `LIFECYCLE_FAILURE_LIMIT`, the thread gets a notice, and the husk gets
+   * no more tries of the action until its row changes or a person deletes
+   * the husk. In memory: a restart starts the count again.
+   */
+  private readonly failures = new Map<
+    string,
+    { action: LifecycleAction; key: string; count: number }
+  >();
 
   constructor(private readonly deps: HusksDeps) {}
 
@@ -658,8 +689,8 @@ export class Husks {
    *   current husk whose row is stopped is stopped.
    * - A husk whose row is failed or deleted, or that is replaced (not the
    *   current husk of its thread), and whose VM is more awake than its
-   *   row, is deleted if no turn ran on it, else stopped. A delete keeps
-   *   the husk's backup. A stop of a failed or deleted husk does not change
+   *   row, is deleted if it holds no work (`HUSK_HOLDS_WORK`), else
+   *   stopped. A delete keeps the husk's backup. A stop of a failed or deleted husk does not change
    *   its row, so a person can restore it from the host or delete it.
    *
    * A husk with no row on this host, a creating, pending, or running row,
@@ -693,8 +724,7 @@ export class Husks {
       this.deps.db,
       `SELECT h.id, h.thread_id, h.state, h.spawn_timed_out_at,
          h.id IS DISTINCT FROM (${currentHuskId("h.thread_id")}) AS replaced,
-         (EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
-           OR h.last_work_at <> h.last_interaction_at) AS ran,
+         ${HUSK_HOLDS_WORK} AS has_work,
          CASE WHEN h.id IS DISTINCT FROM (${currentHuskId("h.thread_id")})
            THEN EXISTS (SELECT 1 FROM turns q WHERE q.husk_id = h.id
              AND q.status IN ('queued', 'running'))
@@ -733,9 +763,9 @@ export class Husks {
       action === "pause"
         ? "paused a husk whose row is paused"
         : action === "delete"
-          ? "deleted a replaced, failed, or deleted husk on which no turn ran"
+          ? "deleted a replaced, failed, or deleted husk that holds no work"
           : dead || row.replaced
-            ? "stopped a replaced, failed, or deleted husk on which a turn ran"
+            ? "stopped a replaced, failed, or deleted husk that holds work"
             : "stopped a husk whose row is stopped";
     this.deps.log.info(`reconcile ${what}`, { huskId });
     this.deps.onThreadChanged(row.thread_id as string);
@@ -835,6 +865,8 @@ export class Husks {
     }
     const run = Symbol(huskId);
     this.deleting.set(huskId, run);
+    // A person acts: the sweeper may try the husk again (#1052).
+    this.failures.delete(huskId);
     void this.deps
       .lock(threadId, () => this.deleteJobs(threadId, huskId, hostId, run))
       .catch((error) =>
@@ -982,9 +1014,70 @@ export class Husks {
         [huskId],
       );
       const action = husk && choose(husk, await this.watchedHusks());
-      if (!husk || !action) return false;
-      return (await this.run(huskId, husk.host_id as string, action)) === true;
+      if (!husk || !action || this.givenUp(husk, action)) return false;
+      const result = await this.run(huskId, husk.host_id as string, action);
+      if (result === true) {
+        this.failures.delete(huskId);
+        return true;
+      }
+      if (action !== "pause") await this.failed(husk, action, result.error);
+      return false;
     });
+  }
+
+  /** What in a husk row makes the sweeper try a failed action again (#1052). */
+  private failureKey(husk: Row): string {
+    return [
+      husk.state,
+      husk.host_id,
+      ms(husk.last_work_at),
+      ms(husk.last_interaction_at),
+    ].join("|");
+  }
+
+  /**
+   * True if the husk's `action` failed `LIFECYCLE_FAILURE_LIMIT` times in a
+   * row, and its row did not change since then (#1052).
+   */
+  private givenUp(husk: Row, action: LifecycleAction): boolean {
+    const entry = this.failures.get(husk.id as string);
+    if (!entry) return false;
+    if (entry.action !== action || entry.key !== this.failureKey(husk)) {
+      this.failures.delete(husk.id as string);
+      return false;
+    }
+    return entry.count >= LIFECYCLE_FAILURE_LIMIT;
+  }
+
+  /**
+   * Counts a failed stop or delete of the sweeper or eviction (#1052). The
+   * failure that reaches `LIFECYCLE_FAILURE_LIMIT` puts a notice on the
+   * husk's thread.
+   */
+  private async failed(
+    husk: Row,
+    action: LifecycleAction,
+    error: string,
+  ): Promise<void> {
+    const huskId = husk.id as string;
+    const key = this.failureKey(husk);
+    const entry = this.failures.get(huskId);
+    const count =
+      entry && entry.action === action && entry.key === key
+        ? entry.count + 1
+        : 1;
+    this.failures.set(huskId, { action, key, count });
+    if (count !== LIFECYCLE_FAILURE_LIMIT) return;
+    this.deps.log.warn("the sweeper stops its tries of a husk", {
+      huskId,
+      action,
+    });
+    const what = action === "stop" ? "stop" : "delete";
+    await this.deps.db.query(
+      "INSERT INTO thread_notices (thread_id, message, created_at) VALUES ($1, $2, $3)",
+      [husk.thread_id, `The husk did not ${what}: ${error}`, this.deps.now()],
+    );
+    this.deps.onThreadChanged(husk.thread_id as string);
   }
 
   /**
@@ -1008,6 +1101,14 @@ export class Husks {
       `${action}:${huskId}:${crypto.randomUUID()}`,
       job,
     );
+    if (
+      action === "delete" &&
+      result !== "timeout" &&
+      !result.ok &&
+      result.error.code === "invalid-state"
+    ) {
+      return this.deleteUnbacked(huskId, hostId);
+    }
     if (result === "timeout" || !result.ok) {
       const error = result === "timeout" ? "timeout" : result.error.message;
       this.deps.log.warn("husk lifecycle job failed", {
@@ -1027,6 +1128,65 @@ export class Husks {
       type: "husk.state",
       huskId,
       state: STATE_AFTER[action],
+      at: this.deps.now().toISOString(),
+    });
+    return true;
+  }
+
+  /**
+   * After the host refused a delete with `keepBackup` with `invalid-state`
+   * (#1052): the husk stopped while its guest did not answer, so no backup
+   * has its work. A husk that holds no work (`HUSK_HOLDS_WORK`) has nothing
+   * to keep: it gets a delete without `keepBackup`. Any other husk stays,
+   * stopped, with `NO_BACKUP_DELETE_REASON`, so a VM that holds work is
+   * never removed without a backup.
+   */
+  private async deleteUnbacked(
+    huskId: string,
+    hostId: string,
+  ): Promise<true | { error: string }> {
+    const husk = await one(
+      this.deps.db,
+      `SELECT ${HUSK_HOLDS_WORK} AS has_work
+       FROM husks h WHERE h.id = $1`,
+      [huskId],
+    );
+    if (!husk || husk.has_work) {
+      this.deps.log.warn("husk lifecycle job failed", {
+        huskId,
+        action: "delete",
+        error: "no backup has the work of the husk",
+      });
+      return { error: NO_BACKUP_DELETE_REASON };
+    }
+    const result = await runJob(
+      this.deps.hub,
+      this.deps.jobTimeoutMs,
+      hostId,
+      `delete:${huskId}:${crypto.randomUUID()}`,
+      { kind: "delete", huskId },
+    );
+    if (result === "timeout" || !result.ok) {
+      const error = result === "timeout" ? "timeout" : result.error.message;
+      this.deps.log.warn("husk lifecycle job failed", {
+        huskId,
+        action: "delete",
+        error,
+      });
+      return { error };
+    }
+    // The delete removed the husk's backup file, if it had one.
+    await this.deps.db.query(
+      "UPDATE husks SET backup_host_id = NULL WHERE id = $1",
+      [huskId],
+    );
+    this.deps.log.info("deleted a husk with no backup that holds no work", {
+      huskId,
+    });
+    await this.deps.huskState(hostId, {
+      type: "husk.state",
+      huskId,
+      state: "deleted",
       at: this.deps.now().toISOString(),
     });
     return true;

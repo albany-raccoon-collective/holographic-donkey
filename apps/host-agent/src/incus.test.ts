@@ -699,7 +699,7 @@ test.if(inGroup("a"))(
       return out.stdout;
     };
     const failure = () =>
-      installHuskFiles(driver, workspaceId).then(
+      installHuskFiles(driver, workspaceId, { hasRepo: true }).then(
         () => "no error",
         (error: Error) => error.message,
       );
@@ -719,7 +719,7 @@ test.if(inGroup("a"))(
       "root",
       "chown husk:husk /workspace && rmdir /workspace/worktrees",
     );
-    await installHuskFiles(driver, workspaceId);
+    await installHuskFiles(driver, workspaceId, { hasRepo: true });
     expect(
       await run(
         "root",
@@ -2953,7 +2953,7 @@ test.if(inGroup("b"))(
     // the driver lists it as running, so the guard counts it as awake.
     for (const id of [a, c]) {
       await driver.spawn(id, template, size);
-      await installHuskFiles(driver, id);
+      await installHuskFiles(driver, id, { hasRepo: true });
     }
     await driver.pause(c);
     class ListedDriver extends IncusDriver {

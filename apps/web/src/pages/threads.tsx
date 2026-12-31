@@ -43,6 +43,8 @@ import {
   formatTime,
   ModelSelect,
   modelLabel,
+  projectLabel,
+  threadProjectLabel,
   useAction,
   useLoad,
 } from "../ui.tsx";
@@ -137,8 +139,8 @@ export function NewThreadPage() {
       <section className="panel">
         {data.data && projects.length === 0 ? (
           <p className="muted">
-            Start with a project: <Link to="/projects">create a project</Link>{" "}
-            from a GitHub repo.
+            Start with a project: <Link to="/projects">create a project</Link>,
+            from a GitHub repo or with no repo.
           </p>
         ) : (
           <form className="row wrap" onSubmit={create}>
@@ -151,7 +153,7 @@ export function NewThreadPage() {
               <option value="">Choose a project</option>
               {projects.map((project) => (
                 <option key={project.id} value={project.id}>
-                  {project.repo}
+                  {projectLabel(project)}
                 </option>
               ))}
             </select>
@@ -419,7 +421,7 @@ export function ThreadView({
             }
           />
           <div className="muted">
-            {thread.repo} ·{" "}
+            {threadProjectLabel(thread)} ·{" "}
             {/* Each reader of the thread can read the project store (#859). */}
             <Link
               to={`/projects/${encodeURIComponent(thread.projectId)}/store`}
@@ -575,11 +577,14 @@ export function ThreadView({
               me={me}
               services={stream.services}
             />
-            <GithubSubscriptionsPanel
-              threadId={thread.id}
-              members={thread.members}
-              me={me}
-            />
+            {/* GitHub subscriptions need the project's repo (#1032). */}
+            {thread.repo !== null && (
+              <GithubSubscriptionsPanel
+                threadId={thread.id}
+                members={thread.members}
+                me={me}
+              />
+            )}
           </>
         )}
         {/* The server sends the wakeups only in the thread page's thread. A wake to a deleted thread is dropped, so a deleted thread shows none (#771). */}
@@ -784,6 +789,7 @@ export function ThreadView({
           {thread.restoreFailed && (
             <RestoreFailedBanner
               threadId={thread.id}
+              hasRepo={thread.repo !== null}
               message={thread.restoreFailed.message}
               onStartedFresh={reload}
             />
@@ -1121,10 +1127,13 @@ function DeleteThreadDialog({
  */
 function RestoreFailedBanner({
   threadId,
+  hasRepo,
   message,
   onStartedFresh,
 }: {
   threadId: string;
+  /** False for a thread of a project with no repo (#1032). */
+  hasRepo: boolean;
   message: string;
   onStartedFresh: () => Promise<void>;
 }) {
@@ -1199,10 +1208,17 @@ function RestoreFailedBanner({
               commits, uncommitted changes, and the Claude Code session. You
               cannot undo this.
             </p>
-            <p>
-              Branches that were pushed to GitHub are safe. The next turn starts
-              a new husk from the repo.
-            </p>
+            {hasRepo ? (
+              <p>
+                Branches that were pushed to GitHub are safe. The next turn
+                starts a new husk from the repo.
+              </p>
+            ) : (
+              <p>
+                The project has no repo, so the next turn starts a new husk with
+                an empty work directory.
+              </p>
+            )}
             <ErrorText error={action.error} />
             <div className="row">
               <span className="grow" />

@@ -5,7 +5,13 @@ import {
   useEffect,
   useState,
 } from "react";
-import { type Effort, errorText, type ModelChoice } from "./api.ts";
+import {
+  type Effort,
+  errorText,
+  type ModelChoice,
+  type Project,
+  type Thread,
+} from "./api.ts";
 
 export type Loaded<T> = {
   data: T | undefined;
@@ -13,6 +19,24 @@ export type Loaded<T> = {
   loading: boolean;
   reload: () => void;
 };
+
+/** The label of a project with no name and no repo. */
+export const NO_REPO_LABEL = "No repo";
+
+/**
+ * The label of a project (#1032): its name, else its repo. A project with no
+ * repo always has a name, so the last fallback shows only for bad data.
+ */
+export const projectLabel = (project: Pick<Project, "name" | "repo">) =>
+  project.name ?? project.repo ?? NO_REPO_LABEL;
+
+/**
+ * The label of a thread's project (#1077): the project's name, else its
+ * repo, as `projectLabel` gives it.
+ */
+export const threadProjectLabel = (
+  thread: Pick<Thread, "projectName" | "repo">,
+) => projectLabel({ name: thread.projectName, repo: thread.repo });
 
 /** Loads data when `deps` change, and again on `reload()`. */
 export function useLoad<T>(

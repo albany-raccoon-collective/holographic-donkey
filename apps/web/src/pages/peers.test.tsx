@@ -304,6 +304,30 @@ describe("Peers page (#709)", () => {
     expect(threadOptions(form)).toEqual([]);
   });
 
+  test("a thread shows its project name, and the search matches it (#1077)", async () => {
+    net.answer("GET /api/peers", listOf());
+    const page = await render(
+      <PeersPage
+        me={alice}
+        threads={[
+          ...threads,
+          {
+            ...thread("thread-4", "Scratch", [alice], "2026-12-04T10:00:00Z"),
+            repo: null,
+            projectName: "Scratch notes",
+          },
+        ]}
+      />,
+    );
+    await settle();
+    const form = newPanel(page);
+    await step(() => {
+      threadSearch(form).focus();
+      typeInto(threadSearch(form), "scratch notes");
+    });
+    expect(threadOptions(form)).toEqual(["Scratch Scratch notes"]);
+  });
+
   test("with no threads, the form shows one empty state (#884)", async () => {
     net.answer("GET /api/peers", listOf());
     const page = await render(<PeersPage me={alice} threads={[]} />);

@@ -59,8 +59,8 @@ const iso = (value: unknown) =>
 
 const toJobProject = (row: Row): Project => ({
   id: row.id as string,
-  repo: row.repo as string,
-  baseBranch: row.base_branch as string,
+  repo: (row.repo as string | null) ?? null,
+  baseBranch: (row.base_branch as string | null) ?? null,
   huskSize: row.husk_size as HuskSize,
   githubIdentity: row.github_identity as Project["githubIdentity"],
   nestedIncus: row.nested_incus as boolean,
@@ -129,13 +129,20 @@ export class Templates {
    * newest build failed, `HUSK_TEMPLATE` without setup. With nested Incus
    * on, `HUSK_TEMPLATE` has no Incus, so the husk does not start: `failed`
    * holds the build error for the user (#437). Otherwise "wait": a build
-   * runs, or this starts one.
+   * runs, or this starts one. A project with no repo (#1032) has no build,
+   * so it gets `HUSK_TEMPLATE` at once, and this starts no build.
    */
   async choose(
     projectId: string,
     hostId: string,
   ): Promise<TemplateChoice | "wait" | { failed: string }> {
     await this.expireBuilds();
+    const noRepo = await one(
+      this.deps.db,
+      "SELECT 1 FROM projects WHERE id = $1 AND repo IS NULL",
+      [projectId],
+    );
+    if (noRepo) return { template: this.deps.huskTemplate, templateId: null };
     // One statement, so all rows come from one snapshot. With two, a build
     // that ends between them looks like an out-of-date template (#276).
     // `latest` also counts gone rows: a failed build older than a gone
@@ -242,7 +249,7 @@ export class Templates {
       "SELECT * FROM projects WHERE id = $1 AND deleted_at IS NULL",
       [projectId],
     );
-    if (!project) return;
+    if (!project || project.repo === null) return;
     // One read for all hosts. If it fails, each build reads the head again
     // and records the failure.
     const commit = await this.head(project).then(
@@ -441,7 +448,11 @@ export class Templates {
     );
     if (!build) return undefined;
     const refuse = (
-      code: "no-active-turn" | "repo-not-allowed" | "unavailable",
+      code:
+        | "no-active-turn"
+        | "repo-not-allowed"
+        | "unavailable"
+        | "project-has-no-repo",
       message: string,
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     if (build.host_id !== hostId) {
@@ -464,6 +475,10 @@ export class Templates {
         "no-active-turn",
         "A template build gets only a read token for its repo.",
       );
+    }
+    // Not reached: a project with no repo has no build (#1032).
+    if (build.repo === null) {
+      return refuse("project-has-no-repo", "The project has no repo.");
     }
     const repo = build.repo as string;
     if (!repoAllowed(build, request.request.repo)) {
@@ -508,8 +523,8 @@ export class Templates {
    * host: when that build ends, it builds the head again if it moved. If the
    * control plane cannot read the head, it records a failed build. True
    * when the host has a row for the build: a new building or failed row, or
-   * a build that runs. False when the project is deleted or the host cannot
-   * build it.
+   * a build that runs. False when the project is deleted, has no repo
+   * (#1032), or the host cannot build it.
    */
   async build(
     projectId: string,
@@ -521,7 +536,7 @@ export class Templates {
       "SELECT * FROM projects WHERE id = $1 AND deleted_at IS NULL",
       [projectId],
     );
-    if (!project) return false;
+    if (!project || project.repo === null) return false;
     // A project with nested Incus builds only on VM hosts (#822, #56 D4),
     // by the rule of the scheduler (#809). With no VM host online, it builds
     // nowhere now: the spawn path builds when a placed husk finds no
@@ -694,6 +709,7 @@ export class Templates {
     const repointed =
       project &&
       done.repo !== null &&
+      project.repo !== null &&
       (done.repo as string).toLowerCase() !==
         (project.repo as string).toLowerCase();
     const nested = project && done.nested_incus !== project.nested_incus;

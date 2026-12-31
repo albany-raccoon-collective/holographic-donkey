@@ -1,3 +1,4 @@
+import { MAX_PROJECT_NAME_LENGTH } from "@holographic-donkey/protocol";
 import { type FormEvent, useEffect, useState } from "react";
 import {
   ApiError,
@@ -18,7 +19,14 @@ import {
   type User,
 } from "../api.ts";
 import { Link, navigate, useLocation } from "../router.tsx";
-import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
+import {
+  ErrorText,
+  Field,
+  formatTime,
+  projectLabel,
+  useAction,
+  useLoad,
+} from "../ui.tsx";
 import { ProjectIntegrations } from "./integrations.tsx";
 import { SecretsEditor } from "./secrets.tsx";
 
@@ -258,7 +266,12 @@ export function ProjectsPage({ me }: { me: User }) {
         {projects.data?.projects.map((project) => (
           <li key={project.id} className="panel">
             <div className="row">
-              <strong className="grow">{project.repo}</strong>
+              <strong className="grow">
+                {projectLabel(project)}
+                {project.name && project.repo !== null && (
+                  <span className="muted small"> {project.repo}</span>
+                )}
+              </strong>
               <button
                 type="button"
                 className="primary"
@@ -291,25 +304,39 @@ export function ProjectsPage({ me }: { me: User }) {
                 Delete
               </button>
             </div>
-            <div className="muted">
-              Base branch <code>{project.baseBranch}</code> · husk{" "}
-              {project.huskSize.cpus} CPUs, {project.huskSize.memoryMiB / 1024}{" "}
-              GiB memory, {project.huskSize.diskGiB} GiB disk · pushes as{" "}
-              {project.githubIdentity === "creator"
-                ? "the thread's creator"
-                : "the GitHub App bot"}
-            </div>
-            <BranchRulesWarning project={project} />
-            <TemplateStatus
-              project={project}
-              isOwner={project.ownerUserId === me.id}
-              onRebuilt={projects.reload}
-            />
-            <NestedIncusSetting
-              project={project}
-              isOwner={project.ownerUserId === me.id}
-              onChanged={projects.reload}
-            />
+            {project.repo === null ? (
+              // A project with no repo (#1032) has no base branch, no
+              // pushes, no setup template, and no nested Incus.
+              <div className="muted">
+                No repo: each husk starts with an empty work directory · husk{" "}
+                {project.huskSize.cpus} CPUs,{" "}
+                {project.huskSize.memoryMiB / 1024} GiB memory,{" "}
+                {project.huskSize.diskGiB} GiB disk
+              </div>
+            ) : (
+              <>
+                <div className="muted">
+                  Base branch <code>{project.baseBranch}</code> · husk{" "}
+                  {project.huskSize.cpus} CPUs,{" "}
+                  {project.huskSize.memoryMiB / 1024} GiB memory,{" "}
+                  {project.huskSize.diskGiB} GiB disk · pushes as{" "}
+                  {project.githubIdentity === "creator"
+                    ? "the thread's creator"
+                    : "the GitHub App bot"}
+                </div>
+                <BranchRulesWarning project={project} />
+                <TemplateStatus
+                  project={project}
+                  isOwner={project.ownerUserId === me.id}
+                  onRebuilt={projects.reload}
+                />
+                <NestedIncusSetting
+                  project={project}
+                  isOwner={project.ownerUserId === me.id}
+                  onChanged={projects.reload}
+                />
+              </>
+            )}
             <ProjectSecrets projectId={project.id} />
             <p>
               <Link to={`/projects/${encodeURIComponent(project.id)}/store`}>
@@ -325,7 +352,7 @@ export function ProjectsPage({ me }: { me: User }) {
             {project.ownerUserId === me.id && (
               <EditHuskSize project={project} onChanged={projects.reload} />
             )}
-            {project.ownerUserId === me.id && (
+            {project.ownerUserId === me.id && project.repo !== null && (
               <RepointProject project={project} onRepointed={projects.reload} />
             )}
           </li>
@@ -717,6 +744,9 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
     () => api.get<GithubReposResponse>("/api/github/repos"),
     [],
   );
+  // "repo": from a GitHub repo. "none": a project with no repo (#1032).
+  const [source, setSource] = useState<"repo" | "none">("repo");
+  const [name, setName] = useState("");
   const [repo, setRepo] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
   const [size, setSize] = useState(DEFAULT_SIZE);
@@ -726,18 +756,28 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
   const action = useAction();
   const notConnected =
     repos.error !== null && repos.data === undefined && !repos.loading;
+  // With no GitHub connection, only a project with no repo is possible.
+  const noRepo = source === "none" || notConnected;
   const selected = repos.data?.repos.find((r) => r.repo === repo);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    const trimmed = name.trim();
     action.run(async () => {
-      await api.post("/api/projects", {
-        repo,
-        ...(baseBranch.trim() ? { baseBranch: baseBranch.trim() } : {}),
-        huskSize: size,
-        githubIdentity: identity,
-        nestedIncus,
-      } satisfies CreateProjectRequest);
+      // A project with no repo sends no repo, base branch, push identity,
+      // or nested Incus: the server refuses them (#1032).
+      const body: CreateProjectRequest = noRepo
+        ? { name: trimmed, huskSize: size }
+        : {
+            ...(trimmed ? { name: trimmed } : {}),
+            repo,
+            ...(baseBranch.trim() ? { baseBranch: baseBranch.trim() } : {}),
+            huskSize: size,
+            githubIdentity: identity,
+            nestedIncus,
+          };
+      await api.post("/api/projects", body);
+      setName("");
       setRepo("");
       setBaseBranch("");
       onCreated();
@@ -749,13 +789,56 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
   return (
     <section className="panel">
       <h2>New project</h2>
-      {notConnected ? (
+      {notConnected && (
         <p className="notice">
           {repos.error}{" "}
-          <Link to="/settings/github">Connect GitHub in settings.</Link>
+          <Link to="/settings/github">Connect GitHub in settings</Link> to make
+          a project from a repo. You can make a project with no repo now.
         </p>
-      ) : (
-        <form className="stack" onSubmit={submit}>
+      )}
+      <form className="stack" onSubmit={submit}>
+        {!notConnected && (
+          <fieldset className="radios">
+            <legend>Source</legend>
+            <label className="check">
+              <input
+                type="radio"
+                name="source"
+                checked={source === "repo"}
+                onChange={() => setSource("repo")}
+              />
+              A GitHub repository
+            </label>
+            <label className="check">
+              <input
+                type="radio"
+                name="source"
+                checked={source === "none"}
+                onChange={() => setSource("none")}
+              />
+              No repo: each husk starts with an empty work directory
+            </label>
+          </fieldset>
+        )}
+        <Field
+          label="Name"
+          hint={
+            noRepo
+              ? "Required for a project with no repo."
+              : "Optional. Without a name, the project shows its repo."
+          }
+        >
+          <input
+            required={noRepo}
+            // Not only spaces: the server trims the name.
+            pattern=".*\S.*"
+            title="A name with at least one character that is not a space"
+            maxLength={MAX_PROJECT_NAME_LENGTH}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </Field>
+        {!noRepo && (
           <Field
             label="Repository"
             hint="Repos that both your GitHub account and the GitHub App reach."
@@ -774,7 +857,9 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
               ))}
             </select>
           </Field>
-          <div className="grid">
+        )}
+        <div className="grid">
+          {!noRepo && (
             <Field
               label="Base branch"
               hint="On GitHub, give it a rule that blocks force-push and deletion, with no bypass for admins."
@@ -785,77 +870,81 @@ function NewProject({ onCreated }: { onCreated: () => void }) {
                 onChange={(event) => setBaseBranch(event.target.value)}
               />
             </Field>
-            <Field label="CPUs">
-              <input
-                type="number"
-                min={1}
-                max={64}
-                value={size.cpus}
-                onChange={(event) => number("cpus")(event.target.value)}
-              />
-            </Field>
-            <Field label="Memory (MiB)">
-              <input
-                type="number"
-                min={256}
-                step={256}
-                value={size.memoryMiB}
-                onChange={(event) => number("memoryMiB")(event.target.value)}
-              />
-            </Field>
-            <Field label="Disk (GiB)">
-              <input
-                type="number"
-                min={1}
-                value={size.diskGiB}
-                onChange={(event) => number("diskGiB")(event.target.value)}
-              />
-            </Field>
-          </div>
-          <div>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={nestedIncus}
-                onChange={(event) => {
-                  setNestedIncus(event.target.checked);
-                  // Turning it off keeps the size, as on the server.
-                  if (event.target.checked) setSize(nestedSize(size));
-                }}
-              />
-              Nested Incus: agents can run VMs in the husk
-            </label>
-            <p className="muted small">{NESTED_INCUS_HELP}</p>
-          </div>
-          <fieldset className="radios">
-            <legend>Push to GitHub as</legend>
-            <label className="check">
-              <input
-                type="radio"
-                name="identity"
-                checked={identity === "creator"}
-                onChange={() => setIdentity("creator")}
-              />
-              The thread's creator
-            </label>
-            <label className="check">
-              <input
-                type="radio"
-                name="identity"
-                checked={identity === "bot"}
-                onChange={() => setIdentity("bot")}
-              />
-              The GitHub App bot
-            </label>
-          </fieldset>
-          <ErrorText error={action.error} />
-          <div>
-            <button type="submit" className="primary" disabled={action.busy}>
-              Create project
-            </button>
-          </div>
-        </form>
-      )}
+          )}
+          <Field label="CPUs">
+            <input
+              type="number"
+              min={1}
+              max={64}
+              value={size.cpus}
+              onChange={(event) => number("cpus")(event.target.value)}
+            />
+          </Field>
+          <Field label="Memory (MiB)">
+            <input
+              type="number"
+              min={256}
+              step={256}
+              value={size.memoryMiB}
+              onChange={(event) => number("memoryMiB")(event.target.value)}
+            />
+          </Field>
+          <Field label="Disk (GiB)">
+            <input
+              type="number"
+              min={1}
+              value={size.diskGiB}
+              onChange={(event) => number("diskGiB")(event.target.value)}
+            />
+          </Field>
+        </div>
+        {!noRepo && (
+          <>
+            <div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={nestedIncus}
+                  onChange={(event) => {
+                    setNestedIncus(event.target.checked);
+                    // Turning it off keeps the size, as on the server.
+                    if (event.target.checked) setSize(nestedSize(size));
+                  }}
+                />
+                Nested Incus: agents can run VMs in the husk
+              </label>
+              <p className="muted small">{NESTED_INCUS_HELP}</p>
+            </div>
+            <fieldset className="radios">
+              <legend>Push to GitHub as</legend>
+              <label className="check">
+                <input
+                  type="radio"
+                  name="identity"
+                  checked={identity === "creator"}
+                  onChange={() => setIdentity("creator")}
+                />
+                The thread's creator
+              </label>
+              <label className="check">
+                <input
+                  type="radio"
+                  name="identity"
+                  checked={identity === "bot"}
+                  onChange={() => setIdentity("bot")}
+                />
+                The GitHub App bot
+              </label>
+            </fieldset>
+          </>
+        )}
+        <ErrorText error={action.error} />
+        <div>
+          <button type="submit" className="primary" disabled={action.busy}>
+            Create project
+          </button>
+        </div>
+      </form>
     </section>
   );
 }

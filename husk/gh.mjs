@@ -17,16 +17,24 @@
 // GH_TOKEN (#1003), so gh then has no turn token. The wrapper never writes a
 // token to stdout, stderr, or a file.
 //
-// HD_GH_PATH overrides the real gh, HD_RELAY_SOCKET the relay socket, and
-// HD_GH_REPO_DIR the clone whose `origin` names the project's repo.
+// A husk of a project with no repo (#1032) has the root file
+// /opt/holographic-donkey/no-repo. Then the wrapper asks for nothing, and its
+// one stderr line says that the project has no repo.
+//
+// HD_GH_PATH overrides the real gh, HD_RELAY_SOCKET the relay socket,
+// HD_GH_REPO_DIR the clone whose `origin` names the project's repo, and
+// HD_NO_REPO_MARKER the file of a husk with no repo.
 
 import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { request } from "node:http";
 
 const realGh = process.env.HD_GH_PATH ?? "/usr/bin/gh";
 const socket =
   process.env.HD_RELAY_SOCKET ?? "/run/holographic-donkey/relay.sock";
 const repoDir = process.env.HD_GH_REPO_DIR ?? "/workspace/repo";
+const noRepoMarker =
+  process.env.HD_NO_REPO_MARKER ?? "/opt/holographic-donkey/no-repo";
 const turnId = process.env.HD_TURN_ID;
 /** How long the wrapper waits for the relay before it uses the fallback. */
 const RELAY_TIMEOUT_MS = 15_000;
@@ -91,6 +99,9 @@ function askRelay(body) {
  */
 async function turnToken() {
   if (!turnId) return { token: undefined };
+  if (existsSync(noRepoMarker)) {
+    return { reason: "this husk's project has no repo" };
+  }
   const repo = originRepo();
   if (!repo) {
     return { reason: `${repoDir} has no github.com origin` };

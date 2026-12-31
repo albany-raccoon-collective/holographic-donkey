@@ -19,7 +19,14 @@ import { GuideLink } from "../guide.tsx";
 import { forgetPeerNames } from "../peerNames.ts";
 import { Link } from "../router.tsx";
 import { SearchPicker } from "../SearchPicker.tsx";
-import { ErrorText, Field, formatTime, useAction, useLoad } from "../ui.tsx";
+import {
+  ErrorText,
+  Field,
+  formatTime,
+  threadProjectLabel,
+  useAction,
+  useLoad,
+} from "../ui.tsx";
 
 /** The lifetimes that the server takes for a peer token. */
 type ExpiryDays = (typeof MCP_TOKEN_EXPIRY_DAYS)[number];
@@ -239,16 +246,22 @@ function PeerFields({
         {choices.length === 0 && <p className="muted">You have no threads.</p>}
         <SearchPicker
           label="Search threads to link"
-          placeholder="Search by title, repo, or ID"
+          placeholder="Search by title, project, repo, or ID"
           items={newestFirst(choices)}
           chosen={form.threadIds}
           onChange={(threadIds) => setForm({ ...form, threadIds })}
           idOf={(thread) => thread.id}
           nameOf={(thread) => thread.title}
-          searchText={(thread) => [thread.title, thread.repo ?? "", thread.id]}
+          searchText={(thread) => [
+            thread.title,
+            thread.projectName ?? "",
+            thread.repo ?? "",
+            thread.id,
+          ]}
           describe={(thread) => (
             <>
-              {thread.title} <span className="muted small">{thread.repo}</span>
+              {thread.title}{" "}
+              <span className="muted small">{threadProjectLabel(thread)}</span>
             </>
           )}
           // With no threads, "You have no threads." is the one empty state.

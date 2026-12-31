@@ -92,6 +92,10 @@ export const TURN_EVENTS_DROPPED_KIND = "turn-events-dropped";
 export const OLD_RUNNER_EFFORT_KIND = "old-runner-effort";
 
 /** The `thread_notices.kind` when a turn runs with no GitHub token because its sender has no GitHub connection (#755). */
+/** The refusal of a GitHub token for a husk of a project with no repo (#1032). */
+export const NO_REPO_TOKEN_MESSAGE =
+  "This project has no repo, so its husks get no GitHub token.";
+
 export const NO_GITHUB_ACCESS_KIND = "no-github-access";
 
 /** The notice for a turn of a sender with no GitHub connection (#755). */
@@ -2383,7 +2387,11 @@ export class Turns {
     request: TokenRequest,
   ): Promise<TokenResponse["response"]> {
     const refuse = (
-      code: "no-active-turn" | "repo-not-allowed" | "unavailable",
+      code:
+        | "no-active-turn"
+        | "repo-not-allowed"
+        | "unavailable"
+        | "project-has-no-repo",
       message: string,
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     const husk = await one(
@@ -2433,6 +2441,11 @@ export class Turns {
       };
     }
     const { repo, permission } = request.request;
+    // A project with no repo (#1032) gets no GitHub token: no clone, no
+    // push, and no `gh` token.
+    if (husk.repo === null) {
+      return refuse("project-has-no-repo", NO_REPO_TOKEN_MESSAGE);
+    }
     // The `gh` token (#269) has its own path. It never goes to the git path
     // below, which serves a clone before a turn runs and caches tokens for
     // the husk.
@@ -2534,6 +2547,8 @@ export class Turns {
   ): Promise<MintedToken | { refused: string; noConnection?: true }> {
     const github = this.deps.github;
     if (!github) return { refused: "No GitHub App is configured." };
+    // The callers refuse a project with no repo (#1032) first.
+    if (project.repo === null) return { refused: NO_REPO_TOKEN_MESSAGE };
     if (project.github_identity === "bot") {
       if (!project.installation_id) {
         return { refused: "The project has no app installation." };
@@ -2616,7 +2631,11 @@ export class Turns {
     turnId: string | undefined,
   ): Promise<TokenResponse["response"]> {
     const refuse = (
-      code: "no-active-turn" | "repo-not-allowed" | "unavailable",
+      code:
+        | "no-active-turn"
+        | "repo-not-allowed"
+        | "unavailable"
+        | "project-has-no-repo",
       message: string,
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     if (turnId === undefined) {
@@ -2900,7 +2919,9 @@ export class Turns {
     turnId: string,
     user: string,
   ): Promise<void> {
-    if (!this.deps.github) return;
+    // A project with no repo (#1032) has no gh token: no mint, no log, and
+    // no notice. `turn.start` then sends `ghToken: null`.
+    if (!this.deps.github || thread.repo === null) return;
     let minted: Awaited<ReturnType<Turns["githubToken"]>>;
     try {
       minted = await this.githubToken(thread, "gh", user);
@@ -3753,8 +3774,8 @@ export class Turns {
         : undefined;
     const project: Project = {
       id: thread.project_id as string,
-      repo: thread.repo as string,
-      baseBranch: thread.base_branch as string,
+      repo: (thread.repo as string | null) ?? null,
+      baseBranch: (thread.base_branch as string | null) ?? null,
       huskSize: size,
       githubIdentity: thread.github_identity as Project["githubIdentity"],
       nestedIncus: thread.nested_incus as boolean,
@@ -4334,9 +4355,9 @@ export class Turns {
           [huskId, turnId],
         );
     // The source thread of an agent message (#370), or the peer of a peer
-    // message (#706), for its header line. Before the channel open: from
-    // the open to the `unsent` mark of a resent turn.start, nothing waits,
-    // so a stop between them is not lost.
+    // message (#706), for its header line. Before the channel open, as
+    // each read of this function: from the open to the `unsent` mark of a
+    // resent turn.start, nothing waits, so a stop between them is not lost.
     // The text now too: a wake can join a queued wake turn until the turn
     // is running (#771, W4), and this read comes after that.
     const sourceRow = await one(
@@ -4370,6 +4391,22 @@ export class Turns {
     // The newest texts only, oldest first. `total` counts all lost turns.
     lost.reverse();
     const omitted = Number(lost[0]?.total ?? 0) - lost.length;
+    // The integrations that the sender can use in this turn (#495). A
+    // failed read gives none: the turn runs without them. Before the
+    // channel open too: a read after the open let a stop of a resent
+    // turn.start come before the `unsent` mark, so the stop was lost and
+    // the turn.start went out after the turn.stop (#1079).
+    const integrations = this.deps.integrations
+      ? await this.deps
+          .integrations(threadId, turn.sender_user_id as string)
+          .catch((error: unknown) => {
+            this.deps.log.error("turn integrations not read", {
+              turnId,
+              errorName: error instanceof Error ? error.name : "unknown",
+            });
+            return [] as IntegrationName[];
+          })
+      : [];
     // A stop came while the server waited.
     if (first && !this.unsent.has(turnId)) return;
     if (!this.channels.has(huskId)) {
@@ -4384,19 +4421,6 @@ export class Turns {
       ]);
     }
     const effort = turnEffort(turn);
-    // The integrations that the sender can use in this turn (#495). A
-    // failed read gives none: the turn runs without them.
-    const integrations = this.deps.integrations
-      ? await this.deps
-          .integrations(threadId, turn.sender_user_id as string)
-          .catch((error: unknown) => {
-            this.deps.log.error("turn integrations not read", {
-              turnId,
-              errorName: error instanceof Error ? error.name : "unknown",
-            });
-            return [] as IntegrationName[];
-          })
-      : [];
     const start: TurnStart = {
       type: "turn.start",
       threadId,

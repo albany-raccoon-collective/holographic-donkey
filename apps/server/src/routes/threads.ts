@@ -228,7 +228,7 @@ export async function threadViews(
  * The thread row of a view. A subthread shows the husk, the restore block,
  * and the visibility of its owner (#613, #718).
  */
-const VIEW_ROW_SQL = `SELECT t.*, p.repo, o.visibility AS owner_visibility,
+const VIEW_ROW_SQL = `SELECT t.*, p.repo, p.name AS project_name, o.visibility AS owner_visibility,
        o.restore_failed_at AS husk_restore_failed_at,
        o.restore_failed_message AS husk_restore_failed_message
      FROM threads t JOIN projects p ON p.id = t.project_id
@@ -286,7 +286,8 @@ function buildView(
   return {
     id: row.id as string,
     projectId: row.project_id as string,
-    repo: row.repo as string,
+    repo: (row.repo as string | null) ?? null,
+    projectName: (row.project_name as string | null) ?? null,
     title: row.title as string,
     creatorUserId: row.creator_user_id as string,
     /** The thread whose agent started this thread in a husk call, or null (#370). */

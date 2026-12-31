@@ -56,6 +56,8 @@ import {
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import {
   AWAKE_LIMIT_MESSAGE,
+  DEFAULT_STOP_PROBE_TIMEOUT_MS,
+  DEFAULT_STOP_WAKE_TIMEOUT_MS,
   type HeartbeatClock,
   HostAgent,
   HUSK_DELETED_CHANNEL_REASON,
@@ -71,6 +73,7 @@ import {
 } from "./agent.ts";
 import { keepConnected } from "./connection.ts";
 import {
+  type ExecOutput,
   INCUS_LOST_REASON,
   IncusLostError,
   JobFailure,
@@ -94,6 +97,7 @@ import {
   RESUME_LOG,
   RESUME_WAIT_SECONDS,
   restoreLogReason,
+  unbackedFile,
 } from "./lifecycle.ts";
 import {
   AGENT_PATH_TIMEOUT_MS,
@@ -254,6 +258,9 @@ async function setup(
     instanceKind?: "vm" | "container";
     restartClock?: RestartClock;
     heartbeatClock?: HeartbeatClock;
+    backupDir?: string;
+    stopWakeTimeoutMs?: number;
+    stopProbeTimeoutMs?: number;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -271,6 +278,9 @@ async function setup(
     capacityIntervalMs: options.capacityIntervalMs,
     restartClock: options.restartClock,
     heartbeatClock: options.heartbeatClock,
+    backupDir: options.backupDir,
+    stopWakeTimeoutMs: options.stopWakeTimeoutMs,
+    stopProbeTimeoutMs: options.stopProbeTimeoutMs,
   });
   agents.push(agent);
   await agent.init();
@@ -397,16 +407,19 @@ function localHusks() {
   const repo = (huskId: string) => join(root, huskId, "repo");
   const home = (huskId: string) => join(root, huskId, "home");
   const worktrees = (huskId: string) => join(root, huskId, "worktrees");
+  const marker = (huskId: string) => join(root, huskId, "no-repo");
   const map = (huskId: string, arg: string) =>
-    arg === REPO_DIR
-      ? repo(huskId)
-      : arg === WORKTREES_DIR
-        ? worktrees(huskId)
-        : arg === "/home/husk"
-          ? home(huskId)
-          : arg === RESUME_LOG
-            ? join(home(huskId), "resume.log")
-            : arg;
+    arg === HUSK_FILES.noRepoMarker
+      ? marker(huskId)
+      : arg === REPO_DIR
+        ? repo(huskId)
+        : arg === WORKTREES_DIR
+          ? worktrees(huskId)
+          : arg === "/home/husk"
+            ? home(huskId)
+            : arg === RESUME_LOG
+              ? join(home(huskId), "resume.log")
+              : arg;
   const runs: { huskId: string; command: string[] }[] = [];
   const hooks: { beforeRestore?: (huskId: string) => void } = {};
   // A git that plays a private repo: a fetch without the clone's auth
@@ -434,6 +447,15 @@ exec '${Bun.which("git")}' "$@"
         (command[0] === "node" && command.includes("--input-type=module")) ||
         (command[0] === "bash" && command.includes(RESUME_LOG)) ||
         (command[0] === "rm" && command.some((a) => a.includes("hd-backup-")));
+      if (command[0] === "sh" && command.includes(HUSK_FILES.noRepoMarker)) {
+        // A husk with no repo (#1032): a new VM from the base image, with
+        // an empty /workspace/repo, and the marker that the spawn installs.
+        rmSync(join(root, huskId), { recursive: true, force: true });
+        mkdirSync(home(huskId), { recursive: true });
+        mkdirSync(repo(huskId), { recursive: true });
+        writeFileSync(marker(huskId), "");
+        hooks.beforeRestore?.(huskId);
+      }
       if (command[0] === "bash" && command.includes(project.repo)) {
         // A new VM starts empty.
         rmSync(join(root, huskId), { recursive: true, force: true });
@@ -1460,6 +1482,352 @@ test("a restore that fails gives restore-failed and keeps the backup", async () 
   expect(wire.invalid).toEqual([]);
 });
 
+const noRepoProject = { ...project, repo: null, baseBranch: null };
+const noRepoSpawn: Job = { ...spawn, project: noRepoProject };
+
+/** The header line of a backup file. */
+function backupHeader(file: string): Record<string, unknown> {
+  const data = readFileSync(file);
+  return JSON.parse(data.subarray(0, data.indexOf(10)).toString());
+}
+
+test("a spawn of a project with no repo asks for no token, clones nothing, sets no git author, and installs the managed CLAUDE.md with no repo (#1032)", async () => {
+  const driver = new FakeDriver();
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  const { wire } = await setup({ driver, cp });
+  expect(await cp.sendJob("chocolate", noRepoSpawn)).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-1", restored: false },
+  });
+  expect(asked.filter((r) => r.request.kind === "github")).toEqual([]);
+  const commands = driver.execs.map((e) => e.command);
+  expect(commands.some((c) => c[0] === "git" && c.includes("clone"))).toBe(
+    false,
+  );
+  expect(
+    commands.some(
+      (c) => c.includes("--global") && c.some((a) => a.startsWith("user.")),
+    ),
+  ).toBe(false);
+  expect(
+    commands.some((c) => c.join(" ").includes("git clone --quiet --branch")),
+  ).toBe(false);
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[0] === "sh" && e.command[4] === path);
+  expect(installed(HUSK_FILES.managedClaudeMd)?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "managed-claude-no-repo.md")).text(),
+  );
+  expect(installed(HUSK_FILES.noRepoMarker)?.options).toMatchObject({
+    user: "root",
+    stdin: "",
+  });
+  // The relay runs, so the hd tools work.
+  expect(
+    driver.processes.some((p) =>
+      (p as FakeProcess).command.includes(HUSK_FILES.relayBridge),
+    ),
+  ).toBe(true);
+  expect(driver.husks.get("husk-1")?.state).toBe("running");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a spawn of a project with a repo installs the managed CLAUDE.md with the repo and no marker (#1032)", async () => {
+  const driver = new FakeDriver();
+  await setup({ driver }).then(({ cp }) => cp.sendJob("chocolate", spawn));
+  const installed = (path: string) =>
+    driver.execs.find((e) => e.command[0] === "sh" && e.command[4] === path);
+  expect(installed(HUSK_FILES.managedClaudeMd)?.options.stdin).toBe(
+    await Bun.file(join(HUSK_DIR, "managed-claude.md")).text(),
+  );
+  expect(installed(HUSK_FILES.noRepoMarker)).toBeUndefined();
+  expect(
+    driver.execs.some((e) => e.command.includes(HUSK_FILES.noRepoMarker)),
+  ).toBe(false);
+});
+
+/** Leaves files, a git repo with no origin, a worktree, and a session in a husk with no repo. */
+function makeNoRepoWork(host: ReturnType<typeof localHusks>) {
+  const repo = host.repo("husk-1");
+  writeFileSync(join(repo, "notes.md"), "notes\n");
+  mkdirSync(join(repo, "src/deep"), { recursive: true });
+  writeFileSync(join(repo, "src/deep/run.sh"), "#!/bin/sh\n");
+  chmodSync(join(repo, "src/deep/run.sh"), 0o755);
+  // The agent made a git repo of its own, with no origin.
+  host.git(repo, "init", "-q", "-b", "work");
+  host.git(repo, "add", "notes.md");
+  host.git(repo, "commit", "-qm", "local commit");
+  mkdirSync(join(repo, ".amp/in/orb-backup"), { recursive: true });
+  writeFileSync(join(repo, ".amp/in/orb-backup/kept.txt"), "orb\n");
+  const sub = join(host.worktrees("husk-1"), "thread-2");
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(sub, "draft.txt"), "draft\n");
+  const session = join(host.home("husk-1"), ".claude/projects/-workspace-repo");
+  mkdirSync(session, { recursive: true });
+  writeFileSync(join(session, "session.jsonl"), '{"turn":1}\n');
+  // Symlinks out of the husk's directories: none is followed.
+  writeFileSync(join(host.root, "outside.txt"), "outside secret\n");
+  symlinkSync(join(host.root, "outside.txt"), join(repo, "escape"));
+  symlinkSync(host.root, join(sub, "escape-dir"));
+}
+
+test("a stop and a restore of a husk with no repo keep the session, the files, its own git repo, and the worktree files, and follow no symlink (#1032)", async () => {
+  const host = await setupLocal();
+  const { cp, wire } = host;
+  expect((await cp.sendJob("chocolate", noRepoSpawn)).ok).toBe(true);
+  makeNoRepoWork(host);
+
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (!stopped.ok || stopped.output.kind !== "stop")
+    throw new Error("stop failed");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(stopped.output.backup).toEqual({
+    bytes: statSync(file).size,
+    dropped: [],
+  });
+  expect(backupHeader(file)).toMatchObject({
+    version: 1,
+    mode: "files",
+    branch: null,
+    head: null,
+  });
+  expect(backupPartNames(file)).toEqual([
+    "untracked",
+    "session",
+    "orb-backup",
+    "worktree-untracked",
+  ]);
+  expect(readFileSync(file).includes("outside secret")).toBe(false);
+  // The orb-backup files are only in their own part, not also in untracked.
+  expect(readFileSync(file).toString().split('"path":"kept.txt"').length).toBe(
+    2,
+  );
+  expect(readFileSync(file).includes("orb-backup/kept.txt")).toBe(false);
+  await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+
+  expect(
+    await cp.sendJob("chocolate", {
+      ...noRepoSpawn,
+      huskId: "husk-2",
+      restoreFrom: "husk-1",
+    }),
+  ).toEqual({
+    ok: true,
+    output: { kind: "spawn", huskId: "husk-2", restored: true },
+  });
+  const repo = host.repo("husk-2");
+  expect(readFileSync(join(repo, "notes.md"), "utf8")).toBe("notes\n");
+  expect(statSync(join(repo, "src/deep/run.sh")).mode & 0o100).toBe(0o100);
+  expect(host.git(repo, "log", "-1", "--format=%s")).toBe("local commit");
+  expect(host.git(repo, "branch", "--show-current")).toBe("work");
+  expect(readFileSync(join(repo, ".amp/in/orb-backup/kept.txt"), "utf8")).toBe(
+    "orb\n",
+  );
+  expect(
+    readFileSync(join(host.worktrees("husk-2"), "thread-2/draft.txt"), "utf8"),
+  ).toBe("draft\n");
+  expect(
+    readFileSync(
+      join(
+        host.home("husk-2"),
+        ".claude/projects/-workspace-repo/session.jsonl",
+      ),
+      "utf8",
+    ),
+  ).toBe('{"turn":1}\n');
+  // Symlinks are not kept, and no staging directory stays.
+  expect(existsSync(join(repo, "escape"))).toBe(false);
+  expect(
+    existsSync(join(host.worktrees("husk-2"), "thread-2/escape-dir")),
+  ).toBe(false);
+  expect(readdirSync(repo).filter((n) => n.startsWith(".hd-restore-"))).toEqual(
+    [],
+  );
+  expect(existsSync(file)).toBe(false);
+  // No token request and no fetch: the restore needs no origin.
+  expect(existsSync(host.fetches)).toBe(false);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a backup of a husk with no repo over the limit drops the files of the work directories first, and keeps the session (#1032)", async () => {
+  const host = await setupLocal({ backupLimitBytes: backupLimitBytes("1") });
+  const { cp } = host;
+  expect((await cp.sendJob("chocolate", noRepoSpawn)).ok).toBe(true);
+  makeNoRepoWork(host);
+  const big = Buffer.alloc(2 * 1024 * 1024, 7);
+  writeFileSync(join(host.repo("husk-1"), "big.bin"), big);
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  if (!stopped.ok || stopped.output.kind !== "stop")
+    throw new Error("stop failed");
+  expect(stopped.output.backup?.dropped).toEqual(["untracked"]);
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).toEqual(["session", "orb-backup"]);
+});
+
+test("a restore refuses a backup of the other mode and a file name that exists, gives restore-failed, and keeps the backup (#1032)", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  // A backup of a husk with a repo does not go into a husk with no repo.
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  const withRepo = backupFile(host.backupDir, "husk-1");
+  const withRepoData = readFileSync(withRepo);
+  const intoNoRepo = await cp.sendJob("chocolate", {
+    ...noRepoSpawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  expect(intoNoRepo.ok).toBe(false);
+  if (intoNoRepo.ok) throw new Error("the spawn did not fail");
+  expect(intoNoRepo.error).toEqual({
+    code: "restore-failed",
+    message:
+      "the restore failed in the husk: the backup is of a husk with a repo, and this husk has no repo",
+  });
+  expect(readFileSync(withRepo)).toEqual(withRepoData);
+
+  // A backup of a husk with no repo does not go into a husk with a repo.
+  expect(
+    (await cp.sendJob("chocolate", { ...noRepoSpawn, huskId: "husk-3" })).ok,
+  ).toBe(true);
+  writeFileSync(join(host.repo("husk-3"), "notes.md"), "notes\n");
+  await stopAndKeepBackup(cp, "husk-3");
+  const noRepo = backupFile(host.backupDir, "husk-3");
+  const noRepoData = readFileSync(noRepo);
+  const intoRepo = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-4",
+    restoreFrom: "husk-3",
+  });
+  if (intoRepo.ok) throw new Error("the spawn did not fail");
+  expect(intoRepo.error).toEqual({
+    code: "restore-failed",
+    message:
+      "the restore failed in the husk: the backup is of a husk with no repo, and this husk has a repo",
+  });
+
+  // A name that exists in the work directory is not replaced.
+  host.hooks.beforeRestore = (huskId) => {
+    if (huskId === "husk-5") {
+      writeFileSync(join(host.repo(huskId), "notes.md"), "newer\n");
+    }
+  };
+  const collides = await cp.sendJob("chocolate", {
+    ...noRepoSpawn,
+    huskId: "husk-5",
+    restoreFrom: "husk-3",
+  });
+  if (collides.ok) throw new Error("the spawn did not fail");
+  expect(collides.error.code).toBe("restore-failed");
+  expect(collides.error.message).toContain("notes.md exists");
+  expect(readFileSync(join(host.repo("husk-5"), "notes.md"), "utf8")).toBe(
+    "newer\n",
+  );
+  expect(readFileSync(noRepo)).toEqual(noRepoData);
+});
+
+test("a restore into a husk with no repo refuses a backup header with a head, a git part, or an unknown mode (#1032)", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  const file = backupFile(host.backupDir, "husk-1");
+  const cases: [Record<string, unknown>, string][] = [
+    [
+      { mode: "files", branch: null, head: "a".repeat(40), parts: [] },
+      "a backup with no repo has a head or a branch",
+    ],
+    [
+      {
+        mode: "files",
+        branch: null,
+        head: null,
+        parts: [{ name: "git", bytes: 0 }],
+      },
+      "a backup with no repo has the part git",
+    ],
+    [
+      { mode: "other", branch: null, head: null, parts: [] },
+      "unknown backup mode",
+    ],
+  ];
+  let n = 2;
+  for (const [header, reason] of cases) {
+    mkdirSync(host.backupDir, { recursive: true });
+    writeFileSync(file, `${JSON.stringify({ version: 1, ...header })}\n`);
+    const result = await cp.sendJob("chocolate", {
+      ...noRepoSpawn,
+      huskId: `husk-${n++}`,
+      restoreFrom: "husk-1",
+    });
+    if (result.ok) throw new Error("the spawn did not fail");
+    expect(result.error).toEqual({
+      code: "restore-failed",
+      message: `the restore failed in the husk: ${reason}`,
+    });
+    expect(existsSync(file)).toBe(true);
+  }
+});
+
+test("a build-template job of a project with no repo fails with project-has-no-repo before the build VM is made (#1032)", async () => {
+  const actions: string[] = [];
+  const driver = buildDriver({ before: (action) => void actions.push(action) });
+  const asked: TokenRequest[] = [];
+  const cp = new FakeControlPlane({
+    tokens: (request) => {
+      asked.push(request);
+      return projectTokens(request);
+    },
+  });
+  await setup({ driver, cp });
+  const result = await cp.sendJob(
+    "chocolate",
+    { ...build(COMMIT_A), project: noRepoProject },
+    "b1",
+  );
+  expect(result).toEqual({
+    ok: false,
+    error: {
+      code: "internal",
+      message:
+        "project-has-no-repo: project project-1 has no repo, so it has no clone and no template build",
+    },
+  });
+  expect(actions).toEqual([]);
+  expect(driver.execs).toEqual([]);
+  expect(asked).toEqual([]);
+});
+
+test("the nested Incus refusal of a project with no repo names the project ID (#1032)", async () => {
+  const container = buildDriver();
+  const { cp } = await setup({ driver: container, instanceKind: "container" });
+  const result = await cp.sendJob("chocolate", {
+    ...noRepoSpawn,
+    project: { ...noRepoProject, nestedIncus: true },
+  });
+  expect(result).toEqual({
+    ok: false,
+    error: { code: "internal", message: nestedIncusMessage("project-1") },
+  });
+  expect(nestedIncusMessage("project-1")).toStartWith(
+    "Project project-1 has nested Incus on,",
+  );
+});
+
 test("a spawn that fails after its restore ended stops the VM and keeps it, because the restore removed the backup file (#1029)", async () => {
   const host = await setupLocal({
     env: (request) =>
@@ -1491,37 +1859,407 @@ test("a spawn that fails after its restore ended stops the VM and keeps it, beca
   );
 });
 
-test("a stop of a paused husk whose wake fails pauses the VM again, so it does not run while the husk is paused (#1029)", async () => {
-  let failWake = false;
-  const driver = new FakeDriver({
-    before: (action) => {
-      if (action !== "wake" || !failWake) return;
-      // As `incus start` that unfroze the VM, then a guest that did not answer.
-      const husk = driver.husks.get("husk-1");
-      if (husk) husk.state = "running";
-      throw new JobFailure(
-        "timeout",
-        "VM husk-1 did not answer incus exec within 600000 ms",
-      );
-    },
-  });
-  const { cp, agent } = await setup({ driver });
-  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+/** Makes each `wake` of husk-1 fail as a guest that does not answer. */
+function deadGuest(driver: FakeDriver): void {
+  const wake = driver.wake.bind(driver);
+  driver.wake = async (huskId, options) => {
+    if (huskId !== "husk-1") return wake(huskId, options);
+    driver.wakes.push({ huskId, options: options ?? {} });
+    // As `incus start` that unfroze the VM, then a guest that did not answer.
+    const husk = driver.husks.get(huskId);
+    if (husk) husk.state = "running";
+    throw new JobFailure(
+      "timeout",
+      `VM husk-1 did not answer incus exec within ${options?.guestTimeoutMs} ms`,
+    );
+  };
+}
+
+test("a stop of a paused husk whose guest does not answer stops the VM with no new backup, and keeps the old backup (#1052)", async () => {
+  const host = await setupLocal();
+  const { cp, driver, agent, logs } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  // A stop and a wake leave an old backup file.
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  const file = backupFile(host.backupDir, "husk-1");
+  const old = readFileSync(file);
   expect(
-    (await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })).ok,
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
   ).toBe(true);
-  failWake = true;
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const stops = driver.calls.get("stop:husk-1") ?? 0;
+  deadGuest(driver);
   const stopped = await cp.sendJob("chocolate", {
     kind: "stop",
     huskId: "husk-1",
   });
-  expect(stopped).toMatchObject({ ok: false, error: { code: "timeout" } });
+  expect(stopped).toEqual({
+    ok: true,
+    output: { kind: "stop", huskId: "husk-1", backup: null },
+  });
+  // The driver's stop force-stops the VM and sets the stopped limits.
+  expect(driver.calls.get("stop:husk-1")).toBe(stops + 1);
+  expect(driver.husks.get("husk-1")).toMatchObject({
+    state: "stopped",
+    shrunk: true,
+  });
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(readFileSync(file).equals(old)).toBe(true);
+  expect(
+    logs.filter((line) => line.startsWith("husk husk-1 stops with no backup")),
+  ).toEqual([
+    "husk husk-1 stops with no backup, because its wake for the stop failed: VM husk-1 did not answer incus exec within 120000 ms",
+  ]);
+  expect(driver.calls.get("pause:husk-1")).toBe(1);
+});
+
+test("a delete with keepBackup of a husk that stopped with no backup fails with invalid-state, and a delete without keepBackup removes it (#1052)", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  deadGuest(driver);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  // A second stop of the stopped husk keeps the marker.
+  expect(
+    (await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  const kept = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(kept).toEqual({
+    ok: false,
+    error: {
+      code: "invalid-state",
+      message:
+        "husk husk-1 stopped while its guest did not answer, so no backup has its work",
+    },
+  });
+  expect(driver.husks.get("husk-1")?.state).toBe("stopped");
+  expect(driver.calls.get("remove:husk-1")).toBeUndefined();
+  const deleted = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+  });
+  expect(deleted.ok).toBe(true);
+  expect(driver.husks.has("husk-1")).toBe(false);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(false);
+});
+
+test("a stop whose guest answers again removes the marker, so a delete with keepBackup works (#1052)", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const wake = driver.wake.bind(driver);
+  deadGuest(driver);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(true);
+  driver.wake = wake;
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  // A wake alone does not prove that a backup has the work.
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(true);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(false);
+  const deleted = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(deleted.ok).toBe(true);
+});
+
+test("a stop whose wake and force-stop fail pauses the VM again, so it does not run while the husk is paused (#1029, #1052)", async () => {
+  let fail = false;
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (!fail) return;
+      if (action === "wake") {
+        // As `incus start` that unfroze the VM, then a guest that did not answer.
+        const husk = driver.husks.get("husk-1");
+        if (husk) husk.state = "running";
+        throw new JobFailure("timeout", "VM husk-1 did not answer");
+      }
+      if (action === "stop") throw new Error("incus stop failed");
+    },
+  });
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-unbacked-"));
+  const { cp, agent } = await setup({ driver, backupDir });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  fail = true;
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toMatchObject({
+    ok: false,
+    error: { message: "incus stop failed" },
+  });
   expect(driver.husks.get("husk-1")?.state).toBe("paused");
   expect(agent.huskState("husk-1")).toBe("paused");
-  // The next stop wakes the VM from paused again.
-  failWake = false;
+});
+
+test("the wake in a stop waits for the guest for the stop limit, and a wake for a turn uses the driver's boot limit (#1052)", async () => {
+  const driver = new FakeDriver();
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-wake-"));
+  const { cp } = await setup({ driver, backupDir });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
   await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
-  expect(driver.calls.get("wake:husk-1")).toBe(2);
+  expect(driver.wakes).toEqual([
+    { huskId: "husk-1", options: {} },
+    { huskId: "husk-1", options: { guestTimeoutMs: 120_000 } },
+  ]);
+  expect(DEFAULT_STOP_WAKE_TIMEOUT_MS).toBe(120_000);
+
+  const other = new FakeDriver();
+  const short = await setup({
+    driver: other,
+    backupDir,
+    stopWakeTimeoutMs: 5_000,
+  });
+  await short.cp.sendJob("chocolate", spawn);
+  await short.cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await short.cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  expect(other.wakes).toEqual([
+    { huskId: "husk-1", options: { guestTimeoutMs: 5_000 } },
+  ]);
+});
+
+/**
+ * Makes the backup exec of husk-1 fail as in a guest that does not answer,
+ * and answers the probe `true` with `probe` (#1057).
+ */
+function deadBackup(
+  driver: FakeDriver,
+  probe: () => Promise<ExecOutput>,
+): void {
+  const exec = driver.exec.bind(driver);
+  driver.exec = async (huskId, command, options) => {
+    if (huskId !== "husk-1") return exec(huskId, command, options);
+    if (command.length === 1 && command[0] === "true") {
+      driver.execs.push({ huskId, command, options });
+      return probe();
+    }
+    if (command[0] === "node") {
+      driver.execs.push({ huskId, command, options });
+      throw new JobFailure(
+        "timeout",
+        "the command in husk-1 did not end within 600000 ms",
+      );
+    }
+    return exec(huskId, command, options);
+  };
+}
+
+const probeTimeout = () =>
+  Promise.reject(
+    new JobFailure("timeout", "the command in husk-1 did not end in time"),
+  );
+
+test("a stop of a running husk whose backup fails and whose guest does not answer the probe stops the VM with no new backup, writes the marker, and keeps the old backup (#1057)", async () => {
+  const host = await setupLocal();
+  const { cp, driver, agent, logs } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  // A stop and a wake leave an old backup file.
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  const file = backupFile(host.backupDir, "husk-1");
+  const old = readFileSync(file);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(agent.huskState("husk-1")).toBe("running");
+  const stops = driver.calls.get("stop:husk-1") ?? 0;
+  deadBackup(driver, probeTimeout);
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toEqual({
+    ok: true,
+    output: { kind: "stop", huskId: "husk-1", backup: null },
+  });
+  // The driver's stop force-stops the VM and sets the stopped limits.
+  expect(driver.calls.get("stop:husk-1")).toBe(stops + 1);
+  expect(driver.husks.get("husk-1")).toMatchObject({
+    state: "stopped",
+    shrunk: true,
+  });
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(readFileSync(file).equals(old)).toBe(true);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(true);
+  // One probe as root, with the default limit of 30 s.
+  const probes = driver.execs.filter(
+    (e) => e.command.length === 1 && e.command[0] === "true",
+  );
+  expect(probes).toEqual([
+    {
+      huskId: "husk-1",
+      command: ["true"],
+      options: { user: "root", timeoutMs: 30_000 },
+    },
+  ]);
+  expect(DEFAULT_STOP_PROBE_TIMEOUT_MS).toBe(30_000);
+  expect(
+    logs.filter((line) => line.startsWith("husk husk-1 stops with no backup")),
+  ).toEqual([
+    "husk husk-1 stops with no backup, because its guest does not answer after its backup failed: the command in husk-1 did not end within 600000 ms",
+  ]);
+  // A running husk is not paused again.
+  expect(driver.calls.get("pause:husk-1")).toBeUndefined();
+  // The marker makes a delete with keepBackup fail, as in #1052.
+  const kept = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(kept).toMatchObject({ ok: false, error: { code: "invalid-state" } });
+  expect(driver.calls.get("remove:husk-1")).toBeUndefined();
+});
+
+test("a stop of a running husk whose backup fails and whose guest answers the probe fails with the backup error, and the VM keeps running (#1057)", async () => {
+  const host = await setupLocal();
+  const { cp, driver, agent, logs } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  const file = backupFile(host.backupDir, "husk-1");
+  const old = readFileSync(file);
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  const stops = driver.calls.get("stop:husk-1") ?? 0;
+  deadBackup(driver, async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toEqual({
+    ok: false,
+    error: {
+      code: "timeout",
+      message: "the command in husk-1 did not end within 600000 ms",
+    },
+  });
+  expect(driver.calls.get("stop:husk-1")).toBe(stops);
+  expect(driver.husks.get("husk-1")?.state).toBe("running");
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(readFileSync(file).equals(old)).toBe(true);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(false);
+  expect(
+    driver.execs.filter(
+      (e) => e.command.length === 1 && e.command[0] === "true",
+    ),
+  ).toHaveLength(1);
+  expect(
+    logs.filter((line) => line.startsWith("husk husk-1 stops with no backup")),
+  ).toEqual([]);
+});
+
+test("a probe that exits with an error counts as a guest that does not answer, and the probe uses stopProbeTimeoutMs (#1057)", async () => {
+  const driver = new FakeDriver();
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-probe-"));
+  const { cp, agent } = await setup({
+    driver,
+    backupDir,
+    stopProbeTimeoutMs: 5_000,
+  });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  deadBackup(driver, async () => ({
+    exitCode: 255,
+    stdout: "",
+    stderr: "Error: VM agent isn't currently running",
+  }));
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toEqual({
+    ok: true,
+    output: { kind: "stop", huskId: "husk-1", backup: null },
+  });
+  expect(driver.husks.get("husk-1")?.state).toBe("stopped");
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(existsSync(unbackedFile(backupDir, "husk-1"))).toBe(true);
+  expect(
+    driver.execs
+      .filter((e) => e.command.length === 1 && e.command[0] === "true")
+      .map((e) => e.options.timeoutMs),
+  ).toEqual([5_000]);
+});
+
+test("a lost Incus connection in the backup or the probe of a stop fails the job, and the VM keeps running with no marker (#1057)", async () => {
+  for (const where of ["backup", "probe"] as const) {
+    const driver = new FakeDriver();
+    const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-probe-"));
+    const { cp, agent } = await setup({ driver, backupDir });
+    expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+    const lost = new IncusLostError("husk-1", "Error: connection refused");
+    deadBackup(driver, () => Promise.reject(lost));
+    if (where === "backup") {
+      const exec = driver.exec.bind(driver);
+      driver.exec = async (huskId, command, options) => {
+        if (command[0] === "node") {
+          driver.execs.push({ huskId, command, options });
+          throw lost;
+        }
+        return exec(huskId, command, options);
+      };
+    }
+    const stopped = await cp.sendJob("chocolate", {
+      kind: "stop",
+      huskId: "husk-1",
+    });
+    expect(stopped).toMatchObject({
+      ok: false,
+      error: { message: lost.message },
+    });
+    expect(driver.calls.get("stop:husk-1")).toBeUndefined();
+    expect(driver.husks.get("husk-1")?.state).toBe("running");
+    expect(agent.huskState("husk-1")).toBe("running");
+    expect(existsSync(unbackedFile(backupDir, "husk-1"))).toBe(false);
+    expect(
+      driver.execs.filter(
+        (e) => e.command.length === 1 && e.command[0] === "true",
+      ),
+    ).toHaveLength(where === "probe" ? 1 : 0);
+  }
+});
+
+test("a stop of a running husk whose guest does not answer and whose force-stop fails does not pause the VM, and the husk stays running (#1057)", async () => {
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (action === "stop") throw new Error("incus stop failed");
+    },
+  });
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-probe-"));
+  const { cp, agent } = await setup({ driver, backupDir });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  deadBackup(driver, probeTimeout);
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toMatchObject({
+    ok: false,
+    error: { message: "incus stop failed" },
+  });
+  expect(driver.calls.get("pause:husk-1")).toBeUndefined();
+  expect(driver.husks.get("husk-1")?.state).toBe("running");
+  expect(agent.huskState("husk-1")).toBe("running");
 });
 
 test("a restore exec that times out gives restore-failed and keeps the backup", async () => {
@@ -1809,6 +2547,231 @@ test("after the connection closes, the capacity timer reads nothing more (#593)"
   await sleep(CAPACITY_PERIOD_MS * 4);
   await settle();
   expect(limits.reads).toBe(reads);
+});
+
+/** The `husk.state` reports for `huskId`, in order. */
+const statesOf = (cp: FakeControlPlane, huskId = "husk-1") =>
+  cp.stateReports.filter((r) => r.huskId === huskId).map((r) => r.state);
+
+test("a paused husk whose VM is Running in Incus is reported as running within one period, and the control plane row becomes running (#1038)", async () => {
+  const logs: string[] = [];
+  const { cp, wire, agent, driver } = await setup({
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+    log: (line) => logs.push(line),
+  });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  expect(statesOf(cp).at(-1)).toBe("paused");
+  const reports = cp.stateReports.length;
+  // An incusd restart starts the frozen VM again, with no job.
+  const husk = driver.husks.get("husk-1");
+  if (!husk) throw new Error("no husk-1");
+  husk.state = "running";
+  await sleep(CAPACITY_PERIOD_MS * 1.5);
+  await settle();
+  expect(cp.stateReports.length).toBe(reports + 1);
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    state: "running",
+  });
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(logs.filter((line) => line.includes("in Incus but was"))).toEqual([
+    "husk husk-1 is running in Incus but was paused in the host agent; it is running now",
+  ]);
+  // With no drift, the next periods send no husk.state.
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(cp.stateReports.length).toBe(reports + 1);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a drift read changes no husk with a running job, and no husk whose Incus state is not running, paused, or stopped (#1038)", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  let hold = false;
+  const driver = new FakeDriver({
+    before: async (action) => {
+      if (hold && action === "reclaim") await held;
+    },
+  });
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  const husk = driver.husks.get("husk-1");
+  if (!husk) throw new Error("no husk-1");
+  // A VM that Incus shows in a transition maps to "creating": no change.
+  husk.state = "creating";
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  husk.state = "running";
+
+  // A pause job holds the lock while the VM is Stopped in Incus.
+  hold = true;
+  const reports = cp.stateReports.length;
+  const pause = cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  husk.state = "stopped";
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(cp.stateReports.length).toBe(reports);
+  release();
+  expect(outcome(await pause)).toBe("ok");
+  expect(statesOf(cp).slice(reports - cp.stateReports.length)).toEqual([
+    "paused",
+  ]);
+  expect(statesOf(cp)).not.toContain("stopped");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a drift read changes no husk that took a lock while the list was read (#1038)", async () => {
+  const driver = new FakeDriver();
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  // Incus answers "Running" before a pause freezes the VM, and the answer
+  // comes after the pause is done.
+  let gate!: () => void;
+  let gated = false;
+  const list = driver.list.bind(driver);
+  driver.list = async () => {
+    const listed = await list();
+    if (!gated) {
+      gated = true;
+      await new Promise<void>((r) => {
+        gate = r;
+      });
+    }
+    return listed;
+  };
+  await until(() => gated);
+  expect(
+    outcome(await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })),
+  ).toBe("ok");
+  gate();
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("paused");
+  expect(statesOf(cp).at(-1)).toBe("paused");
+  expect(statesOf(cp).filter((s) => s === "running")).toHaveLength(1);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a drift read changes no husk whose job held the lock when the read started and ended during it (#1038)", async () => {
+  let releasePause!: () => void;
+  const pauseHeld = new Promise<void>((r) => {
+    releasePause = r;
+  });
+  let hold = false;
+  const driver = new FakeDriver({
+    before: async (action) => {
+      if (hold && action === "reclaim") await pauseHeld;
+    },
+  });
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  // The pause holds the lock while the VM still runs.
+  hold = true;
+  const pause = cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  // The next read gets "Running", and its answer comes after the pause ends.
+  let gate!: () => void;
+  let gated = false;
+  const list = driver.list.bind(driver);
+  driver.list = async () => {
+    const listed = await list();
+    if (!gated) {
+      gated = true;
+      await new Promise<void>((r) => {
+        gate = r;
+      });
+    }
+    return listed;
+  };
+  await until(() => gated);
+  releasePause();
+  expect(outcome(await pause)).toBe("ok");
+  gate();
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("paused");
+  expect(statesOf(cp)).toEqual(["creating", "running", "paused"]);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a drift read that cannot read the Incus list changes nothing (#1038)", async () => {
+  const logs: string[] = [];
+  const driver = new FakeDriver();
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+    log: (line) => logs.push(line),
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  const reports = cp.stateReports.length;
+  driver.list = async () => {
+    throw new Error("Error: The incus daemon doesn't appear to be started");
+  };
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(cp.stateReports.length).toBe(reports);
+  expect(logs).toContain(
+    "cannot read the husk states: Error: The incus daemon doesn't appear to be started",
+  );
+  expect(wire.invalid).toEqual([]);
+});
+
+test("after a reconnect, the host agent reads the Incus states and sends the drift before the first capacity report (#1038)", async () => {
+  // The default period is 60 s, so only the reconnect reads the list.
+  const { cp, wire, agent, driver } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  const processes = (driver.processes as FakeProcess[]).filter(
+    (p) => !p.killed,
+  );
+  expect(processes.length).toBeGreaterThan(0);
+  // The VM stops with no job, such as after a crash of the guest.
+  const husk = driver.husks.get("husk-1");
+  if (!husk) throw new Error("no husk-1");
+  husk.state = "stopped";
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+
+  wire.drop();
+  await settle();
+  const cp2 = new FakeControlPlane({ tokens: projectTokens });
+  const wire2 = link(cp2);
+  expect((await agent.connect(wire2.hostEnd)).type).toBe("register.accepted");
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(statesOf(cp2)).toEqual(["stopped"]);
+  const frames = wire2.state.framesFromHost.filter(
+    (frame): frame is string => typeof frame === "string",
+  );
+  const stateAt = frames.findIndex((frame) => frame.includes('"husk.state"'));
+  const capacityAt = frames.findIndex((frame) => frame.includes('"capacity"'));
+  expect(stateAt).toBeGreaterThan(-1);
+  expect(stateAt).toBeLessThan(capacityAt);
+  // A stopped husk keeps no token relay and no services watcher.
+  expect(processes.every((p) => p.killed)).toBe(true);
+  expect([...wire.invalid, ...wire2.invalid]).toEqual([]);
 });
 
 test("with a running count, a host allows the count and one more awake husk while no build runs, and a pause frees a slot", async () => {
@@ -5540,7 +6503,7 @@ test("the /workspace script fails on a symlink or a file at /workspace, the repo
 
 test("installHuskFiles installs the amp shim in /opt, and /usr/local/bin/amp runs it with node", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const shim = installed(HUSK_FILES.amp);
@@ -6434,7 +7397,7 @@ test("hd-mcp --server accepts only hd, and a relay error answers a request with 
 
 test("installHuskFiles installs hd-mcp in /opt, and /usr/local/bin/hd-mcp runs it with node", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const script = installed(HUSK_FILES.hdMcp);
@@ -6829,7 +7792,7 @@ test("a POST /wake waits for a reconnect and goes again with its first wakeId; a
 
 test("installHuskFiles installs the gh wrapper in /opt, and /usr/local/bin/gh runs it with node (#269)", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const script = installed(HUSK_FILES.gh);
@@ -6847,7 +7810,7 @@ test("installHuskFiles installs the gh wrapper in /opt, and /usr/local/bin/gh ru
 
 test("installHuskFiles installs hd-wake in /opt, and /usr/local/bin/hd-wake runs it with node", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const script = installed(HUSK_FILES.hdWake);

@@ -54,6 +54,7 @@ function thread(change: Partial<Thread> = {}): Thread {
     id: "thread-1",
     projectId: "proj-1",
     repo: "owner/repo",
+    projectName: null,
     title: hostile("thread title"),
     creatorUserId: alice.id,
     members: [alice, mallory],
@@ -2778,6 +2779,72 @@ describe("deleted thread (#717)", () => {
     expect(page.querySelector("[aria-label=Message]")).toBeNull();
     expect(banner(page)).not.toBeNull();
     expect(changed).toBe(1);
+  });
+});
+
+describe("a thread of a project with no repo (#1032)", () => {
+  test("the header says No repo, and the page has no GitHub subscriptions panel", async () => {
+    const { page } = await openThread(thread({ repo: null }));
+    await settle();
+    expect(page.querySelector(".thread-head")?.textContent).toContain(
+      "No repo · Store",
+    );
+    expect(page.querySelector(".github-subscriptions")).toBeNull();
+    expect(
+      net.calls.filter((c) => c.path.endsWith("/github-subscriptions")),
+    ).toEqual([]);
+  });
+
+  test("a thread with a repo does not change", async () => {
+    const { page } = await openThread(thread());
+    await settle();
+    expect(page.querySelector(".thread-head")?.textContent).toContain(
+      "owner/repo · Store",
+    );
+    expect(page.querySelector(".github-subscriptions")).not.toBeNull();
+  });
+
+  test("the header shows the project name, else the repo (#1077)", async () => {
+    const named = await openThread(
+      thread({ repo: null, projectName: "Notes" }),
+    );
+    await settle();
+    expect(named.page.querySelector(".thread-head")?.textContent).toContain(
+      "Notes · Store",
+    );
+  });
+
+  test("Start fresh does not name GitHub for a thread with no repo", async () => {
+    const { page } = await openThread(
+      thread({
+        repo: null,
+        restoreFailed: { message: "no", at: "2026-12-10T00:00:00Z" },
+      }),
+    );
+    await step(() => button(page, "Start fresh").click());
+    const text = page.querySelector('[role="dialog"]')?.textContent ?? "";
+    expect(text).toContain("an empty work directory");
+    expect(text).not.toContain("GitHub");
+  });
+
+  test("New thread shows the project name, else the repo", async () => {
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: {
+        projects: [
+          { id: "proj-1", name: null, repo: "owner/repo" },
+          { id: "proj-2", name: "Scratch", repo: null },
+          { id: "proj-3", name: "Main app", repo: "owner/app" },
+        ],
+      },
+    });
+    const page = await render(<NewThreadPage />);
+    await settle();
+    expect(
+      [...page.querySelectorAll('select[aria-label="Project"] option')].map(
+        (o) => o.textContent,
+      ),
+    ).toEqual(["Choose a project", "owner/repo", "Scratch", "Main app"]);
   });
 });
 

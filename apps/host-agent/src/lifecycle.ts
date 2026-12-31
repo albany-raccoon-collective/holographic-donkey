@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -9,7 +10,7 @@ import { dirname, join } from "node:path";
 import type { Backup, BackupPart } from "@holographic-donkey/protocol";
 import backupScript from "../../../husk/backup.mjs" with { type: "text" };
 import { type ExecOutput, type HuskDriver, outputError } from "./driver.ts";
-import { REPO_DIR, WORKTREES_DIR } from "./husk-files.ts";
+import { HUSK_FILES, REPO_DIR, WORKTREES_DIR } from "./husk-files.ts";
 
 // The steps around a stop and a start: the backup that `stop` writes, the
 // restore in a `spawn` with `restoreFrom`, and `.agents/resume`. The husk
@@ -62,6 +63,28 @@ export function backupFile(dir: string, huskId: string): string {
   return join(dir, `${hash}.backup`);
 }
 
+/**
+ * The marker file of a husk that stopped while its guest did not answer
+ * (#1052). The stop wrote no backup, so the VM disk holds work that no
+ * backup has. A `delete` with `keepBackup` then fails, so the VM is not
+ * removed without a backup.
+ */
+export function unbackedFile(dir: string, huskId: string): string {
+  const hash = new Bun.CryptoHasher("sha256").update(huskId).digest("hex");
+  return join(dir, `${hash}.unbacked`);
+}
+
+/** Writes the marker file `unbackedFile`. */
+export function markUnbacked(file: string): void {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${new Date().toISOString()}\n`);
+}
+
+/** True if the marker file `unbackedFile` exists. */
+export function isUnbacked(file: string): boolean {
+  return existsSync(file);
+}
+
 function backupCommand(args: string[]): string[] {
   return ["node", "--input-type=module", "-e", backupScript, "--", ...args];
 }
@@ -88,7 +111,9 @@ function scriptResult(stdout: string): Record<string, unknown> | undefined {
 /**
  * Backs up a husk's work to `file`, which replaces the earlier backup. The
  * file is a JSON header line, then the parts in the header's order. Returns
- * `null`, and writes nothing, if the husk has no repo with a commit.
+ * `null`, and writes nothing, if the husk of a project with a repo has no
+ * commit. A husk of a project with no repo (`HUSK_FILES.noRepoMarker`,
+ * #1032) gets a backup of its files, with `"mode": "files"` in the header.
  */
 export async function writeBackup(
   driver: HuskDriver,
@@ -104,6 +129,7 @@ export async function writeBackup(
       HUSK_HOME,
       String(limit),
       WORKTREES_DIR,
+      HUSK_FILES.noRepoMarker,
     ]),
     { user: "husk", timeoutMs: STEP_TIMEOUT_MS },
   );
@@ -114,7 +140,14 @@ export async function writeBackup(
     );
   }
   if (result.repo === false) return null;
-  const { dir, branch, head, parts } = result;
+  const { dir, parts } = result;
+  // A backup with no repo has no git head and no branch (#1032).
+  const files = result.mode === "files";
+  if (!files && result.mode !== undefined) {
+    throw new Error("the backup in the husk gave a bad mode");
+  }
+  const branch = files ? null : result.branch;
+  const head = files ? null : result.head;
   if (typeof dir !== "string" || !/^\/tmp\/hd-backup-[A-Za-z0-9]+$/.test(dir)) {
     throw new Error("the backup in the husk gave a bad directory");
   }
@@ -147,6 +180,7 @@ export async function writeBackup(
       Buffer.from(
         `${JSON.stringify({
           version: 1,
+          ...(files ? { mode: "files" } : {}),
           branch,
           head,
           parts: kept().map((name) => ({ name, bytes: sizes.get(name) })),
@@ -238,7 +272,8 @@ async function readHuskFile(
 
 /**
  * Restores the backup in `file` into the husk as the husk user, then deletes
- * the file. Returns false if there is no file. `token` is the clone's token.
+ * the file. Returns false if there is no file. `token` is the clone's token,
+ * and a husk with no repo has none (#1032).
  * The restore fetches `origin` with it if the clone lacks commits that the
  * backup needs, because the token relay does not run yet. The token goes on
  * stdin only.
@@ -258,7 +293,13 @@ export async function restoreBackup(
   }
   const output = await driver.exec(
     huskId,
-    backupCommand(["restore", REPO_DIR, HUSK_HOME, WORKTREES_DIR]),
+    backupCommand([
+      "restore",
+      REPO_DIR,
+      HUSK_HOME,
+      WORKTREES_DIR,
+      HUSK_FILES.noRepoMarker,
+    ]),
     {
       user: "husk",
       stdin: Buffer.concat([

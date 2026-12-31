@@ -40,6 +40,17 @@ Then:
 - A channel whose process lost Incus, or whose terminal check lost Incus, closes with `INCUS_LOST_REASON`: `Incus lost the connection to husk H.`
   The host agent logs one line for each such close.
 
+## Incus state drift
+
+An `incusd` restart can start a frozen VM again while the host agent runs, with no job (#1038).
+So the host agent reads `driver.list()` again on each capacity tick (60 s), and once after each `register.accepted`, before the first capacity report.
+For each known husk whose Incus state differs, it sets the Incus state, sends `husk.state`, and logs one line with the old and the new state.
+It changes only the states `running`, `paused`, and `stopped`, from and to.
+It does not change a husk that had a lifecycle job (a lock) when the read started, or that took a lock while the list was read.
+It does not change a VM that it does not know: the server reconcile handles that (#1029).
+If the list read fails, such as when Incus lost its connection, it logs the error and changes nothing.
+A husk that becomes `running` gets its token relay and services watcher; a husk that becomes `stopped` loses them.
+
 ## Container husks
 
 `--instance-kind vm|container` or `HD_INSTANCE_KIND` sets what the host's husks are (#56 D1).
@@ -102,6 +113,20 @@ These containers share the host's kernel.
   If the step fails, the spawn fails with the git error.
   The config stays as it was at the spawn, and husks that exist now get it at their next spawn.
 
+## A project with no repo
+
+A project can have no repo (#1032): `repo` and `baseBranch` are null in its jobs.
+
+- A `spawn` asks for no clone token, clones nothing, and sets no git author.
+  `/workspace/repo` stays the empty directory of the base VM, and the agent runner works there.
+- The spawn installs `husk/managed-claude-no-repo.md` as the managed `CLAUDE.md`, and the empty root file `/opt/holographic-donkey/no-repo` (`HUSK_FILES.noRepoMarker`).
+  The marker tells `husk/backup.mjs` and `husk/gh.mjs` that the husk has no repo.
+  Only a spawn writes it, so a template never has it.
+- A `build-template` job with no repo fails with `internal` and a message that starts with `project-has-no-repo:`, before the build VM is made.
+  The control plane sends no such job; this is the second guard.
+- A nested Incus refusal on a container host names the project ID in place of the repo.
+- The backup and the restore of such a husk use no git: see the next section.
+
 ## Stop, backup, restore, and resume
 
 - `pause`: first, the host agent gives the guest's file cache back to the host (#156).
@@ -129,6 +154,13 @@ These containers share the host's kernel.
   It also backs up each git worktree of the repo at `/workspace/worktrees/<id>`, where a subthread works (#614): its branch and commit in the part `worktrees`, its uncommitted changes in `worktree-changes`, and its untracked files in `worktree-untracked`.
   The bundle also has the HEAD of each worktree (`worktrees/<name>/HEAD`), so a detached worktree keeps its commits.
   A backup from a husk without worktrees has none of these parts, so it has the same form as a backup from an older host agent, and a newer host agent restores both.
+- A husk with no repo (#1032) gets a backup with `"mode": "files"`, a null `head`, and a null `branch` in the header.
+  Its `untracked` part is a file archive of the regular files in `/workspace/repo`, also a `.git` that the agent made, but not `.amp/in/orb-backup/`.
+  Its `worktree-untracked` part is a file archive of the regular files in `/workspace/worktrees`.
+  The `session` and `orb-backup` parts are as for a husk with a repo.
+  Empty directories and symlinks are not kept.
+  The restore puts the files into `/workspace/repo` and `/workspace/worktrees`, needs no token and no `origin`, and fails if a name exists there.
+  A backup of the other mode fails the restore with `restore-failed`, and the backup file stays.
   The host agent reads each part as `husk`, and stops at one byte over the size that the husk gave.
 - The limit is `HD_BACKUP_LIMIT_MIB` MiB (default 100), which `run` passes as `backupLimitBytes`.
   It is one limit for the whole husk: the repo and every worktree.
@@ -295,7 +327,7 @@ If a build made the template from another base VM than the current one, such as 
 | `incus.ts` | The Incus driver: `incus copy` of a stopped template, waiting for `incus exec`, pause, resume, `delete -f`, the template methods, and API calls with `?project=`. Every name it passes to `incus` is a checked instance name after `--`. Capacity is the project's limits less its usage; with no project disk limit, disk is the real size and free space of the default profile's root pool. With no project CPU limit, all host cores are free, because CPU is a share of time (#565). |
 | `template.ts` | Builds a project's template from a `build-template` job, and names templates |
 | `lifecycle.ts` | The backup file of a stop, the restore of a spawn with `restoreFrom`, and `.agents/resume` |
-| `husk-files.ts` | Installs the scripts from `husk/` and the managed `CLAUDE.md` in each new husk, turns on linger for `husk`, clones the repo with a throwaway token, and writes the husk's env file |
+| `husk-files.ts` | Installs the scripts from `husk/` and the managed `CLAUDE.md` (with or without a repo) in each new husk, turns on linger for `husk`, clones the repo with a throwaway token, and writes the husk's env file |
 | `bundle.ts` | A Bun macro that bundles `husk/services/cli.ts` (`hd-services`) into one Node script when the host agent is built |
 | `fake-driver.ts` | A driver whose husks live in memory, for tests |
 

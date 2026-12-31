@@ -524,6 +524,7 @@ describe("the thread view's wakeups and subscriptions (#771)", () => {
     id: "thread-1",
     projectId: "proj-1",
     repo: "owner/repo",
+    projectName: null,
     title: "A thread",
     creatorUserId: "user-alice",
     parentThreadId: null,

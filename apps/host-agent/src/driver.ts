@@ -5,6 +5,12 @@ import type {
   JobError,
 } from "@holographic-donkey/protocol";
 
+/** How `wake` waits for the guest. */
+export interface WakeOptions {
+  /** How long the wait for the guest's agent lasts. Default: the driver's boot limit. */
+  guestTimeoutMs?: number;
+}
+
 /** Who a command in a husk runs as. */
 export type HuskUser = "root" | "husk";
 
@@ -172,8 +178,12 @@ export interface HuskDriver {
    */
   reclaim(huskId: string): Promise<void>;
   pause(huskId: string): Promise<void>;
-  /** Resumes a paused husk or starts a stopped one, and resolves once it runs commands. */
-  wake(huskId: string): Promise<void>;
+  /**
+   * Resumes a paused husk or starts a stopped one, and resolves once it runs
+   * commands. `guestTimeoutMs` sets how long it waits for the guest, in
+   * place of the driver's boot limit, such as in a `stop` (#1052).
+   */
+  wake(huskId: string, options?: WakeOptions): Promise<void>;
   /**
    * Writes the guest's data to its disk, then stops the VM at once, as
    * `incus stop --force` does, unless it is stopped already. Then shrinks its quota: saves its size and sets it to

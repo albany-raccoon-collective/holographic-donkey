@@ -62,6 +62,7 @@ import {
   ENV_FILE_TIMEOUT_MS,
   HUSK_FILES,
   installHuskFiles,
+  noRepoMessage,
   REPO_DIR,
   requireRepo,
   setGitIdentity,
@@ -73,11 +74,14 @@ import {
   backupFile,
   DEFAULT_BACKUP_LIMIT_BYTES,
   DEFAULT_STATE_DIR,
+  isUnbacked,
+  markUnbacked,
   removeBackup,
   restoreBackup,
   restoreLogReason,
   runResume,
   stateBackupDir,
+  unbackedFile,
   writeBackup,
 } from "./lifecycle.ts";
 import {
@@ -98,6 +102,13 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
  * connection.
  */
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
+/** How long the wake of a paused husk in a `stop` waits for the guest (#1052). */
+export const DEFAULT_STOP_WAKE_TIMEOUT_MS = 120_000;
+/**
+ * How long the probe of the guest waits after the backup of a `stop`
+ * failed (#1057).
+ */
+export const DEFAULT_STOP_PROBE_TIMEOUT_MS = 30_000;
 /** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
 const BUILD_LOCK = "build:";
 /** How long `hd-services ensure` may run after a spawn or a start. */
@@ -126,8 +137,8 @@ export const HUSK_WAKE_FAILED_CHANNEL_REASON = "The husk's wake failed.";
  */
 export const MAX_HUSK_CHANNELS = 64;
 /** The error of a nested Incus job on a container host (#809 part 2). */
-export const nestedIncusMessage = (repo: string): string =>
-  `Project ${repo} has nested Incus on, and this host runs container husks, which cannot run nested Incus. Only a VM host can build or run its husks.`;
+export const nestedIncusMessage = (project: string): string =>
+  `Project ${project} has nested Incus on, and this host runs container husks, which cannot run nested Incus. Only a VM host can build or run its husks.`;
 export const TOO_MANY_CHANNELS_REASON = `The husk has too many open channels (limit ${MAX_HUSK_CHANNELS}).`;
 export const NO_TERMINAL_REASON =
   "This husk was made from a template without the terminal. Start a new thread to get a husk with a terminal.";
@@ -160,8 +171,18 @@ export const MCP_TIMEOUT_MS = 60_000;
  * plane after a later reconnect.
  */
 export const WAKE_TIMEOUT_MS = 60_000;
-/** How often a registered host agent reads its capacity (#593). */
+/**
+ * How often a registered host agent reads its capacity (#593) and the
+ * Incus states of its husks (#1038).
+ */
 const CAPACITY_INTERVAL_MS = 60_000;
+
+/** The states that a drift read changes, from and to (#1038). */
+const DRIFT_STATES: ReadonlySet<HuskState> = new Set<HuskState>([
+  "running",
+  "paused",
+  "stopped",
+]);
 
 /** A WebSocket close reason holds at most 123 bytes, so every channel close reason must fit. */
 export const TERMINAL_STALLED_REASON =
@@ -259,6 +280,19 @@ export interface HostAgentOptions {
   runnerSocket?: string;
   /** How long a token or env request waits for an answer, across reconnects. Default 30 s. */
   tokenTimeoutMs?: number;
+  /**
+   * How long the wake of a paused husk in a `stop` waits for the guest
+   * (#1052). Default `DEFAULT_STOP_WAKE_TIMEOUT_MS`. A wake for a turn
+   * waits for the driver's boot limit.
+   */
+  stopWakeTimeoutMs?: number;
+  /**
+   * How long the probe `true` in the guest waits after the backup of a
+   * `stop` failed (#1057). If it fails or times out, the guest does not
+   * answer, and the stop force-stops the VM with no new backup. Default
+   * `DEFAULT_STOP_PROBE_TIMEOUT_MS`.
+   */
+  stopProbeTimeoutMs?: number;
   /** How long a `POST /mcp` call waits for an answer, across reconnects. Default `MCP_TIMEOUT_MS`. */
   mcpTimeoutMs?: number;
   /** How long a `POST /wake` call waits for an answer, across reconnects. Default `WAKE_TIMEOUT_MS`. */
@@ -372,6 +406,13 @@ export class HostAgent {
     }
   >();
   private readonly locks = new Map<string, Promise<unknown>>();
+  /**
+   * How many lifecycle jobs each husk took its lock for. A drift read
+   * changes no husk whose count changed while it read the Incus list.
+   */
+  private readonly lockCounts = new Map<string, number>();
+  /** True while a drift read runs, so two reads never overlap. */
+  private readingDrift = false;
   private heartbeat?: unknown;
   private capacityTimer?: ReturnType<typeof setInterval>;
   private lastFrameAt = 0;
@@ -509,7 +550,9 @@ export class HostAgent {
         this.accepted = true;
         this.startHeartbeat(message.heartbeatIntervalMs);
         this.startCapacityTimer();
-        void this.sendCapacity(true);
+        // Read the Incus states again after each reconnect, before the
+        // first capacity report (#1038).
+        void this.readDrift().then(() => this.sendCapacity(true));
         for (const [jobId, result] of this.store.unacked()) {
           this.sendResult(jobId, result);
         }
@@ -610,8 +653,63 @@ export class HostAgent {
     const transport = this.transport;
     this.capacityTimer = setInterval(() => {
       if (!transport || transport !== this.transport) return;
-      void this.sendCapacity();
+      void this.readDrift().then(() => this.sendCapacity());
     }, this.options.capacityIntervalMs ?? CAPACITY_INTERVAL_MS);
+  }
+
+  /**
+   * Reads the Incus states and, for each husk whose VM state differs from
+   * the host agent's state, sets the Incus state and sends `husk.state`
+   * (#1038). An `incusd` restart can start a frozen VM again, and the host
+   * agent sees no job for it.
+   *
+   * It changes only a husk that is `running`, `paused`, or `stopped` in both,
+   * that had no lifecycle job (no lock) when the read started, and that took
+   * no lock while the list was read. A VM that the host agent does not know, or that is gone,
+   * is not changed: the server reconcile handles it (#1029). If the list
+   * cannot be read, such as when Incus lost its connection, nothing changes.
+   */
+  private async readDrift(): Promise<void> {
+    if (this.readingDrift || this.stopped) return;
+    this.readingDrift = true;
+    try {
+      const before = new Map(this.lockCounts);
+      // A job that holds the lock now can end during the read, with no new
+      // lock, so the list can be older than its result.
+      const lockedBefore = new Set(this.locks.keys());
+      let listed: { huskId: string; state: HuskState }[];
+      try {
+        listed = await this.driver.list();
+      } catch (error) {
+        this.log(`cannot read the husk states: ${errorMessage(error)}`);
+        return;
+      }
+      let changed = false;
+      for (const { huskId, state } of listed) {
+        const old = this.husks.get(huskId);
+        if (old === undefined || old === state) continue;
+        if (!DRIFT_STATES.has(old) || !DRIFT_STATES.has(state)) continue;
+        if (lockedBefore.has(huskId) || this.locks.has(huskId)) continue;
+        if (this.lockCounts.get(huskId) !== before.get(huskId)) continue;
+        this.log(
+          `husk ${huskId} is ${state} in Incus but was ${old} in the host agent; it is ${state} now`,
+        );
+        if (state === "running") {
+          this.startRelay(huskId);
+          this.startWatcher(huskId);
+        } else if (state === "stopped") {
+          this.stopRelay(huskId);
+          this.stopWatcher(huskId);
+          // A stopped husk runs no services, so its old report is wrong.
+          this.forgetServices(huskId);
+        }
+        this.setState(huskId, state);
+        changed = true;
+      }
+      if (changed) this.roomChanged();
+    } finally {
+      this.readingDrift = false;
+    }
   }
 
   private async sendCapacity(force = false): Promise<void> {
@@ -687,6 +785,11 @@ export class HostAgent {
 
   private runJob(jobId: string, job: Job): Promise<JobOutput> {
     if (job.kind === "build-template") {
+      // The control plane sends no build for a project with no repo
+      // (#1032). This is the second guard, before the build VM is made.
+      if (job.project.repo === null) {
+        throw new JobFailure("internal", noRepoMessage(job.project.id));
+      }
       this.refuseNestedIncus(job);
       // One build at a time on this host; the others wait here.
       return this.withLock(BUILD_LOCK, async () => {
@@ -790,34 +893,38 @@ export class HostAgent {
           this.expectState(huskId, ["running", "paused", "stopped"]);
           return this.closingChannels(huskId, HUSK_STOPPED_REASON, async () => {
             let backup: Backup | null = null;
+            let answered = true;
             // A stop of a stopped husk only makes sure of the shrink.
             if (this.husks.get(huskId) !== "stopped") {
               if (this.husks.get(huskId) === "paused") {
-                await this.driver.wake(huskId).catch(async (error) => {
-                  // `incus start` can unfreeze the VM before the wait for
-                  // its guest fails. Freeze it again, so it does not run
-                  // while the husk is paused (#1029).
-                  await this.driver.pause(huskId).catch((pauseError) => {
-                    this.log(
-                      `could not pause husk ${huskId} again after its wake for a stop failed: ${errorMessage(pauseError)}`,
-                    );
-                  });
-                  throw error;
-                });
-                this.setState(huskId, "running");
+                answered = await this.wakeForStop(huskId);
               }
-              backup = await writeBackup(
-                this.driver,
-                huskId,
-                this.backupFile(huskId),
-                this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
-              );
+              if (answered) {
+                const written = await this.backupForStop(huskId);
+                if (written !== false) {
+                  backup = written;
+                  // The guest answered, so its work is in the new backup,
+                  // or it has no repo to back up.
+                  removeBackup(this.unbackedFile(huskId));
+                }
+              }
               this.stopRelay(huskId);
               this.stopWatcher(huskId);
             }
             // A stopped husk runs no services, so its old report is wrong.
             this.forgetServices(huskId);
-            await this.driver.stop(huskId);
+            await this.driver.stop(huskId).catch(async (error) => {
+              if (answered) throw error;
+              // `incus start` can unfreeze the VM before the wait for its
+              // guest fails. Freeze it again, so it does not run while the
+              // husk is paused (#1029).
+              await this.driver.pause(huskId).catch((pauseError) => {
+                this.log(
+                  `could not pause husk ${huskId} again after its stop failed: ${errorMessage(pauseError)}`,
+                );
+              });
+              throw error;
+            });
             this.setState(huskId, "stopped");
             this.roomChanged();
             return { kind: "stop", huskId, backup };
@@ -829,9 +936,19 @@ export class HostAgent {
             // The husk is gone, such as after a lifecycle delete. A thread
             // delete still removes its kept backup.
             removeBackup(this.backupFile(huskId));
+            removeBackup(this.unbackedFile(huskId));
             return { kind: "delete", huskId };
           }
           this.expectState(huskId);
+          if (job.keepBackup && isUnbacked(this.unbackedFile(huskId))) {
+            // The only `invalid-state` of a delete (#1052): the control
+            // plane can then delete the husk without `keepBackup`, if no
+            // turn ran on it.
+            throw new JobFailure(
+              "invalid-state",
+              `husk ${huskId} stopped while its guest did not answer, so no backup has its work`,
+            );
+          }
           return this.closingChannels(
             huskId,
             HUSK_DELETED_CHANNEL_REASON,
@@ -841,6 +958,7 @@ export class HostAgent {
               this.forgetServices(huskId);
               await this.driver.remove(huskId);
               if (!job.keepBackup) removeBackup(this.backupFile(huskId));
+              removeBackup(this.unbackedFile(huskId));
               this.setState(huskId, "deleted");
               this.husks.delete(huskId);
               this.roomChanged();
@@ -870,7 +988,7 @@ export class HostAgent {
       throw new JobFailure("invalid-state", `husk ${huskId} already exists`);
     }
     this.refuseNestedIncus(job);
-    const project = requireRepo(job.project);
+    const { project } = job;
     if (job.gpus > 0) {
       throw new JobFailure(
         "no-capacity",
@@ -886,25 +1004,36 @@ export class HostAgent {
         refused = error instanceof JobFailure && error.code === "no-capacity";
         throw error;
       });
-      await installHuskFiles(this.driver, huskId);
-      // The clone token is thrown away after the clone and the restore;
-      // later git commands get their own tokens through the credential helper.
-      const answer = await this.requestToken(huskId, {
-        kind: "github",
-        repo: project.repo,
-        permission: "read",
+      await installHuskFiles(this.driver, huskId, {
+        hasRepo: project.repo !== null,
       });
-      if (!answer.ok) {
-        throw new Error(
-          `no token to clone ${project.repo}: ${answer.error.message}`,
-        );
+      // A project with no repo (#1032) gets no clone token, no clone, and
+      // no git author. /workspace/repo stays the empty directory of the base
+      // VM, and the agent runner works there.
+      let cloneToken: string | undefined;
+      if (project.repo !== null) {
+        const withRepo = requireRepo(project);
+        // The clone token is thrown away after the clone and the restore;
+        // later git commands get their own tokens through the credential
+        // helper.
+        const answer = await this.requestToken(huskId, {
+          kind: "github",
+          repo: withRepo.repo,
+          permission: "read",
+        });
+        if (!answer.ok) {
+          throw new Error(
+            `no token to clone ${withRepo.repo}: ${answer.error.message}`,
+          );
+        }
+        await cloneRepo(this.driver, huskId, withRepo, answer.token);
+        // The commit author is the identity that the husk pushes as (#650).
+        if (answer.kind !== "github") {
+          throw new Error(`the answer for ${withRepo.repo} has no identity`);
+        }
+        await setGitIdentity(this.driver, huskId, answer.identity.login);
+        cloneToken = answer.token;
       }
-      await cloneRepo(this.driver, huskId, project, answer.token);
-      // The commit author is the identity that the husk pushes as (#650).
-      if (answer.kind !== "github") {
-        throw new Error(`the answer for ${job.project.repo} has no identity`);
-      }
-      await setGitIdentity(this.driver, huskId, answer.identity.login);
       if (job.restoreFrom) {
         // Only this step fails with restore-failed, so the control plane
         // can retry the restore (#132). The backup file stays.
@@ -917,15 +1046,15 @@ export class HostAgent {
             huskId,
             this.backupFile(job.restoreFrom),
             // The relay does not run yet, so a fetch in the restore needs
-            // the clone's token.
-            answer.token,
+            // the clone's token. A husk with no repo has none.
+            cloneToken,
           );
           this.log(
             `${what}: ok in ${Date.now() - started} ms${restored ? "" : " (no backup)"}`,
           );
         } catch (error) {
           this.log(
-            `${what}: failed in ${Date.now() - started} ms: ${restoreLogReason(errorMessage(error), answer.token)}`,
+            `${what}: failed in ${Date.now() - started} ms: ${restoreLogReason(errorMessage(error), cloneToken)}`,
           );
           throw new JobFailure("restore-failed", errorMessage(error));
         }
@@ -980,6 +1109,86 @@ export class HostAgent {
       this.options.backupDir ?? stateBackupDir(DEFAULT_STATE_DIR),
       huskId,
     );
+  }
+
+  private unbackedFile(huskId: string): string {
+    return unbackedFile(
+      this.options.backupDir ?? stateBackupDir(DEFAULT_STATE_DIR),
+      huskId,
+    );
+  }
+
+  /**
+   * Wakes a paused husk for its stop, and waits for the guest at most
+   * `stopWakeTimeoutMs` (#1052). Returns false if the wake failed, such as
+   * when the guest does not answer. Then the stop writes no backup: the VM
+   * disk keeps the work, and the last backup file stays. The marker file
+   * makes a later `delete` with `keepBackup` fail, so the VM is not removed
+   * without a backup.
+   */
+  private async wakeForStop(huskId: string): Promise<boolean> {
+    try {
+      await this.driver.wake(huskId, {
+        guestTimeoutMs:
+          this.options.stopWakeTimeoutMs ?? DEFAULT_STOP_WAKE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      this.log(
+        `husk ${huskId} stops with no backup, because its wake for the stop failed: ${errorMessage(error)}`,
+      );
+      markUnbacked(this.unbackedFile(huskId));
+      return false;
+    }
+    this.setState(huskId, "running");
+    return true;
+  }
+
+  /**
+   * Writes the backup of a running husk for its stop. If the backup fails,
+   * one probe `true` tells if the guest answers, with a limit of
+   * `stopProbeTimeoutMs` (#1057). If the guest answers, the backup failed
+   * for another reason, such as the size limit, so the error goes to the
+   * job, and the VM keeps running. If the guest does not answer, this
+   * returns false: the stop then force-stops the VM with no new backup,
+   * as for a paused husk whose wake failed (#1052). The marker file is
+   * written, and the last backup file stays. An `IncusLostError` from the
+   * backup or the probe goes to the job, because it is a fault of the host.
+   */
+  private async backupForStop(huskId: string): Promise<Backup | null | false> {
+    try {
+      return await writeBackup(
+        this.driver,
+        huskId,
+        this.backupFile(huskId),
+        this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
+      );
+    } catch (error) {
+      // A lost Incus connection is a fault of the host, not of the guest.
+      if (error instanceof IncusLostError) throw error;
+      if (await this.guestAnswers(huskId)) throw error;
+      this.log(
+        `husk ${huskId} stops with no backup, because its guest does not answer after its backup failed: ${errorMessage(error)}`,
+      );
+      markUnbacked(this.unbackedFile(huskId));
+      return false;
+    }
+  }
+
+  /** True if `true` runs in the guest of the husk inside `stopProbeTimeoutMs` (#1057). */
+  private async guestAnswers(huskId: string): Promise<boolean> {
+    try {
+      const output = await this.driver.exec(huskId, ["true"], {
+        user: "root",
+        timeoutMs:
+          this.options.stopProbeTimeoutMs ?? DEFAULT_STOP_PROBE_TIMEOUT_MS,
+      });
+      return output.exitCode === 0;
+    } catch (error) {
+      // A lost Incus connection tells nothing about the guest, so the job
+      // fails with it, and the VM keeps running.
+      if (error instanceof IncusLostError) throw error;
+      return false;
+    }
   }
 
   /**
@@ -1158,6 +1367,7 @@ export class HostAgent {
 
   /** Runs lifecycle jobs for one husk one after another. */
   private withLock<T>(huskId: string, fn: () => Promise<T>): Promise<T> {
+    this.lockCounts.set(huskId, (this.lockCounts.get(huskId) ?? 0) + 1);
     const previous = this.locks.get(huskId) ?? Promise.resolve();
     const next = previous.then(fn, fn);
     this.locks.set(huskId, next);

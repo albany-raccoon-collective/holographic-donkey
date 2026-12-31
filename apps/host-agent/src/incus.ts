@@ -20,6 +20,7 @@ import {
   spawnProcess,
   spawnTerminal,
   type TerminalSize,
+  type WakeOptions,
 } from "./driver.ts";
 import {
   DEFAULT_BASE,
@@ -535,7 +536,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     await this.run(["pause", "--", vmName(huskId)]);
   }
 
-  async wake(huskId: string): Promise<void> {
+  async wake(huskId: string, options: WakeOptions = {}): Promise<void> {
     const name = vmName(huskId);
     const { status, config } = await this.existing(huskId);
     const saved = config[SIZE_KEY];
@@ -577,7 +578,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     // paused, such as after Incus started it again (#1029). Then a stop
     // and a delete must not fail, so only wait for the guest.
     if (status !== "Running") await this.run(["start", "--", name]);
-    await this.waitForAgent(name);
+    await this.waitForAgent(name, options.guestTimeoutMs);
     await this.waitForDns(name);
   }
 
@@ -868,10 +869,15 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
    * `degraded`, inside the same time limit. If the agent answers only at
    * the deadline, the state is read one time after it (#826).
    */
-  private async waitForAgent(name: string): Promise<void> {
+  private async waitForAgent(name: string, timeoutMs?: number): Promise<void> {
     const clock = this.options.bootClock ?? REAL_BOOT_CLOCK;
     const started = clock.now();
-    await this.waitForBoot(name, clock, started);
+    await this.waitForBoot(
+      name,
+      clock,
+      started,
+      timeoutMs ?? this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS,
+    );
     // One line for each boot, so we can see the real boot times under load (#853).
     const seconds = ((clock.now() - started) / 1000).toFixed(1);
     this.log(`husk ${name} booted in ${seconds} s`);
@@ -881,8 +887,8 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
     name: string,
     clock: BootClock,
     started: number,
+    timeoutMs: number,
   ): Promise<void> {
-    const timeoutMs = this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS;
     const deadline = started + timeoutMs;
     const argv = [
       this.incus,

@@ -196,6 +196,13 @@ export const StopJobSchema = z.strictObject({
  * does not exist or is already deleted, and then succeeds. So a thread
  * delete after a lifecycle delete removes the kept backup. With
  * `keepBackup`, a husk that does not exist fails with `husk-not-found`.
+ *
+ * With `keepBackup`, the job can also fail with `invalid-state`. This
+ * answer means that no backup has the husk's work: the husk stopped while
+ * its guest did not answer, so the host agent could not make a backup. The
+ * husk and its old backup stay as they are. The control plane may then
+ * delete the husk without `keepBackup`, but only if no turn ran on it.
+ * Without `keepBackup`, a `delete` does not fail with `invalid-state`.
  */
 export const DeleteJobSchema = z.strictObject({
   kind: z.literal("delete"),

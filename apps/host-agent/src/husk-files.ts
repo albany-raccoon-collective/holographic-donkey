@@ -18,6 +18,9 @@ import hdWakeScript from "../../../husk/hd-wake.mjs" with { type: "text" };
 import managedClaudeMd from "../../../husk/managed-claude.md" with {
   type: "text",
 };
+import managedClaudeMdNoRepo from "../../../husk/managed-claude-no-repo.md" with {
+  type: "text",
+};
 import relayBridge from "../../../husk/relay-bridge.mjs" with { type: "text" };
 import { bundleHdServices } from "./bundle.ts" with { type: "macro" };
 import { type HuskDriver, outputError } from "./driver.ts";
@@ -68,9 +71,17 @@ export const HUSK_FILES = {
    * every session before the user and project files, and
    * `claudeMdExcludes` cannot skip it. It is root's, mode 0644, so `husk`
    * cannot change it. Each husk tool adds its own section in
-   * husk/managed-claude.md.
+   * husk/managed-claude.md, or in husk/managed-claude-no-repo.md for a
+   * project with no repo (#1032).
    */
   managedClaudeMd: "/etc/claude-code/CLAUDE.md",
+  /**
+   * An empty root file in a husk of a project with no repo (#1032). Only a
+   * spawn writes it, so a template never has it. husk/backup.mjs then backs
+   * up the files of the work directories, and husk/gh.mjs asks for no token.
+   * The same path is in those two scripts.
+   */
+  noRepoMarker: `${HUSK_FILES_DIR}/no-repo`,
 };
 
 /** husk/services/hd-services.ts and its YAML parser in one Node script, made at build time. */
@@ -110,8 +121,12 @@ const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
   [HUSK_FILES.hdWakeCommand, HD_WAKE_WRAPPER, "755"],
   [HUSK_FILES.gh, ghWrapperScript, "644"],
   [HUSK_FILES.ghCommand, GH_WRAPPER, "755"],
-  [HUSK_FILES.managedClaudeMd, managedClaudeMd, "644"],
 ];
+
+/** The managed CLAUDE.md of a husk, with or without a repo (#1032). */
+export function managedClaudeMdFor(hasRepo: boolean): string {
+  return hasRepo ? managedClaudeMd : managedClaudeMdNoRepo;
+}
 
 /** How long a spawn waits for husk's systemd user manager after it turns on linger. */
 export const USER_MANAGER_WAIT_SECONDS = 10;
@@ -190,14 +205,22 @@ export async function secureWorkspace(
  * managed CLAUDE.md, makes git use the credential helper for github.com, and
  * starts husk's systemd user manager for hd-services. Spawn does this, not
  * build-base.sh, so a template from an older base VM gets them too. Spawn
- * and the template build run it before the clone and the restore.
+ * and the template build run it before the clone and the restore. With
+ * `hasRepo: false` (#1032), it installs the managed CLAUDE.md of a husk with
+ * no repo and the marker `HUSK_FILES.noRepoMarker`.
  */
 export async function installHuskFiles(
   driver: HuskDriver,
   huskId: string,
+  { hasRepo }: { hasRepo: boolean },
 ): Promise<void> {
   await secureWorkspace(driver, huskId);
-  for (const [path, text, mode] of INSTALLED_FILES) {
+  const files: [path: string, text: string, mode: string][] = [
+    ...INSTALLED_FILES,
+    [HUSK_FILES.managedClaudeMd, managedClaudeMdFor(hasRepo), "644"],
+  ];
+  if (!hasRepo) files.push([HUSK_FILES.noRepoMarker, "", "644"]);
+  for (const [path, text, mode] of files) {
     await run(
       driver,
       huskId,
@@ -260,20 +283,21 @@ export type ProjectWithRepo<P extends Pick<Project, "repo" | "baseBranch">> =
   P & { repo: string; baseBranch: string };
 
 /**
- * Gives the project back if it has a repo, and throws if it has none.
- * `PROTOCOL_VERSION` 22 lets `repo` be null (#1032), but the control plane
- * sends no such project yet. Part 2 of #1032 adds the husk with no repo.
+ * Gives the project back if it has a repo, and throws if it has none. Only
+ * a project with a repo has a clone and a template build (#1032).
  */
 export function requireRepo<
   P extends Pick<Project, "id" | "repo" | "baseBranch">,
 >(project: P): ProjectWithRepo<P> {
   if (project.repo === null || project.baseBranch === null) {
-    throw new Error(
-      `project ${project.id} has no repo, and this host agent cannot run a job for a project with no repo yet`,
-    );
+    throw new Error(noRepoMessage(project.id));
   }
   return project as ProjectWithRepo<P>;
 }
+
+/** The error of a job that needs a repo, for a project with no repo (#1032). */
+export const noRepoMessage = (projectId: string): string =>
+  `project-has-no-repo: project ${projectId} has no repo, so it has no clone and no template build`;
 
 /**
  * Clones the project's repo into REPO_DIR as the husk user, with a token the

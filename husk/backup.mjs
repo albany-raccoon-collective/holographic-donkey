@@ -4,11 +4,13 @@
 // every husk runs the copy that matches its host agent, also a husk that an
 // older host agent spawned.
 //
-// prepare <repo> <home> <limit> <worktrees>
+// prepare <repo> <home> <limit> <worktrees> [<no-repo-marker>]
 //   Writes the parts of a backup to a new directory in /tmp and prints one
 //   JSON line: {"dir", "branch", "head", "parts": {<name>: <bytes>}}, or
 //   {"repo": false} if <repo> has no git commit. A part larger than <limit>
-//   bytes has the size -1, and is not written. Parts:
+//   bytes has the size -1, and is not written. If the file <no-repo-marker>
+//   exists, the husk's project has no repo (#1032): see "With no repo" below.
+//   Parts:
 //     git                 git bundle of the commits that no remote branch
 //                         has, also the HEAD of each worktree
 //     changes             the uncommitted changes, as a binary diff against HEAD
@@ -19,11 +21,21 @@
 //                         <repo> at <worktrees>/<id>
 //     worktree-changes    a file archive: for each <id>, its changes diff
 //     worktree-untracked  a file archive: for each <id>, its untracked diff
-// restore <repo> <home> <worktrees>
+// restore <repo> <home> <worktrees> [<no-repo-marker>]
 //   Reads a line with the clone's Basic auth value (or an empty line), then
 //   a backup file, from stdin, and restores the backup.
 //   If the repo does not have the head or a worktree head, it fetches every
 //   branch of origin, then the missing commit by its SHA.
+//
+// With no repo (#1032), prepare uses no git and prints {"dir", "mode":
+// "files", "parts"}. The parts are file archives of the regular files:
+//     untracked           <repo>, also a .git in it, without orb-backup
+//     worktree-untracked  <worktrees>
+//     session, orb-backup as above
+// The backup header then has "mode": "files" and a null head and branch.
+// restore puts the files into <repo> and <worktrees>, and it refuses a name
+// that exists there. It refuses a backup of the other mode, so a backup
+// with a repo never goes into a husk with no repo, and the reverse.
 //
 // On an error, prints {"error": "..."} and exits with code 1.
 //
@@ -41,6 +53,7 @@ import {
   closeSync,
   constants,
   copyFileSync,
+  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -58,6 +71,13 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 const SESSION = [".claude", "projects", "-workspace-repo"];
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
+/** The parts of a backup with no repo (#1032). */
+const FILES_PARTS = [
+  "untracked",
+  "session",
+  "orb-backup",
+  "worktree-untracked",
+];
 const PART_NAMES = [
   "git",
   "changes",
@@ -172,8 +192,12 @@ function isRealDir(base, parts) {
 // A file archive is a list of records: one JSON line {"path", "mode",
 // "bytes"}, then that many bytes. Only regular files are in it.
 
-/** Writes the regular files under `root` to `file`. Returns the size, or -1 over `limit`. */
-function archive(root, file, limit) {
+/**
+ * Writes the regular files under `root` to `file`. Returns the size, or -1
+ * over `limit`. It does not go into a directory whose path from `root` is
+ * in `skip`.
+ */
+function archive(root, file, limit, skip = new Set()) {
   const fd = openSync(file, "w", 0o600);
   let bytes = 0;
   const write = (data) => {
@@ -187,7 +211,7 @@ function archive(root, file, limit) {
       const rel = prefix ? `${prefix}/${name}` : name;
       const stat = lstatSync(path);
       if (stat.isDirectory()) {
-        walk(path, rel);
+        if (!skip.has(rel)) walk(path, rel);
         continue;
       }
       if (!stat.isFile()) continue;
@@ -281,27 +305,7 @@ function unarchive(data, base, parts) {
   }
   const staging = mkdtempSync(join(parent, ".hd-restore-"));
   try {
-    for (const record of readArchive(data)) {
-      const names = record.names;
-      let dir = staging;
-      for (const name of names.slice(0, -1)) {
-        dir = join(dir, name);
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-      }
-      const fd = openSync(
-        join(dir, names.at(-1)),
-        constants.O_WRONLY |
-          constants.O_CREAT |
-          constants.O_EXCL |
-          constants.O_NOFOLLOW,
-        (record.mode & 0o755) | 0o600,
-      );
-      try {
-        writeSync(fd, record.data);
-      } finally {
-        closeSync(fd);
-      }
-    }
+    writeRecords(data, staging);
     const target = join(parent, parts.at(-1));
     rmSync(target, { recursive: true, force: true });
     renameSync(staging, target);
@@ -311,7 +315,126 @@ function unarchive(data, base, parts) {
   }
 }
 
-async function prepare(repo, home, limit, worktreesDir) {
+/** Writes the files of a file archive into the new directory `staging`. */
+function writeRecords(data, staging) {
+  for (const record of readArchive(data)) {
+    const names = record.names;
+    let dir = staging;
+    for (const name of names.slice(0, -1)) {
+      dir = join(dir, name);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const fd = openSync(
+      join(dir, names.at(-1)),
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_EXCL |
+        constants.O_NOFOLLOW,
+      (record.mode & 0o755) | 0o600,
+    );
+    try {
+      writeSync(fd, record.data);
+    } finally {
+      closeSync(fd);
+    }
+  }
+}
+
+/**
+ * Restores a file archive into the real directory `dir`, next to the files
+ * that are in it (#1032). The files go into a new directory in `dir`. Then
+ * each top-level name moves into `dir`, and a name that exists there fails
+ * the restore, so nothing is replaced and nothing is written through a
+ * symlink.
+ */
+function unarchiveInto(data, dir) {
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`${dir} is not a directory`);
+  }
+  const staging = mkdtempSync(join(dir, ".hd-restore-"));
+  try {
+    writeRecords(data, staging);
+    for (const name of readdirSync(staging).sort()) {
+      const target = join(dir, name);
+      if (existsOrLink(target)) throw new Error(`${target} exists`);
+      renameSync(join(staging, name), target);
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+/** True if `path` exists, also as a broken symlink. */
+function existsOrLink(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/** Writes the session and orb-backup parts, if their directories are real. */
+function archiveSessionParts(parts, dir, repo, home, limit) {
+  if (isRealDir(home, SESSION)) {
+    parts.session = archive(
+      join(home, ...SESSION),
+      join(dir, "session"),
+      limit,
+    );
+  }
+  if (isRealDir(repo, ORB_BACKUP)) {
+    parts["orb-backup"] = archive(
+      join(repo, ...ORB_BACKUP),
+      join(dir, "orb-backup"),
+      limit,
+    );
+  }
+}
+
+/** Removes the parts of 0 bytes, which hold nothing. */
+function dropEmptyParts(parts, dir) {
+  for (const [name, size] of Object.entries(parts)) {
+    if (size === 0) {
+      delete parts[name];
+      rmSync(join(dir, name), { force: true });
+    }
+  }
+}
+
+/** The backup of a husk with no repo: file archives only, with no git. */
+function prepareFiles(repo, home, limit, worktreesDir) {
+  const dir = mkdtempSync(join(tmpdir(), "hd-backup-"));
+  try {
+    const parts = {};
+    if (isRealDir(dirname(repo), [basename(repo)])) {
+      parts.untracked = archive(
+        repo,
+        join(dir, "untracked"),
+        limit,
+        new Set([ORB_BACKUP.join("/")]),
+      );
+    }
+    if (isRealDir(dirname(worktreesDir), [basename(worktreesDir)])) {
+      parts["worktree-untracked"] = archive(
+        worktreesDir,
+        join(dir, "worktree-untracked"),
+        limit,
+      );
+    }
+    archiveSessionParts(parts, dir, repo, home, limit);
+    dropEmptyParts(parts, dir);
+    return { dir, mode: "files", parts };
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function prepare(repo, home, limit, worktreesDir, noRepo) {
+  if (noRepo) return prepareFiles(repo, home, limit, worktreesDir);
   const head = git(repo, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
     allowFail: true,
   });
@@ -477,20 +600,7 @@ async function prepareIn(dir, repo, home, limit, worktreesDir, head) {
   parts.changes = work.changes;
   parts.untracked = work.untracked;
 
-  if (isRealDir(home, SESSION)) {
-    parts.session = archive(
-      join(home, ...SESSION),
-      join(dir, "session"),
-      limit,
-    );
-  }
-  if (isRealDir(repo, ORB_BACKUP)) {
-    parts["orb-backup"] = archive(
-      join(repo, ...ORB_BACKUP),
-      join(dir, "orb-backup"),
-      limit,
-    );
-  }
+  archiveSessionParts(parts, dir, repo, home, limit);
 
   if (worktrees.length > 0) {
     const meta = Buffer.from(
@@ -529,12 +639,7 @@ async function prepareIn(dir, repo, home, limit, worktreesDir, head) {
     rmSync(untrackedDir, { recursive: true, force: true });
   }
 
-  for (const [name, size] of Object.entries(parts)) {
-    if (size === 0) {
-      delete parts[name];
-      rmSync(join(dir, name), { force: true });
-    }
-  }
+  dropEmptyParts(parts, dir);
   return {
     dir,
     branch: currentBranch(repo),
@@ -560,9 +665,20 @@ function parseBackup(data) {
   if (end < 0) throw new Error("the backup has no header");
   const header = JSON.parse(data.subarray(0, end).toString());
   if (header.version !== 1) throw new Error("unknown backup version");
-  if (!/^[0-9a-f]{40}$/.test(header.head)) throw new Error("bad head commit");
-  if (header.branch !== null && typeof header.branch !== "string") {
-    throw new Error("bad branch");
+  const files = header.mode === "files";
+  if (files) {
+    if (header.head !== null || header.branch !== null) {
+      throw new Error("a backup with no repo has a head or a branch");
+    }
+  } else if (header.mode !== undefined) {
+    throw new Error("unknown backup mode");
+  } else {
+    if (!/^[0-9a-f]{40}$/.test(header.head)) {
+      throw new Error("bad head commit");
+    }
+    if (header.branch !== null && typeof header.branch !== "string") {
+      throw new Error("bad branch");
+    }
   }
   const parts = {};
   let offset = end + 1;
@@ -575,7 +691,14 @@ function parseBackup(data) {
     offset += bytes;
   }
   if (offset !== data.length) throw new Error("the backup has a bad size");
-  return { branch: header.branch, head: header.head, parts };
+  if (files) {
+    for (const name of Object.keys(parts)) {
+      if (!FILES_PARTS.includes(name)) {
+        throw new Error(`a backup with no repo has the part ${name}`);
+      }
+    }
+  }
+  return { files, branch: header.branch, head: header.head, parts };
 }
 
 /**
@@ -646,7 +769,19 @@ function applyPatches(cwd, dir, patches) {
   }
 }
 
-async function restore(repo, home, worktreesDir) {
+/** Restores a backup with no repo: only files, and no git (#1032). */
+function restoreFiles(repo, home, worktreesDir, parts) {
+  if (parts.untracked) unarchiveInto(parts.untracked, repo);
+  if (parts["worktree-untracked"]) {
+    makeWorktreesDir(worktreesDir);
+    unarchiveInto(parts["worktree-untracked"], worktreesDir);
+  }
+  if (parts.session) unarchive(parts.session, home, SESSION);
+  if (parts["orb-backup"]) unarchive(parts["orb-backup"], repo, ORB_BACKUP);
+  return { restored: true };
+}
+
+async function restore(repo, home, worktreesDir, noRepo) {
   // The first line of stdin is the clone's Basic auth value, or empty. The
   // token relay does not run yet, so a fetch cannot use the credential
   // helper. As in the clone, the value goes to git in GIT_CONFIG_*
@@ -663,7 +798,17 @@ async function restore(repo, home, worktreesDir) {
     GIT_CONFIG_KEY_1: "http.https://github.com/.extraHeader",
     GIT_CONFIG_VALUE_1: auth ? `Authorization: Basic ${auth}` : "",
   };
-  const { branch, head, parts } = parseBackup(input.subarray(newline + 1));
+  const { files, branch, head, parts } = parseBackup(
+    input.subarray(newline + 1),
+  );
+  if (files !== noRepo) {
+    throw new Error(
+      noRepo
+        ? "the backup is of a husk with a repo, and this husk has no repo"
+        : "the backup is of a husk with no repo, and this husk has a repo",
+    );
+  }
+  if (files) return restoreFiles(repo, home, worktreesDir, parts);
   const worktrees = parseWorktrees(parts);
   if (!isRealDir(repo, [".git"])) throw new Error(`${repo} has no git repo`);
   const dir = mkdtempSync(join(tmpdir(), "hd-restore-"));
@@ -766,6 +911,8 @@ async function restore(repo, home, worktreesDir) {
 const args = process.argv.slice(1);
 const [command, repo, home] = args;
 const absolute = (path) => typeof path === "string" && path.startsWith("/");
+/** True if the optional marker file is given and exists (#1032). */
+const noRepoAt = (path) => path !== undefined && existsSync(path);
 try {
   let result;
   if (
@@ -773,14 +920,27 @@ try {
     repo &&
     home &&
     Number(args[3]) > 0 &&
-    absolute(args[4])
+    absolute(args[4]) &&
+    args.length <= 6
   ) {
-    result = await prepare(repo, home, Number(args[3]), resolvePath(args[4]));
-  } else if (command === "restore" && repo && home && absolute(args[3])) {
-    result = await restore(repo, home, resolvePath(args[3]));
+    result = await prepare(
+      repo,
+      home,
+      Number(args[3]),
+      resolvePath(args[4]),
+      noRepoAt(args[5]),
+    );
+  } else if (
+    command === "restore" &&
+    repo &&
+    home &&
+    absolute(args[3]) &&
+    args.length <= 5
+  ) {
+    result = await restore(repo, home, resolvePath(args[3]), noRepoAt(args[4]));
   } else {
     throw new Error(
-      "usage: prepare <repo> <home> <limit> <worktrees> | restore <repo> <home> <worktrees>",
+      "usage: prepare <repo> <home> <limit> <worktrees> [<no-repo-marker>] | restore <repo> <home> <worktrees> [<no-repo-marker>]",
     );
   }
   process.stdout.write(`${JSON.stringify(result)}\n`);

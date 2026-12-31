@@ -218,7 +218,7 @@ export async function buildProjectTemplate(
   const buildId = `build-${jobId}`;
   try {
     const baseUuid = await driver.startBuild(buildId, SETUP_SIZE);
-    await installHuskFiles(driver, buildId);
+    await installHuskFiles(driver, buildId, { hasRepo: true });
     await checkFiles(driver, buildId, (path) => `the base VM's ${path}`);
     const dropIns = await checkRunnerUnit(
       driver,

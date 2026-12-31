@@ -5540,7 +5540,7 @@ test("the /workspace script fails on a symlink or a file at /workspace, the repo
 
 test("installHuskFiles installs the amp shim in /opt, and /usr/local/bin/amp runs it with node", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const shim = installed(HUSK_FILES.amp);
@@ -6434,7 +6434,7 @@ test("hd-mcp --server accepts only hd, and a relay error answers a request with 
 
 test("installHuskFiles installs hd-mcp in /opt, and /usr/local/bin/hd-mcp runs it with node", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const script = installed(HUSK_FILES.hdMcp);
@@ -6829,7 +6829,7 @@ test("a POST /wake waits for a reconnect and goes again with its first wakeId; a
 
 test("installHuskFiles installs the gh wrapper in /opt, and /usr/local/bin/gh runs it with node (#269)", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const script = installed(HUSK_FILES.gh);
@@ -6847,7 +6847,7 @@ test("installHuskFiles installs the gh wrapper in /opt, and /usr/local/bin/gh ru
 
 test("installHuskFiles installs hd-wake in /opt, and /usr/local/bin/hd-wake runs it with node", async () => {
   const driver = new FakeDriver();
-  await installHuskFiles(driver, "husk-1");
+  await installHuskFiles(driver, "husk-1", { hasRepo: true });
   const installed = (path: string) =>
     driver.execs.find((e) => e.command[4] === path);
   const script = installed(HUSK_FILES.hdWake);

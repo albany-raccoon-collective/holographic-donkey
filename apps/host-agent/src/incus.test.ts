@@ -663,9 +663,12 @@ test.if(inGroup("a"))(
             portal.onClose = resolve;
           });
           if (attempt === 0) {
-            // connect.mjs runs as husk while the channel is open.
+            // connect.mjs runs as husk while the channel is open. In a
+            // container, `ps` can show the new process as nobody for a short
+            // time, before incus exec gives it its UID in the container. So
+            // wait for husk, and fail only if it is not husk after 5 s (#1115).
             let users = "";
-            for (let i = 0; i < 50 && !users; i++) {
+            for (let i = 0; i < 50 && users !== "husk"; i++) {
               users = (
                 await root([
                   "sh",
@@ -673,7 +676,7 @@ test.if(inGroup("a"))(
                   "ps -eo user:20,args | grep '[c]onnect.mjs --tcp' | awk '{print $1}' | sort -u",
                 ])
               ).stdout.trim();
-              if (!users) await Bun.sleep(100);
+              if (users !== "husk") await Bun.sleep(100);
             }
             expect(users).toBe("husk");
           }

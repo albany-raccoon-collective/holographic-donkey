@@ -4,6 +4,7 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   AgentRunnerOutputLineSchema,
+  DEFAULT_HARNESS,
   type Effort,
   type EventKind,
   encodeLine,
@@ -11,10 +12,12 @@ import {
   type ForgetHostResponse,
   type GithubIdentityKind,
   generateTurnToken,
+  type Harness,
   HOST_FORGOTTEN_KIND,
   HUSK_DELETED_REASON,
   type HuskSize,
   type HuskStateReport,
+  harnessNeedsApiKeyMessage,
   type IntegrationName,
   type JobError,
   type JobResult,
@@ -24,7 +27,9 @@ import {
   type Project,
   RUNNER_ACCEPTS_TIMEOUT_MS,
   RUNNER_RESTARTED_REASON,
+  type RunnerAccepts,
   type RunnerTurnEvent,
+  runnerAcceptsHarness,
   SERVER_MASK,
   SecretMask,
   type SecretMaskEntry,
@@ -56,6 +61,11 @@ import {
   type RepoAccess,
   repoAllowed,
 } from "./github.ts";
+import {
+  canBillHarness,
+  harnessMissingReason,
+  threadHarness,
+} from "./harness.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import {
@@ -324,6 +334,8 @@ interface AgentChannel {
   refused?: boolean;
   /** The optional `turn.start` fields from the runner's `runner.accepts`, if it sent one. */
   accepts?: readonly string[];
+  /** The `harnesses` of that `runner.accepts`, if it had them (#1062). */
+  harnesses?: RunnerAccepts["harnesses"];
   /** Ends the wait for `runner.accepts`: on the report, or when the channel closes. */
   reported: () => void;
   /** The one wait for `runner.accepts` on this channel, once a `turn.start` needs it. */
@@ -1107,7 +1119,8 @@ export class Turns {
    * parent (#370). With `huskThreadId`, the new thread is a subthread
    * (#613): it runs in the husk of that thread, which must not be deleted,
    * and it gets the members of its parent, the thread of `from`.
-   * `notifyThreadId` and `via` are as in `send` (#771, #939).
+   * `notifyThreadId` and `via` are as in `send` (#771, #939). `harness` is
+   * the new thread's harness (#1067), fixed for its life.
    */
   async start(
     projectId: string,
@@ -1121,6 +1134,7 @@ export class Turns {
     subthread?: SubthreadPlace,
     notifyThreadId?: NotifyTarget,
     via?: MessageVia,
+    harness: Harness = DEFAULT_HARNESS,
   ) {
     const db = this.deps.db;
     const used = new Error("turn ID in use");
@@ -1207,10 +1221,10 @@ export class Turns {
         }
         // depth: the parent's depth plus 1, or 0 (#371). No cap.
         await tx.query(
-          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth, husk_thread_id, visibility)
+          `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, parent_thread_id, parent_turn_id, depth, husk_thread_id, visibility, harness)
            VALUES ($1, $2, $3, $4, $5, $5, $6, $7,
              coalesce((SELECT p.depth + 1 FROM threads p WHERE p.id = $6), 0), $8,
-             ${newThreadVisibility("$8::text")})`,
+             ${newThreadVisibility("$8::text")}, $9)`,
           [
             threadId,
             projectId,
@@ -1220,6 +1234,7 @@ export class Turns {
             parentId ?? null,
             from?.turnId ?? null,
             huskThreadId ?? null,
+            harness,
           ],
         );
         await tx.query(
@@ -1460,7 +1475,8 @@ export class Turns {
   async lookupToken(token: string): Promise<TurnTokenClaims | undefined> {
     const row = await one(
       this.deps.db,
-      `SELECT tt.* FROM turn_tokens tt JOIN turns t ON t.id = tt.turn_id
+      `SELECT tt.*, th.harness FROM turn_tokens tt JOIN turns t ON t.id = tt.turn_id
+       JOIN threads th ON th.id = tt.thread_id
        WHERE tt.token_hash = $1 AND tt.revoked_at IS NULL AND tt.expires_at > $2
          AND t.status = 'running'`,
       [sha256(token), this.deps.now()],
@@ -1471,8 +1487,8 @@ export class Turns {
       threadId: row.thread_id as string,
       senderUserId: row.sender_user_id as string,
       expiresAt: iso(row.expires_at) as string,
-      // Each thread runs Claude Code until the harness parts of #1035.
-      harness: "claude-code",
+      // The thread's harness: it cannot change, so it is not on the token row.
+      harness: threadHarness(row),
     };
   }
 
@@ -3246,6 +3262,24 @@ export class Turns {
       return;
     }
     const sender = next.sender_user_id as string;
+    // A harness that cannot use a subscription needs the API key of the
+    // user that the turn bills, its sender (#1067). This covers the turns
+    // that no person sends, such as wakes and peer messages, and a
+    // credential that changed after the send. Before the husk, so no
+    // credential goes to it.
+    const harness = threadHarness(thread);
+    if (!(await canBillHarness(this.deps.db, sender, harness))) {
+      this.deps.log.info("turn refused: no Anthropic API key", {
+        userId: sender,
+        harness,
+      });
+      await this.failQueued(
+        nextThreadId,
+        next.id as string,
+        harnessNeedsApiKeyMessage(harness),
+      );
+      return;
+    }
     // The cap comes before a spawn or a wake, so a turn over it holds no room.
     if (!(await this.caps.take(next))) return;
     // startTurn gives the slot back when it commits the turn as running.
@@ -4326,7 +4360,7 @@ export class Turns {
     // the backup clears the session of each thread in the husk (#613).
     const row = await one(
       this.deps.db,
-      `SELECT t.status, t.last_event_seq, th.claude_session_id
+      `SELECT t.status, t.last_event_seq, th.claude_session_id, th.harness
        FROM turns t JOIN turn_tokens tt ON tt.turn_id = t.id
        JOIN threads th ON th.id = t.thread_id WHERE t.id = $1`,
       [turnId],
@@ -4429,8 +4463,12 @@ export class Turns {
       // The runner sets HD_TURN_ID, so the husk names its turn (#617).
       turnIdEnv: true,
       ...(integrations.length > 0 && { integrations }),
+      // Dropped for a runner that does not list `harness` (#1067); such a
+      // runner gets only claude-code turns.
+      harness: threadHarness(row),
     };
     let message = start;
+    let missingHarness = false;
     const needsReport = TURN_START_OPTIONAL_FIELDS.some(
       (field) => start[field] !== undefined,
     );
@@ -4448,8 +4486,40 @@ export class Turns {
           [turnId],
         );
         running = now?.status === "running";
+        // A runner that cannot run the thread's harness never gets the
+        // turn (#1067): an older runner drops the field and runs Claude
+        // Code. A closed channel decides nothing: the reopen sends again.
+        const harness = start.harness ?? DEFAULT_HARNESS;
+        if (
+          running &&
+          harness !== DEFAULT_HARNESS &&
+          entry &&
+          !entry.channel.closed &&
+          !(
+            accepted.includes("harness") &&
+            runnerAcceptsHarness({ harnesses: entry.harnesses }, harness)
+          )
+        ) {
+          missingHarness = true;
+          running = false;
+        }
       } finally {
         if (!running) this.unsent.delete(turnId);
+      }
+      if (missingHarness) {
+        const harness = start.harness ?? DEFAULT_HARNESS;
+        this.deps.log.warn("the runner cannot run the harness", {
+          turnId,
+          harness,
+        });
+        const outcome = {
+          status: "failed" as const,
+          reason: harnessMissingReason(harness),
+        };
+        if (await this.end(threadId, turnId, outcome, true)) {
+          this.kick(threadId);
+        }
+        return;
       }
       if (!running) return;
     }
@@ -4545,6 +4615,7 @@ export class Turns {
     if (event.type === "runner.accepts") {
       // Kept for the life of the channel. A late report counts for the next turn.start.
       entry.accepts = event.turnStartFields;
+      entry.harnesses = event.harnesses;
       entry.reported();
       // The husk can now run the turns of its other threads (#617).
       if (entry.accepts.includes("turnIdEnv")) this.kick(entry.threadId);
@@ -4614,10 +4685,11 @@ export class Turns {
             [threadId, session.sessionId],
           );
         }
-        // The model of a turn with the harness's default names that default
-        // in the sender's model menus (#386).
+        // The model of a Claude Code turn with Claude Code's default names
+        // that default in the sender's model menus (#386). The session of
+        // another harness (#1062) names a model of that harness.
         if (
-          session &&
+          session?.harness === "claude-code" &&
           turn.model === null &&
           typeof session.model === "string" &&
           session.model.length > 0 &&

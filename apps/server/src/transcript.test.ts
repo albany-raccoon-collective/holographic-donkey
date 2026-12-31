@@ -298,10 +298,10 @@ describe("ingest", () => {
     const session: TranscriptEvent = {
       kind: "session",
       parentCallId: null,
-      harness: "claude-code",
+      harness: "opencode",
       harnessVersion: null,
       sessionId: "session-new-1084",
-      model: null,
+      model: "opencode-model-1084",
     };
     for (const [seq, events] of [
       [1, [session]],
@@ -334,6 +334,13 @@ describe("ingest", () => {
       [threadId],
     );
     expect(thread?.claude_session_id).toBe("session-new-1084");
+    // The session of another harness does not set the observed default
+    // model of Claude Code (#386).
+    const [user] = await h.db.query(
+      "SELECT observed_default_model FROM users WHERE id = $1",
+      [alice.id],
+    );
+    expect(user?.observed_default_model ?? null).toBeNull();
   });
 });
 

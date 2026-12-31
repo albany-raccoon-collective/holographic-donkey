@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { IntegrationNameSchema } from "./host-protocol.ts";
-import { TimestampSchema } from "./projects.ts";
+import { IdSchema, TimestampSchema } from "./projects.ts";
 
 // The integration routes of the browser API (#495, #976). `apps/server/API.md`,
 // section "Integrations", gives the routes. The response schemas are strict,
@@ -185,3 +185,105 @@ export const PutDiscordChannelsSchema = z.strictObject({
 export type PutDiscordChannelsRequest = z.infer<
   typeof PutDiscordChannelsSchema
 >;
+
+// --- Discord account link and router (#1036, Q5 and Q6) ---
+
+/** A link code is good for this many seconds after `/hd link` makes it. */
+export const DISCORD_LINK_CODE_TTL_SECONDS = 600;
+
+/**
+ * The one-time code that `/hd link` in Discord gives to one Discord user
+ * (Q5), in an answer that only that user sees. 8 characters of the
+ * Crockford base 32 alphabet (no `I`, `L`, `O`, or `U`), upper case. The
+ * server accepts a code only one time, and only for
+ * `DISCORD_LINK_CODE_TTL_SECONDS`.
+ */
+export const DiscordLinkCodeSchema = z
+  .string()
+  .regex(/^[0-9A-HJKMNP-TV-Z]{8}$/, {
+    message: "A link code has 8 characters: digits and upper-case letters.",
+  });
+
+/**
+ * The body of `POST /api/me/integrations/discord/link`: the logged-in user
+ * gives the code of `/hd link`. The server then links the Discord user of
+ * the code to the user. A Discord user links to one HD user, and an HD user
+ * to one Discord user: a new link replaces the old one.
+ */
+export const PostDiscordLinkSchema = z.object({ code: DiscordLinkCodeSchema });
+export type PostDiscordLinkRequest = z.input<typeof PostDiscordLinkSchema>;
+
+/** The Discord link of the user. */
+export const DiscordLinkViewSchema = z.strictObject({
+  discordUserId: DiscordSnowflakeSchema,
+  /** The Discord name when the user linked. It is Discord text. */
+  discordName: z.string().max(100),
+  linkedAt: TimestampSchema,
+});
+export type DiscordLinkView = z.infer<typeof DiscordLinkViewSchema>;
+
+/**
+ * The response of `GET` and `POST /api/me/integrations/discord/link`.
+ * `link` is null when the user has no link. `DELETE` of the same route
+ * removes the link, and has no body.
+ */
+export const DiscordLinkResponseSchema = z.strictObject({
+  link: DiscordLinkViewSchema.nullable(),
+});
+export type DiscordLinkResponse = z.infer<typeof DiscordLinkResponseSchema>;
+
+/** The name of the project that the Discord integration makes for the router (Q6). */
+export const DISCORD_PROJECT_NAME = "Discord";
+
+/**
+ * The router settings (Q6, and the decision on #1043: B for both), in the
+ * response of `GET` and `PUT /api/admin/integrations/discord/router`. When
+ * the bot is configured, the integration makes the project
+ * `DISCORD_PROJECT_NAME` (with no repo, #1032). No user makes or manages the
+ * project. The first `PUT` with `enabled: true` makes its one router thread,
+ * which is public to all users. The creator of that thread is the admin of
+ * that `PUT`: never a system user, and never no creator.
+ *
+ * Channels: each mention of the bot in a channel with no Discord
+ * subscription goes to the router thread. This is so in each channel that
+ * the bot can see, also in a channel that is not on the allowlist of a
+ * project. The allowlist is only for Discord subscriptions
+ * (`subscribe_discord`). Discord text in a router wake is data, between
+ * boundary lines, as in each other wake (`formatEventLines()`).
+ *
+ * Billing (credential line): each router turn is billed to the router
+ * thread's creator, `threadCreatorUserId`. The `PUT` that made the thread is
+ * the action of that admin to pay for the router. A later `PUT` that turns
+ * the router off and on again, also by another admin, does not change the
+ * payer. The payer changes only when the router thread is made again. The
+ * Discord author never pays, and never chooses who pays.
+ * - `enabled`: false stops all router turns at once. No rate limits apply
+ *   (Q8), so this switch is the stop.
+ * - `projectId`: null until the integration made the project.
+ * - `threadId` and `threadCreatorUserId`: both null until the first `PUT`
+ *   with `enabled: true` made the router thread, then both set.
+ */
+export const DiscordRouterViewSchema = z
+  .strictObject({
+    enabled: z.boolean(),
+    projectId: IdSchema.nullable(),
+    threadId: IdSchema.nullable(),
+    threadCreatorUserId: IdSchema.nullable(),
+  })
+  .refine(
+    (view) => (view.threadId === null) === (view.threadCreatorUserId === null),
+    {
+      message: "threadId and threadCreatorUserId are both null or both set.",
+      path: ["threadCreatorUserId"],
+    },
+  );
+export type DiscordRouterView = z.infer<typeof DiscordRouterViewSchema>;
+
+/**
+ * The body of `PUT /api/admin/integrations/discord/router`. Only an admin
+ * can call it. The first call with `enabled: true` makes the router thread,
+ * with the caller as its creator, who pays for each router turn. A later
+ * call does not change the creator.
+ */
+export const PutDiscordRouterSchema = z.strictObject({ enabled: z.boolean() });
+export type PutDiscordRouterRequest = z.infer<typeof PutDiscordRouterSchema>;

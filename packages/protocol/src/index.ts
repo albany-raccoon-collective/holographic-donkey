@@ -6,6 +6,8 @@ export * from "./browser-api-peers.ts";
 export * from "./browser-api-projects.ts";
 export * from "./ci-rerun.ts";
 export * from "./env.ts";
+export * from "./event-kinds.ts";
+export * from "./events.ts";
 export * from "./fakes.ts";
 export * from "./fixtures.ts";
 export * from "./host-protocol.ts";

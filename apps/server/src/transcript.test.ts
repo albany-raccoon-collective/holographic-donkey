@@ -257,6 +257,8 @@ describe("ingest", () => {
       [turnId],
     );
     expect(Number(turn?.last_event_seq)).toBe(2);
+    // The line was not refused and skipped (#597).
+    expect(h.lines.filter((line) => line.includes("refused"))).toEqual([]);
   });
 
   test("a new runner's line is stored as it is, without its part.delta events (#1085)", async () => {

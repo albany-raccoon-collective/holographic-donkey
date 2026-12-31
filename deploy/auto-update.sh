@@ -1206,8 +1206,9 @@ drain_runners() {
 }
 
 # Turns the drain off, if it is on: the loops make runner containers again.
+# It checks only the file, so a check with no drain starts no process.
 drain_end() {
-  [[ -e $ci_drain_file || -n $(aget DRAIN_SINCE) ]] || return 0
+  [[ -e $ci_drain_file ]] || return 0
   rm -f "$ci_drain_file" || say "Warning: cannot remove the drain file $ci_drain_file."
   aunset DRAIN_SINCE
   say "Drain end: the runner slot loops make CI runner containers again."
@@ -1236,16 +1237,11 @@ restart_due() {
 
 # The check of a due restart, in a check of the timer that did not update
 # and does not wait for an update. $1 is now, $2 the number of running
-# turns, or nothing if the check cannot count them. Fails only if incusd
-# does not answer after the restart.
+# turns, or nothing if the check cannot count them, $3 the time since when
+# the restart is due (RESTART_DUE). Fails only if incusd does not answer
+# after the restart.
 restart_check() {
-  local now=$1 running=$2 due wait unit ci
-  due=$(aget_number RESTART_DUE)
-  if [[ -z $due ]]; then
-    aunset RESTART_WAIT
-    drain_end
-    return 0
-  fi
+  local now=$1 running=$2 due=$3 wait unit ci
   if ! unit=$(held_incus); then
     say "needrestart lists no incus unit now, so the restart of incusd that was due since $(date -u -d "@$due" '+%F %T UTC') is not needed."
     aunset RESTART_DUE
@@ -1425,12 +1421,18 @@ auto_run() {
 # wait for an update, it checks a due restart of incusd. $1 is now, $2 the
 # command that prints the number of running turns.
 auto_after_check() {
-  local running=''
+  local running='' due
   case $auto_after in
   applied | waiting) return 0 ;;
   esac
-  if [[ -n $(aget RESTART_DUE) ]]; then running=$("$2") || running=''; fi
-  restart_check "$1" "$running"
+  # Most checks have no due restart and no drain: they make no more calls.
+  due=$(aget_number RESTART_DUE)
+  if [[ -z $due ]]; then
+    drain_end
+    return 0
+  fi
+  running=$("$2") || running=''
+  restart_check "$1" "$running" "$due"
 }
 
 # The body of auto_run. Sets auto_after to applied when it ran an update, to
@@ -2099,7 +2101,7 @@ auto_status() {
     say "restart of incusd for a new library due since $(date -u -d "@$since" '+%F %T UTC'); it waits for a check with no turn and no CI job, and drains the CI runners from $(date -u -d "@$((since + auto_restart_defer))" '+%F %T UTC')"
   fi
   since=$(aget_number DRAIN_SINCE)
-  if [[ -n $since ]]; then
+  if [[ -n $since && -e $ci_drain_file ]]; then
     say "drain of the CI runners since $(date -u -d "@$since" '+%F %T UTC'): the runner slot loops make no new container while $ci_drain_file exists"
   fi
   if [[ -f $state_dir/auto-update.failed ]]; then

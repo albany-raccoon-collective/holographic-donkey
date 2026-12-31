@@ -3278,6 +3278,14 @@ test("an update that keeps the host protocol version deploys at once if needrest
     expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
     expect(r.out).not.toContain("Drain");
   }
+  // Also with no turn and no CI job, the check that deploys does not
+  // restart incusd: a later check does.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  sh(`${heldIncus}auto_run`, { ...same, RUNNING: "0" });
+  expect(read("calls")).toBe(`update ${NEW}\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("RESTART_DUE")).toMatch(/^\d+$/);
 
   // Other held units, a failed needrestart, or none record no due restart.
   for (const lines of [
@@ -3941,6 +3949,7 @@ test("on a second machine, the wait deadline resets on a new target, and the cap
 test("status shows the due restart and the drain, and auto-update off ends the drain", () => {
   const r = sh(
     `aset RESTART_DUE 1000; aset DRAIN_SINCE 2000; aset WAIT_SINCE 9000; aset WAIT_FIRST 1000
+touch "$ci_drain_file"
 exists() { return 1; }
 auto_status; wait_deadline 9000 1000; printf '%s\\n' "$auto_deadline"`,
   );

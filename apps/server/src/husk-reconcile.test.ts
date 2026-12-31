@@ -310,6 +310,13 @@ test("a husk whose row is deleted, and on which a turn ran, is stopped and never
   expect(kinds(fake.jobs, huskId)).not.toContain("delete");
   expect((await huskRow(huskId)).state).toBe("deleted");
   expect(fake.agent.backups.has(huskId)).toBe(true);
+  // The row does not record the backup, so no later spawn restores the
+  // work of a husk that HD deleted.
+  const [backup] = await h.db.query(
+    "SELECT backup_host_id FROM husks WHERE id = $1",
+    [huskId],
+  );
+  expect(backup?.backup_host_id).toBeNull();
   expect(reconcileLines()).toEqual([
     expect.objectContaining({
       huskId,
@@ -333,18 +340,28 @@ test("a replaced husk with a running VM is deleted if no turn ran on it, and sto
   const ran = await pausedThread(alice, threadId, fake);
   // An older husk with no turn, as the five VMs of #1029.
   const empty = await insertHusk(threadId, "paused", 60_000);
+  // An older husk with no turn, but that a person used, such as in the
+  // terminal: its interaction time moved, so it can hold work.
+  const used = await insertHusk(threadId, "paused", 50_000);
+  await h.db.query(
+    "UPDATE husks SET last_interaction_at = last_interaction_at + interval '1 second' WHERE id = $1",
+    [used],
+  );
   const newer = await insertHusk(threadId, "stopped", -1_000);
   expect((await newestHusk(threadId)).id).toBe(newer);
   await fake.restart({
     [ran]: "running",
     [empty]: "running",
+    [used]: "running",
     [newer]: "stopped",
   });
   await until(
     () =>
       fake.agent.husks.get(ran) === "stopped" &&
+      fake.agent.husks.get(used) === "stopped" &&
       fake.agent.husks.get(empty) === "deleted",
   );
+  expect(kinds(fake.jobs, used)).toEqual(["stop"]);
   expect(kinds(fake.jobs, ran)).not.toContain("delete");
   expect(kinds(fake.jobs, empty)).toEqual(["delete"]);
   expect((await huskRow(ran)).state).toBe("stopped");
@@ -377,6 +394,8 @@ test("the reconcile touches no husk without a row on the host, and no husk that 
   const threadId = await newThread();
   const running = await insertHusk(threadId, "running", 0);
   const late = await insertHusk(threadId, "failed", 10_000);
+  // Incus reports a VM that starts as creating.
+  const starting = await insertHusk(threadId, "failed", 20_000);
   await h.db.query("UPDATE husks SET spawn_timed_out_at = $2 WHERE id = $1", [
     late,
     new Date(h.clock.t),
@@ -388,6 +407,7 @@ test("the reconcile touches no husk without a row on the host, and no husk that 
     unknown: "running",
     [running]: "running",
     [late]: "running",
+    [starting]: "creating",
   });
   await h.app.services.turns.husks.reconcile("host-1");
   await sweep();

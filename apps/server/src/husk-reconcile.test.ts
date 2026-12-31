@@ -197,6 +197,8 @@ test("a spawn that fails at the boot wait, and whose VM boots later, does not ru
   // The VM boots later. A host agent restart lists it as running.
   await fake.restart({ [huskId]: "running" });
   await until(() => fake.agent.husks.get(huskId) === "deleted");
+  // The log line comes after the job result, which comes after the state.
+  await until(() => reconcileLines().length > 0);
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn", "delete"]);
   expect(fake.jobs.at(-1)).toMatchObject({ kind: "delete", keepBackup: true });
   expect((await huskRow(huskId)).state).toBe("deleted");
@@ -253,6 +255,8 @@ test("a current husk whose row is paused and whose VM runs is paused after a reg
   // Incus started the frozen VM again, and the host agent restarted.
   await fake.restart({ [huskId]: "running" });
   await until(() => fake.agent.husks.get(huskId) === "paused");
+  // The log line comes after the job result, which comes after the state.
+  await until(() => reconcileLines().length > 0);
   expect(kinds(fake.jobs, huskId)).toEqual([...before, "pause"]);
   expect((await huskRow(huskId)).state).toBe("paused");
   expect(reconcileLines()).toEqual([
@@ -307,6 +311,8 @@ test("a husk whose row is deleted, and on which a turn ran, is stopped and never
   ]);
   await fake.restart({ [huskId]: "running" });
   await until(() => fake.agent.husks.get(huskId) === "stopped");
+  // The log line comes after the job result, which comes after the state.
+  await until(() => reconcileLines().length > 0);
   expect(kinds(fake.jobs, huskId)).not.toContain("delete");
   expect((await huskRow(huskId)).state).toBe("deleted");
   expect(fake.agent.backups.has(huskId)).toBe(true);
@@ -361,6 +367,7 @@ test("a replaced husk with a running VM is deleted if no turn ran on it, and sto
       fake.agent.husks.get(used) === "stopped" &&
       fake.agent.husks.get(empty) === "deleted",
   );
+  await until(() => reconcileLines().length === 3);
   expect(kinds(fake.jobs, used)).toEqual(["stop"]);
   expect(kinds(fake.jobs, ran)).not.toContain("delete");
   expect(kinds(fake.jobs, empty)).toEqual(["delete"]);

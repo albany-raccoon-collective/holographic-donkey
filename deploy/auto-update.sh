@@ -663,12 +663,17 @@ running_ci_jobs() {
 # Sets ci_worker_list to one entry "<project> <container>" for each
 # Runner.Worker process in the cgroup of a runner container, as
 # running_ci_jobs counts them. A container that runs a job has an entry.
+# An Incus instance name has no _, so the project is the text before the
+# last _ of the segment, and it must be a project of the list exactly: with
+# the projects a and a_b, lxc.payload.a_b_ghr1 is ghr1 in a_b (#1071).
 ci_workers() {
-  local dir comm line path seg project found
+  local dir comm line path seg project found rest
   local -a projects segs
+  local -A known=()
   ci_worker_list=()
   read -ra projects <<<"$ci_runner_projects"
   ((${#projects[@]})) || return 0
+  for project in "${projects[@]}"; do known[$project]=1; done
   for dir in "$proc_root"/[0-9]*; do
     comm=''
     { IFS= read -r comm <"$dir/comm"; } 2>/dev/null || [[ -n $comm ]] || continue
@@ -680,11 +685,10 @@ ci_workers() {
       path=${line#*:*:}
       IFS=/ read -ra segs <<<"$path"
       for seg in "${segs[@]}"; do
-        for project in "${projects[@]}"; do
-          if [[ -z $found && $seg == "lxc.payload.${project}_"* ]]; then
-            found="$project ${seg#"lxc.payload.${project}_"}"
-          fi
-        done
+        [[ -z $found && $seg == lxc.payload.*_?* ]] || continue
+        rest=${seg#lxc.payload.}
+        project=${rest%_*}
+        if [[ -n $project && -n ${known[$project]:-} ]]; then found="$project ${rest##*_}"; fi
       done
     done 2>/dev/null <"$dir/cgroup" || true
     if [[ -n $found ]]; then ci_worker_list+=("$found"); fi

@@ -3396,6 +3396,27 @@ test("running_ci_jobs counts only the Runner.Worker processes in the cgroup of a
   });
   expect(count()).toBe("2\n");
   expect(count("ci_runner_projects='husks  ci-runners'")).toBe("3\n");
+  // Each worker gets its own project and container. An Incus instance name
+  // has no _, so a project with _ is not confused with a shorter one.
+  const workers = (projects: string, pids: Parameters<typeof fakeProc>[0]) => {
+    fakeProc(pids);
+    return sh(
+      `ci_runner_projects='${projects}'; ci_workers; printf '%s|' "\${ci_worker_list[@]}"`,
+    ).out;
+  };
+  expect(
+    workers("a a_b", {
+      "6001": ["Runner.Worker\n", runnerCgroup("ghr1", "a_b")],
+      "6002": ["Runner.Worker\n", runnerCgroup("ghr2", "a")],
+      "6003": ["Runner.Worker\n", runnerCgroup("ghr3", "a_c")],
+    })
+      .split("|")
+      .filter(Boolean)
+      .sort(),
+  ).toEqual(["a ghr2", "a_b ghr1"]);
+  expect(
+    workers("a", { "6001": ["Runner.Worker\n", runnerCgroup("ghr1", "a_b")] }),
+  ).toBe("|");
   // An empty list turns off the count.
   expect(count("ci_runner_projects=''")).toBe("0\n");
   expect(count("ci_runner_projects=' '")).toBe("0\n");

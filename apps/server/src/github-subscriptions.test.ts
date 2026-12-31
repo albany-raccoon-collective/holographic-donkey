@@ -283,6 +283,41 @@ function ghCalls(start: TurnStart): ClaudeCodeEvent[] {
   return [];
 }
 
+/**
+ * Rewrites the stored `turn.event` rows of a thread's turn to the old
+ * Claude Code shape, as an old server stored them (#1084, M3): each row
+ * (`old`), or each second row (`mixed`). The rows hold `ghCalls(text)`.
+ */
+async function toOldRows(
+  threadId: string,
+  text: string,
+  shape: "old" | "mixed",
+) {
+  const lines = ghCalls({ text } as TurnStart);
+  const rows = await h.db.query<{ seq: string; event: unknown }>(
+    `SELECT seq, event FROM turn_events
+     WHERE thread_id = $1 AND event->>'type' = 'turn.event' ORDER BY seq`,
+    [threadId],
+  );
+  expect(rows).toHaveLength(lines.length);
+  for (const [index, row] of rows.entries()) {
+    if (shape === "mixed" && index % 2 === 1) continue;
+    const stored = row.event as { turnId: string; seq: number };
+    await h.db.query(
+      "UPDATE turn_events SET event = $2::text::jsonb WHERE seq = $1",
+      [
+        row.seq,
+        JSON.stringify({
+          type: "turn.event",
+          turnId: stored.turnId,
+          seq: stored.seq,
+          event: lines[index],
+        }),
+      ],
+    );
+  }
+}
+
 /** Sends a message and waits until its turn ends. */
 async function sendAndEnd(user: ActiveUser, threadId: string, text: string) {
   const sent = await user.client.req(
@@ -1242,76 +1277,88 @@ describe("message text", () => {
     expect(parts[1]).toContain("\nbot comment\n");
   });
 
-  test("a comment that a turn of the thread posted with gh does not wake it; other comments do (#941)", async () => {
-    const { alice, projectId, shared } = await fixture({ events: ghCalls });
-    const other = await newThread(alice, projectId);
-    const turnStart = h.clock.t;
-    // The turn posts comment 41 and review comment 42, lists comment 43
-    // with a gh api read, prints the URL of comment 44 with a command that
-    // is not a write, and has the URLs of comment 47 and review comment 46
-    // in the results of writes.
-    await sendAndEnd(alice, shared, "post");
-    // Another thread of the same login posts comment 45.
-    await sendAndEnd(alice, other, "other");
-    await subscribe(alice, shared, {
-      kinds: ["issue.comment", "pr.review_comment"],
+  // The server stores the events shape. Rows of an old server keep the
+  // Claude Code shape (#1084, M3), so the check reads both.
+  for (const shape of ["new", "mixed", "old"] as const) {
+    test(`a comment that a turn of the thread posted with gh does not wake it; other comments do (#941), with ${shape} rows`, async () => {
+      const { alice, projectId, shared } = await fixture({ events: ghCalls });
+      const other = await newThread(alice, projectId);
+      const turnStart = h.clock.t;
+      // The turn posts comment 41 and review comment 42, lists comment 43
+      // with a gh api read, prints the URL of comment 44 with a command that
+      // is not a write, and has the URLs of comment 47 and review comment 46
+      // in the results of writes.
+      await sendAndEnd(alice, shared, "post");
+      // Another thread of the same login posts comment 45.
+      await sendAndEnd(alice, other, "other");
+      if (shape !== "new") {
+        await toOldRows(shared, "post", shape);
+        await toOldRows(other, "other", shape);
+      }
+      await subscribe(alice, shared, {
+        kinds: ["issue.comment", "pr.review_comment"],
+      });
+      const own = {
+        actor: "alice-gh",
+        at: new Date(turnStart),
+      } satisfies Partial<GithubEvent>;
+      await record(
+        event({ ...own, key: "comment:41", excerpt: "own 41" }),
+        event({
+          ...own,
+          key: "review-comment:42",
+          kind: "pr.review_comment",
+          excerpt: "own 42",
+        }),
+        // A person or another thread with the thread's login.
+        event({ ...own, key: "comment:43", excerpt: "listed 43" }),
+        event({ ...own, key: "comment:44", excerpt: "printed 44" }),
+        event({ ...own, key: "comment:45", excerpt: "other thread 45" }),
+        // The URL of comment 41 starts with the URL of comment 4.
+        event({ ...own, key: "comment:4", excerpt: "short 4" }),
+        // Listed by a gh api graphql read, a GET with a field, and a read
+        // after a write in one command.
+        event({ ...own, key: "comment:48", excerpt: "graphql 48" }),
+        event({ ...own, key: "comment:49", excerpt: "get 49" }),
+        event({ ...own, key: "comment:51", excerpt: "compound 51" }),
+        // The URL is in the result of a write, but another person wrote it.
+        event({
+          key: "comment:47",
+          at: new Date(turnStart),
+          excerpt: "dana 47",
+        }),
+        // GitHub's time is long after the turn.
+        event({
+          ...own,
+          key: "review-comment:46",
+          kind: "pr.review_comment",
+          at: new Date(turnStart + 10 * 60 * SECOND),
+          excerpt: "late 46",
+        }),
+      );
+      await tick();
+      h.advance(JOIN);
+      await tick();
+      await waitEnded(alice, shared);
+      const text = ((await githubTurns(alice, shared))[0] as TurnView).text;
+      expect(text).not.toContain("own 41");
+      expect(text).not.toContain("own 42");
+      for (const excerpt of [
+        "listed 43",
+        "printed 44",
+        "other thread 45",
+        "short 4",
+        "graphql 48",
+        "get 49",
+        "compound 51",
+        "dana 47",
+        "late 46",
+      ]) {
+        expect(text).toContain(`\n${excerpt}\n`);
+      }
+      expect(blocks(text)).toHaveLength(9);
     });
-    const own = {
-      actor: "alice-gh",
-      at: new Date(turnStart),
-    } satisfies Partial<GithubEvent>;
-    await record(
-      event({ ...own, key: "comment:41", excerpt: "own 41" }),
-      event({
-        ...own,
-        key: "review-comment:42",
-        kind: "pr.review_comment",
-        excerpt: "own 42",
-      }),
-      // A person or another thread with the thread's login.
-      event({ ...own, key: "comment:43", excerpt: "listed 43" }),
-      event({ ...own, key: "comment:44", excerpt: "printed 44" }),
-      event({ ...own, key: "comment:45", excerpt: "other thread 45" }),
-      // The URL of comment 41 starts with the URL of comment 4.
-      event({ ...own, key: "comment:4", excerpt: "short 4" }),
-      // Listed by a gh api graphql read, a GET with a field, and a read
-      // after a write in one command.
-      event({ ...own, key: "comment:48", excerpt: "graphql 48" }),
-      event({ ...own, key: "comment:49", excerpt: "get 49" }),
-      event({ ...own, key: "comment:51", excerpt: "compound 51" }),
-      // The URL is in the result of a write, but another person wrote it.
-      event({ key: "comment:47", at: new Date(turnStart), excerpt: "dana 47" }),
-      // GitHub's time is long after the turn.
-      event({
-        ...own,
-        key: "review-comment:46",
-        kind: "pr.review_comment",
-        at: new Date(turnStart + 10 * 60 * SECOND),
-        excerpt: "late 46",
-      }),
-    );
-    await tick();
-    h.advance(JOIN);
-    await tick();
-    await waitEnded(alice, shared);
-    const text = ((await githubTurns(alice, shared))[0] as TurnView).text;
-    expect(text).not.toContain("own 41");
-    expect(text).not.toContain("own 42");
-    for (const excerpt of [
-      "listed 43",
-      "printed 44",
-      "other thread 45",
-      "short 4",
-      "graphql 48",
-      "get 49",
-      "compound 51",
-      "dana 47",
-      "late 46",
-    ]) {
-      expect(text).toContain(`\n${excerpt}\n`);
-    }
-    expect(blocks(text)).toHaveLength(9);
-  });
+  }
 
   test("only own comments: no message, and a later comment by a person still wakes the thread (#941)", async () => {
     const { alice, shared } = await fixture({ events: ghCalls });

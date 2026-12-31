@@ -448,19 +448,22 @@ describe("turns", () => {
       }
     }
     expect(turn.reason).toBe("exit 1: [secret]");
-    const content = (seq: number) =>
+    // The rows hold the events shape (#1084).
+    const transcript = (seq: number) =>
       (
         (rows[seq] as { event: unknown }).event as {
-          event: { message: { content: unknown[] } };
+          events: Record<string, unknown>[];
         }
-      ).event.message.content[0];
-    expect(content(1)).toEqual({
-      type: "tool_result",
-      tool_use_id: "toolu_1",
+      ).events[0];
+    expect(transcript(1)).toEqual({
+      kind: "tool.result",
+      parentCallId: null,
+      callId: "toolu_1",
       // The short value is not masked.
-      content: `PROJECT_TOKEN=[secret]\nSSH_KEY="[secret]"\nSHORT=${shortValue}\n`,
+      output: `PROJECT_TOKEN=[secret]\nSSH_KEY="[secret]"\nSHORT=${shortValue}\n`,
+      isError: false,
     });
-    expect((content(2) as { input: unknown }).input).toEqual({
+    expect((transcript(2) as { input: unknown }).input).toEqual({
       command: JSON.stringify(
         JSON.stringify({ key: "[secret]", token: "[secret]" }),
       ),

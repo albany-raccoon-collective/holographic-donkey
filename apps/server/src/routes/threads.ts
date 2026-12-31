@@ -53,6 +53,7 @@ import {
   usableThread,
   visibilityOf,
 } from "../thread-access.ts";
+import { storedTranscript } from "../transcript.ts";
 import {
   type HuskViewStatus,
   type MessageFrom,
@@ -347,19 +348,34 @@ function buildView(
   };
 }
 
-/** Stored agent events after `afterSeq`, oldest first. */
+/**
+ * Stored agent events after `afterSeq`, oldest first, at most `limit`. Each
+ * old `turn.event` is read through `fromClaudeCode()` (#1060 D-Q1 M3), and
+ * an old row that gives no event is left out. The page has `limit` events
+ * unless no more rows follow.
+ */
 export async function storedEvents(
   db: Db,
   threadId: string,
   afterSeq: number,
   limit: number,
 ): Promise<{ seq: number; event: AgentEvent }[]> {
-  const rows = await db.query<{ seq: string | number; event: AgentEvent }>(
-    `SELECT seq, event FROM turn_events WHERE thread_id = $1 AND seq > $2
-     ORDER BY seq LIMIT $3`,
-    [threadId, afterSeq, limit],
-  );
-  return rows.map((row) => ({ seq: Number(row.seq), event: row.event }));
+  const events: { seq: number; event: AgentEvent }[] = [];
+  let after = afterSeq;
+  for (;;) {
+    const want = limit - events.length;
+    const rows = await db.query<{ seq: string | number; event: unknown }>(
+      `SELECT seq, event FROM turn_events WHERE thread_id = $1 AND seq > $2
+       ORDER BY seq LIMIT $3`,
+      [threadId, after, want],
+    );
+    for (const row of rows) {
+      const event = storedTranscript(row.event);
+      if (event) events.push({ seq: Number(row.seq), event });
+    }
+    if (rows.length < want || events.length >= limit) return events;
+    after = Number(rows.at(-1)?.seq);
+  }
 }
 
 /**

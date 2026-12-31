@@ -322,7 +322,7 @@ test("a turn with notify wakes the notify thread when it completes, fails, or is
     async () =>
       (
         await h.db.query(
-          "SELECT 1 FROM turn_events WHERE turn_id = $1 AND event->'event'->>'type' = 'assistant'",
+          `SELECT 1 FROM turn_events WHERE turn_id = $1 AND event->'events' @> '[{"kind": "text"}]'`,
           [failing],
         )
       ).length === 1,

@@ -5,6 +5,7 @@ import {
   type GithubSubscriptionEndReason,
   type GithubSubscriptionFilter,
   githubSubscriptionGetsKind,
+  type ResultPart,
   SubscribeGithubRequestSchema,
 } from "@holographic-donkey/protocol";
 import type { z } from "zod";
@@ -18,6 +19,7 @@ import { HttpError, notFound } from "./http.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
 import { joinThread, threadDeleted, usableThread } from "./thread-access.ts";
+import { transcriptOf } from "./transcript.ts";
 import type { Turns } from "./turns.ts";
 
 // GitHub subscriptions of threads (#579). A thread member subscribes a
@@ -339,31 +341,12 @@ export function onlyComment(text: string): string | undefined {
   return ids.size === 1 ? [...ids][0] : undefined;
 }
 
-/** The text of a `tool_result` block's content. */
-function resultText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) =>
-      part && typeof part === "object" && typeof part.text === "string"
-        ? (part.text as string)
-        : "",
-    )
+/** The text of a `tool.result` output: its text parts, one on each line. */
+function resultText(output: string | ResultPart[]): string {
+  if (typeof output === "string") return output;
+  return output
+    .map((part) => (part.type === "text" ? part.text : ""))
     .join("\n");
-}
-
-/** The content blocks of a stored `turn.event`, or none. */
-function contentBlocks(stored: unknown): Record<string, unknown>[] {
-  const event = (typeof stored === "string" ? JSON.parse(stored) : stored) as {
-    event?: { message?: { content?: unknown } };
-  } | null;
-  const content = event?.event?.message?.content;
-  return Array.isArray(content)
-    ? content.filter(
-        (block): block is Record<string, unknown> =>
-          block !== null && typeof block === "object",
-      )
-    : [];
 }
 
 /** A random boundary value: 128 bits as hex. */
@@ -910,11 +893,14 @@ export class GithubSubscriptions {
    * - its actor is an own login of the thread (`ownLogins`),
    * - GitHub's time of the comment is in a turn of the thread, with
    *   `OWN_COMMENT_MARGIN_MS` on each side,
-   * - the result of a Bash tool call of that turn has the comment's URL
+   * - the result of a shell tool call (`toolKind: "shell"`, such as Bash)
+   *   of that turn has the comment's URL
    *   fragment, and no other comment (`onlyComment`), and the command of
    *   that call writes a comment (`writesComment`).
    * A comment of a person, or of another thread with the same login, is not
    * in a result of this thread's write, so it still wakes the thread.
+   * An old row is read through `fromClaudeCode()` (#1060 D-Q1 M3), so each
+   * filter below names the old shape and the `events` shape.
    */
   private async ownComment(
     tx: Db,
@@ -936,7 +922,8 @@ export class GithubSubscriptions {
        WHERE e.thread_id = $1 AND t.thread_id = $1
          AND t.started_at IS NOT NULL AND t.started_at <= $2
          AND (t.ended_at IS NULL OR t.ended_at >= $3)
-         AND e.event->'event'->>'type' = 'user'
+         AND (e.event->'event'->>'type' = 'user'
+           OR e.event->'events' @> '[{"kind": "tool.result"}]')
          AND strpos(e.event::text, $4) > 0
        ORDER BY e.seq`,
       [
@@ -947,17 +934,17 @@ export class GithubSubscriptions {
       ],
     );
     for (const result of results) {
-      for (const block of contentBlocks(result.event)) {
+      for (const item of transcriptOf(result.event)) {
         if (
-          block.type !== "tool_result" ||
-          typeof block.tool_use_id !== "string" ||
-          onlyComment(resultText(block.content)) !== fragment.slice(1)
+          item.kind !== "tool.result" ||
+          onlyComment(resultText(item.output)) !== fragment.slice(1)
         ) {
           continue;
         }
         const uses = await tx.query<{ event: unknown }>(
           `SELECT event FROM turn_events
-           WHERE thread_id = $1 AND turn_id = $2 AND event @> $3::text::jsonb`,
+           WHERE thread_id = $1 AND turn_id = $2
+             AND (event @> $3::text::jsonb OR event @> $4::text::jsonb)`,
           [
             threadId,
             result.turn_id,
@@ -965,19 +952,22 @@ export class GithubSubscriptions {
               event: {
                 type: "assistant",
                 message: {
-                  content: [{ type: "tool_use", id: block.tool_use_id }],
+                  content: [{ type: "tool_use", id: item.callId }],
                 },
               },
+            }),
+            JSON.stringify({
+              events: [{ kind: "tool.call", callId: item.callId }],
             }),
           ],
         );
         for (const use of uses) {
-          for (const call of contentBlocks(use.event)) {
-            const input = call.input as { command?: unknown } | undefined;
+          for (const call of transcriptOf(use.event)) {
+            const input = call.kind === "tool.call" ? call.input : undefined;
             if (
-              call.type === "tool_use" &&
-              call.id === block.tool_use_id &&
-              call.name === "Bash" &&
+              call.kind === "tool.call" &&
+              call.callId === item.callId &&
+              call.toolKind === "shell" &&
               typeof input?.command === "string" &&
               writesComment(input.command)
             ) {

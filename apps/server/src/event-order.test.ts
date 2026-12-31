@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   type AgentEvent,
-  type ClaudeCodeTurnEvent,
   encodeLine,
   type StreamChannel,
+  turnTranscript,
 } from "@holographic-donkey/protocol";
 import type { SecretBox } from "./crypto.ts";
 import type { Db } from "./db.ts";
@@ -26,6 +26,19 @@ beforeEach(async () => {
   h = await startServer();
 });
 afterEach(() => h.close());
+
+/**
+ * The `status` of a test marker line (a Claude Code `system` line with an
+ * unknown subtype, stored as `raw`), in either stored shape (#1084).
+ */
+const markerOf = (event: unknown): string | undefined => {
+  const e = event as AgentEvent;
+  if (e.type !== "turn.event") return undefined;
+  const [first] = turnTranscript(e);
+  return first?.kind === "raw"
+    ? (first.value as { status?: string }).status
+    : undefined;
+};
 
 const REPO = "scratch-org/scratch-repo";
 type Stored = { seq: number; event: AgentEvent };
@@ -170,9 +183,7 @@ function holdTurnEventInsert(match: (event: AgentEvent) => boolean) {
 }
 
 const isLate = (event: AgentEvent) =>
-  event.type === "turn.event" &&
-  ((event as ClaudeCodeTurnEvent).event as { status?: string }).status ===
-    "late";
+  event.type === "turn.event" && markerOf(event) === "late";
 
 /** The event lock map of the thread's writers, if the server has one. */
 const eventLocks = () =>
@@ -198,7 +209,7 @@ test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
     const hold = holdTurnEventInsert(isLate);
     host.runners.get(running.huskId)?.pushEvent(running.turnId, {
       type: "system",
-      subtype: "status",
+      subtype: "hd_marker",
       status: "late",
     });
     await hold.held;
@@ -337,13 +348,13 @@ test("a failed event transaction releases the thread's lock, and the next event 
   const runner = host.runners.get(running.huskId);
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "late",
   });
   await until(() => failed);
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "next",
   });
   // The failure closes the channel. The runner replays both events on the
@@ -355,9 +366,7 @@ test("a failed event transaction releases the thread's lock, and the next event 
   });
   expect(
     all.map((e) =>
-      e.event.type === "turn.event"
-        ? ((e.event as ClaudeCodeTurnEvent).event as { status?: string }).status
-        : e.event.type,
+      e.event.type === "turn.event" ? markerOf(e.event) : e.event.type,
     ),
   ).toEqual(["turn.started", "late", "next"]);
   await until(() => live.seqs().length === 3);
@@ -415,7 +424,7 @@ test("after a refused line, the lines already queued on its channel are not stor
       if (late) {
         runner?.pushEvent(running.turnId, {
           type: "system",
-          subtype: "status",
+          subtype: "hd_marker",
           status: "next",
         });
         await until(() => received.includes('"next"'));
@@ -426,7 +435,7 @@ test("after a refused line, the lines already queued on its channel are not stor
     });
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "late",
   });
   await until(() => failed);
@@ -438,9 +447,7 @@ test("after a refused line, the lines already queued on its channel are not stor
   });
   expect(
     all.map((e) =>
-      e.event.type === "turn.event"
-        ? ((e.event as ClaudeCodeTurnEvent).event as { status?: string }).status
-        : e.event.type,
+      e.event.type === "turn.event" ? markerOf(e.event) : e.event.type,
     ),
   ).toEqual(["turn.started", "late", "next"]);
   const seqs = all.map((e) => e.seq);
@@ -471,9 +478,7 @@ function failInserts(fail: (status: string) => boolean) {
           if (text.startsWith("INSERT INTO turn_events")) {
             const event = JSON.parse(String(params?.[2])) as AgentEvent;
             if (event.type === "turn.event") {
-              const value = (
-                (event as ClaudeCodeTurnEvent).event as { status?: unknown }
-              ).status;
+              const value = markerOf(event);
               if (typeof value === "string") status = value;
             }
           }
@@ -503,9 +508,7 @@ function failLateInserts(fail: () => boolean) {
 
 const statuses = (events: Stored[]) =>
   events.map((e) =>
-    e.event.type === "turn.event"
-      ? ((e.event as ClaudeCodeTurnEvent).event as { status?: string }).status
-      : e.event.type,
+    e.event.type === "turn.event" ? markerOf(e.event) : e.event.type,
   );
 
 async function droppedNotices(threadId: string) {
@@ -525,12 +528,12 @@ test("a line that is refused each time is skipped after 3 refusals, with one not
   const runner = host.runners.get(running.huskId);
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "late",
   });
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "next",
   });
   let all: Stored[] = [];
@@ -552,7 +555,7 @@ test("a line that is refused each time is skipped after 3 refusals, with one not
   // A later event of the turn is stored too, with no new notice.
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "last",
   });
   await until(async () => {
@@ -575,12 +578,12 @@ test("a line that is refused once is stored on the replay, with no notice (#597)
   const runner = host.runners.get(running.huskId);
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "late",
   });
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "next",
   });
   let all: Stored[] = [];
@@ -604,7 +607,7 @@ test("a line that is refused twice, then stored, clears its count (#597)", async
   const runner = host.runners.get(running.huskId);
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "late",
   });
   let all: Stored[] = [];
@@ -653,7 +656,7 @@ test("the end of a turn clears the refusal count of its line (#597)", async () =
   const runner = host.runners.get(running.huskId);
   runner?.pushEvent(running.turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "late",
   });
   const { refusals } = turns;
@@ -704,13 +707,13 @@ test("a turn.dropped past a refused seq resets its count, so the next seq gets i
     type: "turn.event",
     turnId: running.turnId,
     seq: 1,
-    event: { type: "system", subtype: "status", status: "a" },
+    event: { type: "system", subtype: "hd_marker", status: "a" },
   };
   const seqB = {
     type: "turn.event",
     turnId: running.turnId,
     seq: 2,
-    event: { type: "system", subtype: "status", status: "b" },
+    event: { type: "system", subtype: "hd_marker", status: "b" },
   };
   // Seq A is refused 2 times.
   for (let i = 1; i <= 2; i++) {
@@ -760,13 +763,13 @@ test.skipIf(!process.env.HD_TEST_DATABASE_URL)(
     const hold = holdTurnEventInsert(isLate);
     host.runners.get(slow.huskId)?.pushEvent(slow.turnId, {
       type: "system",
-      subtype: "status",
+      subtype: "hd_marker",
       status: "late",
     });
     await hold.held;
     host.runners.get(other.huskId)?.pushEvent(other.turnId, {
       type: "system",
-      subtype: "status",
+      subtype: "hd_marker",
       status: "other",
     });
     await until(

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the base husk VM: Ubuntu 26.04 with git, the GitHub CLI (gh), Node 22,
-# tmux, and Claude Code 2.1.337, then stops it. A stopped VM is a template: the host agent copies it
-# for each new husk, and `build-template` copies it to build a setup snapshot.
+# tmux, Claude Code 2.1.337, opencode 1.19.6, and pi 0.73.1, then stops it. A
+# stopped VM is a template: the host agent copies it for each new husk, and
+# `build-template` copies it to build a setup snapshot.
 #
 # With --kind container (or HD_INSTANCE_KIND=container), it builds an
 # unprivileged system container in place of a VM (#56). The host agent of a
@@ -19,6 +20,14 @@
 #
 # husk/hd-terminal.service and husk/tmux.conf give each husk its shared
 # terminal: a tmux server that systemd runs as husk (#77). The unit is enabled.
+#
+# opencode and pi (#1065) have no turn yet: their harnesses come in #1066 and
+# #1069. The image has /usr/share/holographic-donkey/opencode-models.json, the
+# models.dev catalog at build time, root's and mode 0644, which the opencode
+# harness gives to opencode in OPENCODE_MODELS_PATH. It also has
+# @opencode-ai/plugin, at the opencode version, in /home/husk/.config/opencode.
+# The host agent writes the managed config of both tools at each spawn
+# (installHuskFiles).
 #
 # husk/husk-env.sh goes in /etc/profile.d, and the top of /etc/bash.bashrc
 # sources it, so login and interactive shells of husk load /home/husk/.env.
@@ -153,6 +162,18 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   apt-get install -yq gh
   # The agent runner uses the hidden flag --thinking-display; before a bump, run `bun run test:claude` in packages/agent-runner (#562).
   npm install -g @anthropic-ai/claude-code@2.1.337
+  # opencode and pi (#1065). Before a bump, run the opt-in real tests of the
+  # opencode harness (#1066) and the pi harness (#1069). Keep the version of
+  # @opencode-ai/plugin below the same as opencode-ai.
+  npm install -g opencode-ai@1.19.6 @mariozechner/pi-coding-agent@0.73.1
+  # The catalog that opencode reads in place of a fetch of models.dev
+  # (OPENCODE_MODELS_PATH, set by the opencode harness).
+  install -d -o root -g root -m 0755 /usr/share/holographic-donkey
+  curl -fsSL https://models.dev/api.json -o /tmp/opencode-models.json
+  jq -e ".anthropic.models | length > 0" /tmp/opencode-models.json >/dev/null
+  install -o root -g root -m 0644 /tmp/opencode-models.json \
+    /usr/share/holographic-donkey/opencode-models.json
+  rm -f /tmp/opencode-models.json
   apt-get clean
   # The husk user runs Claude Code and the code it writes, so it gets no
   # sudo. Keep UID 1500 the same as HUSK_UID in apps/host-agent/src/incus.ts.
@@ -170,6 +191,16 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   install -d -o root -g root -m 0755 /workspace
   install -d -o husk -g husk -m 0755 /workspace/repo /workspace/worktrees
   install -d -o husk -g husk -m 0750 /home/husk
+  # At each start, opencode installs @opencode-ai/plugin at its own version in
+  # each config folder, also ~/.config/opencode, in the background. It skips
+  # the install when the folder has node_modules and its package-lock.json
+  # names the plugin (Npm.install in opencode 1.19.6), so the image has both.
+  install -d -o husk -g husk -m 0755 /home/husk/.config /home/husk/.config/opencode
+  (cd /home/husk && runuser -u husk -- env HOME=/home/husk \
+    npm install --prefix /home/husk/.config/opencode \
+    --save-exact --ignore-scripts --no-audit --no-fund @opencode-ai/plugin@1.19.6)
+  rm -rf /home/husk/.npm
+  npm cache clean --force
   # The agent runner runs as its own user, hd-runner, and owns its socket and
   # state. Claude Code, the repo, the relay socket, and the terminal belong to husk.
   # StateDirectory= in the unit creates /var/lib/hd-runner, so the image does not.
@@ -180,6 +211,7 @@ incus "${project[@]}" exec "$name" -- bash -euo pipefail -c '
   # directory does not matter to it.
   echo "d /run/holographic-donkey 0755 root root -" > /etc/tmpfiles.d/holographic-donkey.conf
   git --version; gh --version; node --version; claude --version
+  opencode --version; PI_OFFLINE=1 pi --version
 '
 
 push() { incus "${project[@]}" file push --create-dirs --uid 0 --gid 0 --mode "$3" "$1" "$name$2"; }

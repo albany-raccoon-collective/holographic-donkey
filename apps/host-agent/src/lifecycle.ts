@@ -33,6 +33,8 @@ export const RESUME_WAIT_SECONDS = 10;
 /**
  * The backup parts in the order they are in the file. A backup from a husk
  * without worktrees has only the first five, as before the worktree parts.
+ * `opencode` and `pi-session` (#1065) are the data of those tools. Like
+ * `session`, they are never dropped. A backup from before #1065 has neither.
  */
 const PARTS = [
   "git",
@@ -43,6 +45,8 @@ const PARTS = [
   "worktrees",
   "worktree-changes",
   "worktree-untracked",
+  "opencode",
+  "pi-session",
 ] as const;
 type PartName = (typeof PARTS)[number];
 /**

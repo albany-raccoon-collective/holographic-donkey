@@ -154,10 +154,12 @@ A project can have no repo (#1032): `repo` and `baseBranch` are null in its jobs
   It also backs up each git worktree of the repo at `/workspace/worktrees/<id>`, where a subthread works (#614): its branch and commit in the part `worktrees`, its uncommitted changes in `worktree-changes`, and its untracked files in `worktree-untracked`.
   The bundle also has the HEAD of each worktree (`worktrees/<name>/HEAD`), so a detached worktree keeps its commits.
   A backup from a husk without worktrees has none of these parts, so it has the same form as a backup from an older host agent, and a newer host agent restores both.
+  The part `opencode` has the regular files in `/home/husk/.local/share/opencode/`, the data folder of opencode with its DB `opencode.db`, and the part `pi-session` has those in `/home/husk/.pi/agent/sessions/`, the session folder of pi (#1065).
+  A missing folder gives no part, so a backup from before #1065 has neither part and restores as before.
 - A husk with no repo (#1032) gets a backup with `"mode": "files"`, a null `head`, and a null `branch` in the header.
   Its `untracked` part is a file archive of the regular files in `/workspace/repo`, also a `.git` that the agent made, but not `.amp/in/orb-backup/`.
   Its `worktree-untracked` part is a file archive of the regular files in `/workspace/worktrees`.
-  The `session` and `orb-backup` parts are as for a husk with a repo.
+  The `session`, `orb-backup`, `opencode`, and `pi-session` parts are as for a husk with a repo.
   Empty directories and symlinks are not kept.
   The restore puts the files into `/workspace/repo` and `/workspace/worktrees`, needs no token and no `origin`, and fails if a name exists there.
   A backup of the other mode fails the restore with `restore-failed`, and the backup file stays.
@@ -170,7 +172,7 @@ A project can have no repo (#1032): `repo` and `baseBranch` are null in its jobs
 - Each kept backup uses host disk up to the limit.
   Over the limit, the host agent drops `untracked`, then `orb-backup`, and lists them in `dropped`.
   `untracked` in `dropped` means the untracked files of the repo and of every worktree.
-  It never drops the git parts or the session; if they alone are over the limit, the stop fails and the VM keeps running with its full memory.
+  It never drops the git parts, the session, `opencode`, or `pi-session`; if they alone are over the limit, the stop fails and the VM keeps running with its full memory.
   The control plane tries the stop again at each pass of its sweeper.
   To fix it, raise the limit.
 - `spawn` with `restoreFrom`: after the clone, the host agent restores the backup as `husk` with `husk/backup.mjs`, and then deletes the file.
@@ -193,10 +195,10 @@ A project can have no repo (#1032): `repo` and `baseBranch` are null in its jobs
   A resume script that does not start is logged, and does not fail the job.
 
 A backup comes from a husk, so the host agent and `backup.mjs` treat it as untrusted.
-The script does not back up symlinks in the session and `orb-backup` directories, and skips a directory there that is a symlink.
+The script does not back up symlinks in the session, `opencode`, `pi-session`, and `orb-backup` directories, and skips a directory there that is a symlink.
 A symlink in the repo goes into the diff only as a link, and git does not read through it.
 At restore, git refuses to apply a diff through a symlink or out of the repo.
-The session and `orb-backup` files go into a new directory, which then replaces the target.
+The session, `opencode`, `pi-session`, and `orb-backup` files go into a new directory, which then replaces the target.
 The script refuses a bad path, such as one with `..`, and a directory on the way that is a symlink.
 The script backs up a worktree only if `/workspace/worktrees` and the worktree's directory are real directories, and git records the worktree at that path.
 A symlink there to a worktree, or to a directory outside, is not followed.

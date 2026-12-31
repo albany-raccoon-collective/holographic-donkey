@@ -21,6 +21,11 @@
 //                         <repo> at <worktrees>/<id>
 //     worktree-changes    a file archive: for each <id>, its changes diff
 //     worktree-untracked  a file archive: for each <id>, its untracked diff
+//     opencode            <home>/.local/share/opencode/: the data folder of
+//                         opencode 1.19.6, with its DB opencode.db (#1065)
+//     pi-session          <home>/.pi/agent/sessions/: the session folder of
+//                         pi 0.73.1 (#1065)
+//   A missing session, opencode, or pi-session folder gives no part.
 // restore <repo> <home> <worktrees> [<no-repo-marker>]
 //   Reads a line with the clone's Basic auth value (or an empty line), then
 //   a backup file, from stdin, and restores the backup.
@@ -31,7 +36,7 @@
 // "files", "parts"}. The parts are file archives of the regular files:
 //     untracked           <repo>, also a .git in it, without orb-backup
 //     worktree-untracked  <worktrees>
-//     session, orb-backup as above
+//     session, orb-backup, opencode, pi-session as above
 // The backup header then has "mode": "files" and a null head and branch.
 // restore puts the files into <repo> and <worktrees>, and it refuses a name
 // that exists there. It refuses a backup of the other mode, so a backup
@@ -41,7 +46,8 @@
 //
 // A backup comes from a husk, so it is untrusted. This script never follows
 // a symlink out of the repo or the session directory: it does not back up
-// symlinks in the session and orb-backup directories, and refuses a
+// symlinks in the session, opencode, pi-session, and orb-backup directories,
+// and refuses a
 // directory on the way to them that is a symlink. It restores only regular
 // files and directories there, into a new directory that it then moves into
 // place. git refuses to apply a diff through a symlink or out of the repo.
@@ -71,12 +77,20 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 const SESSION = [".claude", "projects", "-workspace-repo"];
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
+/** The parts of a backup from folders under <home>, with their paths. */
+const HOME_PARTS = [
+  ["session", SESSION],
+  ["opencode", [".local", "share", "opencode"]],
+  ["pi-session", [".pi", "agent", "sessions"]],
+];
 /** The parts of a backup with no repo (#1032). */
 const FILES_PARTS = [
   "untracked",
   "session",
   "orb-backup",
   "worktree-untracked",
+  "opencode",
+  "pi-session",
 ];
 const PART_NAMES = [
   "git",
@@ -87,6 +101,8 @@ const PART_NAMES = [
   "worktrees",
   "worktree-changes",
   "worktree-untracked",
+  "opencode",
+  "pi-session",
 ];
 /** A worktree's name under the worktrees directory, such as a thread ID. */
 const WORKTREE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -376,14 +392,15 @@ function existsOrLink(path) {
   }
 }
 
-/** Writes the session and orb-backup parts, if their directories are real. */
+/**
+ * Writes the parts of HOME_PARTS and the orb-backup part, if their
+ * directories are real.
+ */
 function archiveSessionParts(parts, dir, repo, home, limit) {
-  if (isRealDir(home, SESSION)) {
-    parts.session = archive(
-      join(home, ...SESSION),
-      join(dir, "session"),
-      limit,
-    );
+  for (const [name, path] of HOME_PARTS) {
+    if (isRealDir(home, path)) {
+      parts[name] = archive(join(home, ...path), join(dir, name), limit);
+    }
   }
   if (isRealDir(repo, ORB_BACKUP)) {
     parts["orb-backup"] = archive(
@@ -769,6 +786,13 @@ function applyPatches(cwd, dir, patches) {
   }
 }
 
+/** Restores each part of HOME_PARTS that the backup has. */
+function restoreHomeParts(parts, home) {
+  for (const [name, path] of HOME_PARTS) {
+    if (parts[name]) unarchive(parts[name], home, path);
+  }
+}
+
 /** Restores a backup with no repo: only files, and no git (#1032). */
 function restoreFiles(repo, home, worktreesDir, parts) {
   if (parts.untracked) unarchiveInto(parts.untracked, repo);
@@ -776,7 +800,7 @@ function restoreFiles(repo, home, worktreesDir, parts) {
     makeWorktreesDir(worktreesDir);
     unarchiveInto(parts["worktree-untracked"], worktreesDir);
   }
-  if (parts.session) unarchive(parts.session, home, SESSION);
+  restoreHomeParts(parts, home);
   if (parts["orb-backup"]) unarchive(parts["orb-backup"], repo, ORB_BACKUP);
   return { restored: true };
 }
@@ -900,7 +924,7 @@ async function restore(repo, home, worktreesDir, noRepo) {
       }
       applyPatches(path, dir, [worktree.changes, worktree.untracked]);
     }
-    if (parts.session) unarchive(parts.session, home, SESSION);
+    restoreHomeParts(parts, home);
     if (parts["orb-backup"]) unarchive(parts["orb-backup"], repo, ORB_BACKUP);
   } finally {
     rmSync(dir, { recursive: true, force: true });

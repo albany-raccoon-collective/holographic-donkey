@@ -1029,7 +1029,9 @@ test("a notify on a subthread's turn with husk wakes for a state of the husk tha
   expect(await wakeTurns(n)).toEqual([]);
   // The subthread's turn is queued or running: a husk state of the owner's
   // husk wakes N.
-  expect(["queued", "running"]).toContain((await statusOf(subTurn))?.status);
+  expect(["queued", "running"]).toContain(
+    (await statusOf(subTurn))?.status ?? "",
+  );
   await h.db.query("UPDATE husks SET state = 'paused' WHERE id = $1", [huskId]);
   await delivered();
   const lines = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));

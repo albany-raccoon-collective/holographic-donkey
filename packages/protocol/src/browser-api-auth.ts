@@ -47,6 +47,12 @@ export const ErrorCodeSchema = z.enum([
   "last-second-factor",
   "github-not-connected",
   "anthropic-credential-missing",
+  /**
+   * 409: the harness of the thread or turn is not `claude-code`, and the
+   * sender has no Anthropic API key (#1062). Such a harness may not use a
+   * subscription credential (`harnessAllowsSubscription`).
+   */
+  "harness-needs-api-key",
   "turn-ended",
   "project-has-threads",
   "thread-has-subthreads",

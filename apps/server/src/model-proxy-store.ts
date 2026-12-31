@@ -37,6 +37,8 @@ export class PgModelProxyStore implements ModelProxyStore {
         threadId: row.thread_id as string,
         senderUserId: row.sender_user_id as string,
         expiresAt: expiresAt.toISOString(),
+        // Each thread runs Claude Code until the harness parts of #1035.
+        harness: "claude-code",
       },
       revoked:
         row.revoked_at !== null ||

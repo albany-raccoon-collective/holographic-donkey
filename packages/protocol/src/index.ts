@@ -10,6 +10,7 @@ export * from "./event-kinds.ts";
 export * from "./events.ts";
 export * from "./fakes.ts";
 export * from "./fixtures.ts";
+export * from "./harness.ts";
 export * from "./host-protocol.ts";
 export * from "./host-release.ts";
 export * from "./husk.ts";

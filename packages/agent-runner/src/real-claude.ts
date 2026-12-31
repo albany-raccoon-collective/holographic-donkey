@@ -307,6 +307,7 @@ async function runTurn(
     threadId: "thread-1",
     senderUserId,
     expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    harness: "claude-code",
   });
   currentToken = token;
   const firstLog = proxyLog.length;

@@ -39,6 +39,7 @@ const thread: Thread = {
   repo: "owner/repo",
   projectName: null,
   title: "A thread",
+  harness: "claude-code",
   creatorUserId: "user-alice",
   parentThreadId: null,
   depth: 0,

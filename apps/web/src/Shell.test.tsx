@@ -34,6 +34,7 @@ function thread(id: string, change: Partial<Thread> = {}): Thread {
     repo: "owner/repo",
     projectName: null,
     title: `Title ${id}`,
+    harness: "claude-code",
     creatorUserId: alice.id,
     members: [alice],
     husk: null,

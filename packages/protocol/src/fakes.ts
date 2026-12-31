@@ -7,7 +7,9 @@ import {
   type ClaudeCodeEvent,
   type Effort,
   type ModelChoice,
+  type RunnerHarness,
   type RunnerTurnEvent,
+  runnerAcceptsHarness,
   TURN_EVENT_BUFFER_MAX_BYTES,
   TURN_START_OPTIONAL_FIELDS,
   type TurnEnded,
@@ -15,7 +17,9 @@ import {
   type TurnResume,
   type TurnStart,
   type TurnStarted,
+  turnHarness,
 } from "./agent-events.ts";
+import type { Harness } from "./harness.ts";
 import type {
   Backup,
   Capacity,
@@ -1169,6 +1173,12 @@ export interface FakeAgentRunnerOptions {
    * `TURN_START_OPTIONAL_FIELDS`.
    */
   turnStartFields?: readonly string[] | null;
+  /**
+   * The `harnesses` this runner reports in `runner.accepts` (#1062). Absent
+   * reports none, as a runner before #1062, which runs only `claude-code`.
+   * The runner ignores a `turn.start` whose harness it cannot run.
+   */
+  harnesses?: RunnerHarness[];
 }
 
 interface FakeTurnBuffer {
@@ -1193,6 +1203,8 @@ export class FakeAgentRunner {
   readonly ghTokens = new Map<string, string | null>();
   /** The `integrations` of each turn ID's `turn.start`, or undefined if it had none (#493). */
   readonly integrations = new Map<string, IntegrationName[] | undefined>();
+  /** The harness of each turn ID's `turn.start` (`turnHarness`), as the runner started it (#1062). */
+  readonly harnesses = new Map<string, Harness>();
   /** Turns whose Claude Code process is running. */
   readonly running = new Set<string>();
   /** Every `turn.ack` turn ID received, in order. */
@@ -1306,7 +1318,13 @@ export class FakeAgentRunner {
       case "runner.hello":
         this.hellos++;
         if (accepted !== null) {
-          this.send({ type: "runner.accepts", turnStartFields: [...accepted] });
+          this.send({
+            type: "runner.accepts",
+            turnStartFields: [...accepted],
+            ...(this.options.harnesses
+              ? { harnesses: this.options.harnesses }
+              : {}),
+          });
         }
         return;
       case "turn.resume":
@@ -1316,7 +1334,12 @@ export class FakeAgentRunner {
         const refused = TURN_START_OPTIONAL_FIELDS.some(
           (field) => message[field] !== undefined && !accepted?.includes(field),
         );
-        if (refused) {
+        const harness = turnHarness(message);
+        const runnable = runnerAcceptsHarness(
+          { harnesses: this.options.harnesses },
+          harness,
+        );
+        if (refused || !runnable) {
           this.refusedStarts.push(message.turnId);
           return;
         }
@@ -1328,6 +1351,7 @@ export class FakeAgentRunner {
         this.efforts.set(message.turnId, message.effort);
         this.ghTokens.set(message.turnId, message.ghToken);
         this.integrations.set(message.turnId, message.integrations);
+        this.harnesses.set(message.turnId, harness);
         this.running.add(message.turnId);
         this.liveTurns.add(message.turnId);
         const started: TurnStarted = {

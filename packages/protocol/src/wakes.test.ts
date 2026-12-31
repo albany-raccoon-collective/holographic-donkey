@@ -530,6 +530,7 @@ describe("the thread view's wakeups and subscriptions (#771)", () => {
     repo: "owner/repo",
     projectName: null,
     title: "A thread",
+    harness: "claude-code",
     creatorUserId: "user-alice",
     parentThreadId: null,
     depth: 0,

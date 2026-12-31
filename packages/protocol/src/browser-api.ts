@@ -4,6 +4,7 @@ import {
   EffortSchema,
   ModelChoiceSchema,
 } from "./agent-events.ts";
+import { HarnessSchema } from "./harness.ts";
 import {
   HuskStateSchema,
   InstanceKindSchema,
@@ -278,6 +279,12 @@ export const ThreadSchema = z
      */
     projectName: z.string().nullable(),
     title: z.string(),
+    /**
+     * The harness that runs the thread's turns (#1062), fixed when the thread
+     * starts. Absent parses as `claude-code`, so a view from a server before
+     * #1062 still parses.
+     */
+    harness: HarnessSchema.default("claude-code"),
     creatorUserId: IdSchema,
     /**
      * The thread whose agent started this thread in a husk call (#370), or null
@@ -440,6 +447,12 @@ export const UsernameSchema = z
 export const CreateThreadRequestSchema = z.object({
   projectId: IdSchema,
   title: ThreadTitleSchema.optional(),
+  /**
+   * The harness of the new thread (#1062). Absent parses as `claude-code`.
+   * An `opencode` or `pi` thread needs the creator's Anthropic API key: the
+   * server refuses it with 409 `harness-needs-api-key`.
+   */
+  harness: HarnessSchema.default("claude-code"),
 });
 export type CreateThreadRequest = z.input<typeof CreateThreadRequestSchema>;
 

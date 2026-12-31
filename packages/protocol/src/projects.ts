@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { HarnessSchema } from "./harness.ts";
 
 /**
  * An ID the control plane assigns: users, threads, turns, husks, hosts, jobs.
@@ -90,6 +91,13 @@ export const TurnTokenClaimsSchema = z.strictObject({
   threadId: IdSchema,
   senderUserId: IdSchema,
   expiresAt: TimestampSchema,
+  /**
+   * The harness of the turn (#1062). The model proxy refuses a subscription
+   * credential for a harness that `harnessAllowsSubscription` refuses, with
+   * the error code `harness-needs-api-key`. Absent parses as `claude-code`,
+   * so claims stored before #1062 still parse.
+   */
+  harness: HarnessSchema.default("claude-code"),
 });
 export type TurnTokenClaims = z.infer<typeof TurnTokenClaimsSchema>;
 

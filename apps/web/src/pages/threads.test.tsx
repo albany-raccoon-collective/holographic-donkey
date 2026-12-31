@@ -56,6 +56,7 @@ function thread(change: Partial<Thread> = {}): Thread {
     repo: "owner/repo",
     projectName: null,
     title: hostile("thread title"),
+    harness: "claude-code",
     creatorUserId: alice.id,
     members: [alice, mallory],
     husk: {

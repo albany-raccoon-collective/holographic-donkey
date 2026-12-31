@@ -2,9 +2,12 @@ import {
   AddMemberRequestSchema,
   type AgentEvent,
   CreateThreadRequestSchema,
+  DEFAULT_HARNESS,
   DELETE_HUSK_STATUS,
   DeleteHuskRequestSchema,
+  type Harness,
   type HuskViewState,
+  harnessNeedsApiKeyMessage,
   type InstanceKind,
   ListThreadsQuerySchema,
   MAX_PINS,
@@ -26,6 +29,7 @@ import { toUser } from "../auth/sessions.ts";
 import type { LifecycleSettings } from "../config.ts";
 import { type Db, one, type Row } from "../db.ts";
 import { GithubSubscriptions } from "../github-subscriptions.ts";
+import { canBillHarness, threadHarness } from "../harness.ts";
 import {
   type AuthedCtx,
   body,
@@ -289,8 +293,7 @@ function buildView(
     repo: (row.repo as string | null) ?? null,
     projectName: (row.project_name as string | null) ?? null,
     title: row.title as string,
-    // Each thread runs Claude Code until the harness parts of #1035.
-    harness: "claude-code",
+    harness: threadHarness(row),
     creatorUserId: row.creator_user_id as string,
     /** The thread whose agent started this thread in a husk call, or null (#370). */
     parentThreadId: (row.parent_thread_id as string | null) ?? null,
@@ -662,13 +665,34 @@ export async function messageChoices(
   return { model, effort };
 }
 
+/**
+ * Refuses a thread or a message of `harness` from a user who cannot bill
+ * it (#1067): an `opencode` or `pi` thread needs the user's Anthropic API
+ * key, so a user with a subscription or with no credential gets 409
+ * `harness-needs-api-key`. The log names only the user and the harness.
+ */
+export async function checkHarnessCredential(
+  s: Services,
+  userId: string,
+  harness: Harness,
+): Promise<void> {
+  if (await canBillHarness(s.db, userId, harness)) return;
+  s.log.info("harness refused: no Anthropic API key", { userId, harness });
+  throw new HttpError(
+    "harness-needs-api-key",
+    harnessNeedsApiKeyMessage(harness),
+  );
+}
+
 /** A new thread in the user's own project: `POST /api/threads`. */
 export async function createThread(
   s: Services,
   userId: string,
-  input: { projectId: string; title?: string },
+  input: { projectId: string; title?: string; harness?: Harness },
 ) {
   const project = await ownedProject(s, userId, input.projectId);
+  const harness = input.harness ?? DEFAULT_HARNESS;
+  await checkHarnessCredential(s, userId, harness);
   const id = crypto.randomUUID();
   await s.db.transaction(async (tx) => {
     // FOR SHARE waits for a project delete that runs, and then sees its
@@ -680,9 +704,9 @@ export async function createThread(
     );
     if (!locked || locked.deleted_at) throw notFound();
     await tx.query(
-      `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, visibility)
-       VALUES ($1, $2, $3, $4, $5, $5, ${newThreadVisibility("NULL::text")})`,
-      [id, project.id, userId, input.title ?? "New thread", s.now()],
+      `INSERT INTO threads (id, project_id, creator_user_id, title, created_at, updated_at, visibility, harness)
+       VALUES ($1, $2, $3, $4, $5, $5, ${newThreadVisibility("NULL::text")}, $6)`,
+      [id, project.id, userId, input.title ?? "New thread", s.now(), harness],
     );
     await tx.query(
       "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2)",
@@ -702,12 +726,18 @@ export async function createThread(
 export async function startThread(
   s: Services,
   userId: string,
-  input: { projectId: string; title?: string } & MessageInput,
+  input: {
+    projectId: string;
+    title?: string;
+    harness?: Harness;
+  } & MessageInput,
   from?: MessageFrom,
   notifyThreadId?: string,
   via?: MessageVia,
 ) {
   const project = await ownedProject(s, userId, input.projectId);
+  const harness = input.harness ?? DEFAULT_HARNESS;
+  await checkHarnessCredential(s, userId, harness);
   const { model, effort } = await messageChoices(s, userId, input);
   const { threadId, turn, created } = await s.turns.start(
     project.id as string,
@@ -721,6 +751,7 @@ export async function startThread(
     undefined,
     notifyThreadId,
     via,
+    harness,
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
 }
@@ -741,7 +772,11 @@ export async function startThread(
 export async function startSubthread(
   s: Services,
   userId: string,
-  input: { title?: string; parentThreadId?: string } & MessageInput,
+  input: {
+    title?: string;
+    parentThreadId?: string;
+    harness?: Harness;
+  } & MessageInput,
   from?: MessageFrom,
   notifyThreadId?: string,
   via?: MessageVia,
@@ -772,6 +807,9 @@ export async function startSubthread(
       "Only the creator of the thread that owns this husk can start a subthread in it. Use start_thread to start a thread with its own husk.",
     );
   }
+  // Absent is claude-code: a subthread does not take its parent's harness.
+  const harness = input.harness ?? DEFAULT_HARNESS;
+  await checkHarnessCredential(s, userId, harness);
   const { model, effort } = await messageChoices(s, userId, input);
   const { threadId, turn, created } = await s.turns.start(
     parent.project_id as string,
@@ -785,6 +823,7 @@ export async function startSubthread(
     { huskThreadId: parent.owner_id as string, parentThreadId },
     notifyThreadId,
     via,
+    harness,
   );
   return { thread: await foundView(s, threadId, userId), turn, created };
 }
@@ -806,6 +845,7 @@ export async function sendMessage(
   via?: MessageVia,
 ) {
   const { row: thread } = await usableThread(s.db, userId, threadId);
+  await checkHarnessCredential(s, userId, threadHarness(thread));
   const { model, effort } = await messageChoices(s, userId, input);
   // A sender who joins is in the thread view that `turns.send` publishes
   // for the new turn.

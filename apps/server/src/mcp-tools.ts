@@ -4,6 +4,7 @@ import {
   DeleteHuskToolResultSchema,
   ForgetHostToolInputSchema,
   ForgetHostToolResultSchema,
+  HarnessSchema,
   ListThreadsToolInputSchema,
   ListWakeupsToolInputSchema,
   MAX_PENDING_WAKEUPS,
@@ -242,18 +243,27 @@ const audited = (
     },
   });
 
+/** The harness of a new thread (#1067). Absent is `claude-code`. */
+const HARNESS_FIELD = { harness: HarnessSchema.optional() };
+
 const START_INPUT = z.object({
   projectId: z.string().min(1).max(128),
   title: TITLE.optional(),
   ...MESSAGE_FIELDS,
   ...NOTIFY_FIELDS,
+  ...HARNESS_FIELD,
 });
 
-/** The protocol's `start_subthread` input (#788), with `notify` (#771). */
+/** The protocol's `start_subthread` input (#788), with `notify` (#771) and `harness` (#1067). */
 const START_SUBTHREAD_INPUT = z.object({
   ...StartSubthreadToolInputSchema.shape,
   ...NOTIFY_FIELDS,
+  ...HARNESS_FIELD,
 });
+
+/** In the descriptions of the tools that start a thread (#1067). */
+const HARNESS_RULES =
+  "harness: the agent harness that runs the turns of the new thread: claude-code (the default), opencode, or pi. It cannot change after the start. An opencode or pi thread needs your Anthropic API key, because only claude-code can use a Claude subscription: with a subscription or with no credential, the call gets harness-needs-api-key and makes no thread. A husk whose runner cannot run the harness fails each turn of the thread.";
 
 const SEND_INPUT = z.object({
   threadId: THREAD_ID,
@@ -537,7 +547,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "start_thread",
-      description: `Start a thread in one of your projects with its first message. Returns the thread and its queued turn. ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
+      description: `Start a thread in one of your projects with its first message. Returns the thread and its queued turn. ${HARNESS_RULES} ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
       input: START_INPUT,
       scope: "send",
       handler: async (caller, args) => {
@@ -562,7 +572,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "start_subthread",
-      description: `Start a subthread with its first message. It runs in the husk of its parent thread, with the parent's project, repo, terminal, portals, and services, and it gets the parent's members. It makes no husk. parentThreadId: the parent, a thread that you can send to (a member, or a public-read-write thread). An agent in a husk can omit it: the parent is then your thread. A call with an MCP token must give it. Only the creator of the thread that owns the husk can do this: another user gets forbidden. An archived parent gets thread-archived. If the husk is paused or stopped, the subthread's first turn wakes it, as a turn of the owner does. The turns of the threads in one husk run one at a time, or at the same time if the husk's runner can. A subthread starts in /workspace/repo: tell it in the message what to do, such as to make its own worktree with git worktree add /workspace/worktrees/<its thread ID> -b <branch>. In a project with no repo, /workspace/repo is an empty folder with no git: tell the subthread to work in /workspace/worktrees/<its thread ID>. Returns the subthread and its queued turn. ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
+      description: `Start a subthread with its first message. It runs in the husk of its parent thread, with the parent's project, repo, terminal, portals, and services, and it gets the parent's members. It makes no husk. parentThreadId: the parent, a thread that you can send to (a member, or a public-read-write thread). An agent in a husk can omit it: the parent is then your thread. A call with an MCP token must give it. Only the creator of the thread that owns the husk can do this: another user gets forbidden. An archived parent gets thread-archived. If the husk is paused or stopped, the subthread's first turn wakes it, as a turn of the owner does. The turns of the threads in one husk run one at a time, or at the same time if the husk's runner can. A subthread starts in /workspace/repo: tell it in the message what to do, such as to make its own worktree with git worktree add /workspace/worktrees/<its thread ID> -b <branch>. In a project with no repo, /workspace/repo is an empty folder with no git: tell the subthread to work in /workspace/worktrees/<its thread ID>. Returns the subthread and its queued turn. ${HARNESS_RULES} A subthread does not take the harness of its parent: with no harness, it is claude-code. ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
       input: START_SUBTHREAD_INPUT,
       scope: "send",
       handler: async (caller, args) => {
@@ -587,7 +597,7 @@ export function mcpTools(s: Services): McpTool[] {
     },
     {
       name: "send_message",
-      description: `Send a message to a thread that you are a member of, or to a public-read-write thread, which makes you a member. A public-read thread that you are not a member of gets forbidden. Returns its turn, which waits in the queue until the thread's earlier turns end. ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
+      description: `Send a message to a thread that you are a member of, or to a public-read-write thread, which makes you a member. A public-read thread that you are not a member of gets forbidden. A message to an opencode or pi thread needs your Anthropic API key, else it gets harness-needs-api-key and makes no turn. Returns its turn, which waits in the queue until the thread's earlier turns end. ${SEND_RULES} ${NOTIFY_RULES} ${UNTRUSTED}`,
       input: SEND_INPUT,
       scope: "send",
       handler: async (caller, args) => {

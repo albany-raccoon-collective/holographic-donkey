@@ -6,6 +6,7 @@ import type {
 } from "@holographic-donkey/model-proxy";
 import { type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
+import { threadHarness } from "./harness.ts";
 
 /**
  * The control plane's storage for the model proxy (packages/model-proxy):
@@ -25,7 +26,8 @@ export class PgModelProxyStore implements ModelProxyStore {
   async findTurnToken(token: string): Promise<TurnTokenRecord | undefined> {
     const row = await one(
       this.db,
-      `SELECT tt.*, t.status FROM turn_tokens tt JOIN turns t ON t.id = tt.turn_id
+      `SELECT tt.*, t.status, th.harness FROM turn_tokens tt
+       JOIN turns t ON t.id = tt.turn_id JOIN threads th ON th.id = tt.thread_id
        WHERE tt.token_hash = $1`,
       [sha256(token)],
     );
@@ -37,8 +39,8 @@ export class PgModelProxyStore implements ModelProxyStore {
         threadId: row.thread_id as string,
         senderUserId: row.sender_user_id as string,
         expiresAt: expiresAt.toISOString(),
-        // Each thread runs Claude Code until the harness parts of #1035.
-        harness: "claude-code",
+        // The thread's harness: it cannot change, so it is not on the token row.
+        harness: threadHarness(row),
       },
       revoked:
         row.revoked_at !== null ||

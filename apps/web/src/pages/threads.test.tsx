@@ -1071,13 +1071,18 @@ describe("follow the newest content", () => {
   });
 
   const delta = (turnId: string, text: string) =>
-    claude(turnId, {
-      type: "stream_event",
-      event: {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "text_delta", text },
-      },
+    agentEvent({
+      type: "turn.event",
+      turnId,
+      events: [
+        {
+          kind: "part.delta",
+          parentCallId: null,
+          partId: "p1",
+          part: "text",
+          text,
+        },
+      ],
     });
   async function streaming() {
     const opened = await openThread();
@@ -1093,12 +1098,6 @@ describe("follow the newest content", () => {
         );
       }
       opened.socket.send(started("turn-1"));
-      opened.socket.send(
-        claude("turn-1", {
-          type: "stream_event",
-          event: { type: "message_start", message: { id: "msg_live" } },
-        }),
-      );
     });
     return opened;
   }

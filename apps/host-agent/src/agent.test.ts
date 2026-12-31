@@ -2549,6 +2549,183 @@ test("after the connection closes, the capacity timer reads nothing more (#593)"
   expect(limits.reads).toBe(reads);
 });
 
+/** The `husk.state` reports for `huskId`, in order. */
+const statesOf = (cp: FakeControlPlane, huskId = "husk-1") =>
+  cp.stateReports.filter((r) => r.huskId === huskId).map((r) => r.state);
+
+test("a paused husk whose VM is Running in Incus is reported as running within one period, and the control plane row becomes running (#1038)", async () => {
+  const logs: string[] = [];
+  const { cp, wire, agent, driver } = await setup({
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+    log: (line) => logs.push(line),
+  });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  expect(statesOf(cp).at(-1)).toBe("paused");
+  const reports = cp.stateReports.length;
+  // An incusd restart starts the frozen VM again, with no job.
+  const husk = driver.husks.get("husk-1");
+  if (!husk) throw new Error("no husk-1");
+  husk.state = "running";
+  await sleep(CAPACITY_PERIOD_MS * 1.5);
+  await settle();
+  expect(cp.stateReports.length).toBe(reports + 1);
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    state: "running",
+  });
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(logs.filter((line) => line.includes("in Incus but was"))).toEqual([
+    "husk husk-1 is running in Incus but was paused in the host agent; it is running now",
+  ]);
+  // With no drift, the next periods send no husk.state.
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(cp.stateReports.length).toBe(reports + 1);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a drift read changes no husk with a running job, and no husk whose Incus state is not running, paused, or stopped (#1038)", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  let hold = false;
+  const driver = new FakeDriver({
+    before: async (action) => {
+      if (hold && action === "reclaim") await held;
+    },
+  });
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  const husk = driver.husks.get("husk-1");
+  if (!husk) throw new Error("no husk-1");
+  // A VM that Incus shows in a transition maps to "creating": no change.
+  husk.state = "creating";
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  husk.state = "running";
+
+  // A pause job holds the lock while the VM is Stopped in Incus.
+  hold = true;
+  const reports = cp.stateReports.length;
+  const pause = cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  husk.state = "stopped";
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(cp.stateReports.length).toBe(reports);
+  release();
+  expect(outcome(await pause)).toBe("ok");
+  expect(statesOf(cp).slice(reports - cp.stateReports.length)).toEqual([
+    "paused",
+  ]);
+  expect(statesOf(cp)).not.toContain("stopped");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a drift read changes no husk that took a lock while the list was read (#1038)", async () => {
+  const driver = new FakeDriver();
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  // Incus answers "Running" before a pause freezes the VM, and the answer
+  // comes after the pause is done.
+  let gate!: () => void;
+  let gated = false;
+  const list = driver.list.bind(driver);
+  driver.list = async () => {
+    const listed = await list();
+    if (!gated) {
+      gated = true;
+      await new Promise<void>((r) => {
+        gate = r;
+      });
+    }
+    return listed;
+  };
+  await until(() => gated);
+  expect(
+    outcome(await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })),
+  ).toBe("ok");
+  gate();
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("paused");
+  expect(statesOf(cp).at(-1)).toBe("paused");
+  expect(statesOf(cp).filter((s) => s === "running")).toHaveLength(1);
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a drift read that cannot read the Incus list changes nothing (#1038)", async () => {
+  const logs: string[] = [];
+  const driver = new FakeDriver();
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+    log: (line) => logs.push(line),
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  const reports = cp.stateReports.length;
+  driver.list = async () => {
+    throw new Error("Error: The incus daemon doesn't appear to be started");
+  };
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  expect(cp.stateReports.length).toBe(reports);
+  expect(logs).toContain(
+    "cannot read the husk states: Error: The incus daemon doesn't appear to be started",
+  );
+  expect(wire.invalid).toEqual([]);
+});
+
+test("after a reconnect, the host agent reads the Incus states and sends the drift before the first capacity report (#1038)", async () => {
+  // The default period is 60 s, so only the reconnect reads the list.
+  const { cp, wire, agent, driver } = await setup();
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+  const processes = driver.processes.filter((p) => !p.killed);
+  expect(processes.length).toBeGreaterThan(0);
+  // The VM stops with no job, such as after a crash of the guest.
+  const husk = driver.husks.get("husk-1");
+  if (!husk) throw new Error("no husk-1");
+  husk.state = "stopped";
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("running");
+
+  wire.drop();
+  await settle();
+  const cp2 = new FakeControlPlane({ tokens: projectTokens });
+  const wire2 = link(cp2);
+  expect((await agent.connect(wire2.hostEnd)).type).toBe("register.accepted");
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(statesOf(cp2)).toEqual(["stopped"]);
+  const frames = wire2.state.framesFromHost.filter(
+    (frame): frame is string => typeof frame === "string",
+  );
+  const stateAt = frames.findIndex((frame) => frame.includes('"husk.state"'));
+  const capacityAt = frames.findIndex((frame) => frame.includes('"capacity"'));
+  expect(stateAt).toBeGreaterThan(-1);
+  expect(stateAt).toBeLessThan(capacityAt);
+  // A stopped husk keeps no token relay and no services watcher.
+  expect(processes.every((p) => p.killed)).toBe(true);
+  expect([...wire.invalid, ...wire2.invalid]).toEqual([]);
+});
+
 test("with a running count, a host allows the count and one more awake husk while no build runs, and a pause frees a slot", async () => {
   const { cp, wire, driver } = await setup({ runningHusks: 1 });
   expect(outcome(await cp.sendJob("chocolate", spawnOf("a")))).toBe("ok");

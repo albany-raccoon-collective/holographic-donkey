@@ -36,6 +36,11 @@ export interface CredentialRejection {
   status: number | null;
   /** A reason for the turn's `failed` outcome. It never holds a credential. */
   reason: string;
+  /**
+   * `harness-needs-api-key` when the turn's harness may not use a
+   * subscription credential and the sender has no API key (#1063).
+   */
+  code?: "harness-needs-api-key";
 }
 
 /** The storage the model proxy uses. The control plane implements it. */

@@ -88,7 +88,7 @@ export async function rerunFailedJobs(
     "write",
   );
   const project = await one<{
-    repo: string;
+    repo: string | null;
     installation_id: number | string | null;
     deleted_at: Date | string | null;
   }>(
@@ -99,6 +99,12 @@ export async function rerunFailedJobs(
   if (!project) throw new HttpError("not-found", "No such thread.");
   if (project.deleted_at) {
     throw refuse("thread-deleted", "The project is deleted.");
+  }
+  if (project.repo === null) {
+    throw refuse(
+      "project-has-no-repo",
+      "The project has no repo, so it has no CI runs.",
+    );
   }
   const github = s.github;
   if (!github || !project.installation_id) {

@@ -41,10 +41,9 @@ const NESTED_SIZE = { cpus: 4, memoryMiB: 8192, diskGiB: 30 };
 
 export const toProject = (row: Row): Omit<ProjectView, "template"> => ({
   id: row.id as string,
-  // The projects table gets a name column in part 3 of #1032.
-  name: (row.name as string | null | undefined) ?? null,
-  repo: row.repo as string,
-  baseBranch: row.base_branch as string,
+  name: (row.name as string | null) ?? null,
+  repo: (row.repo as string | null) ?? null,
+  baseBranch: (row.base_branch as string | null) ?? null,
   huskSize: row.husk_size as HuskSize,
   githubIdentity: row.github_identity as ProjectView["githubIdentity"],
   nestedIncus: row.nested_incus as boolean,
@@ -154,6 +153,18 @@ async function branchRules(s: Services, row: Row): Promise<BranchRules> {
   }
 }
 
+/**
+ * Refuses a request that needs a repo, for a project with no repo (#1032):
+ * 409 `project-has-no-repo`. `what` names the action, as in "Branch rules".
+ */
+export function needRepo(row: Row, what: string): void {
+  if (row.repo !== null) return;
+  throw new HttpError(
+    "project-has-no-repo",
+    `${what} need a repo, and this project has no repo.`,
+  );
+}
+
 /** The repo as the user's GitHub connection reaches it, or 403 repo-not-reachable. */
 async function reachable(s: Services, userId: string, repo: string) {
   const repos = await reachableRepos(s, userId);
@@ -239,6 +250,7 @@ export async function updateProject(
   input: UpdateProjectRequest,
 ): Promise<ProjectView> {
   const row = await ownedProject(s, userId, id);
+  if (row.repo === null) return updateNoRepo(s, row, input);
   // A re-point (#208): the same GitHub repo under a new name, or in a
   // new installation. A project from before repo IDs saves its ID here.
   const oldRepo = row.repo as string;
@@ -307,6 +319,64 @@ export async function updateProject(
   return projectView(s, updated as Row);
 }
 
+/**
+ * `updateProject` for a project with no repo (#1032). A repo cannot be added
+ * later, and a base branch and nested Incus need a repo, so `repo`,
+ * `baseBranch`, and `nestedIncus: true` get 409 `project-has-no-repo`. The
+ * other fields change as for a project with a repo. No template build starts.
+ */
+async function updateNoRepo(
+  s: Services,
+  row: Row,
+  input: UpdateProjectRequest,
+): Promise<ProjectView> {
+  if (input.repo !== undefined) {
+    throw new HttpError(
+      "project-has-no-repo",
+      "This project has no repo, and a repo cannot be added to it. Make a new project with the repo.",
+    );
+  }
+  if (input.baseBranch !== undefined) {
+    throw new HttpError(
+      "project-has-no-repo",
+      "baseBranch: a base branch needs a repo, and this project has no repo.",
+    );
+  }
+  if (input.nestedIncus === true) {
+    throw new HttpError(
+      "project-has-no-repo",
+      "nestedIncus: nested Incus needs a repo, and this project has no repo.",
+    );
+  }
+  const size = input.huskSize ?? (row.husk_size as HuskSize);
+  if (input.huskSize) await checkHuskSize(s, size, false);
+  const updated = await one(
+    s.db,
+    `UPDATE projects SET husk_size = $2::text::jsonb, github_identity = $3
+       WHERE id = $1 RETURNING *`,
+    [row.id, JSON.stringify(size), input.githubIdentity ?? row.github_identity],
+  );
+  return projectView(s, updated as Row);
+}
+
+/** `POST /api/projects` with no repo (#1032): no GitHub check, no build. */
+async function createNoRepo(
+  s: Services,
+  userId: string,
+  name: string,
+  huskSize: HuskSize | undefined,
+): Promise<CreateProjectResponse> {
+  const size = huskSize ?? DEFAULT_SIZE;
+  if (huskSize) await checkHuskSize(s, size, false);
+  const row = await one(
+    s.db,
+    `INSERT INTO projects (id, owner_user_id, name, repo, base_branch, husk_size, github_identity, installation_id, created_at, github_repo_id, nested_incus)
+     VALUES ($1, $2, $3, NULL, NULL, $4::text::jsonb, 'creator', NULL, $5, NULL, false) RETURNING *`,
+    [crypto.randomUUID(), userId, name, JSON.stringify(size), s.now()],
+  );
+  return { project: await projectView(s, row as Row), branchRules: null };
+}
+
 export function projectRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
   return [
@@ -325,12 +395,18 @@ export function projectRoutes(s: Services): Route[] {
       access: ["active"],
       handler: async (ctx) => {
         const input = await body(ctx, CreateProjectRequestSchema);
-        // A project with no repo comes in part 3 of #1032. Until then, a
-        // create needs a repo, as before.
+        // The schema makes sure that a create with no repo has a name, and
+        // no base branch, GitHub identity, or nested Incus (#1032).
         if (input.repo === undefined) {
-          throw new HttpError("invalid-request", "repo: a repo is required.", {
-            issues: [{ path: ["repo"], message: "a repo is required." }],
-          });
+          return json(
+            await createNoRepo(
+              s,
+              user(ctx).id,
+              input.name as string,
+              input.huskSize,
+            ),
+            201,
+          );
         }
         const found = await reachable(s, user(ctx).id, input.repo);
         const nested = input.nestedIncus ?? false;
@@ -339,8 +415,8 @@ export function projectRoutes(s: Services): Route[] {
         if (input.huskSize || nested) await checkHuskSize(s, size, nested);
         const row = await one(
           s.db,
-          `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at, github_repo_id, nested_incus)
-           VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9, $10) RETURNING *`,
+          `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity, installation_id, created_at, github_repo_id, nested_incus, name)
+           VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9, $10, $11) RETURNING *`,
           [
             crypto.randomUUID(),
             user(ctx).id,
@@ -352,6 +428,7 @@ export function projectRoutes(s: Services): Route[] {
             s.now(),
             found.id,
             nested,
+            input.name ?? null,
           ],
         );
         await s.templates.projectCreated(row?.id as string);
@@ -380,13 +457,17 @@ export function projectRoutes(s: Services): Route[] {
       method: "GET",
       pattern: "/api/projects/:id/branch-rules",
       access: ["active"],
-      handler: async (ctx) =>
-        json({
-          branchRules: await branchRules(
-            s,
-            await ownedProject(s, user(ctx).id, ctx.params.id as string),
-          ),
-        } satisfies BranchRulesResponse),
+      handler: async (ctx) => {
+        const row = await ownedProject(
+          s,
+          user(ctx).id,
+          ctx.params.id as string,
+        );
+        needRepo(row, "Branch rules");
+        return json({
+          branchRules: await branchRules(s, row),
+        } satisfies BranchRulesResponse);
+      },
     },
     {
       method: "PATCH",
@@ -412,6 +493,7 @@ export function projectRoutes(s: Services): Route[] {
           user(ctx).id,
           ctx.params.id as string,
         );
+        needRepo(row, "Setup template builds");
         await s.templates.rebuild(row.id as string);
         return json(
           { project: await projectView(s, row) } satisfies ProjectResponse,

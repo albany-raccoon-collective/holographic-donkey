@@ -53,7 +53,7 @@ A request with no valid session gets 401 `unauthenticated`. A request in the wro
 | 401 | `unauthenticated`, `invalid-credentials` |
 | 403 | `origin-mismatch`, `host-mismatch`, `csrf-invalid`, `second-factor-required`, `reauth-required`, `forbidden`, `repo-not-reachable` |
 | 404 | `not-found`, `invite-invalid`, `user-not-found` |
-| 409 | `conflict`, `store-full`, `username-taken`, `last-second-factor`, `github-not-connected`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `pin-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived`, `thread-deleted`, `husk-is-shared`, `husk-size-too-large` |
+| 409 | `conflict`, `store-full`, `username-taken`, `last-second-factor`, `github-not-connected`, `project-has-no-repo`, `anthropic-credential-missing`, `turn-ended`, `project-has-threads`, `thread-has-subthreads`, `repo-mismatch`, `too-many-secrets`, `not-blocked`, `portal-limit`, `pin-limit`, `turn-active`, `sender-at-cap`, `subscription-limit`, `github-unavailable`, `thread-archived`, `thread-deleted`, `husk-is-shared`, `husk-size-too-large` |
 | 413 | `result-too-large`, for an MCP tool result only; `store-value-too-large`, for a `store_put` value only |
 | 415 | `unsupported-media-type` |
 | 429 | `rate-limited`, with a `Retry-After` header and `retryAfterSeconds` in the body |
@@ -69,7 +69,9 @@ Timestamps are ISO 8601 strings in UTC. IDs are strings.
 type User = { id: string; username: string; displayName: string; isAdmin: boolean };
 type HuskSize = { cpus: number; memoryMiB: number; diskGiB: number };
 type Project = {
-  id: string; repo: string; baseBranch: string; huskSize: HuskSize;
+  id: string; name: string | null; // #1032: the label that the creator gave; required on create with no repo
+  repo: string | null; baseBranch: string | null; // null for a project with no repo (#1032); see **Projects with no repo** below
+  huskSize: HuskSize;
   githubIdentity: "creator" | "bot"; ownerUserId: string; createdAt: string;
   nestedIncus: boolean; // #422: the template installs Incus, so husks can launch VMs; off by default. A new husk of such a project goes only to a host of kind vm (#809): with no VM host online and a container host online, the turn fails at once with a reason that names nested Incus and container hosts; with no host online, it waits for room. Its setup templates build only on VM hosts too (#822): with no VM host online, no build starts, and the first husk on a VM host builds its template
   template: Template | null; // null until the first build starts
@@ -96,7 +98,7 @@ type Turn = {
   usage: Usage; // billed to senderUserId
 };
 type Thread = {
-  id: string; projectId: string; repo: string; title: string;
+  id: string; projectId: string; repo: string | null; title: string; // repo: null for a project with no repo (#1032)
   creatorUserId: string; members: User[];
   parentThreadId: string | null; // the thread whose agent started this thread in a husk call (#370); null for a thread that a person started. For display and cleanup only: nothing goes from a parent to its children.
   depth: number; // the distance to the farthest ancestor (#371): 0 for a thread that a person started, else the parent's depth plus 1 when a husk call starts it. Depth has no cap.
@@ -475,7 +477,7 @@ type ReceivedMessage = {
     threadId: string; threadTitle: string;
     turnId: string | null; // the sending turn, null for an MCP token
     senderUserId: string; senderUsername: string;
-    projectId: string; repo: string;
+    projectId: string; repo: string; // "" for a project with no repo (#1032), so an older peer-channel still parses it
     hopCount: number; inReplyTo: string | null;
   };
 };
@@ -676,7 +678,7 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | Method and path | Body | Response | Notes |
 | --- | --- | --- | --- |
 | `GET /api/projects` | | `{ projects: Project[] }` | |
-| `POST /api/projects` | `{ repo, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | 201 `{ project, branchRules }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }` (`{ cpus: 4, memoryMiB: 8192, diskGiB: 30 }` with `nestedIncus`), `creator`, `false`. A size that no host can hold, also the `nestedIncus` default, gets 409 `husk-size-too-large`; see **Husk size limit** below. 403 `repo-not-reachable`, 409 `github-not-connected`. |
+| `POST /api/projects` | `{ name?, repo?, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | 201 `{ project, branchRules }` | Defaults: the repo's default branch, `{ cpus: 2, memoryMiB: 4096, diskGiB: 20 }` (`{ cpus: 4, memoryMiB: 8192, diskGiB: 30 }` with `nestedIncus`), `creator`, `false`. A size that no host can hold, also the `nestedIncus` default, gets 409 `husk-size-too-large`; see **Husk size limit** below. 403 `repo-not-reachable`, 409 `github-not-connected`. |
 | `GET /api/projects/:id` | | `{ project }` | |
 | `GET /api/projects/:id/branch-rules` | | `{ branchRules }` | Owner only. `branchRules` is `{ status: "read", forcePushBlocked, deletionBlocked, forcePushBypass, deletionBypass, fullCheck }`, or `{ status: "unknown" }` when the server cannot read the base branch's GitHub rules (#43). `*Blocked` is true only if GitHub blocks the action for everyone. `*Bypass` lists the rules that block the action but that some actors can bypass: `"ruleset"` (a bypass list) or `"classic"` (classic protection without `enforce_admins`). `fullCheck` is false if the server could not read classic protection or a ruleset's bypass list, so the answer is from the rulesets only (#295). `POST /api/projects` returns `branchRules` next to `project` too. |
 | `PATCH /api/projects/:id` | `{ repo?, baseBranch?, huskSize?, githubIdentity?, nestedIncus? }` | `{ project }` | A change of `nestedIncus` rebuilds the project's setup templates, and no husk copies a template built with the other setting. Husks that exist keep their template; only new husks get the new setting. Turning it on without `huskSize` raises each part of the size to at least 4 CPU, 8192 MiB, and 30 GiB; turning it off keeps the size. `repo` re-points the project after its GitHub repo moved or was renamed; see **Re-point** below. A change of `huskSize` rebuilds nothing: the next new husk gets the new size, also when it copies a ready setup template, because the host sets the size on the copy. Husks that exist keep their size until they are made again (#790). A size that no host can hold, also the raise when `nestedIncus` turns on, gets 409 `husk-size-too-large`; see **Husk size limit** below. The MCP tool `update_project` calls the same code. 403 `repo-not-reachable`, 409 `repo-mismatch`, 409 `github-not-connected`. |
@@ -684,6 +686,15 @@ A project belongs to the user who made it. Only the owner can see or change it.
 | `POST /api/projects/:id/rebuild` | `{}` | 202 `{ project }` | Builds the project's setup template again at the base branch's head, on each connected host that has a template of the project. A build that already runs on a host is not started again. |
 
 **Setup templates.** Each host keeps a template of each project: a stopped VM after the repo's `.agents/setup` ran. A new husk copies the newest ready template on its host, also while a newer build runs. The server builds a template when the project is made, when a husk needs one on a host that has none, when the base branch moves, and on `rebuild`. It reads the base branch every 5 minutes for projects with a thread used in the last 7 days. While a project has no ready template on the husk's host, its turn stays `queued` with `waiting: "template"`. If the newest build failed and no template is ready, the husk starts without setup, and `template.reason` says why the build failed. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437).
+
+**Projects with no repo.** A `POST /api/projects` with no `repo` makes a project with no repo (#1032).
+It needs `name`. `baseBranch`, `githubIdentity`, and `nestedIncus: true` then get 400 `invalid-request`.
+The server does not check the GitHub connection, so a user with no GitHub connection can make it.
+The response has `branchRules: null`, and the project has `repo: null`, `baseBranch: null`, and `template: null`.
+No setup template builds for it: a new husk starts from `HUSK_TEMPLATE` at once, with no clone.
+Its husks get no GitHub token: a git or `gh` token request gets `project-has-no-repo`, and a turn start mints no `gh` token and adds no notice.
+`GET /branch-rules`, `POST /rebuild`, `submit_review`, `subscribe_github`, and `rerun_failed_jobs` get 409 `project-has-no-repo`.
+`PATCH` and `update_project` refuse `repo`, `baseBranch`, and `nestedIncus: true` with 409 `project-has-no-repo`, because a repo cannot be added later. The other fields change as for a project with a repo.
 
 **Re-point.** The project saves GitHub's numeric repo ID, which stays the same when a repo moves or is renamed. A `repo` in `PATCH` must be a repo that the owner's GitHub connection reaches, with the saved ID; another repo fails with `repo-mismatch`. A project made before repo IDs takes the ID of the repo at its first re-point. The server saves the new name and app installation, keeps the threads, and builds the setup template again. Husks cloned before the re-point keep the old remote URL, which GitHub redirects: their token requests with an earlier name of the project get a token for the current repo.
 

@@ -38,6 +38,7 @@ export type SubmitReviewInput = z.infer<typeof SubmitReviewInputSchema>;
 /** Why the server refused a review. Each refusal message starts with it. */
 export type ReviewRefusal =
   | "not-in-husk"
+  | "no-repo"
   | "no-app"
   | "pr-not-found"
   | "fork"
@@ -296,7 +297,7 @@ async function run(
   const threadId = caller.husk.threadId;
   const project = await one<{
     id: string;
-    repo: string;
+    repo: string | null;
     installation_id: number | string | null;
   }>(
     s.db,
@@ -305,6 +306,15 @@ async function run(
     [threadId],
   );
   if (!project) throw new HttpError("not-found", "No such thread.");
+  // A project with no repo (#1032) has no pull requests. The audit row keeps
+  // repo: null.
+  if (project.repo === null) {
+    throw refuse(
+      "project-has-no-repo",
+      "no-repo",
+      "The project has no repo, so it has no pull request to review.",
+    );
+  }
   const repo = project.repo;
   setRepo(repo);
   const github = s.github;

@@ -92,6 +92,10 @@ export const TURN_EVENTS_DROPPED_KIND = "turn-events-dropped";
 export const OLD_RUNNER_EFFORT_KIND = "old-runner-effort";
 
 /** The `thread_notices.kind` when a turn runs with no GitHub token because its sender has no GitHub connection (#755). */
+/** The refusal of a GitHub token for a husk of a project with no repo (#1032). */
+export const NO_REPO_TOKEN_MESSAGE =
+  "This project has no repo, so its husks get no GitHub token.";
+
 export const NO_GITHUB_ACCESS_KIND = "no-github-access";
 
 /** The notice for a turn of a sender with no GitHub connection (#755). */
@@ -2383,7 +2387,11 @@ export class Turns {
     request: TokenRequest,
   ): Promise<TokenResponse["response"]> {
     const refuse = (
-      code: "no-active-turn" | "repo-not-allowed" | "unavailable",
+      code:
+        | "no-active-turn"
+        | "repo-not-allowed"
+        | "unavailable"
+        | "project-has-no-repo",
       message: string,
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     const husk = await one(
@@ -2433,6 +2441,11 @@ export class Turns {
       };
     }
     const { repo, permission } = request.request;
+    // A project with no repo (#1032) gets no GitHub token: no clone, no
+    // push, and no `gh` token.
+    if (husk.repo === null) {
+      return refuse("project-has-no-repo", NO_REPO_TOKEN_MESSAGE);
+    }
     // The `gh` token (#269) has its own path. It never goes to the git path
     // below, which serves a clone before a turn runs and caches tokens for
     // the husk.
@@ -2534,6 +2547,8 @@ export class Turns {
   ): Promise<MintedToken | { refused: string; noConnection?: true }> {
     const github = this.deps.github;
     if (!github) return { refused: "No GitHub App is configured." };
+    // The callers refuse a project with no repo (#1032) first.
+    if (project.repo === null) return { refused: NO_REPO_TOKEN_MESSAGE };
     if (project.github_identity === "bot") {
       if (!project.installation_id) {
         return { refused: "The project has no app installation." };
@@ -2616,7 +2631,11 @@ export class Turns {
     turnId: string | undefined,
   ): Promise<TokenResponse["response"]> {
     const refuse = (
-      code: "no-active-turn" | "repo-not-allowed" | "unavailable",
+      code:
+        | "no-active-turn"
+        | "repo-not-allowed"
+        | "unavailable"
+        | "project-has-no-repo",
       message: string,
     ): TokenResponse["response"] => ({ ok: false, error: { code, message } });
     if (turnId === undefined) {
@@ -2900,7 +2919,9 @@ export class Turns {
     turnId: string,
     user: string,
   ): Promise<void> {
-    if (!this.deps.github) return;
+    // A project with no repo (#1032) has no gh token: no mint, no log, and
+    // no notice. `turn.start` then sends `ghToken: null`.
+    if (!this.deps.github || thread.repo === null) return;
     let minted: Awaited<ReturnType<Turns["githubToken"]>>;
     try {
       minted = await this.githubToken(thread, "gh", user);
@@ -3753,8 +3774,8 @@ export class Turns {
         : undefined;
     const project: Project = {
       id: thread.project_id as string,
-      repo: thread.repo as string,
-      baseBranch: thread.base_branch as string,
+      repo: (thread.repo as string | null) ?? null,
+      baseBranch: (thread.base_branch as string | null) ?? null,
       huskSize: size,
       githubIdentity: thread.github_identity as Project["githubIdentity"],
       nestedIncus: thread.nested_incus as boolean,

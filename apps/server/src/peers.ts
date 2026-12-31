@@ -844,7 +844,9 @@ async function inbox(s: Services, peerId: string): Promise<ReceivedMessage[]> {
       senderUserId: row.sender_user_id as string,
       senderUsername: row.username as string,
       projectId: row.project_id as string,
-      repo: row.repo as string,
+      // "" for a project with no repo (#1032): a peer with an older
+      // peer-channel needs a string.
+      repo: (row.repo as string | null) ?? "",
       hopCount: Number(row.hop_count),
       inReplyTo: (row.in_reply_to as string | null) ?? null,
     },

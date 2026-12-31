@@ -13,6 +13,10 @@ This page tells you how a thread and its husk start, sleep, stop, come back, and
   "Retrying the model call" means that a model call failed and the harness tries it again.
   "Compacting the context" and "Compacted the context" mean that the harness shortens the session to make room in the model's context.
   Other status lines are notices from the harness, such as a permission question.
+- A thread has a harness: the agent CLI that runs its turns. It is `claude-code` (the default), `opencode`, or `pi`. You choose it when you start the thread, and it cannot change.
+- An `opencode` or `pi` thread needs an Anthropic API key in Settings. Only `claude-code` can use a Claude subscription.
+  A start of such a thread, or a message to it, without an API key gets `harness-needs-api-key`. A wake, a peer message, or a GitHub event turn whose sender has no API key fails with the same text.
+- A turn of an `opencode` or `pi` thread fails with "<harness> is not installed in this husk" if the husk's runner cannot run that harness.
 - The husk starts with the first message, not when you make the thread.
 - The husk has a state: creating, running, paused, stopped, deleting, deleted, or failed.
 - When the server makes a new husk for a thread, it restores the saved work of the thread's earlier husk.
@@ -70,8 +74,9 @@ Push a branch to GitHub to keep work safe in all cases.
 
 The `hd` MCP server has these tools for threads and husks:
 
-- `start_thread`: `projectId`, `title` (optional), `turnId` (a new UUID), `text`, and optional `model`, `effort`, and `notify`.
-- `send_message`: `threadId`, `turnId`, `text`, and the same optional fields.
+- `start_thread`: `projectId`, `title` (optional), `turnId` (a new UUID), `text`, and optional `model`, `effort`, `notify`, and `harness`.
+  To start an `opencode` or `pi` thread, give `harness: "opencode"` or `harness: "pi"`. `POST /api/threads` takes the same `harness`.
+- `send_message`: `threadId`, `turnId`, `text`, and optional `model`, `effort`, and `notify`.
 - `list_threads`: `archived`, `deleted`, `public`, and `offset` for the next page.
 - `get_thread`: `threadId`. It gives the husk state, the turns, and the notices.
 - `read_events`: `threadId`, `afterSeq`, and `view` (`"text"` keeps only the main parts).

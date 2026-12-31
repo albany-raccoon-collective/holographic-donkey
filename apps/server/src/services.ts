@@ -7,6 +7,8 @@ import type { Config } from "./config.ts";
 import type { SecretBox } from "./crypto.ts";
 import type { Db } from "./db.ts";
 import type { Discord } from "./discord.ts";
+import type { DiscordSubscriptions } from "./discord-events.ts";
+import type { DiscordGateway } from "./discord-gateway.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import type { GithubEventStore, GithubPoller } from "./github-events.ts";
@@ -62,5 +64,9 @@ export interface Services {
   integrations: Integrations;
   /** The Discord bot and the channel allowlists (#496). */
   discord: Discord;
+  /** The Discord gateway source (#1047). Not started until `start()`. */
+  discordGateway: DiscordGateway;
+  /** Thread subscriptions to Discord channels (#1047). */
+  discordSubscriptions: DiscordSubscriptions;
   now: () => Date;
 }

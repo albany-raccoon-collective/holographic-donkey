@@ -18,6 +18,12 @@ import type { Config } from "./config.ts";
 import { type SecretBox, safeEqual, sha256 } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
 import { Discord } from "./discord.ts";
+import { DiscordSubscriptions } from "./discord-events.ts";
+import {
+  DiscordGateway,
+  type GatewayConnect,
+  type GatewayTimers,
+} from "./discord-gateway.ts";
 import {
   type SocketHooks,
   type StreamMessage,
@@ -106,6 +112,13 @@ export interface AppDeps {
   socketHooks?: SocketHooks;
   /** Where the integrations' OAuth and MCP requests go. Tests use a fake. */
   integrationFetch?: typeof fetch;
+  /** The Discord gateway's socket, timers, and URL (#1047). Tests use fakes. */
+  discordGateway?: {
+    connect?: GatewayConnect;
+    timers?: GatewayTimers;
+    url?: string;
+    random?: () => number;
+  };
 }
 
 type ThreadStreamData = {
@@ -320,6 +333,20 @@ export function createApp(deps: AppDeps): App {
     agentLimits: () => config.agentLimits,
     now,
   });
+  const discordGateway = new DiscordGateway({
+    db,
+    discord,
+    log,
+    now,
+    onRecorded: () => wakes.kick(),
+    ...deps.discordGateway,
+  });
+  discord.onBotChanged = () => discordGateway.restart();
+  const discordSubscriptions = new DiscordSubscriptions({
+    db,
+    now,
+    onThreadChanged: (threadId) => turns.onThreadChanged?.(threadId),
+  });
   const githubSubscriptions = new GithubSubscriptions({
     db,
     turns,
@@ -349,6 +376,8 @@ export function createApp(deps: AppDeps): App {
     store: new ObjectStore({ db, now }),
     integrations,
     discord,
+    discordGateway,
+    discordSubscriptions,
     githubEvents,
     githubPoller,
     githubSubscriptions,
@@ -1044,6 +1073,7 @@ export function createApp(deps: AppDeps): App {
       templates.close();
       githubPoller.close();
       githubSubscriptions.close();
+      discordGateway.stop();
       wakes.close();
       hub.closeAll();
     },

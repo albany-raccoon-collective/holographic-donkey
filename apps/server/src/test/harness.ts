@@ -469,6 +469,8 @@ export async function startServer(
     mcpTools?: AppDeps["mcpTools"];
     /** The integrations that the server serves (#495). Default: none. */
     integrations?: Config["integrations"];
+    /** The Discord gateway's fakes (#1047). Default: a socket that refuses, so no test reaches Discord. */
+    discordGateway?: AppDeps["discordGateway"];
   } = {},
   kept?: Kept,
 ): Promise<Harness> {
@@ -531,6 +533,11 @@ export async function startServer(
     hostAwayTimerMs: options.hostAwayTimerMs,
     mcpTools: options.mcpTools,
     anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
+    discordGateway: options.discordGateway ?? {
+      connect: () => {
+        throw new Error("No test reaches the real Discord gateway.");
+      },
+    },
   });
   const web = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.web });
   const husk = Bun.serve({ hostname: "127.0.0.1", port: 0, ...app.husk });

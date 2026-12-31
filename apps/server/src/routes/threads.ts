@@ -28,6 +28,7 @@ import { z } from "zod";
 import { toUser } from "../auth/sessions.ts";
 import type { LifecycleSettings } from "../config.ts";
 import { type Db, one, type Row } from "../db.ts";
+import { DiscordSubscriptions } from "../discord-events.ts";
 import { GithubSubscriptions } from "../github-subscriptions.ts";
 import { canBillHarness, threadHarness } from "../harness.ts";
 import {
@@ -938,6 +939,7 @@ export async function archiveThread(
     // An event message would unarchive the thread, so the archive ends its
     // GitHub subscriptions, in the commit that archives it (#579).
     await GithubSubscriptions.endForThread(tx, id, "archived", s.now());
+    await DiscordSubscriptions.endForThread(tx, id, "archived", s.now());
     return set.length > 0;
   });
   if (changed === undefined) {
@@ -1257,6 +1259,12 @@ export function threadRoutes(s: Services): Route[] {
             // does not bring the keys back.
             await purgeThreadStore(tx, thread.id as string);
             await GithubSubscriptions.endForThread(
+              tx,
+              thread.id as string,
+              "deleted",
+              s.now(),
+            );
+            await DiscordSubscriptions.endForThread(
               tx,
               thread.id as string,
               "deleted",

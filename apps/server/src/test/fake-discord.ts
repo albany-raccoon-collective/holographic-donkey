@@ -96,7 +96,7 @@ export class FakeDiscord {
     [FORUM, { id: FORUM, type: 15, name: "forum", guild_id: GUILD_ID }],
     [DM, { id: DM, type: 1 }],
   ]);
-  /** The messages of each channel, newest first. */
+  /** The messages of each channel, newest first. A test that adds one keeps the order. */
   readonly messages = new Map<string, Record<string, unknown>[]>();
   /** How many of the next requests get 429. */
   rateLimited = 0;
@@ -167,6 +167,21 @@ export class FakeDiscord {
         ...echo,
       });
     }
+    if (
+      req.method === "GET" &&
+      parts[1] === "guilds" &&
+      parts[3] === "threads" &&
+      parts[4] === "active"
+    ) {
+      // The active threads of a guild (#1047): each thread channel.
+      return Response.json({
+        threads: [...this.channels.values()].filter(
+          (c) => c.guild_id === parts[2] && [10, 11, 12].includes(c.type),
+        ),
+        members: [],
+        ...echo,
+      });
+    }
     if (parts[1] !== "channels" || !parts[2]) {
       return Response.json({ message: "404: Not Found" }, { status: 404 });
     }
@@ -186,7 +201,16 @@ export class FakeDiscord {
     }
     if (req.method === "GET") {
       const limit = Number(url.searchParams.get("limit") ?? 50);
-      const list = (this.messages.get(id) ?? []).slice(0, limit);
+      const after = url.searchParams.get("after");
+      const all = this.messages.get(id) ?? [];
+      // With after, Discord gives the oldest `limit` messages after it,
+      // newest first (#1047).
+      const list =
+        after === null
+          ? all.slice(0, limit)
+          : all
+              .filter((m) => BigInt(m.id as string) > BigInt(after))
+              .slice(-limit);
       return Response.json(
         this.echoToken ? [...list, { id: "1".repeat(18), ...echo }] : list,
       );

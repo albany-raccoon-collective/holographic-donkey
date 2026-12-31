@@ -12,6 +12,11 @@ import {
   type WakeTurnOutcome,
 } from "@holographic-donkey/protocol";
 import { type Db, one, type Row } from "./db.ts";
+import {
+  discordEventView,
+  isDiscordKind,
+  matchDiscordEvent,
+} from "./discord-events.ts";
 import type { GithubEventKind } from "./github-events.ts";
 import { eventRow, eventTrust } from "./github-subscriptions.ts";
 import { canReadSql } from "./thread-access.ts";
@@ -156,13 +161,24 @@ export async function lastSeq(db: Db): Promise<number> {
  *   `husk.state`, or `thread.notice` wakes the notify thread of each queued
  *   or running turn of the event's thread whose `notify_on` has it.
  * - `turn.ended` keeps its `wake_outbox` path (`Wakes.recordTurnEnding`).
+ * - A Discord event wakes each thread of its project whose active Discord
+ *   subscription has its channel and kind (`matchDiscordEvent`, #1047).
  * The delivery checks read access (`Wakes.deliverEvents`).
  */
 async function matchEvent(tx: Db, row: Row, now: Date): Promise<void> {
   const seq = Number(row.seq);
   const kind = row.kind as EventKind;
   const threadId = row.thread_id as string | null;
-  if (threadId === null) return;
+  if (threadId === null) {
+    // A Discord event of a project wakes the threads that subscribe to its
+    // channel (#1047). A GitHub event keeps its `github_deliveries` path.
+    if (isDiscordKind(kind)) {
+      await matchDiscordEvent(tx, row, now, (thread) =>
+        queueWake(tx, thread, seq, now),
+      );
+    }
+    return;
+  }
   const fields = data(row);
   if (kind === "subscription.ended") {
     if (WAKING_END_REASONS.has(fields.reason as SubscriptionEndReason)) {
@@ -423,6 +439,7 @@ export function eventView(
   const threadId = row.thread_id as string | null;
   const kind = row.kind as EventKind;
   if (threadId === null) {
+    if (isDiscordKind(kind)) return discordEventView(row, common);
     if (row.g_seq === null || row.g_seq === undefined) return undefined;
     const github = eventRow({
       seq: row.g_seq,

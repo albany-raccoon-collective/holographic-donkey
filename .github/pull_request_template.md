@@ -8,6 +8,10 @@ Closes #
 
 <!-- The checks you ran and what they showed. Say what you could not verify. -->
 
+## User guide
+
+- [ ] A user-visible feature changed, and its page in `docs/guide/` is updated (or: no user-visible change)
+
 ## Follow-ups
 
 <!-- Issues opened for work found outside this issue's scope, or "None." -->

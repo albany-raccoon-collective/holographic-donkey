@@ -290,7 +290,11 @@ test("a current husk whose row is stopped and whose VM runs is stopped on the sw
     huskId,
   ]);
   await sweep();
+  // The reconcile of the register can still run, and then it does the
+  // stop instead of the sweep. Either way, one stop and one log line.
+  await until(() => reconcileLines().length > 0);
   expect(fake.agent.husks.get(huskId)).toBe("stopped");
+  expect(kinds(fake.jobs, huskId).filter((k) => k === "stop")).toHaveLength(1);
   expect(kinds(fake.jobs, huskId).at(-1)).toBe("stop");
   expect((await huskRow(huskId)).state).toBe("stopped");
   expect(reconcileLines()).toEqual([
@@ -388,6 +392,27 @@ test("the reconcile never stops a husk while a turn of its thread runs (#1029)",
   // A row that says paused while the turn runs, as a wrong write would.
   await h.db.query("UPDATE husks SET state = 'paused' WHERE id = $1", [huskId]);
   await fake.restart({ [huskId]: "running" });
+  await h.app.services.turns.husks.reconcile("host-1");
+  await sweep();
+  expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);
+  expect(fake.agent.husks.get(huskId)).toBe("running");
+  expect(reconcileLines()).toEqual([]);
+});
+
+test("the reconcile never stops a replaced husk while a turn runs on it (#1029)", async () => {
+  const { alice, newThread } = await setup();
+  const fake = await host();
+  const threadId = await newThread();
+  await send(alice, threadId);
+  await until(
+    async () => (await lastTurn(alice, threadId))?.status === "running",
+  );
+  const { id: huskId } = await newestHusk(threadId);
+  // A newer husk replaces the one with the running turn, and its row says
+  // paused, as a wrong write would.
+  const newer = await insertHusk(threadId, "stopped", -1_000);
+  await h.db.query("UPDATE husks SET state = 'paused' WHERE id = $1", [huskId]);
+  await fake.restart({ [huskId]: "running", [newer]: "stopped" });
   await h.app.services.turns.husks.reconcile("host-1");
   await sweep();
   expect(kinds(fake.jobs, huskId)).toEqual(["spawn"]);

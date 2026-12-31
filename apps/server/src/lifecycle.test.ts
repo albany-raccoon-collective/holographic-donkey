@@ -3222,14 +3222,10 @@ async function lateSpawnThread(
     failSpawn?: boolean;
   } = {},
 ) {
-  // The job timeout is one wall-clock time for each job, not only for the
-  // held spawn. The other spawns must finish in it, also under the load of a
-  // parallel run (#930). A spawn takes about 10 ms alone and more than 300 ms
-  // under load. The time is also long enough that the wait of the next turn
-  // does not time out when the result is held.
-  const { alice, newThread } = await setup(SHORT, {
-    jobTimeoutMs: LATE_JOB_TIMEOUT_MS,
-  });
+  // The setup jobs use the default job timeout, so that a setup job that is
+  // slow under the load of a parallel run does not fail the setup (#930,
+  // #1103). Only the held spawn gets LATE_JOB_TIMEOUT_MS, below.
+  const { alice, newThread } = await setup(SHORT);
   let restoreBroken = false;
   let spawnBroken = false;
   const fake = await host({
@@ -3267,12 +3263,16 @@ async function lateSpawnThread(
     }
     return complete(jobId, result);
   };
+  h.app.services.turns.setJobTimeoutMs(LATE_JOB_TIMEOUT_MS);
   await send(alice, threadId);
   // The held spawn fails the turn after LATE_JOB_TIMEOUT_MS.
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "failed",
     LATE_JOB_TIMEOUT_MS + 5_000,
   );
+  // The jobs after the held spawn use the default job timeout again, so the
+  // wait of the next turn does not time out when the result is held.
+  h.app.services.turns.setJobTimeoutMs(undefined);
   expect((await lastTurn(alice, threadId)).reason).toBe(HOST_TIMEOUT_REASON);
   const { id: late } = await huskOf(threadId);
   expect(late).not.toBe(first);

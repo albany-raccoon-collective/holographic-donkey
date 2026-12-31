@@ -53,10 +53,6 @@ import { SoftPasskey } from "./test/soft-passkey.ts";
 // schemas (#627). A missing or an extra field fails the parse.
 
 let h: Harness;
-beforeEach(async () => {
-  h = await startServer();
-});
-afterEach(() => h.close());
 
 /** Parses a reply body with a schema, after a check of its status. */
 function parsed<T extends z.ZodType>(
@@ -137,6 +133,13 @@ async function threadWithUsage(user: ActiveUser): Promise<string> {
 }
 
 describe("API shapes, stage 3 (#627)", () => {
+  // The shared server only for the tests in this describe. The auto-update
+  // test below starts its own server and does not wait for this one (#1101).
+  beforeEach(async () => {
+    h = await startServer();
+  });
+  afterEach(() => h.close());
+
   test("login, session, recovery, and reauth responses parse with the shared strict schemas", async () => {
     const alice = await activeUser(h, "alice");
     const client = await guest();
@@ -484,42 +487,6 @@ describe("API shapes, stage 3 (#627)", () => {
     expect(unknown.autoUpdate).toBeNull();
   });
 
-  test("the auto-update state parses with the shared strict schema", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "hd-auto-update-shape-"));
-    try {
-      const file = join(dir, "auto-update.json");
-      writeFileSync(
-        file,
-        JSON.stringify({
-          on: false,
-          lastCheck: "2026-12-15T03:50:02Z",
-          lastResult: "failed: the update failed.",
-          failed: { at: "2026-12-15T03:51:31Z", reason: "No answer." },
-          // A field that a newer script adds is dropped.
-          extra: true,
-        }),
-      );
-      // This test owns its harness and closes it after its last call. The
-      // afterEach closes only the shared one, so a late call after a timeout
-      // cannot get "Test database is closed" (#793).
-      const own = await startServer({ autoUpdateStatusFile: file });
-      try {
-        const admin = await activeUser(own, "admin", { admin: true });
-        await reauth(own, admin);
-        const state = parsed(
-          await admin.client.req("GET", "/api/admin/auto-update"),
-          200,
-          AdminAutoUpdateResponseSchema,
-        );
-        expect(state.autoUpdate?.failed?.reason).toBe("No answer.");
-      } finally {
-        await own.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test("error responses parse with the shared strict error body", async () => {
     const alice = await activeUser(h, "alice");
     const invalid = parsed(
@@ -571,4 +538,41 @@ describe("API shapes, stage 3 (#627)", () => {
     expect(limited?.error.code).toBe("rate-limited");
     expect(limited?.error.retryAfterSeconds).toBeGreaterThan(0);
   });
+});
+
+// Not in the describe above: this test owns its harness, so it does not
+// start the shared one (#1101).
+test("the auto-update state parses with the shared strict schema", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hd-auto-update-shape-"));
+  try {
+    const file = join(dir, "auto-update.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        on: false,
+        lastCheck: "2026-12-15T03:50:02Z",
+        lastResult: "failed: the update failed.",
+        failed: { at: "2026-12-15T03:51:31Z", reason: "No answer." },
+        // A field that a newer script adds is dropped.
+        extra: true,
+      }),
+    );
+    // This test owns its harness and closes it after its last call, so a
+    // late call after a timeout cannot get "Test database is closed" (#793).
+    const own = await startServer({ autoUpdateStatusFile: file });
+    try {
+      const admin = await activeUser(own, "admin", { admin: true });
+      await reauth(own, admin);
+      const state = parsed(
+        await admin.client.req("GET", "/api/admin/auto-update"),
+        200,
+        AdminAutoUpdateResponseSchema,
+      );
+      expect(state.autoUpdate?.failed?.reason).toBe("No answer.");
+    } finally {
+      await own.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

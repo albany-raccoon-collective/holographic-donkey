@@ -613,7 +613,7 @@ describe("delivery", () => {
     expect(blocks((sent[0] as TurnView).text)).toHaveLength(2);
   });
 
-  test("a batch goes as its own queued turn 5 min after its first event, also while a turn runs (#941)", async () => {
+  test("a batch goes as its own queued turn 5 min after its first event, also while a turn runs (#941), and a later batch joins it (#1044)", async () => {
     const { alice, shared, host } = await fixture({ autoComplete: false });
     await subscribe(alice, shared);
     await runningTurn(alice, shared);
@@ -642,16 +642,23 @@ describe("delivery", () => {
       [{ kind: "person", via: "web" }, "running"],
       ["github", "queued"],
     ]);
-    // A new event during the turns starts a new batch with its own wait.
+    // A new event during the turns joins the queued batch after its join
+    // wait (#1044): no second turn.
     const third = h.clock.t;
     await record(event({ excerpt: "third" }));
     await tick();
-    h.clock.t = third + MAX_BATCH_WAIT_MS - 1;
+    h.clock.t = third + JOIN - 1;
     await tick();
-    expect(await githubTurns(alice, shared)).toHaveLength(1);
-    h.clock.t = third + MAX_BATCH_WAIT_MS;
+    expect(
+      blocks((await githubTurns(alice, shared))[0]?.text ?? ""),
+    ).toHaveLength(2);
+    h.clock.t = third + JOIN;
     await tick();
-    expect(await githubTurns(alice, shared)).toHaveLength(2);
+    const joined = await githubTurns(alice, shared);
+    expect(joined).toHaveLength(1);
+    const after = blocks((joined[0] as TurnView).text);
+    expect(after).toHaveLength(3);
+    expect(after[2]).toContain("\nthird\n");
     for (const runner of host.runners.values()) runner.finishTurns();
   });
 

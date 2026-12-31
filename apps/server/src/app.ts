@@ -313,9 +313,17 @@ export function createApp(deps: AppDeps): App {
     now,
   });
   const githubEvents = new GithubEventStore(db, now);
+  const wakes = new Wakes({
+    db,
+    turns,
+    log,
+    agentLimits: () => config.agentLimits,
+    now,
+  });
   const githubSubscriptions = new GithubSubscriptions({
     db,
     turns,
+    wakes,
     log,
     botLogin: () => deps.github?.botLogin,
     hasGithub: () => deps.github !== undefined,
@@ -330,13 +338,6 @@ export function createApp(deps: AppDeps): App {
     github: deps.github,
     watched: () => githubSubscriptions.watched(),
     intervalMs: config.githubEventPollMs,
-    now,
-  });
-  const wakes = new Wakes({
-    db,
-    turns,
-    log,
-    agentLimits: () => config.agentLimits,
     now,
   });
   turns.onTurnEnding = (tx, turnId, status) =>

@@ -3073,6 +3073,56 @@ test("a failed spawn reports the husk as failed with a reason", async () => {
   expect(wire.invalid).toEqual([]);
 });
 
+test("a spawn whose VM does not answer in the boot time limit removes the VM, so it cannot boot later and run with no husk (#1029)", async () => {
+  // As the Incus driver does: the copy and `incus start` made the VM, then
+  // the wait for the guest agent timed out.
+  const driver: FakeDriver = new FakeDriver({
+    before: (action, huskId) => {
+      if (action !== "spawn") return;
+      driver.husks.set(huskId, {
+        state: "running",
+        template: "template-project-1",
+        size: project.huskSize,
+      });
+      throw new JobFailure(
+        "timeout",
+        `VM ${huskId} did not answer incus exec within 600000 ms`,
+      );
+    },
+  });
+  const { cp, agent, wire } = await setup({ driver });
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result).toMatchObject({ ok: false, error: { code: "timeout" } });
+  expect(driver.husks.has("husk-1")).toBe(false);
+  expect(driver.calls.get("remove:husk-1")).toBe(1);
+  // The husk stays failed with its reason; the control plane keeps it.
+  expect(agent.huskState("husk-1")).toBe("failed");
+  expect(cp.stateReports.at(-1)).toMatchObject({
+    huskId: "husk-1",
+    state: "failed",
+  });
+  expect(cp.stateReports.at(-1)?.reason).toContain("did not answer");
+  expect(wire.invalid).toEqual([]);
+});
+
+test("a spawn whose VM removal fails after a failed spawn logs it and still fails the husk (#1029)", async () => {
+  const logs: string[] = [];
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (action === "spawn") throw new Error("the copy broke");
+      if (action === "remove") throw new Error("incus delete broke");
+    },
+  });
+  const { cp, wire } = await setup({ driver, log: (m) => logs.push(m) });
+  const result = await cp.sendJob("chocolate", spawn);
+  expect(result.ok).toBe(false);
+  expect(cp.stateReports.at(-1)?.state).toBe("failed");
+  expect(logs).toContain(
+    "could not remove the VM of husk husk-1 after its spawn failed: incus delete broke",
+  );
+  expect(wire.invalid).toEqual([]);
+});
+
 test("a base branch that looks like a git option fails the spawn before any clone", async () => {
   const driver = new FakeDriver();
   const { cp, wire } = await setup({ driver });

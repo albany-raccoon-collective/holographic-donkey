@@ -929,6 +929,16 @@ export class HostAgent {
         void this.sendCapacity(true);
         throw error;
       }
+      // A spawn can fail after Incus made the VM, as when the guest does
+      // not answer within the boot time limit. The VM then boots later and
+      // runs with no husk that uses it (#1029). No turn ran in it, so
+      // remove it. The husk stays failed, so the control plane keeps the
+      // reason.
+      await this.driver.remove(huskId).catch((removeError) => {
+        this.log(
+          `could not remove the VM of husk ${huskId} after its spawn failed: ${errorMessage(removeError)}`,
+        );
+      });
       this.setState(huskId, "failed", `spawn failed: ${errorMessage(error)}`);
       this.roomChanged(false);
       throw error;

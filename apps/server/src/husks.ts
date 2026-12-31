@@ -7,7 +7,7 @@ import {
 import type { LifecycleSettings } from "./config.ts";
 import { type Db, one, type Row } from "./db.ts";
 import type { ThreadEvents } from "./events.ts";
-import type { HostHub } from "./hub.ts";
+import { type HostHub, moreAwake } from "./hub.ts";
 import type { Logger } from "./log.ts";
 import type { Need } from "./scheduler.ts";
 
@@ -165,6 +165,27 @@ const EVICTABLE = `h.last_interaction_at <= $2 AND h.thread_id <> $3 AND ${IDLE}
  */
 export const currentHuskId = (threadParam: string) =>
   `SELECT id FROM husks WHERE thread_id = (${huskOwnerId(threadParam)}) AND state NOT IN ('deleted', 'failed') ORDER BY created_at DESC LIMIT 1`;
+
+/**
+ * What the reconcile does with a husk VM that the host reports in `vm`
+ * (running or paused), for its row (#1029), or undefined.
+ */
+export function reconcileAction(
+  row: Row,
+  vm: string,
+): LifecycleAction | undefined {
+  const state = row.state as string;
+  if (row.spawn_timed_out_at != null) return undefined;
+  if (!["paused", "stopped", "failed", "deleted"].includes(state)) {
+    return undefined;
+  }
+  // A deleted row with a VM is more awake than its row, as a failed one.
+  if (!moreAwake(vm, state === "deleted" ? "failed" : state)) return undefined;
+  if (state === "failed" || state === "deleted" || row.replaced) {
+    return row.ran ? "stop" : "delete";
+  }
+  return state === "paused" ? "pause" : "stop";
+}
 
 /** The lifecycle action for a husk in each state, if the husk is idle. */
 const NEXT_ACTION: Record<string, LifecycleAction> = {
@@ -620,8 +641,104 @@ export class Husks {
         ),
       ),
     );
+    for (const hostId of this.deps.hub.connectedHostIds()) {
+      await this.reconcile(hostId).catch((error) =>
+        this.deps.log.error("husk reconcile failed", { hostId, error }),
+      );
+    }
     // Retries the turns that wait for room, such as after a failed eviction.
     this.deps.onRoom();
+  }
+
+  /**
+   * Brings each husk VM that the host reports as running or paused to the
+   * state of its row (#1029), after the host registers and on each sweep:
+   *
+   * - A current husk whose row is paused, and whose VM runs, is paused. A
+   *   current husk whose row is stopped is stopped.
+   * - A husk whose row is failed or deleted, or that is replaced (not the
+   *   current husk of its thread), and whose VM is more awake than its
+   *   row, is deleted if no turn ran on it, else stopped. A delete keeps
+   *   the husk's backup. A stop of a failed or deleted husk does not change
+   *   its row, so a person can restore it from the host or delete it.
+   *
+   * A husk with no row on this host, a creating, pending, or running row,
+   * or a spawn that timed out (#902) is not touched. Each action runs
+   * under the thread's lock, with no queued or running turn of the
+   * thread (current husk) or of the husk (other husks), and writes one log
+   * line with the husk ID only.
+   */
+  async reconcile(hostId: string): Promise<void> {
+    for (const { huskId, state } of this.deps.hub.reportedHusks(hostId)) {
+      if (state !== "running" && state !== "paused") continue;
+      const row = await this.reconcileRow(huskId, hostId);
+      if (!row || !reconcileAction(row, state)) continue;
+      await this.deps.lock(row.thread_id as string, async () => {
+        // Read the row and the host's report again under the lock: a wake,
+        // a sweep, or a delete can have run first.
+        const now = this.deps.hub
+          .reportedHusks(hostId)
+          .find((husk) => husk.huskId === huskId)?.state;
+        const current = await this.reconcileRow(huskId, hostId);
+        if (!current || !now || current.busy) return;
+        const action = reconcileAction(current, now);
+        if (action) await this.reconcileJob(huskId, hostId, current, action);
+      });
+    }
+  }
+
+  /** The row of a husk on the host, with what `reconcileAction` needs. */
+  private reconcileRow(huskId: string, hostId: string) {
+    return one(
+      this.deps.db,
+      `SELECT h.id, h.thread_id, h.state, h.spawn_timed_out_at,
+         h.id IS DISTINCT FROM (${currentHuskId("h.thread_id")}) AS replaced,
+         (EXISTS (SELECT 1 FROM turns t WHERE t.husk_id = h.id AND t.started_at IS NOT NULL)
+           OR h.last_work_at <> h.last_interaction_at) AS ran,
+         CASE WHEN h.id IS DISTINCT FROM (${currentHuskId("h.thread_id")})
+           THEN EXISTS (SELECT 1 FROM turns q WHERE q.husk_id = h.id
+             AND q.status IN ('queued', 'running'))
+           ELSE NOT ${IDLE} END AS busy
+       FROM husks h WHERE h.id = $1 AND h.host_id = $2`,
+      [huskId, hostId],
+    );
+  }
+
+  /** Runs the reconcile action for a husk. Call it under the thread's lock. */
+  private async reconcileJob(
+    huskId: string,
+    hostId: string,
+    row: Row,
+    action: LifecycleAction,
+  ): Promise<void> {
+    const dead = row.state === "failed" || row.state === "deleted";
+    if (action === "stop" && dead) {
+      // The row stays failed or deleted. The stop writes a backup on the
+      // host, so the work stays there.
+      const result = await runJob(
+        this.deps.hub,
+        this.deps.jobTimeoutMs,
+        hostId,
+        `stop:${huskId}:${crypto.randomUUID()}`,
+        { kind: "stop", huskId },
+      );
+      if (result === "timeout" || !result.ok) {
+        this.deps.log.warn("reconcile did not stop a husk", { huskId });
+        return;
+      }
+    } else if ((await this.run(huskId, hostId, action)) !== true) {
+      return;
+    }
+    const what =
+      action === "pause"
+        ? "paused a husk whose row is paused"
+        : action === "delete"
+          ? "deleted a replaced, failed, or deleted husk on which no turn ran"
+          : dead || row.replaced
+            ? "stopped a replaced, failed, or deleted husk on which a turn ran"
+            : "stopped a husk whose row is stopped";
+    this.deps.log.info(`reconcile ${what}`, { huskId });
+    this.deps.onThreadChanged(row.thread_id as string);
   }
 
   /**

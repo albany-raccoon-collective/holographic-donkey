@@ -1815,10 +1815,15 @@ export class Turns {
       const mask = await this.secretMask(owned.thread_id);
       report = { ...report, reason: mask.text(report.reason) };
     }
+    // A failed husk stays failed, or goes to deleted. A report of a live
+    // state for it, as after a host agent restart that lists its VM, does
+    // not make it a husk again (#1029): the reconcile deletes or stops it.
     const row = await one(
       this.deps.db,
       `UPDATE husks SET state = $2, reason = $3, updated_at = $4
-       WHERE id = $1 AND host_id = $5 AND state <> 'deleted' RETURNING thread_id`,
+       WHERE id = $1 AND host_id = $5 AND state <> 'deleted'
+         AND (state <> 'failed' OR $2 IN ('failed', 'deleted'))
+       RETURNING thread_id`,
       [
         report.huskId,
         report.state,

@@ -43,6 +43,7 @@ import {
   RUNNER_NO_START_REASON,
   TURN_TOKEN_TTL_MS,
   Turns,
+  type TurnsDeps,
 } from "./turns.ts";
 
 let h: Harness;
@@ -1331,13 +1332,34 @@ describe("efforts", () => {
   }
 
   /**
+   * Makes each later read of a turn's integrations (#495) take 100 ms. A
+   * read between the channel open and the `unsent` mark of a resent
+   * turn.start let a stop come before the mark (#1079), so the delay makes
+   * that order certain.
+   */
+  function slowIntegrations(): void {
+    const deps = (
+      h.app.services.turns as unknown as {
+        deps: Pick<TurnsDeps, "integrations">;
+      }
+    ).deps;
+    const read = deps.integrations;
+    deps.integrations = async (threadId, senderUserId) => {
+      await Bun.sleep(100);
+      return (await read?.(threadId, senderUserId)) ?? [];
+    };
+  }
+
+  /**
    * Sends a turn whose first turn.start the runner never gets, then closes
    * the channel, so the server opens a new one and sends turn.start again.
-   * With `holdResend`, the runner gets no line on the new channel.
+   * With `holdResend`, the runner gets no line on the new channel. With
+   * `slow`, the resend reads the integrations slowly.
    */
   async function resentTurn(
     runner: FakeAgentRunnerOptions,
     holdResend: boolean,
+    slow = false,
   ) {
     const { alice, threadId } = await sharedThread();
     const recording = await recordingHost(runner);
@@ -1346,6 +1368,7 @@ describe("efforts", () => {
     await send(alice, threadId, { turnId, effort: "high" });
     await until(() => recording.starts().length === 1);
     recording.gate.hold = holdResend;
+    if (slow) slowIntegrations();
     recording.channels[0]?.close("dropped");
     // The server reopens the channel after 1 s.
     await until(() => recording.channels.length === 2, 4000);
@@ -1392,6 +1415,7 @@ describe("efforts", () => {
     await h.db.query("UPDATE turns SET started_at = NULL WHERE id = $1", [
       turnId,
     ]);
+    slowIntegrations();
     gate.hold = true;
     channels[0]?.close("dropped");
     await until(
@@ -1406,15 +1430,23 @@ describe("efforts", () => {
     expect((await turns(alice, threadId))[0].status).toBe("cancelled");
     release();
     await until(() => !runner.running.has(turnId));
+    await h.app.services.turns.idle();
     expect(runner.starts.get(turnId)).toBe(1);
+    const stopAt = sent.findIndex(
+      (line) => line.type === "turn.stop" && line.turnId === turnId,
+    );
+    expect(stopAt).toBeGreaterThan(-1);
+    // No turn.start follows the stop.
     expect(
-      sent.some((line) => line.type === "turn.stop" && line.turnId === turnId),
-    ).toBe(true);
+      sent
+        .slice(stopAt)
+        .some((line) => line.type === "turn.start" && line.turnId === turnId),
+    ).toBe(false);
   });
 
   test("a cancel during the wait for the report on a resent turn.start sends no turn.start", async () => {
     const { alice, threadId, turnId, host, sent, starts, release } =
-      await resentTurn({}, true);
+      await resentTurn({}, true, true);
     // The second runner.hello is out, so the resend waits for the report.
     await until(
       () => sent.filter((line) => line.type === "runner.hello").length === 2,

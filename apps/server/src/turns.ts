@@ -4355,9 +4355,9 @@ export class Turns {
           [huskId, turnId],
         );
     // The source thread of an agent message (#370), or the peer of a peer
-    // message (#706), for its header line. Before the channel open: from
-    // the open to the `unsent` mark of a resent turn.start, nothing waits,
-    // so a stop between them is not lost.
+    // message (#706), for its header line. Before the channel open, as
+    // each read of this function: from the open to the `unsent` mark of a
+    // resent turn.start, nothing waits, so a stop between them is not lost.
     // The text now too: a wake can join a queued wake turn until the turn
     // is running (#771, W4), and this read comes after that.
     const sourceRow = await one(
@@ -4391,6 +4391,22 @@ export class Turns {
     // The newest texts only, oldest first. `total` counts all lost turns.
     lost.reverse();
     const omitted = Number(lost[0]?.total ?? 0) - lost.length;
+    // The integrations that the sender can use in this turn (#495). A
+    // failed read gives none: the turn runs without them. Before the
+    // channel open too: a read after the open let a stop of a resent
+    // turn.start come before the `unsent` mark, so the stop was lost and
+    // the turn.start went out after the turn.stop (#1079).
+    const integrations = this.deps.integrations
+      ? await this.deps
+          .integrations(threadId, turn.sender_user_id as string)
+          .catch((error: unknown) => {
+            this.deps.log.error("turn integrations not read", {
+              turnId,
+              errorName: error instanceof Error ? error.name : "unknown",
+            });
+            return [] as IntegrationName[];
+          })
+      : [];
     // A stop came while the server waited.
     if (first && !this.unsent.has(turnId)) return;
     if (!this.channels.has(huskId)) {
@@ -4405,19 +4421,6 @@ export class Turns {
       ]);
     }
     const effort = turnEffort(turn);
-    // The integrations that the sender can use in this turn (#495). A
-    // failed read gives none: the turn runs without them.
-    const integrations = this.deps.integrations
-      ? await this.deps
-          .integrations(threadId, turn.sender_user_id as string)
-          .catch((error: unknown) => {
-            this.deps.log.error("turn integrations not read", {
-              turnId,
-              errorName: error instanceof Error ? error.name : "unknown",
-            });
-            return [] as IntegrationName[];
-          })
-      : [];
     const start: TurnStart = {
       type: "turn.start",
       threadId,

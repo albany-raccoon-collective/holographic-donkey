@@ -3,6 +3,7 @@ import {
   CancelWakeupToolInputSchema,
   type ClaudeCodeTurnEvent,
   DeleteHuskToolResultSchema,
+  EVENT_KEEP_DAYS,
   ForgetHostToolInputSchema,
   ForgetHostToolResultSchema,
   ListThreadsToolInputSchema,
@@ -33,8 +34,11 @@ import {
   THREAD_SUBSCRIPTION_MAX_EXPIRY_DAYS,
   UnsubscribeThreadsToolInputSchema,
   UpdateProjectToolInputSchema,
+  WAIT_EVENTS_MAX_SECONDS,
   WAKE_MAX_LINES,
   WAKE_TEXT_MAX_CHARS,
+  type WaitEventsResult,
+  WaitEventsToolInputSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
 import type { McpScope } from "./auth/mcp-tokens.ts";
@@ -69,6 +73,7 @@ import {
 } from "./routes/threads.ts";
 import type { Services } from "./services.ts";
 import { type MessageVia, turnSources } from "./turns.ts";
+import { waitEvents, waitEventsText } from "./wait-events.ts";
 
 // The MCP tool registry (#511). This module has no HTTP code: `/mcp` (mcp.ts)
 // serves these tools for an MCP token, and #370 serves them for husk calls,
@@ -128,6 +133,12 @@ export interface McpTool {
     caller: McpCaller,
     args: Record<string, unknown>,
   ) => Promise<Record<string, unknown>>;
+  /**
+   * The text block of the result, if it is not the JSON of the structured
+   * result, as for `wait_events` (#1045). The handler keeps the text under
+   * the cap.
+   */
+  text?: (value: Record<string, unknown>) => string;
 }
 
 /** Whether a caller of this scope may see and call the tool. */
@@ -460,6 +471,20 @@ export function mcpTools(s: Services): McpTool[] {
           cutItem,
         );
       },
+    },
+    {
+      name: "wait_events",
+      description: `Wait for events in the HD event log (#1036): turn starts, turn ends, waiting turns, new subthreads, husk states, notices, ended subscriptions, and the GitHub and Discord events of your projects. Give after: the cursor of your last answer, 0 for the oldest event in the log, or "now" for only new events. The answer has the events after it, oldest first, at most limit; if none is there yet, the call waits up to timeoutSeconds (at most ${WAIT_EVENTS_MAX_SECONDS}) for one. Give the answer's cursor as after in the next call; call again at once while more is true. Delivery is at least once: drop an event whose seq you already have. expired true means that the log (${EVENT_KEEP_DAYS} days) no longer has some events after your cursor: read the state again, as with get_thread. You get only the events of threads that you can read (as read_events) and the project events, such as GitHub events, of projects that you own. threadIds, projectId, and kinds limit the events more. The text block quotes GitHub and Discord text only between boundary lines; outside authors give only the kind, the link, and a mark. ${UNTRUSTED}`,
+      input: WaitEventsToolInputSchema,
+      scope: "read",
+      handler: async (caller, args) =>
+        waitEvents(
+          s,
+          caller.userId,
+          WaitEventsToolInputSchema.parse(args),
+          MAX_RESULT_CHARS,
+        ),
+      text: (value) => waitEventsText(value as WaitEventsResult),
     },
     {
       name: "list_portals",
@@ -1200,8 +1225,9 @@ export interface ToolResult {
 const result = (
   value: Record<string, unknown>,
   isError?: true,
+  text?: string,
 ): ToolResult => ({
-  content: [{ type: "text", text: JSON.stringify(value) }],
+  content: [{ type: "text", text: text ?? JSON.stringify(value) }],
   structuredContent: value,
   ...(isError && { isError }),
 });
@@ -1271,6 +1297,7 @@ async function runTool<C>(
       caller: C,
       args: Record<string, unknown>,
     ) => Promise<Record<string, unknown>>;
+    text?: (value: Record<string, unknown>) => string;
   },
   caller: C,
   args: unknown,
@@ -1289,7 +1316,10 @@ async function runTool<C>(
     );
   }
   try {
-    return result(capped(await tool.handler(caller, parsed.data)));
+    const value = capped(await tool.handler(caller, parsed.data));
+    // A cut value has no text form: its JSON is the text.
+    const text = tool.text && value.cut !== true ? tool.text(value) : undefined;
+    return result(value, undefined, text);
   } catch (error) {
     if (error instanceof HttpError) return toolError(error);
     onError(error);

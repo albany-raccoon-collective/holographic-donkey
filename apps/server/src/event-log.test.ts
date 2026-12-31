@@ -1009,3 +1009,37 @@ test("a notify wakes for an event of its short turn whose seq comes after the tu
   expect(last.some((line) => line.includes("is now "))).toBe(false);
   for (const runner of host.runners.values()) runner.finishTurns();
 });
+
+test("a notify on a subthread's turn with husk wakes for a state of the husk that the subthread shares", async () => {
+  const { alice, n, w, host } = await fixture();
+  const call = await mcp(alice);
+  const owner = await send(alice, w);
+  const huskId = await running(owner);
+  await delivered();
+  const subTurn = crypto.randomUUID();
+  const sub = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Sub",
+    turnId: subTurn,
+    text: "Sub",
+    notify: { threadId: n, on: ["husk"] },
+  });
+  expect(sub.error).toBeUndefined();
+  await delivered();
+  expect(await wakeTurns(n)).toEqual([]);
+  // The subthread's turn is queued or running: a husk state of the owner's
+  // husk wakes N.
+  expect(["queued", "running"]).toContain((await statusOf(subTurn))?.status);
+  await h.db.query("UPDATE husks SET state = 'paused' WHERE id = $1", [huskId]);
+  await delivered();
+  const lines = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
+  expect(lines).toEqual([
+    huskStateWakeHeader({
+      title: "Watched",
+      threadId: w,
+      huskId,
+      state: "paused",
+    }),
+  ]);
+  for (const runner of host.runners.values()) runner.finishTurns();
+});

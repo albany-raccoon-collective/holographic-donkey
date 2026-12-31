@@ -11,6 +11,7 @@ import { join } from "node:path";
 import {
   type AgentRunnerOutput,
   AgentRunnerOutputSchema,
+  type ClaudeCodeTurnEvent,
   createTransportPair,
   decodeStreamFrame,
   type EnvEntry,
@@ -2617,7 +2618,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-incu
       expect(
         ch2.messages.map((m) =>
           m.type === "turn.event"
-            ? [m.seq, (m.event as { status?: string }).status]
+            ? [
+                m.seq,
+                ((m as ClaudeCodeTurnEvent).event as { status?: string })
+                  .status,
+              ]
             : [m.type],
         ),
       ).toEqual([
@@ -2861,7 +2866,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-wind
           (m) =>
             m.type === "turn.event" &&
             m.turnId === "turn-window-stop" &&
-            (m.event as { status?: string }).status === "window-open",
+            ((m as ClaudeCodeTurnEvent).event as { status?: string }).status ===
+              "window-open",
         ),
       );
       const stopPid = (await asRoot("cat /tmp/hd-turn-stop.pid")).trim();

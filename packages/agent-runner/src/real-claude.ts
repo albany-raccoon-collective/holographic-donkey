@@ -39,6 +39,7 @@ import {
   type AgentEvent,
   AgentEventSchema,
   type AgentRunnerInput,
+  type ClaudeCodeTurnEvent,
   type Effort,
   encodeLine,
   formatEnvFile,
@@ -278,7 +279,9 @@ const endedOf = (turnId: string) =>
   );
 const eventsOf = (turnId: string) =>
   messages.flatMap((m) =>
-    m.type === "turn.event" && m.turnId === turnId ? [m.event] : [],
+    m.type === "turn.event" && m.turnId === turnId
+      ? [(m as ClaudeCodeTurnEvent).event]
+      : [],
   );
 let sessionId: string | null = null;
 

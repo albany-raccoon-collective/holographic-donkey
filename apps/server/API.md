@@ -1080,7 +1080,8 @@ The end of a subscription by its expiry, or by the close of its issue or pull re
 An unsubscribe, an archive, a delete, or a member that left gives no wake, and an archived thread gets no such wake.
 The other kinds wake a thread only when its subscription or `notify` asks for them with `on` (#1095, default `["ended"]`).
 A subscription's `on` can have `ended`, `started`, `waiting`, `subthread`, `husk`, and `notice`, for the watched thread, and with `includeSubthreads` for each subthread of it.
-A `notify` gives the events of the turn of its call: `ended`, `started`, and `waiting`; its other values give no wake.
+A `notify` gives the events of the turn of its call: `ended`, `started`, and `waiting`.
+A `notify` with `subthread`, `husk`, or `notice` also wakes for those events of the called thread (for `husk`, of its husk) that come while its turn is queued or running, and not after the turn ended (decided on #1044).
 An `on` with no `ended` gives no turn-end wake.
 A second `subscribe_threads` for a pair replaces its `on`.
 

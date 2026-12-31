@@ -111,7 +111,9 @@ export async function lastSeq(db: Db): Promise<number> {
  *   `include_subthreads`, a thread above it), and whose `on_events` has
  *   the kind's wake event. Its cursor moves to the event. A `turn.started`
  *   or `turn.waiting` also wakes the notify thread of the turn, if the
- *   turn's `notify_on` has the wake event.
+ *   turn's `notify_on` has the wake event. A `subthread.created`,
+ *   `husk.state`, or `thread.notice` wakes the notify thread of each queued
+ *   or running turn of the event's thread whose `notify_on` has it.
  * - `turn.ended` keeps its `wake_outbox` path (`Wakes.recordTurnEnding`).
  * The delivery checks read access (`Wakes.deliverEvents`).
  */
@@ -165,6 +167,28 @@ async function matchEvent(tx: Db, row: Row, now: Date): Promise<void> {
     if (notify && notify.notify_thread_id !== threadId) {
       await queueWake(tx, notify.notify_thread_id, seq, now);
     }
+    return;
+  }
+  // A `subthread`, `husk`, or `notice` event of the called thread wakes the
+  // notify thread of each turn of it that had not ended when the event was
+  // written (decided on #1044: a notify ends with its turn). The seq comes
+  // later, also after a short turn ended, so the check compares the row
+  // ids: the turn is still queued or running, or its `turn.ended` row came
+  // after this event. A husk event is an event of the husk's owner thread,
+  // so it also counts for the turns of its subthreads.
+  const notified = await tx.query<{ notify_thread_id: string }>(
+    `SELECT DISTINCT t.notify_thread_id FROM turns t JOIN threads th ON th.id = t.thread_id
+     WHERE (t.status IN ('queued', 'running')
+            OR EXISTS (SELECT 1 FROM hd_events ended
+                       WHERE ended.key = 'turn:' || t.id || ':ended' AND ended.id > $4))
+       AND t.notify_thread_id IS NOT NULL
+       AND t.notify_on @> jsonb_build_array($2::text)
+       AND t.notify_thread_id <> $1
+       AND (t.thread_id = $1 OR ($3 AND th.husk_thread_id = $1))`,
+    [threadId, wake, kind === "husk.state", Number(row.id)],
+  );
+  for (const row of notified) {
+    await queueWake(tx, row.notify_thread_id, seq, now);
   }
 }
 

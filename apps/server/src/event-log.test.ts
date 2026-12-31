@@ -908,3 +908,104 @@ test("an event of a thread that the woken thread's creator can no longer read gi
   const lines = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
   expect(lines.map((line) => line.split("\n")[1])).toEqual(["seen"]);
 });
+
+test("a notify with subthread, husk, and notice wakes for them while its turn is queued or running, and not after the turn ended", async () => {
+  const { alice, n, w, host } = await fixture();
+  const call = await mcp(alice);
+  const turnId = crypto.randomUUID();
+  const sent = await call("send_message", {
+    threadId: w,
+    turnId,
+    text: "Work",
+    notify: { threadId: n, on: ["subthread", "husk", "notice"] },
+  });
+  expect(sent.error).toBeUndefined();
+  const huskId = await running(turnId);
+  await notice(w, "during the turn", "test-kind");
+  const sub = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Sub",
+    turnId: crypto.randomUUID(),
+    text: "Sub",
+  });
+  expect(sub.error).toBeUndefined();
+  await delivered();
+  const title = "Watched";
+  const lines = async () =>
+    (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
+  expect(await lines()).toContain(
+    `${noticeWakeHeader({ title, threadId: w, kind: "test-kind" })}\nduring the turn`,
+  );
+  expect(await lines()).toContain(
+    subthreadWakeHeader({
+      title,
+      threadId: w,
+      subthreadTitle: "Sub",
+      subthreadId: sub.thread.id,
+    }),
+  );
+  expect(await lines()).toContain(
+    huskStateWakeHeader({ title, threadId: w, huskId, state: "running" }),
+  );
+  // The notify ends with its turn: a later notice, subthread, and husk
+  // state wake nothing.
+  await finish(host, turnId);
+  await delivered();
+  const before = await lines();
+  await notice(w, "after the turn", "test-kind");
+  await h.db.query("UPDATE husks SET state = 'paused' WHERE id = $1", [huskId]);
+  const later = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Later",
+    turnId: crypto.randomUUID(),
+    text: "Later",
+  });
+  expect(later.error).toBeUndefined();
+  await delivered();
+  const after = await lines();
+  expect(after).toEqual(before);
+  expect(after.some((line) => line.includes("after the turn"))).toBe(false);
+  expect(after.some((line) => line.includes(later.thread.id))).toBe(false);
+  expect(after.some((line) => line.includes("is now paused"))).toBe(false);
+
+  for (const runner of host.runners.values()) runner.finishTurns();
+});
+
+test("a notify wakes for an event of its short turn whose seq comes after the turn ended, and gives only the kinds in on", async () => {
+  const { alice, n, w, host } = await fixture();
+  const call = await mcp(alice);
+  const title = "Watched";
+  const lines = async () =>
+    (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
+  const first = await send(alice, w);
+  const huskId = await running(first);
+  await finish(host, first);
+  await delivered();
+  // A short turn: its events get their seqs only after it ended, and still
+  // wake. A notify with only notice gets no husk wake.
+  const short = crypto.randomUUID();
+  const again = await call("send_message", {
+    threadId: w,
+    turnId: short,
+    text: "Short",
+    notify: { threadId: n, on: ["notice"] },
+  });
+  expect(again.error).toBeUndefined();
+  await running(short);
+  await notice(w, "in the short turn", "test-kind");
+  await h.db.query("UPDATE husks SET state = 'paused' WHERE id = $1", [huskId]);
+  await h.db.query("UPDATE husks SET state = 'running' WHERE id = $1", [
+    huskId,
+  ]);
+  expect(
+    (await h.db.query("SELECT 1 FROM hd_events WHERE seq IS NULL")).length,
+  ).toBeGreaterThan(0);
+  await finish(host, short);
+  await delivered();
+  const last = await lines();
+  expect(last).toContain(
+    `${noticeWakeHeader({ title, threadId: w, kind: "test-kind" })}\nin the short turn`,
+  );
+  expect(last.some((line) => line.includes("is now "))).toBe(false);
+  for (const runner of host.runners.values()) runner.finishTurns();
+});

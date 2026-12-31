@@ -174,24 +174,28 @@ describe("API shapes, stage 2 (#626)", () => {
     );
   });
 
-  test("a create with no repo is refused until part 3 of #1032, and makes no project", async () => {
+  test("a create with no repo parses with the shared strict schemas (#1032)", async () => {
     const alice = await activeUser(h, "alice");
-    await connectGithub(alice, "alice-gh");
-    const refused = await alice.client.req("POST", "/api/projects", {
+    const created = parsed(
+      await alice.client.req("POST", "/api/projects", { name: "Scratch" }),
+      201,
+      CreateProjectResponseSchema,
+    );
+    expect(created.branchRules).toBeNull();
+    expect(created.project).toMatchObject({
       name: "Scratch",
-    });
-    expect(refused.status).toBe(400);
-    expect(refused.body).toMatchObject({
-      error: { code: "invalid-request", message: "repo: a repo is required." },
+      repo: null,
+      baseBranch: null,
     });
     const list = parsed(
       await alice.client.req("GET", "/api/projects"),
       200,
       ProjectListResponseSchema,
     );
-    expect(list.projects).toEqual([]);
-    // A project with a repo gets a null name, as the projects table has no name yet.
-    const created = parsed(
+    expect(list.projects).toEqual([created.project]);
+    // A project with a repo and a name keeps the name.
+    await connectGithub(alice, "alice-gh");
+    const named = parsed(
       await alice.client.req("POST", "/api/projects", {
         repo: REPO,
         name: "HD",
@@ -199,8 +203,8 @@ describe("API shapes, stage 2 (#626)", () => {
       201,
       CreateProjectResponseSchema,
     );
-    expect(created.project).toMatchObject({
-      name: null,
+    expect(named.project).toMatchObject({
+      name: "HD",
       repo: REPO,
       baseBranch: "main",
     });

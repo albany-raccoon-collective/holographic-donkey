@@ -31,6 +31,8 @@ export const FAKE_TOOLS = [
 ];
 
 export class FakeNotion {
+  /** The tool names that `tools/list` shows. */
+  protected readonly tools: readonly string[] = FAKE_TOOLS;
   /** The prefix of each token value, and the MCP server name. */
   protected readonly kind: string = "notion";
   /** The metadata has a registration endpoint, and `/register` works. */
@@ -308,7 +310,7 @@ export class FakeNotion {
       }
       case "tools/list":
         return answer({
-          tools: FAKE_TOOLS.map((name) => ({
+          tools: this.tools.map((name) => ({
             name,
             inputSchema: { type: "object" },
           })),

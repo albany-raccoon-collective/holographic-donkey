@@ -14,6 +14,8 @@ export class FakeAmp extends FakeNotion {
   protected override readonly kind = "amp";
   protected override readonly dcr = false;
   override cimd = true;
+  /** The three tools of the Amp tool list read on 2026-12-31 (#1022). */
+  protected override readonly tools = ["orbs", "puck", "new_puck_conversation"];
 
   constructor(
     /** The `client_id` that the fake accepts. */

@@ -468,18 +468,27 @@ test("invalid_grant ends the Amp grant, and no refresh is tried again", async ()
   expect(amp.mcpCalls).toEqual([]);
 });
 
-test("in read-only mode, Amp's tools/list is empty and each tools/call is refused before it reaches Amp", async () => {
-  expect(AMP_READ_TOOLS).toEqual([]);
+test("in read-only mode, Amp's tools/list keeps only orbs, orbs runs, and puck and an unknown tool are refused before they reach Amp", async () => {
+  expect(AMP_READ_TOOLS).toEqual(["orbs"]);
   const { alice, s, rpc, toolCall } = await fixture({ write: false });
   await connectAmp(alice, "alice");
   const a = await runningTurn(alice, s);
-  expect(answerOf(await rpc(a.huskId, a.turnId, "tools/list")).result).toEqual({
-    tools: [],
-  });
-  const refused = answerOf(await toolCall(a.huskId, a.turnId, "notion-search"));
-  expect(refused.result.isError).toBe(true);
-  expect(refused.result.content[0].text).toContain("read-only mode");
-  expect(amp.mcpCalls.map((r) => r.fields.method)).toEqual(["tools/list"]);
+  const listed = answerOf(await rpc(a.huskId, a.turnId, "tools/list"));
+  expect(listed.result.tools.map((t: { name: string }) => t.name)).toEqual([
+    "orbs",
+  ]);
+  expect(toolText(await toolCall(a.huskId, a.turnId, "orbs"))).toBe(
+    "ran orbs for alice",
+  );
+  for (const name of ["puck", "new_puck_conversation", "amp-new-tool"]) {
+    const refused = answerOf(await toolCall(a.huskId, a.turnId, name));
+    expect(refused.result.isError).toBe(true);
+    expect(refused.result.content[0].text).toContain("read-only mode");
+  }
+  expect(amp.mcpCalls.map((r) => r.fields.method)).toEqual([
+    "tools/list",
+    "tools/call",
+  ]);
 });
 
 test("disconnect removes the Amp grant and records integration.removed", async () => {

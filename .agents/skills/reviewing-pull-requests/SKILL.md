@@ -114,6 +114,11 @@ Do these mechanical checks before the subagents, and pass the results to the Spe
 
 - Check each path from `git diff --name-only origin/<base>...<reviewed SHA>` against the issue's Scope. A path is in scope when the Scope names it or a parent directory, clearly describes it, or when the AGENTS.md layout gives its directory to the issue's area label. A path clearly outside all of these is blocking. A path you cannot place is a non-blocking question.
 - A path in a directory AGENTS.md or CONTRIBUTING.md restricts to certain labels is blocking unless the issue has that label.
+- If the repo has a user guide (`docs/guide/`) and its pull request template has the user-guide checkbox, check that box against the diff:
+  - A box that is not checked is blocking.
+  - A user-visible change is a change to a web UI page, an MCP tool, an HTTP route, a limit, or an operator step.
+  - If the diff makes a user-visible change, it must also change the guide page whose "Source files" list names a changed file. If no page names a changed file, the diff must add the feature to a page or add a page. Each miss is blocking, unless the body says why no page needs a change.
+  - If the diff makes no user-visible change, the checked box is correct.
 
 ## 5. Run both subagents in parallel
 

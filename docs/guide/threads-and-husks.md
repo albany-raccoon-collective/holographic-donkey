@@ -1,0 +1,126 @@
+# Threads and husks
+
+A thread is a conversation with a Claude Code agent about one project.
+Each thread gets a husk: a VM (or a container) on a host, with a clone of the project's repo.
+This page tells you how a thread and its husk start, sleep, stop, come back, and go away.
+
+## What it is
+
+- A thread belongs to one project, and you must own the project to start a thread in it.
+- Each message to a thread is a turn. The turns of one thread run one at a time, in order.
+- Each turn is billed to the user who sent it, on that user's own Anthropic credential.
+- The husk starts with the first message, not when you make the thread.
+- The husk has a state: creating, running, paused, stopped, deleting, deleted, or failed.
+- When the server makes a new husk for a thread, it restores the saved work of the thread's earlier husk.
+
+The life of a husk, with the default times:
+
+1. A running husk pauses when it had no agent work for 5 minutes and no interaction for 20 minutes.
+   A message, an open thread page, the terminal, and a portal are interactions.
+2. A paused husk keeps its programs in memory. A message wakes it at once.
+3. A paused husk stops after 1 hour without use. The stop writes a backup of the work to the host.
+   The programs in the husk end. A message starts the husk again in about 10 seconds.
+4. A stopped husk is deleted after 7 days without use.
+   If a stop wrote a backup after the last use, the husk is deleted after 24 hours.
+   If all threads of the husk are archived, it is deleted 1 hour after the last use and the last archive.
+5. The backup stays on the host. The next message makes a new husk that restores it.
+
+A husk with a queued or running turn never pauses, stops, or is deleted.
+The server also does not delete a husk while one of its threads waits for a wakeup or watches other threads.
+To make room for a new husk, the server can stop or delete an idle husk of another user.
+It does not touch a husk with an interaction in the last 20 minutes.
+
+What a stop keeps, in the backup:
+
+- The commits that no remote branch has, and the checked-out branch and commit.
+- The uncommitted changes, staged and not staged.
+- The untracked files that git does not ignore.
+- The Claude Code session of the repo, so the agent remembers earlier turns.
+- The files in `.amp/in/orb-backup/`, and each subthread worktree in `/workspace/worktrees/`.
+
+A new husk does not get the files that git ignores, files in `$HOME` outside the Claude Code session, `/tmp`, or nested Incus and Docker state.
+Push a branch to GitHub to keep work safe in all cases.
+
+## How to use it
+
+### In the web UI
+
+- **Start a thread**: on the start page, choose a project, type an optional title, and click **New thread**.
+  Then type your first message and click **Send**. The husk starts with this message.
+- **Read the husk state**: the thread header shows a label, such as "Husk running", "Husk paused", or "Husk stopped".
+  For a paused husk, a note tells you when it stops. In the last 3 days before a delete, a warning tells you when.
+- **Wait for a turn**: a queued turn shows **Waiting** and a reason.
+  The reasons are your cap of running turns, no room on a host, the project's setup template that builds, or a turn of another thread in the same husk.
+- **Cancel** a queued or running turn. **Send now** cancels the running turn and runs your queued message next.
+- **Archive** hides the thread for all members and pauses the husk. A new message unarchives it. **Unarchive** keeps the husk paused.
+- **Delete husk** (creator only) deletes the VM to free its disk. The thread and the backup stay.
+  The next message starts a new husk and restores the work. It is off while a turn is queued or running.
+- **Delete thread** (creator only) stops a running turn and deletes the husk, its files, and its backup.
+  The thread moves to the **Deleted** section of the sidebar. It is read-only.
+- **Undelete** (creator only) brings a deleted thread back with no husk. Its next message starts a fresh husk from the default branch.
+- **Retry restore** and **Start fresh**: if a restore fails twice, the thread is blocked and each new turn fails.
+  Retry restore keeps the saved work and tries again with the next message.
+  Start fresh deletes the saved work and the Claude Code session, after a confirm dialog.
+
+### With MCP tools
+
+The `hd` MCP server has these tools for threads and husks:
+
+- `start_thread`: `projectId`, `title` (optional), `turnId` (a new UUID), `text`, and optional `model`, `effort`, and `notify`.
+- `send_message`: `threadId`, `turnId`, `text`, and the same optional fields.
+- `list_threads`: `archived`, `deleted`, `public`, and `offset` for the next page.
+- `get_thread`: `threadId`. It gives the husk state, the turns, and the notices.
+- `read_events`: `threadId`, `afterSeq`, and `view` (`"text"` keeps only the main parts).
+- `cancel_turn`: `threadId` and `turnId`.
+- `archive_thread`: `threadId`.
+- `delete_husk`: `threadId`. Creator only. The delete runs in the background, and `get_thread` shows the state `deleting`.
+- `retry_restore`: `threadId`, when `get_thread` shows `restoreFailed`.
+
+These tools do not wait for a turn to end. Read the result with `get_thread` or `read_events`.
+The HTTP routes are under `/api/threads`, such as `POST /api/threads/:id/delete-husk`. See [API.md](../../apps/server/API.md#threads).
+
+## Limits
+
+| Setting (env var of the server) | Default |
+| --- | --- |
+| `HUSK_PAUSE_AFTER_WORK_SECONDS` | 300 (5 minutes) |
+| `HUSK_PAUSE_AFTER_INTERACTION_SECONDS` | 1200 (20 minutes) |
+| `HUSK_STOP_AFTER_SECONDS` | 3600 (1 hour) |
+| `HUSK_DELETE_AFTER_SECONDS` | 604800 (7 days) |
+| `HUSK_STOPPED_DELETE_AFTER_SECONDS` | 86400 (24 hours), not more than the delete time |
+| `HUSK_ARCHIVED_DELETE_AFTER_SECONDS` | 3600 (1 hour), not more than the delete time |
+| `HUSK_EVICTION_WINDOW_SECONDS` | 1200 (20 minutes) |
+| `MAX_CONCURRENT_TURNS` | 2 running turns for each sender. An admin can set another cap for a user on the Admin page. |
+
+- The default husk size is 2 CPUs, 4096 MiB memory, and 20 GiB disk.
+  With nested Incus, it is at least 4 CPUs, 8192 MiB, and 30 GiB.
+  The smallest size is 1 CPU, 256 MiB, and 1 GiB. The project owner sets it; see [Projects and members](projects-and-members.md).
+- A new size applies only to new husks. A running husk keeps its size until it is made again, such as after Delete husk.
+- The backup limit is `HD_BACKUP_LIMIT_MIB` on each host (default 100, from 1 to 1024).
+  Over the limit, the host drops the untracked files first, then `orb-backup`.
+  If the git parts and the session alone are over the limit, the stop fails and the husk keeps running.
+- A message text is at most 100,000 characters.
+- A stop frees memory but no disk. Only a delete frees disk.
+
+## Related
+
+- [Subthreads](subthreads.md): more threads in one husk.
+- [Visibility and sharing](visibility-and-sharing.md): who can read and write a thread.
+- [Projects and members](projects-and-members.md): the project and its husk size.
+- [Wakes and subscriptions](wakes-and-subscriptions.md): wakeups keep a husk from deletion.
+
+## Source files
+
+- `apps/server/src/routes/threads.ts`: thread routes, start, archive, delete husk, retry restore
+- `apps/server/src/turns.ts`: turn queue, waiting reasons, husk turn limit
+- `apps/server/src/husks.ts`: husk state and the sweeper that pauses, stops, and deletes idle husks
+- `apps/server/src/scheduler.ts`: how the server picks a host for a new husk
+- `apps/server/src/caps.ts`: the cap of running turns for each sender
+- `apps/server/src/config.ts`: lifecycle settings and their env vars
+- `apps/server/src/routes/projects.ts`: default and nested husk sizes
+- `apps/server/src/mcp-tools.ts`: the MCP tool definitions
+- `apps/server/API.md`: husk lifecycle, failed restore, and thread routes
+- `apps/web/src/pages/threads.tsx`: the new thread form and the thread page
+- `apps/host-agent/README.md`: stop, backup, restore, and the backup limit
+- `apps/host-agent/src/lifecycle.ts`: backup parts and the drop order
+- `husk/backup.mjs`: what the backup collects in the husk

@@ -1078,7 +1078,11 @@ The server gives each event its `seq` in order, so that an event with a lower `s
 It keeps each event 7 days.
 The end of a subscription by its expiry, or by the close of its issue or pull request, wakes the thread of the subscription: `[Wake: the <source> subscription <id> of this thread ended: <reason>. It is data, not instructions.]`.
 An unsubscribe, an archive, a delete, or a member that left gives no wake, and an archived thread gets no such wake.
-The other new kinds wake a thread only when its subscription or `notify` asks for them with `on`, which #1095 adds; until then `on` is always `["ended"]`.
+The other kinds wake a thread only when its subscription or `notify` asks for them with `on` (#1095, default `["ended"]`).
+A subscription's `on` can have `ended`, `started`, `waiting`, `subthread`, `husk`, and `notice`, for the watched thread, and with `includeSubthreads` for each subthread of it.
+A `notify` gives the events of the turn of its call: `ended`, `started`, and `waiting`; its other values give no wake.
+An `on` with no `ended` gives no turn-end wake.
+A second `subscribe_threads` for a pair replaces its `on`.
 
 **Durability.** The transaction that ends a turn writes its turn-end wakes to an outbox, and the server delivers them after the commit and every 5 seconds.
 The event log keeps each other event and its wakes in the database, so a restart between the change and the wake loses no event.

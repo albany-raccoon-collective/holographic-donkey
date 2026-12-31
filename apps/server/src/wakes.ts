@@ -14,6 +14,7 @@ import {
   subscriptionEndedWakeHeader,
   subthreadWakeHeader,
   type ThreadSubscription,
+  type ThreadWakeEvent,
   timerWakeHeader,
   turnEndedWakeHeader,
   turnStartedWakeHeader,
@@ -40,7 +41,12 @@ import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
 import { threadDeleted, usableThread } from "./thread-access.ts";
-import { insertWakeTurn, type MessageWake, type Turns } from "./turns.ts";
+import {
+  insertWakeTurn,
+  type MessageWake,
+  type NotifyTarget,
+  type Turns,
+} from "./turns.ts";
 
 // Wakes (#771). A wake queues one turn in its notify thread, sent as that
 // thread's creator, so it is billed to the creator and counts against the
@@ -148,6 +154,9 @@ export function subscriptionView(row: Row): ThreadSubscription {
     threadId: row.thread_id as string,
     watchThreadId: row.watch_thread_id as string,
     includeSubthreads: row.include_subthreads === true,
+    on: (typeof row.on_events === "string"
+      ? JSON.parse(row.on_events)
+      : (row.on_events ?? ["ended"])) as ThreadWakeEvent[],
     subscriberUserId: row.subscriber_user_id as string,
     createdAt: iso(row.created_at),
     expiresAt: iso(row.expires_at),
@@ -247,14 +256,15 @@ export class Wakes {
   // W1: notify.
 
   /**
-   * The notify thread of a call with `notify`, or undefined without it.
-   * From a husk call, it defaults to the calling thread. From an MCP token,
-   * it is required. The caller must be a member of it and able to write it.
+   * The notify thread of a call with `notify`, with its `on` (#1044), or
+   * undefined without it. From a husk call, it defaults to the calling
+   * thread. From an MCP token, it is required. The caller must be a member
+   * of it and able to write it.
    */
   async notifyThread(
     caller: WakeCaller,
     notify: Notify | undefined,
-  ): Promise<string | undefined> {
+  ): Promise<NotifyTarget | undefined> {
     if (!notify) return undefined;
     const threadId = notify.threadId ?? caller.husk?.threadId;
     if (!threadId) {
@@ -264,7 +274,7 @@ export class Wakes {
       );
     }
     await wakeMember(this.deps.db, caller.userId, threadId);
-    return threadId;
+    return { threadId, on: [...notify.on] };
   }
 
   // W1: thread subscriptions.
@@ -284,6 +294,8 @@ export class Wakes {
       watchThreadIds: string[];
       expiresInDays: number;
       includeSubthreads?: boolean;
+      /** The wake events (#1044). Default `["ended"]`. */
+      on?: ThreadWakeEvent[];
     },
   ): Promise<ThreadSubscription[]> {
     const db = this.deps.db;
@@ -314,11 +326,12 @@ export class Wakes {
       for (const watchId of input.watchThreadIds) {
         const row = await one(
           tx,
-          `INSERT INTO thread_subscriptions (id, thread_id, watch_thread_id, subscriber_user_id, created_at, expires_at, include_subthreads, after_seq)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          `INSERT INTO thread_subscriptions (id, thread_id, watch_thread_id, subscriber_user_id, created_at, expires_at, include_subthreads, after_seq, on_events)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb)
            ON CONFLICT (thread_id, watch_thread_id) DO UPDATE SET
              expires_at = EXCLUDED.expires_at,
-             include_subthreads = EXCLUDED.include_subthreads
+             include_subthreads = EXCLUDED.include_subthreads,
+             on_events = EXCLUDED.on_events
            RETURNING *`,
           [
             crypto.randomUUID(),
@@ -329,6 +342,7 @@ export class Wakes {
             expiresAt,
             input.includeSubthreads === true,
             after,
+            JSON.stringify(input.on ?? ["ended"]),
           ],
         );
         if (row) made.push(row);
@@ -716,14 +730,17 @@ export class Wakes {
        SELECT n.thread_id, t.thread_id, t.id, $2, $3 FROM turns t
        CROSS JOIN LATERAL (
          SELECT t.notify_thread_id AS thread_id WHERE t.notify_thread_id IS NOT NULL
+           AND t.notify_on @> '["ended"]'
          UNION
          SELECT s.thread_id FROM thread_subscriptions s
          WHERE s.watch_thread_id = t.thread_id AND s.expires_at > $3
+           AND s.on_events @> '["ended"]'
          UNION
          SELECT s.thread_id FROM thread_subscriptions s
          JOIN up ON up.id = s.watch_thread_id
          WHERE up.id <> t.thread_id AND s.include_subthreads
            AND s.thread_id <> t.thread_id AND s.expires_at > $3
+           AND s.on_events @> '["ended"]'
        ) n
        WHERE t.id = $1
        ON CONFLICT (thread_id, turn_id) DO NOTHING`,

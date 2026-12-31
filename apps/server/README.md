@@ -526,7 +526,7 @@ With no subscription, it sends no request.
 - A new row has no `seq`. `sequenceEvents` gives the seqs in order under the row lock of `hd_event_state`, so a reader with a cursor never misses an event that commits late.
 - The same transaction queues the wakes of each event in `event_wakes`, and moves the cursor (`after_seq`) of each thread subscription that it matched.
 - `Wakes.tick` gives the seqs, delivers the outbox and `event_wakes`, and deletes the events older than 7 days.
-- `thread_subscriptions.on_events` and `turns.notify_on` hold the wake events that a subscription and a notify ask for; until #1095 they are always `["ended"]`.
+- `thread_subscriptions.on_events` and `turns.notify_on` hold the `on` of a subscription and of a notify (#1095). The turn-end outbox reads them too, so an `on` with no `ended` gives no turn-end wake.
 
 ## GitHub subscriptions
 

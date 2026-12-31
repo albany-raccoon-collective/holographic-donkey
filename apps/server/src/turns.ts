@@ -29,6 +29,7 @@ import {
   SecretMask,
   type SecretMaskEntry,
   type StreamChannel,
+  type ThreadWakeEvent,
   type TokenRequest,
   type TokenResponse,
   TURN_START_OPTIONAL_FIELDS,
@@ -455,6 +456,12 @@ export type MessageWake =
   | { kind: "husk" }
   | { kind: "event"; eventKind: EventKind; seq: number };
 
+/** The notify thread of a call with `notify`, and the events that wake it (#771, #1044). */
+export interface NotifyTarget {
+  threadId: string;
+  on: ThreadWakeEvent[];
+}
+
 /** The peer message of a turn that a peer made (#706). */
 export interface MessagePeer {
   peerId: string;
@@ -741,8 +748,8 @@ async function insertTurn(
     hopCount?: number;
     /** For a wake turn (#771): its source. */
     wake?: MessageWake;
-    /** The notify thread of a call with `notify` (#771, W1). */
-    notifyThreadId?: string;
+    /** The notify thread of a call with `notify` (#771, W1), and its `on` (#1044). */
+    notifyThreadId?: NotifyTarget;
     /** The path of a person's message (#939), from the auth of its request. */
     via?: MessageVia;
   },
@@ -789,15 +796,16 @@ async function insertTurn(
   );
   if (inserted.length === 0) return false;
   await tx.query(
-    `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort, notify_thread_id)
-     VALUES ($1, $2, $3, 'queued', $4, $5, $6)`,
+    `INSERT INTO turns (id, thread_id, sender_user_id, status, model, effort, notify_thread_id, notify_on)
+     VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7::text::jsonb)`,
     [
       t.turnId,
       t.threadId,
       t.senderUserId,
       t.model,
       t.effort,
-      t.notifyThreadId ?? null,
+      t.notifyThreadId?.threadId ?? null,
+      JSON.stringify(t.notifyThreadId?.on ?? ["ended"]),
     ],
   );
   return true;
@@ -955,7 +963,7 @@ export class Turns {
     model: ModelChoice | null,
     effort: Effort | null,
     from?: MessageFrom,
-    notifyThreadId?: string,
+    notifyThreadId?: NotifyTarget,
     via?: MessageVia,
   ) {
     const created = await this.deps.db.transaction(async (tx) => {
@@ -1095,7 +1103,7 @@ export class Turns {
     effort: Effort | null,
     from?: MessageFrom,
     subthread?: SubthreadPlace,
-    notifyThreadId?: string,
+    notifyThreadId?: NotifyTarget,
     via?: MessageVia,
   ) {
     const db = this.deps.db;

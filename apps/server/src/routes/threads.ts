@@ -57,6 +57,7 @@ import {
   type HuskViewStatus,
   type MessageFrom,
   type MessageVia,
+  type NotifyTarget,
   turnViews,
 } from "../turns.ts";
 import { pendingWakeups, threadSubscriptions } from "../wakes.ts";
@@ -702,7 +703,7 @@ export async function startThread(
   userId: string,
   input: { projectId: string; title?: string } & MessageInput,
   from?: MessageFrom,
-  notifyThreadId?: string,
+  notifyThreadId?: NotifyTarget,
   via?: MessageVia,
 ) {
   const project = await ownedProject(s, userId, input.projectId);
@@ -741,7 +742,7 @@ export async function startSubthread(
   userId: string,
   input: { title?: string; parentThreadId?: string } & MessageInput,
   from?: MessageFrom,
-  notifyThreadId?: string,
+  notifyThreadId?: NotifyTarget,
   via?: MessageVia,
 ) {
   const parentThreadId = input.parentThreadId ?? from?.threadId;
@@ -800,7 +801,7 @@ export async function sendMessage(
   threadId: string,
   input: MessageInput,
   from?: MessageFrom,
-  notifyThreadId?: string,
+  notifyThreadId?: NotifyTarget,
   via?: MessageVia,
 ) {
   const { row: thread } = await usableThread(s.db, userId, threadId);

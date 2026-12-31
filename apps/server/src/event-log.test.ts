@@ -8,6 +8,8 @@ import {
   noticeWakeHeader,
   subscriptionEndedWakeHeader,
   subthreadWakeHeader,
+  ThreadSubscriptionSchema,
+  type ThreadWakeEvent,
   turnEndedWakeHeader,
   turnStartedWakeHeader,
   turnWaitingWakeHeader,
@@ -36,9 +38,8 @@ import { turnViews } from "./turns.ts";
 // The event log (#1036 part 2, #1044): each change writes its event in its
 // own transaction, the server gives the seqs in order and queues the wakes
 // in the same transaction, a GitHub batch joins a queued wake turn, and a
-// full wake turn names the cursor of the events that did not fit. Until
-// #1095 adds `on` to `subscribe_threads`, a test sets `on_events` in the
-// database, as the tool will.
+// full wake turn names the cursor of the events that did not fit. A
+// subscription and a notify ask for the wakes with `on` (#1095).
 
 let h: Harness;
 afterEach(() => h?.close());
@@ -47,7 +48,14 @@ const REPO = "scratch-org/scratch-repo";
 const SECOND = 1000;
 const DAY = 24 * 60 * 60 * SECOND;
 const JOIN = 30 * SECOND;
-const ALL_ON = ["ended", "started", "waiting", "subthread", "husk", "notice"];
+const ALL_ON: ThreadWakeEvent[] = [
+  "ended",
+  "started",
+  "waiting",
+  "subthread",
+  "husk",
+  "notice",
+];
 
 const assistant = (text: string): ClaudeCodeEvent =>
   ({
@@ -217,16 +225,18 @@ async function delivered() {
   });
 }
 
-/** Subscribes N to W, with the wake events `on` (#1095 adds the tool field). */
-async function watch(alice: ActiveUser, n: string, w: string, on: string[]) {
+/** Subscribes N to W, with the wake events `on` (#1095). */
+async function watch(
+  alice: ActiveUser,
+  n: string,
+  w: string,
+  on: ThreadWakeEvent[],
+) {
   const [sub] = await h.app.services.wakes.subscribe(
     { userId: alice.id },
-    { threadId: n, watchThreadIds: [w], expiresInDays: 1 },
+    { threadId: n, watchThreadIds: [w], expiresInDays: 1, on },
   );
-  await h.db.query(
-    "UPDATE thread_subscriptions SET on_events = $2::text::jsonb WHERE id = $1",
-    [sub?.id, JSON.stringify(on)],
-  );
+  expect(sub?.on).toEqual(on);
   return sub?.id as string;
 }
 
@@ -251,7 +261,15 @@ const notice = (threadId: string, message: string, kind: string | null) =>
 test("each HD event kind is in the log, and wakes a thread whose subscription asks for it; a subscription with the default on gets only the turn end", async () => {
   const { alice, projectId, n, w, host } = await fixture();
   const m = await newThread(alice, projectId, "Default");
-  await watch(alice, n, w, ALL_ON);
+  const call = await mcp(alice);
+  const made = await call("subscribe_threads", {
+    threadId: n,
+    watchThreadIds: [w],
+    on: ALL_ON,
+  });
+  expect(made.error).toBeUndefined();
+  ThreadSubscriptionSchema.parse(made.subscriptions[0]);
+  expect(made.subscriptions[0].on).toEqual(ALL_ON);
   await h.app.services.wakes.subscribe(
     { userId: alice.id },
     { threadId: m, watchThreadIds: [w], expiresInDays: 1 },
@@ -269,7 +287,6 @@ test("each HD event kind is in the log, and wakes a thread whose subscription as
     queued,
   ]);
   // subthread.created.
-  const call = await mcp(alice);
   const sub = await call("start_subthread", {
     parentThreadId: w,
     title: "Sub",
@@ -707,4 +724,64 @@ test("the end of a subscription does not wake an archived thread", async () => {
     (await eventsOf(n)).filter((event) => event.kind === "subscription.ended"),
   ).toHaveLength(1);
   expect(await wakeTurns(n)).toEqual([]);
+});
+
+test("notify and subscribe_threads with on and no ended give only the events they name; includeSubthreads covers the new kinds of a subthread", async () => {
+  const { alice, projectId, n, w, host } = await fixture();
+  const x = await newThread(alice, projectId, "Started only");
+  const call = await mcp(alice);
+  const made = await call("subscribe_threads", {
+    threadId: x,
+    watchThreadIds: [w],
+    on: ["started"],
+    includeSubthreads: true,
+  });
+  expect(made.error).toBeUndefined();
+  // notify on started only, from an MCP token.
+  const turnId = crypto.randomUUID();
+  const sent = await call("send_message", {
+    threadId: w,
+    turnId,
+    text: "Work",
+    notify: { threadId: n, on: ["started"] },
+  });
+  expect(sent.error).toBeUndefined();
+  await finish(host, turnId);
+  // A subthread of W: its turn start wakes X through includeSubthreads.
+  const subTurn = crypto.randomUUID();
+  const sub = await call("start_subthread", {
+    parentThreadId: w,
+    title: "Sub",
+    turnId: subTurn,
+    text: "Sub",
+  });
+  expect(sub.error).toBeUndefined();
+  // The wake turns of N and X hold alice's cap on running turns: end them
+  // until the subthread's turn starts.
+  await until(async () => {
+    await h.app.services.wakes.tick();
+    for (const runner of host.runners.values()) runner.finishTurns();
+    const row = await statusOf(subTurn);
+    return row?.status === "running" || row?.status === "completed";
+  });
+  await delivered();
+  const header = turnStartedWakeHeader({
+    turnId,
+    title: "Watched",
+    threadId: w,
+  });
+  const nLines = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));
+  expect(nLines).toEqual([header]);
+  const xLines = (await wakeTurns(x)).flatMap((t) => t.text.split("\n\n"));
+  expect(xLines).toContain(header);
+  expect(xLines).toContain(
+    turnStartedWakeHeader({
+      turnId: subTurn,
+      title: "Sub",
+      threadId: sub.thread.id,
+    }),
+  );
+  // No turn-end wake: on has no ended.
+  expect(xLines.some((line) => line.includes(") ended: "))).toBe(false);
+  for (const runner of host.runners.values()) runner.finishTurns();
 });

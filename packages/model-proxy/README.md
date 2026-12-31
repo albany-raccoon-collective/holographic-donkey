@@ -18,6 +18,7 @@ const modelProxy = createModelProxy({
     // Fail the turn: send turn.stop with { status: "failed", reason: rejection.reason }.
   },
   log: (entry) => logger.info(entry), // never holds a token or a credential
+  blockTitleRequests: false, // #1035 Q8: refuse opencode's session title request
 });
 // In the HTTP server: if the path starts with /model, return modelProxy(request).
 ```
@@ -26,7 +27,7 @@ The control plane implements `ModelProxyStore`:
 
 | Method | Does |
 | --- | --- |
-| `findTurnToken(token)` | Returns the token's `TurnTokenClaims` and whether the turn has ended (`revoked`), or `undefined`. |
+| `findTurnToken(token)` | Returns the token's `TurnTokenClaims` (with the turn's `harness`) and whether the turn has ended (`revoked`), or `undefined`. |
 | `getCredential(userId)` | Returns the sender's `{ kind: "api-key", apiKey }` or `{ kind: "oauth", accessToken }`. |
 | `recordUsage(call)` | Stores one call's usage with its turn, thread, and sender. |
 
@@ -40,6 +41,11 @@ The control plane implements `ModelProxyStore`:
 - Forwards only `POST /v1/messages` and `POST /v1/messages/count_tokens` to Anthropic, and answers 404 for every other path.
   It drops `x-api-key`, `authorization`, `host`, `content-length`, `connection`, `accept-encoding`, and cookies.
   It sets `x-api-key` for an API key, or `authorization: Bearer` and adds `oauth-2025-04-20` to `anthropic-beta` for a subscription token (spike #3).
+- Uses a subscription (OAuth) credential only for a turn whose `harness` is `claude-code` (`harnessAllowsSubscription`). Claims without a `harness` mean `claude-code`.
+  For an `opencode` or `pi` turn, it uses only the sender's API key.
+  If the sender has only a subscription credential, it answers 403, or 401 with no credential, with `harnessNeedsApiKeyMessage`, and calls `onCredentialRejected` with the code `harness-needs-api-key`.
+  Nothing goes to Anthropic.
+- With `blockTitleRequests` (default off), it answers 400 to an opencode `POST /v1/messages` whose system prompt starts with `OPENCODE_TITLE_PROMPT_PREFIX`, and fails nothing (#1035 Q8).
 - Streams the response back without `content-encoding`, `content-length`, `transfer-encoding`, `connection`, and `set-cookie`, and reads usage from the SSE events (`message_start` and `message_delta`) or the JSON body.
   It records the usage seen so far when the stream fails or the husk cancels it partway, such as after `turn.stop`.
 - When Anthropic answers 401, or 403 with the error type `authentication_error` or `permission_error`, or the sender has no credential, it calls `onCredentialRejected` and answers 401 or 403 with its own message.

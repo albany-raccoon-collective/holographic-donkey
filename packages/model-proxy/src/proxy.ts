@@ -1,4 +1,8 @@
 import {
+  DEFAULT_HARNESS,
+  type Harness,
+  harnessAllowsSubscription,
+  harnessNeedsApiKeyMessage,
   type TurnTokenClaims,
   TurnTokenSchema,
   type Usage,
@@ -47,6 +51,13 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 /** Only these calls reach Anthropic with a user's credential, all as POST. */
 const FORWARDED_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
 
+/**
+ * The start of the system prompt of opencode's session title request (#1035
+ * Q8). With `blockTitleRequests`, the proxy refuses an opencode
+ * `/v1/messages` call whose system prompt starts with this text.
+ */
+export const OPENCODE_TITLE_PROMPT_PREFIX = "You are a title generator";
+
 /** One line of the proxy's log. It never holds a token or a credential. */
 export interface ProxyLogEntry {
   method: string;
@@ -54,6 +65,8 @@ export interface ProxyLogEntry {
   status: number;
   turnId?: string;
   senderUserId?: string;
+  /** The harness of the turn. */
+  harness?: Harness;
   /** Why the proxy answered the call itself, without Anthropic. */
   reason?: string;
 }
@@ -72,6 +85,13 @@ export interface ModelProxyOptions {
   /** Default: the global `fetch`. */
   fetch?: typeof fetch;
   now?: () => Date;
+  /**
+   * Refuse opencode's session title request (#1035 Q8), so that the sender
+   * does not pay for it. The match is narrow: an opencode turn, `POST
+   * /v1/messages`, and a system prompt that starts with
+   * `OPENCODE_TITLE_PROMPT_PREFIX`. Default: false.
+   */
+  blockTitleRequests?: boolean;
 }
 
 /**
@@ -118,10 +138,13 @@ export function createModelProxy(
       threadId: claims.claims.threadId,
       senderUserId: claims.claims.senderUserId,
     };
+    // Claims without a harness come from before #1062: Claude Code.
+    const harness = claims.claims.harness ?? DEFAULT_HARNESS;
     const logTurn = {
       ...entry,
       turnId: turn.turnId,
       senderUserId: turn.senderUserId,
+      harness,
     };
 
     if (request.method !== "POST" || !FORWARDED_PATHS.has(path)) {
@@ -129,19 +152,42 @@ export function createModelProxy(
       return notFound();
     }
 
-    const credential = await options.store.getCredential(turn.senderUserId);
+    const requestBody = await request.arrayBuffer();
+    if (
+      options.blockTitleRequests &&
+      harness === "opencode" &&
+      path === "/v1/messages" &&
+      isOpencodeTitleRequest(requestBody)
+    ) {
+      // Not a credential problem: the turn continues without a title.
+      const reason = "The model proxy blocks the session title request.";
+      log({ ...logTurn, status: 400, reason });
+      return errorResponse(400, "invalid_request_error", reason);
+    }
+
+    const stored = await options.store.getCredential(turn.senderUserId);
+    const credential = stored && usableCredential(harness, stored);
     if (!credential) {
-      const reason =
-        "The sender has no Anthropic credential. Add one in settings.";
-      log({ ...logTurn, status: 401, reason });
-      await options.onCredentialRejected({ ...turn, status: null, reason });
-      return authError(reason);
+      // Only Claude Code may use a subscription credential (#1035 Q1). Any
+      // other harness needs an API key, and nothing goes to Anthropic.
+      const needsApiKey = !harnessAllowsSubscription(harness);
+      const reason = needsApiKey
+        ? harnessNeedsApiKeyMessage(harness)
+        : "The sender has no Anthropic credential. Add one in settings.";
+      const status = stored ? 403 : 401;
+      log({ ...logTurn, status, reason });
+      await options.onCredentialRejected({
+        ...turn,
+        status: null,
+        reason,
+        ...(needsApiKey ? { code: "harness-needs-api-key" as const } : {}),
+      });
+      return authError(reason, status);
     }
 
     const target = new URL(upstream);
     target.pathname = path;
     target.search = url.search;
-    const requestBody = await request.arrayBuffer();
 
     let response: Response;
     try {
@@ -229,6 +275,38 @@ export function createModelProxy(
     });
     return new Response(body, { status: response.status, headers });
   };
+}
+
+/**
+ * The credential that a turn of `harness` may use: an API key always, and a
+ * subscription (OAuth) token only for a harness that
+ * `harnessAllowsSubscription` allows. Undefined if the turn may not use it.
+ */
+function usableCredential(
+  harness: Harness,
+  credential: AnthropicCredential,
+): AnthropicCredential | undefined {
+  if (credential.kind === "api-key") return credential;
+  return harnessAllowsSubscription(harness) ? credential : undefined;
+}
+
+/** True if the body is a Messages call with opencode's title system prompt. */
+function isOpencodeTitleRequest(body: ArrayBuffer): boolean {
+  let system: unknown;
+  try {
+    system = (
+      JSON.parse(new TextDecoder().decode(body)) as { system?: unknown }
+    ).system;
+  } catch {
+    return false;
+  }
+  const first = Array.isArray(system)
+    ? (system[0] as { text?: unknown } | undefined)?.text
+    : system;
+  return (
+    typeof first === "string" &&
+    first.trimStart().startsWith(OPENCODE_TITLE_PROMPT_PREFIX)
+  );
 }
 
 /**

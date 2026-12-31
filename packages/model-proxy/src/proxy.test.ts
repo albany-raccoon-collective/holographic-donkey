@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 
 async function until(check: () => boolean, ms = 2000): Promise<void> {
   const deadline = Date.now() + ms;
@@ -10,9 +10,17 @@ async function until(check: () => boolean, ms = 2000): Promise<void> {
 
 import {
   generateTurnToken,
+  type Harness,
+  harnessNeedsApiKeyMessage,
   type TurnTokenClaims,
 } from "@holographic-donkey/protocol";
-import { createModelProxy, type ProxyLogEntry, UsageReader } from "./proxy.ts";
+import {
+  createModelProxy,
+  type ModelProxyOptions,
+  OPENCODE_TITLE_PROMPT_PREFIX,
+  type ProxyLogEntry,
+  UsageReader,
+} from "./proxy.ts";
 import { type CredentialRejection, MemoryModelProxyStore } from "./store.ts";
 
 const OAUTH = "sk-ant-oat01-test-subscription-token";
@@ -27,12 +35,13 @@ const claims = (
   turnId: string,
   senderUserId: string,
   expiresInMs = 60_000,
+  harness: Harness = "claude-code",
 ): TurnTokenClaims => ({
   turnId,
   threadId: "thread-1",
   senderUserId,
   expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
-  harness: "claude-code",
+  harness,
 });
 
 // The SSE body of one Messages API call, split across chunks the way a
@@ -69,6 +78,7 @@ let upstream: Upstream;
 let rejections: CredentialRejection[];
 let logs: ProxyLogEntry[];
 let proxy: (request: Request) => Promise<Response>;
+let proxyOptions: ModelProxyOptions;
 
 /** The credential the fake Anthropic received, which it echoes in errors. */
 const received = (headers: Headers) =>
@@ -82,7 +92,7 @@ beforeEach(() => {
   upstream = { kind: "ok" };
   rejections = [];
   logs = [];
-  proxy = createModelProxy({
+  proxyOptions = {
     store,
     basePath: "/model",
     onCredentialRejected: (rejection) => {
@@ -137,7 +147,8 @@ beforeEach(() => {
         },
       });
     }) as unknown as typeof fetch,
-  });
+  };
+  proxy = createModelProxy(proxyOptions);
 });
 
 /** A call as Claude Code makes it with `apiKeyHelper`: the token as both headers. */
@@ -147,6 +158,7 @@ function call(
     path?: string;
     method?: string;
     headers?: Record<string, string>;
+    body?: string;
   } = {},
 ) {
   const headers: Record<string, string> = {
@@ -166,15 +178,28 @@ function call(
       body:
         method === "GET" || method === "HEAD"
           ? undefined
-          : '{"model":"claude-sonnet-5-5","stream":true}',
+          : (init.body ?? '{"model":"claude-sonnet-5-5","stream":true}'),
     }),
   );
 }
 
-function liveToken(turnId: string, senderUserId: string): string {
+function liveToken(
+  turnId: string,
+  senderUserId: string,
+  harness: Harness = "claude-code",
+): string {
   const token = generateTurnToken();
-  store.addToken(token, claims(turnId, senderUserId));
+  store.addToken(token, claims(turnId, senderUserId, 60_000, harness));
   return token;
+}
+
+/** The error of an answer in Anthropic's shape. */
+async function errorOf(
+  response: Response,
+): Promise<{ type: string; message: string }> {
+  return (
+    (await response.json()) as { error: { type: string; message: string } }
+  ).error;
 }
 
 test("answers HEAD /api/hello without a token", async () => {
@@ -423,6 +448,132 @@ test("forwards only POST /v1/messages and /v1/messages/count_tokens, under the m
     "POST https://api.anthropic.com/v1/messages?beta=true",
     "POST https://api.anthropic.com/v1/messages/count_tokens",
   ]);
+});
+
+describe("the harness of the turn (#1063)", () => {
+  for (const harness of ["opencode", "pi"] as const) {
+    test(`a ${harness} turn with only a subscription credential is refused, with no call to Anthropic`, async () => {
+      const token = liveToken(`turn-${harness}`, "user-oauth", harness);
+      for (const path of [
+        "/v1/messages?beta=true",
+        "/v1/messages/count_tokens",
+      ]) {
+        const response = await call(token, { path });
+        const text = await response.text();
+        expect(response.status).toBe(403);
+        expect(JSON.parse(text)).toEqual({
+          type: "error",
+          error: {
+            type: "permission_error",
+            message: harnessNeedsApiKeyMessage(harness),
+          },
+        });
+        expect(text).not.toContain(OAUTH);
+      }
+      expect(upstreamCalls).toHaveLength(0);
+      expect(store.calls).toHaveLength(0);
+      expect(rejections).toHaveLength(2);
+      expect(rejections[0]).toEqual({
+        turnId: `turn-${harness}`,
+        threadId: "thread-1",
+        senderUserId: "user-oauth",
+        status: null,
+        reason: harnessNeedsApiKeyMessage(harness),
+        code: "harness-needs-api-key",
+      });
+      expect(logs.at(-1)).toMatchObject({ status: 403, harness });
+      expect(JSON.stringify([logs, rejections])).not.toContain(OAUTH);
+    });
+
+    test(`a ${harness} turn with an API key goes through with the key, without the OAuth beta`, async () => {
+      const token = liveToken(`turn-${harness}-key`, "user-key", harness);
+      const response = await call(token);
+      expect(response.status).toBe(200);
+      await response.text();
+      expect(upstreamCalls).toHaveLength(1);
+      const sent = upstreamCalls[0]?.headers;
+      expect(sent?.get("x-api-key")).toBe(API_KEY);
+      expect(sent?.get("authorization")).toBeNull();
+      expect(sent?.get("anthropic-beta")).not.toContain("oauth-2025-04-20");
+      expect(rejections).toHaveLength(0);
+      await until(() => store.calls.length === 1);
+      expect(store.calls[0]?.senderUserId).toBe("user-key");
+    });
+
+    test(`a ${harness} turn of a sender with no credential is refused with the API key reason`, async () => {
+      const token = liveToken(`turn-${harness}-none`, "user-none", harness);
+      const response = await call(token);
+      expect(response.status).toBe(401);
+      expect((await errorOf(response)).message).toBe(
+        harnessNeedsApiKeyMessage(harness),
+      );
+      expect(upstreamCalls).toHaveLength(0);
+      expect(rejections[0]?.code).toBe("harness-needs-api-key");
+    });
+  }
+
+  test("a Claude Code turn still uses a subscription credential, also from claims without a harness", async () => {
+    const explicit = liveToken("turn-cc", "user-oauth", "claude-code");
+    // Claims stored before #1062 have no harness.
+    const old = generateTurnToken();
+    const { harness: _, ...oldClaims } = claims("turn-old", "user-oauth");
+    store.addToken(old, oldClaims as TurnTokenClaims);
+    for (const token of [explicit, old]) {
+      const response = await call(token);
+      expect(response.status).toBe(200);
+      await response.text();
+    }
+    expect(upstreamCalls).toHaveLength(2);
+    for (const sent of upstreamCalls) {
+      expect(sent.headers.get("authorization")).toBe(`Bearer ${OAUTH}`);
+      expect(sent.headers.get("anthropic-beta")).toContain("oauth-2025-04-20");
+    }
+    expect(rejections).toHaveLength(0);
+  });
+});
+
+describe("the opencode title request block (#1035 Q8)", () => {
+  const titleBody = (system: unknown) =>
+    JSON.stringify({ model: "claude-haiku-5-5", stream: true, system });
+  const prompt = `${OPENCODE_TITLE_PROMPT_PREFIX}. You output ONLY a thread title.`;
+
+  test("is off by default: the title request goes through", async () => {
+    const token = liveToken("turn-oc", "user-key", "opencode");
+    const response = await call(token, { body: titleBody(prompt) });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(upstreamCalls).toHaveLength(1);
+  });
+
+  test("when on, refuses only opencode's title request, and fails nothing", async () => {
+    proxy = createModelProxy({ ...proxyOptions, blockTitleRequests: true });
+    const oc = liveToken("turn-oc", "user-key", "opencode");
+    for (const system of [prompt, [{ type: "text", text: prompt }]]) {
+      const response = await call(oc, { body: titleBody(system) });
+      expect(response.status).toBe(400);
+      expect((await errorOf(response)).type).toBe("invalid_request_error");
+    }
+    expect(upstreamCalls).toHaveLength(0);
+    expect(rejections).toHaveLength(0);
+    expect(store.calls).toHaveLength(0);
+
+    // Not blocked: another system prompt, count_tokens, or another harness.
+    const cc = liveToken("turn-cc", "user-key", "claude-code");
+    const pi = liveToken("turn-pi", "user-key", "pi");
+    const passes: [string, { path?: string; body: string }][] = [
+      [oc, { body: titleBody("You are opencode, a coding agent.") }],
+      [oc, { body: '{"model":"claude-sonnet-5-5","stream":true}' }],
+      [oc, { path: "/v1/messages/count_tokens", body: titleBody(prompt) }],
+      [cc, { body: titleBody(prompt) }],
+      [pi, { body: titleBody(prompt) }],
+    ];
+    for (const [token, init] of passes) {
+      const response = await call(token, init);
+      expect(response.status).toBe(200);
+      await response.text();
+    }
+    expect(upstreamCalls).toHaveLength(passes.length);
+  });
 });
 
 test("UsageReader reads a JSON body", () => {

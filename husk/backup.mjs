@@ -24,7 +24,8 @@
 //     opencode            <home>/.local/share/opencode/: the data folder of
 //                         opencode 1.19.6, with its DB opencode.db (and
 //                         -wal, -shm), storage/, and repos/ (#1065). Never
-//                         auth.json, which can hold a credential. Not
+//                         auth.json or mcp-auth.json, which can hold
+//                         credentials. Not
 //                         snapshot/, log/, or tool-output/, which opencode
 //                         makes again and which can be large (#1112).
 //     pi-session          <home>/.pi/agent/sessions/: the session folder of
@@ -90,8 +91,10 @@ const HOME_PARTS = [
   [
     "opencode",
     [".local", "share", "opencode"],
-    // auth.json never leaves the husk (#1112). The folders are made again.
-    new Set(["auth.json", "snapshot", "log", "tool-output"]),
+    // auth.json (provider logins) and mcp-auth.json (MCP OAuth tokens and
+    // client secrets) never leave the husk (#1112). opencode makes the
+    // folders again.
+    new Set(["auth.json", "mcp-auth.json", "snapshot", "log", "tool-output"]),
   ],
   ["pi-session", [".pi", "agent", "sessions"], new Set()],
 ];

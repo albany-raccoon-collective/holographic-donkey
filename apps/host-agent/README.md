@@ -156,7 +156,7 @@ A project can have no repo (#1032): `repo` and `baseBranch` are null in its jobs
   A backup from a husk without worktrees has none of these parts, so it has the same form as a backup from an older host agent, and a newer host agent restores both.
   The part `opencode` has the regular files in `/home/husk/.local/share/opencode/`, the data folder of opencode with its DB `opencode.db`, and the part `pi-session` has those in `/home/husk/.pi/agent/sessions/`, the session folder of pi (#1065).
   A missing folder gives no part, so a backup from before #1065 has neither part and restores as before.
-  The `opencode` part never has `auth.json`, which can hold a credential, and skips `snapshot/`, `log/`, and `tool-output/`, which opencode makes again (#1112).
+  The `opencode` part never has `auth.json` or `mcp-auth.json`, which can hold credentials, and skips `snapshot/`, `log/`, and `tool-output/`, which opencode makes again (#1112).
 - A husk with no repo (#1032) gets a backup with `"mode": "files"`, a null `head`, and a null `branch` in the header.
   Its `untracked` part is a file archive of the regular files in `/workspace/repo`, also a `.git` that the agent made, but not `.amp/in/orb-backup/`.
   Its `worktree-untracked` part is a file archive of the regular files in `/workspace/worktrees`.

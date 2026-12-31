@@ -1763,6 +1763,10 @@ function makeHarnessWork(host: ReturnType<typeof localHusks>) {
     join(opencode, "auth.json"),
     '{"anthropic":{"type":"api","key":"test-token-not-real"}}\n',
   );
+  writeFileSync(
+    join(opencode, "mcp-auth.json"),
+    '{"srv":{"tokens":{"accessToken":"test-mcp-token-not-real"}}}\n',
+  );
   for (const skipped of ["snapshot/p1", "log", "tool-output"]) {
     mkdirSync(join(opencode, skipped), { recursive: true });
     writeFileSync(join(opencode, skipped, "x"), `skipped ${skipped}\n`);
@@ -1790,6 +1794,7 @@ test("a stop and a restore keep the opencode and pi-session parts, with a repo a
     expect(backupPartNames(file).slice(-2)).toEqual(["opencode", "pi-session"]);
     expect(readFileSync(file).includes("outside secret")).toBe(false);
     expect(readFileSync(file).includes("test-token-not-real")).toBe(false);
+    expect(readFileSync(file).includes("test-mcp-token-not-real")).toBe(false);
     expect(readFileSync(file).includes("auth.json")).toBe(false);
     expect(readFileSync(file).includes("skipped ")).toBe(false);
     expect(

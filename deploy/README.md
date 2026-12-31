@@ -130,6 +130,30 @@ At the end, it prints the next steps:
 5. Open `https://<web host>`, log in, and set up a second factor.
    Invite the other people from Settings.
 
+## Integrations (Amp and Notion)
+
+`server.env.example` has a commented block for the Amp and Notion integrations (#495, #979, #1024).
+`install.sh` writes `server.env` only on the first install.
+So on an existing host, do these steps:
+
+1. Add these three lines to `/etc/holographic-donkey/server.env` in `hd-control`:
+
+   ```sh
+   NOTION_INTEGRATION=on
+   AMP_INTEGRATION=on
+   OAUTH_CLIENT_ID_URL=https://albany-raccoon-collective.github.io/holographic-donkey/oauth/hd-oauth-client.json
+   ```
+
+2. Restart the server:
+
+   ```sh
+   sudo incus exec --project hd hd-control -- systemctl restart hd-server
+   ```
+
+The `redirect_uris` of the document must use the host of `WEB_ORIGIN`.
+A bad value turns only that integration off, not the server (#1024).
+The integrations page shows the reason.
+
 ## Commands
 
 | Command | Does |

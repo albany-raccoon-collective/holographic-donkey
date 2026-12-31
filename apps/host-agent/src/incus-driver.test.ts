@@ -1584,6 +1584,24 @@ test("the bootTimeoutMs option replaces the 600 s default (#853)", async () => {
   expect(clock.now).toBe(120_000);
 });
 
+test("a wake with guestTimeoutMs waits for the guest for that time, not the boot limit (#1052)", async () => {
+  const incus = bootStub("never-stop-wake", -1, "running");
+  const clock = steppedClock(60_000);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    bootClock: clock.boot,
+    log: () => {},
+  });
+  const error = await driver
+    .wake("husk-1", { guestTimeoutMs: 120_000 })
+    .catch((e) => e);
+  expect(error.message).toBe(
+    `VM ${vmName("husk-1")} did not answer incus exec within 120000 ms`,
+  );
+  expect(clock.now).toBe(120_000);
+});
+
 for (const kind of ["vm", "container"] as const) {
   test(`a ${kind} boot logs one line with the instance name and the seconds (#853)`, async () => {
     // The agent fails 3 times, so the boot takes 3 pauses of 1.5 s.

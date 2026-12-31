@@ -11,6 +11,7 @@ import type {
   HuskTerminal,
   HuskUser,
   TerminalSize,
+  WakeOptions,
 } from "./driver.ts";
 import type {
   TemplateDriver,
@@ -157,6 +158,8 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
   readonly processUsers: HuskUser[] = [];
   /** How many times each action ran, such as `spawn:husk-1`. */
   readonly calls = new Map<string, number>();
+  /** Each `wake` call with its options, in order. */
+  readonly wakes: { huskId: string; options: WakeOptions }[] = [];
 
   constructor(private readonly options: FakeDriverOptions = {}) {}
 
@@ -198,7 +201,8 @@ export class FakeDriver implements HuskDriver, TemplateDriver {
     this.husk(huskId).state = "paused";
   }
 
-  async wake(huskId: string): Promise<void> {
+  async wake(huskId: string, options: WakeOptions = {}): Promise<void> {
+    this.wakes.push({ huskId, options });
     await this.action("wake", huskId);
     const husk = this.husk(huskId);
     husk.state = "running";

@@ -72,11 +72,14 @@ import {
   backupFile,
   DEFAULT_BACKUP_LIMIT_BYTES,
   DEFAULT_STATE_DIR,
+  isUnbacked,
+  markUnbacked,
   removeBackup,
   restoreBackup,
   restoreLogReason,
   runResume,
   stateBackupDir,
+  unbackedFile,
   writeBackup,
 } from "./lifecycle.ts";
 import {
@@ -97,6 +100,8 @@ export const RELAY_SOCKET = "/run/holographic-donkey/relay.sock";
  * connection.
  */
 export const RUNNER_SOCKET = "/run/holographic-donkey/agent-runner.sock";
+/** How long the wake of a paused husk in a `stop` waits for the guest (#1052). */
+export const DEFAULT_STOP_WAKE_TIMEOUT_MS = 120_000;
 /** The lock key for template builds. Husk IDs have no `:`, so no husk uses it. */
 const BUILD_LOCK = "build:";
 /** How long `hd-services ensure` may run after a spawn or a start. */
@@ -258,6 +263,12 @@ export interface HostAgentOptions {
   runnerSocket?: string;
   /** How long a token or env request waits for an answer, across reconnects. Default 30 s. */
   tokenTimeoutMs?: number;
+  /**
+   * How long the wake of a paused husk in a `stop` waits for the guest
+   * (#1052). Default `DEFAULT_STOP_WAKE_TIMEOUT_MS`. A wake for a turn
+   * waits for the driver's boot limit.
+   */
+  stopWakeTimeoutMs?: number;
   /** How long a `POST /mcp` call waits for an answer, across reconnects. Default `MCP_TIMEOUT_MS`. */
   mcpTimeoutMs?: number;
   /** How long a `POST /wake` call waits for an answer, across reconnects. Default `WAKE_TIMEOUT_MS`. */
@@ -786,34 +797,40 @@ export class HostAgent {
           this.expectState(huskId, ["running", "paused", "stopped"]);
           return this.closingChannels(huskId, HUSK_STOPPED_REASON, async () => {
             let backup: Backup | null = null;
+            let answered = true;
             // A stop of a stopped husk only makes sure of the shrink.
             if (this.husks.get(huskId) !== "stopped") {
               if (this.husks.get(huskId) === "paused") {
-                await this.driver.wake(huskId).catch(async (error) => {
-                  // `incus start` can unfreeze the VM before the wait for
-                  // its guest fails. Freeze it again, so it does not run
-                  // while the husk is paused (#1029).
-                  await this.driver.pause(huskId).catch((pauseError) => {
-                    this.log(
-                      `could not pause husk ${huskId} again after its wake for a stop failed: ${errorMessage(pauseError)}`,
-                    );
-                  });
-                  throw error;
-                });
-                this.setState(huskId, "running");
+                answered = await this.wakeForStop(huskId);
               }
-              backup = await writeBackup(
-                this.driver,
-                huskId,
-                this.backupFile(huskId),
-                this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
-              );
+              if (answered) {
+                backup = await writeBackup(
+                  this.driver,
+                  huskId,
+                  this.backupFile(huskId),
+                  this.options.backupLimitBytes ?? DEFAULT_BACKUP_LIMIT_BYTES,
+                );
+                // The guest answered, so its work is in the new backup, or
+                // it has no repo to back up.
+                removeBackup(this.unbackedFile(huskId));
+              }
               this.stopRelay(huskId);
               this.stopWatcher(huskId);
             }
             // A stopped husk runs no services, so its old report is wrong.
             this.forgetServices(huskId);
-            await this.driver.stop(huskId);
+            await this.driver.stop(huskId).catch(async (error) => {
+              if (answered) throw error;
+              // `incus start` can unfreeze the VM before the wait for its
+              // guest fails. Freeze it again, so it does not run while the
+              // husk is paused (#1029).
+              await this.driver.pause(huskId).catch((pauseError) => {
+                this.log(
+                  `could not pause husk ${huskId} again after its stop failed: ${errorMessage(pauseError)}`,
+                );
+              });
+              throw error;
+            });
             this.setState(huskId, "stopped");
             this.roomChanged();
             return { kind: "stop", huskId, backup };
@@ -825,9 +842,19 @@ export class HostAgent {
             // The husk is gone, such as after a lifecycle delete. A thread
             // delete still removes its kept backup.
             removeBackup(this.backupFile(huskId));
+            removeBackup(this.unbackedFile(huskId));
             return { kind: "delete", huskId };
           }
           this.expectState(huskId);
+          if (job.keepBackup && isUnbacked(this.unbackedFile(huskId))) {
+            // The only `invalid-state` of a delete (#1052): the control
+            // plane can then delete the husk without `keepBackup`, if no
+            // turn ran on it.
+            throw new JobFailure(
+              "invalid-state",
+              `husk ${huskId} stopped while its guest did not answer, so no backup has its work`,
+            );
+          }
           return this.closingChannels(
             huskId,
             HUSK_DELETED_CHANNEL_REASON,
@@ -837,6 +864,7 @@ export class HostAgent {
               this.forgetServices(huskId);
               await this.driver.remove(huskId);
               if (!job.keepBackup) removeBackup(this.backupFile(huskId));
+              removeBackup(this.unbackedFile(huskId));
               this.setState(huskId, "deleted");
               this.husks.delete(huskId);
               this.roomChanged();
@@ -975,6 +1003,38 @@ export class HostAgent {
       this.options.backupDir ?? stateBackupDir(DEFAULT_STATE_DIR),
       huskId,
     );
+  }
+
+  private unbackedFile(huskId: string): string {
+    return unbackedFile(
+      this.options.backupDir ?? stateBackupDir(DEFAULT_STATE_DIR),
+      huskId,
+    );
+  }
+
+  /**
+   * Wakes a paused husk for its stop, and waits for the guest at most
+   * `stopWakeTimeoutMs` (#1052). Returns false if the wake failed, such as
+   * when the guest does not answer. Then the stop writes no backup: the VM
+   * disk keeps the work, and the last backup file stays. The marker file
+   * makes a later `delete` with `keepBackup` fail, so the VM is not removed
+   * without a backup.
+   */
+  private async wakeForStop(huskId: string): Promise<boolean> {
+    try {
+      await this.driver.wake(huskId, {
+        guestTimeoutMs:
+          this.options.stopWakeTimeoutMs ?? DEFAULT_STOP_WAKE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      this.log(
+        `husk ${huskId} stops with no backup, because its wake for the stop failed: ${errorMessage(error)}`,
+      );
+      markUnbacked(this.unbackedFile(huskId));
+      return false;
+    }
+    this.setState(huskId, "running");
+    return true;
   }
 
   /**

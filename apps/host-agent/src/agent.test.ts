@@ -56,6 +56,7 @@ import {
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import {
   AWAKE_LIMIT_MESSAGE,
+  DEFAULT_STOP_WAKE_TIMEOUT_MS,
   type HeartbeatClock,
   HostAgent,
   HUSK_DELETED_CHANNEL_REASON,
@@ -94,6 +95,7 @@ import {
   RESUME_LOG,
   RESUME_WAIT_SECONDS,
   restoreLogReason,
+  unbackedFile,
 } from "./lifecycle.ts";
 import {
   AGENT_PATH_TIMEOUT_MS,
@@ -254,6 +256,8 @@ async function setup(
     instanceKind?: "vm" | "container";
     restartClock?: RestartClock;
     heartbeatClock?: HeartbeatClock;
+    backupDir?: string;
+    stopWakeTimeoutMs?: number;
   } = {},
 ) {
   const driver = options.driver ?? new FakeDriver();
@@ -271,6 +275,8 @@ async function setup(
     capacityIntervalMs: options.capacityIntervalMs,
     restartClock: options.restartClock,
     heartbeatClock: options.heartbeatClock,
+    backupDir: options.backupDir,
+    stopWakeTimeoutMs: options.stopWakeTimeoutMs,
   });
   agents.push(agent);
   await agent.init();
@@ -1491,37 +1497,185 @@ test("a spawn that fails after its restore ended stops the VM and keeps it, beca
   );
 });
 
-test("a stop of a paused husk whose wake fails pauses the VM again, so it does not run while the husk is paused (#1029)", async () => {
-  let failWake = false;
-  const driver = new FakeDriver({
-    before: (action) => {
-      if (action !== "wake" || !failWake) return;
-      // As `incus start` that unfroze the VM, then a guest that did not answer.
-      const husk = driver.husks.get("husk-1");
-      if (husk) husk.state = "running";
-      throw new JobFailure(
-        "timeout",
-        "VM husk-1 did not answer incus exec within 600000 ms",
-      );
-    },
-  });
-  const { cp, agent } = await setup({ driver });
-  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+/** Makes each `wake` of husk-1 fail as a guest that does not answer. */
+function deadGuest(driver: FakeDriver): void {
+  const wake = driver.wake.bind(driver);
+  driver.wake = async (huskId, options) => {
+    if (huskId !== "husk-1") return wake(huskId, options);
+    driver.wakes.push({ huskId, options: options ?? {} });
+    // As `incus start` that unfroze the VM, then a guest that did not answer.
+    const husk = driver.husks.get(huskId);
+    if (husk) husk.state = "running";
+    throw new JobFailure(
+      "timeout",
+      `VM husk-1 did not answer incus exec within ${options?.guestTimeoutMs} ms`,
+    );
+  };
+}
+
+test("a stop of a paused husk whose guest does not answer stops the VM with no new backup, and keeps the old backup (#1052)", async () => {
+  const host = await setupLocal();
+  const { cp, driver, agent, logs } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  // A stop and a wake leave an old backup file.
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  const file = backupFile(host.backupDir, "husk-1");
+  const old = readFileSync(file);
   expect(
-    (await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })).ok,
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
   ).toBe(true);
-  failWake = true;
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const stops = driver.calls.get("stop:husk-1") ?? 0;
+  deadGuest(driver);
   const stopped = await cp.sendJob("chocolate", {
     kind: "stop",
     huskId: "husk-1",
   });
-  expect(stopped).toMatchObject({ ok: false, error: { code: "timeout" } });
+  expect(stopped).toEqual({
+    ok: true,
+    output: { kind: "stop", huskId: "husk-1", backup: null },
+  });
+  // The driver's stop force-stops the VM and sets the stopped limits.
+  expect(driver.calls.get("stop:husk-1")).toBe(stops + 1);
+  expect(driver.husks.get("husk-1")).toMatchObject({
+    state: "stopped",
+    shrunk: true,
+  });
+  expect(agent.huskState("husk-1")).toBe("stopped");
+  expect(readFileSync(file).equals(old)).toBe(true);
+  expect(
+    logs.filter((line) => line.startsWith("husk husk-1 stops with no backup")),
+  ).toEqual([
+    "husk husk-1 stops with no backup, because its wake for the stop failed: VM husk-1 did not answer incus exec within 120000 ms",
+  ]);
+  expect(driver.calls.get("pause:husk-1")).toBe(1);
+});
+
+test("a delete with keepBackup of a husk that stopped with no backup fails with invalid-state, and a delete without keepBackup removes it (#1052)", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  deadGuest(driver);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  // A second stop of the stopped husk keeps the marker.
+  expect(
+    (await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  const kept = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(kept).toEqual({
+    ok: false,
+    error: {
+      code: "invalid-state",
+      message:
+        "husk husk-1 stopped while its guest did not answer, so no backup has its work",
+    },
+  });
+  expect(driver.husks.get("husk-1")?.state).toBe("stopped");
+  expect(driver.calls.get("remove:husk-1")).toBeUndefined();
+  const deleted = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+  });
+  expect(deleted.ok).toBe(true);
+  expect(driver.husks.has("husk-1")).toBe(false);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(false);
+});
+
+test("a stop whose guest answers again removes the marker, so a delete with keepBackup works (#1052)", async () => {
+  const host = await setupLocal();
+  const { cp, driver } = host;
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  const wake = driver.wake.bind(driver);
+  deadGuest(driver);
+  await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(true);
+  driver.wake = wake;
+  expect(
+    (await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  // A wake alone does not prove that a backup has the work.
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(true);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  expect(existsSync(unbackedFile(host.backupDir, "husk-1"))).toBe(false);
+  const deleted = await cp.sendJob("chocolate", {
+    kind: "delete",
+    huskId: "husk-1",
+    keepBackup: true,
+  });
+  expect(deleted.ok).toBe(true);
+});
+
+test("a stop whose wake and force-stop fail pauses the VM again, so it does not run while the husk is paused (#1029, #1052)", async () => {
+  let fail = false;
+  const driver = new FakeDriver({
+    before: (action) => {
+      if (!fail) return;
+      if (action === "wake") {
+        // As `incus start` that unfroze the VM, then a guest that did not answer.
+        const husk = driver.husks.get("husk-1");
+        if (husk) husk.state = "running";
+        throw new JobFailure("timeout", "VM husk-1 did not answer");
+      }
+      if (action === "stop") throw new Error("incus stop failed");
+    },
+  });
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-unbacked-"));
+  const { cp, agent } = await setup({ driver, backupDir });
+  expect((await cp.sendJob("chocolate", spawn)).ok).toBe(true);
+  expect(
+    (await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" })).ok,
+  ).toBe(true);
+  fail = true;
+  const stopped = await cp.sendJob("chocolate", {
+    kind: "stop",
+    huskId: "husk-1",
+  });
+  expect(stopped).toMatchObject({
+    ok: false,
+    error: { message: "incus stop failed" },
+  });
   expect(driver.husks.get("husk-1")?.state).toBe("paused");
   expect(agent.huskState("husk-1")).toBe("paused");
-  // The next stop wakes the VM from paused again.
-  failWake = false;
+});
+
+test("the wake in a stop waits for the guest for the stop limit, and a wake for a turn uses the driver's boot limit (#1052)", async () => {
+  const driver = new FakeDriver();
+  const backupDir = mkdtempSync(join(tmpdir(), "hd-stop-wake-"));
+  const { cp } = await setup({ driver, backupDir });
+  await cp.sendJob("chocolate", spawn);
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await cp.sendJob("chocolate", { kind: "wake", huskId: "husk-1" });
+  await cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
   await cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
-  expect(driver.calls.get("wake:husk-1")).toBe(2);
+  expect(driver.wakes).toEqual([
+    { huskId: "husk-1", options: {} },
+    { huskId: "husk-1", options: { guestTimeoutMs: 120_000 } },
+  ]);
+  expect(DEFAULT_STOP_WAKE_TIMEOUT_MS).toBe(120_000);
+
+  const other = new FakeDriver();
+  const short = await setup({
+    driver: other,
+    backupDir,
+    stopWakeTimeoutMs: 5_000,
+  });
+  await short.cp.sendJob("chocolate", spawn);
+  await short.cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await short.cp.sendJob("chocolate", { kind: "stop", huskId: "husk-1" });
+  expect(other.wakes).toEqual([
+    { huskId: "husk-1", options: { guestTimeoutMs: 5_000 } },
+  ]);
 });
 
 test("a restore exec that times out gives restore-failed and keeps the backup", async () => {

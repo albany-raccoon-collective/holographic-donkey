@@ -2667,6 +2667,52 @@ test("a drift read changes no husk that took a lock while the list was read (#10
   expect(wire.invalid).toEqual([]);
 });
 
+test("a drift read changes no husk whose job held the lock when the read started and ended during it (#1038)", async () => {
+  let releasePause!: () => void;
+  const pauseHeld = new Promise<void>((r) => {
+    releasePause = r;
+  });
+  let hold = false;
+  const driver = new FakeDriver({
+    before: async (action) => {
+      if (hold && action === "reclaim") await pauseHeld;
+    },
+  });
+  const { cp, wire, agent } = await setup({
+    driver,
+    capacityIntervalMs: CAPACITY_PERIOD_MS,
+  });
+  await cp.sendJob("chocolate", spawn);
+  await settle();
+  // The pause holds the lock while the VM still runs.
+  hold = true;
+  const pause = cp.sendJob("chocolate", { kind: "pause", huskId: "husk-1" });
+  await settle();
+  // The next read gets "Running", and its answer comes after the pause ends.
+  let gate!: () => void;
+  let gated = false;
+  const list = driver.list.bind(driver);
+  driver.list = async () => {
+    const listed = await list();
+    if (!gated) {
+      gated = true;
+      await new Promise<void>((r) => {
+        gate = r;
+      });
+    }
+    return listed;
+  };
+  await until(() => gated);
+  releasePause();
+  expect(outcome(await pause)).toBe("ok");
+  gate();
+  await sleep(CAPACITY_PERIOD_MS * 3);
+  await settle();
+  expect(agent.huskState("husk-1")).toBe("paused");
+  expect(statesOf(cp)).toEqual(["creating", "running", "paused"]);
+  expect(wire.invalid).toEqual([]);
+});
+
 test("a drift read that cannot read the Incus list changes nothing (#1038)", async () => {
   const logs: string[] = [];
   const driver = new FakeDriver();

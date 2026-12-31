@@ -664,8 +664,8 @@ export class HostAgent {
    * agent sees no job for it.
    *
    * It changes only a husk that is `running`, `paused`, or `stopped` in both,
-   * that has no lifecycle job (no lock), and that took no lock while the
-   * list was read. A VM that the host agent does not know, or that is gone,
+   * that had no lifecycle job (no lock) when the read started, and that took
+   * no lock while the list was read. A VM that the host agent does not know, or that is gone,
    * is not changed: the server reconcile handles it (#1029). If the list
    * cannot be read, such as when Incus lost its connection, nothing changes.
    */
@@ -674,6 +674,9 @@ export class HostAgent {
     this.readingDrift = true;
     try {
       const before = new Map(this.lockCounts);
+      // A job that holds the lock now can end during the read, with no new
+      // lock, so the list can be older than its result.
+      const lockedBefore = new Set(this.locks.keys());
       let listed: { huskId: string; state: HuskState }[];
       try {
         listed = await this.driver.list();
@@ -686,7 +689,7 @@ export class HostAgent {
         const old = this.husks.get(huskId);
         if (old === undefined || old === state) continue;
         if (!DRIFT_STATES.has(old) || !DRIFT_STATES.has(state)) continue;
-        if (this.locks.has(huskId)) continue;
+        if (lockedBefore.has(huskId) || this.locks.has(huskId)) continue;
         if (this.lockCounts.get(huskId) !== before.get(huskId)) continue;
         this.log(
           `husk ${huskId} is ${state} in Incus but was ${old} in the host agent; it is ${state} now`,

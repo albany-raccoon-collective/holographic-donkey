@@ -46,7 +46,7 @@ An `incusd` restart can start a frozen VM again while the host agent runs, with 
 So the host agent reads `driver.list()` again on each capacity tick (60 s), and once after each `register.accepted`, before the first capacity report.
 For each known husk whose Incus state differs, it sets the Incus state, sends `husk.state`, and logs one line with the old and the new state.
 It changes only the states `running`, `paused`, and `stopped`, from and to.
-It does not change a husk with a lifecycle job (a lock), or a husk that took a lock while the list was read.
+It does not change a husk that had a lifecycle job (a lock) when the read started, or that took a lock while the list was read.
 It does not change a VM that it does not know: the server reconcile handles that (#1029).
 If the list read fails, such as when Incus lost its connection, it logs the error and changes nothing.
 A husk that becomes `running` gets its token relay and services watcher; a husk that becomes `stopped` loses them.

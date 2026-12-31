@@ -2697,7 +2697,9 @@ test("after a reconnect, the host agent reads the Incus states and sends the dri
   await cp.sendJob("chocolate", spawn);
   await settle();
   expect(agent.huskState("husk-1")).toBe("running");
-  const processes = driver.processes.filter((p) => !p.killed);
+  const processes = (driver.processes as FakeProcess[]).filter(
+    (p) => !p.killed,
+  );
   expect(processes.length).toBeGreaterThan(0);
   // The VM stops with no job, such as after a crash of the guest.
   const husk = driver.husks.get("husk-1");

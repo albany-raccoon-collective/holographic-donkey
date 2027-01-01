@@ -280,9 +280,10 @@ export const ThreadSchema = z
     projectName: z.string().nullable(),
     title: z.string(),
     /**
-     * The harness that runs the thread's turns (#1062), fixed when the thread
-     * starts. Absent parses as `claude-code`, so a view from a server before
-     * #1062 still parses.
+     * The harness that runs the thread's turns (#1062). It changes only
+     * between turns, with `PATCH /api/threads/:id/harness` or the MCP tool
+     * `set_thread_harness` (#1131). Absent parses as `claude-code`, so a view
+     * from a server before #1062 still parses.
      */
     harness: HarnessSchema.default("claude-code"),
     creatorUserId: IdSchema,
@@ -474,6 +475,67 @@ export const SetThreadVisibilityRequestSchema = z.object({
 export type SetThreadVisibilityRequest = z.input<
   typeof SetThreadVisibilityRequestSchema
 >;
+
+/**
+ * `PATCH /api/threads/:id/harness` (#1131, #1061 Q4 A): change the harness of
+ * a thread between turns. Any sender of the thread can change it. With
+ * `dryRun: true`, nothing changes: the web calls this first, to show the
+ * estimate before the change. Absent `dryRun` parses as false.
+ *
+ * The errors: 409 `turn-active` when a turn of the thread is queued or
+ * running, and 409 `harness-needs-api-key` when the harness is `opencode` or
+ * `pi` and the caller has no Anthropic API key.
+ */
+export const SetThreadHarnessRequestSchema = z.object({
+  harness: HarnessSchema,
+  dryRun: z.boolean().default(false),
+});
+export type SetThreadHarnessRequest = z.input<
+  typeof SetThreadHarnessRequestSchema
+>;
+
+/**
+ * The cost of the first turn after a harness change (#1061 Q4 A): the new
+ * harness reads the transcript again. `inputTokens` is the input tokens of
+ * the thread's last turn with usage, or null when the thread has no turn with
+ * usage. `billedToUserId` is the caller, who sends the next turn.
+ */
+export const SwitchCostEstimateSchema = z.strictObject({
+  inputTokens: z.int().min(0).nullable(),
+  billedToUserId: IdSchema,
+});
+export type SwitchCostEstimate = z.infer<typeof SwitchCostEstimateSchema>;
+
+/**
+ * The response of `PATCH /api/threads/:id/harness` (#1131). `changed` is
+ * false for a `dryRun`, and for a change to the harness that the thread
+ * already has (also 200). With `changed: false`, `thread` is the thread as it
+ * is.
+ */
+export const SetThreadHarnessResponseSchema = z.strictObject({
+  thread: ThreadSchema,
+  estimate: SwitchCostEstimateSchema,
+  changed: z.boolean(),
+});
+export type SetThreadHarnessResponse = z.infer<
+  typeof SetThreadHarnessResponseSchema
+>;
+
+/**
+ * The input of the MCP tool `set_thread_harness` (#1131): the thread and the
+ * fields of `SetThreadHarnessRequestSchema`. It has the errors of the route.
+ */
+export const SetThreadHarnessToolInputSchema = z.object({
+  threadId: IdSchema,
+  ...SetThreadHarnessRequestSchema.shape,
+});
+export type SetThreadHarnessToolInput = z.input<
+  typeof SetThreadHarnessToolInputSchema
+>;
+
+/** The result of the MCP tool `set_thread_harness` (#1131): as the route's answer. */
+export const SetThreadHarnessToolResultSchema = SetThreadHarnessResponseSchema;
+export type SetThreadHarnessToolResult = SetThreadHarnessResponse;
 
 /**
  * The most threads that one user can pin (#784). A pin of a thread that is

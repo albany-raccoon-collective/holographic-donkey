@@ -8,6 +8,10 @@ import {
   type TranscriptEvent,
   type TurnOutcome,
 } from "@holographic-donkey/protocol";
+import {
+  claudeCodeProjectDir,
+  claudeCodeSeedFile,
+} from "./claude-code-seed.ts";
 import type { Harness } from "./harness.ts";
 
 /** The Claude Code version that the husk installs (`husk/build-base.sh`). */
@@ -163,18 +167,31 @@ export function claudeCodeHarness(
         reason: `Claude Code exited before it finished the turn (${how}).`,
       };
     },
+    seed({ events, fromHarness, home }) {
+      if (!home) throw new Error("the harness has no HOME");
+      const file = claudeCodeSeedFile(events, {
+        fromHarness,
+        cwd: options.cwd,
+        version: CLAUDE_CODE_VERSION,
+      });
+      return {
+        sessionId: file.sessionId,
+        files: [
+          {
+            path: join(
+              claudeCodeProjectDir(home, options.cwd),
+              `${file.sessionId}.jsonl`,
+            ),
+            content: file.jsonl,
+          },
+        ],
+      };
+    },
     sessionPaths(home) {
       // Claude Code keeps the sessions of a folder in
       // ~/.claude/projects/<the folder, with each character other than a
       // letter or a digit as `-`>, such as `-workspace-repo`.
-      return [
-        join(
-          home,
-          ".claude",
-          "projects",
-          options.cwd.replace(/[^A-Za-z0-9]/g, "-"),
-        ),
-      ];
+      return [claudeCodeProjectDir(home, options.cwd)];
     },
   };
 }

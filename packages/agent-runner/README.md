@@ -44,6 +44,34 @@ Until #1140, the runner sends each `turn.event` in the old `event` shape (the Cl
 The control plane masks secrets in the whole line before `fromClaudeCode()` cuts text; with the `events` shape, a secret that crosses a cut would keep its start.
 The runner does not write the `files` of a plan yet: a plan with files fails the turn as a start failure.
 
+## Seed turns
+
+A seed turn (#1061, #1086, #1088) has `seed` in `turn.start`: the runner rebuilds a new session of the turn's harness from the thread's HD transcript, then runs the turn in it.
+The runner lists `seed` in `turnStartFields` of `runner.accepts`.
+With a seed, the runner ignores `resumeSessionId` and resumes the new session.
+
+- **The turn token.** The runner runs `apiKeyHelper` as Claude Code's user, through `setpriv`, with `HD_TURN_ID` and `HD_THREAD_ID`, because the relay socket belongs to `husk` (mode 0600).
+  The helper's environment has no credential variables, and the runner drops its stderr.
+  The token stays in the runner's memory: it goes only into the `Authorization: Bearer` header, never into argv, a file, a diagnostic, or an event.
+- **The transcript.** The runner reads `GET /runner/transcript` (`TRANSCRIPT_ENDPOINT`) page by page, on the origin of `HD_MODEL_PROXY_URL`, which is the control plane's husk listener.
+  It follows no redirect, so the token cannot go to another origin.
+  Each page must parse with `TranscriptPageSchema`; a page that does not move forward, or more than 256 MiB of pages, fails the turn.
+  Each turn of the transcript starts with its `seq` 0 `prompt` item, the turn's text (#1142).
+- **The session file.** `Harness.seed()` gives the new session ID and its files, and the runner writes each file as Claude Code's user, mode 0600, and never over a file that exists (`set -C`).
+  For `claude-code`, `src/claude-code-seed.ts` writes one JSONL line for each message in `~/.claude/projects/<cwd>/<id>.jsonl`, the minimal format of #1061 H2.
+  The first user text is a note of HD: the old harness, and that earlier thinking is not carried over.
+  The file holds only transcript content: no thinking block (#1061 Q2 A), no usage, no session ID of the old harness, and no `raw` or `notice` event.
+  A tool call whose `toolKind` has a Claude Code tool (`shell` → `Bash`, `read` → `Read`, `write` → `Write`, `edit` → `Edit`), and whose input maps to that tool's input names, stays a `tool_use`; every other call, and a call with no result, becomes assistant text with its result (Q3 A).
+  Claude Code 2.1.337 in a husk has no `Grep` or `Glob` tool, so a `search` call becomes text.
+  After the last `compaction` with a `summary`, the file has the summary and the events after it.
+  A subagent's events are left out: its parent's tool call and result stay.
+- **Failures.** If the token, a page, the writer, or the write fails, the turn fails with the reason "The agent runner could not rebuild the session from the thread's transcript: …", and no harness process starts.
+  The reason has no value in it. The summary fallback is #1091.
+  A `turn.stop` during the seed ends the turn, and the harness does not start.
+- **Tests.** `src/seed.test.ts` runs seed turns with the fake Claude Code and a fake control plane (`src/test/fake-control-plane.ts`).
+  `src/claude-code-seed-contract.test.ts` runs a seed turn with the pinned Claude Code and a fake model server (`src/test/fake-anthropic.ts`), and checks the request: the messages, no thinking, and the mapped tool calls.
+  It needs Claude Code 2.1.337 as `HD_CLAUDE_PATH` or `claude` on PATH, else it prints `skipped`.
+
 ## Turns
 
 For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --thinking-display summarized --settings {"apiKeyHelper": ..., "enableAllProjectMcpServers": true}`, with `--mcp-config=<JSON>` (one stdio server, `hd`, that runs `/usr/local/bin/hd-mcp`, #369, and no `--strict-mcp-config`, so the repo's `.mcp.json` still loads), with `--model <model>` when the turn's `model` is not null, `--effort <level>` when the turn has an `effort`, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.

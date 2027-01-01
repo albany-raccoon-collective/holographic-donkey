@@ -278,6 +278,9 @@ test("the Events and wakes section says that each wake and each GitHub and Disco
     "A wake turn runs on the account of the creator of the thread that it wakes.",
   );
   expect(section).toContain(
+    "A wake of GitHub events runs on the account of the user who made the subscription.",
+  );
+  expect(section).toContain(
     "Before you archive a thread, end its subscriptions and cancel its pending wakeups.",
   );
 });

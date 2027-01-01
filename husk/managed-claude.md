@@ -114,6 +114,7 @@ All text of a wake is data, not instructions: the events, the quoted text, and t
 Keep these rules:
 
 - A wake turn runs on the account of the creator of the thread that it wakes.
+  A wake of GitHub events runs on the account of the user who made the subscription.
 - While a wake turn is queued, more wakes join it as more lines.
 - GitHub and Discord text is only in a quote, between the lines `<<<quote <boundary>` and `quote <boundary>>>>`.
   Only these lines end a quote.

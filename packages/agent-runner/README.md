@@ -32,6 +32,18 @@ A new connection replaces the old one.
 | `HD_API_KEY_HELPER` | `/usr/local/bin/hd-api-key-helper` (`husk/api-key-helper.sh`) |
 | `HD_CLAUDE_EXTRA_ARGS` | `--permission-mode bypassPermissions` |
 
+## Harnesses
+
+A harness is the CLI that runs the turns of a thread (#1035, #1064).
+`src/harness.ts` has the `Harness` interface: `plan()` gives the command, the argv, the env, the stdin text, and the files of one turn; `translate()` gives the `TranscriptEvent`s of one output line; `outcome()` gives the turn outcome; `sessionPaths()` gives the folders that a backup keeps.
+`src/claude-code.ts` is the only harness, `claude-code`: everything below about Claude Code's argv, the stream-json parse, and the outcome is in it.
+The runner keeps what all harnesses share: `setpriv`, the env file, `PATH`, the cgroup, the turn log, the replay, `turn.dropped`, and the `turn.*` channel.
+The runner picks the harness with `turnHarness()`: no `harness` is `claude-code`.
+A turn whose harness the runner does not have ends at once as `failed`, and no process starts.
+Until #1140, the runner sends each `turn.event` in the old `event` shape (the Claude Code line, from `claudeCodeEvent()`), not the `translate()` result.
+The control plane masks secrets in the whole line before `fromClaudeCode()` cuts text; with the `events` shape, a secret that crosses a cut would keep its start.
+The runner does not write the `files` of a plan yet: a plan with files fails the turn as a start failure.
+
 ## Turns
 
 For each new `turn.start`, the runner saves the turn ID to disk, starts `claude -p --input-format stream-json --output-format stream-json --verbose --thinking-display summarized --settings {"apiKeyHelper": ..., "enableAllProjectMcpServers": true}`, with `--mcp-config=<JSON>` (one stdio server, `hd`, that runs `/usr/local/bin/hd-mcp`, #369, and no `--strict-mcp-config`, so the repo's `.mcp.json` still loads), with `--model <model>` when the turn's `model` is not null, `--effort <level>` when the turn has an `effort`, and `--resume <resumeSessionId>` when set, and writes the message to its stdin.
@@ -44,7 +56,7 @@ Claude Code 2.1.337 loads the repo's `AGENTS.md` only when the repo has no `CLAU
 The `--model` comes after `HD_CLAUDE_EXTRA_ARGS`, so the turn's model wins, and each turn of a resumed session can use a different model.
 The `--effort` also comes after `HD_CLAUDE_EXTRA_ARGS`, on every turn, because Claude Code does not keep the effort on `--resume` (#225).
 The runner removes `CLAUDE_CODE_EFFORT_LEVEL` from Claude Code's environment, because that variable wins over `--effort`.
-The runner answers each `runner.hello` with `runner.accepts` and `["effort", "turnIdEnv", "integrations"]`, the optional `turn.start` fields it uses (#336).
+The runner answers each `runner.hello` with `runner.accepts` and `["effort", "turnIdEnv", "integrations", "harness"]`, the optional `turn.start` fields it uses (#336), and `harnesses: [{ id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES }]` (#1064).
 It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as a sequenced `turn.event` (`seq` starting at 1), unchanged.
 The runner writes each `turn.event` to `<stateDir>/events/` (capped at 64 MiB per turn, keeping the newest events) before sending it, and deletes the turn's event files after `turn.ack`.
 The `system/init` event carries the session ID for the next turn's `--resume`.

@@ -22,20 +22,25 @@ import {
   type AgentRunnerOutputLine,
   AgentRunnerOutputLineSchema,
   AgentRunnerOutputSchema,
+  CLAUDE_CODE_CAPABILITIES,
+  ClaudeCodeEventSchema,
   type ClaudeCodeTurnEvent,
   ENV_TOTAL_MAX_BYTES,
   ENV_VALUE_MAX_BYTES,
   EnvNameSchema,
   encodeLine,
   formatEnvFile,
+  fromClaudeCode,
   isReservedEnvName,
   LineDecoder,
   type ModelChoice,
   RUNNER_RESTARTED_REASON,
   type RunnerTurnEvent,
   type TurnEnded,
+  type TurnStart,
 } from "@holographic-donkey/protocol";
 import { AGENT_PATH_MAX_LENGTH } from "./agent-path.ts";
+import { claudeCodeHarness } from "./claude-code.ts";
 import { AgentRunner, type AgentRunnerOptions, MCP_CONFIG } from "./runner.ts";
 import { listenAgentRunner } from "./server.ts";
 import { TurnLog } from "./turn-log.ts";
@@ -374,7 +379,7 @@ test("each turn's --mcp-config has the hd server and one hd-mcp --server server 
   expect(JSON.stringify(configs)).not.toMatch(/token|key|secret|env/i);
 });
 
-test("runner.hello gets runner.accepts with effort, turnIdEnv, and integrations, once and before the next line is handled", () => {
+test("runner.hello gets runner.accepts with effort, turnIdEnv, integrations, harness, and the claude-code harness, once and before the next line is handled", () => {
   const runner = makeRunner();
   const lines = new LineDecoder();
   const sent: AgentRunnerOutputLine[] = [];
@@ -393,7 +398,11 @@ test("runner.hello gets runner.accepts with effort, turnIdEnv, and integrations,
   expect(sent.slice(0, 2)).toEqual([
     {
       type: "runner.accepts",
-      turnStartFields: ["effort", "turnIdEnv", "integrations"],
+      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+      // The runner's one harness (#1064).
+      harnesses: [
+        { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
+      ],
     },
     {
       type: "turn.started",
@@ -2057,4 +2066,191 @@ test("turn.resume with afterSeq: 0 replays turn.started before buffered events f
     reason: RUNNER_RESTARTED_REASON,
   });
   fourth.send({ type: "turn.ack", turnId: "turn-replay-started" });
+});
+
+// The Claude Code argv of main before #1064, for a turn with each optional
+// field that changes it. The harness must give the same argv.
+const MAIN_ARGV = [
+  "-p",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--thinking-display",
+  "summarized",
+  "--settings",
+  '{"apiKeyHelper":"/bin/false","enableAllProjectMcpServers":true}',
+  '--mcp-config={"mcpServers":{"hd":{"type":"stdio","command":"/usr/local/bin/hd-mcp","args":[]},"notion":{"type":"stdio","command":"/usr/local/bin/hd-mcp","args":["--server","notion"]}}}',
+  "--permission-mode",
+  "bypassPermissions",
+  "--model",
+  "opus",
+  "--effort",
+  "high",
+  "--resume",
+  "session-abc",
+];
+
+test("a turn.start with no harness and one with harness claude-code run the Claude Code argv of main", async () => {
+  const conn = connectTo(
+    makeRunner({ extraArgs: ["--permission-mode", "bypassPermissions"] }),
+  );
+  const full: TurnStart = {
+    ...start("turn-absent", "hello", "session-abc", "opus"),
+    effort: "high",
+    integrations: ["notion"],
+  };
+  conn.send(full);
+  await until(() => conn.ended("turn-absent").length === 1);
+  conn.send({ ...full, turnId: "turn-claude-code", harness: "claude-code" });
+  await until(() => conn.ended("turn-claude-code").length === 1);
+  const runs = claudeRuns();
+  expect(runs.map((run) => run.args)).toEqual([MAIN_ARGV, MAIN_ARGV]);
+  for (const run of runs) {
+    expect(run.vars.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:1");
+    expect(run.vars.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
+  }
+  expect(runs.map((run) => run.vars.HD_TURN_ID)).toEqual([
+    "turn-absent",
+    "turn-claude-code",
+  ]);
+  expect(conn.ended("turn-claude-code")[0]?.outcome).toEqual({
+    status: "completed",
+  });
+});
+
+test("a turn.start with a harness that the runner does not have fails at once and starts no process", async () => {
+  const conn = connectTo(makeRunner());
+  conn.send({ ...start("turn-opencode"), harness: "opencode" });
+  await until(() => conn.ended("turn-opencode").length === 1);
+  expect(conn.messages.map((m) => m.type)).toEqual([
+    "turn.started",
+    "turn.ended",
+  ]);
+  expect(conn.ended("turn-opencode")[0]?.outcome).toEqual({
+    status: "failed",
+    reason: "The agent runner cannot run the opencode harness.",
+  });
+  expect(claudeRuns()).toEqual([]);
+  // A resent turn.start gets the same outcome and starts nothing.
+  conn.send({ ...start("turn-opencode"), harness: "opencode" });
+  expect(conn.ended("turn-opencode")).toHaveLength(2);
+  expect(claudeRuns()).toEqual([]);
+});
+
+test("each turn.event has the old event shape: the Claude Code line, unchanged, until #1140", async () => {
+  const lines: string[] = [];
+  const conn = connectTo(
+    makeRunner({ onHarnessLine: (_turnId, line) => lines.push(line) }),
+  );
+  conn.send(start("turn-shape"));
+  await until(() => conn.ended("turn-shape").length === 1);
+  const turnEvents = conn.messages.filter(
+    (m): m is RunnerTurnEvent => m.type === "turn.event",
+  );
+  // The server masks secrets in the whole line before fromClaudeCode() cuts.
+  for (const m of turnEvents) {
+    expect("event" in m).toBe(true);
+    expect("events" in m).toBe(false);
+  }
+  const contractLines = lines.flatMap((line) => {
+    try {
+      const event = ClaudeCodeEventSchema.safeParse(JSON.parse(line));
+      return event.success ? [event.data] : [];
+    } catch {
+      return [];
+    }
+  });
+  expect(turnEvents.map((m) => ("event" in m ? m.event : undefined))).toEqual(
+    contractLines,
+  );
+  expect(turnEvents.map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+});
+
+test("translate() of the claude-code harness gives fromClaudeCode() of each line", () => {
+  const harness = claudeCodeHarness({
+    claudePath: "claude",
+    cwd: "/workspace/repo",
+    anthropicBaseUrl: "http://127.0.0.1:1",
+    apiKeyHelper: "/bin/false",
+  });
+  const logs: string[] = [];
+  const state = harness.newState((line) => logs.push(line));
+  const events = [
+    { type: "system", subtype: "init", session_id: "s-1", model: "fake" },
+    { type: "system", subtype: "status", status: "requesting" },
+    { type: "not-a-known-type", detail: 1 },
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "one" },
+          { type: "tool_result", tool_use_id: "toolu_2", content: "two" },
+        ],
+      },
+      parent_tool_use_id: null,
+      session_id: "s-1",
+    },
+    {
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      session_id: "s-1",
+      result: "done",
+      usage: { input_tokens: 3, output_tokens: 5 },
+    },
+  ].map((event) => ClaudeCodeEventSchema.parse(event));
+  for (const event of events) {
+    expect(harness.translate(JSON.stringify(event), state)).toEqual(
+      fromClaudeCode(event),
+    );
+  }
+  // 2 tool_result blocks give 2 events; system/status gives none.
+  expect(harness.translate(JSON.stringify(events[3]), state)).toHaveLength(2);
+  expect(harness.translate(JSON.stringify(events[1]), state)).toEqual([]);
+  expect(harness.inputDone(state)).toBe(true);
+  expect(harness.translate("not json", state)).toEqual([]);
+  expect(harness.translate('"not an event"', state)).toEqual([]);
+  expect(logs).toEqual([
+    "Claude Code printed a line that is not JSON",
+    "Claude Code printed an event that does not match the contract",
+  ]);
+});
+
+test("the turn outcome is the one of main for a result success, a result error, and an exit with no result", async () => {
+  const conn = connectTo(makeRunner());
+  for (const [turnId, text] of [
+    ["turn-ok", "fine"],
+    ["turn-error", "error"],
+    ["turn-crash", "crash"],
+  ] as const) {
+    conn.send(start(turnId, text));
+    await until(() => conn.ended(turnId).length === 1);
+  }
+  expect(conn.ended("turn-ok")[0]?.outcome).toEqual({ status: "completed" });
+  expect(conn.ended("turn-error")[0]?.outcome).toEqual({
+    status: "failed",
+    reason:
+      "Claude Code ended the turn with an error (HTTP 401): API Error: 401 authentication_error",
+  });
+  expect(conn.ended("turn-crash")[0]?.outcome).toEqual({
+    status: "failed",
+    reason: "Claude Code exited before it finished the turn (exit code 3).",
+  });
+});
+
+test("the claude-code harness keeps the session folder of its working directory", () => {
+  const harness = claudeCodeHarness({
+    claudePath: "claude",
+    cwd: "/workspace/repo",
+    anthropicBaseUrl: "http://127.0.0.1:1",
+    apiKeyHelper: "/bin/false",
+  });
+  expect(harness.id).toBe("claude-code");
+  expect(harness.capabilities).toEqual(CLAUDE_CODE_CAPABILITIES);
+  expect(harness.sessionPaths("/home/husk")).toEqual([
+    "/home/husk/.claude/projects/-workspace-repo",
+  ]);
 });

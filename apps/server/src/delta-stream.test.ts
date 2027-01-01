@@ -106,6 +106,27 @@ async function started() {
       return Number(row?.last_event_seq) >= seq;
     });
   };
+  /** Sends a `turn.dropped` for the next `dropped` lines, and waits until the server handled it. */
+  const drop = async (dropped: number) => {
+    const afterSeq = seq;
+    seq += dropped;
+    channel?.write(
+      encodeLine({
+        type: "turn.dropped",
+        turnId,
+        dropped,
+        afterSeq,
+        throughSeq: seq,
+      }),
+    );
+    await until(async () => {
+      const [row] = await h.db.query(
+        "SELECT last_event_seq FROM turns WHERE id = $1",
+        [turnId],
+      );
+      return Number(row?.last_event_seq) >= seq;
+    });
+  };
   const end = async () => {
     channel?.write(
       encodeLine({
@@ -138,7 +159,7 @@ async function started() {
     ).map((row) =>
       typeof row.event === "string" ? row.event : JSON.stringify(row.event),
     );
-  return { threadId, turnId, line, end, raw, frames, sent, rows };
+  return { threadId, turnId, line, drop, end, raw, frames, sent, rows };
 }
 
 const delta = (text: string, partId = "p1"): TranscriptEvent => ({
@@ -267,6 +288,22 @@ describe("part.delta stream", () => {
     await t.line([delta(PAD)]);
     await t.line([whole(text)]);
     await t.end();
+    expect(t.sent().get("p1")).toBe(before);
+  });
+
+  test("a turn.dropped stops the streaming of the turn", async () => {
+    const t = await started();
+    const text = `${PAD} key: ${SECRET}${PAD}`;
+    const cut = PAD.length + 6 + 10;
+    await t.line([delta(text.slice(0, cut))]);
+    await until(() => t.sent().has("p1"));
+    const before = t.sent().get("p1") ?? "";
+    await t.drop(2);
+    await t.line([delta(text.slice(cut))]);
+    await t.line([delta(PAD)]);
+    await t.line([whole(text)]);
+    await t.end();
+    expectNoSecret([...t.raw, ...(await t.rows())]);
     expect(t.sent().get("p1")).toBe(before);
   });
 });

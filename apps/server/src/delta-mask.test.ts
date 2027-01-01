@@ -136,6 +136,20 @@ describe("DeltaBuffers", () => {
     }
   });
 
+  test("the longest value alone, split across 2 pieces at each place, is never sent", () => {
+    // Only the value that sets `hold`, so no other value is near a cut.
+    const secrets = [{ name: "V", value: OTHER }];
+    const body = `${"x ".repeat(40)}${OTHER}${" y".repeat(40)}`;
+    for (let cut = 1; cut < body.length; cut++) {
+      const t = turn(secrets);
+      for (const piece of pieces(body, [cut])) t.line(delta(piece));
+      const sent = t.sent.get("p1") ?? "";
+      expect(sent).not.toContain(OTHER);
+      expect(sent).not.toContain(OTHER.slice(1));
+      expect(sent).not.toContain(OTHER.slice(0, -1));
+    }
+  });
+
   test("a secret split across 3 pieces, at each pair of places, is never sent", () => {
     for (let a = 1; a < text.length; a++) {
       for (let b = a + 1; b < text.length; b++) {

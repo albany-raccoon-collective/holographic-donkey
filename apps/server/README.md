@@ -356,6 +356,7 @@ The integration gateway (#495) is in `src/integrations.ts`, and its routes are i
 - At start, the server writes one `warn` line `integration not available` for each such integration, with `integration` and `problem`. The `problem` text names the setting. It never holds the value.
 - `GET /api/integrations` gives that integration `available: false` and the same `problem`. A bad core setting, such as `WEB_ORIGIN`, still stops the server.
 - Discord (#496) is in `src/discord.ts`: the admin's bot token (sealed in `discord_bot`), the channel allowlist of each project (`project_discord_channels`), and HD's own Discord tools. `Integrations.call` gives each `discord` message to it. The tests use a fake Discord API (`src/test/fake-discord.ts`), never the real one.
+- The Discord account link (#1048) is in `src/discord-link.ts`: the one-time codes of `/hd link` (only their SHA-256, in `discord_link_codes`) and `discord_links`. The router (#1048) is in `src/discord-router.ts`: the Discord project, its router thread, the admin switch (`discord_router`), and the router events of mentions in channels with no Discord subscription. `src/test/fake-gateway.ts` is the fake gateway socket of the tests.
 
 ## gh tokens for turns
 

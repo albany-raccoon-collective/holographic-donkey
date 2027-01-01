@@ -182,6 +182,21 @@ export class FakeDiscord {
         ...echo,
       });
     }
+    // The slash command of the bot, and the answers to commands (#1048).
+    if (
+      req.method === "PUT" &&
+      parts[1] === "applications" &&
+      parts[3] === "commands"
+    ) {
+      return Response.json(JSON.parse(text));
+    }
+    if (
+      req.method === "POST" &&
+      parts[1] === "interactions" &&
+      parts[4] === "callback"
+    ) {
+      return new Response(null, { status: 204 });
+    }
     if (parts[1] !== "channels" || !parts[2]) {
       return Response.json({ message: "404: Not Found" }, { status: 404 });
     }

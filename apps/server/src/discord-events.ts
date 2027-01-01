@@ -1,11 +1,20 @@
 import {
+  type DiscordEventAuthor,
+  DiscordEventAuthorSchema,
   type DiscordEventKind,
   DiscordEventKindSchema,
   type DiscordSubscription,
+  EVENT_TEXT_MAX_CHARS,
   type HdEvent,
   type SubscriptionEndReason,
 } from "@holographic-donkey/protocol";
 import { type Db, one, type Row } from "./db.ts";
+import { discordName, linkedUser } from "./discord-link.ts";
+import {
+  isRouterEvent,
+  routerWakeStillWanted,
+  routerWakeTarget,
+} from "./discord-router.ts";
 import { HttpError, notFound } from "./http.ts";
 import { threadDeleted, usableThread } from "./thread-access.ts";
 
@@ -21,10 +30,16 @@ import { threadDeleted, usableThread } from "./thread-access.ts";
 // whose kinds have the event's kind. The delivery (`Wakes.deliverEventsTo`)
 // checks the subscription and the allowlist again.
 //
-// Discord text is data, not instructions. No Discord account is linked to
-// an HD user yet (part 6 of #1036), so each author is `outside`: the row
-// holds no message text, no author name, and no Discord user ID. A wake has
-// only the kind, the link, and the mark (#1036 Q9).
+// Discord text is data, not instructions. The row holds the author of the
+// message as `DiscordEventAuthor` (#1048): a Discord user with an HD link
+// (`discord-link.ts`) when the message came is `linked`, with the text;
+// each other author is `outside`, and the row holds no message text, no
+// author name, and no Discord user ID for it. A wake of an outside author
+// has only the kind, the link, and the mark (#1036 Q9).
+//
+// A mention of the bot in a channel with no Discord subscription also goes
+// to the router thread (`discord-router.ts`, #1048): its row has
+// `router: true`, and the match and the delivery use the router rules.
 
 /** The most active Discord subscriptions of one thread. */
 export const MAX_THREAD_DISCORD_SUBSCRIPTIONS = 20;
@@ -48,7 +63,13 @@ export interface DiscordMessageIn {
   guild_id?: string | null;
   type?: number;
   webhook_id?: string | null;
-  author?: { id: string; bot?: boolean };
+  content?: string;
+  author?: {
+    id: string;
+    bot?: boolean;
+    username?: string;
+    global_name?: string | null;
+  };
   mentions?: { id: string }[];
   referenced_message?: { author?: { id: string } } | null;
 }
@@ -78,6 +99,28 @@ export function discordKind(
   return "discord.message";
 }
 
+/**
+ * The author of a message for its event: `linked` with the text if the
+ * Discord user has an HD link now, else `outside`, with no name, ID, or
+ * text (#1036 Q9).
+ */
+export async function discordAuthor(
+  db: Db,
+  message: DiscordMessageIn,
+): Promise<DiscordEventAuthor> {
+  const author = message.author;
+  if (!author) return { trust: "outside" };
+  const userId = await linkedUser(db, author.id);
+  if (!userId) return { trust: "outside" };
+  return {
+    trust: "linked",
+    discordUserId: author.id,
+    userId,
+    name: discordName(author.global_name || author.username || ""),
+    text: (message.content ?? "").slice(0, EVENT_TEXT_MAX_CHARS),
+  };
+}
+
 /** The link of a Discord message. */
 export const discordMessageUrl = (
   guildId: string,
@@ -99,6 +142,7 @@ export async function recordDiscordMessage(
   kind: DiscordEventKind | null,
   listedChannelId: string,
   now: Date,
+  author: DiscordEventAuthor = { trust: "outside" },
 ): Promise<number> {
   return db.transaction(async (tx) => {
     let made = 0;
@@ -123,6 +167,7 @@ export async function recordDiscordMessage(
               message.channelId,
               message.id,
             ),
+            author,
           }),
           listedChannelId,
           now,
@@ -163,7 +208,10 @@ const eventData = (row: Row): Record<string, unknown> =>
     unknown
   >;
 
-/** One Discord `hd_events` row as the API's `HdEvent`. Each author is outside (no link yet). */
+/**
+ * One Discord `hd_events` row as the API's `HdEvent`. A row with no valid
+ * author (also a row from before #1048) has an outside author.
+ */
 export function discordEventView(
   row: Row,
   common: { seq: number; projectId: string; key: string; createdAt: string },
@@ -179,13 +227,19 @@ export function discordEventView(
     channelId: data.channelId as string,
     messageId: data.messageId as string,
     url: data.url as string,
-    author: { trust: "outside" },
+    author: storedAuthor(data.author),
   };
+}
+
+function storedAuthor(value: unknown): DiscordEventAuthor {
+  const parsed = DiscordEventAuthorSchema.safeParse(value);
+  return parsed.success ? parsed.data : { trust: "outside" };
 }
 
 /**
  * Queues the wakes of one Discord event, in the transaction that gives its
- * seq: each thread of the event's project with an active subscription to
+ * seq: for a router event, the router thread if the router rules let it;
+ * else each thread of the event's project with an active subscription to
  * the event's allowlisted channel whose kinds have the event's kind.
  */
 export async function matchDiscordEvent(
@@ -194,6 +248,11 @@ export async function matchDiscordEvent(
   now: Date,
   queueWake: (threadId: string) => Promise<void>,
 ): Promise<void> {
+  if (isRouterEvent(row)) {
+    const router = await routerWakeTarget(tx, row, now);
+    if (router) await queueWake(router);
+    return;
+  }
   const data = eventData(row);
   const subscribers = await tx.query<{ thread_id: string }>(
     `SELECT DISTINCT s.thread_id FROM discord_subscriptions s
@@ -218,6 +277,7 @@ export async function discordWakeStillWanted(
   row: Row,
   now: Date,
 ): Promise<boolean> {
+  if (isRouterEvent(row)) return routerWakeStillWanted(tx, threadId, row, now);
   const data = eventData(row);
   const found = await one(
     tx,

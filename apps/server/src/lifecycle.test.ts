@@ -5,6 +5,7 @@ import type {
   HuskState,
   Job,
   JobError,
+  TurnStart,
 } from "@holographic-donkey/protocol";
 import { JOB_ID_RETENTION_MS } from "@holographic-donkey/protocol";
 import type { LifecycleSettings } from "./config.ts";
@@ -128,6 +129,8 @@ async function host(
   const jobs: Job[] = [];
   /** The resumeSessionId of each turn.start, in order. */
   const resumed: (string | null)[] = [];
+  /** The seed of each turn.start, in order, or undefined with none (#1087). */
+  const seeds: (TurnStart["seed"] | undefined)[] = [];
   /** The text of each turn.start, by turn ID (#670). */
   const prompts = new Map<string, string>();
   // Set after connect; register asks for capacity before that.
@@ -163,6 +166,7 @@ async function host(
       autoComplete: false,
       events: (start) => {
         resumed.push(start.resumeSessionId);
+        seeds.push(start.seed);
         prompts.set(start.turnId, start.text);
         return [
           {
@@ -192,7 +196,7 @@ async function host(
   const finish = () => {
     for (const runner of connected.runners.values()) runner.finishTurns();
   };
-  return { ...connected, jobs, resumed, prompts, finish };
+  return { ...connected, jobs, resumed, seeds, prompts, finish };
 }
 
 const kinds = (jobs: Job[], huskId: string) =>
@@ -473,6 +477,15 @@ test("a spawn that does not restore the backup clears the Claude Code session, a
   // a new session. (Its init event then records the new one.)
   await until(() => fake.resumed.length === 2);
   expect(fake.resumed).toEqual([null, null]);
+  // The turn rebuilds the session from the transcript, in its own harness
+  // (#1087).
+  expect(fake.seeds).toEqual([
+    undefined,
+    {
+      fromHarness: "claude-code",
+      transcriptRef: expect.stringMatching(/^tr_/),
+    },
+  ]);
 });
 
 test("a spawn after a husk that failed before any turn ran does not say that the agent forgot turns", async () => {
@@ -1296,13 +1309,17 @@ test("Start fresh by any member deletes the backup, clears the block and the ses
   expect(second.body.error.code).toBe("not-blocked");
 
   // The next turn spawns a new husk with no restore and a new session.
+  const starts = fake.seeds.length;
   await send(alice, threadId);
   await until(
     async () => (await lastTurn(alice, threadId))?.status === "running",
   );
   const spawn = fake.jobs.filter((job) => job.kind === "spawn").at(-1);
   expect(spawn).not.toHaveProperty("restoreFrom");
+  // The person chose a new session: no seed from the transcript (#1087).
+  await until(() => fake.seeds.length === starts + 1);
   expect(fake.resumed.at(-1)).toBeNull();
+  expect(fake.seeds.at(-1)).toBeUndefined();
 });
 
 test("Start fresh keeps the block and returns 502 when the backup delete fails", async () => {
@@ -3388,6 +3405,7 @@ test("a late spawn that restored nothing clears the session on the next turn (#9
   });
   expect((await huskRow(first))?.backup_host_id).toBeNull();
   expect(fake.resumed.at(-1)).toBeNull();
+  expect(fake.seeds.at(-1)).toMatchObject({ fromHarness: "claude-code" });
   // The next turn resumes the new session, so the result is applied once.
   await until(async () => {
     fake.finish();
@@ -3396,6 +3414,7 @@ test("a late spawn that restored nothing clears the session on the next turn (#9
   expect(await sessionOf(threadId)).toBe("session-abc");
   await started(alice, fake, threadId);
   expect(fake.resumed.at(-1)).toBe("session-abc");
+  expect(fake.seeds.at(-1)).toBeUndefined();
 });
 
 test("a late restore-failed result deletes the failed husk and spawns one more time, as an in-time one does (#902)", async () => {
@@ -3446,6 +3465,8 @@ test("a late spawn with no stored result counts as no restore: the session is cl
     spawn_timed_out_at: null,
   });
   expect(fake.resumed.at(-1)).toBeNull();
+  // The turn rebuilds the session from the transcript (#1087).
+  expect(fake.seeds.at(-1)).toMatchObject({ fromHarness: "claude-code" });
   expect(
     h.lines.some(
       (line) =>

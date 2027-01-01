@@ -24,3 +24,6 @@ INSERT INTO thread_harness_sessions (thread_id, harness, session_id)
   WHERE claude_session_id IS NOT NULL;
 -- One notice for each seed turn that a runner cannot seed.
 ALTER TABLE turns ADD COLUMN seed_noticed boolean NOT NULL DEFAULT false;
+-- Start fresh until the next session of the thread: the spawn after it has
+-- no backup, but its next turn is not a seed turn.
+ALTER TABLE threads ADD COLUMN fresh_started boolean NOT NULL DEFAULT false;

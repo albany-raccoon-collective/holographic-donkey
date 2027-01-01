@@ -14,9 +14,11 @@ import {
 } from "@holographic-donkey/protocol";
 import { createTestDb, type Db, MIGRATIONS, migrate } from "./db.ts";
 import {
+  FRESH_SESSIONS_SQL,
   HARNESS_CHANGED_KIND,
   LOST_SESSIONS_SQL,
   SEED_NOT_SUPPORTED_KIND,
+  turnSeed,
 } from "./harness-switch.ts";
 import { callTool, type McpCaller, mcpTools } from "./mcp-tools.ts";
 import {
@@ -545,6 +547,11 @@ describe("the transcript endpoint", () => {
     expect(paged).toEqual(summary.map(([turnId, kind]) => `${turnId}:${kind}`));
     const bad = await transcript(token, { ref: f.ref, after: "nope" });
     expect(bad.status).toBe(400);
+    // A resend of turn.start, as after a channel reconnect, decides the seed
+    // again: it keeps the turn's ref, and the endpoint still takes it.
+    const again = await turnSeed(h.db, f.seeded);
+    expect(again).toEqual({ fromHarness: "claude-code", transcriptRef: f.ref });
+    expect((await transcript(token, { ref: f.ref })).status).toBe(200);
     f.connected.finish();
   });
 
@@ -693,6 +700,36 @@ describe("the seed of a turn", () => {
     for (const sql of LOST_SESSIONS_SQL) await h.db.query(sql, [threadId]);
     const lost = await turn(alice, threadId);
     expect(connected.startOf(lost)?.seed?.fromHarness).toBe("opencode");
+  });
+
+  test("after Start fresh and the spawn with no backup, the next turn is not a seed turn, but a harness change after Start fresh still seeds", async () => {
+    h = await startServer();
+    const alice = await user("alice");
+    const projectId = await project(alice);
+    const threadId = await thread(alice, projectId);
+    const connected = await host();
+    await turn(alice, threadId);
+    // Start fresh, then the spawn of the new husk, which has no backup.
+    const freshThenSpawn = async () => {
+      for (const sql of FRESH_SESSIONS_SQL) await h.db.query(sql, [threadId]);
+      for (const sql of LOST_SESSIONS_SQL) await h.db.query(sql, [threadId]);
+    };
+    await freshThenSpawn();
+    const fresh = await turn(alice, threadId);
+    expect(connected.startOf(fresh)?.seed).toBeUndefined();
+    expect(connected.startOf(fresh)?.resumeSessionId).toBeNull();
+    // That turn's session ends the mark: a later lost backup seeds again.
+    for (const sql of LOST_SESSIONS_SQL) await h.db.query(sql, [threadId]);
+    const lost = await turn(alice, threadId);
+    expect(connected.startOf(lost)?.seed?.fromHarness).toBe("claude-code");
+    // A change after Start fresh, before the spawn, still seeds.
+    for (const sql of FRESH_SESSIONS_SQL) await h.db.query(sql, [threadId]);
+    expect(
+      (await change(alice, threadId, { harness: "opencode" })).status,
+    ).toBe(200);
+    for (const sql of LOST_SESSIONS_SQL) await h.db.query(sql, [threadId]);
+    const switched = await turn(alice, threadId);
+    expect(connected.startOf(switched)?.seed?.fromHarness).toBe("claude-code");
   });
 
   test("a seed turn that fails before its session leaves the next turn a seed turn", async () => {

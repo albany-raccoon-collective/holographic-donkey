@@ -67,7 +67,8 @@ export async function recordHarnessSession(
 ): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.query(
-      `UPDATE threads SET claude_session_id = $2, seed_from_harness = NULL
+      `UPDATE threads SET claude_session_id = $2, seed_from_harness = NULL,
+         fresh_started = false
        WHERE id = $1`,
       [threadId, sessionId],
     );
@@ -85,11 +86,15 @@ export async function recordHarnessSession(
  * The SQL that a lost backup runs for the threads of a husk (`$1` is the
  * owner thread): each session is gone, so the next turn of each thread that
  * has a transcript is a seed turn of its own harness, unless a switch set
- * the harness to seed from already.
+ * the harness to seed from already. After Start fresh, the spawn of the new
+ * husk also has no backup, but the person chose a new session: a thread
+ * with `fresh_started` keeps its `seed_from_harness` (null, or the harness
+ * of a switch after Start fresh).
  */
 export const LOST_SESSIONS_SQL = [
   `UPDATE threads SET claude_session_id = NULL,
-     seed_from_harness = COALESCE(seed_from_harness, harness)
+     seed_from_harness = CASE WHEN fresh_started THEN seed_from_harness
+       ELSE COALESCE(seed_from_harness, harness) END
    WHERE id = $1 OR husk_thread_id = $1`,
   `DELETE FROM thread_harness_sessions WHERE thread_id IN
      (SELECT id FROM threads WHERE id = $1 OR husk_thread_id = $1)`,
@@ -97,10 +102,12 @@ export const LOST_SESSIONS_SQL = [
 
 /**
  * The SQL of Start fresh for the threads of a husk (`$1` is the owner
- * thread): the person chose a new session with no context, so no seed.
+ * thread): the person chose a new session with no context, so no seed. The
+ * mark `fresh_started` stays until the next session of the thread.
  */
 export const FRESH_SESSIONS_SQL = [
-  `UPDATE threads SET claude_session_id = NULL, seed_from_harness = NULL
+  `UPDATE threads SET claude_session_id = NULL, seed_from_harness = NULL,
+     fresh_started = true
    WHERE id = $1 OR husk_thread_id = $1`,
   `DELETE FROM thread_harness_sessions WHERE thread_id IN
      (SELECT id FROM threads WHERE id = $1 OR husk_thread_id = $1)`,

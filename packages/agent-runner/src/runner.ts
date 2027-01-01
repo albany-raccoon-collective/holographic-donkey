@@ -30,6 +30,7 @@ import {
   TRANSCRIPT_SUMMARY_MAX_BYTES,
   type TranscriptEvent,
   TranscriptPageSchema,
+  type TranscriptUsage,
   TURN_EVENT_BUFFER_MAX_BYTES,
   type TurnEnded,
   type TurnOutcome,
@@ -110,6 +111,26 @@ export const HANDOFF_PROMPT = [
 /** The text of the `notice` that the runner sends when the handoff summary ran (#1091). */
 export function handoffNotice(newHarness: string, oldHarness: string): string {
   return `The agent runner could not rebuild the ${newHarness} session from the whole transcript, so the session starts from a handoff summary that ${oldHarness} wrote.`;
+}
+
+/**
+ * The sum of two usages, for the handoff turn's usage in the turn's `result`
+ * (#1091). An optional count is in the sum when either usage has it.
+ */
+export function addUsage(
+  a: TranscriptUsage,
+  b: TranscriptUsage,
+): TranscriptUsage {
+  const sum: TranscriptUsage = {
+    input: a.input + b.input,
+    output: a.output + b.output,
+  };
+  for (const key of ["cacheRead", "cacheWrite", "reasoning"] as const) {
+    if (a[key] !== undefined || b[key] !== undefined) {
+      sum[key] = (a[key] ?? 0) + (b[key] ?? 0);
+    }
+  }
+  return sum;
 }
 
 /**
@@ -275,6 +296,11 @@ interface RunningTurn {
   ended: boolean;
   /** Set when the process never started, such as a missing executable. */
   spawnFailed?: boolean;
+  /**
+   * The usage of the handoff turn (#1091), which the runner adds to the
+   * usage of the turn's first `result` event, then clears.
+   */
+  handoffUsage?: TranscriptUsage;
 }
 
 /** The process of a harness and its cgroup (`spawnHarness`). */
@@ -580,6 +606,7 @@ export class AgentRunner {
       let entries: EnvEntry[] | undefined;
       let entriesRead = false;
       let seq = 0;
+      let handoffUsage: TranscriptUsage | undefined;
       const fail = (reason: string) => {
         this.starting.delete(start.turnId);
         turn.ended = true;
@@ -647,6 +674,7 @@ export class AgentRunner {
             return;
           }
           sessionId = handed.sessionId;
+          handoffUsage = handed.usage;
           // The control plane learns that the handoff ran, so the timeline
           // can say it.
           const old = this.harnesses.get(seed.fromHarness);
@@ -669,7 +697,9 @@ export class AgentRunner {
           : undefined;
       }
       this.starting.delete(start.turnId);
-      if (!turn.ended) this.launch(launchStart, harness, entries, seq);
+      if (!turn.ended) {
+        this.launch(launchStart, harness, entries, seq, handoffUsage);
+      }
     })();
   }
 
@@ -774,7 +804,10 @@ export class AgentRunner {
     fromSessionId: string | undefined,
     entries: EnvEntry[] | undefined,
     turn: StartingTurn,
-  ): Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }> {
+  ): Promise<
+    | { ok: true; sessionId: string; usage: TranscriptUsage | undefined }
+    | { ok: false; reason: string }
+  > {
     const old = this.harnesses.get(seed.fromHarness);
     if (!old) {
       return {
@@ -837,7 +870,7 @@ export class AgentRunner {
     try {
       const written = await this.writeNewFiles(seeded.files, signal);
       if (!written.ok) return written;
-      return { ok: true, sessionId: seeded.sessionId };
+      return { ok: true, sessionId: seeded.sessionId, usage: summary.usage };
     } finally {
       turn.cancel = () => {};
     }
@@ -855,7 +888,10 @@ export class AgentRunner {
     sessionId: string,
     entries: EnvEntry[] | undefined,
     turn: StartingTurn,
-  ): Promise<{ ok: true; summary: string } | { ok: false; reason: string }> {
+  ): Promise<
+    | { ok: true; summary: string; usage: TranscriptUsage | undefined }
+    | { ok: false; reason: string }
+  > {
     const handoffStart: TurnStart = {
       ...start,
       text: HANDOFF_PROMPT,
@@ -864,7 +900,10 @@ export class AgentRunner {
       seed: undefined,
       integrations: undefined,
     };
-    const plan = old.plan(handoffStart, { home: this.harnessHome() });
+    const plan = old.plan(handoffStart, {
+      home: this.harnessHome(),
+      noTools: true,
+    });
     if (plan.files.length > 0) {
       return Promise.resolve({
         ok: false,
@@ -887,6 +926,7 @@ export class AgentRunner {
     return new Promise((resolve) => {
       let lastText: string | undefined;
       let resultText: string | undefined;
+      let usage: TranscriptUsage | undefined;
       let spawnFailed = false;
       const lines = new LineDecoder();
       child.stdout?.on("data", (chunk: Buffer) => {
@@ -895,8 +935,11 @@ export class AgentRunner {
             if (event.parentCallId !== null) continue;
             if (event.kind === "text" && event.text.trim().length > 0) {
               lastText = event.text;
-            } else if (event.kind === "result" && event.text) {
-              resultText = event.text;
+            } else if (event.kind === "result") {
+              if (event.text) resultText = event.text;
+              if (event.usage) {
+                usage = usage ? addUsage(usage, event.usage) : event.usage;
+              }
             }
           }
           if (old.inputDone(state)) child.stdin?.end();
@@ -935,6 +978,7 @@ export class AgentRunner {
         resolve({
           ok: true,
           summary: cutUtf8(summary, TRANSCRIPT_SUMMARY_MAX_BYTES),
+          usage,
         });
       });
       child.stdin?.write(plan.stdin);
@@ -1220,6 +1264,7 @@ export class AgentRunner {
     harness: Harness,
     fileEntries?: EnvEntry[],
     seq = 0,
+    handoffUsage?: TranscriptUsage,
   ): void {
     const user = this.options.claudeUser;
     const baseEnv = this.options.env ?? process.env;
@@ -1258,6 +1303,7 @@ export class AgentRunner {
       seq,
       cgroup,
       ended: false,
+      handoffUsage,
     };
     this.running.set(start.turnId, turn);
 
@@ -1556,7 +1602,23 @@ export class AgentRunner {
     // `seq`. The control plane removes a start of a secret at each cut of
     // these events before it masks them (#1140). A line with no event takes
     // no `seq`.
-    const events = turn.harness.translate(line, turn.state);
+    let events = turn.harness.translate(line, turn.state);
+    const handoffUsage = turn.handoffUsage;
+    if (handoffUsage && events.some((event) => event.kind === "result")) {
+      // The handoff turn is a part of this turn, so its usage counts in the
+      // turn's usage, such as for the cost notice of a switch (#1061 Q4 A).
+      turn.handoffUsage = undefined;
+      events = events.map((event) =>
+        event.kind === "result"
+          ? {
+              ...event,
+              usage: event.usage
+                ? addUsage(event.usage, handoffUsage)
+                : handoffUsage,
+            }
+          : event,
+      );
+    }
     if (events.length > TRANSCRIPT_EVENTS_MAX) {
       this.diag(
         `turn ${turnId}: a harness line gave ${events.length} events; the runner sends the first ${TRANSCRIPT_EVENTS_MAX}`,

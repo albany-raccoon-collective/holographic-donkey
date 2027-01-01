@@ -70,10 +70,14 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
 - **Handoff summary (#1061 Q1 D, #1091).** When a rebuild cannot work, the runner uses a handoff summary: the pages are over `seedTranscriptMaxBytes` (256 MiB), the writer throws, or the rebuilt session is over `seedMaxTokens` (150 000), as `estimateTokens()` counts it (one token for each 4 bytes of the files).
   Over `seedTranscriptMaxBytes`, the runner reads the rest of the pages, but keeps only the last `session` event of each harness.
   The runner runs one handoff turn in the old harness (`seed.fromHarness`), with `--resume` of the last `session` of that harness in the transcript, and the fixed prompt `HANDOFF_PROMPT`.
-  The handoff turn has no `integrations`, the same model, effort, and env file as the turn, and its events do not go to the control plane.
+  The handoff turn has no tools and no MCP servers (`HarnessTurnContext.noTools`): for Claude Code, `NO_TOOLS_FLAGS` (`--tools=`, `--strict-mcp-config`, and an empty `--mcp-config`), no `hd` server, and no `enableAllProjectMcpServers`, so also no server of the repo's `.mcp.json`.
+  This is because it reads the old transcript, which can hold text from repos and tools, and its events do not go to the control plane.
+  `src/claude-code-seed-contract.test.ts` checks these flags with the pinned Claude Code.
+  It has the same model, effort, and env file as the turn. The runner reads the env file one time.
   The handoff turn is a part of the seed turn: it has the seed turn's `HD_TURN_ID` and `HD_THREAD_ID`, and no credential variable, so `apiKeyHelper` gives it only the seed turn's token, and the model proxy bills it to the seed turn's sender.
   The last text of the handoff turn (at most `TRANSCRIPT_SUMMARY_MAX_BYTES`) becomes a `compaction` summary, and `Harness.seed()` rebuilds the new session from only that summary.
   The runner then sends one `turn.event` with a `notice` (`handoffNotice()`) as `seq` 1, so the timeline can say that the handoff ran, and the turn's own events follow from `seq` 2.
+  The runner adds the usage of the handoff turn's `result` to the usage of the turn's first `result` event (`addUsage()`), so the turn's usage counts the handoff turn.
   A `turn.stop` during the handoff turn kills it, and the turn does not start.
 - **Failures.** If the token, a page, or the write fails, or the handoff summary fails, the turn fails with the reason "The agent runner could not rebuild the session from the thread's transcript: …", and no harness process starts.
   The reason has no value in it.

@@ -17,6 +17,12 @@ import type {
 export interface HarnessTurnContext {
   /** The HOME that the harness runs with. */
   home: string | undefined;
+  /**
+   * True for the handoff turn (#1091): the harness starts with no tools and
+   * no MCP servers. That turn reads an old transcript, which can hold text
+   * from repos and tools, and its events do not go to the timeline.
+   */
+  noTools?: true;
 }
 
 /** A file that the runner must write before it starts the harness. */

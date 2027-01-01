@@ -700,6 +700,17 @@ test("a session over seedMaxTokens takes the handoff summary, billed to the seed
     expect(JSON.parse(settings).apiKeyHelper).toBe(helper);
     expect(JSON.stringify(run)).not.toContain(TOKEN);
   }
+  // The handoff turn has no tools and no MCP servers (#1091), and the turn
+  // itself keeps its tools.
+  expect(handoff.args).toContain("--tools=");
+  expect(handoff.args).toContain("--strict-mcp-config");
+  expect(handoff.args).toContain('--mcp-config={"mcpServers":{}}');
+  expect(handoff.args.join(" ")).not.toContain("hd-mcp");
+  expect(
+    JSON.parse(handoff.args[handoff.args.indexOf("--settings") + 1] as string),
+  ).toEqual({ apiKeyHelper: helper });
+  expect(real.args).not.toContain("--tools=");
+  expect(real.args.join(" ")).toContain("hd-mcp");
   // The runner ran the helper only for the transcript, with the seed turn.
   expect(readFileSync(join(dir, "helper-env"), "utf8")).toContain(
     "HD_TURN_ID=turn-seed\n",
@@ -897,6 +908,62 @@ test("a handoff turn gets the env file, and the turn reads it one time", async (
   const runs = claudeRuns();
   expect(runs).toHaveLength(2);
   for (const run of runs) expect(run.vars.SEED_PROBE).toBe("yes");
+});
+
+test("the handoff turn's usage is in the turn's result usage", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, { seedMaxTokens: 10 });
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  expect(claudeRuns()).toHaveLength(2);
+  const results = turnEvents(r).flatMap((e) =>
+    "events" in e ? e.events.filter((x) => x.kind === "result") : [],
+  );
+  // The fake Claude Code gives 3 input, 5 output, and 7 cache-read tokens
+  // for each turn: the handoff turn and the turn itself.
+  expect(results).toHaveLength(1);
+  expect(results[0]?.kind === "result" && results[0].usage).toEqual({
+    input: 6,
+    output: 10,
+    cacheRead: 14,
+  });
+});
+
+test("a turn without the handoff keeps its own result usage", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp);
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  const results = turnEvents(r).flatMap((e) =>
+    "events" in e ? e.events.filter((x) => x.kind === "result") : [],
+  );
+  expect(results[0]?.kind === "result" && results[0].usage).toEqual({
+    input: 3,
+    output: 5,
+    cacheRead: 7,
+  });
+});
+
+test("the handoff turn gets no integrations", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, { seedMaxTokens: 10 });
+  r.send(handoffStart({ integrations: ["notion"] }));
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  const [handoff, real] = claudeRuns() as [ClaudeRun, ClaudeRun];
+  expect(handoff.args.join(" ")).not.toContain("notion");
+  expect(real.args.join(" ")).toContain("notion");
+});
+
+test("with the handoff, the runner reads the env file one time", async () => {
+  const envFile = join(dir, "missing.env");
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, { envFile, seedMaxTokens: 10 });
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  expect(claudeRuns()).toHaveLength(2);
+  expect(
+    r.diagnostics.filter((line) => line.includes(`starts without ${envFile}`)),
+  ).toHaveLength(1);
 });
 
 function processExists(pid: number): boolean {

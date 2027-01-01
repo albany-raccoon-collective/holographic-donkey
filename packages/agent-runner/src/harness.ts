@@ -47,6 +47,23 @@ export interface HarnessPlan {
   files: HarnessFile[];
 }
 
+/** What a harness gets to rebuild a session from a transcript (#1061, #1088). */
+export interface HarnessSeedInput {
+  /** The events of the thread's transcript, in the order of its pages. */
+  events: readonly TranscriptEvent[];
+  /** The harness that made the transcript, or its last part. */
+  fromHarness: HarnessId;
+  /** The HOME that the harness runs with. */
+  home: string | undefined;
+}
+
+/** A rebuilt session: the runner writes `files`, then resumes `sessionId`. */
+export interface HarnessSeed {
+  sessionId: string;
+  /** Files to write as the harness's user. Each path is absolute and new. */
+  files: HarnessFile[];
+}
+
 /** How the process of a turn ended. */
 export interface HarnessExit {
   code: number | null;
@@ -86,6 +103,13 @@ export interface Harness<S = unknown> {
   inputDone(state: S): boolean;
   /** The outcome of the turn when the process ended by itself. */
   outcome(state: S, exit: HarnessExit): TurnOutcome;
+  /**
+   * Rebuilds a new session from the HD transcript of a seed turn (#1061,
+   * #1088). It leaves out every thinking block, and maps each tool call by
+   * `toolKind`. The files hold only transcript content, never a credential.
+   * A harness without this method cannot run a seed turn.
+   */
+  seed?(input: HarnessSeedInput): HarnessSeed;
   /** The folders under `home` that a backup must keep, such as the session files. */
   sessionPaths(home: string): string[];
 }

@@ -23,10 +23,15 @@ import {
   RUNNER_RESTARTED_REASON,
   type RunnerHarness,
   type RunnerTurnEvent,
+  TRANSCRIPT_ENDPOINT,
+  TRANSCRIPT_PAGE_DEFAULT_LIMIT,
+  type TranscriptEvent,
+  TranscriptPageSchema,
   TURN_EVENT_BUFFER_MAX_BYTES,
   type TurnEnded,
   type TurnOutcome,
   type TurnResume,
+  type TurnSeed,
   type TurnStart,
   type TurnStartOptionalField,
   turnHarness,
@@ -38,7 +43,7 @@ import {
 } from "./agent-path.ts";
 import { claudeCodeHarness } from "./claude-code.ts";
 import { parseEnvFile } from "./env-file.ts";
-import type { Harness, HarnessExit } from "./harness.ts";
+import type { Harness, HarnessExit, HarnessFile } from "./harness.ts";
 import { TurnEventStore, TurnLog } from "./turn-log.ts";
 
 export {
@@ -60,13 +65,35 @@ const CREDENTIAL_ENV = [
 // reports in `runner.accepts` (#336). Add a field here only with its code.
 // `turnIdEnv` needs no code: the runner sets `HD_TURN_ID` for every turn.
 // `integrations` goes into the turn's `--mcp-config` (#494). `harness`
-// picks the turn's harness (#1064).
+// picks the turn's harness (#1064). `seed` rebuilds the session from the
+// transcript before the turn (#1088).
 const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = [
   "effort",
   "turnIdEnv",
   "integrations",
   "harness",
+  "seed",
 ];
+
+// The default most bytes of the JSON text of all transcript pages of one
+// seed (`seedTranscriptMaxBytes`). A larger transcript fails the seed turn
+// (the summary fallback is #1091).
+const SEED_TRANSCRIPT_MAX_BYTES = 256 * 1024 * 1024;
+
+// The most bytes that the runner reads from `apiKeyHelper`.
+const TOKEN_OUTPUT_MAX_BYTES = 4096;
+
+// A turn token as it may go into an `Authorization` header: visible ASCII
+// only, so a helper's output cannot add a header line.
+const TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
+
+// Runs as Claude Code's user: writes stdin to the new file $1, with mode
+// 0600. `set -C` makes the write fail if $1 exists, also as a symbolic link.
+const WRITE_NEW_FILE =
+  'umask 077 && mkdir -p -- "$(dirname -- "$1")" && set -C && exec cat > "$1"';
+
+const SEED_FAILED_REASON =
+  "The agent runner could not rebuild the session from the thread's transcript";
 
 // The most bytes of `envFile` the runner reads: more than 200 entries (100
 // personal and 100 project secrets) of the longest name and value can take.
@@ -153,6 +180,16 @@ export interface AgentRunnerOptions {
   eventBufferMaxBytes?: number;
   /** Diagnostics. Never gets a token or message text. */
   log?: (message: string) => void;
+  /**
+   * The control plane's husk listener, where the runner reads the
+   * transcript of a seed turn (`TRANSCRIPT_ENDPOINT`). Default: the origin
+   * of `anthropicBaseUrl`, because the model proxy is on the same listener.
+   */
+  controlPlaneUrl?: string;
+  /** How long the seed of a turn can take: the token, the pages, and the write. Default 5 minutes. */
+  seedTimeoutMs?: number;
+  /** The most bytes of the JSON text of all transcript pages of one seed. Default 256 MiB. */
+  seedTranscriptMaxBytes?: number;
   /**
    * The harnesses that the runner can run (#1064). Default: only
    * `claude-code`, made from `claudePath`, `cwd`, `anthropicBaseUrl`,
@@ -467,18 +504,357 @@ export class AgentRunner {
       });
       return;
     }
-    if (!this.options.envFile) {
+    const envFile = this.options.envFile;
+    if (!start.seed && !envFile) {
       this.launch(start, harness);
       return;
     }
     const turn: StartingTurn = { ended: false, cancel: () => {} };
     this.starting.set(start.turnId, turn);
-    void this.readEnvFile(start.turnId, this.options.envFile, turn).then(
-      (entries) => {
-        this.starting.delete(start.turnId);
-        if (!turn.ended) this.launch(start, harness, entries);
-      },
-    );
+    void (async () => {
+      let launchStart = start;
+      if (start.seed) {
+        const seeded = await this.seedSession(
+          start,
+          start.seed,
+          harness,
+          turn,
+        ).catch((error: Error) => ({
+          ok: false as const,
+          reason: `an error happened (${error.name})`,
+        }));
+        if (turn.ended) {
+          this.starting.delete(start.turnId);
+          return;
+        }
+        if (!seeded.ok) {
+          this.starting.delete(start.turnId);
+          turn.ended = true;
+          this.diag(
+            `turn ${start.turnId}: could not rebuild the session: ${seeded.reason}`,
+          );
+          this.end(start.turnId, {
+            status: "failed",
+            reason: `${SEED_FAILED_REASON}: ${seeded.reason}.`,
+          });
+          return;
+        }
+        // The contract: with a seed, the runner ignores `resumeSessionId`.
+        launchStart = { ...start, resumeSessionId: seeded.sessionId };
+      }
+      const entries = envFile
+        ? await this.readEnvFile(start.turnId, envFile, turn)
+        : undefined;
+      this.starting.delete(start.turnId);
+      if (!turn.ended) this.launch(launchStart, harness, entries);
+    })();
+  }
+
+  /**
+   * Rebuilds the session of a seed turn (#1061, #1088): gets the turn token
+   * from `apiKeyHelper` as Claude Code's user, reads the transcript from the
+   * control plane with it, has the harness write the session, and writes
+   * its files as Claude Code's user. The token stays in memory: it goes
+   * only into the `Authorization` header, never into argv, a file, a
+   * diagnostic, or an event. The reason of a failure has no value in it.
+   */
+  private async seedSession(
+    start: TurnStart,
+    seed: TurnSeed,
+    harness: Harness,
+    turn: StartingTurn,
+  ): Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }> {
+    const seedHarness = harness.seed?.bind(harness);
+    if (!seedHarness) {
+      return {
+        ok: false,
+        reason: `the ${harness.name} harness cannot rebuild a session`,
+      };
+    }
+    const controller = new AbortController();
+    const signal = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(this.options.seedTimeoutMs ?? 5 * 60_000),
+    ]);
+    turn.cancel = () => controller.abort();
+    try {
+      const token = await this.turnToken(start, signal);
+      if (!token.ok) return token;
+      const events = await this.readTranscript(seed, token.token, signal);
+      if (!events.ok) return events;
+      const user = this.options.claudeUser;
+      const home = user?.home ?? (this.options.env ?? process.env).HOME;
+      let seeded: ReturnType<typeof seedHarness>;
+      try {
+        seeded = seedHarness({
+          events: events.events,
+          fromHarness: seed.fromHarness,
+          home,
+        });
+      } catch (error) {
+        return {
+          ok: false,
+          reason: `the ${harness.name} writer failed (${(error as Error).message})`,
+        };
+      }
+      for (const file of seeded.files) {
+        const written = await this.writeNewFile(file, signal);
+        if (!written.ok) return written;
+      }
+      return { ok: true, sessionId: seeded.sessionId };
+    } finally {
+      turn.cancel = () => {};
+    }
+  }
+
+  /** The turn token from `apiKeyHelper`, run as Claude Code's user with `HD_TURN_ID`. */
+  private async turnToken(
+    start: TurnStart,
+    signal: AbortSignal,
+  ): Promise<{ ok: true; token: string } | { ok: false; reason: string }> {
+    const user = this.options.claudeUser;
+    const env: Record<string, string | undefined> = {
+      ...(this.options.env ?? process.env),
+      HD_THREAD_ID: start.threadId,
+      HD_TURN_ID: start.turnId,
+    };
+    for (const name of CREDENTIAL_ENV) delete env[name];
+    if (user) env.HOME = user.home;
+    const [command, args] = this.asClaudeUser("sh", [
+      "-c",
+      this.options.apiKeyHelper,
+    ]);
+    const run = await this.runHelper(command, args, {
+      env,
+      maxStdout: TOKEN_OUTPUT_MAX_BYTES,
+      signal,
+    });
+    if (!run.ok) return { ok: false, reason: `apiKeyHelper ${run.reason}` };
+    if (run.code !== 0) {
+      return {
+        ok: false,
+        reason: `apiKeyHelper failed (${run.signal ? `signal ${run.signal}` : `exit code ${run.code}`})`,
+      };
+    }
+    const token = run.stdout.toString("utf8").split("\n")[0]?.trim() ?? "";
+    if (!TOKEN_PATTERN.test(token)) {
+      return { ok: false, reason: "apiKeyHelper printed no turn token" };
+    }
+    return { ok: true, token };
+  }
+
+  /** All events of the transcript of a seed, page by page. */
+  private async readTranscript(
+    seed: TurnSeed,
+    token: string,
+    signal: AbortSignal,
+  ): Promise<
+    { ok: true; events: TranscriptEvent[] } | { ok: false; reason: string }
+  > {
+    let base: URL;
+    try {
+      base = new URL(
+        this.options.controlPlaneUrl ??
+          new URL(this.options.anthropicBaseUrl).origin,
+      );
+    } catch {
+      return { ok: false, reason: "the control plane URL is not valid" };
+    }
+    if (base.protocol !== "http:" && base.protocol !== "https:") {
+      return { ok: false, reason: "the control plane URL is not HTTP" };
+    }
+    const events: TranscriptEvent[] = [];
+    let after: string | undefined;
+    let bytes = 0;
+    for (let page = 1; ; page++) {
+      const url = new URL(TRANSCRIPT_ENDPOINT.path, base);
+      url.searchParams.set("ref", seed.transcriptRef);
+      if (after !== undefined) url.searchParams.set("after", after);
+      url.searchParams.set("limit", String(TRANSCRIPT_PAGE_DEFAULT_LIMIT));
+      let text: string;
+      try {
+        const response = await fetch(url, {
+          method: TRANSCRIPT_ENDPOINT.method,
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/json",
+          },
+          // The token must not follow a redirect to another origin.
+          redirect: "error",
+          signal,
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          return {
+            ok: false,
+            reason: `the control plane answered HTTP ${response.status} for transcript page ${page}`,
+          };
+        }
+        text = await response.text();
+      } catch (error) {
+        return {
+          ok: false,
+          reason: signal.aborted
+            ? "the transcript did not arrive in time"
+            : `transcript page ${page} could not be read (${(error as Error).name})`,
+        };
+      }
+      bytes += Buffer.byteLength(text);
+      const maxBytes =
+        this.options.seedTranscriptMaxBytes ?? SEED_TRANSCRIPT_MAX_BYTES;
+      if (bytes > maxBytes) {
+        return {
+          ok: false,
+          reason: `the transcript has more than ${maxBytes} bytes`,
+        };
+      }
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        return { ok: false, reason: `transcript page ${page} is not JSON` };
+      }
+      const parsed = TranscriptPageSchema.safeParse(json);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          reason: `transcript page ${page} does not match the contract`,
+        };
+      }
+      for (const item of parsed.data.items) events.push(item.event);
+      const next = parsed.data.nextCursor;
+      if (next === null) return { ok: true, events };
+      if (next === after || parsed.data.items.length === 0) {
+        return {
+          ok: false,
+          reason: `transcript page ${page} does not move forward`,
+        };
+      }
+      after = next;
+    }
+  }
+
+  /** Writes a new file as Claude Code's user, with mode 0600. */
+  private async writeNewFile(
+    file: HarnessFile,
+    signal: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const [command, args] = this.asClaudeUser("sh", [
+      "-c",
+      WRITE_NEW_FILE,
+      "sh",
+      file.path,
+    ]);
+    const run = await this.runHelper(command, args, {
+      env: this.options.env ?? process.env,
+      stdin: file.content,
+      maxStdout: 0,
+      signal,
+    });
+    if (!run.ok) return { ok: false, reason: `the session file ${run.reason}` };
+    if (run.code !== 0) {
+      return {
+        ok: false,
+        reason: `the session file could not be written (${run.signal ? `signal ${run.signal}` : `exit code ${run.code}`})`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Runs a short helper in its own process group, and gives its stdout (at
+   * most `maxStdout` bytes). Its stderr is dropped, because it can hold a
+   * value. An abort, or a stop of the turn, kills its group.
+   */
+  private runHelper(
+    command: string,
+    args: string[],
+    options: {
+      env: Record<string, string | undefined>;
+      stdin?: string;
+      maxStdout: number;
+      signal: AbortSignal;
+    },
+  ): Promise<
+    | {
+        ok: true;
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        stdout: Buffer;
+      }
+    | { ok: false; reason: string }
+  > {
+    return new Promise((resolve) => {
+      if (options.signal.aborted) {
+        resolve({ ok: false, reason: "was stopped" });
+        return;
+      }
+      let helper: ChildProcess;
+      try {
+        helper = spawn(command, args, {
+          cwd: this.options.cwd,
+          env: options.env,
+          stdio: [
+            options.stdin === undefined ? "ignore" : "pipe",
+            "pipe",
+            "ignore",
+          ],
+          detached: true,
+        });
+      } catch (error) {
+        resolve({
+          ok: false,
+          reason: `could not start (${(error as Error).message})`,
+        });
+        return;
+      }
+      let done = false;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const kill = () => {
+        if (helper.pid !== undefined) this.signal(helper.pid, "SIGKILL");
+      };
+      const finish = (
+        result:
+          | {
+              ok: true;
+              code: number | null;
+              signal: NodeJS.Signals | null;
+              stdout: Buffer;
+            }
+          | { ok: false; reason: string },
+      ) => {
+        if (done) return;
+        done = true;
+        options.signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = () => {
+        kill();
+        finish({ ok: false, reason: "was stopped or took too long" });
+      };
+      // A stop of the turn aborts the signal (`seedSession`).
+      options.signal.addEventListener("abort", onAbort);
+      helper.stdout?.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > options.maxStdout) {
+          kill();
+          finish({ ok: false, reason: "printed too much" });
+          return;
+        }
+        chunks.push(chunk);
+      });
+      helper.on("error", (error) => {
+        finish({ ok: false, reason: `could not start (${error.message})` });
+      });
+      helper.on("close", (code, signal) => {
+        finish({ ok: true, code, signal, stdout: Buffer.concat(chunks) });
+      });
+      if (options.stdin !== undefined) {
+        helper.stdin?.on("error", () => {});
+        helper.stdin?.end(options.stdin);
+      }
+    });
   }
 
   /**

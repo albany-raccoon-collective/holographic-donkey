@@ -379,7 +379,7 @@ test("each turn's --mcp-config has the hd server and one hd-mcp --server server 
   expect(JSON.stringify(configs)).not.toMatch(/token|key|secret|env/i);
 });
 
-test("runner.hello gets runner.accepts with effort, turnIdEnv, integrations, harness, and the claude-code harness, once and before the next line is handled", () => {
+test("runner.hello gets runner.accepts with effort, turnIdEnv, integrations, harness, seed, and the claude-code harness, once and before the next line is handled", () => {
   const runner = makeRunner();
   const lines = new LineDecoder();
   const sent: AgentRunnerOutputLine[] = [];
@@ -398,7 +398,13 @@ test("runner.hello gets runner.accepts with effort, turnIdEnv, integrations, har
   expect(sent.slice(0, 2)).toEqual([
     {
       type: "runner.accepts",
-      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+      turnStartFields: [
+        "effort",
+        "turnIdEnv",
+        "integrations",
+        "harness",
+        "seed",
+      ],
       // The runner's one harness (#1064).
       harnesses: [
         { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },

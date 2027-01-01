@@ -46,6 +46,7 @@ import {
   parseAgentPath,
 } from "./agent-path.ts";
 import { claudeCodeHarness } from "./claude-code.ts";
+import { type ContextSizes, seedMaxTokensFor } from "./context-limits.ts";
 import { parseEnvFile } from "./env-file.ts";
 import type {
   Harness,
@@ -88,12 +89,6 @@ const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = [
 // seed (`seedTranscriptMaxBytes`). A larger transcript takes the handoff
 // summary (#1091).
 const SEED_TRANSCRIPT_MAX_BYTES = 256 * 1024 * 1024;
-
-// The default most tokens of a rebuilt session (`seedMaxTokens`), as
-// `estimateTokens()` counts them. A larger session takes the handoff summary
-// (#1091). It leaves room for the harness's system prompt and tools, and for
-// the next turns, in a context of 200 000 tokens.
-const SEED_MAX_TOKENS = 150_000;
 
 /**
  * The fixed prompt of the handoff turn (#1061 Q1 D, #1091): one turn in the
@@ -266,9 +261,11 @@ export interface AgentRunnerOptions {
   seedTranscriptMaxBytes?: number;
   /**
    * The most tokens of a rebuilt session (`estimateTokens()`). Over it, the
-   * runner uses the handoff summary (#1091). Default 150 000.
+   * runner uses the handoff summary (#1091). Default: the limit of the turn's model and harness (`seedMaxTokensFor()`, #1169).
    */
   seedMaxTokens?: number;
+  /** The context sizes for `seedMaxTokensFor()`. Default `CONTEXT_SIZE_TOKENS`. Only for tests. */
+  contextSizes?: ContextSizes;
   /**
    * The harnesses that the runner can run (#1064). Default: only
    * `claude-code`, made from `claudePath`, `cwd`, `anthropicBaseUrl`,
@@ -755,7 +752,9 @@ export class AgentRunner {
           `the ${harness.name} writer failed (${(error as Error).message})`,
         );
       }
-      const maxTokens = this.options.seedMaxTokens ?? SEED_MAX_TOKENS;
+      const maxTokens =
+        this.options.seedMaxTokens ??
+        seedMaxTokensFor(harness.id, start.model, this.options.contextSizes);
       const tokens = estimateTokens(seeded.files);
       if (tokens > maxTokens) {
         return handoff(

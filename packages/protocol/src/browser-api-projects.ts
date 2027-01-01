@@ -340,6 +340,16 @@ export function githubSubscriptionGetsKind(
 export const GithubCiModeSchema = z.enum(["each-run", "settled"]);
 export type GithubCiMode = z.infer<typeof GithubCiModeSchema>;
 
+/**
+ * The urgent kinds of a subscription that gives no `urgentKinds` (#1108).
+ * While a turn of the thread is queued or running, a batch of GitHub events
+ * waits for the turn end. Only a batch with an event of an urgent kind goes
+ * as its own turn after `MAX_BATCH_WAIT_MS` (5 minutes) of the server.
+ */
+export const DEFAULT_URGENT_GITHUB_KINDS: readonly GithubEventKind[] = [
+  "deploy.waiting",
+];
+
 /** A subscription ends this many days after it starts, by default. */
 export const GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS = 7;
 /** The longest time that a subscription can have. */
@@ -383,6 +393,11 @@ export const GithubSubscriptionSchema = z.strictObject({
   includeOutsideAuthors: z.boolean(),
   /** The `ci` mode (#925). A server without #925 does not send it: absent is `each-run`. */
   ci: GithubCiModeSchema.optional(),
+  /**
+   * The urgent kinds (#1108). A server without #1108 does not send it:
+   * absent is `DEFAULT_URGENT_GITHUB_KINDS`.
+   */
+  urgentKinds: z.array(GithubEventKindSchema).optional(),
   createdAt: TimestampSchema,
   expiresAt: TimestampSchema,
   endedAt: TimestampSchema.nullable(),
@@ -407,32 +422,58 @@ export type GithubSubscriptionResponse = z.infer<
 >;
 
 /**
- * `POST /api/threads/:id/github-subscriptions`. The MCP tool
- * `subscribe_github` uses the same fields.
+ * True if each kind in `urgentKinds` is also in `kinds` (#1108). An absent
+ * `urgentKinds` is valid: it is `DEFAULT_URGENT_GITHUB_KINDS`.
  */
-export const SubscribeGithubRequestSchema = z.object({
-  kinds: z
-    .array(GithubEventKindSchema)
-    .min(1)
-    .max(GithubEventKindSchema.options.length),
-  filter: z
-    .discriminatedUnion("type", [
-      z.object({ type: z.literal("repo") }),
-      z.object({ type: z.literal("number"), number: z.int().min(1) }),
-      z.object({
-        type: z.literal("branch"),
-        branch: z.string().min(1).max(255),
-      }),
-    ])
-    .default({ type: "repo" }),
-  includeOutsideAuthors: z.boolean().default(false),
-  ci: GithubCiModeSchema.default("each-run"),
-  expiresInDays: z
-    .int()
-    .min(1)
-    .max(GITHUB_SUBSCRIPTION_MAX_EXPIRY_DAYS)
-    .default(GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS),
-});
+export function urgentGithubKindsValid(value: {
+  kinds: readonly GithubEventKind[];
+  urgentKinds?: readonly GithubEventKind[] | undefined;
+}): boolean {
+  return (value.urgentKinds ?? []).every((kind) => value.kinds.includes(kind));
+}
+
+/** The issue of a subscribe request with an urgent kind that is not in `kinds`. */
+export const URGENT_GITHUB_KINDS_ISSUE = {
+  message: "each kind in urgentKinds must also be in kinds",
+  path: ["urgentKinds"],
+};
+
+/**
+ * `POST /api/threads/:id/github-subscriptions`. The MCP tool
+ * `subscribe_github` uses the same fields and check. `urgentKinds` (#1108):
+ * the kinds whose batch goes as its own turn after 5 minutes while a turn of
+ * the thread is queued or running. Each one must also be in `kinds`. Absent
+ * is `DEFAULT_URGENT_GITHUB_KINDS`; `[]` makes no kind urgent.
+ */
+export const SubscribeGithubRequestSchema = z
+  .object({
+    kinds: z
+      .array(GithubEventKindSchema)
+      .min(1)
+      .max(GithubEventKindSchema.options.length),
+    filter: z
+      .discriminatedUnion("type", [
+        z.object({ type: z.literal("repo") }),
+        z.object({ type: z.literal("number"), number: z.int().min(1) }),
+        z.object({
+          type: z.literal("branch"),
+          branch: z.string().min(1).max(255),
+        }),
+      ])
+      .default({ type: "repo" }),
+    includeOutsideAuthors: z.boolean().default(false),
+    ci: GithubCiModeSchema.default("each-run"),
+    urgentKinds: z
+      .array(GithubEventKindSchema)
+      .max(GithubEventKindSchema.options.length)
+      .optional(),
+    expiresInDays: z
+      .int()
+      .min(1)
+      .max(GITHUB_SUBSCRIPTION_MAX_EXPIRY_DAYS)
+      .default(GITHUB_SUBSCRIPTION_DEFAULT_EXPIRY_DAYS),
+  })
+  .refine(urgentGithubKindsValid, URGENT_GITHUB_KINDS_ISSUE);
 export type SubscribeGithubRequest = z.input<
   typeof SubscribeGithubRequestSchema
 >;

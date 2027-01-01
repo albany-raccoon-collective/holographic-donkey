@@ -671,7 +671,8 @@ test("a GitHub batch of another subscriber does not join the wake turn of the th
   const sub = await bob.client.req(
     "POST",
     `/api/threads/${n}/github-subscriptions`,
-    { kinds: ["issue.comment"] },
+    // Urgent, so that the batch makes its own turn after 5 min (#1108).
+    { kinds: ["issue.comment"], urgentKinds: ["issue.comment"] },
   );
   expect(sub.status).toBe(201);
   await watch(alice, n, w, ["ended"]);

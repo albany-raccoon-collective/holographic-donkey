@@ -8,6 +8,7 @@ import {
 } from "./browser-api.ts";
 import { ErrorCodeSchema } from "./browser-api-auth.ts";
 import {
+  DEFAULT_URGENT_GITHUB_KINDS,
   GithubCiModeSchema,
   GithubEventKindSchema,
   type GithubSubscription,
@@ -1035,5 +1036,91 @@ describe("notify and subscribe_threads ask for the wake events of #1036 (#1095)"
     for (const on of [[], ["ended", "ended"], ["paused"]]) {
       expect(ok(ThreadSubscriptionSchema, { ...subscription, on })).toBe(false);
     }
+  });
+});
+
+describe("the urgent kinds of a GitHub subscription (#1108)", () => {
+  const view: GithubSubscription = {
+    id: "sub-1",
+    threadId: "thread-1",
+    subscriberUserId: "user-1",
+    repo: "o/r",
+    kinds: ["deploy.waiting", "pr.review"],
+    filter: { type: "repo" },
+    includeOutsideAuthors: false,
+    ci: "each-run",
+    createdAt: "2026-12-29T00:00:00.000Z",
+    expiresAt: "2027-01-05T00:00:00.000Z",
+    endedAt: null,
+    endReason: null,
+  };
+
+  test("the default is deploy.waiting only", () => {
+    expect(DEFAULT_URGENT_GITHUB_KINDS).toEqual(["deploy.waiting"]);
+  });
+
+  test("urgentKinds parses when each kind is also in kinds", () => {
+    for (const urgentKinds of [
+      [],
+      ["status.changed"],
+      ["status.changed", "deploy.waiting"],
+    ] as const) {
+      expect(
+        SubscribeGithubRequestSchema.parse({
+          kinds: ["status.changed", "deploy.waiting"],
+          urgentKinds,
+        }).urgentKinds,
+      ).toEqual([...urgentKinds]);
+    }
+  });
+
+  test("an urgent kind that is not in kinds is refused", () => {
+    const result = SubscribeGithubRequestSchema.safeParse({
+      kinds: ["status.changed"],
+      urgentKinds: ["deploy.waiting"],
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.path).toEqual(["urgentKinds"]);
+    expect(
+      ok(SubscribeGithubRequestSchema, {
+        kinds: ["status.changed"],
+        urgentKinds: ["status.changed", "pr.review"],
+      }),
+    ).toBe(false);
+    expect(
+      ok(SubscribeGithubRequestSchema, {
+        kinds: ["status.changed"],
+        urgentKinds: ["deploy.started"],
+      }),
+    ).toBe(false);
+    expect(
+      ok(SubscribeGithubRequestSchema, {
+        kinds: ["status.changed"],
+        urgentKinds: "status.changed",
+      }),
+    ).toBe(false);
+  });
+
+  test("absent urgentKinds is valid for any kinds, and means the default", () => {
+    // The default needs no kind in kinds: a subscription with no
+    // deploy.waiting kind then has no urgent event.
+    const input = SubscribeGithubRequestSchema.parse({ kinds: ["pr.review"] });
+    expect(input.urgentKinds).toBeUndefined();
+    expect(input.urgentKinds ?? DEFAULT_URGENT_GITHUB_KINDS).toEqual([
+      "deploy.waiting",
+    ]);
+  });
+
+  test("the view takes urgentKinds, or no field for a server without #1108", () => {
+    for (const v of [
+      view,
+      { ...view, urgentKinds: [] },
+      { ...view, urgentKinds: ["deploy.waiting" as const] },
+    ]) {
+      expect(GithubSubscriptionSchema.parse(v)).toEqual(v);
+    }
+    expect(ok(GithubSubscriptionSchema, { ...view, urgentKinds: ["x"] })).toBe(
+      false,
+    );
   });
 });

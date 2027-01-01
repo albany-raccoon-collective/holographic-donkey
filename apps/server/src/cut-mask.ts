@@ -18,7 +18,7 @@ import {
 // find it. The old `event` shape does not need this: the server masks the
 // whole line first, and then translates and cuts it.
 //
-// After the mask, this module removes the tail of a string that is a start
+// Before the mask, this module removes the tail of a string that is a start
 // of a text that the mask finds (a value, a line of it, trimmed, and
 // JSON-escaped to `JSON_ESCAPE_DEPTH`, as `SecretMask` finds them):
 //
@@ -34,6 +34,10 @@ import {
 // The tail is removed, not replaced, so the text stays in the limit of its
 // field. A text that is all tail becomes `MASKED`, so a field that must not
 // be empty stays valid.
+//
+// The tail is removed before the mask, not after it: a value can hold
+// another value, such as a URL that holds a password, and the mask of the
+// inner value would change the start of the outer value in the tail.
 
 /** The shortest tail that is removed from a string that is not at a cut point. */
 export const OPEN_TAIL_MIN = 4;
@@ -110,9 +114,10 @@ export class CutMask {
   }
 
   /**
-   * The events masked with `mask`, then with each tail that starts a value
-   * removed. The cut points are found in `events` before the mask, because
-   * the mask changes the length of a text.
+   * The events with each tail that starts a value removed, then masked with
+   * `mask`. Both steps work on the events as they came, because the mask
+   * changes the length of a text and the start of a value that holds
+   * another value.
    */
   events(
     events: readonly TranscriptEvent[],
@@ -122,14 +127,13 @@ export class CutMask {
   }
 
   private event(event: TranscriptEvent, mask: SecretMask): TranscriptEvent {
+    if (this.forms.length === 0) return mask.json(event);
     const cuts = cutPoints(event);
-    const masked = mask.json(event) as Record<string, unknown>;
-    if (this.forms.length === 0) return masked as TranscriptEvent;
     const out: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(masked)) {
+    for (const [key, value] of Object.entries(event)) {
       out[key] = this.walk(value, key, cuts);
     }
-    return out as TranscriptEvent;
+    return mask.json(out as TranscriptEvent);
   }
 
   private walk(value: unknown, path: string, cuts: Set<string>): unknown {

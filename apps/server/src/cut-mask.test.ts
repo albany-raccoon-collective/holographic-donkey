@@ -18,6 +18,7 @@ import {
   QUOTED,
   SECRET,
   SECRETS,
+  VALUES,
 } from "./test/cut-lines.ts";
 
 /** The server path of the `events` shape: the runner's events, masked. */
@@ -33,8 +34,9 @@ function serverMask(events: TranscriptEvent[]): TranscriptEvent[] {
 describe("a secret that crosses a cut of fromClaudeCode() (#1140)", () => {
   for (const cut of CUTS) {
     test(cut.name, () => {
-      for (const value of [SECRET, QUOTED]) {
-        for (const keep of [1, 3, 4, 10, value.length - 1]) {
+      for (const value of VALUES) {
+        const keeps = [1, 3, 4, 10, 20, 40, value.length - 1];
+        for (const keep of keeps.filter((k) => k < value.length)) {
           const events = fromClaudeCode(cut.line(value, keep));
           // Without the cut mask, a start of the value is at the cut.
           const plain = new SecretMask(SECRETS, SERVER_MASK).json(events);

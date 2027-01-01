@@ -12,8 +12,11 @@ import {
   CUTS,
   cutLeaks,
   expectNoPrefix,
+  INNER,
+  OUTER,
   QUOTED,
   SECRET,
+  VALUES,
 } from "./test/cut-lines.ts";
 import {
   activeUser,
@@ -47,6 +50,8 @@ test("a secret that crosses each cut of fromClaudeCode() is not in the stored ev
   for (const [name, value] of [
     ["PROBE_TOKEN", SECRET],
     ["PROBE_QUOTED", QUOTED],
+    ["PROBE_PASSWORD", INNER],
+    ["PROBE_URL", OUTER],
   ] as const) {
     const put = await alice.client.req(
       "PUT",
@@ -112,8 +117,10 @@ test("a secret that crosses each cut of fromClaudeCode() is not in the stored ev
   };
   // The `events` shape: the runner translated and cut each line.
   for (const cut of CUTS) {
-    for (const value of [SECRET, QUOTED]) {
-      await send({ events: fromClaudeCode(cut.line(value, 10)) });
+    for (const value of VALUES) {
+      // The cut of the URL is after the whole password in it.
+      const keep = value === OUTER ? 40 : 10;
+      await send({ events: fromClaudeCode(cut.line(value, keep)) });
     }
   }
   // The old `event` shape: the server masks the whole line, then cuts it.
@@ -153,7 +160,7 @@ test("a secret that crosses each cut of fromClaudeCode() is not in the stored ev
   expect(events.length).toBe(seq);
   expect(turnEventFrames().map((m) => m.event)).toEqual(events);
   for (const item of [...events, ...frames.map((f) => JSON.parse(f))]) {
-    for (const value of [SECRET, QUOTED]) {
+    for (const value of VALUES) {
       expect(cutLeaks(item, value)).toBe(false);
       expectNoPrefix(item, value);
     }

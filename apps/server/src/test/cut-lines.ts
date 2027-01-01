@@ -13,10 +13,18 @@ import {
 export const SECRET = "sk-test-not-real-0123456789abcdef";
 // A value with a quote and a backslash, so its JSON-escaped forms differ.
 export const QUOTED = 'sk-test-"quoted"\\not-real-42';
+// A value that holds another value, so the mask of the inner value changes
+// the start of the outer value.
+export const INNER = "sk-test-not-real-pw123";
+export const OUTER = `postgres://app:${INNER}@db.internal:5432/app`;
 export const SECRETS = [
   { name: "TOKEN", value: SECRET },
   { name: "QUOTED", value: QUOTED },
+  { name: "DB_PASSWORD", value: INNER },
+  { name: "DATABASE_URL", value: OUTER },
 ];
+/** The values that the cut tests put across each cut. */
+export const VALUES = [SECRET, QUOTED, OUTER];
 
 /** The texts that the server mask finds for a value: it and its JSON escapes. */
 export function forms(value: string): string[] {

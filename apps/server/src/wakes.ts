@@ -1,6 +1,7 @@
 import {
   cutWakeText,
   type EventKind,
+  formatEventLines,
   type HdEvent,
   HUSK_WAKE_HEADER,
   HUSK_WAKES_PER_HOUR,
@@ -28,6 +29,11 @@ import {
 } from "@holographic-donkey/protocol";
 import type { AgentLimits } from "./config.ts";
 import { type Db, one, type Row } from "./db.ts";
+import {
+  discordWakeStillWanted,
+  endExpiredDiscordSubscriptions,
+  isDiscordKind,
+} from "./discord-events.ts";
 import {
   EventFeed,
   endedThreadSubscriptions,
@@ -946,6 +952,10 @@ export class Wakes {
       // Their events get a seq in the next round of this tick.
       if (expired.length > 0) this.again = true;
     });
+    // The trigger writes the `subscription.ended` event of each (#1047).
+    if ((await endExpiredDiscordSubscriptions(this.deps.db, now)) > 0) {
+      this.again = true;
+    }
     await pruneEvents(this.deps.db, now);
     await this.deps.db.query("DELETE FROM husk_wakes WHERE created_at < $1", [
       new Date(now.getTime() - HUSK_WAKE_KEEP_MS),
@@ -1148,9 +1158,23 @@ export class Wakes {
       if (!thread || rows.length === 0) return undefined;
       const lines: WakeLine[] = [];
       let source: MessageWake | undefined;
+      // The Discord events go in one line, at the place of the first one.
+      const discord: HdEvent[] = [];
+      let discordAt = -1;
+      const now = this.deps.now();
       for (const row of rows) {
         const event = eventView(row, undefined);
-        if (!event || event.threadId === null) continue;
+        if (!event) continue;
+        if (event.threadId === null) {
+          if (!isDiscordKind(event.kind)) continue;
+          if (!(await discordWakeStillWanted(tx, threadId, row, now))) {
+            continue;
+          }
+          if (discordAt < 0) discordAt = lines.length;
+          discord.push(event);
+          source ??= { kind: "event", eventKind: event.kind, seq: event.seq };
+          continue;
+        }
         if (event.kind === "subscription.ended" && thread.archived_at) continue;
         if (event.threadId !== threadId) {
           try {
@@ -1174,9 +1198,39 @@ export class Wakes {
           seq: event.seq,
         };
       }
+      if (discord.length > 0) {
+        lines.splice(discordAt, 0, discordLine(discord));
+      }
       if (!source) return undefined;
       return this.wakeIn(tx, threadId, lines, source);
     });
+  }
+}
+
+/**
+ * The wake line of the Discord events of one delivery (#1047): the lines of
+ * `formatEventLines`, with a new random boundary, so that Discord text is
+ * only between boundary lines. Its seq is the lowest seq, and it counts
+ * each event, so an overflow keeps them all in the log. A Discord message
+ * is not caused by a turn, so its hop count is 0; the server skips the
+ * messages of bots, so a reply of the HD bot never wakes a thread again.
+ */
+function discordLine(events: HdEvent[]): WakeLine {
+  for (let attempt = 0; ; attempt++) {
+    const boundary = Buffer.from(
+      crypto.getRandomValues(new Uint8Array(16)),
+    ).toString("hex");
+    try {
+      return {
+        text: formatEventLines(events, boundary).join("\n"),
+        hop: 0,
+        seq: Math.min(...events.map((event) => event.seq)),
+        events: events.length,
+      };
+    } catch (error) {
+      // The boundary was in a quote: make a new one.
+      if (attempt >= 4) throw error;
+    }
   }
 }
 

@@ -20,6 +20,8 @@ export type AuditAction =
   | "mcp.project-updated"
   | "mcp.github-subscribed"
   | "mcp.github-unsubscribed"
+  | "mcp.discord-subscribed"
+  | "mcp.discord-unsubscribed"
   | "mcp.threads-subscribed"
   | "mcp.threads-unsubscribed"
   | "mcp.wakeup-scheduled"

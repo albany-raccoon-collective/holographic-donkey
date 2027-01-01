@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { AuditLog } from "./audit.ts";
 import type { SecretBox } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
+import { DiscordSubscriptions } from "./discord-events.ts";
 import {
   type GatewayCaller,
   IntegrationError,
@@ -31,7 +32,8 @@ import type { Logger } from "./log.ts";
 // sends each JSON-RPC message as `husk.mcp`, `HuskMcpCalls` checks the
 // running turn and the call rates, and `Integrations.call` gives the message
 // to `Discord.call`. This module is the MCP server: it calls only the
-// Discord HTTP API, never the gateway (websocket).
+// Discord HTTP API. The gateway (websocket) is in `discord-gateway.ts`
+// (#1047), which gets the token from `gatewayAuth`.
 //
 // The bot token is a hard-line secret. It is sealed at rest with the
 // server's SecretBox, as the Anthropic credential is. It goes only into the
@@ -88,7 +90,7 @@ export const NOT_ON_ALLOWLIST =
   "This channel or thread is not on the project's Discord allowlist.";
 
 /** Discord channel types: the three thread types. */
-const THREAD_TYPES = new Set([10, 11, 12]);
+export const THREAD_TYPES = new Set([10, 11, 12]);
 
 /** Discord channel types: a DM and a group DM. */
 const DM_TYPES = new Set([1, 3]);
@@ -256,7 +258,7 @@ interface BotRow {
   bot_name: string;
 }
 
-type Upstream =
+export type Upstream =
   | { kind: "ok"; status: number; body: unknown }
   | { kind: "failed"; status: number | null; text: string };
 
@@ -275,6 +277,8 @@ export interface DiscordDeps {
 }
 
 export class Discord {
+  /** Called after an admin sets or removes the bot token, so that the gateway connects again. */
+  onBotChanged?: () => void;
   private readonly fetch: typeof fetch;
   private readonly apiUrl: string;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -371,6 +375,7 @@ export class Discord {
       details: { integration: "discord", botUserId: user.data.id },
     });
     this.deps.log.info("discord bot token set", { botUserId: user.data.id });
+    this.onBotChanged?.();
     return this.bot();
   }
 
@@ -387,6 +392,7 @@ export class Discord {
       details: { integration: "discord" },
     });
     this.deps.log.info("discord bot token removed");
+    this.onBotChanged?.();
   }
 
   // --- The allowlist of a project ---
@@ -482,6 +488,12 @@ export class Discord {
           [projectId, channel.id, channel.name, channel.guildId],
         );
       }
+      // A subscription to a channel that left the list ends (#1047).
+      await DiscordSubscriptions.endForRemovedChannels(
+        tx,
+        projectId,
+        this.deps.now(),
+      );
     });
     await this.deps.audit.record({
       action: "integration.discord-channels-changed",
@@ -522,6 +534,25 @@ export class Discord {
 
   private token(row: BotRow): Promise<string> {
     return this.deps.box.open(row.token_sealed, TOKEN_CONTEXT);
+  }
+
+  /**
+   * The bot token and the bot's user ID, for the gateway's IDENTIFY and
+   * RESUME and its HTTP calls (#1047), or undefined if no bot is set. The
+   * caller keeps the token only in memory, and puts it only into those
+   * payloads and the `Authorization` header of `api`.
+   */
+  async gatewayAuth(): Promise<
+    { token: string; botUserId: string } | undefined
+  > {
+    const bot = await this.botRow();
+    if (!bot) return undefined;
+    return { token: await this.token(bot), botUserId: bot.bot_user_id };
+  }
+
+  /** One GET of the Discord API with the bot token, for the gateway's backfill (#1047). */
+  api(token: string, path: string): Promise<Upstream> {
+    return this.request(token, "GET", path);
   }
 
   // --- Requests to the Discord API ---

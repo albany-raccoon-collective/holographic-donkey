@@ -77,7 +77,7 @@ A tool that returns a list uses `fitPage`, so that a page holds as many items as
 `GET /api/threads` and `list_threads` make the views of a list with `threadViews` in `routes/threads.ts`: one query for each kind of data, for all threads of the list.
 `store_list` makes its own pages, because its `nextAfter` can be a key of 256 characters, more than the room of `fitPage` (#773).
 `store.ts` holds the object store for husks (#773): the access rules of the `thread` and `project` scopes, the limits, the versions, and the purge with a thread delete and a project delete.
-`ci-rerun.ts` holds `rerun_failed_jobs` (#940): it runs only the failed jobs of a failed run of the thread's project repo, at most 2 times for each run (the table `ci_reruns`), with one-use GitHub App tokens that have only Actions read or Actions write.
+`ci-rerun.ts` holds `rerun_failed_jobs` (#940): it runs only the failed jobs of a failed run of the thread's project repo, or of a cancelled run that no newer run of its workflow replaced (#1162), at most 2 times for each run (the table `ci_reruns`), with one-use GitHub App tokens that have only Actions read or Actions write.
 `routes/store.ts` holds the read and delete routes of the project Store page, with the same rules.
 The send tools (`start_thread`, `send_message`, `cancel_turn`, #513) call the same functions as their routes in `routes/threads.ts`, so a turn from a tool is billed to the token's user and gets that user's cap.
 `start_subthread` (#613) makes a subthread, a thread with `threads.husk_thread_id` set to the thread that owns the husk.

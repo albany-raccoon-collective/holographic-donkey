@@ -23,6 +23,8 @@ afterEach(() => h?.close());
 const REPO = "scratch-org/scratch-repo";
 const OTHER = "scratch-org/other-repo";
 const RUN = 20512345678;
+const WORKFLOW = 7;
+const BRANCH = "1162-feature/x";
 
 const json = (body: unknown, status = 200): GithubRead => ({
   status,
@@ -37,6 +39,10 @@ const runBody = (over: Record<string, unknown> = {}) => ({
   status: "completed",
   conclusion: "failure",
   run_attempt: 1,
+  run_number: 10,
+  workflow_id: WORKFLOW,
+  head_branch: BRANCH,
+  event: "pull_request",
   repository: { full_name: REPO },
   head_repository: { full_name: REPO },
   ...over,
@@ -160,6 +166,18 @@ async function fixture() {
   };
   return { alice, s, huskId, turnId, setRun, viaHusk, call, huskCaller };
 }
+
+/** A run in GitHub's list of the runs of a workflow. */
+const listRun = (over: Record<string, unknown> = {}) => ({
+  ...runBody({ conclusion: "failure" }),
+  ...over,
+});
+
+const setList = (runs: unknown[]) =>
+  h.github.workflowRunLists.set(
+    `${REPO} ${WORKFLOW}`,
+    json({ total_count: runs.length, workflow_runs: runs }),
+  );
 
 const posts = () =>
   h.github.actionsCalls.filter((c) => c.method === "POST").map((c) => c.path);
@@ -290,7 +308,6 @@ describe("rerun_failed_jobs", () => {
       { status: "in_progress", conclusion: null },
       { status: "queued", conclusion: null },
       { conclusion: "success" },
-      { conclusion: "cancelled" },
       { conclusion: "skipped" },
       { status: "in_progress", conclusion: "failure" },
     ]) {
@@ -301,6 +318,117 @@ describe("rerun_failed_jobs", () => {
     expect(posts()).toEqual([]);
     expect(await counted()).toBe(0);
     expect(await notices(f.s)).toEqual([]);
+  });
+
+  test("a cancelled run with no newer run of its workflow for its branch and event runs again, after a list read with only actions: read, and counts (#1162)", async () => {
+    const f = await fixture();
+    f.setRun({ conclusion: "cancelled" });
+    // Only older runs, the run itself, and newer runs of another branch,
+    // event, or workflow.
+    setList([
+      listRun({ id: RUN, run_number: 10 }),
+      listRun({ id: RUN - 5, run_number: 9 }),
+      listRun({ id: RUN + 1, run_number: 11, head_branch: "main" }),
+      listRun({ id: RUN + 2, run_number: 12, event: "push" }),
+      listRun({ id: RUN + 3, run_number: 13, workflow_id: WORKFLOW + 1 }),
+    ]);
+    expect(await f.call()).toMatchObject({ attempt: 2, rerunsLeft: LIMIT - 1 });
+    expect(
+      h.github.actionsCalls.map((c) => [c.method, c.path, c.permissions]),
+    ).toEqual([
+      ["GET", `/repos/${REPO}/actions/runs/${RUN}`, { actions: "read" }],
+      [
+        "GET",
+        `/repos/${REPO}/actions/workflows/${WORKFLOW}/runs?${new URLSearchParams({ branch: BRANCH, event: "pull_request" })}`,
+        { actions: "read" },
+      ],
+      ["POST", RERUN_PATH, { actions: "write" }],
+    ]);
+    const tokens = h.github.actionsCalls.map((c) => c.token);
+    expect(h.github.revoked.map((r) => r.token)).toEqual(
+      expect.arrayContaining(tokens),
+    );
+    expect(await counted()).toBe(1);
+    expect(await notices(f.s)).toHaveLength(1);
+    // The second rerun counts against the same limit.
+    f.setRun({ conclusion: "cancelled", run_attempt: 2 });
+    expect(await f.call()).toMatchObject({ attempt: 3, rerunsLeft: 0 });
+    f.setRun({ conclusion: "cancelled", run_attempt: 3 });
+    expect((await f.call()).error.code).toBe("rerun-limit");
+    expect(posts()).toEqual([RERUN_PATH, RERUN_PATH]);
+  });
+
+  test("a cancelled run with a newer run of its workflow for its branch and event gets run-superseded, and nothing is counted or called (#1162)", async () => {
+    const f = await fixture();
+    f.setRun({ conclusion: "cancelled" });
+    setList([
+      listRun({ id: RUN + 9, run_number: 11 }),
+      listRun({ id: RUN, run_number: 10 }),
+    ]);
+    const result = await f.call();
+    expect(result.error.code).toBe("run-superseded");
+    expect(result.error.message).toContain(String(RUN + 9));
+    expect(posts()).toEqual([]);
+    expect(await counted()).toBe(0);
+    expect(await notices(f.s)).toEqual([]);
+    const audits = await h.db.query(
+      "SELECT 1 FROM audit_log WHERE action = 'mcp.failed-jobs-rerun'",
+    );
+    expect(audits).toEqual([]);
+    // A refusal keeps the full limit for a later call.
+    setList([]);
+    expect(await f.call()).toMatchObject({ rerunsLeft: LIMIT - 1 });
+  });
+
+  test("a cancelled run whose workflow, branch, event, or run list GitHub does not give is refused, and counts nothing (#1162)", async () => {
+    const f = await fixture();
+    for (const over of [
+      { run_number: undefined },
+      { workflow_id: undefined },
+      { workflow_id: "7" },
+      { head_branch: null },
+      { head_branch: "" },
+      { event: undefined },
+    ]) {
+      f.setRun({ conclusion: "cancelled", ...over });
+      expect((await f.call()).error.code).toBe("github-unavailable");
+    }
+    f.setRun({ conclusion: "cancelled" });
+    for (const [answer, code] of [
+      [
+        json({ message: "Resource not accessible by integration" }, 403),
+        "github-permission",
+      ],
+      [json({ message: "x" }, 502), "github-unavailable"],
+      [json({ total_count: 0 }), "github-unavailable"],
+      [json(null), "github-unavailable"],
+      [json({ workflow_runs: [] }, 500), "github-unavailable"],
+    ] as const) {
+      h.github.workflowRunLists.set(`${REPO} ${WORKFLOW}`, answer);
+      expect((await f.call()).error.code).toBe(code);
+    }
+    expect(posts()).toEqual([]);
+    expect(await counted()).toBe(0);
+  });
+
+  test("a failed or timed-out run does not read the run list, and a cancelled fork run is refused before it (#1162)", async () => {
+    const f = await fixture();
+    setList([listRun({ id: RUN + 9, run_number: 11 })]);
+    expect(await f.call()).toMatchObject({ rerunsLeft: LIMIT - 1 });
+    expect(h.github.actionsCalls.map((c) => c.path)).not.toContainEqual(
+      expect.stringContaining("/workflows/"),
+    );
+    f.setRun({
+      conclusion: "cancelled",
+      head_repository: { full_name: "someone/fork" },
+    });
+    expect((await f.call()).error.code).toBe("run-not-in-project-repo");
+    f.setRun({ conclusion: "cancelled", repository: { full_name: OTHER } });
+    expect((await f.call()).error.code).toBe("run-not-in-project-repo");
+    expect(h.github.actionsCalls.map((c) => c.path)).not.toContainEqual(
+      expect.stringContaining("/workflows/"),
+    );
+    expect(posts()).toEqual([RERUN_PATH]);
   });
 
   test("a third rerun of a run is refused, also after a restart of the server", async () => {

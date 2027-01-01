@@ -11,7 +11,8 @@ import { RepoSchema } from "./projects.ts";
 //   token. The turn token has no Actions permission.
 // - Only runs of the repo of the calling thread's project. The input has only
 //   `runId`, and no field that names a repo, an owner, a workflow, or a job.
-// - Only the failed jobs of a run that failed. The server uses the GitHub
+// - Only the failed jobs of a run that failed, or of a run that GitHub
+//   cancelled and that no newer run replaced (#1162). The server uses the GitHub
 //   endpoint `POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs`,
 //   never the endpoint that runs all jobs again.
 // - At most `RERUN_FAILED_JOBS_LIMIT` reruns for each run.
@@ -28,10 +29,29 @@ export const RERUN_FAILED_JOBS_LIMIT = 2;
 /**
  * The run conclusions that permit a rerun. The run must also have the status
  * `completed`. Any other run, such as a run that still runs, or a run with the
- * conclusion `cancelled` or `success`, gets `run-not-failed`.
+ * conclusion `success` or `skipped`, gets `run-not-failed`.
+ * A run with a conclusion of `RERUN_SUPERSEDED_CHECK_CONCLUSIONS` must also
+ * pass the superseded check (#1162).
  */
-export const RERUN_FAILED_CONCLUSIONS = ["failure", "timed_out"] as const;
+export const RERUN_FAILED_CONCLUSIONS = [
+  "failure",
+  "timed_out",
+  "cancelled",
+] as const;
 export type RerunFailedConclusion = (typeof RERUN_FAILED_CONCLUSIONS)[number];
+
+/**
+ * The conclusions of `RERUN_FAILED_CONCLUSIONS` that need the superseded
+ * check (#1162, option B). GitHub gives a run the conclusion `cancelled` when
+ * a job hits its `timeout-minutes` limit, but also when a newer run of the
+ * same `concurrency` group cancels it. The server reads the runs of the same
+ * workflow for the same head branch and event, with the same `actions: read`
+ * token rules. If one of them has a higher `run_number`, the run gets
+ * `run-superseded`, and the server counts nothing and calls no rerun.
+ */
+export const RERUN_SUPERSEDED_CHECK_CONCLUSIONS = [
+  "cancelled",
+] as const satisfies readonly RerunFailedConclusion[];
 
 /** A GitHub Actions run ID: a positive whole number (`z.int()` refuses an unsafe integer). */
 export const WorkflowRunIdSchema = z.int().min(1);
@@ -92,6 +112,9 @@ export function rerunFailedJobsNotice(result: RerunFailedJobsResult): string {
  *   ID. A run of another repo gets this code too.
  * - `run-not-failed` (409): the run is not `completed`, or its conclusion is
  *   not in `RERUN_FAILED_CONCLUSIONS`.
+ * - `run-superseded` (409): the run has a conclusion of
+ *   `RERUN_SUPERSEDED_CHECK_CONCLUSIONS`, and a newer run of its workflow
+ *   exists for its head branch and event (#1162). Run the newer run again.
  * - `rerun-limit` (409): the run had `RERUN_FAILED_JOBS_LIMIT` reruns with
  *   this tool.
  * - `github-permission` (409): GitHub refuses the App token, as when the App
@@ -107,6 +130,7 @@ export const RERUN_FAILED_JOBS_ERROR_CODES = [
   "github-not-connected",
   "run-not-in-project-repo",
   "run-not-failed",
+  "run-superseded",
   "rerun-limit",
   "github-permission",
   "github-unavailable",

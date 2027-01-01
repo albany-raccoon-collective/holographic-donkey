@@ -90,6 +90,8 @@ export const ErrorCodeSchema = z.enum([
   "run-not-in-project-repo",
   /** 409: a `rerun_failed_jobs` of a run that did not fail (#940). */
   "run-not-failed",
+  /** 409: a `rerun_failed_jobs` of a cancelled run that a newer run replaced (#1162). */
+  "run-superseded",
   /** 409: a run had `RERUN_FAILED_JOBS_LIMIT` reruns (#940). */
   "rerun-limit",
   /** 409: GitHub refuses the GitHub App token, as for a missing App permission (#940). */

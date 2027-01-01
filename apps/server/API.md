@@ -567,9 +567,13 @@ The thread is the thread of the calling turn, and the repo is the repo of that t
 The caller must be able to write the thread: else `not-found`, `forbidden`, or `thread-deleted`, as for the other send tools. A project with no GitHub App installation gets `github-not-connected`.
 The server reads the run with `GET /repos/{repo}/actions/runs/{runId}` and an installation token that has only Actions read for the one repo.
 A run that GitHub does not find in the project's repo gets `run-not-in-project-repo`. A run whose `repository` is another repo, or whose `head_repository` is not the project's repo (a run for a commit from a fork), gets `run-not-in-project-repo` too: the decider runs outside work again.
-A run that is not `completed`, or whose conclusion is not `failure` or `timed_out`, gets `run-not-failed`.
+A run that is not `completed`, or whose conclusion is not `failure`, `timed_out`, or `cancelled`, gets `run-not-failed`.
+A `cancelled` run (#1162) can be a job that hit its `timeout-minutes` limit, or a run that a newer run of the same `concurrency` group cancelled.
+For a `cancelled` run, the server reads `GET /repos/{repo}/actions/workflows/{workflow_id}/runs` with the run's `head_branch` and `event`, and an installation token that has only Actions read for the one repo, minted for the call and revoked.
+If a run in that list has the same workflow, branch, and event and a higher `run_number`, the call gets `run-superseded` (409), and the server counts nothing and calls no rerun. Run the newer run again.
+If GitHub does not give the run's workflow, branch, event, and run number, or the list, the call gets `github-unavailable` (or `github-permission` for a 403).
 The server counts the rerun in the table `ci_reruns` (one row for each run ID) before it calls GitHub, so that the limit holds for calls at the same time and across a restart of the server. A run that had 2 reruns with this tool gets `rerun-limit`.
-Then the server calls `POST /repos/{repo}/actions/runs/{runId}/rerun-failed-jobs` with an installation token that has only Actions write for the one repo, and revokes the token. The server makes no other Actions call: it does not run all jobs, cancel, approve, or start a run.
+Then the server calls `POST /repos/{repo}/actions/runs/{runId}/rerun-failed-jobs` with an installation token that has only Actions write for the one repo, and revokes the token. The server makes no other Actions call than these reads and this rerun: it does not run all jobs, cancel, approve, or start a run.
 If GitHub refuses the rerun, the server gives the count back. GitHub's 403, and a refused mint of an Actions token (403 or 422), get `github-permission`: the App needs Actions read and write. A 404 gets `run-not-in-project-repo`, and any other failure `github-unavailable`.
 For each rerun, the server posts a notice of kind `rerun-failed-jobs` on the calling thread with `rerunFailedJobsNotice()`, and writes an audit row with the user, the husk, the thread, the turn, the run, and the attempt.
 `attempt` is GitHub's `run_attempt` of the run plus 1. A rerun from the GitHub page does not count against the limit.

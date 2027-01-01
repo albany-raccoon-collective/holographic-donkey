@@ -162,6 +162,11 @@ export class FakeGithub implements GithubApp {
     token: string;
     permissions: Record<string, string>;
   }[] = [];
+  /**
+   * The answers of `workflowRuns` (#1162), by repo and workflow ID, such as
+   * `o/r 7`. Any other workflow has no runs: a 200 with an empty list.
+   */
+  readonly workflowRunLists = new Map<string, GithubRead>();
   /** GitHub's answer to each rerun. Default 201. */
   rerunStatus = 201;
   /** When set, the mint of an Actions token fails with this status, as for an app with no Actions permission. */
@@ -204,6 +209,29 @@ export class FakeGithub implements GithubApp {
         status: 404,
         headers: new Headers(),
         body: { message: "Not Found" },
+      }
+    );
+  }
+
+  async workflowRuns(
+    _installationId: number,
+    repo: string,
+    workflowId: number,
+    filter: { branch: string; event: string },
+  ) {
+    const query = new URLSearchParams(filter);
+    const token = this.actionsToken(
+      "GET",
+      repo,
+      `/actions/workflows/${workflowId}/runs?${query}`,
+      { ...ACTIONS_READ_PERMISSIONS },
+    );
+    await this.revokeToken(token, "bot");
+    return (
+      this.workflowRunLists.get(`${repo} ${workflowId}`) ?? {
+        status: 200,
+        headers: new Headers(),
+        body: { total_count: 0, workflow_runs: [] },
       }
     );
   }

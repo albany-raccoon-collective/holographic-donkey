@@ -503,6 +503,10 @@ test("a gap in the gateway is filled by the backfill, with no repeat", async () 
   expect(gateway.last.sent.some((frame) => frame.op === 6)).toBe(true);
   // The resume fails: a new session, so the server backfills.
   gateway.frame({ op: 9, d: false });
+  // An ACK in the wait before the new IDENTIFY does not move the start of
+  // the gap (#1126 review).
+  h.advance(1_000);
+  gateway.frame({ op: 11 });
   timers.fireAll();
   expect(gateway.last.sent.filter((frame) => frame.op === 2)).toHaveLength(1);
   gateway.ready();
@@ -844,4 +848,146 @@ test("the match queues a wake only for a subscription whose kinds have the event
     "SELECT thread_id FROM event_wakes",
   );
   expect(queued.map((row) => row.thread_id)).toEqual([all]);
+});
+
+test("a channel on the lists of two projects gives each project its own event, and each subscribed thread one wake for the event of its own project", async () => {
+  const { alice, projectId, s } = await fixture();
+  const second = await secondProject(alice);
+  const s2 = await newThread(alice, second, "Second listener");
+  await subscribe(alice, s);
+  await subscribe(alice, s2);
+  await connected();
+  const id = idAt(1_000);
+  await send(mention(id));
+  await delivered();
+  const rows = await h.db.query<{ seq: string; project_id: string }>(
+    "SELECT seq, project_id FROM hd_events WHERE kind = 'discord.mention' ORDER BY project_id",
+  );
+  expect(rows.map((row) => row.project_id).sort()).toEqual(
+    [projectId, second].sort(),
+  );
+  const seqOf = (project: string) =>
+    rows.find((row) => row.project_id === project)?.seq;
+  for (const [thread, project] of [
+    [s, projectId],
+    [s2, second],
+  ] as const) {
+    const wakes = await wakeTexts(thread);
+    expect(wakes).toHaveLength(1);
+    const text = wakes[0] as string;
+    expect(text).toContain("Event 1 of 1\n");
+    expect(text).toContain(`seq: ${seqOf(project)}\n`);
+    expect(text.split(`/${id}\n`).length - 1).toBe(1);
+  }
+});
+
+test("the backfill reads more than one page after the cursor, with each message in the log one time", async () => {
+  const { alice, s } = await fixture();
+  await subscribe(alice, s, ["discord.message"]);
+  await connected();
+  const first = idAt(1_000);
+  await send(message(first, LISTED));
+  gateway.last.handlers.close(1006);
+  const ids = Array.from({ length: 150 }, (_, n) => idAt(2_000 + n * 10));
+  // Newest first, as the fake keeps them.
+  discord.messages.set(
+    LISTED,
+    [first, ...ids].reverse().map((id) => message(id, LISTED)),
+  );
+  timers.fireAll();
+  await until(() => gateway.sockets.length === 2);
+  gateway.hello();
+  gateway.frame({ op: 9, d: false });
+  timers.fireAll();
+  gateway.ready();
+  await h.app.services.discordGateway.idle();
+  const reads = discord.requests
+    .filter((r) => r.path.startsWith(`/channels/${LISTED}/messages?after=`))
+    .map((r) => r.path);
+  expect(reads).toEqual([
+    `/channels/${LISTED}/messages?after=${first}&limit=100`,
+    `/channels/${LISTED}/messages?after=${ids[99]}&limit=100`,
+  ]);
+  const events = await discordEvents();
+  expect(events.map((event) => event.data.messageId)).toEqual([first, ...ids]);
+});
+
+/** A second project of alice, of another repo, whose allowlist is [LISTED] too. */
+async function secondProject(alice: ActiveUser) {
+  const other = "scratch-org/other-repo";
+  h.github.reach.set("alice-gh", [
+    {
+      id: 9001,
+      repo: REPO,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
+    {
+      id: 9002,
+      repo: other,
+      private: true,
+      defaultBranch: "main",
+      installationId: 77,
+    },
+  ]);
+  const made = await alice.client.req("POST", "/api/projects", {
+    repo: other,
+  });
+  expect(made.status).toBe(201);
+  const second = made.body.project.id as string;
+  await setChannels(alice, second, [LISTED]);
+  return second;
+}
+
+test("the match and the delivery each keep a Discord event in its own project", async () => {
+  const { alice, s } = await fixture();
+  const second = await secondProject(alice);
+  const s2 = await newThread(alice, second, "Second listener");
+  await subscribe(alice, s);
+  await subscribe(alice, s2);
+  await recordDiscordMessage(
+    h.db,
+    { id: idAt(1_000), channelId: LISTED, guildId: GUILD_ID },
+    "discord.mention",
+    LISTED,
+    new Date(h.clock.t),
+  );
+  await h.app.services.wakes.sequence();
+  const rows = await h.db.query<{ seq: string; project_id: string }>(
+    "SELECT seq, project_id FROM hd_events WHERE kind = 'discord.mention'",
+  );
+  const seqOf = (project: string) =>
+    Number(rows.find((row) => row.project_id === project)?.seq);
+  const firstSeq = seqOf(
+    (
+      await h.db.query<{ project_id: string }>(
+        "SELECT project_id FROM threads WHERE id = $1",
+        [s],
+      )
+    )[0]?.project_id as string,
+  );
+  const secondSeq = seqOf(second);
+  // The match: each thread gets only the event of its own project.
+  const queued = await h.db.query<{ thread_id: string; event_seq: string }>(
+    "SELECT thread_id, event_seq FROM event_wakes ORDER BY event_seq",
+  );
+  expect(
+    queued.map((row) => [row.thread_id, Number(row.event_seq)]).sort(),
+  ).toEqual(
+    [
+      [s, firstSeq],
+      [s2, secondSeq],
+    ].sort(),
+  );
+  // The delivery: a wake of another project's event is dropped.
+  await h.db.query(
+    "INSERT INTO event_wakes (thread_id, event_seq, created_at) VALUES ($1, $2, $3)",
+    [s, secondSeq, new Date(h.clock.t)],
+  );
+  await delivered();
+  const text = (await wakeTexts(s)).join("\n");
+  expect(text).toContain("Event 1 of 1\n");
+  expect(text).toContain(`seq: ${firstSeq}\n`);
+  expect(text).not.toContain(`seq: ${secondSeq}\n`);
 });

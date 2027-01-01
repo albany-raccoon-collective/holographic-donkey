@@ -394,6 +394,8 @@ export class DiscordGateway {
         // Not resumable: a new session, after the wait that Discord asks.
         this.session = undefined;
         this.seq = null;
+        // No events come until the new READY: the gap starts now.
+        this.state = "connecting";
         {
           const generation = this.generation;
           this.retry = this.timers.set(
@@ -473,6 +475,7 @@ export class DiscordGateway {
         this.attempts = 0;
         this.state = "connected";
         this.deps.log.info("discord gateway resumed");
+        void this.touchSeen(true);
         return;
       case "GUILD_CREATE": {
         const guild = d as { channels?: unknown; threads?: unknown };
@@ -523,8 +526,15 @@ export class DiscordGateway {
       .catch((error) => this.failed(step, error));
   }
 
-  /** Writes the time that the gateway was last connected, at most each `SEEN_WRITE_MS`. */
+  /**
+   * Writes the time that the gateway was last connected, at most each
+   * `SEEN_WRITE_MS`. Only a session that is READY or RESUMED moves it: from
+   * the end of a session until the READY of a new one, a frame (such as an
+   * ACK in the wait after op 9) does not move the start of the gap that the
+   * backfill reads (#1126 review).
+   */
   private async touchSeen(force = false): Promise<void> {
+    if (this.state !== "connected") return;
     const now = this.deps.now();
     this.seenAt = now;
     if (!force && now.getTime() - this.seenWritten < SEEN_WRITE_MS) return;

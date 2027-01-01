@@ -1,5 +1,4 @@
 import type {
-  ClaudeCodeEvent,
   HarnessCapabilities,
   Harness as HarnessId,
   TranscriptEvent,
@@ -87,18 +86,12 @@ export interface Harness<S = unknown> {
   plan(turn: TurnStart, ctx: HarnessTurnContext): HarnessPlan;
   /** A new state for one turn. `log` is the runner's diagnostics: never a value or message text. */
   newState(log: (message: string) => void): S;
-  /** One line of the harness output, as zero or more transcript events. */
-  translate(line: string, state: S): TranscriptEvent[];
   /**
-   * The Claude Code event of one output line, or undefined if the line is
-   * not one. It updates the state as `translate()` does. Until #1140, the
-   * runner sends each `turn.event` in the old `event` shape, with this
-   * event, and not the `translate()` result: the control plane masks
-   * secrets in the whole line before `fromClaudeCode()` cuts text, so a
-   * secret that crosses a cut stays masked. A harness without this method
-   * sends no `turn.event` until the runner sends the `events` shape.
+   * One line of the harness output, as zero or more transcript events. The
+   * runner sends them as one `turn.event` in the `events` shape. It sends
+   * only the first `TRANSCRIPT_EVENTS_MAX`, and no `turn.event` for none.
    */
-  claudeCodeEvent?(line: string, state: S): ClaudeCodeEvent | undefined;
+  translate(line: string, state: S): TranscriptEvent[];
   /** True when the turn is done, so the runner closes stdin. */
   inputDone(state: S): boolean;
   /** The outcome of the turn when the process ended by itself. */

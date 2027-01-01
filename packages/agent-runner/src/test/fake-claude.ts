@@ -4,7 +4,8 @@
 // message text picks the behaviour: "hang" never ends the turn and starts a
 // `sleep` child (its PID goes to $FAKE_CLAUDE_LOG.child-<pid>), "stubborn"
 // also ignores SIGTERM, "tough" starts a child that ignores SIGTERM, "error" ends
-// it with `is_error`, and "crash" exits without a result. Each run appends its
+// it with `is_error`, "crash" exits without a result, and "lines:<path>"
+// prints the lines of a file before the result. Each run appends its
 // arguments, the runner's turn log at start, and its environment to
 // $FAKE_CLAUDE_LOG.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -42,6 +43,8 @@ for await (const chunk of process.stdin) {
     session_id: sessionId,
     model: "fake",
   });
+  // A line that gives no transcript event, so it takes no `seq`.
+  print({ type: "system", subtype: "status", status: "requesting" });
   print({ type: "not-a-known-type", detail: 1 });
   print("not an event");
   print({
@@ -58,8 +61,9 @@ for await (const chunk of process.stdin) {
     // Wait for <path>.step1 to emit two more events, then <path>.done to finish.
     const prefix = text.slice("gate:".length);
     while (!existsSync(`${prefix}.step1`)) await Bun.sleep(10);
-    print({ type: "system", subtype: "status", status: "step1-a" });
-    print({ type: "system", subtype: "status", status: "step1-b" });
+    // An unknown type gives one `raw` event, so each line takes a `seq`.
+    print({ type: "fake-status", status: "step1-a" });
+    print({ type: "fake-status", status: "step1-b" });
     while (!existsSync(`${prefix}.done`)) await Bun.sleep(10);
   }
   if (text.startsWith("burst:")) {
@@ -71,7 +75,14 @@ for await (const chunk of process.stdin) {
     const count = Number(countStr);
     const pad = "x".repeat(Number(sizeStr));
     for (let i = 1; i <= count; i++) {
-      print({ type: "system", subtype: "status", index: i, pad });
+      print({ type: "fake-status", index: i, pad });
+    }
+  }
+  if (text.startsWith("lines:")) {
+    // lines:<path> prints each line of the file at <path>, unchanged.
+    const file = readFileSync(text.slice("lines:".length), "utf8");
+    for (const line of file.split("\n").filter(Boolean)) {
+      process.stdout.write(`${line}\n`);
     }
   }
   if (text.includes("stubborn")) process.on("SIGTERM", () => {});

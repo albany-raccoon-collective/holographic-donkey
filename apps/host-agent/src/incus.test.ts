@@ -11,7 +11,6 @@ import { join } from "node:path";
 import {
   type AgentRunnerOutput,
   AgentRunnerOutputSchema,
-  type ClaudeCodeTurnEvent,
   createTransportPair,
   decodeStreamFrame,
   type EnvEntry,
@@ -28,6 +27,7 @@ import {
   THREAD_ID_PATH,
   type TokenRequest,
   type TokenResponse,
+  turnTranscript,
 } from "@holographic-donkey/protocol";
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import { AWAKE_LIMIT_MESSAGE, HostAgent } from "./agent.ts";
@@ -65,6 +65,19 @@ import {
 // Two groups in one project break the asserts on the project's whole memory.
 
 const enabled = process.env.HD_INCUS_TEST === "1";
+
+/**
+ * The `status` of an `hd_status` line of a probe. The runner sends the line
+ * in the `events` shape as one `raw` event (#1147), because `fromClaudeCode()`
+ * gives no event for a `system/status` line.
+ */
+const statusOf = (m: AgentRunnerOutput): string | undefined => {
+  if (m.type !== "turn.event") return undefined;
+  const [event] = turnTranscript(m);
+  return event?.kind === "raw"
+    ? (event.value as { status?: string }).status
+    : undefined;
+};
 const group = process.env.HD_INCUS_GROUP ?? "";
 if (enabled && !["", "a", "b"].includes(group)) {
   throw new Error(`HD_INCUS_GROUP must be a, b, or unset, not ${group}`);
@@ -2534,18 +2547,18 @@ test.if(inGroup("a"))(
       const probe = `#!/bin/sh
 IFS= read -r line
 echo '{"type":"system","subtype":"init","session_id":"s-incus","model":"fake"}'
-echo '{"type":"system","subtype":"status","status":"before-drop"}'
+echo '{"type":"hd_status","status":"before-drop"}'
 case "$line" in
   *turn-live*)
     while [ ! -f /tmp/hd-drop-step1 ]; do sleep 0.05; done
-    echo '{"type":"system","subtype":"status","status":"while-away-1"}'
-    echo '{"type":"system","subtype":"status","status":"while-away-2"}'
+    echo '{"type":"hd_status","status":"while-away-1"}'
+    echo '{"type":"hd_status","status":"while-away-2"}'
     touch /tmp/hd-drop-step1-done
     while [ ! -f /tmp/hd-drop-done ]; do sleep 0.05; done
     ;;
   *turn-away*)
     while [ ! -f /tmp/hd-away-go ]; do sleep 0.05; done
-    echo '{"type":"system","subtype":"status","status":"away-finish"}'
+    echo '{"type":"hd_status","status":"away-finish"}'
     ;;
 esac
 echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-incus","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
@@ -2617,13 +2630,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-incu
       await until("replayed events 3 and 4", () => ch2.messages.length === 2);
       expect(
         ch2.messages.map((m) =>
-          m.type === "turn.event"
-            ? [
-                m.seq,
-                ((m as ClaudeCodeTurnEvent).event as { status?: string })
-                  .status,
-              ]
-            : [m.type],
+          m.type === "turn.event" ? [m.seq, statusOf(m)] : [m.type],
         ),
       ).toEqual([
         [3, "while-away-1"],
@@ -2804,7 +2811,7 @@ if [ "$name" = hd-turn-stop ]; then
   trap '' TERM
   sleep 3600 </dev/null >/dev/null 2>&1 &
   echo $! > /tmp/hd-turn-stop.control
-  echo '{"type":"system","subtype":"status","status":"window-open"}'
+  echo '{"type":"hd_status","status":"window-open"}'
   while :; do sleep 1; done
 fi
 echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-window","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
@@ -2866,8 +2873,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s-wind
           (m) =>
             m.type === "turn.event" &&
             m.turnId === "turn-window-stop" &&
-            ((m as ClaudeCodeTurnEvent).event as { status?: string }).status ===
-              "window-open",
+            statusOf(m) === "window-open",
         ),
       );
       const stopPid = (await asRoot("cat /tmp/hd-turn-stop.pid")).trim();

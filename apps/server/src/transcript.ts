@@ -14,8 +14,8 @@ import {
 //   `fromClaudeCode()` first.
 // - Old rows stay as they are (#1060 D-Q1 M3). Each reader reads a stored
 //   row through `storedTranscript()`, so it sees only the `events` shape.
-// - `part.delta` events are dropped at ingest, until the server can mask a
-//   secret that is split across pieces (#1085).
+// - `part.delta` events are never stored. The server masks them and sends
+//   them only to browsers, through `DeltaBuffers` (#1085).
 
 /**
  * The transcript events to store for one runner `turn.event`: its `events`,

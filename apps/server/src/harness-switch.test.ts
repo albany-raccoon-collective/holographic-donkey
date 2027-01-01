@@ -246,6 +246,8 @@ describe("a change of the harness", () => {
     await until(async () => (await turnStatus(queued)) === "running");
     const stillQueued = await change(alice, threadId, { harness: "opencode" });
     expect(stillQueued.body.error.code).toBe("turn-active");
+    // The runner must have the turn before it can finish it.
+    await until(() => connected.startOf(queued) !== undefined);
     connected.finish();
     await ended(queued);
   });

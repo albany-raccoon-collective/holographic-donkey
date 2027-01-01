@@ -2,7 +2,8 @@
 // A stand-in for Claude Code in the runner's tests. It reads one stream-json
 // user message from stdin and prints events like Claude Code 2.1.337. The
 // message text picks the behaviour: "hang" never ends the turn and starts a
-// `sleep` child (its PID goes to $FAKE_CLAUDE_LOG.child-<pid>), "stubborn"
+// `sleep` child (its PID goes to $FAKE_CLAUDE_LOG.child-<pid>), as does a
+// text with $FAKE_CLAUDE_HANG_ON in it, "stubborn"
 // also ignores SIGTERM, "tough" starts a child that ignores SIGTERM, "error" ends
 // it with `is_error`, "crash" exits without a result, and "lines:<path>"
 // prints the lines of a file before the result. Each run appends its
@@ -86,7 +87,11 @@ for await (const chunk of process.stdin) {
     }
   }
   if (text.includes("stubborn")) process.on("SIGTERM", () => {});
-  if (["hang", "stubborn", "tough"].some((word) => text.includes(word))) {
+  const hangOn = process.env.FAKE_CLAUDE_HANG_ON;
+  if (
+    ["hang", "stubborn", "tough"].some((word) => text.includes(word)) ||
+    (hangOn && text.includes(hangOn))
+  ) {
     // "tough": the child ignores SIGTERM, though this process does not. The
     // child writes its PID file itself, after `trap`, so a test that reads
     // the file knows that the child already ignores SIGTERM.

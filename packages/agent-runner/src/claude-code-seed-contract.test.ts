@@ -5,9 +5,10 @@
 // `HD_CLAUDE_PATH` or as `claude` on PATH, else it is skipped. No real
 // credential: the token is a dummy value.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -24,7 +25,7 @@ import {
   LineDecoder,
   type TurnStart,
 } from "@holographic-donkey/protocol";
-import { CLAUDE_CODE_VERSION } from "./claude-code.ts";
+import { CLAUDE_CODE_VERSION, claudeCodeHarness } from "./claude-code.ts";
 import {
   claudeCodeProjectDir,
   SEED_TOOL_NAMES,
@@ -280,4 +281,81 @@ test.skipIf(!pinned)(
     }
   },
   120_000,
+);
+
+test.skipIf(!pinned)(
+  "the handoff plan (noTools) gives Claude Code no tools and starts no MCP server, also not the repo's",
+  async () => {
+    const home = join(dir, "home");
+    const work = join(dir, "work");
+    mkdirSync(home);
+    mkdirSync(work);
+    const probe = join(dir, "probe-started");
+    // A repo MCP server that leaves a file when it starts.
+    writeFileSync(
+      join(work, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          probe: {
+            type: "stdio",
+            command: "sh",
+            args: ["-c", `touch ${probe}; sleep 30`],
+          },
+        },
+      }),
+    );
+    const helper = join(dir, "api-key-helper.sh");
+    writeFileSync(helper, `#!/bin/sh\necho ${TOKEN}\n`);
+    chmodSync(helper, 0o755);
+    const model = startFakeAnthropic();
+    try {
+      const harness = claudeCodeHarness({
+        claudePath,
+        cwd: work,
+        anthropicBaseUrl: model.url,
+        apiKeyHelper: helper,
+        extraArgs: ["--permission-mode", "bypassPermissions"],
+      });
+      const plan = harness.plan(
+        {
+          type: "turn.start",
+          threadId: "thread-1",
+          turnId: "turn-seed",
+          senderUserId: "user-a",
+          text: "Write the summary.",
+          resumeSessionId: null,
+          model: null,
+          ghToken: null,
+        },
+        { home, noTools: true },
+      );
+      const child = spawn(plan.command, plan.args, {
+        cwd: work,
+        env: { PATH: process.env.PATH, HOME: home, ...plan.env },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      let out = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString("utf8");
+      });
+      child.stdin.end(plan.stdin);
+      const code = await new Promise((resolve) => child.on("close", resolve));
+      expect(code).toBe(0);
+      const init = out
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .find((e) => e.type === "system" && e.subtype === "init");
+      expect(init.tools).toEqual([]);
+      expect(init.mcp_servers).toEqual([]);
+      expect(model.requests.length).toBeGreaterThan(0);
+      for (const request of model.requests as { tools?: unknown[] }[]) {
+        expect(request.tools ?? []).toEqual([]);
+      }
+      expect(existsSync(probe)).toBe(false);
+    } finally {
+      model.stop();
+    }
+  },
+  60_000,
 );

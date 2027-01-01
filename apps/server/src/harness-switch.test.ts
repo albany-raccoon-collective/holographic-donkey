@@ -604,14 +604,44 @@ describe("the transcript endpoint", () => {
     });
     connected.finish();
     await ended(first);
+    // A row in the events shape from before the size limit (#1084) keeps
+    // its full output in the database.
+    await h.db.query(
+      "INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)",
+      [
+        threadId,
+        first,
+        JSON.stringify({
+          type: "turn.event",
+          turnId: first,
+          seq: 99,
+          events: [
+            {
+              kind: "tool.result",
+              parentCallId: null,
+              callId: "toolu_old",
+              isError: false,
+              output: big,
+            },
+          ],
+        }),
+      ],
+    );
     await change(alice, threadId, { harness: "opencode" });
     const seeded = await send(alice, threadId);
     await until(() => connected.startOf(seeded) !== undefined);
     const ref = connected.startOf(seeded)?.seed?.transcriptRef as string;
     const reply = await transcript(await turnToken(seeded), { ref });
+    expect(reply.status).toBe(200);
     const page = TranscriptPageSchema.parse(await reply.json());
-    const result = page.items.find((item) => item.event.kind === "tool.result");
-    expect(result?.event).toMatchObject({ truncated: true });
+    const results = page.items.filter(
+      (item) => item.event.kind === "tool.result",
+    );
+    expect(results.length).toBe(2);
+    for (const result of results) {
+      expect(result.event).toMatchObject({ truncated: true });
+    }
+    expect(results[1]?.seq).toBe(99);
     connected.finish();
   });
 });
@@ -653,6 +683,14 @@ describe("the seed of a turn", () => {
     const seeded = await turn(alice, threadId);
     expect(connected.startOf(seeded)?.seed?.fromHarness).toBe("claude-code");
     expect(connected.startOf(seeded)?.resumeSessionId).toBeNull();
+    // After a switch and its seed turn, a lost backup seeds from the new
+    // harness: the seed turn's session ended the old seed state.
+    await change(alice, threadId, { harness: "opencode" });
+    const switched = await turn(alice, threadId);
+    expect(connected.startOf(switched)?.seed?.fromHarness).toBe("claude-code");
+    for (const sql of LOST_SESSIONS_SQL) await h.db.query(sql, [threadId]);
+    const lost = await turn(alice, threadId);
+    expect(connected.startOf(lost)?.seed?.fromHarness).toBe("opencode");
   });
 
   test("a seed turn that fails before its session leaves the next turn a seed turn", async () => {
@@ -715,10 +753,12 @@ describe("the migration", () => {
   test("keeps the session of each thread as the session of its harness", async () => {
     const db = await createTestDb({ migrate: false });
     dbs.push(db);
-    const before = MIGRATIONS.filter(
-      (m) => !m.name.endsWith("-harness-switch.sql"),
+    // The migrations before this one only: a later one can need its column.
+    const index = MIGRATIONS.findIndex((m) =>
+      m.name.endsWith("-harness-switch.sql"),
     );
-    expect(before.length).toBe(MIGRATIONS.length - 1);
+    expect(index).toBeGreaterThan(0);
+    const before = MIGRATIONS.slice(0, index);
     await migrate(db, before);
     await db.query(
       `INSERT INTO users (id, username, display_name, password_hash)

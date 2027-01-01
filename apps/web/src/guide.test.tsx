@@ -54,7 +54,8 @@ describe("guide links (#1037)", () => {
       for (const m of text.matchAll(/<GuideLink page="([^"]+)"/g))
         used.push(m[1]);
     }
-    expect(used.length).toBe(4);
+    // Two in pages/integrations.tsx: Integrations and the Discord link (#1048).
+    expect(used.length).toBe(5);
     for (const page of used) expect(pages).toContain(page);
   });
 });

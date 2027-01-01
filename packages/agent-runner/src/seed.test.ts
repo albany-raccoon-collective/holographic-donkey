@@ -20,6 +20,7 @@ import {
   encodeLine,
   formatEnvFile,
   LineDecoder,
+  type RunnerTurnEvent,
   type TranscriptPageItem,
   type TurnEnded,
   type TurnStart,
@@ -28,7 +29,12 @@ import {
 import { claudeCodeHarness } from "./claude-code.ts";
 import { claudeCodeProjectDir, seedNote } from "./claude-code-seed.ts";
 import type { Harness } from "./harness.ts";
-import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
+import {
+  AgentRunner,
+  type AgentRunnerOptions,
+  HANDOFF_PROMPT,
+  handoffNotice,
+} from "./runner.ts";
 import {
   type FakeControlPlane,
   startFakeControlPlane,
@@ -328,7 +334,7 @@ test("the turn fails when a page with items gives back the same cursor", async (
   expect(cp.requests).toHaveLength(2);
 });
 
-test("the turn fails when the pages are over seedTranscriptMaxBytes", async () => {
+test("over seedTranscriptMaxBytes, the turn fails when the runner has no harness of fromHarness for the handoff", async () => {
   const cp = controlPlane();
   // Page 1 fits, and page 2 goes over the limit.
   const first = JSON.stringify({ items: items.slice(0, 2), nextCursor: "2" });
@@ -338,9 +344,10 @@ test("the turn fails when the pages are over seedTranscriptMaxBytes", async () =
   r.send(seedStart());
   await failsWith(
     r,
-    `the transcript has more than ${Buffer.byteLength(first) + 10} bytes`,
+    `the transcript has more than ${Buffer.byteLength(first) + 10} bytes, and the handoff summary failed: the runner has no opencode harness`,
   );
-  expect(cp.requests).toHaveLength(2);
+  // The runner reads every page, for the last session of the old harness.
+  expect(cp.requests).toHaveLength(3);
 });
 
 test("the turn fails when the seed takes longer than seedTimeoutMs", async () => {
@@ -611,3 +618,292 @@ test.skipIf(!canDropPrivileges)(
   },
   30_000,
 );
+
+// The handoff summary (#1061 Q1 D, #1091): when the rebuild cannot work,
+// one turn in the old harness's session writes a summary, and the new
+// session starts with it. The old harness here is Claude Code too, as after
+// a switch back (Q5 A), because the runner has only that harness.
+
+const OLD_SESSION = "old-session-1";
+const handoffItems: TranscriptPageItem[] = [
+  ...transcriptTurn("turn-1", "first prompt", [
+    {
+      kind: "session",
+      parentCallId: null,
+      harness: "claude-code",
+      harnessVersion: "2.1.337",
+      sessionId: "older-session-0",
+      model: null,
+    },
+    { kind: "text", parentCallId: null, partId: "t", text: "first answer" },
+  ]),
+  ...transcriptTurn("turn-2", "second prompt", [
+    {
+      kind: "session",
+      parentCallId: null,
+      harness: "claude-code",
+      harnessVersion: "2.1.337",
+      sessionId: OLD_SESSION,
+      model: null,
+    },
+    { kind: "text", parentCallId: null, partId: "t2", text: "second answer" },
+  ]),
+];
+
+const handoffStart = (extra: Partial<TurnStart> = {}) =>
+  seedStart({
+    seed: { fromHarness: "claude-code", transcriptRef: REF },
+    ...extra,
+  });
+
+const turnEvents = (r: ReturnType<typeof makeRunner>) =>
+  r.messages.filter(
+    (m): m is RunnerTurnEvent =>
+      m.type === "turn.event" && m.turnId === "turn-seed",
+  );
+
+const sessionLines = (sessionId: string) =>
+  readFileSync(
+    join(claudeCodeProjectDir(home, dir), `${sessionId}.jsonl`),
+    "utf8",
+  )
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+
+const resumed = (run: ClaudeRun | undefined) => {
+  const args = run?.args ?? [];
+  return args.includes("--resume") ? args[args.indexOf("--resume") + 1] : null;
+};
+
+test("a session over seedMaxTokens takes the handoff summary, billed to the seed turn, and the new session starts with the summary", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, { seedMaxTokens: 10 });
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+
+  const runs = claudeRuns();
+  expect(runs).toHaveLength(2);
+  const [handoff, real] = runs as [ClaudeRun, ClaudeRun];
+  // The handoff turn resumes the last session of the old harness.
+  expect(resumed(handoff)).toBe(OLD_SESSION);
+  // Billing: the handoff turn is a part of the seed turn. It has the seed
+  // turn's IDs, so the relay gives `apiKeyHelper` the seed turn's token, and
+  // the proxy bills its sender. It has the same helper, and no credential.
+  for (const run of [handoff, real]) {
+    expect(run.vars.HD_TURN_ID).toBe("turn-seed");
+    expect(run.vars.HD_THREAD_ID).toBe("thread-1");
+    expect(run.vars.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(run.vars.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(run.vars.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    const settings = run.args[run.args.indexOf("--settings") + 1] as string;
+    expect(JSON.parse(settings).apiKeyHelper).toBe(helper);
+    expect(JSON.stringify(run)).not.toContain(TOKEN);
+  }
+  // The runner ran the helper only for the transcript, with the seed turn.
+  expect(readFileSync(join(dir, "helper-env"), "utf8")).toContain(
+    "HD_TURN_ID=turn-seed\n",
+  );
+
+  // The new session has only the note and the summary: the handoff turn's
+  // answer (the fake Claude Code echoes the prompt), not the transcript.
+  const sessionId = resumed(real) as string;
+  expect(sessionId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(sessionId).not.toBe(OLD_SESSION);
+  const lines = sessionLines(sessionId);
+  expect(lines.map((l) => [l.type, l.message.content])).toEqual([
+    [
+      "user",
+      [
+        { type: "text", text: seedNote("claude-code") },
+        {
+          type: "text",
+          text: `[The summary of the earlier part of this thread:]\n\necho ${HANDOFF_PROMPT}`,
+        },
+      ],
+    ],
+  ]);
+  expect(JSON.stringify(lines)).not.toContain("second answer");
+
+  // The control plane gets one notice first, then the turn's own events.
+  const events = turnEvents(r);
+  expect(events[0]).toEqual({
+    type: "turn.event",
+    turnId: "turn-seed",
+    seq: 1,
+    events: [
+      {
+        kind: "notice",
+        parentCallId: null,
+        text: handoffNotice("Claude Code", "Claude Code"),
+      },
+    ],
+  });
+  expect(events.map((e) => e.seq)).toEqual(events.map((_, index) => index + 1));
+  // No event of the handoff turn goes to the control plane.
+  expect(JSON.stringify(events)).not.toContain(HANDOFF_PROMPT);
+  expect(JSON.stringify(events)).toContain("echo new prompt");
+});
+
+test("a session under seedMaxTokens takes no handoff summary", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp);
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  const runs = claudeRuns();
+  expect(runs).toHaveLength(1);
+  const sessionId = resumed(runs[0]) as string;
+  expect(sessionId).not.toBe(OLD_SESSION);
+  expect(JSON.stringify(sessionLines(sessionId))).toContain("second answer");
+  expect(JSON.stringify(turnEvents(r))).not.toContain('"notice"');
+});
+
+test("a transcript over seedTranscriptMaxBytes takes the handoff summary", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const first = JSON.stringify({
+    items: handoffItems.slice(0, 2),
+    nextCursor: "2",
+  });
+  const r = makeRunner(cp, {
+    seedTranscriptMaxBytes: Buffer.byteLength(first) + 10,
+  });
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  // The last session is on the last page, over the limit.
+  expect(cp.requests).toHaveLength(3);
+  const [handoff, real] = claudeRuns();
+  expect(resumed(handoff)).toBe(OLD_SESSION);
+  const text = JSON.stringify(sessionLines(resumed(real) as string));
+  expect(text).toContain(`echo ${HANDOFF_PROMPT.slice(0, 40)}`);
+  expect(text).not.toContain("first answer");
+  const [notice] = turnEvents(r);
+  expect(notice && "events" in notice && notice.events[0]?.kind).toBe("notice");
+});
+
+test("a writer that fails takes the handoff summary", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const base = claudeCodeHarness({
+    claudePath: fakeClaude,
+    cwd: dir,
+    anthropicBaseUrl: cp.url,
+    apiKeyHelper: helper,
+  });
+  // The writer fails for the whole transcript, but not for the summary.
+  const flaky: Harness = {
+    ...base,
+    plan: base.plan.bind(base),
+    newState: base.newState.bind(base),
+    translate: base.translate.bind(base),
+    inputDone: base.inputDone.bind(base),
+    outcome: base.outcome.bind(base),
+    sessionPaths: base.sessionPaths.bind(base),
+    seed(input) {
+      if (input.events.some((e) => e.kind === "prompt")) {
+        throw new Error("check failed");
+      }
+      return base.seed?.(input) as ReturnType<NonNullable<Harness["seed"]>>;
+    },
+  };
+  const r = makeRunner(cp, { harnesses: [flaky] });
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  expect(claudeRuns()).toHaveLength(2);
+  expect(resumed(claudeRuns()[0])).toBe(OLD_SESSION);
+});
+
+test("the turn fails when the transcript has no session of the old harness", async () => {
+  const cp = controlPlane();
+  const r = makeRunner(cp, { seedMaxTokens: 10 });
+  r.send(handoffStart());
+  await failsWith(
+    r,
+    "the rebuilt session has about 436 tokens, more than 10, and the handoff summary failed: the transcript has no Claude Code session",
+  );
+});
+
+test("the turn fails when the handoff turn does not complete", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const base = claudeCodeHarness({
+    claudePath: fakeClaude,
+    cwd: dir,
+    anthropicBaseUrl: cp.url,
+    apiKeyHelper: helper,
+  });
+  const failing: Harness = {
+    ...base,
+    plan: base.plan.bind(base),
+    newState: base.newState.bind(base),
+    translate: base.translate.bind(base),
+    inputDone: base.inputDone.bind(base),
+    seed: base.seed?.bind(base),
+    sessionPaths: base.sessionPaths.bind(base),
+    outcome: () => ({ status: "failed", reason: "test" }),
+  };
+  const r = makeRunner(cp, { harnesses: [failing], seedMaxTokens: 10 });
+  r.send(handoffStart());
+  const ended = await r.until();
+  expect(ended.outcome).toEqual({
+    status: "failed",
+    reason:
+      "The agent runner could not rebuild the session from the thread's transcript: the rebuilt session has about 436 tokens, more than 10, and the handoff summary failed: the Claude Code turn did not complete.",
+  });
+  // Only the handoff turn ran, and no notice went out.
+  expect(claudeRuns()).toHaveLength(1);
+  expect(turnEvents(r)).toEqual([]);
+});
+
+test("a turn.stop during the handoff turn stops it, and the turn does not start", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, {
+    seedMaxTokens: 10,
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      FAKE_CLAUDE_LOG: join(dir, "claude.jsonl"),
+      FAKE_CLAUDE_STATE_DIR: join(dir, "state"),
+      FAKE_CLAUDE_HANG_ON: "handoff summary",
+    },
+  });
+  r.send(handoffStart());
+  const deadline = Date.now() + 10_000;
+  while (claudeRuns().length === 0) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await Bun.sleep(10);
+  }
+  const pid = (claudeRuns()[0] as ClaudeRun & { pid: number }).pid;
+  r.send({
+    type: "turn.stop",
+    turnId: "turn-seed",
+    outcome: { status: "cancelled" },
+  });
+  expect((await r.until()).outcome).toEqual({ status: "cancelled" });
+  const gone = Date.now() + 5_000;
+  while (processExists(pid)) {
+    if (Date.now() > gone) throw new Error("the handoff turn still runs");
+    await Bun.sleep(20);
+  }
+  await Bun.sleep(300);
+  expect(claudeRuns()).toHaveLength(1);
+  expect(r.messages.filter((m) => m.type === "turn.ended")).toHaveLength(1);
+});
+
+test("a handoff turn gets the env file, and the turn reads it one time", async () => {
+  const envFile = join(dir, "husk.env");
+  writeFileSync(envFile, formatEnvFile([{ name: "SEED_PROBE", value: "yes" }]));
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, { envFile, seedMaxTokens: 10 });
+  r.send(handoffStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  const runs = claudeRuns();
+  expect(runs).toHaveLength(2);
+  for (const run of runs) expect(run.vars.SEED_PROBE).toBe("yes");
+});
+
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -104,6 +104,13 @@ export interface PortalsDeps {
   events: ThreadEvents;
   socketHooks?: SocketHooks;
   now: () => Date;
+  /**
+   * How long a page load waits for a husk start before it shows the
+   * waiting page. Default `START_WAIT_MS`. A test that checks the page of
+   * a start outcome sets more, so that a stall of the process under load
+   * does not give the waiting page (#1122).
+   */
+  startWaitMs?: number;
 }
 
 const codeKey = (code: string) => `hd:portal-code:${sha256(code)}`;
@@ -971,7 +978,7 @@ export class Portals {
     }
     const outcome = await Promise.race([
       start,
-      Bun.sleep(START_WAIT_MS).then(() => undefined),
+      Bun.sleep(this.deps.startWaitMs ?? START_WAIT_MS).then(() => undefined),
     ]);
     // A quick start serves the page at once.
     if (outcome === "running") return this.ready(target, userId, false);

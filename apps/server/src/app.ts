@@ -112,6 +112,8 @@ export interface AppDeps {
   mcpTools?: (s: Services) => McpTool[];
   /** Test hooks of the thread stream, terminal, and portal sockets. */
   socketHooks?: SocketHooks;
+  /** How long a portal page load waits for a husk start (#1122). Default 500 ms. */
+  portalStartWaitMs?: number;
   /** Where the integrations' OAuth and MCP requests go. Tests use a fake. */
   integrationFetch?: typeof fetch;
   /** The Discord gateway's socket, timers, and URL (#1047). Tests use fakes. */
@@ -313,6 +315,7 @@ export function createApp(deps: AppDeps): App {
     events,
     socketHooks: deps.socketHooks,
     now,
+    startWaitMs: deps.portalStartWaitMs,
   });
   secrets.portalPattern = (threadId) => portals.urlPattern(threadId);
   huskServices.onReport = (threadId, reported) =>

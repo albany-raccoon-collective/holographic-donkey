@@ -471,6 +471,8 @@ export async function startServer(
     integrations?: Config["integrations"];
     /** The Discord gateway's fakes (#1047). Default: a socket that refuses, so no test reaches Discord. */
     discordGateway?: AppDeps["discordGateway"];
+    /** How long a portal page load waits for a husk start (#1122). Default 500 ms. */
+    portalStartWaitMs?: number;
   } = {},
   kept?: Kept,
 ): Promise<Harness> {
@@ -532,6 +534,7 @@ export async function startServer(
     worktreeExecWaitMs: options.worktreeExecWaitMs,
     hostAwayTimerMs: options.hostAwayTimerMs,
     mcpTools: options.mcpTools,
+    portalStartWaitMs: options.portalStartWaitMs,
     anthropic: { upstream: "https://anthropic.test", fetch: anthropic.fetch },
     discordGateway: options.discordGateway ?? {
       connect: () => {

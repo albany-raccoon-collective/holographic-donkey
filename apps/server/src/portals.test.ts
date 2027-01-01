@@ -99,9 +99,14 @@ async function setup(
     template?: boolean;
     capacity?: () => Capacity;
     fail?: (job: Job) => JobError | undefined;
+    /** How long a page load waits for a husk start. Default 500 ms. */
+    startWaitMs?: number;
   } = {},
 ) {
-  h = await startServer({ lifecycle: options.lifecycle });
+  h = await startServer({
+    lifecycle: options.lifecycle,
+    portalStartWaitMs: options.startWaitMs,
+  });
   const seen: Seen[] = [];
   const huskPort = await startHuskServer(seen);
   const alice = await activeUser(h, "alice", { admin: true });
@@ -842,11 +847,19 @@ test("after a portal delete or a thread delete, a portal request does not reach 
 });
 
 test("the start page says why it waits: the template builds, or no host has room; a failed start says why", async () => {
+  // Each start below ends at once with its outcome, and the page of that
+  // outcome is what the test checks. The page load waits for the start for
+  // at most 500 ms. Under load, a stall of the process can pass that, and
+  // the page is then the waiting page of a start that still runs (503, in
+  // place of 502 for the failed spawn: #1122). So the page load here waits
+  // for the outcome.
+  const startWaitMs = 20_000;
   // No ready template: the start waits for the build.
   {
     const { alice, newThread, jobs } = await setup({
       template: false,
       hostAutoComplete: false,
+      startWaitMs,
     });
     const threadId = await newThread();
     await register(alice, threadId, 3000);
@@ -867,6 +880,7 @@ test("the start page says why it waits: the template builds, or no host has room
         diskGiB: { total: 1, free: 0 },
         gpus: [],
       }),
+      startWaitMs,
     });
     const threadId = await newThread();
     await register(alice, threadId, 3000);
@@ -885,6 +899,7 @@ test("the start page says why it waits: the template builds, or no host has room
         job.kind === "spawn"
           ? { code: "internal", message: "test-disk-full" }
           : undefined,
+      startWaitMs,
     });
     const threadId = await newThread();
     await register(alice, threadId, 3000);

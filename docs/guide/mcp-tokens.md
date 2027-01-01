@@ -65,6 +65,7 @@ A peer token (`hd_peer_`) gets other tools: `peer_receive`, `peer_ack`, `peer_re
 
 For each send tool that makes a turn, make a new UUID for `turnId`. Use the same UUID again only to retry the same message.
 The send tools do not wait for the turn to end. Read the result with `get_thread` or `read_events`.
+Each thread view, such as in `get_thread`, `list_threads`, and `start_thread`, has `url`, the link to the thread's web page. An MCP client can give it as a link. The page still checks access.
 
 **The event log.** `wait_events` reads the events of threads that you can read, and the project events, such as GitHub and Discord events, of projects that you own.
 Give `after` as `0` for the start of the log, or `"now"` for only new events.
@@ -121,6 +122,7 @@ A call from a husk works only while a turn of that husk runs. Else it gets `no-a
 - `apps/server/src/routes/me.ts`: the token routes
 - `apps/server/src/mcp.ts`: the `/mcp` endpoint and its checks
 - `apps/server/src/mcp-tools.ts`: the tool list, scopes, and descriptions
+- `apps/server/src/routes/threads.ts`: the thread view and its `url`
 - `apps/server/src/husk-mcp.ts`: tool calls from a husk
 - `apps/server/src/agent-limits.ts`: the husk call limits
 - `apps/server/src/config.ts`: the limit settings and defaults

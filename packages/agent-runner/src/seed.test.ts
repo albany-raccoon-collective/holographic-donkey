@@ -28,6 +28,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { claudeCodeHarness } from "./claude-code.ts";
 import { claudeCodeProjectDir, seedNote } from "./claude-code-seed.ts";
+import { NEW_TURN_MARGIN_TOKENS } from "./context-limits.ts";
 import type { Harness } from "./harness.ts";
 import {
   AgentRunner,
@@ -767,6 +768,35 @@ test("a session under seedMaxTokens takes no handoff summary", async () => {
   expect(sessionId).not.toBe(OLD_SESSION);
   expect(JSON.stringify(sessionLines(sessionId))).toContain("second answer");
   expect(JSON.stringify(turnEvents(r))).not.toContain('"notice"');
+});
+
+// The limit of an alias is its context size minus the margin. The rebuilt
+// session is over the limit of `opus` (1 token) and under the limit of
+// `sonnet` (a million tokens).
+const twoLimits = {
+  "claude-code": {
+    opus: NEW_TURN_MARGIN_TOKENS + 1,
+    sonnet: NEW_TURN_MARGIN_TOKENS + 1_000_000,
+    haiku: NEW_TURN_MARGIN_TOKENS + 1_000_000,
+  },
+  opencode: { opus: 1, sonnet: 1, haiku: 1 },
+  pi: { opus: 1, sonnet: 1, haiku: 1 },
+};
+
+test("a transcript over the limit of the turn's model takes the handoff summary", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, { contextSizes: twoLimits });
+  r.send(handoffStart({ model: "opus" }));
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  expect(claudeRuns()).toHaveLength(2);
+});
+
+test("the same transcript under the limit of another model takes no handoff summary", async () => {
+  const cp = controlPlane({ items: handoffItems });
+  const r = makeRunner(cp, { contextSizes: twoLimits });
+  r.send(handoffStart({ model: "sonnet" }));
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  expect(claudeRuns()).toHaveLength(1);
 });
 
 test("a transcript over seedTranscriptMaxBytes takes the handoff summary", async () => {

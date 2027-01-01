@@ -67,7 +67,8 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   Claude Code 2.1.337 in a husk has no `Grep` or `Glob` tool, so a `search` call becomes text.
   After the last `compaction` with a `summary`, the file has the summary and the events after it.
   A subagent's events are left out: its parent's tool call and result stay.
-- **Handoff summary (#1061 Q1 D, #1091).** When a rebuild cannot work, the runner uses a handoff summary: the pages are over `seedTranscriptMaxBytes` (256 MiB), the writer throws, or the rebuilt session is over `seedMaxTokens` (150 000), as `estimateTokens()` counts it (one token for each 4 bytes of the files).
+- **Handoff summary (#1061 Q1 D, #1091).** When a rebuild cannot work, the runner uses a handoff summary: the pages are over `seedTranscriptMaxBytes` (256 MiB), the writer throws, or the rebuilt session is over `seedMaxTokens`, as `estimateTokens()` counts it (one token for each 4 bytes of the files).
+  The default `seedMaxTokens` is `seedMaxTokensFor(harness, model)` (#1169): the context size of the turn's model alias and harness in `CONTEXT_SIZE_TOKENS`, minus 50 000 tokens for the new turn. A null or unknown model gets 150 000.
   Over `seedTranscriptMaxBytes`, the runner reads the rest of the pages, but keeps only the last `session` event of each harness.
   The runner runs one handoff turn in the old harness (`seed.fromHarness`), with `--resume` of the last `session` of that harness in the transcript, and the fixed prompt `HANDOFF_PROMPT`.
   The handoff turn has no tools and no MCP servers (`HarnessTurnContext.noTools`): for Claude Code, `NO_TOOLS_FLAGS` (`--tools=`, `--strict-mcp-config`, and an empty `--mcp-config`), no `hd` server, and no `enableAllProjectMcpServers`, so also no server of the repo's `.mcp.json`.

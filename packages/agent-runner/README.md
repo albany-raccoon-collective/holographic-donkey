@@ -40,8 +40,10 @@ A harness is the CLI that runs the turns of a thread (#1035, #1064).
 The runner keeps what all harnesses share: `setpriv`, the env file, `PATH`, the cgroup, the turn log, the replay, `turn.dropped`, and the `turn.*` channel.
 The runner picks the harness with `turnHarness()`: no `harness` is `claude-code`.
 A turn whose harness the runner does not have ends at once as `failed`, and no process starts.
-Until #1140, the runner sends each `turn.event` in the old `event` shape (the Claude Code line, from `claudeCodeEvent()`), not the `translate()` result.
-The control plane masks secrets in the whole line before `fromClaudeCode()` cuts text; with the `events` shape, a secret that crosses a cut would keep its start.
+The runner sends each `turn.event` in the `events` shape (#1147): the `translate()` result of one harness line, under one `seq`.
+A line that gives no event sends no `turn.event` and takes no `seq`.
+A line that gives more than `TRANSCRIPT_EVENTS_MAX` events sends only the first `TRANSCRIPT_EVENTS_MAX`, and the runner logs the count, with no text.
+The control plane removes the start of a secret at each cut of these events before it masks them (#1140, `apps/server/src/cut-mask.ts`).
 The runner does not write the `files` of a plan yet: a plan with files fails the turn as a start failure.
 
 ## Seed turns

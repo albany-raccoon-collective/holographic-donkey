@@ -149,7 +149,6 @@ export function claudeCodeHarness(
       const event = parseLine(line, state);
       return event ? fromClaudeCode(event) : [];
     },
-    claudeCodeEvent: parseLine,
     inputDone(state) {
       // One message per process: closing stdin lets Claude Code exit cleanly.
       return state.result !== undefined;

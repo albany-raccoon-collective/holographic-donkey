@@ -441,6 +441,7 @@ export function createApp(deps: AppDeps): App {
           config.lifecycle,
           null,
           turns.viewStatus,
+          config.webOrigin,
           now(),
         ),
       )

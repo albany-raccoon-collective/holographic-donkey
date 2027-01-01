@@ -208,6 +208,9 @@ test("end to end: an SDK client starts a thread, reads it to turn.ended, sends a
   expect(started.error).toBeUndefined();
   const threadId = started.thread.id as string;
   expect(started.thread.title).toBe("From MCP");
+  // The link to the thread's page (#1135).
+  const url = `${WEB_ORIGIN}/threads/${threadId}`;
+  expect(started.thread.url).toBe(url);
   expect(started.thread.creatorUserId).toBe(alice.id);
   expect(started.thread.members.map((m: { id: string }) => m.id)).toEqual([
     alice.id,
@@ -222,6 +225,7 @@ test("end to end: an SDK client starts a thread, reads it to turn.ended, sends a
   // The web UI sees the same thread.
   const web = await alice.client.req("GET", `/api/threads/${threadId}`);
   expect(web.status).toBe(200);
+  expect(web.body.thread.url).toBe(url);
 
   const first = await readToEnd(call, threadId, firstId);
   expect(first.events.map((e) => e.type)).toEqual([
@@ -251,6 +255,11 @@ test("end to end: an SDK client starts a thread, reads it to turn.ended, sends a
     "turn.ended",
   ]);
   const ended = await call("get_thread", { threadId });
+  expect(ended.thread.url).toBe(url);
+  const listed = await call("list_threads", {});
+  expect(
+    listed.threads.find((t: { id: string }) => t.id === threadId)?.url,
+  ).toBe(url);
   expect(
     ended.turns.map((t: { id: string; status: string }) => [t.id, t.status]),
   ).toEqual([[replyId, "completed"]]);

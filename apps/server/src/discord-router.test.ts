@@ -650,3 +650,82 @@ test("the router thread may read and reply only in a channel of a router event, 
     ),
   ).not.toContain('"sent"');
 });
+
+test("the router switch and unlink need a recent reauth", async () => {
+  const { admin, alice } = await fixture();
+  await connected();
+  const code = await linkCommand();
+  expect((await redeem(alice, code)).status).toBe(200);
+  h.advance(60 * 60_000);
+  const put = await admin.client.req(
+    "PUT",
+    "/api/admin/integrations/discord/router",
+    { enabled: true },
+  );
+  expect(put.status).toBe(403);
+  expect(put.body.error.code).toBe("reauth-required");
+  const del = await alice.client.req(
+    "DELETE",
+    "/api/me/integrations/discord/link",
+  );
+  expect(del.status).toBe(403);
+  expect(del.body.error.code).toBe("reauth-required");
+  // Nothing changed.
+  expect(
+    (await alice.client.req("GET", "/api/me/integrations/discord/link")).body
+      .link.discordUserId,
+  ).toBe(USER_ID);
+  expect(
+    await h.db.query("SELECT 1 FROM threads WHERE title = $1", [
+      ROUTER_THREAD_TITLE,
+    ]),
+  ).toHaveLength(0);
+});
+
+test("the router switch off also stops a running router wake turn", async () => {
+  const { admin } = await fixture();
+  const router = await routerOn(admin);
+  await connected();
+  await send(mention(idAt(1_000), UNLISTED));
+  await delivered();
+  // The wake turn runs (no host: the stop ends it at once).
+  await h.db.query(
+    "UPDATE turns SET status = 'running', started_at = now() WHERE thread_id = $1",
+    [router],
+  );
+  expect((await setRouter(admin, false)).body.enabled).toBe(false);
+  const turns = await h.db.query<{ status: string }>(
+    "SELECT status FROM turns WHERE thread_id = $1",
+    [router],
+  );
+  expect(turns.map((row) => row.status)).toEqual(["cancelled"]);
+});
+
+test("a subscription whose time is over, but that is not ended yet, does not keep a mention from the router", async () => {
+  const { admin, alice, s } = await fixture();
+  const router = await routerOn(admin);
+  await h.app.services.discordSubscriptions.subscribe(
+    { userId: alice.id },
+    {
+      threadId: s,
+      channelId: LISTED,
+      kinds: ["discord.mention"],
+      expiresInDays: 7,
+    },
+  );
+  await h.db.query(
+    "UPDATE discord_subscriptions SET expires_at = $1 WHERE thread_id = $2",
+    [new Date(h.clock.t - 60_000), s],
+  );
+  await connected();
+  await send(mention(idAt(1_000), LISTED));
+  expect(
+    await h.db.query("SELECT 1 FROM hd_events WHERE key = $1", [
+      `discord:${idAt(1_000)}:router`,
+    ]),
+  ).toHaveLength(1);
+  await delivered();
+  expect((await wakeTexts(router)).join("\n")).toContain(
+    `/${LISTED}/${idAt(1_000)}`,
+  );
+});

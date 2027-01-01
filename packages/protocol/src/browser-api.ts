@@ -496,9 +496,10 @@ export type SetThreadHarnessRequest = z.input<
 
 /**
  * The cost of the first turn after a harness change (#1061 Q4 A): the new
- * harness reads the transcript again. `inputTokens` is the input tokens of
- * the thread's last turn with usage, or null when the thread has no turn with
- * usage. `billedToUserId` is the caller, who sends the next turn.
+ * harness reads the transcript again. `inputTokens` is the prompt tokens
+ * (input, cache write, and cache read) of the last model call of the
+ * thread's last turn with usage. It is null when no turn has usage.
+ * `billedToUserId` is the caller, who sends the next turn.
  */
 export const SwitchCostEstimateSchema = z.strictObject({
   inputTokens: z.int().min(0).nullable(),

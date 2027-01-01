@@ -124,8 +124,18 @@ describe("the transcript endpoint", () => {
     items: [
       {
         turnId: "turn-0",
-        seq: 1,
+        seq: 0,
         event: { kind: "prompt", parentCallId: null, text: "Hi" },
+      },
+      {
+        turnId: "turn-0",
+        seq: 1,
+        event: {
+          kind: "text",
+          parentCallId: null,
+          partId: "p1",
+          text: "Hello",
+        },
       },
       {
         turnId: "turn-0",
@@ -153,6 +163,20 @@ describe("the transcript endpoint", () => {
     nextCursor: "c-3",
   };
 
+  test("a turn with no stored events has only its seq 0 prompt item (#1142)", () => {
+    const only = {
+      items: [
+        {
+          turnId: "turn-1",
+          seq: 0,
+          event: { kind: "prompt", parentCallId: null, text: "Go on" },
+        },
+      ],
+      nextCursor: null,
+    };
+    expect(TranscriptPageSchema.parse(only)).toEqual(only as TranscriptPage);
+  });
+
   test("a page parses, and the last page has nextCursor null", () => {
     expect(TranscriptPageSchema.parse(page)).toEqual(page as TranscriptPage);
     const last = { items: [], nextCursor: null };
@@ -164,7 +188,8 @@ describe("the transcript endpoint", () => {
     const bad: unknown[] = [
       { items: [] },
       { items: [], nextCursor: "" },
-      { items: [{ ...item, seq: 0 }], nextCursor: null },
+      { items: [{ ...item, seq: -1 }], nextCursor: null },
+      { items: [{ ...item, seq: 0.5 }], nextCursor: null },
       { items: [{ ...item, turnId: "" }], nextCursor: null },
       {
         items: [{ ...item, event: { kind: "prompt", text: "Hi" } }],
@@ -178,9 +203,9 @@ describe("the transcript endpoint", () => {
       {
         items: [
           {
-            ...page.items[1],
+            ...page.items[2],
             event: {
-              ...page.items[1]?.event,
+              ...page.items[2]?.event,
               output: "x".repeat(TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES + 1),
             },
           },

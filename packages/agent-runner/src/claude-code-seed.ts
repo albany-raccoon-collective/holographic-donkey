@@ -279,10 +279,23 @@ export function seedMessages(
       break;
     }
   }
-  const results = new Map<string, ToolResult>();
+  // Each call gets the first result with its ID that comes after it. An ID
+  // can repeat in a transcript, such as `call_0` in each turn of a harness,
+  // so a result goes to the oldest open call with its ID, and only once.
+  const results = new Map<ToolCall, ToolResult>();
+  const callOf = new Map<ToolResult, ToolCall>();
+  const open = new Map<string, ToolCall[]>();
   for (const event of main) {
-    if (event.kind === "tool.result" && !results.has(event.callId)) {
-      results.set(event.callId, event);
+    if (event.kind === "tool.call") {
+      const calls = open.get(event.callId) ?? [];
+      calls.push(event);
+      open.set(event.callId, calls);
+    } else if (event.kind === "tool.result") {
+      const call = open.get(event.callId)?.shift();
+      if (call) {
+        results.set(call, event);
+        callOf.set(event, call);
+      }
     }
   }
 
@@ -294,7 +307,7 @@ export function seedMessages(
   // True once the transcript has a result of a pending call: a call after
   // it is a new round. Calls with no result between them are one round.
   let roundDone = false;
-  const pendingIds = new Set<string>();
+  const pendingCalls = new Set<ToolCall>();
   const usedIds = new Set<string>();
   const add = (role: Message["role"], block: Block) => {
     const last = messages.at(-1);
@@ -305,7 +318,7 @@ export function seedMessages(
     if (pending.length === 0) return;
     const blocks = pending;
     pending = [];
-    pendingIds.clear();
+    pendingCalls.clear();
     roundDone = false;
     // A new user message: the results come first in it.
     messages.push({ role: "user", content: blocks });
@@ -331,7 +344,7 @@ export function seedMessages(
         add("assistant", { type: "text", text: event.text });
         break;
       case "tool.call": {
-        const result = results.get(event.callId);
+        const result = results.get(event);
         const mapped = result ? mapToolCall(event) : undefined;
         if (!result || !mapped) {
           flush();
@@ -340,7 +353,7 @@ export function seedMessages(
         }
         // A call after a result of the pending calls starts a new round.
         if (roundDone) flush();
-        pendingIds.add(event.callId);
+        pendingCalls.add(event);
         const id = toolUseId(event.callId, usedIds);
         add("assistant", {
           type: "tool_use",
@@ -356,10 +369,12 @@ export function seedMessages(
         });
         break;
       }
-      case "tool.result":
+      case "tool.result": {
         // Its block goes in with its call, above.
-        if (pendingIds.has(event.callId)) roundDone = true;
+        const call = callOf.get(event);
+        if (call && pendingCalls.has(call)) roundDone = true;
         break;
+      }
       // Thinking is left out
       // (Q2 A). The other kinds are not content of the conversation.
       default:

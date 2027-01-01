@@ -315,6 +315,53 @@ test("the turn fails when a page does not move forward", async () => {
   await failsWith(r, "transcript page 1 does not move forward");
 });
 
+test("the turn fails when a page with items gives back the same cursor", async () => {
+  const cp = controlPlane({
+    answer: (page) =>
+      page === 2
+        ? Response.json({ items: items.slice(2, 4), nextCursor: "2" })
+        : undefined,
+  });
+  const r = makeRunner(cp);
+  r.send(seedStart());
+  await failsWith(r, "transcript page 2 does not move forward");
+  expect(cp.requests).toHaveLength(2);
+});
+
+test("the turn fails when the pages are over seedTranscriptMaxBytes", async () => {
+  const cp = controlPlane();
+  // Page 1 fits, and page 2 goes over the limit.
+  const first = JSON.stringify({ items: items.slice(0, 2), nextCursor: "2" });
+  const r = makeRunner(cp, {
+    seedTranscriptMaxBytes: Buffer.byteLength(first) + 10,
+  });
+  r.send(seedStart());
+  await failsWith(
+    r,
+    `the transcript has more than ${Buffer.byteLength(first) + 10} bytes`,
+  );
+  expect(cp.requests).toHaveLength(2);
+});
+
+test("the turn fails when the seed takes longer than seedTimeoutMs", async () => {
+  const cp = controlPlane({
+    answer: () => undefined,
+  });
+  // The control plane never answers.
+  const hang = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Promise<Response>(() => {}),
+  });
+  cleanup.push(() => hang.stop(true));
+  const r = makeRunner(cp, {
+    controlPlaneUrl: `http://127.0.0.1:${hang.port}`,
+    seedTimeoutMs: 300,
+  });
+  r.send(seedStart());
+  await failsWith(r, "the transcript did not arrive in time");
+});
+
 test("the token does not follow a redirect", async () => {
   const other = startFakeControlPlane({ token: TOKEN, ref: REF, items });
   cleanup.push(() => other.stop());

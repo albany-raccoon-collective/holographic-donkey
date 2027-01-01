@@ -297,6 +297,57 @@ test("a call ID that the API does not accept gets a new ID, and so does a repeat
   expect(results).toEqual(uses);
   for (const id of uses) expect(id).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
   expect(uses[1]).toBe("same");
+  // Each call has its own result, also when its ID repeats.
+  const contents = messages.flatMap((m) =>
+    m.content.flatMap((b) => (b.type === "tool_result" ? [b.content] : [])),
+  );
+  expect(contents).toEqual(["A", "B", "C"]);
+});
+
+test("a repeated call ID in each turn gets the result after it, also as text", () => {
+  const messages = seedMessages(
+    [
+      prompt("one"),
+      call("call_0", "bash", "shell", { command: "a" }),
+      result("call_0", "A-OUT"),
+      call("call_1", "webfetch", "web", { url: "u1" }),
+      result("call_1", "PAGE-1"),
+      prompt("two"),
+      call("call_0", "bash", "shell", { command: "b" }),
+      result("call_0", "B-OUT"),
+      call("call_1", "webfetch", "web", { url: "u2" }),
+      result("call_1", "PAGE-2"),
+    ],
+    "pi",
+  );
+  const pairs: [string, unknown][] = [];
+  const inputs = new Map<string, unknown>();
+  for (const m of messages) {
+    for (const b of m.content) {
+      if (b.type === "tool_use") inputs.set(b.id, b.input);
+      if (b.type === "tool_result")
+        pairs.push([
+          String((inputs.get(b.tool_use_id) as { command: string }).command),
+          b.content,
+        ]);
+      if (b.type === "text" && b.text.startsWith("[Tool webfetch")) {
+        pairs.push([
+          b.text.includes('"u1"') ? "u1" : "u2",
+          b.text.includes("PAGE-1")
+            ? "PAGE-1"
+            : b.text.includes("PAGE-2")
+              ? "PAGE-2"
+              : "none",
+        ]);
+      }
+    }
+  }
+  expect(pairs).toEqual([
+    ["a", "A-OUT"],
+    ["u1", "PAGE-1"],
+    ["b", "B-OUT"],
+    ["u2", "PAGE-2"],
+  ]);
 });
 
 test("after a compaction with a summary, only the summary and the events after it", () => {
@@ -326,6 +377,34 @@ test("after a compaction with a summary, only the summary and the events after i
     },
     { type: "text", text: "new" },
   ]);
+});
+
+test("with two compactions, only the last summary and the events after it", () => {
+  const messages = seedMessages(
+    [
+      prompt("OLD-1"),
+      {
+        kind: "compaction",
+        parentCallId: null,
+        phase: "end",
+        summary: "FIRST-SUMMARY",
+      },
+      prompt("OLD-2"),
+      {
+        kind: "compaction",
+        parentCallId: null,
+        phase: "end",
+        summary: "LAST-SUMMARY",
+      },
+      prompt("new"),
+    ],
+    "claude-code",
+  );
+  const json = JSON.stringify(messages);
+  expect(json).not.toContain("OLD-");
+  expect(json).not.toContain("FIRST-SUMMARY");
+  expect(json).toContain("LAST-SUMMARY");
+  expect(json).toContain("new");
 });
 
 test("a compaction with no summary keeps the full history", () => {

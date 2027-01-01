@@ -75,8 +75,9 @@ const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = [
   "seed",
 ];
 
-// The most bytes of the JSON text of all transcript pages of one seed. A
-// larger transcript fails the seed turn (the summary fallback is #1091).
+// The default most bytes of the JSON text of all transcript pages of one
+// seed (`seedTranscriptMaxBytes`). A larger transcript fails the seed turn
+// (the summary fallback is #1091).
 const SEED_TRANSCRIPT_MAX_BYTES = 256 * 1024 * 1024;
 
 // The most bytes that the runner reads from `apiKeyHelper`.
@@ -187,6 +188,8 @@ export interface AgentRunnerOptions {
   controlPlaneUrl?: string;
   /** How long the seed of a turn can take: the token, the pages, and the write. Default 5 minutes. */
   seedTimeoutMs?: number;
+  /** The most bytes of the JSON text of all transcript pages of one seed. Default 256 MiB. */
+  seedTranscriptMaxBytes?: number;
   /**
    * The harnesses that the runner can run (#1064). Default: only
    * `claude-code`, made from `claudePath`, `cwd`, `anthropicBaseUrl`,
@@ -697,10 +700,12 @@ export class AgentRunner {
         };
       }
       bytes += Buffer.byteLength(text);
-      if (bytes > SEED_TRANSCRIPT_MAX_BYTES) {
+      const maxBytes =
+        this.options.seedTranscriptMaxBytes ?? SEED_TRANSCRIPT_MAX_BYTES;
+      if (bytes > maxBytes) {
         return {
           ok: false,
-          reason: `the transcript has more than ${SEED_TRANSCRIPT_MAX_BYTES} bytes`,
+          reason: `the transcript has more than ${maxBytes} bytes`,
         };
       }
       let json: unknown;

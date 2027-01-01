@@ -482,7 +482,25 @@ test("a subscription made after the mention, before the delivery, keeps the ment
   const { admin, alice, s } = await fixture();
   const router = await routerOn(admin);
   await connected();
+  // The gateway kicks a wake tick when it records the mention. That tick
+  // runs at the same time as the test, and under load it can deliver the
+  // mention before the subscription below is made (#1150). Hold the kicks,
+  // so that the order is: the mention, its match, the subscription, the
+  // delivery.
+  const wakes = h.app.services.wakes;
+  const kick = wakes.kick;
+  wakes.kick = () => {};
+  // A tick of an earlier kick ends first.
+  await wakes.tick();
   await send(mention(idAt(1_000), LISTED));
+  // The match queues the router wake before the subscription.
+  await wakes.sequence();
+  const queued = await h.db.query(
+    "SELECT 1 FROM event_wakes WHERE thread_id = $1",
+    [router],
+  );
+  expect(queued).toHaveLength(1);
+  wakes.kick = kick;
   await h.app.services.discordSubscriptions.subscribe(
     { userId: alice.id },
     {

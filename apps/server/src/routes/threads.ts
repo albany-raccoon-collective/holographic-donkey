@@ -17,6 +17,7 @@ import {
   type SendMessageRequest,
   SendMessageRequestSchema,
   SendNowRequestSchema,
+  SetThreadHarnessRequestSchema,
   SetThreadVisibilityRequestSchema,
   type Thread,
   ThreadTitleSchema,
@@ -31,6 +32,11 @@ import { type Db, one, type Row } from "../db.ts";
 import { DiscordSubscriptions } from "../discord-events.ts";
 import { GithubSubscriptions } from "../github-subscriptions.ts";
 import { canBillHarness, threadHarness } from "../harness.ts";
+import {
+  HARNESS_CHANGED_KIND,
+  harnessChangedNotice,
+  switchCostEstimate,
+} from "../harness-switch.ts";
 import {
   type AuthedCtx,
   body,
@@ -1147,6 +1153,102 @@ export async function setThreadVisibility(
   return publishThread(s, id, userId);
 }
 
+/**
+ * A sender of the thread changes its harness between turns (#1087, #1061
+ * Q4 A): `PATCH /api/threads/:id/harness` and the MCP tool
+ * `set_thread_harness`. Each user who can send to the thread can do it; a
+ * read-only thread gives 403, a deleted thread 409 `thread-deleted`. A
+ * harness that the caller cannot bill gives 409 `harness-needs-api-key`,
+ * also for a dry run, because the caller sends and pays for the next turn.
+ * A queued or running turn gives 409 `turn-active`: a message and a turn
+ * start take the thread's row lock, as this does, so no turn starts with the
+ * old harness after the change. A real change clears the session, so the
+ * next turn is a seed turn from the old harness (Q5 A: also a switch back),
+ * posts a notice, and records `thread.harness-changed`. A dry run or the
+ * same harness changes nothing.
+ */
+export async function setThreadHarness(
+  s: Services,
+  userId: string,
+  threadId: string,
+  input: { harness: Harness; dryRun: boolean },
+  audit: { ip?: string; details?: Record<string, string> },
+) {
+  const { row } = await usableThread(s.db, userId, threadId);
+  const id = row.id as string;
+  await checkHarnessCredential(s, userId, input.harness);
+  const outcome = await s.db.transaction(async (tx) => {
+    const locked = await one(
+      tx,
+      "SELECT deleted_at, harness FROM threads WHERE id = $1 FOR UPDATE",
+      [id],
+    );
+    if (!locked) throw notFound();
+    if (locked.deleted_at) throw threadDeleted();
+    // The access check again under the lock, as `send` does (#718).
+    await usableThread(tx, userId, id);
+    const active = await one(
+      tx,
+      "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
+      [id],
+    );
+    if (active) {
+      throw new HttpError(
+        "turn-active",
+        "A turn of this thread is queued or running. Change the harness after it ends.",
+      );
+    }
+    const from = threadHarness(locked);
+    if (input.dryRun || from === input.harness) return undefined;
+    // The old session cannot move to the new harness: the next turn
+    // rebuilds it from the transcript. A second change before a turn keeps
+    // the harness of the transcript.
+    await tx.query(
+      `UPDATE threads SET harness = $2, claude_session_id = NULL,
+         seed_from_harness = COALESCE(seed_from_harness, $3), updated_at = $4
+       WHERE id = $1`,
+      [id, input.harness, from, s.now()],
+    );
+    const user = await one<{ username: string }>(
+      tx,
+      "SELECT username FROM users WHERE id = $1",
+      [userId],
+    );
+    await tx.query(
+      "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+      [
+        id,
+        harnessChangedNotice(user?.username ?? "A user", from, input.harness),
+        HARNESS_CHANGED_KIND,
+        s.now(),
+      ],
+    );
+    return { from };
+  });
+  const estimate = await switchCostEstimate(s.db, id, userId);
+  if (!outcome) {
+    return {
+      thread: await foundView(s, id, userId),
+      estimate,
+      changed: false,
+    };
+  }
+  await s.audit.record({
+    action: "thread.harness-changed",
+    actorUserId: userId,
+    ip: audit.ip,
+    details: {
+      ...audit.details,
+      threadId: id,
+      from: outcome.from,
+      to: input.harness,
+    },
+  });
+  const thread = await publishThread(s, id, userId);
+  if (!thread) throw notFound();
+  return { thread, estimate, changed: true };
+}
+
 export function threadRoutes(s: Services): Route[] {
   const user = (ctx: unknown) => (ctx as AuthedCtx).auth.user;
   const changed = (threadId: string, viewerId: string) =>
@@ -1239,6 +1341,23 @@ export function threadRoutes(s: Services): Route[] {
             { ip: ctx.ip },
           ),
         });
+      },
+    },
+    {
+      method: "PATCH",
+      pattern: "/api/threads/:id/harness",
+      access: ["active"],
+      handler: async (ctx) => {
+        const input = await body(ctx, SetThreadHarnessRequestSchema);
+        return json(
+          await setThreadHarness(
+            s,
+            user(ctx).id,
+            ctx.params.id as string,
+            input,
+            { ip: ctx.ip },
+          ),
+        );
       },
     },
     {

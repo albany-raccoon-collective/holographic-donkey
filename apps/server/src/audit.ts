@@ -59,6 +59,7 @@ export type AuditAction =
   | "thread.member-added"
   | "thread.member-removed"
   | "thread.visibility-changed"
+  | "thread.harness-changed"
   | "settings.thread-visibility-changed"
   | "admin.created"
   | "user.cap-changed"

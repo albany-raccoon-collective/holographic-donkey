@@ -5,6 +5,7 @@ import {
   type Frame,
   HOST_RELEASE_ENDPOINT,
   HostAutoUpdateReportSchema,
+  TRANSCRIPT_ENDPOINT,
   type Transport,
 } from "@holographic-donkey/protocol";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
@@ -33,6 +34,7 @@ import {
 import type { GithubApp } from "./github.ts";
 import { GithubEventStore, GithubPoller } from "./github-events.ts";
 import { GithubSubscriptions } from "./github-subscriptions.ts";
+import { serveTranscript } from "./harness-switch.ts";
 import {
   HOST_AUTO_UPDATE_ENDPOINT,
   HOST_AUTO_UPDATE_MAX_BODY_BYTES,
@@ -739,6 +741,7 @@ export function createApp(deps: AppDeps): App {
       } else if (
         url.pathname.startsWith("/hosts/") ||
         url.pathname.startsWith("/model-proxy") ||
+        url.pathname.startsWith("/runner/") ||
         url.pathname === "/tls-ask" ||
         url.pathname === "/portal-names" ||
         // So that no MCP client reads index.html as OAuth metadata (#511).
@@ -911,6 +914,19 @@ export function createApp(deps: AppDeps): App {
       ) {
         route = "/model-proxy/*";
         response = await modelProxy(req);
+      } else if (url.pathname === TRANSCRIPT_ENDPOINT.path) {
+        // The transcript of a seed turn (#1087), with its turn token only.
+        route = TRANSCRIPT_ENDPOINT.path;
+        try {
+          response = await serveTranscript(req, {
+            db,
+            log,
+            lookupToken: (token) => turns.lookupToken(token),
+          });
+        } catch (error) {
+          log.error("request failed", { route, error });
+          response = new Response("Something went wrong.", { status: 500 });
+        }
       } else {
         response = new Response("Not found", { status: 404 });
       }

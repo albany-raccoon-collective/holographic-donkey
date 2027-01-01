@@ -34,6 +34,7 @@ import {
   endExpiredDiscordSubscriptions,
   isDiscordKind,
 } from "./discord-events.ts";
+import { isRouterEvent, ROUTER_WAKE_LINE } from "./discord-router.ts";
 import {
   EventFeed,
   endedThreadSubscriptions,
@@ -1161,6 +1162,7 @@ export class Wakes {
       // The Discord events go in one line, at the place of the first one.
       const discord: HdEvent[] = [];
       let discordAt = -1;
+      let router = false;
       const now = this.deps.now();
       for (const row of rows) {
         const event = eventView(row, undefined);
@@ -1172,6 +1174,7 @@ export class Wakes {
           }
           if (discordAt < 0) discordAt = lines.length;
           discord.push(event);
+          if (isRouterEvent(row)) router = true;
           source ??= { kind: "event", eventKind: event.kind, seq: event.seq };
           continue;
         }
@@ -1199,7 +1202,7 @@ export class Wakes {
         };
       }
       if (discord.length > 0) {
-        lines.splice(discordAt, 0, discordLine(discord));
+        lines.splice(discordAt, 0, discordLine(discord, router));
       }
       if (!source) return undefined;
       return this.wakeIn(tx, threadId, lines, source);
@@ -1214,15 +1217,19 @@ export class Wakes {
  * each event, so an overflow keeps them all in the log. A Discord message
  * is not caused by a turn, so its hop count is 0; the server skips the
  * messages of bots, so a reply of the HD bot never wakes a thread again.
+ * A wake of the router thread (#1048) starts with `ROUTER_WAKE_LINE`.
  */
-function discordLine(events: HdEvent[]): WakeLine {
+function discordLine(events: HdEvent[], router: boolean): WakeLine {
   for (let attempt = 0; ; attempt++) {
     const boundary = Buffer.from(
       crypto.getRandomValues(new Uint8Array(16)),
     ).toString("hex");
     try {
       return {
-        text: formatEventLines(events, boundary).join("\n"),
+        text: [
+          ...(router ? [ROUTER_WAKE_LINE] : []),
+          ...formatEventLines(events, boundary),
+        ].join("\n"),
         hop: 0,
         seq: Math.min(...events.map((event) => event.seq)),
         events: events.length,

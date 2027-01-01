@@ -10,6 +10,7 @@ import type { AuditLog } from "./audit.ts";
 import type { SecretBox } from "./crypto.ts";
 import { type Db, one } from "./db.ts";
 import { DiscordSubscriptions } from "./discord-events.ts";
+import { activeRouterThread, routerChannels } from "./discord-router.ts";
 import {
   type GatewayCaller,
   IntegrationError,
@@ -510,7 +511,8 @@ export class Discord {
 
   /**
    * True if a turn of this thread can use Discord: the bot is set, the
-   * project lists `discord`, and its allowlist is not empty.
+   * project lists `discord`, and its allowlist is not empty. The router
+   * thread (#1048) can use it while the router is on.
    */
   async forThread(threadId: string): Promise<boolean> {
     return (await this.projectOf(threadId)) !== undefined;
@@ -518,7 +520,13 @@ export class Discord {
 
   private async projectOf(
     threadId: string,
-  ): Promise<{ projectId: string; write: boolean } | undefined> {
+  ): Promise<
+    { projectId: string; write: boolean; router?: boolean } | undefined
+  > {
+    const router = await activeRouterThread(this.deps.db);
+    if (router?.threadId === threadId && (await this.available())) {
+      return { projectId: router.projectId, write: true, router: true };
+    }
     const row = await one<{ project_id: string; write: boolean }>(
       this.deps.db,
       `SELECT t.project_id, pi.write FROM threads t
@@ -555,6 +563,20 @@ export class Discord {
     return this.request(token, "GET", path);
   }
 
+  /**
+   * One write to the Discord API with the bot token, for the gateway's
+   * slash command and its answers (#1048). The path of an interaction
+   * answer holds the interaction token, so no log line has the path.
+   */
+  botApi(
+    token: string,
+    method: "POST" | "PUT",
+    path: string,
+    body: unknown,
+  ): Promise<Upstream> {
+    return this.request(token, method, path, body);
+  }
+
   // --- Requests to the Discord API ---
 
   /**
@@ -565,7 +587,7 @@ export class Discord {
    */
   private async request(
     token: string,
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT",
     path: string,
     body?: unknown,
   ): Promise<Upstream> {
@@ -726,7 +748,7 @@ export class Discord {
     caller: GatewayCaller,
     message: Message,
     bot: BotRow,
-    project: { projectId: string; write: boolean },
+    project: { projectId: string; write: boolean; router?: boolean },
   ): Promise<Answer> {
     const params = message.params ?? {};
     const name =
@@ -780,7 +802,11 @@ export class Discord {
     if (!project.write && !DISCORD_READ_TOOLS.includes(name)) {
       return refuse(readOnlyRefusal("discord"));
     }
-    const allowlist = await this.channels(project.projectId);
+    // The router thread (#1048) may use each channel of a router event:
+    // the channels where a person mentioned the bot.
+    const allowlist = project.router
+      ? await routerChannels(this.deps.db, project.projectId)
+      : await this.channels(project.projectId);
     if (name === "discord_list_channels") {
       return ok({ channels: allowlist });
     }

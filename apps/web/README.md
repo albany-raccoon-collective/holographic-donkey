@@ -76,6 +76,8 @@ To see the other results, open `/settings/integrations?integration=notion&result
 The Integrations section of the `ceceradio/holographic-donkey` project page has Notion on in read-only mode; `alice-kim/notes` has no integration on.
 Admin › Integrations (`/admin/integrations`, linked from Admin) starts with the Discord bot "HD Helper" set; Remove makes it "Not set" until the dev server stops or an admin sets a token again.
 The fake keeps no token: any token is accepted, except a token with the word `bad`, which gets Discord's refusal.
+The Discord link page (`/settings/integrations/discord`, #1048) accepts each good code, except a code that starts with `0`, which gets the server's refusal. No user has a link at the start.
+The Discord router on Admin › Integrations starts off, with no router thread. The first Turn on makes the thread "Discord router" in the first project, with the admin as its creator and payer. Bob has no Admin page, so only Alice can turn it on.
 The Discord allowlist of `ceceradio/holographic-donkey` has `#general` (`1310000000000000001`).
 The fake also knows `#agents` (`1310000000000000002`), the announcement channel `#releases` (`1310000000000000003`), and the voice channel `1310000000000000004`, which the server refuses; any other ID is refused as unknown.
 Alice's default effort is High, and Bob and Carol have none, so their effort menu starts at "Claude Code default" (#225).

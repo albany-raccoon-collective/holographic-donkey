@@ -5,6 +5,8 @@ import {
   CreatePeerTokenRequestSchema,
   type DiscordBotResponse,
   type DiscordChannel,
+  type DiscordLinkView,
+  type DiscordRouterView,
   type Effort,
   EffortSchema,
   EnvNameSchema,
@@ -19,9 +21,11 @@ import {
   type PeerMessageView,
   type PeerView,
   type PendingWakeup,
+  PostDiscordLinkSchema,
   type ProjectIntegration,
   PutDiscordBotSchema,
   PutDiscordChannelsSchema,
+  PutDiscordRouterSchema,
   PutProjectIntegrationsSchema,
   recordedAgentEvents,
   type ServicesReport,
@@ -797,6 +801,15 @@ export function createFakeApi({
    * refuses.
    */
   let discordBotSet = true;
+  /** The Discord link of each user, by user ID (#1048). */
+  const discordLinks = new Map<string, DiscordLinkView>();
+  /** The Discord router (#1048). It starts off, with no router thread. */
+  let discordRouter: DiscordRouterView = {
+    enabled: false,
+    projectId: null,
+    threadId: null,
+    threadCreatorUserId: null,
+  };
   const discordBot = (): DiscordBotResponse => {
     if (!discordBotSet) return { configured: false };
     const botUserId = "1300000000000000001";
@@ -3724,6 +3737,101 @@ export function createFakeApi({
     () => {
       discordBotSet = false;
       return json(204, null);
+    },
+    { admin: true, reauth: true },
+  );
+  // The Discord account link and the router (#1048).
+  route("GET", "/api/me/integrations/discord/link", active, (c) =>
+    json(200, { link: discordLinks.get(c.me().user.id) ?? null }),
+  );
+  route(
+    "POST",
+    "/api/me/integrations/discord/link",
+    active,
+    (c) => {
+      const parsed = PostDiscordLinkSchema.safeParse(c.body);
+      if (!parsed.success || parsed.data.code.startsWith("0")) {
+        return fail(
+          400,
+          "invalid-request",
+          "The link code is wrong, used, or older than 10 minutes. Run /hd link again.",
+        );
+      }
+      const link: DiscordLinkView = {
+        discordUserId: "1320000000000000001",
+        discordName: `${c.me().user.username}_on_discord`,
+        linkedAt: iso(),
+      };
+      discordLinks.set(c.me().user.id, link);
+      return json(200, { link });
+    },
+    { reauth: true },
+  );
+  route(
+    "DELETE",
+    "/api/me/integrations/discord/link",
+    active,
+    (c) => {
+      discordLinks.delete(c.me().user.id);
+      return json(204, null);
+    },
+    { reauth: true },
+  );
+  route(
+    "GET",
+    "/api/admin/integrations/discord/router",
+    active,
+    () => json(200, discordRouter),
+    { admin: true },
+  );
+  route(
+    "PUT",
+    "/api/admin/integrations/discord/router",
+    active,
+    (c) => {
+      const parsed = PutDiscordRouterSchema.safeParse(c.body);
+      if (!parsed.success) {
+        return fail(400, "invalid-request", "The router setting is wrong.");
+      }
+      if (!discordBotSet) {
+        return fail(
+          409,
+          "conflict",
+          "No Discord bot is set. An admin sets it first.",
+        );
+      }
+      const { user } = c.me();
+      if (parsed.data.enabled && discordRouter.threadId === null) {
+        if (!credentials.get(user.id)) {
+          return fail(
+            409,
+            "anthropic-credential-missing",
+            "Add your Anthropic credential first. The router thread runs on it.",
+          );
+        }
+        // The fake keeps the router thread in the first project.
+        const thread: FakeThread = {
+          id: newId("thread"),
+          projectId: "proj-1",
+          title: "Discord router",
+          creatorUserId: user.id,
+          memberIds: [user.id],
+          husk: null,
+          activeTurnId: null,
+          visibility: "public-read-write",
+          createdAt: iso(),
+          updatedAt: iso(),
+          events: [],
+        };
+        threads.set(thread.id, thread);
+        discordRouter = {
+          ...discordRouter,
+          threadId: thread.id,
+          threadCreatorUserId: user.id,
+        };
+      }
+      discordRouter = { ...discordRouter, enabled: parsed.data.enabled };
+      return json(200, discordRouter);
     },
     { admin: true, reauth: true },
   );

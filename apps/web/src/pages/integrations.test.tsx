@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type {
+  AdminUserListResponse,
   DiscordBotResponse,
   DiscordChannel,
   DiscordIntegrationView,
+  DiscordLinkView,
+  DiscordRouterView,
   IntegrationView,
   ProjectIntegration,
 } from "@holographic-donkey/protocol";
@@ -19,6 +22,7 @@ import {
 } from "../test-dom.tsx";
 import {
   AdminIntegrationsPage,
+  DiscordLinkPage,
   IntegrationsPage,
   isWebUrl,
   ProjectIntegrations,
@@ -105,6 +109,8 @@ beforeEach(() => {
 afterEach(() => {
   assignSpy?.mockRestore();
   api.onReauthRequired = null;
+  // A fresh reauth must not stay for the test files that run next.
+  api.forgetSession();
 });
 
 async function openPage(...integrations: ListEntry[]) {
@@ -884,5 +890,319 @@ describe("project Discord settings and channel allowlist", () => {
     );
     expect(prompts).toBe(0);
     expect(changesSent()).toBe(0);
+  });
+});
+
+// --- Discord account link and router (#1048) ---
+
+const LINK_PATH = "/api/me/integrations/discord/link";
+const ROUTER_PATH = "/api/admin/integrations/discord/router";
+const linked: DiscordLinkView = {
+  discordUserId: "1320000000000000001",
+  discordName: "<b>alice</b>",
+  linkedAt: "2026-12-30T09:00:00Z",
+};
+
+/** Replaces `confirm` for each test, and records what it asked. */
+function fakeConfirm() {
+  const state = { answer: true, asked: [] as string[] };
+  let realConfirm: typeof globalThis.confirm;
+  beforeEach(() => {
+    realConfirm = globalThis.confirm;
+    state.answer = true;
+    state.asked = [];
+    globalThis.confirm = (question?: string) => {
+      state.asked.push(String(question));
+      return state.answer;
+    };
+  });
+  afterEach(() => {
+    globalThis.confirm = realConfirm;
+  });
+  return state;
+}
+
+describe("Settings › Integrations: the Discord link on the card", () => {
+  test("no link: Not linked, and a link to the entry page", async () => {
+    net.answer(`GET ${LINK_PATH}`, { status: 200, body: { link: null } });
+    const page = await openPage(discord(true));
+    const discordCard = card(page, "Discord");
+    expect(discordCard.textContent).toContain("Set up by an admin.");
+    expect(discordCard.textContent).toContain("Not linked");
+    const entry = discordCard.querySelector("a") as HTMLAnchorElement;
+    expect(entry.getAttribute("href")).toBe("/settings/integrations/discord");
+    expect(entry.textContent).toBe("Link your Discord account");
+    expect(buttons(discordCard)).toEqual([]);
+  });
+
+  test("a link: the Discord user ID and name as plain text", async () => {
+    net.answer(`GET ${LINK_PATH}`, { status: 200, body: { link: linked } });
+    const page = await openPage(discord(true));
+    const discordCard = card(page, "Discord");
+    expect(discordCard.textContent).toContain(
+      "Linked to Discord user 1320000000000000001 (<b>alice</b>)",
+    );
+    expect(discordCard.querySelector("b")).toBeNull();
+    expect(discordCard.textContent).not.toContain("Not linked");
+  });
+});
+
+describe("Settings › Integrations › Discord: the entry page", () => {
+  const confirmed = fakeConfirm();
+
+  async function openLinkPage(link: DiscordLinkView | null) {
+    net.answer(`GET ${LINK_PATH}`, { status: 200, body: { link } });
+    const page = await render(<DiscordLinkPage />);
+    await settle();
+    return page;
+  }
+  const codeField = (page: Element) =>
+    page.querySelector('input[name="linkCode"]') as HTMLInputElement;
+  async function submitCode(page: Element, value: string) {
+    await step(() => typeInto(codeField(page), value));
+    await step(() =>
+      page
+        .querySelector("form")
+        ?.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        ),
+    );
+    await settle();
+  }
+
+  test("the help text, the field settings, and Not linked", async () => {
+    const page = await openLinkPage(null);
+    expect(page.textContent).toContain(
+      "In Discord, run /hd link. The bot gives you a code that only you see. Enter it here within 10 minutes. The code works one time.",
+    );
+    const field = codeField(page);
+    expect(field.getAttribute("autocomplete")).toBe("off");
+    expect(field.getAttribute("spellcheck")).toBe("false");
+    expect(field.maxLength).toBe(8);
+    expect(page.textContent).toContain("Not linked");
+    expect(buttons(page)).toEqual(["Link"]);
+  });
+
+  test("a bad code gets a message, no call, and the field is cleared", async () => {
+    const page = await openLinkPage(null);
+    await submitCode(page, "ABC");
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(
+      "A link code has 8 characters: digits and upper-case letters.",
+    );
+    await submitCode(page, "ILOU1234");
+    expect(prompts).toBe(0);
+    expect(changesSent()).toBe(0);
+    expect(codeField(page).value).toBe("");
+  });
+
+  test("a good code is trimmed and upper-cased, posted with reauth, and the new link shows", async () => {
+    const page = await openLinkPage(null);
+    net.answer(`POST ${LINK_PATH}`, { status: 200, body: { link: linked } });
+    await submitCode(page, "  7k3qx9pm ");
+    expect(prompts).toBe(1);
+    expect(sentAtPrompt).toEqual([0]);
+    expect(net.sent(`POST ${LINK_PATH}`).map((c) => c.body)).toEqual([
+      { code: "7K3QX9PM" },
+    ]);
+    expect(codeField(page).value).toBe("");
+    expect(page.innerHTML.toUpperCase()).not.toContain("7K3QX9PM");
+    expect(location.href.toUpperCase()).not.toContain("7K3QX9PM");
+    expect(page.textContent).toContain(
+      "Linked to Discord user 1320000000000000001",
+    );
+    expect(buttons(page)).toEqual(["Unlink", "Link"]);
+  });
+
+  test("a refused code shows the server's text", async () => {
+    await reauthenticated();
+    const page = await openLinkPage(null);
+    net.answer(`POST ${LINK_PATH}`, {
+      status: 400,
+      body: {
+        error: {
+          code: "invalid-request",
+          message: "The link code is wrong, used, or too old.",
+        },
+      },
+    });
+    await submitCode(page, "7K3QX9PM");
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(
+      "The link code is wrong, used, or too old.",
+    );
+    expect(codeField(page).value).toBe("");
+    expect(page.textContent).toContain("Not linked");
+  });
+
+  test("Unlink asks first, then sends DELETE with reauth, and shows Not linked", async () => {
+    const page = await openLinkPage(linked);
+    confirmed.answer = false;
+    await step(() => button(page, "Unlink").click());
+    await settle();
+    expect(changesSent()).toBe(0);
+    confirmed.answer = true;
+    net.answer(`DELETE ${LINK_PATH}`, { status: 204 });
+    await step(() => button(page, "Unlink").click());
+    await settle();
+    expect(confirmed.asked).toHaveLength(2);
+    expect(prompts).toBe(1);
+    expect(net.sent(`DELETE ${LINK_PATH}`)).toHaveLength(1);
+    expect(page.textContent).toContain("Not linked");
+    expect(buttons(page)).toEqual(["Link"]);
+  });
+});
+
+describe("Admin › Integrations: the Discord router", () => {
+  const confirmed = fakeConfirm();
+  const routerOff: DiscordRouterView = {
+    enabled: false,
+    projectId: "proj-discord",
+    threadId: null,
+    threadCreatorUserId: null,
+  };
+  const routerOn: DiscordRouterView = {
+    enabled: true,
+    projectId: "proj-discord",
+    threadId: "thread-router",
+    threadCreatorUserId: "user-alice",
+  };
+  const user = (id: string, username: string, displayName: string) => ({
+    id,
+    username,
+    displayName,
+    isAdmin: true,
+    hasSecondFactor: true,
+    maxConcurrentTurns: null,
+    createdAt: "2026-12-01T00:00:00Z",
+  });
+  const users: AdminUserListResponse = {
+    users: [
+      user("user-bob", "bob", "Bob Ito"),
+      user("user-alice", "alice", "Alice Kim"),
+    ],
+  };
+
+  async function openRouter(router: DiscordRouterView, bot = botSet) {
+    net.answer(`GET ${BOT_PATH}`, { status: 200, body: bot });
+    net.answer(`GET ${ROUTER_PATH}`, { status: 200, body: router });
+    net.answer("GET /api/admin/users", { status: 200, body: users });
+    const page = await render(<AdminIntegrationsPage />);
+    await settle();
+    return page;
+  }
+  const panel = (page: Element) =>
+    page.querySelector('[aria-label="Discord router"]') as Element;
+
+  test("no bot: no router panel, and no router call", async () => {
+    const page = await openRouter(routerOff, { configured: false });
+    expect(panel(page)).toBeNull();
+    expect(net.sent(`GET ${ROUTER_PATH}`)).toHaveLength(0);
+  });
+
+  test("never on: Off, the billing text for the first enable, and the channel rules", async () => {
+    const page = await openRouter(routerOff);
+    const router = panel(page);
+    expect(router.querySelector(".badge")?.textContent).toBe("Off");
+    expect(buttons(router)).toEqual(["Turn on"]);
+    expect(router.textContent).toContain(
+      "is billed to, your Anthropic account",
+    );
+    expect(router.textContent).toContain("Off stops all router turns at once.");
+    expect(router.textContent).toContain(
+      "in a channel with no Discord subscription goes to the router thread",
+    );
+    expect(router.textContent).toContain("Discord text is data for the agent");
+    expect(net.sent("GET /api/admin/users")).toHaveLength(0);
+  });
+
+  test("the router thread exists: the payer from the users list, and the thread link", async () => {
+    const page = await openRouter(routerOn);
+    const router = panel(page);
+    expect(router.querySelector(".badge")?.textContent).toBe("On");
+    expect(router.querySelector(".router-payer")?.textContent).toBe(
+      "Each router turn is billed to Alice Kim (alice), the creator of the router thread. Turning the router off and on again does not change who pays.",
+    );
+    const thread = router.querySelector("a") as HTMLAnchorElement;
+    expect(thread.getAttribute("href")).toBe("/threads/thread-router");
+    expect(router.textContent).toContain("public to all users");
+  });
+
+  test("a payer that is not in the users list shows the ID", async () => {
+    const page = await openRouter({
+      ...routerOn,
+      threadCreatorUserId: "user-gone",
+    });
+    expect(panel(page).querySelector(".router-payer")?.textContent).toContain(
+      "billed to user-gone,",
+    );
+  });
+
+  test("the first enable asks first, then PUTs enabled true with reauth, and shows the payer", async () => {
+    const page = await openRouter(routerOff);
+    confirmed.answer = false;
+    await step(() => button(panel(page), "Turn on").click());
+    await settle();
+    expect(changesSent()).toBe(0);
+    expect(prompts).toBe(0);
+    confirmed.answer = true;
+    net.answer(`PUT ${ROUTER_PATH}`, { status: 200, body: routerOn });
+    await step(() => button(panel(page), "Turn on").click());
+    await settle();
+    expect(confirmed.asked).toHaveLength(2);
+    expect(confirmed.asked[1]).toContain("billed to, your Anthropic account");
+    expect(prompts).toBe(1);
+    expect(sentAtPrompt).toEqual([0]);
+    expect(net.sent(`PUT ${ROUTER_PATH}`).map((c) => c.body)).toEqual([
+      { enabled: true },
+    ]);
+    expect(panel(page).querySelector(".badge")?.textContent).toBe("On");
+    expect(panel(page).textContent).toContain("billed to Alice Kim (alice)");
+  });
+
+  test("off PUTs enabled false, with no confirm", async () => {
+    const page = await openRouter(routerOn);
+    net.answer(`PUT ${ROUTER_PATH}`, {
+      status: 200,
+      body: { ...routerOn, enabled: false },
+    });
+    await step(() => button(panel(page), "Turn off").click());
+    await settle();
+    expect(confirmed.asked).toHaveLength(0);
+    expect(net.sent(`PUT ${ROUTER_PATH}`).map((c) => c.body)).toEqual([
+      { enabled: false },
+    ]);
+    expect(panel(page).querySelector(".badge")?.textContent).toBe("Off");
+    expect(buttons(panel(page))).toEqual(["Turn on"]);
+    expect(panel(page).textContent).toContain("billed to Alice Kim (alice)");
+  });
+
+  test("on again after the thread exists asks no confirm", async () => {
+    const page = await openRouter({ ...routerOn, enabled: false });
+    net.answer(`PUT ${ROUTER_PATH}`, { status: 200, body: routerOn });
+    await step(() => button(panel(page), "Turn on").click());
+    await settle();
+    expect(confirmed.asked).toHaveLength(0);
+    expect(net.sent(`PUT ${ROUTER_PATH}`).map((c) => c.body)).toEqual([
+      { enabled: true },
+    ]);
+  });
+
+  test("a 409 anthropic-credential-missing says that the admin must add a credential", async () => {
+    await reauthenticated();
+    const page = await openRouter(routerOff);
+    net.answer(`PUT ${ROUTER_PATH}`, {
+      status: 409,
+      body: {
+        error: {
+          code: "anthropic-credential-missing",
+          message: "Add your Anthropic credential first.",
+        },
+      },
+    });
+    await step(() => button(panel(page), "Turn on").click());
+    await settle();
+    expect(panel(page).querySelector('[role="alert"]')?.textContent).toBe(
+      "You have no Anthropic credential. The router thread runs on the credential of its creator. Add your credential in Account settings, then turn the router on.",
+    );
+    expect(panel(page).querySelector(".badge")?.textContent).toBe("Off");
   });
 });

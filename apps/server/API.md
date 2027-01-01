@@ -671,6 +671,25 @@ Discord (#496, #491 I2 A, I3 A) uses one bot for the server, which an admin sets
 - **Audit.** `integration.discord-token-set`, `integration.discord-token-removed`, `integration.discord-channels-changed`, and one `integration.call` row for each `tools/call`, with the tool, the channel ID, the Discord thread ID, the thread, the turn, the husk, the sender, and the status. Never the message text.
 - **The bot token** never goes to a husk, the host agent, a log, a turn event, an audit row, an error text, or an API answer. A Discord answer that holds it is dropped.
 
+#### Account link and router (#1048)
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/me/integrations/discord/link` | | `{ link: { discordUserId, discordName, linkedAt } \| null }` | The Discord link of the user. `discordName` is Discord text. |
+| `POST /api/me/integrations/discord/link` | `{ code }` | as `GET` | **(reauth)** Links the Discord user of the `/hd link` code to the logged-in user. 400 `invalid-request` for a code that is wrong, used, or older than 10 minutes. 429 `rate-limited` after 10 wrong codes in 10 minutes. A new link replaces the old link of the user and of the Discord user. |
+| `DELETE /api/me/integrations/discord/link` | | 204 | **(reauth)** Removes the link. 404 when the user has none. |
+| `GET /api/admin/integrations/discord/router` | | `{ enabled, projectId, threadId, threadCreatorUserId }` | Admin only. When the bot is set and no Discord project is there, the server makes it, with the caller as its owner. |
+| `PUT /api/admin/integrations/discord/router` | `{ enabled }` | as `GET` | **(reauth)** Admin only. The first `enabled: true` makes the router thread, with the caller as its creator. 409 `conflict` when no bot is set. 409 `anthropic-credential-missing` when the call must make the thread and the caller has no Anthropic credential. |
+
+- **`/hd link`.** On READY, the gateway sets the bot's one slash command, `/hd link`. The answer is ephemeral (only that Discord user sees it) and holds a one-time code of 8 characters. The code is good for 10 minutes, works one time, and a new code of the same Discord user replaces the old one. The server keeps only the SHA-256 of the code. No log line, audit row, event, or error text holds the code or the interaction token.
+- **The Discord project.** `PUT /api/admin/integrations/discord` makes the project `Discord` with no repo (#1032), with that admin as its owner. If the project is deleted, the next router call makes a new one.
+- **The router thread** is `public-read`. Its creator pays for each router turn: each router wake turn has the creator as its sender. A later off and on, also by another admin, does not change the creator. Only a new router thread (after the old one is deleted) has a new creator.
+- **Which mentions.** Each `discord.mention` of the bot in a channel (or in a Discord thread of a channel) with no active Discord subscription writes one router event, in each channel that the bot can see. The match and the delivery both check that the router is on and that the channel still has no subscription. A reply to the bot and a plain message do not go to the router.
+- **Off** stops the router at once: no new router event, no delivery of a waiting one, and the queued and running wake turns of the router thread are cancelled.
+- **Discord tools of the router thread.** While the router is on, the router thread can use the Discord tools, with write, in each channel of a router event in the log (7 days). Each other channel is refused, as a channel that is not on an allowlist.
+- **Text.** A Discord event (router or subscription) holds the text of a linked author, between boundary lines in a wake. An author with no link gives only the kind, the link, and the mark. The link is read when the server records the message.
+- **Audit.** `integration.discord-linked`, `integration.discord-unlinked` (with the Discord user ID), and `integration.discord-router-changed` (with `enabled`, the thread, and whether the call made the thread).
+
 ## Projects
 
 A project belongs to the user who made it. Only the owner can see or change it.

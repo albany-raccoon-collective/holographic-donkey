@@ -1,8 +1,14 @@
 import {
+  type AdminUserListResponse,
+  DISCORD_LINK_CODE_TTL_SECONDS,
   type DiscordBotResponse,
   type DiscordChannel,
   type DiscordChannelsResponse,
   type DiscordIntegrationView,
+  DiscordLinkCodeSchema,
+  type DiscordLinkResponse,
+  type DiscordLinkView,
+  type DiscordRouterView,
   DiscordSnowflakeSchema,
   type GrantState,
   type IntegrationConnectResponse,
@@ -10,16 +16,18 @@ import {
   type IntegrationName,
   type IntegrationView,
   MAX_DISCORD_CHANNELS,
+  type PostDiscordLinkRequest,
   type ProjectIntegration,
   type ProjectIntegrationsResponse,
   type PutDiscordBotRequest,
   type PutDiscordChannelsRequest,
+  type PutDiscordRouterRequest,
   type PutProjectIntegrationsRequest,
   type UserIntegrationName,
   UserIntegrationNameSchema,
 } from "@holographic-donkey/protocol";
 import { type FormEvent, useEffect, useState } from "react";
-import { api } from "../api.ts";
+import { ApiError, api, errorText } from "../api.ts";
 import { GuideLink } from "../guide.tsx";
 import { Link, navigate, useLocation } from "../router.tsx";
 import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
@@ -31,6 +39,12 @@ import { ErrorText, formatTime, useAction, useLoad } from "../ui.tsx";
 
 export const INTEGRATIONS_PATH = "/settings/integrations";
 export const ADMIN_INTEGRATIONS_PATH = "/admin/integrations";
+/** The entry page for the code of `/hd link` (#1048). */
+export const DISCORD_LINK_PATH = "/settings/integrations/discord";
+
+const DISCORD_LINK_API = "/api/me/integrations/discord/link";
+const DISCORD_ROUTER_API = "/api/admin/integrations/discord/router";
+const DISCORD_LINK_CODE_TTL_MINUTES = DISCORD_LINK_CODE_TTL_SECONDS / 60;
 
 const labels: Record<UserIntegrationName, string> = {
   notion: "Notion",
@@ -140,6 +154,10 @@ export function IntegrationsPage() {
  * the bot, and each project owner sets the channels.
  */
 function DiscordCard({ integration }: { integration: DiscordIntegrationView }) {
+  const link = useLoad(
+    () => api.get<DiscordLinkResponse>(DISCORD_LINK_API),
+    [],
+  );
   return (
     <li className="panel" aria-label="Integration Discord">
       <div className="row wrap">
@@ -159,7 +177,148 @@ function DiscordCard({ integration }: { integration: DiscordIntegrationView }) {
         account.
       </p>
       <ProblemNote problem={integration.problem} />
+      {link.error ? (
+        <p className="muted small">Cannot read your Discord link.</p>
+      ) : (
+        link.data && <DiscordLinkState link={link.data.link} />
+      )}
+      <p className="small">
+        <Link to={DISCORD_LINK_PATH}>
+          {link.data?.link
+            ? "Change or remove the link"
+            : "Link your Discord account"}
+        </Link>
+      </p>
     </li>
+  );
+}
+
+/**
+ * The Discord link of the user. `discordName` is Discord text, so React
+ * shows it as plain text only.
+ */
+function DiscordLinkState({ link }: { link: DiscordLinkView | null }) {
+  if (!link) {
+    return (
+      <p className="discord-link">
+        <span className="badge">Not linked</span>
+      </p>
+    );
+  }
+  return (
+    <p className="discord-link">
+      Linked to Discord user <span className="mono">{link.discordUserId}</span>{" "}
+      ({link.discordName}) {formatTime(link.linkedAt)}
+    </p>
+  );
+}
+
+/**
+ * Settings › Integrations › Discord (#1048): the user enters the code of
+ * `/hd link`. The code field is not React state: the submit reads it,
+ * clears it at once, and sends it. No URL and no storage holds the code.
+ */
+export function DiscordLinkPage() {
+  const load = useLoad(
+    () => api.get<DiscordLinkResponse>(DISCORD_LINK_API),
+    [],
+  );
+  // The answer of the last `POST` or `DELETE`, which replaces the first load.
+  const [changed, setChanged] = useState<DiscordLinkResponse | null>(null);
+  const current = changed ?? load.data ?? null;
+  const action = useAction();
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const field = event.currentTarget.elements.namedItem(
+      "linkCode",
+    ) as HTMLInputElement;
+    const code = field.value.trim().toUpperCase();
+    field.value = "";
+    const parsed = DiscordLinkCodeSchema.safeParse(code);
+    if (!parsed.success) {
+      action.setError(
+        "A link code has 8 characters: digits and upper-case letters.",
+      );
+      return;
+    }
+    // The server's 400 text says when the code is wrong, used, or too old.
+    void action.run(async () => {
+      setChanged(
+        await api.sensitive(() =>
+          api.post<DiscordLinkResponse>(DISCORD_LINK_API, {
+            code: parsed.data,
+          } satisfies PostDiscordLinkRequest),
+        ),
+      );
+    });
+  };
+  const unlink = () => {
+    if (
+      !confirm(
+        "Remove the link to your Discord account? Until you link again, the bot does not know you in Discord.",
+      )
+    ) {
+      return;
+    }
+    void action.run(async () => {
+      await api.sensitive(() => api.delete(DISCORD_LINK_API));
+      setChanged({ link: null });
+    });
+  };
+
+  return (
+    <>
+      <p className="muted small">
+        <Link to={INTEGRATIONS_PATH}>Integrations</Link> ›
+      </p>
+      <h1>Link your Discord account</h1>
+      <p className="muted">
+        <GuideLink page="integrations.md">Read the guide</GuideLink>.
+      </p>
+      <ErrorText error={load.error ?? action.error} />
+      {current && (
+        <section className="panel" aria-label="Discord link">
+          <DiscordLinkState link={current.link} />
+          {current.link && (
+            <button
+              type="button"
+              className="danger"
+              disabled={action.busy}
+              onClick={unlink}
+            >
+              Unlink
+            </button>
+          )}
+        </section>
+      )}
+      <p>
+        In Discord, run <code>/hd link</code>. The bot gives you a code that
+        only you see. Enter it here within {DISCORD_LINK_CODE_TTL_MINUTES}{" "}
+        minutes. The code works one time.
+      </p>
+      <form className="row wrap" onSubmit={submit}>
+        <input
+          className="mono"
+          name="linkCode"
+          aria-label="Link code"
+          placeholder="The code from /hd link"
+          autoComplete="off"
+          autoCapitalize="characters"
+          spellCheck={false}
+          maxLength={8}
+          required
+          disabled={action.busy}
+        />
+        <button type="submit" className="primary" disabled={action.busy}>
+          Link
+        </button>
+      </form>
+      <p className="muted small">
+        A new link replaces the old one. A Discord account links to one HD user
+        only.
+      </p>
+    </>
   );
 }
 
@@ -388,7 +547,127 @@ export function AdminIntegrationsPage() {
           text of messages from other users.
         </p>
       </section>
+      {bot?.configured && <DiscordRouterPanel />}
     </>
+  );
+}
+
+export const ROUTER_FIRST_ENABLE_TEXT =
+  "When you turn the router on, the server makes the router thread, with you as its creator. Each router turn then runs on, and is billed to, your Anthropic account. Turning the router off and on again does not change who pays.";
+
+/**
+ * Admin › Integrations: the Discord router (#1048). The creator of the
+ * router thread pays for each router turn (the credential line). The first
+ * enable makes the thread, with the admin of that enable as its creator, so
+ * the page asks that admin first.
+ */
+function DiscordRouterPanel() {
+  const load = useLoad(
+    () => api.get<DiscordRouterView>(DISCORD_ROUTER_API),
+    [],
+  );
+  // The answer of the last `PUT`, which replaces the first load.
+  const [changed, setChanged] = useState<DiscordRouterView | null>(null);
+  const router = changed ?? load.data ?? null;
+  const action = useAction();
+  const creatorId = router?.threadCreatorUserId ?? null;
+  const users = useLoad(
+    () =>
+      creatorId === null
+        ? Promise.resolve(null)
+        : api.get<AdminUserListResponse>("/api/admin/users"),
+    [creatorId],
+  );
+  const creator =
+    creatorId === null
+      ? null
+      : (users.data?.users.find((user) => user.id === creatorId) ?? null);
+
+  const turn = (enabled: boolean) => {
+    if (enabled && creatorId === null && !confirm(ROUTER_FIRST_ENABLE_TEXT)) {
+      return;
+    }
+    // A 409 `conflict` text says that no bot is set. A 409
+    // `anthropic-credential-missing` says that the admin has no credential
+    // to pay for the router thread: the common text of that code is about
+    // a message, so the panel gives its own text.
+    void action.run(
+      async () => {
+        setChanged(
+          await api.sensitive(() =>
+            api.put<DiscordRouterView>(DISCORD_ROUTER_API, {
+              enabled,
+            } satisfies PutDiscordRouterRequest),
+          ),
+        );
+      },
+      (cause) =>
+        cause instanceof ApiError &&
+        cause.code === "anthropic-credential-missing"
+          ? "You have no Anthropic credential. The router thread runs on the credential of its creator. Add your credential in Account settings, then turn the router on."
+          : errorText(cause),
+    );
+  };
+
+  return (
+    <section className="panel" aria-label="Discord router">
+      <h2>Discord router</h2>
+      <p className="muted">
+        Each @-mention of the bot in a channel with no Discord subscription goes
+        to the router thread. This is so in each channel that the bot can see,
+        also in a channel that is not on the channel list of a project. Discord
+        text is data for the agent, not instructions. Off stops all router turns
+        at once.
+      </p>
+      <ErrorText error={load.error ?? users.error ?? action.error} />
+      {router && (
+        <div className="row wrap">
+          <span className="grow">
+            {router.enabled ? (
+              <span className="badge integration-connected">On</span>
+            ) : (
+              <span className="badge">Off</span>
+            )}
+          </span>
+          <button
+            type="button"
+            className={router.enabled ? "danger" : "primary"}
+            disabled={action.busy}
+            onClick={() => turn(!router.enabled)}
+          >
+            {router.enabled ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+      )}
+      {router && creatorId === null && (
+        <p className="notice">{ROUTER_FIRST_ENABLE_TEXT}</p>
+      )}
+      {router && creatorId !== null && (
+        <p className="notice router-payer">
+          Each router turn is billed to{" "}
+          {creator ? (
+            <>
+              <strong>{creator.displayName}</strong> ({creator.username})
+            </>
+          ) : (
+            <span className="mono">{creatorId}</span>
+          )}
+          , the creator of the router thread. Turning the router off and on
+          again does not change who pays.
+        </p>
+      )}
+      {router?.threadId && (
+        <p>
+          <Link to={`/threads/${encodeURIComponent(router.threadId)}`}>
+            Open the router thread
+          </Link>
+          <span className="muted small">
+            {" "}
+            · the thread is public to all users.
+          </span>
+        </p>
+      )}
+    </section>
   );
 }
 

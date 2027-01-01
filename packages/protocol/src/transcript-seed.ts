@@ -91,17 +91,28 @@ export type TranscriptPageRequest = z.input<typeof TranscriptPageRequestSchema>;
  * One event of a transcript page, with its place: the turn, and the `seq` of
  * the `turn.event` that it came from. One `seq` can give more than one event,
  * in the order of the line.
+ *
+ * - `seq` 0 is the turn's own text (#1142). The control plane puts one item
+ *   `{ turnId, seq: 0, event: { kind: "prompt", parentCallId: null, text } }`
+ *   first in each turn of the page. `text` is the `turn.start.text` that the
+ *   control plane sent for that turn.
+ * - Items with `seq` 1 and higher are the stored `turn.event` rows.
+ * - The runner does not turn on `--replay-user-messages`, or another echo of
+ *   the prompt by the harness, for the seed. Thus the prompt is not in the
+ *   transcript two times.
  */
 export const TranscriptPageItemSchema = z.strictObject({
   turnId: IdSchema,
-  seq: z.int().min(1),
+  seq: z.int().min(0),
   event: TranscriptEventSchema,
 });
 export type TranscriptPageItem = z.infer<typeof TranscriptPageItemSchema>;
 
 /**
- * The answer of `TRANSCRIPT_ENDPOINT`: the events of the transcript in order,
- * oldest turn first, and in each turn by `seq`. The control plane reads each
+ * The answer of `TRANSCRIPT_ENDPOINT`: the events of the transcript in order.
+ * The oldest turn is first. In each turn, the `seq` 0 item is first, then the
+ * events by `seq`. A turn with no stored events still has its `seq` 0 item.
+ * The control plane reads each
  * stored row through `storedTranscript()`, drops `part.delta`, and cuts each
  * `tool.result` with `cutToolResult()`, so every event parses.
  *

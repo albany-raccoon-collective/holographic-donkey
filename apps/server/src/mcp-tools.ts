@@ -1,7 +1,6 @@
 import {
   type AgentEvent,
   CancelWakeupToolInputSchema,
-  type ClaudeCodeTurnEvent,
   DeleteHuskToolResultSchema,
   EVENT_KEEP_DAYS,
   ForgetHostToolInputSchema,
@@ -1047,24 +1046,12 @@ function textEvent(seq: number, event: AgentEvent) {
       outcome: event.outcome,
     };
   }
-  const inner = (event as ClaudeCodeTurnEvent).event as {
-    type?: unknown;
-    message?: { content?: unknown };
-  };
-  const content = inner.message?.content;
-  if (inner.type !== "assistant" || !Array.isArray(content)) return undefined;
+  // `storedEvents` reads an old row through `fromClaudeCode()` (#1084).
   const text: string[] = [];
   const tools: string[] = [];
-  for (const block of content as {
-    type?: unknown;
-    text?: unknown;
-    name?: unknown;
-  }[]) {
-    if (block?.type === "text" && typeof block.text === "string") {
-      text.push(block.text);
-    } else if (block?.type === "tool_use" && typeof block.name === "string") {
-      tools.push(block.name);
-    }
+  for (const item of "events" in event ? event.events : []) {
+    if (item.kind === "text") text.push(item.text);
+    else if (item.kind === "tool.call") tools.push(item.name);
   }
   if (text.length === 0 && tools.length === 0) return undefined;
   return { seq, type: "assistant", text: text.join("\n\n"), tools };

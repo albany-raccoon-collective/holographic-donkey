@@ -4,7 +4,6 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   AgentRunnerOutputLineSchema,
-  type ClaudeCodeTurnEvent,
   DEFAULT_HARNESS,
   type Effort,
   type EventKind,
@@ -38,6 +37,7 @@ import {
   type ThreadWakeEvent,
   type TokenRequest,
   type TokenResponse,
+  type TranscriptEvent,
   TURN_START_OPTIONAL_FIELDS,
   type TurnCursor,
   type TurnOutcome,
@@ -86,6 +86,7 @@ import {
   usableThread,
   visibilityOf,
 } from "./thread-access.ts";
+import { ingestTranscript } from "./transcript.ts";
 
 // Turns: one turn per turn ID. A message queues a turn; turns on a thread
 // run one at a time. Running a turn checks the sender's cap, puts the
@@ -4673,36 +4674,33 @@ export class Turns {
             event.seq - 1,
           );
         }
-        const raw = (event as ClaudeCodeTurnEvent).event as Record<
-          string,
-          unknown
-        >;
-        if (
-          raw.type === "system" &&
-          raw.subtype === "init" &&
-          typeof raw.session_id === "string"
-        ) {
+        // An old runner's Claude Code line is stored in the neutral shape
+        // (#1084). Its `session` event, in place of `system/init`, gives the
+        // harness session to resume.
+        const events = ingestTranscript(event);
+        const session = events.find((item) => item.kind === "session");
+        if (session) {
           await this.deps.db.query(
             "UPDATE threads SET claude_session_id = $2 WHERE id = $1",
-            [threadId, raw.session_id],
+            [threadId, session.sessionId],
           );
         }
-        // The model of a turn with Claude Code's default names that default
-        // in the sender's model menus (#386).
+        // The model of a Claude Code turn with Claude Code's default names
+        // that default in the sender's model menus (#386). The session of
+        // another harness (#1062) names a model of that harness.
         if (
-          raw.type === "system" &&
-          raw.subtype === "init" &&
+          session?.harness === "claude-code" &&
           turn.model === null &&
-          typeof raw.model === "string" &&
-          raw.model.length > 0 &&
-          raw.model.length <= 200
+          typeof session.model === "string" &&
+          session.model.length > 0 &&
+          session.model.length <= 200
         ) {
           await this.deps.db.query(
             "UPDATE users SET observed_default_model = $2 WHERE id = $1",
-            [turn.sender_user_id, raw.model],
+            [turn.sender_user_id, session.model],
           );
         }
-        await this.storeTurnEvent(threadId, event);
+        await this.storeTurnEvent(threadId, event, events);
         this.clearRefusal(event.turnId, event.seq);
         return;
       }
@@ -4840,14 +4838,18 @@ export class Turns {
 
   /**
    * Atomically advances `turns.last_event_seq`, and stores and publishes one
-   * masked `turn.event`. Returns undefined if the turn is no longer running
-   * or the sequence number was already stored.
+   * masked `turn.event` with the transcript `events` of the line. With no
+   * events, it only advances the cursor. Returns undefined if the turn is no
+   * longer running, the sequence number was already stored, or nothing was
+   * stored.
    */
   private async storeTurnEvent(
     threadId: string,
     raw: RunnerTurnEvent,
+    events: TranscriptEvent[],
   ): Promise<StoredEvent | undefined> {
-    const event = await this.masked(threadId, raw);
+    const event =
+      events.length > 0 ? await this.masked(threadId, raw, events) : undefined;
     return this.storeEvents(threadId, async (tx, insert) => {
       const updated = await tx.query(
         `UPDATE turns SET last_event_seq = $2
@@ -4855,7 +4857,7 @@ export class Turns {
          RETURNING id`,
         [raw.turnId, raw.seq],
       );
-      if (updated.length !== 1) return undefined;
+      if (updated.length !== 1 || event === undefined) return undefined;
       return insert(event);
     });
   }
@@ -5037,16 +5039,27 @@ export class Turns {
     this.onTurnEnded?.();
   }
 
-  /** A turn event with each secret value of the thread masked (#91). */
+  /**
+   * A `turn.event` in the `events` shape with each secret value of the
+   * thread masked (#91). The mask goes over the line as it came, and again
+   * over its transcript events, so each text field of each kind is masked,
+   * and a translated field that was cut cannot keep a part of a secret.
+   */
   private async masked(
     threadId: string,
-    event: RunnerTurnEvent,
+    raw: RunnerTurnEvent,
+    events: TranscriptEvent[],
   ): Promise<AgentEvent> {
+    const mask = await this.secretMask(threadId);
+    const source =
+      "event" in raw
+        ? ingestTranscript({ ...raw, event: mask.json(raw.event) })
+        : events;
     return {
-      ...event,
-      event: (await this.secretMask(threadId)).json(
-        (event as ClaudeCodeTurnEvent).event,
-      ),
+      type: "turn.event",
+      turnId: raw.turnId,
+      seq: raw.seq,
+      events: mask.json(source),
     };
   }
 

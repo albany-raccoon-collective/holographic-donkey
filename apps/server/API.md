@@ -792,6 +792,8 @@ Before the server stores a turn event or sends it on the thread stream, it repla
 - Stored host error text is masked with the same rules: a failed husk's reason, a thread's `restoreFailed.message` (masked before it is cut to 500 characters), and a failed template build's `reason` (with the project's secrets).
 - The mask skips a value or a line that is shorter than 8 characters (without its end spaces) or is a common word, because each match would show where that value is. Such a value saves, and the web UI warns that turn events do not hide it.
 - Only new events are masked. Events stored before #91 stay as they are.
+- A `turn.event` is stored in the `events` shape (`TranscriptEvent`, #1084). The mask goes over the line as it came, then again over its transcript events, so each text field of each kind is masked: `text`, `thinking`, `prompt`, `notice`, `tool.call` input, `tool.progress` and `tool.result` output, `retry` reason, `result` text and detail, and `raw` value.
+- The server drops each `part.delta` event before it stores or sends a line, because the mask cannot find a value that is split across pieces yet (#1085). A line with only `part.delta` events stores no row, and its `seq` still counts.
 - The terminal and portals are not masked. A thread member can read a value there.
 
 Known gaps:
@@ -1144,7 +1146,7 @@ After it opens, the server first sends every stored event with `seq > afterSeq`,
 
 | `type` | Fields | When |
 | --- | --- | --- |
-| `agent-event` | `seq`, `event` | `event` is an `AgentEvent` (`turn.started`, `turn.event`, or `turn.ended`) from `packages/protocol`, unchanged. Each turn has at most one `turn.ended`. |
+| `agent-event` | `seq`, `event` | `event` is an `AgentEvent` (`turn.started`, `turn.event`, or `turn.ended`) from `packages/protocol`. Each `turn.event` has the `events` shape: a row of the old Claude Code shape (`event`) is read through `fromClaudeCode()` (#1084), and an old row that gives no event, such as `system/status`, is left out. Each turn has at most one `turn.ended`. |
 | `turn` | `turn` | A turn is queued, starts, ends, or gets usage. |
 | `thread` | `thread` | The husk state, members, title, visibility, active or queued turn, archive state, `restoreFailed`, or notices changed. `thread.member` is for the user of the socket (#718). |
 | `services` | `services` | `ServicesView \| null`. The server sends it once after the stored events, and again when the husk sends a new report or the husk stops, is deleted, or fails (`null`). |

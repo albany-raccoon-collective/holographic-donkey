@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   AGENT_EVENTS_CLOSED_REASON,
+  type AgentEvent,
   type ClaudeCodeEvent,
   encodeLine,
   type StreamChannel,
+  turnTranscript,
 } from "@holographic-donkey/protocol";
 import {
   type ActiveUser,
@@ -31,6 +33,19 @@ beforeEach(async () => {
   h = await startServer();
 });
 afterEach(() => h.close());
+
+/**
+ * The `status` of a test marker line (a Claude Code `system` line with an
+ * unknown subtype, stored as `raw`), in either stored shape (#1084).
+ */
+const markerOf = (event: unknown): string | undefined => {
+  const e = event as AgentEvent;
+  if (e.type !== "turn.event") return undefined;
+  const [first] = turnTranscript(e);
+  return first?.kind === "raw"
+    ? (first.value as { status?: string }).status
+    : undefined;
+};
 
 const REPO = "scratch-org/scratch-repo";
 
@@ -119,7 +134,7 @@ async function openStream(
 test("a turn continues and completes across an hd-server restart with no gap and no duplicate event", async () => {
   const initialEvents: ClaudeCodeEvent[] = [
     { type: "system", subtype: "init", session_id: "s-1", model: "claude" },
-    { type: "system", subtype: "status", status: "before-1" },
+    { type: "system", subtype: "hd_marker", status: "before-1" },
   ];
   let { alice, threadId } = await ownThread();
   const host = await connectHost(h, "host-1", {
@@ -151,12 +166,12 @@ test("a turn continues and completes across an hd-server restart with no gap and
   // Events produced while hd-server is down are buffered by the runner.
   runner?.pushEvent(turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "while-away-3",
   });
   runner?.pushEvent(turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "while-away-4",
   });
 
@@ -177,7 +192,7 @@ test("a turn continues and completes across an hd-server restart with no gap and
   // Live event 5 and completion arrive after reconnect.
   runner?.pushEvent(turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "after-5",
   });
   runner?.finishTurns();
@@ -206,7 +221,7 @@ test("a turn continues and completes across an hd-server restart with no gap and
   expect(
     stream.map((e) =>
       e.event.type === "turn.event"
-        ? [e.event.type, e.event.seq, e.event.event?.status ?? "init"]
+        ? [e.event.type, e.event.seq, markerOf(e.event) ?? "init"]
         : [e.event.type],
     ),
   ).toEqual([
@@ -248,12 +263,12 @@ test("a turn that completes while hd-server is away replays its missed events an
   // Produce two more events and finish the turn while the server is down.
   runner?.pushEvent(turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "away-2",
   });
   runner?.pushEvent(turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "away-3",
   });
   runner?.finishTurns();
@@ -317,7 +332,7 @@ test("a turn fails with AGENT_EVENTS_CLOSED_REASON when no channel reopens withi
   // Emit one event before the detach timer expires.
   runner?.pushEvent(turnId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "before-timeout",
   });
   // Wait past detachTimeoutMs: the runner stops the turn and fails it.
@@ -381,7 +396,7 @@ test("buffer overflow while away keeps newest events and outcome and surfaces a 
   for (let i = 2; i <= 9; i++) {
     runner?.pushEvent(turnId, {
       type: "system",
-      subtype: "status",
+      subtype: "hd_marker",
       status: `e-${i}`,
       pad,
     });
@@ -481,12 +496,12 @@ test("the server drops duplicate turn.started and turn.event messages and sends 
       type: "turn.event",
       turnId: firstId,
       seq: 1,
-      event: { type: "system", subtype: "status", status: "dup-1" },
+      event: { type: "system", subtype: "hd_marker", status: "dup-1" },
     }),
   );
   runner?.pushEvent(firstId, {
     type: "system",
-    subtype: "status",
+    subtype: "hd_marker",
     status: "real-2",
   });
   runner?.finishTurns();
@@ -573,7 +588,7 @@ test("a turn.event sequence jump without turn.dropped records a lost-events noti
       type: "turn.event",
       turnId,
       seq: 4,
-      event: { type: "system", subtype: "status", status: "after-jump" },
+      event: { type: "system", subtype: "hd_marker", status: "after-jump" },
     }),
   );
   activeChannel?.write(
@@ -581,7 +596,11 @@ test("a turn.event sequence jump without turn.dropped records a lost-events noti
       type: "turn.event",
       turnId,
       seq: 5,
-      event: { type: "system", subtype: "status", status: "next-after-jump" },
+      event: {
+        type: "system",
+        subtype: "hd_marker",
+        status: "next-after-jump",
+      },
     }),
   );
   await until(

@@ -541,7 +541,7 @@ With no subscription, it sends no request.
 - Each event also stores the author of its issue or pull request (`subject_author`, `subject_association`) and, for CI, the head repo (`head_repo`).
   The poller reads them from the issues list, `GET /pulls/{n}`, and the runs list, and keeps them for each tracked pull request.
 - `tick` runs every 5 s, and soon after the store records new events.
-- The matcher skips an own comment of the thread (#941): it reads the thread's `turn_events` for a Bash `tool_result` with the comment's URL, and the `tool_use` of that result for a command that writes a comment.
+- The matcher skips an own comment of the thread (#941): it reads the thread's `turn_events` for a `tool.result` with the comment's URL, and the `tool.call` of that result with `toolKind: "shell"` for a command that writes a comment. It reads old rows of the Claude Code shape through `fromClaudeCode()` (#1084).
 - A message goes through `Wakes.wakeIn` (#1044): it joins a queued wake turn of the subscriber, else it makes a turn only when the thread is idle or its first row waited 5 min (#941), and the thread is under the hourly cap.
 - Each GitHub event is also in the event log, as one `hd_events` row for each project of its repo; the message names its `seq` for the overflow line.
 

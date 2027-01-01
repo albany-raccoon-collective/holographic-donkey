@@ -42,6 +42,7 @@ import { withKeyLock } from "./key-lock.ts";
 import type { Logger } from "./log.ts";
 import { defaultEffort, defaultModel } from "./routes/me.ts";
 import { threadDeleted, usableThread } from "./thread-access.ts";
+import { transcriptOf } from "./transcript.ts";
 import {
   insertWakeTurn,
   type MessageWake,
@@ -204,43 +205,35 @@ export async function threadSubscriptions(
 }
 
 /**
- * The last assistant text of a turn, from its stored events: the text
- * blocks of its last assistant message with text, or else the `result` of
- * its result event. Empty if it has none.
+ * The last assistant text of a turn, from its stored events: the `text`
+ * events of its last line with text, or else the `text` of its `result`
+ * event. Empty if it has none. An old row is read through
+ * `fromClaudeCode()` (#1060 D-Q1 M3).
  */
 export async function lastAssistantText(
   db: Db,
   threadId: string,
   turnId: string,
 ): Promise<string> {
-  const rows = await db.query<{ event: { event?: unknown } }>(
+  const rows = await db.query<{ event: unknown }>(
     `SELECT event FROM turn_events
      WHERE thread_id = $1 AND turn_id = $2 AND event->>'type' = 'turn.event'
-       AND event->'event'->>'type' IN ('assistant', 'result')
+       AND (event->'event'->>'type' IN ('assistant', 'result')
+         OR event->'events' @> '[{"kind": "text"}]'
+         OR event->'events' @> '[{"kind": "result"}]')
      ORDER BY seq DESC LIMIT 200`,
     [threadId, turnId],
   );
   let result = "";
   for (const { event } of rows) {
-    const inner = (typeof event === "string" ? JSON.parse(event) : event) as {
-      event?: { type?: unknown; result?: unknown; message?: unknown };
-    };
-    const claude = inner.event;
-    if (claude?.type === "result") {
-      if (!result && typeof claude.result === "string") result = claude.result;
-      continue;
-    }
-    const content = (claude?.message as { content?: unknown } | undefined)
-      ?.content;
-    if (!Array.isArray(content)) continue;
-    const text = content
-      .filter(
-        (block): block is { type: "text"; text: string } =>
-          block?.type === "text" && typeof block.text === "string",
-      )
-      .map((block) => block.text)
+    const events = transcriptOf(event);
+    const text = events
+      .flatMap((item) => (item.kind === "text" ? [item.text] : []))
       .join("\n\n");
     if (text) return text;
+    for (const item of events) {
+      if (item.kind === "result" && !result && item.text) result = item.text;
+    }
   }
   return result;
 }

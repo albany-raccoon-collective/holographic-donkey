@@ -793,13 +793,17 @@ Before the server stores a turn event or sends it on the thread stream, it repla
 - The mask skips a value or a line that is shorter than 8 characters (without its end spaces) or is a common word, because each match would show where that value is. Such a value saves, and the web UI warns that turn events do not hide it.
 - Only new events are masked. Events stored before #91 stay as they are.
 - A `turn.event` is stored in the `events` shape (`TranscriptEvent`, #1084). The mask goes over the line as it came, then again over its transcript events, so each text field of each kind is masked: `text`, `thinking`, `prompt`, `notice`, `tool.call` input, `tool.progress` and `tool.result` output, `retry` reason, `result` text and detail, and `raw` value.
-- The server drops each `part.delta` event before it stores or sends a line, because the mask cannot find a value that is split across pieces yet (#1085). A line with only `part.delta` events stores no row, and its `seq` still counts.
+- The server never stores a `part.delta` event (a streaming text piece). A line with only `part.delta` events stores no row, and its `seq` still counts.
+- The server joins the `part.delta` pieces of each part of a turn, and sends to the browser only masked text that cannot be part of a value that continues in a later piece (#1085). It holds back the last characters of a part: as many as the longest value after 3 levels of JSON escapes, less one, and more near a value. The whole `text` or `thinking` block replaces the pieces, and is stored masked.
+- A piece goes to the browser in an `agent-event` frame with a `seq` of `turn_events` that no row has, so a replay does not give it. A browser that opens the thread while a part streams gets that part from its next piece.
+- The server streams the pieces of a turn only if it saw the turn's `turn.started`, and until a line of the turn is lost (a `seq` gap, a `turn.dropped`, or a refused line that it skips). After a server restart, the running turns send only whole blocks.
+- Limits: at most 64 Ki UTF-16 code units of held-back text in one part, 32 parts with held-back text in one turn, and 4096 parts in one turn. Over a limit, the turn streams no more pieces, and its whole blocks still come.
 - The terminal and portals are not masked. A thread member can read a value there.
 
 Known gaps:
 
 - The mask does not find a copy of a value that was changed, such as in base64, in URL encoding, or with `\u` escapes.
-- It does not find a value that is split across two events, as in the `stream_event` deltas that `--include-partial-messages` adds. The agent runner does not use that flag.
+- It does not find a value that is split across two events, as in the `stream_event` deltas that `--include-partial-messages` adds, except for `part.delta` pieces (#1085). The agent runner does not use that flag.
 - It uses the current values. A husk keeps the values it got at its last spawn or wake, so a value that was changed or deleted after that is not masked.
 
 ## Threads

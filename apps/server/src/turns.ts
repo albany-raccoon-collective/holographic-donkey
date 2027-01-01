@@ -47,6 +47,7 @@ import {
   type TurnTokenClaims,
   type Turn as TurnView,
   type TurnWaiting,
+  turnTranscript,
   withAcceptedFields,
 } from "@holographic-donkey/protocol";
 import { checkAgentSend, checkOpenThreads } from "./agent-limits.ts";
@@ -54,6 +55,7 @@ import { SenderCaps } from "./caps.ts";
 import type { AgentLimits, LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
 import { type Db, one, type Row } from "./db.ts";
+import { DeltaBuffers, holdFor } from "./delta-mask.ts";
 import type { ThreadEvents } from "./events.ts";
 import {
   type GithubApp,
@@ -874,6 +876,11 @@ export class Turns {
    * holds that one while it fails a queued turn.
    */
   private readonly eventLocks = new Map<string, Promise<void>>();
+  /**
+   * The unsent text of the streaming parts of each running turn (#1085).
+   * Each change runs under the thread's event lock.
+   */
+  private readonly deltas = new DeltaBuffers();
   /** Git token reads, mints, and revokes of each husk run one at a time. */
   private readonly gitLocks = new Map<string, Promise<void>>();
   /** The relay's `gh` token reads and mints of each turn run one at a time. */
@@ -4641,6 +4648,8 @@ export class Turns {
             [event.turnId, this.deps.now()],
           );
           if (rows.length !== 1) return undefined;
+          // From its start, the server sees each piece of the turn (#1085).
+          this.deltas.start(event.turnId);
           return insert(event);
         });
         if (stored === undefined) return;
@@ -4649,6 +4658,7 @@ export class Turns {
       }
       case "turn.dropped": {
         if (turn.status !== "running") return;
+        await this.stopDeltas(threadId, event.turnId);
         await this.recordEventsDropped(
           threadId,
           event.turnId,
@@ -4667,6 +4677,8 @@ export class Turns {
           return;
         }
         if (event.seq > prevSeq + 1) {
+          // A piece can be lost, so the joined text is not whole (#1085).
+          await this.stopDeltas(threadId, event.turnId);
           await this.recordEventsDropped(
             threadId,
             event.turnId,
@@ -4700,6 +4712,7 @@ export class Turns {
             [turn.sender_user_id, session.model],
           );
         }
+        await this.streamDeltas(threadId, event);
         await this.storeTurnEvent(threadId, event, events);
         this.clearRefusal(event.turnId, event.seq);
         return;
@@ -4744,6 +4757,14 @@ export class Turns {
     const count = last?.seq === seq ? last.count + 1 : 1;
     this.refusals.set(turnId, { seq, count });
     if (count < REFUSED_EVENT_LIMIT) return false;
+    // The skipped line can hold a piece (#1085). Stop before the skip, and
+    // outside its transaction, which holds a row lock of the turn.
+    const owner = await one<{ thread_id: string }>(
+      this.deps.db,
+      "SELECT thread_id FROM turns WHERE id = $1 AND husk_id = $2",
+      [turnId, entry.huskId],
+    );
+    if (owner) await this.stopDeltas(owner.thread_id, turnId);
     try {
       const skipped = await this.deps.db.transaction(async (tx) => {
         const current = await one<{
@@ -4860,6 +4881,62 @@ export class Turns {
       if (updated.length !== 1 || event === undefined) return undefined;
       return insert(event);
     });
+  }
+
+  /**
+   * Sends the masked `part.delta` pieces of a runner line to browsers, and
+   * stores none of them (#1085, #1060 D-Q2 A). `DeltaBuffers` holds back
+   * the text that can still be part of a value. The frame gets a `seq` of
+   * `turn_events` with no row, under the event lock, so it is in order with
+   * the stored events and a browser does not skip it. Each whole block in
+   * the line closes its part.
+   */
+  private async streamDeltas(
+    threadId: string,
+    raw: RunnerTurnEvent,
+  ): Promise<void> {
+    const events = turnTranscript(raw);
+    if (!events.some((item) => item.kind === "part.delta")) {
+      await withKeyLock(this.eventLocks, threadId, async () =>
+        this.deltas.close(raw.turnId, events),
+      );
+      return;
+    }
+    const secrets = await this.deps.secretValues(threadId);
+    const mask = new SecretMask(secrets, SERVER_MASK);
+    const hold = holdFor(secrets);
+    await withKeyLock(this.eventLocks, threadId, async () => {
+      // The turn can end while the values load; an ended turn sends none.
+      const current = await one<{ status: string }>(
+        this.deps.db,
+        "SELECT status FROM turns WHERE id = $1",
+        [raw.turnId],
+      );
+      if (current?.status !== "running") return;
+      const pieces = this.deltas.take(raw.turnId, raw.seq, events, mask, hold);
+      if (pieces.length === 0) return;
+      const row = await one<{ seq: string | number }>(
+        this.deps.db,
+        "SELECT nextval(pg_get_serial_sequence('turn_events', 'seq')) AS seq",
+      );
+      const event: AgentEvent = {
+        type: "turn.event",
+        turnId: raw.turnId,
+        events: pieces,
+      };
+      this.deps.events.publish(threadId, {
+        type: "agent-event",
+        seq: Number(row?.seq),
+        event,
+      });
+    });
+  }
+
+  /** A line of the turn was lost: it streams no more pieces (#1085). */
+  private stopDeltas(threadId: string, turnId: string): Promise<void> {
+    return withKeyLock(this.eventLocks, threadId, async () =>
+      this.deltas.stop(turnId),
+    );
   }
 
   /** Acks on the channel the outcome came in on. */
@@ -5018,6 +5095,9 @@ export class Turns {
         });
       });
       for (const { threadId, item } of stored) {
+        // An ended turn sends no more pieces (#1085).
+        if (item.event.type === "turn.ended")
+          this.deltas.end(item.event.turnId);
         this.deps.events.publish(threadId, { type: "agent-event", ...item });
       }
       return result;

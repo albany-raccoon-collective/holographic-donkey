@@ -76,6 +76,13 @@ These containers share the host's kernel.
   If the agent answers only at the end of that limit, the host agent reads the state one time after it with `systemctl is-system-running` (no `--wait`, 5 s limit), so the timeout error always names the last state (#826).
   Then the DNS wait starts.
 - After the wait for the agent (and for a container, for systemd), the host agent logs one line with the boot time: `husk <instance> booted in <seconds> s` (#853).
+- If the boot wait of a VM runs out of time, the host agent logs the last 40 lines of `incus console --show-log` (10 s limit) with the instance name (#1163).
+  It drops each line that matches `token|secret|key|password|authorization` (no case), removes control characters and values that look like a token, and cuts each line at 300 characters.
+  A failed read is logged and does not change the job's result.
+- If the boot wait of a `spawn` runs out of time, the host agent logs `husk <instance> boot timed out, trying again`, deletes the new VM, copies the template again, and starts it one time more (#1163).
+  The second boot wait has the same 600 s limit (#1167), and the server waits 27 min for a spawn result.
+  If it also runs out of time, the spawn fails with the boot error and `(tried two times)`.
+  A `wake` is never started again, because its VM holds the husk's data.
 - `pause` is a freeze, as for a VM (#56 D2).
   For a container, the reclaim of the page cache before a pause (#156) does nothing, because a container has no guest kernel.
 - `stop`, the quota shrink, `exec`, and the channels work as for a VM.

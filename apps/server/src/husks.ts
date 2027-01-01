@@ -23,13 +23,21 @@ import type { Need } from "./scheduler.ts";
 
 export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
 /**
- * How long to wait for a spawn or a wake job result (#883). It must be
- * longer than the host agent's budgets for the job: the boot wait
- * (`BOOT_TIMEOUT_MS`, 600 s), the DNS wait (`DNS_TIMEOUT_MS`, 120 s), the
- * restore of the backup, and `hd-services ensure`. 15 minutes covers them
- * with a margin, so the server does not give up while the host still works.
+ * How long to wait for a spawn or a wake job result (#883, #1167). It must
+ * be longer than the host agent's budget for a spawn, so the server does
+ * not give up while the host still works:
+ *
+ * - two boot waits (`BOOT_TIMEOUT_MS`, 600 s each), because a spawn whose
+ *   first boot times out starts a new VM one time more (#1163): 1200 s
+ * - the DNS wait (`DNS_TIMEOUT_MS`): 120 s
+ * - `hd-services ensure` (`SERVICES_ENSURE_TIMEOUT_MS`): 120 s
+ *
+ * That is 1440 s (24 min). The 3 min margin is for the second copy of the
+ * template, the console log reads, the clone, and the restore of the
+ * backup. A clone or a restore that uses all of its own 10 min limit can
+ * still go past this wait. So the wait is 27 min.
  */
-export const SPAWN_JOB_TIMEOUT_MS = 15 * 60 * 1000;
+export const SPAWN_JOB_TIMEOUT_MS = 27 * 60 * 1000;
 
 /** The default wait for a job result of this kind. */
 export const defaultJobTimeoutMs = (job: Job): number =>

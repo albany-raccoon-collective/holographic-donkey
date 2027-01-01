@@ -190,6 +190,7 @@ describe("the MCP protocol", () => {
     expect(listed.tools.map((t) => t.name).sort()).toEqual(
       [
         "get_thread",
+        "list_discord_subscriptions",
         "list_github_subscriptions",
         "list_peers",
         "list_portals",

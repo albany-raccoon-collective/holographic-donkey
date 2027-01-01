@@ -20,6 +20,18 @@ export const TRANSCRIPT_ID_MAX_CHARS = 200;
 /** The maximum size of the JSON text of a `raw` event's `value` (64 KiB, UTF-8). */
 export const TRANSCRIPT_RAW_MAX_BYTES = 64 * 1024;
 
+/**
+ * The maximum size of the output of a `tool.result` (256 KiB, UTF-8): a
+ * string output, or the sum of the `text` parts of a list output (#1086).
+ * A translator cuts a larger output with `cutToolResult()`, which sets
+ * `truncated`. A rebuild of a session (#1061) writes the output again, so the
+ * output is the full text up to this size, not a preview.
+ */
+export const TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES = 256 * 1024;
+
+/** The maximum size of the `summary` of a `compaction` (256 KiB, UTF-8). */
+export const TRANSCRIPT_SUMMARY_MAX_BYTES = 256 * 1024;
+
 /** The maximum number of transcript events in one `turn.event`. */
 export const TRANSCRIPT_EVENTS_MAX = 64;
 
@@ -77,6 +89,34 @@ export function rawValueBytes(value: unknown): number {
   }
   if (text === undefined) return Number.POSITIVE_INFINITY;
   return utf8.encode(text).length;
+}
+
+/** The size of `text` as UTF-8. */
+export function utf8Bytes(text: string): number {
+  return utf8.encode(text).length;
+}
+
+/**
+ * The longest start of `text` that is at most `maxBytes` of UTF-8. It never
+ * cuts a surrogate pair in two.
+ */
+export function cutUtf8(text: string, maxBytes: number): string {
+  if (utf8Bytes(text) <= maxBytes) return text;
+  // Each UTF-16 unit is at most 3 bytes, and a pair is 4, so the answer has
+  // at least `maxBytes / 3` units and at most `maxBytes` units.
+  let low = 0;
+  let high = Math.min(text.length, maxBytes);
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (utf8Bytes(text.slice(0, middle)) <= maxBytes) {
+      low = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  const last = text.charCodeAt(low - 1);
+  if (low > 0 && last >= 0xd800 && last <= 0xdbff) low -= 1;
+  return text.slice(0, low);
 }
 
 // Each event has these fields.
@@ -155,14 +195,90 @@ export const TranscriptToolProgressSchema = z.strictObject({
   output: z.string().optional(),
 });
 
-/** The result of a tool call. */
-export const TranscriptToolResultSchema = z.strictObject({
-  kind: z.literal("tool.result"),
-  ...common,
-  callId: IdSchema,
-  output: z.union([z.string(), z.array(ResultPartSchema)]),
-  isError: z.boolean(),
-});
+const ToolOutputSchema = z.union([z.string(), z.array(ResultPartSchema)]);
+type ToolOutput = z.infer<typeof ToolOutputSchema>;
+
+/**
+ * The size of a tool output as `TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES` counts it:
+ * the UTF-8 bytes of a string, or of all `text` parts of a list. An `image`
+ * part counts 0, because it keeps no bytes.
+ */
+export function toolOutputBytes(output: ToolOutput): number {
+  if (typeof output === "string") return utf8Bytes(output);
+  let bytes = 0;
+  for (const part of output) {
+    if (part.type === "text") bytes += utf8Bytes(part.text);
+  }
+  return bytes;
+}
+
+/**
+ * The result of a tool call. `output` is the full output text of the tool,
+ * at most `TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES` (#1086). A translator cuts a
+ * larger output with `cutToolResult()`.
+ */
+export const TranscriptToolResultSchema = z
+  .strictObject({
+    kind: z.literal("tool.result"),
+    ...common,
+    callId: IdSchema,
+    output: ToolOutputSchema,
+    isError: z.boolean(),
+    /**
+     * True if `output` is the cut start of a larger output. Absent means the
+     * output is whole, as in every event before #1086.
+     */
+    truncated: z.literal(true).optional(),
+  })
+  .refine(
+    (event) =>
+      toolOutputBytes(event.output) <= TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES,
+    {
+      message: `The output must be at most ${TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES} bytes of text.`,
+      path: ["output"],
+    },
+  );
+export type TranscriptToolResult = z.infer<typeof TranscriptToolResultSchema>;
+
+/**
+ * A `tool.result` whose output fits `TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES`. An
+ * output that fits stays as it is. A larger output keeps its longest start
+ * that fits, with `truncated: true`: a string is cut, and a list keeps its
+ * parts in order, cuts the `text` part that goes over the limit, and drops
+ * the parts after it. Use it for a value that did not come through
+ * `TranscriptToolResultSchema`, such as a harness's tool result, or a row
+ * stored before #1086.
+ */
+export function cutToolResult(
+  event: Omit<TranscriptToolResult, "truncated"> & { truncated?: true },
+): TranscriptToolResult {
+  if (toolOutputBytes(event.output) <= TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES) {
+    return event;
+  }
+  let output: ToolOutput;
+  if (typeof event.output === "string") {
+    output = cutUtf8(event.output, TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES);
+  } else {
+    const parts: ResultPart[] = [];
+    let left = TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES;
+    for (const part of event.output) {
+      if (part.type !== "text") {
+        parts.push(part);
+        continue;
+      }
+      const bytes = utf8Bytes(part.text);
+      if (bytes <= left) {
+        parts.push(part);
+        left -= bytes;
+        continue;
+      }
+      parts.push({ type: "text", text: cutUtf8(part.text, left) });
+      break;
+    }
+    output = parts;
+  }
+  return { ...event, output, truncated: true };
+}
 
 /** One model call ended: its usage and why it stopped. */
 export const TranscriptStepSchema = z.strictObject({
@@ -193,6 +309,18 @@ export const TranscriptCompactionSchema = z.strictObject({
   trigger: ShortTextSchema.optional(),
   /** The tokens of the context before the compaction. */
   tokensBefore: CountSchema.optional(),
+  /**
+   * The summary text that replaces the earlier context, on `phase: "end"`
+   * (#1086), at most `TRANSCRIPT_SUMMARY_MAX_BYTES`. A rebuild of a session
+   * (#1061) writes this summary and the events after it, not the full
+   * history. Absent if the harness did not give it.
+   */
+  summary: z
+    .string()
+    .refine((text) => utf8Bytes(text) <= TRANSCRIPT_SUMMARY_MAX_BYTES, {
+      message: `The summary must be at most ${TRANSCRIPT_SUMMARY_MAX_BYTES} bytes.`,
+    })
+    .optional(),
 });
 
 /** A short status line from the harness that a reader can need. */

@@ -23,7 +23,6 @@ import {
   RUNNER_RESTARTED_REASON,
   type RunnerHarness,
   type RunnerTurnEvent,
-  TRANSCRIPT_EVENTS_MAX,
   TURN_EVENT_BUFFER_MAX_BYTES,
   type TurnEnded,
   type TurnOutcome,
@@ -801,21 +800,17 @@ export class AgentRunner {
     if (turn.ended) return;
     const { turnId } = turn.start;
     this.options.onHarnessLine?.(turnId, line);
-    let events = turn.harness.translate(line, turn.state);
-    if (events.length > TRANSCRIPT_EVENTS_MAX) {
-      // `fromClaudeCode()` never gives more; a later harness could.
-      this.diag(
-        `turn ${turnId}: a ${turn.harness.name} line gave ${events.length} events; the runner keeps the first ${TRANSCRIPT_EVENTS_MAX}`,
-      );
-      events = events.slice(0, TRANSCRIPT_EVENTS_MAX);
-    }
-    // A line with no event sends no `turn.event` and takes no `seq`.
-    if (events.length > 0) {
+    // The old `event` shape, not the `translate()` result, until #1140: the
+    // control plane masks secrets in the whole Claude Code line, then cuts
+    // text in `fromClaudeCode()`. A cut before the mask would leave the start
+    // of a secret that crosses the cut.
+    const event = turn.harness.claudeCodeEvent?.(line, turn.state);
+    if (event) {
       const turnEvent: RunnerTurnEvent = {
         type: "turn.event",
         turnId,
         seq: ++turn.seq,
-        events,
+        event,
       };
       // The event reaches the disk before it is sent, so a disconnect or
       // runner restart cannot lose it (up to eventBufferMaxBytes).

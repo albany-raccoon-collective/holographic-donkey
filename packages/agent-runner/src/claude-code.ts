@@ -142,23 +142,10 @@ export function claudeCodeHarness(
       return { log };
     },
     translate(line, state): TranscriptEvent[] {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        state.log("Claude Code printed a line that is not JSON");
-        return [];
-      }
-      const event = ClaudeCodeEventSchema.safeParse(parsed);
-      if (!event.success) {
-        state.log(
-          "Claude Code printed an event that does not match the contract",
-        );
-        return [];
-      }
-      if (event.data.type === "result") state.result = outcomeOf(event.data);
-      return fromClaudeCode(event.data);
+      const event = parseLine(line, state);
+      return event ? fromClaudeCode(event) : [];
     },
+    claudeCodeEvent: parseLine,
     inputDone(state) {
       // One message per process: closing stdin lets Claude Code exit cleanly.
       return state.result !== undefined;
@@ -190,6 +177,27 @@ export function claudeCodeHarness(
       ];
     },
   };
+}
+
+/** The Claude Code event of one line, and its outcome if it is the `result`. */
+function parseLine(
+  line: string,
+  state: ClaudeCodeTurnState,
+): ClaudeCodeEvent | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    state.log("Claude Code printed a line that is not JSON");
+    return undefined;
+  }
+  const event = ClaudeCodeEventSchema.safeParse(parsed);
+  if (!event.success) {
+    state.log("Claude Code printed an event that does not match the contract");
+    return undefined;
+  }
+  if (event.data.type === "result") state.result = outcomeOf(event.data);
+  return event.data;
 }
 
 function outcomeOf(event: ClaudeCodeEvent): TurnOutcome {

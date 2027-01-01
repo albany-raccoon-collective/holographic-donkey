@@ -24,6 +24,7 @@ import {
   AgentRunnerOutputSchema,
   CLAUDE_CODE_CAPABILITIES,
   ClaudeCodeEventSchema,
+  type ClaudeCodeTurnEvent,
   ENV_TOTAL_MAX_BYTES,
   ENV_VALUE_MAX_BYTES,
   EnvNameSchema,
@@ -35,15 +36,11 @@ import {
   type ModelChoice,
   RUNNER_RESTARTED_REASON,
   type RunnerTurnEvent,
-  RunnerTurnEventSchema,
-  type TranscriptEvent,
   type TurnEnded,
   type TurnStart,
-  turnTranscript,
 } from "@holographic-donkey/protocol";
 import { AGENT_PATH_MAX_LENGTH } from "./agent-path.ts";
 import { claudeCodeHarness } from "./claude-code.ts";
-import type { Harness } from "./harness.ts";
 import { AgentRunner, type AgentRunnerOptions, MCP_CONFIG } from "./runner.ts";
 import { listenAgentRunner } from "./server.ts";
 import { TurnLog } from "./turn-log.ts";
@@ -170,14 +167,6 @@ async function childOf(pid: number): Promise<number> {
   return Number(readFileSync(file, "utf8"));
 }
 
-/** The transcript events of one `turn.event` in the `events` shape (#1064). */
-function transcriptOf(m: AgentRunnerOutput): TranscriptEvent[] {
-  if (m.type !== "turn.event" || !("events" in m)) {
-    throw new Error("not a turn.event in the events shape");
-  }
-  return m.events;
-}
-
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -208,23 +197,16 @@ test("a turn sends turn.started, each event unchanged, and turn.ended", async ()
     senderUserId: "user-a",
   });
   const events = conn.messages.flatMap((m) =>
-    m.type === "turn.event" ? transcriptOf(m) : [],
+    m.type === "turn.event" ? [(m as ClaudeCodeTurnEvent).event] : [],
   );
-  // An unknown event type passes through as `raw`; a line that is not an
-  // event does not, and `system/status` gives no event (#1064).
-  expect(events.map((e) => e.kind)).toEqual([
-    "session",
-    "raw",
-    "text",
+  // An unknown event type passes through; a line that is not an event does not.
+  expect(events.map((e) => e.type)).toEqual([
+    "system",
+    "not-a-known-type",
+    "assistant",
     "result",
   ]);
-  expect(events[1] as unknown).toEqual({
-    kind: "raw",
-    parentCallId: null,
-    harness: "claude-code",
-    type: "not-a-known-type",
-    value: { type: "not-a-known-type", detail: 1 },
-  });
+  expect(events[1] as unknown).toEqual({ type: "not-a-known-type", detail: 1 });
   expect(conn.ended("turn-1")[0]).toMatchObject({
     outcome: { status: "completed" },
   });
@@ -276,7 +258,7 @@ test("a turn with resumeSessionId runs claude with --resume", async () => {
   expect(args[args.indexOf("--resume") + 1]).toBe("session-abc");
   const init = conn.messages.find((m) => m.type === "turn.event");
   expect(init).toMatchObject({
-    events: [{ kind: "session", sessionId: "session-abc" }],
+    event: { subtype: "init", session_id: "session-abc" },
   });
 });
 
@@ -1699,8 +1681,7 @@ test("a running turn survives a closed channel, replays missed events in order, 
       m.type === "turn.event"
         ? [
             m.seq,
-            (transcriptOf(m)[0] as { value?: { status?: string } }).value
-              ?.status,
+            ((m as ClaudeCodeTurnEvent).event as { status?: string }).status,
           ]
         : [m.type],
     ),
@@ -2158,28 +2139,22 @@ test("a turn.start with a harness that the runner does not have fails at once an
   expect(claudeRuns()).toEqual([]);
 });
 
-test("each turn.event has the events shape: fromClaudeCode() of one line, and a line with no event takes no seq", async () => {
+test("each turn.event has the old event shape: the Claude Code line, unchanged, until #1140", async () => {
   const lines: string[] = [];
   const conn = connectTo(
     makeRunner({ onHarnessLine: (_turnId, line) => lines.push(line) }),
   );
-  conn.send(start("turn-shape", "tools"));
+  conn.send(start("turn-shape"));
   await until(() => conn.ended("turn-shape").length === 1);
-  const turnEvents = conn.messages.filter((m) => m.type === "turn.event");
+  const turnEvents = conn.messages.filter(
+    (m): m is RunnerTurnEvent => m.type === "turn.event",
+  );
+  // The server masks secrets in the whole line before fromClaudeCode() cuts.
   for (const m of turnEvents) {
-    const parsed = RunnerTurnEventSchema.parse(m);
-    expect("events" in parsed).toBe(true);
-    expect("event" in parsed).toBe(false);
+    expect("event" in m).toBe(true);
+    expect("events" in m).toBe(false);
   }
-  expect(turnEvents.map((m) => (m as RunnerTurnEvent).seq)).toEqual([
-    1, 2, 3, 4, 5,
-  ]);
-  // The user line with 2 tool_result blocks gives 2 events under one seq.
-  expect(
-    turnTranscript(turnEvents[3] as RunnerTurnEvent).map((e) => e.kind),
-  ).toEqual(["tool.result", "tool.result"]);
-  // The same transcript as the old `event` lines give on the server.
-  const oldLines = lines.flatMap((line) => {
+  const contractLines = lines.flatMap((line) => {
     try {
       const event = ClaudeCodeEventSchema.safeParse(JSON.parse(line));
       return event.success ? [event.data] : [];
@@ -2187,19 +2162,61 @@ test("each turn.event has the events shape: fromClaudeCode() of one line, and a 
       return [];
     }
   });
-  expect(oldLines.map((e) => e.type)).toEqual([
-    "system",
-    "system",
-    "not-a-known-type",
-    "assistant",
-    "user",
-    "result",
-  ]);
-  expect(turnEvents.map((m) => turnTranscript(m as RunnerTurnEvent))).toEqual(
-    oldLines
-      .map((event) => fromClaudeCode(event))
-      .filter((events) => events.length > 0),
+  expect(turnEvents.map((m) => ("event" in m ? m.event : undefined))).toEqual(
+    contractLines,
   );
+  expect(turnEvents.map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+});
+
+test("translate() of the claude-code harness gives fromClaudeCode() of each line", () => {
+  const harness = claudeCodeHarness({
+    claudePath: "claude",
+    cwd: "/workspace/repo",
+    anthropicBaseUrl: "http://127.0.0.1:1",
+    apiKeyHelper: "/bin/false",
+  });
+  const logs: string[] = [];
+  const state = harness.newState((line) => logs.push(line));
+  const events = [
+    { type: "system", subtype: "init", session_id: "s-1", model: "fake" },
+    { type: "system", subtype: "status", status: "requesting" },
+    { type: "not-a-known-type", detail: 1 },
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "one" },
+          { type: "tool_result", tool_use_id: "toolu_2", content: "two" },
+        ],
+      },
+      parent_tool_use_id: null,
+      session_id: "s-1",
+    },
+    {
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      session_id: "s-1",
+      result: "done",
+      usage: { input_tokens: 3, output_tokens: 5 },
+    },
+  ].map((event) => ClaudeCodeEventSchema.parse(event));
+  for (const event of events) {
+    expect(harness.translate(JSON.stringify(event), state)).toEqual(
+      fromClaudeCode(event),
+    );
+  }
+  // 2 tool_result blocks give 2 events; system/status gives none.
+  expect(harness.translate(JSON.stringify(events[3]), state)).toHaveLength(2);
+  expect(harness.translate(JSON.stringify(events[1]), state)).toEqual([]);
+  expect(harness.inputDone(state)).toBe(true);
+  expect(harness.translate("not json", state)).toEqual([]);
+  expect(harness.translate('"not an event"', state)).toEqual([]);
+  expect(logs).toEqual([
+    "Claude Code printed a line that is not JSON",
+    "Claude Code printed an event that does not match the contract",
+  ]);
 });
 
 test("the turn outcome is the one of main for a result success, a result error, and an exit with no result", async () => {
@@ -2222,41 +2239,6 @@ test("the turn outcome is the one of main for a result success, a result error, 
     status: "failed",
     reason: "Claude Code exited before it finished the turn (exit code 3).",
   });
-});
-
-test("a harness line with more than TRANSCRIPT_EVENTS_MAX events keeps the first ones under one seq, and logs the count", async () => {
-  const base = claudeCodeHarness({
-    claudePath: fakeClaude,
-    cwd: dir,
-    anthropicBaseUrl: "http://127.0.0.1:1",
-    apiKeyHelper: "/bin/false",
-  });
-  const many: Harness<ReturnType<typeof base.newState>> = {
-    ...base,
-    translate(line, state) {
-      const events = base.translate(line, state);
-      if (events[0]?.kind !== "raw") return events;
-      return Array.from({ length: 70 }, (_, i) => ({
-        ...events[0],
-        type: `copy-${i}`,
-      })) as TranscriptEvent[];
-    },
-  };
-  const logs: string[] = [];
-  const conn = connectTo(
-    makeRunner({ harnesses: [many], log: (line) => logs.push(line) }),
-  );
-  conn.send(start("turn-many"));
-  await until(() => conn.ended("turn-many").length === 1);
-  const raw = conn.messages.find(
-    (m) => m.type === "turn.event" && m.seq === 2,
-  ) as RunnerTurnEvent;
-  const events = turnTranscript(raw);
-  expect(events).toHaveLength(64);
-  expect(events.at(-1)).toMatchObject({ kind: "raw", type: "copy-63" });
-  expect(logs).toContain(
-    "turn turn-many: a Claude Code line gave 70 events; the runner keeps the first 64",
-  );
 });
 
 test("the claude-code harness keeps the session folder of its working directory", () => {

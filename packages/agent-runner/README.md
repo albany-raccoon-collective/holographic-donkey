@@ -40,7 +40,8 @@ A harness is the CLI that runs the turns of a thread (#1035, #1064).
 The runner keeps what all harnesses share: `setpriv`, the env file, `PATH`, the cgroup, the turn log, the replay, `turn.dropped`, and the `turn.*` channel.
 The runner picks the harness with `turnHarness()`: no `harness` is `claude-code`.
 A turn whose harness the runner does not have ends at once as `failed`, and no process starts.
-A line that gives more than `TRANSCRIPT_EVENTS_MAX` events keeps the first ones, and the runner writes one diagnostic line with the count.
+Until #1140, the runner sends each `turn.event` in the old `event` shape (the Claude Code line, from `claudeCodeEvent()`), not the `translate()` result.
+The control plane masks secrets in the whole line before `fromClaudeCode()` cuts text; with the `events` shape, a secret that crosses a cut would keep its start.
 The runner does not write the `files` of a plan yet: a plan with files fails the turn as a start failure.
 
 ## Turns
@@ -56,8 +57,7 @@ The `--model` comes after `HD_CLAUDE_EXTRA_ARGS`, so the turn's model wins, and 
 The `--effort` also comes after `HD_CLAUDE_EXTRA_ARGS`, on every turn, because Claude Code does not keep the effort on `--resume` (#225).
 The runner removes `CLAUDE_CODE_EFFORT_LEVEL` from Claude Code's environment, because that variable wins over `--effort`.
 The runner answers each `runner.hello` with `runner.accepts` and `["effort", "turnIdEnv", "integrations", "harness"]`, the optional `turn.start` fields it uses (#336), and `harnesses: [{ id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES }]` (#1064).
-It sends `turn.started`, then for each stream-json line that matches `ClaudeCodeEventSchema` a sequenced `turn.event` (`seq` starting at 1) in the `events` shape: `fromClaudeCode()` of the line (#1064).
-A line that gives no event, such as `system/status`, sends no `turn.event` and takes no `seq`.
+It sends `turn.started`, then each stream-json line that matches `ClaudeCodeEventSchema` as a sequenced `turn.event` (`seq` starting at 1), unchanged.
 The runner writes each `turn.event` to `<stateDir>/events/` (capped at 64 MiB per turn, keeping the newest events) before sending it, and deletes the turn's event files after `turn.ack`.
 The `system/init` event carries the session ID for the next turn's `--resume`.
 After `result` it closes stdin.

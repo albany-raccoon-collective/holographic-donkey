@@ -482,9 +482,14 @@ describe("the transcript endpoint", () => {
       autoComplete: false,
       events: (start) => (start.text.endsWith("quiet") ? [] : lines(start)),
     });
-    const done = async (text: string, on = threadId) => {
+    const done = async (
+      text: string,
+      on = threadId,
+      during?: () => Promise<void>,
+    ) => {
       const turnId = await send(alice, on, text);
       await until(() => connected.startOf(turnId) !== undefined);
+      await during?.();
       if (!text.endsWith("quiet")) {
         await until(async () => {
           const rows = await h.db.query(
@@ -500,7 +505,36 @@ describe("the transcript endpoint", () => {
     };
     const one = await done("one");
     const quiet = await done(`The token is ${SECRET}, be quiet`);
-    const two = await done("two");
+    // A turn cancelled while queued got no turn.start, so the page has no
+    // item for it.
+    let cancelled = "";
+    const two = await done("two", threadId, async () => {
+      cancelled = await send(alice, threadId, "never sent");
+      expect(await turnStatus(cancelled)).toBe("queued");
+      await h.app.services.turns.cancel(threadId, cancelled);
+      await ended(cancelled);
+    });
+    expect(await turnStatus(cancelled)).toBe("cancelled");
+    expect(connected.startOf(cancelled)).toBeUndefined();
+    // One stored row that gives three events, so a page can end inside it.
+    await h.db.query(
+      "INSERT INTO turn_events (thread_id, turn_id, event) VALUES ($1, $2, $3::text::jsonb)",
+      [
+        threadId,
+        two,
+        JSON.stringify({
+          type: "turn.event",
+          turnId: two,
+          seq: 50,
+          events: ["a", "b", "c"].map((text) => ({
+            kind: "text",
+            parentCallId: null,
+            partId: `part-${text}`,
+            text,
+          })),
+        }),
+      ],
+    );
     await done("elsewhere", other);
     expect(
       (await change(alice, threadId, { harness: "opencode" })).status,
@@ -519,6 +553,7 @@ describe("the transcript endpoint", () => {
       one,
       quiet,
       two,
+      cancelled,
       seeded,
       ref,
       otherTurn,
@@ -555,7 +590,11 @@ describe("the transcript endpoint", () => {
       [f.two, 0, "prompt", sent(f.two)],
       [f.two, 1, "session", undefined],
       [f.two, 2, "text", "Answer to two"],
+      [f.two, 50, "text", "a"],
+      [f.two, 50, "text", "b"],
+      [f.two, 50, "text", "c"],
     ]);
+    expect(page.items.some((item) => item.turnId === f.cancelled)).toBe(false);
     expect(JSON.stringify(page)).not.toContain(SECRET);
     const quietPrompt = page.items.find((item) => item.turnId === f.quiet);
     expect(quietPrompt?.event).toMatchObject({
@@ -566,7 +605,7 @@ describe("the transcript endpoint", () => {
     // One event a page, with the cursor of each page.
     const paged: string[] = [];
     let after: string | undefined;
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 20; i++) {
       const reply = await transcript(token, {
         ref: f.ref,
         limit: "1",
@@ -589,7 +628,7 @@ describe("the transcript endpoint", () => {
     for (const limit of ["2", "3"]) {
       const kinds: string[] = [];
       let cursor: string | undefined;
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 20; i++) {
         const reply = await transcript(token, {
           ref: f.ref,
           limit,
@@ -608,6 +647,9 @@ describe("the transcript endpoint", () => {
     }
     const bad = await transcript(token, { ref: f.ref, after: "nope" });
     expect(bad.status).toBe(400);
+    // A cursor past the last turn.
+    const past = await transcript(token, { ref: f.ref, after: "99.0.0" });
+    expect(past.status).toBe(400);
     // The prompt is the stored turn.start text, not the message again: a
     // turn.start can also hold earlier messages that did not reach the
     // runner (#670).

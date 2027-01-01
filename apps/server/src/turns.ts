@@ -5195,12 +5195,12 @@ export class Turns {
     };
   }
 
-  /** A mask with the thread's current secret values. */
   /** The mask of the thread's secrets, for text that leaves the server (#1142). */
   async maskFor(threadId: string): Promise<SecretMask> {
     return this.secretMask(threadId);
   }
 
+  /** A mask with the thread's current secret values. */
   private async secretMask(threadId: string): Promise<SecretMask> {
     return new SecretMask(await this.deps.secretValues(threadId), SERVER_MASK);
   }

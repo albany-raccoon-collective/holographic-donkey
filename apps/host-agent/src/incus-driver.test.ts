@@ -1815,13 +1815,15 @@ esac
   return path;
 }
 
-/** 51 console lines: boot lines, lines with secrets, a long line, and escapes. */
+/** 52 console lines: boot lines, lines with secrets, a long line, and escapes. */
 const CONSOLE_TEXT = [
   ...Array.from({ length: 44 }, (_, i) => `[  OK  ] boot line ${i}`),
   "cloud-init: token=test-token-not-real",
   "Authorization: Basic dGVzdC1ub3QtcmVhbA==",
   "export API_KEY=test-key-not-real",
   "password: test-password-not-real",
+  // An escape inside the word: the strip must run before the filter.
+  "cloud-init: to\x1b[0mken=test-split-not-real",
   "clone https://ci:test-pw-not-real@github.com/o/r and ghp_testnotreal1",
   `\x1b[0;32m${"y".repeat(500)}\x1b[0m`,
   "[  *** ] A start job is running for systemd-networkd-wait-online",
@@ -1833,6 +1835,7 @@ const secretWords = [
   "test-key-not-real",
   "test-password-not-real",
   "test-pw-not-real",
+  "test-split-not-real",
   "ghp_testnotreal1",
 ];
 
@@ -1840,7 +1843,7 @@ test("consoleTail keeps the last 40 lines without lines that can hold a secret, 
   const lines = consoleTail(CONSOLE_TEXT);
   expect(lines).toHaveLength(CONSOLE_TAIL_LINES);
   expect(CONSOLE_TAIL_LINES).toBe(40);
-  // 51 lines less the 4 secret lines is 47: the tail starts at boot line 7.
+  // 52 lines less the 5 secret lines is 47: the tail starts at boot line 7.
   expect(lines[0]).toBe("[  OK  ] boot line 7");
   expect(lines.at(-1)).toBe(
     "[  *** ] A start job is running for systemd-networkd-wait-online",

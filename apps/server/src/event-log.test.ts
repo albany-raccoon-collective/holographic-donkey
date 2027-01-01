@@ -1027,11 +1027,13 @@ test("a notify on a subthread's turn with husk wakes for a state of the husk tha
   expect(sub.error).toBeUndefined();
   await delivered();
   expect(await wakeTurns(n)).toEqual([]);
-  // The subthread's turn is queued or running: a husk state of the owner's
-  // husk wakes N.
-  expect(["queued", "running"]).toContain(
-    (await statusOf(subTurn))?.status ?? "",
-  );
+  // The subthread's turn runs: a husk state of the owner's husk wakes N.
+  // The test writes the state with SQL, so the start of the turn must be
+  // over first. A start that reads the husk as paused wakes it, and that
+  // gives one more wake line, "running" (#1119).
+  await running(subTurn);
+  await until(() => host.runners.get(huskId)?.running.has(subTurn) === true);
+  await h.app.services.turns.idle();
   await h.db.query("UPDATE husks SET state = 'paused' WHERE id = $1", [huskId]);
   await delivered();
   const lines = (await wakeTurns(n)).flatMap((t) => t.text.split("\n\n"));

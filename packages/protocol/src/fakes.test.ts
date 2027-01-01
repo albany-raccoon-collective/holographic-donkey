@@ -141,7 +141,6 @@ test("the control plane sends a heartbeat every interval until the connection cl
   cp.accept(cpEnd);
   const received: string[] = [];
   const heartbeatTimes: number[] = [];
-  let acceptedAt = 0;
   // Resolves on the second heartbeat, so the test waits on the frames that
   // its assertions need, not on a fixed delay that load can stretch (#1133).
   let secondHeartbeat: () => void = () => {};
@@ -152,12 +151,13 @@ test("the control plane sends a heartbeat every interval until the connection cl
     if (typeof frame !== "string") return;
     const type = JSON.parse(frame).type;
     received.push(type);
-    if (type === "register.accepted") acceptedAt = performance.now();
     if (type === "heartbeat") {
       heartbeatTimes.push(performance.now());
       if (heartbeatTimes.length === 2) secondHeartbeat();
     }
   };
+  // The interval starts after this time, and a timer never fires early.
+  const start = performance.now();
   hostEnd.send(
     encodeControl({
       type: "register",
@@ -179,11 +179,12 @@ test("the control plane sends a heartbeat every interval until the connection cl
     }),
   ]).finally(() => clearTimeout(timer));
   expect(received[0]).toBe("register.accepted");
-  // Heartbeats come one interval apart, not faster. Under load a timer
-  // fires late, never early, so only a lower bound is safe (10 ms slack).
+  // Under load a timer fires late, never early, so only lower bounds from
+  // the start are safe (10 ms slack each). The gap between two ticks is not:
+  // setInterval keeps its schedule, so a late first tick shortens the gap.
   const [first = 0, second = 0] = heartbeatTimes;
-  expect(first - acceptedAt).toBeGreaterThanOrEqual(90);
-  expect(second - first).toBeGreaterThanOrEqual(90);
+  expect(first - start).toBeGreaterThanOrEqual(90);
+  expect(second - start).toBeGreaterThanOrEqual(190);
 
   hostEnd.close();
   await settle();

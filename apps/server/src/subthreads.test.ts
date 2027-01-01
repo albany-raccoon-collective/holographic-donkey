@@ -931,8 +931,28 @@ test("two running turns of two GitHub users in one husk: each named git request 
     expect(reply.identity).toEqual({ kind: "creator", login: user.login });
     return { login: user.login, token: reply.token };
   };
-  // The gh tokens of the turns recorded their logins; see that git tokens
-  // record them too (#764).
+  // The gh token of each turn records its own user's login for its own
+  // thread (#764). The server sets a turn to running before it makes that
+  // token, so bob's row can come after `twoSenders` returns (#1152). Wait for
+  // the rows, else bob's row can come after a DELETE below.
+  const byKey = (rows: { thread_id: string; login: string }[]) =>
+    rows.map((r) => `${r.thread_id} ${r.login}`).sort();
+  const loginRows = async () =>
+    byKey(
+      await h.db.query<{ thread_id: string; login: string }>(
+        "SELECT thread_id, login FROM thread_github_logins",
+      ),
+    );
+  // alice's turns A and `first` record alice's login, bob's turn B records
+  // bob's login, each only for its own thread.
+  const ghLogins = byKey([
+    { thread_id: s, login: "alice-gh" },
+    { thread_id: sub, login: "alice-gh" },
+    { thread_id: sub, login: "bob-gh" },
+  ]);
+  await until(async () => (await loginRows()).length >= 3, 10_000);
+  expect(await loginRows()).toEqual(ghLogins);
+  // See that git tokens record the logins too (#764).
   await h.db.query("DELETE FROM thread_github_logins");
   // A creator row with no user, from before #765, that no request can use:
   // the first mint revokes it.

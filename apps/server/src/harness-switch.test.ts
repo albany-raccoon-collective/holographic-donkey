@@ -37,6 +37,8 @@ import {
 let h: Harness;
 afterEach(() => h?.close());
 
+const SECRET = "test-token-not-real-7f3a9c";
+
 const OPENCODE: RunnerHarness = {
   id: "opencode",
   capabilities: { ...CLAUDE_CODE_CAPABILITIES, subscriptionCredential: false },
@@ -468,22 +470,36 @@ describe("the transcript endpoint", () => {
     const projectId = await project(alice);
     const threadId = await thread(alice, projectId);
     const other = await thread(alice, projectId);
-    const connected = await host({ autoComplete: false });
+    // A project secret, so that the page must mask it in a prompt (#1142).
+    const secret = await alice.client.req(
+      "PUT",
+      `/api/projects/${projectId}/secrets/API_TOKEN`,
+      { value: SECRET },
+    );
+    expect(secret.status).toBe(200);
+    // A turn with "quiet" in its text prints no line.
+    const connected = await host({
+      autoComplete: false,
+      events: (start) => (start.text.endsWith("quiet") ? [] : lines(start)),
+    });
     const done = async (text: string, on = threadId) => {
       const turnId = await send(alice, on, text);
       await until(() => connected.startOf(turnId) !== undefined);
-      await until(async () => {
-        const rows = await h.db.query(
-          "SELECT 1 FROM turn_events WHERE turn_id = $1 AND event->>'type' = 'turn.event'",
-          [turnId],
-        );
-        return rows.length >= 2;
-      });
+      if (!text.endsWith("quiet")) {
+        await until(async () => {
+          const rows = await h.db.query(
+            "SELECT 1 FROM turn_events WHERE turn_id = $1 AND event->>'type' = 'turn.event'",
+            [turnId],
+          );
+          return rows.length >= 2;
+        });
+      }
       connected.finish();
       await ended(turnId);
       return turnId;
     };
     const one = await done("one");
+    const quiet = await done(`The token is ${SECRET}, be quiet`);
     const two = await done("two");
     await done("elsewhere", other);
     expect(
@@ -501,6 +517,7 @@ describe("the transcript endpoint", () => {
       threadId,
       other,
       one,
+      quiet,
       two,
       seeded,
       ref,
@@ -519,15 +536,33 @@ describe("the transcript endpoint", () => {
     expect(page.nextCursor).toBeNull();
     const summary = page.items.map((item) => [
       item.turnId,
+      item.seq,
       item.event.kind,
-      item.event.kind === "text" ? item.event.text : undefined,
+      item.event.kind === "text" || item.event.kind === "prompt"
+        ? item.event.text
+        : undefined,
     ]);
+    // Each turn starts with its seq 0 prompt: the text of its turn.start.
+    // The quiet turn has no stored events, but has its prompt, masked.
+    const sent = (turnId: string) => f.connected.startOf(turnId)?.text;
+    expect(sent(f.one)).toContain("one");
+    expect(sent(f.quiet)).toContain(SECRET);
     expect(summary).toEqual([
-      [f.one, "session", undefined],
-      [f.one, "text", "Answer to one"],
-      [f.two, "session", undefined],
-      [f.two, "text", "Answer to two"],
+      [f.one, 0, "prompt", sent(f.one)],
+      [f.one, 1, "session", undefined],
+      [f.one, 2, "text", "Answer to one"],
+      [f.quiet, 0, "prompt", expect.not.stringContaining(SECRET)],
+      [f.two, 0, "prompt", sent(f.two)],
+      [f.two, 1, "session", undefined],
+      [f.two, 2, "text", "Answer to two"],
     ]);
+    expect(JSON.stringify(page)).not.toContain(SECRET);
+    const quietPrompt = page.items.find((item) => item.turnId === f.quiet);
+    expect(quietPrompt?.event).toMatchObject({
+      kind: "prompt",
+      parentCallId: null,
+      text: expect.stringContaining(", be quiet"),
+    });
     // One event a page, with the cursor of each page.
     const paged: string[] = [];
     let after: string | undefined;
@@ -540,13 +575,58 @@ describe("the transcript endpoint", () => {
       expect(reply.status).toBe(200);
       const next = TranscriptPageSchema.parse(await reply.json());
       expect(next.items.length).toBe(1);
-      paged.push(`${next.items[0]?.turnId}:${next.items[0]?.event.kind}`);
+      paged.push(
+        `${next.items[0]?.turnId}:${next.items[0]?.seq}:${next.items[0]?.event.kind}`,
+      );
       if (next.nextCursor === null) break;
       after = next.nextCursor;
     }
-    expect(paged).toEqual(summary.map(([turnId, kind]) => `${turnId}:${kind}`));
+    // The cursor moves across each seq 0 item, also of a turn with no events.
+    expect(paged).toEqual(
+      summary.map(([turnId, seq, kind]) => `${turnId}:${seq}:${kind}`),
+    );
+    // Pages of 2 and 3 cross the turns at other places.
+    for (const limit of ["2", "3"]) {
+      const kinds: string[] = [];
+      let cursor: string | undefined;
+      for (let i = 0; i < 10; i++) {
+        const reply = await transcript(token, {
+          ref: f.ref,
+          limit,
+          ...(cursor && { after: cursor }),
+        });
+        const next = TranscriptPageSchema.parse(await reply.json());
+        kinds.push(
+          ...next.items.map(
+            (item) => `${item.turnId}:${item.seq}:${item.event.kind}`,
+          ),
+        );
+        if (next.nextCursor === null) break;
+        cursor = next.nextCursor;
+      }
+      expect(kinds).toEqual(paged);
+    }
     const bad = await transcript(token, { ref: f.ref, after: "nope" });
     expect(bad.status).toBe(400);
+    // The prompt is the stored turn.start text, not the message again: a
+    // turn.start can also hold earlier messages that did not reach the
+    // runner (#670).
+    const [stored] = await h.db.query<{ start_text: string }>(
+      "SELECT start_text FROM turns WHERE id = $1",
+      [f.one],
+    );
+    expect(stored?.start_text).toBe(sent(f.one) as string);
+    await h.db.query("UPDATE turns SET start_text = $2 WHERE id = $1", [
+      f.one,
+      "The text that turn.start had",
+    ]);
+    const again1 = TranscriptPageSchema.parse(
+      await (await transcript(token, { ref: f.ref, limit: "1" })).json(),
+    );
+    expect(again1.items[0]?.event).toMatchObject({
+      kind: "prompt",
+      text: "The text that turn.start had",
+    });
     // A resend of turn.start, as after a channel reconnect, decides the seed
     // again: it keeps the turn's ref, and the endpoint still takes it.
     const again = await turnSeed(h.db, f.seeded);

@@ -10,9 +10,15 @@ import {
   type TurnTokenClaims,
 } from "@holographic-donkey/protocol";
 import { safeEqual } from "./crypto.ts";
-import { type Db, one } from "./db.ts";
+import { type Db, one, type Row } from "./db.ts";
 import type { Logger } from "./log.ts";
 import { transcriptOf } from "./transcript.ts";
+import {
+  HEADER_COLUMNS,
+  HEADER_JOINS,
+  harnessText,
+  headerSource,
+} from "./turns.ts";
 
 // A harness switch in the control plane (#1087, #1061 part 2).
 //
@@ -168,96 +174,129 @@ export function harnessChangedNotice(
   return `${username} changed the harness from ${from} to ${to}. The next turn rebuilds the session from the transcript. Earlier thinking is not carried over.`;
 }
 
-const CURSOR = /^(\d{1,19})\.(\d{1,4})$/;
+const CURSOR = /^(\d{1,9})\.(\d{1,19})\.(\d{1,4})$/;
 
 /** The rows that one read of a page gets. */
 const ROW_BATCH = 200;
 
 /**
- * One page of the transcript of a seed turn: the transcript events of the
- * thread's turns before it, in `turn_events` order. The turns of a thread
- * run one at a time, so that order is oldest turn first, and in each turn by
- * `seq`. `part.delta` is left out, and each `tool.result` is cut. The events
- * are as stored, so a secret in them is masked (`Turns.masked`).
+ * One page of the transcript of a seed turn: each earlier turn of the thread
+ * that got a `turn.start`, oldest first (#1142). Each turn starts with its
+ * `seq` 0 prompt item: the `turn.start.text` that the control plane sent, or,
+ * for a turn from before that text was stored, the message with its header
+ * line. Then come the transcript events of its stored rows, by `seq`.
+ * `part.delta` is left out, and each `tool.result` is cut. The events are as
+ * stored, which the server masked at ingest (`Turns.masked`). `mask` masks
+ * the prompt text with the thread's secrets.
  *
- * The cursor `<row seq>.<index>` names the last event that a page gave: its
- * `turn_events` row and its place among the events of that row.
+ * The cursor `<turn>.<row seq>.<index>` names the last item that a page
+ * gave: the place of its turn in the list, its `turn_events` row (0 for the
+ * prompt item), and its place among the events of that row. The list of
+ * earlier turns does not change while the seed turn runs.
  */
 export async function transcriptPage(
   db: Db,
   seedTurnId: string,
   threadId: string,
   limit: number,
-  after?: string,
+  after: string | undefined,
+  mask: (text: string) => string,
 ): Promise<TranscriptPage | "bad-cursor"> {
-  let fromRow = 0;
-  let skipThrough = -1;
+  let cursor: { turn: number; row: number; index: number } | undefined;
   if (after !== undefined) {
     const match = CURSOR.exec(after);
     if (!match) return "bad-cursor";
-    fromRow = Number(match[1]);
-    skipThrough = Number(match[2]);
-    if (!Number.isSafeInteger(fromRow)) return "bad-cursor";
+    cursor = {
+      turn: Number(match[1]),
+      row: Number(match[2]),
+      index: Number(match[3]),
+    };
+    if (!Number.isSafeInteger(cursor.row)) return "bad-cursor";
   }
+  const turns = await db.query<Row & { id: string }>(
+    `SELECT t.id, t.start_text, m.text, ${HEADER_COLUMNS}
+     FROM turns t JOIN turns seed ON seed.id = $2
+     JOIN messages m ON m.turn_id = t.id ${HEADER_JOINS}
+     WHERE t.thread_id = $1 AND (t.queued_at, t.id) < (seed.queued_at, seed.id)
+       AND (t.start_text IS NOT NULL OR t.husk_id IS NOT NULL)
+     ORDER BY t.queued_at, t.id`,
+    [threadId, seedTurnId],
+  );
+  if (cursor && cursor.turn >= turns.length) return "bad-cursor";
   const items: TranscriptPageItem[] = [];
   let bytes = 0;
   let last: string | null = null;
-  let rowFrom = fromRow;
-  let inclusive = after !== undefined;
-  for (;;) {
-    const rows = await db.query<{
-      seq: string | number;
-      turn_id: string;
-      event: unknown;
-    }>(
-      `SELECT e.seq, e.turn_id, e.event FROM turn_events e
-       WHERE e.thread_id = $1 AND ${inclusive ? "e.seq >= $2" : "e.seq > $2"}
-         AND e.turn_id IN (
-           SELECT p.id FROM turns p, turns s
-           WHERE s.id = $3 AND p.thread_id = $1
-             AND (p.queued_at, p.id) < (s.queued_at, s.id))
-       ORDER BY e.seq LIMIT ${ROW_BATCH}`,
-      [threadId, rowFrom, seedTurnId],
-    );
-    for (const row of rows) {
-      const rowSeq = Number(row.seq);
-      const stored = (
-        typeof row.event === "string" ? JSON.parse(row.event) : row.event
-      ) as { seq?: unknown };
-      const lineSeq =
-        typeof stored?.seq === "number" &&
-        Number.isInteger(stored.seq) &&
-        stored.seq >= 1
-          ? stored.seq
-          : rowSeq;
-      const events = transcriptOf(row.event).filter(
-        (event) => event.kind !== "part.delta",
-      );
-      for (const [index, event] of events.entries()) {
-        if (rowSeq === fromRow && index <= skipThrough) continue;
-        const item: TranscriptPageItem = {
-          turnId: row.turn_id,
-          seq: lineSeq,
-          event: event.kind === "tool.result" ? cutToolResult(event) : event,
-        };
-        const size = Buffer.byteLength(JSON.stringify(item));
-        // A full page names the last event it gave. One more event is
-        // left, so the cursor is not null.
-        if (
-          items.length >= limit ||
-          (items.length > 0 && bytes + size > TRANSCRIPT_PAGE_SOFT_MAX_BYTES)
-        ) {
-          return { items, nextCursor: last };
-        }
-        items.push(item);
-        bytes += size;
-        last = `${rowSeq}.${index}`;
-      }
+  /** Adds an item, or returns false when the page is full. */
+  const add = (item: TranscriptPageItem, place: string): boolean => {
+    const size = Buffer.byteLength(JSON.stringify(item));
+    if (
+      items.length >= limit ||
+      (items.length > 0 && bytes + size > TRANSCRIPT_PAGE_SOFT_MAX_BYTES)
+    ) {
+      return false;
     }
-    if (rows.length < ROW_BATCH) return { items, nextCursor: null };
-    rowFrom = Number(rows.at(-1)?.seq);
-    inclusive = false;
+    items.push(item);
+    bytes += size;
+    last = place;
+    return true;
+  };
+  // A full page names the last item it gave. One more item is left, so
+  // the cursor is not null.
+  const full = (): TranscriptPage => ({ items, nextCursor: last });
+  for (let place = cursor?.turn ?? 0; place < turns.length; place++) {
+    const turn = turns[place] as Row & { id: string };
+    const here = cursor?.turn === place ? cursor : undefined;
+    if (!here) {
+      const text =
+        (turn.start_text as string | null) ??
+        harnessText(turn.text as string, headerSource(turn));
+      const prompt: TranscriptPageItem = {
+        turnId: turn.id,
+        seq: 0,
+        event: { kind: "prompt", parentCallId: null, text: mask(text) },
+      };
+      if (!add(prompt, `${place}.0.0`)) return full();
+    }
+    let rowFrom = here?.row ?? 0;
+    let inclusive = here !== undefined && here.row > 0;
+    for (;;) {
+      const rows = await db.query<{ seq: string | number; event: unknown }>(
+        `SELECT seq, event FROM turn_events
+         WHERE thread_id = $1 AND turn_id = $2
+           AND ${inclusive ? "seq >= $3" : "seq > $3"}
+         ORDER BY seq LIMIT ${ROW_BATCH}`,
+        [threadId, turn.id, rowFrom],
+      );
+      for (const row of rows) {
+        const rowSeq = Number(row.seq);
+        const stored = (
+          typeof row.event === "string" ? JSON.parse(row.event) : row.event
+        ) as { seq?: unknown };
+        const lineSeq =
+          typeof stored?.seq === "number" &&
+          Number.isInteger(stored.seq) &&
+          stored.seq >= 1
+            ? stored.seq
+            : rowSeq;
+        const events = transcriptOf(row.event).filter(
+          (event) => event.kind !== "part.delta",
+        );
+        for (const [index, event] of events.entries()) {
+          if (here && rowSeq === here.row && index <= here.index) continue;
+          const item: TranscriptPageItem = {
+            turnId: turn.id,
+            seq: lineSeq,
+            event: event.kind === "tool.result" ? cutToolResult(event) : event,
+          };
+          if (!add(item, `${place}.${rowSeq}.${index}`)) return full();
+        }
+      }
+      if (rows.length < ROW_BATCH) break;
+      rowFrom = Number(rows.at(-1)?.seq);
+      inclusive = false;
+    }
   }
+  return { items, nextCursor: null };
 }
 
 /**
@@ -273,6 +312,8 @@ export async function serveTranscript(
     db: Db;
     log: Logger;
     lookupToken: (token: string) => Promise<TurnTokenClaims | undefined>;
+    /** The mask of a thread's secrets, for the prompt texts. */
+    maskFor: (threadId: string) => Promise<{ text(value: string): string }>;
   },
 ): Promise<Response> {
   const headers = { "cache-control": "no-store" };
@@ -314,12 +355,14 @@ export async function serveTranscript(
   ) {
     return new Response("Not found.", { status: 404, headers });
   }
+  const mask = await deps.maskFor(claims.threadId);
   const page = await transcriptPage(
     deps.db,
     claims.turnId,
     claims.threadId,
     query.data.limit,
     query.data.after,
+    (text) => mask.text(text),
   );
   if (page === "bad-cursor") {
     return new Response("Bad cursor.", { status: 400, headers });

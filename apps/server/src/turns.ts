@@ -674,7 +674,7 @@ export type HeaderSource =
  * or undefined for a message from GitHub, or from a person on an unknown
  * path.
  */
-const headerSource = (row: Row): HeaderSource | undefined => {
+export const headerSource = (row: Row): HeaderSource | undefined => {
   if (row.source === "person" && row.via === "web") {
     return { via: "web", username: (row.sender_username as string) ?? "" };
   }
@@ -707,11 +707,11 @@ const headerSource = (row: Row): HeaderSource | undefined => {
 };
 
 /** The columns and joins of `headerSource`, for a message `m`. */
-const HEADER_COLUMNS = `m.source, m.source_thread_id, s.title, m.source_peer_ref,
+export const HEADER_COLUMNS = `m.source, m.source_thread_id, s.title, m.source_peer_ref,
   m.source_peer_message_id, m.peer_in_reply_to, hp.name AS peer_name,
   hu.username AS peer_owner, m.via, m.via_token_id, m.via_token_name,
   mu.username AS sender_username`;
-const HEADER_JOINS = `LEFT JOIN threads s ON s.id = m.source_thread_id AND m.source = 'agent'
+export const HEADER_JOINS = `LEFT JOIN threads s ON s.id = m.source_thread_id AND m.source = 'agent'
   LEFT JOIN peers hp ON hp.id = m.source_peer_id AND m.source = 'peer'
   LEFT JOIN users hu ON hu.id = hp.owner_user_id
   LEFT JOIN users mu ON mu.id = m.sender_user_id AND m.via IS NOT NULL`;
@@ -4554,6 +4554,12 @@ export class Turns {
     if ((first || needsReport) && !this.unsent.delete(turnId)) return;
     const sent = this.write(huskId, message);
     if (!sent) return;
+    // The text that the runner got, for the seq 0 item of the turn in a
+    // transcript page (#1142). A resend builds the same text.
+    await this.deps.db.query("UPDATE turns SET start_text = $2 WHERE id = $1", [
+      turnId,
+      message.text,
+    ]);
     if (message.turnIdEnv === true) {
       // After the write: until this update, the pump does not run another
       // turn beside this one (#617).
@@ -5190,6 +5196,11 @@ export class Turns {
   }
 
   /** A mask with the thread's current secret values. */
+  /** The mask of the thread's secrets, for text that leaves the server (#1142). */
+  async maskFor(threadId: string): Promise<SecretMask> {
+    return this.secretMask(threadId);
+  }
+
   private async secretMask(threadId: string): Promise<SecretMask> {
     return new SecretMask(await this.deps.secretValues(threadId), SERVER_MASK);
   }

@@ -27,3 +27,6 @@ ALTER TABLE turns ADD COLUMN seed_noticed boolean NOT NULL DEFAULT false;
 -- Start fresh until the next session of the thread: the spawn after it has
 -- no backup, but its next turn is not a seed turn.
 ALTER TABLE threads ADD COLUMN fresh_started boolean NOT NULL DEFAULT false;
+-- The `turn.start.text` that the control plane sent for the turn (#1142): the
+-- `seq` 0 prompt item of the turn in a transcript page.
+ALTER TABLE turns ADD COLUMN start_text text;

@@ -942,6 +942,7 @@ export function createApp(deps: AppDeps): App {
             db,
             log,
             lookupToken: (token) => turns.lookupToken(token),
+            maskFor: (threadId) => turns.maskFor(threadId),
           });
         } catch (error) {
           log.error("request failed", { route, error });

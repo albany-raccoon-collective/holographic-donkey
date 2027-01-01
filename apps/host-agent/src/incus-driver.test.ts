@@ -1917,9 +1917,7 @@ test("a spawn whose two boots time out fails with a message that names two tries
     log: (message) => logged.push(message),
   });
   writeFileSync(log, "");
-  const error = await driver
-    .spawn("husk-1", "tpl-a", size)
-    .catch((e) => e as JobFailure);
+  const error = await driver.spawn("husk-1", "tpl-a", size).catch((e) => e);
   const name = vmName("husk-1");
   expect(error).toBeInstanceOf(JobFailure);
   expect(error.code).toBe("timeout");

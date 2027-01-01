@@ -99,6 +99,7 @@ type Turn = {
 };
 type Thread = {
   id: string; projectId: string; repo: string | null; title: string; // repo: null for a project with no repo (#1032)
+  url?: string; // the thread's web page, `<WEB_ORIGIN>/threads/<id>`, with one "/" after the origin (#1135). The server sends it in each thread view; the page still checks access. Optional, for a server before #1135.
   creatorUserId: string; members: User[];
   parentThreadId: string | null; // the thread whose agent started this thread in a husk call (#370); null for a thread that a person started. For display and cleanup only: nothing goes from a parent to its children.
   depth: number; // the distance to the farthest ancestor (#371): 0 for a thread that a person started, else the parent's depth plus 1 when a husk call starts it. Depth has no cap.
@@ -346,6 +347,7 @@ A `send` token gets the `read` tools and the `send` tools.
 type ThreadItem = {
   id: string;
   title: string;
+  url: string; // Thread.url (#1135)
   kind: "thread" | "subthread"; // Thread.kind
   huskThreadId: string | null; // Thread.huskThreadId
   parentThreadId: string | null; // Thread.parentThreadId

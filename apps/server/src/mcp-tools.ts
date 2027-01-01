@@ -1141,6 +1141,7 @@ const LIST_VIEW_ROUND = 40;
 const listItem = (t: Awaited<ReturnType<typeof listedViews>>[number]) => ({
   id: t.id,
   title: t.title,
+  url: t.url,
   kind: t.kind,
   huskThreadId: t.huskThreadId,
   parentThreadId: t.parentThreadId,

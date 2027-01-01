@@ -4707,8 +4707,14 @@ describe("API shapes (#38)", () => {
     );
     // A read of one thread has the wakes (#771). They are optional fields,
     // so a view without them still parses. A view without `harness` parses
-    // as `claude-code` (#1062).
-    const optional = ["pendingWakeups", "threadSubscriptions", "harness"];
+    // as `claude-code` (#1062). A view from a server before #1135 has no
+    // `url`.
+    const optional = [
+      "pendingWakeups",
+      "threadSubscriptions",
+      "harness",
+      "url",
+    ];
     expect(thread.pendingWakeups).toEqual([]);
     expect(thread.threadSubscriptions).toEqual([]);
     for (const key of Object.keys(thread)) {

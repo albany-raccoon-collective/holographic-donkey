@@ -9,13 +9,18 @@ import {
 } from "./agent-events.ts";
 import { recordedAgentEvents, streamJsonExamples } from "./fixtures.ts";
 import {
+  cutToolResult,
+  cutUtf8,
   rawEvent,
   rawValueBytes,
   TRANSCRIPT_EVENTS_MAX,
   TRANSCRIPT_RAW_MAX_BYTES,
+  TRANSCRIPT_SUMMARY_MAX_BYTES,
+  TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES,
   type TranscriptEvent,
   TranscriptEventSchema,
   TranscriptUsageSchema,
+  toolOutputBytes,
 } from "./transcript.ts";
 import {
   claudeCodeToolKind,
@@ -206,6 +211,162 @@ describe("TranscriptEventSchema", () => {
       TranscriptUsageSchema.safeParse({ input: 0, output: 0, cacheRead: -1 })
         .success,
     ).toBe(false);
+  });
+});
+
+describe("tool.result output limit (#1086)", () => {
+  const MAX = TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES;
+  const result = (output: unknown, extra: object = {}) => ({
+    kind: "tool.result",
+    parentCallId: null,
+    callId: "call_1",
+    output,
+    isError: false,
+    ...extra,
+  });
+  const parses = (value: unknown) =>
+    TranscriptEventSchema.safeParse(value).success;
+
+  test("the limit is 256 KiB", () => {
+    expect(MAX).toBe(256 * 1024);
+  });
+
+  test("a tool.result without truncated parses, as before #1086", () => {
+    expect(parses(result("a.txt\n"))).toBe(true);
+    expect(parses(result([{ type: "text", text: "a" }]))).toBe(true);
+  });
+
+  test("an output at the limit parses; one byte over is refused, also with truncated", () => {
+    expect(parses(result("a".repeat(MAX)))).toBe(true);
+    expect(parses(result("a".repeat(MAX + 1)))).toBe(false);
+    expect(parses(result("a".repeat(MAX + 1), { truncated: true }))).toBe(
+      false,
+    );
+    // The limit counts UTF-8 bytes, not characters: "é" is 2 bytes.
+    expect(parses(result("é".repeat(MAX / 2)))).toBe(true);
+    expect(parses(result(`${"é".repeat(MAX / 2)}a`))).toBe(false);
+  });
+
+  test("a list output counts the sum of its text parts, and an image counts 0", () => {
+    const half = { type: "text", text: "a".repeat(MAX / 2) } as const;
+    const image = { type: "image", mimeType: "image/png" } as const;
+    expect(parses(result([half, image, half]))).toBe(true);
+    expect(parses(result([half, half, { type: "text", text: "a" }]))).toBe(
+      false,
+    );
+    expect(toolOutputBytes([half, image])).toBe(MAX / 2);
+  });
+
+  test("truncated is only true", () => {
+    expect(parses(result("a", { truncated: true }))).toBe(true);
+    expect(parses(result("a", { truncated: false }))).toBe(false);
+    expect(parses(result("a", { truncated: "yes" }))).toBe(false);
+  });
+
+  test("cutToolResult keeps an output that fits as it is", () => {
+    const fits = result("a".repeat(MAX)) as Parameters<typeof cutToolResult>[0];
+    expect(cutToolResult(fits)).toBe(fits);
+  });
+
+  test("cutToolResult cuts a long string to the limit and sets truncated", () => {
+    const cut = cutToolResult(
+      result(`${"a".repeat(MAX)}tail`) as Parameters<typeof cutToolResult>[0],
+    );
+    expect(cut.truncated).toBe(true);
+    expect(cut.output).toBe("a".repeat(MAX));
+    expect(parses(cut)).toBe(true);
+  });
+
+  test("cutToolResult never cuts a UTF-8 character or a surrogate pair in two", () => {
+    // "é" is 2 bytes and "😀" is 4 bytes (2 UTF-16 units).
+    const odd = cutToolResult(
+      result(`a${"é".repeat(MAX)}`) as Parameters<typeof cutToolResult>[0],
+    );
+    expect(odd.output).toBe(`a${"é".repeat(MAX / 2 - 1)}`);
+    const emoji = cutToolResult(
+      result(`ab${"😀".repeat(MAX)}`) as Parameters<typeof cutToolResult>[0],
+    );
+    expect(emoji.output).toBe(`ab${"😀".repeat(MAX / 4 - 1)}`);
+    expect(parses(odd)).toBe(true);
+    expect(parses(emoji)).toBe(true);
+    // A lone high surrogate is 3 bytes of UTF-8, so 4 bytes could hold "a" and half of "😀".
+    expect(cutUtf8("a😀", 4)).toBe("a");
+    expect(cutUtf8("a😀", 5)).toBe("a😀");
+  });
+
+  test("cutToolResult keeps list parts in order, cuts the part over the limit, and drops the rest", () => {
+    const image = { type: "image", mimeType: "image/png" } as const;
+    const cut = cutToolResult(
+      result([
+        { type: "text", text: "a".repeat(MAX - 10) },
+        image,
+        { type: "text", text: "b".repeat(20) },
+        image,
+        { type: "text", text: "c" },
+      ]) as Parameters<typeof cutToolResult>[0],
+    );
+    expect(cut).toEqual(
+      result(
+        [
+          { type: "text", text: "a".repeat(MAX - 10) },
+          image,
+          { type: "text", text: "b".repeat(10) },
+        ],
+        { truncated: true },
+      ) as typeof cut,
+    );
+    expect(parses(cut)).toBe(true);
+  });
+
+  test("fromClaudeCode cuts a tool_result over the limit, so an old row still parses", () => {
+    const line = {
+      ...streamJsonExamples.userToolResult,
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "toolu_a",
+            content: "x".repeat(MAX + 100),
+          },
+        ],
+      },
+    };
+    const [event] = fromClaudeCode(cc(line));
+    expect(event).toMatchObject({
+      kind: "tool.result",
+      output: "x".repeat(MAX),
+      truncated: true,
+    });
+    expect(parses(event)).toBe(true);
+  });
+});
+
+describe("compaction summary (#1086)", () => {
+  const end = {
+    kind: "compaction",
+    parentCallId: null,
+    phase: "end",
+    trigger: "auto",
+  } as const;
+  const parses = (value: unknown) =>
+    TranscriptEventSchema.safeParse(value).success;
+
+  test("a compaction with a summary parses, and one without it still parses", () => {
+    const value = { ...end, summary: "We fixed the login bug." };
+    expect(TranscriptEventSchema.parse(value)).toEqual(value);
+    expect(parses(end)).toBe(true);
+  });
+
+  test("a summary over the limit, or not a string, is refused", () => {
+    expect(TRANSCRIPT_SUMMARY_MAX_BYTES).toBe(256 * 1024);
+    expect(
+      parses({ ...end, summary: "a".repeat(TRANSCRIPT_SUMMARY_MAX_BYTES) }),
+    ).toBe(true);
+    expect(
+      parses({ ...end, summary: "a".repeat(TRANSCRIPT_SUMMARY_MAX_BYTES + 1) }),
+    ).toBe(false);
+    expect(parses({ ...end, summary: 1 })).toBe(false);
   });
 });
 

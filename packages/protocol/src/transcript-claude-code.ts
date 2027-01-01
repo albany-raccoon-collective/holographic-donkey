@@ -9,6 +9,7 @@ import {
   UserEventSchema,
 } from "./agent-events.ts";
 import {
+  cutToolResult,
   type ResultPart,
   rawEvent,
   type ToolKind,
@@ -277,7 +278,7 @@ function fromUser(event: ClaudeCodeEvent): TranscriptEvent[] {
       return { kind: "prompt", parentCallId, text: block.text };
     }
     if (isToolResult(block)) {
-      return {
+      return cutToolResult({
         kind: "tool.result",
         parentCallId,
         callId: block.tool_use_id,
@@ -286,7 +287,7 @@ function fromUser(event: ClaudeCodeEvent): TranscriptEvent[] {
             ? block.content
             : block.content.map(resultPart),
         isError: block.is_error === true,
-      };
+      });
     }
     return rawEvent(HARNESS, `user/${block.type}`, block, parentCallId);
   });

@@ -3,6 +3,7 @@ import { DEFAULT_HARNESS, type Harness, HarnessSchema } from "./harness.ts";
 import { IntegrationNameSchema } from "./host-protocol.ts";
 import { IdSchema } from "./projects.ts";
 import { TRANSCRIPT_EVENTS_MAX, TranscriptEventSchema } from "./transcript.ts";
+import { TurnSeedSchema } from "./transcript-seed.ts";
 
 // Claude Code stream-json events, as Claude Code 2.1.337 prints them with
 // `--output-format stream-json --verbose`. Only the fields the web UI needs are
@@ -360,6 +361,17 @@ export const TurnStartSchema = z.strictObject({
    * for an older runner, which then runs Claude Code.
    */
   harness: HarnessSchema.optional(),
+  /**
+   * A seed turn (#1061, #1086): the runner rebuilds a new session of the
+   * turn's harness from the thread's transcript before it runs the turn
+   * (`TurnSeedSchema`, `TRANSCRIPT_ENDPOINT`). Absent means no seed, so a
+   * message from an older control plane still parses. The control plane
+   * sends it only to a runner that lists `seed` in `turnStartFields`, and
+   * must not send a seed turn to a runner that does not list it, because
+   * `withAcceptedFields` drops the field and that runner then starts a new
+   * session with no context.
+   */
+  seed: TurnSeedSchema.optional(),
 });
 export type TurnStart = z.infer<typeof TurnStartSchema>;
 
@@ -380,6 +392,7 @@ export const TURN_START_OPTIONAL_FIELDS = [
   "turnIdEnv",
   "integrations",
   "harness",
+  "seed",
 ] as const;
 export type TurnStartOptionalField =
   (typeof TURN_START_OPTIONAL_FIELDS)[number];

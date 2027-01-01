@@ -1379,7 +1379,13 @@ describe("turns over an agent-events channel", () => {
     ]);
     expect(events.received[0]).toEqual({
       type: "runner.accepts",
-      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+      turnStartFields: [
+        "effort",
+        "turnIdEnv",
+        "integrations",
+        "harness",
+        "seed",
+      ],
     });
     expect(runner.efforts.get("turn-1")).toBe("high");
     expect(runner.refusedStarts).toEqual([]);
@@ -1438,7 +1444,13 @@ describe("turns over an agent-events channel", () => {
     await settle();
     expect(events.received[0]).toEqual({
       type: "runner.accepts",
-      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+      turnStartFields: [
+        "effort",
+        "turnIdEnv",
+        "integrations",
+        "harness",
+        "seed",
+      ],
       harnesses: [
         { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
         opencode,
@@ -1460,7 +1472,13 @@ describe("turns over an agent-events channel", () => {
     await settle();
     expect(olderEvents.received[0]).toEqual({
       type: "runner.accepts",
-      turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+      turnStartFields: [
+        "effort",
+        "turnIdEnv",
+        "integrations",
+        "harness",
+        "seed",
+      ],
     });
     expect(older.runner.refusedStarts).toEqual(["turn-1"]);
     expect(older.runner.harnesses.get("turn-2")).toBe("claude-code");

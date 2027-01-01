@@ -52,6 +52,7 @@ import type {
 import type { RelayWakeRequest } from "./husk.ts";
 import type { JsonRpcCall } from "./json-rpc.ts";
 import { type GithubTokenRequest, generateTurnToken } from "./projects.ts";
+import type { TurnSeed } from "./transcript-seed.ts";
 import { checkProtocolVersion, PROTOCOL_VERSION } from "./versioning.ts";
 import {
   decodeControlPlaneMessage,
@@ -1205,6 +1206,8 @@ export class FakeAgentRunner {
   readonly integrations = new Map<string, IntegrationName[] | undefined>();
   /** The harness of each turn ID's `turn.start` (`turnHarness`), as the runner started it (#1062). */
   readonly harnesses = new Map<string, Harness>();
+  /** The `seed` of each turn ID's `turn.start`, or undefined if it had none (#1086). */
+  readonly seeds = new Map<string, TurnSeed | undefined>();
   /** Turns whose Claude Code process is running. */
   readonly running = new Set<string>();
   /** Every `turn.ack` turn ID received, in order. */
@@ -1352,6 +1355,7 @@ export class FakeAgentRunner {
         this.ghTokens.set(message.turnId, message.ghToken);
         this.integrations.set(message.turnId, message.integrations);
         this.harnesses.set(message.turnId, harness);
+        this.seeds.set(message.turnId, message.seed);
         this.running.add(message.turnId);
         this.liveTurns.add(message.turnId);
         const started: TurnStarted = {

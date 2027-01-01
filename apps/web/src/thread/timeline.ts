@@ -1,21 +1,22 @@
 import {
   type AgentEvent,
   AgentEventSchema,
-  type ClaudeCodeEvent,
-  type ClaudeCodeTurnEvent,
-  type Usage as ClaudeUsage,
-  type ContentBlock,
+  type ResultPart,
+  type TranscriptEvent,
+  type TranscriptUsage,
   type TurnOutcome,
+  turnTranscript,
 } from "@holographic-donkey/protocol";
 
 // Turns the agent event stream of one thread into the turns the thread view
-// shows. Every message is checked with `AgentEventSchema` first. Nothing here
-// throws on input: a message that fails the check becomes a notice, and a
-// Claude Code event or content block of a type we do not know is kept as a
-// generic item.
+// shows. Every message is checked with `AgentEventSchema` first. A
+// `turn.event` of either shape becomes `TranscriptEvent` with
+// `turnTranscript()`: its `events`, or `fromClaudeCode()` of an old `event`
+// (#1060, #1083). Nothing here throws on input: a message that fails the
+// check becomes a notice, and a `raw` event is kept as a generic item.
 
 export type ToolResult = {
-  content: ContentBlock[] | string;
+  output: ResultPart[] | string;
   isError: boolean;
 };
 
@@ -30,18 +31,19 @@ export type TimelineItem =
       name: string;
       input: Record<string, unknown>;
       result: ToolResult | null;
-      /** How long the tool has run, from the last `tool_progress` event. */
+      /** How long the tool has run, from the last `tool.progress` event. */
       elapsedSeconds?: number;
     }
-  /** A content block or Claude Code event of a type this UI does not know. */
+  /** A `raw` event: an event or content block that the translator does not know. */
   | { kind: "unknown"; key: string; label: string; value: unknown }
-  /** Claude Code ended the turn with an error, such as a rejected credential. */
-  | { kind: "error"; key: string; detail: string };
+  /** The harness ended the turn with an error, such as a rejected credential. */
+  | { kind: "error"; key: string; detail: string }
+  /** A short status line: a `retry`, a `compaction`, or a `notice`. */
+  | { kind: "status"; key: string; text: string };
 
-/** Text that streams in from `stream_event` before its `assistant` event. */
+/** Text that streams in from `part.delta` before its whole `text` or `thinking`. */
 export type PartialBlock = {
-  messageId: string;
-  index: number;
+  partId: string;
   kind: "text" | "thinking";
   text: string;
 };
@@ -57,25 +59,26 @@ export type Turn = {
   reason: string | null;
   items: TimelineItem[];
   partial: PartialBlock[];
-  /** Token counts for this turn, from Claude Code's `result` event. */
-  usage: ClaudeUsage | null;
+  /**
+   * Token counts for this turn: the usage of its `result`, else the sum of
+   * the usage of its `step` events so far.
+   */
+  usage: TranscriptUsage | null;
+  /** True when `usage` came from the `result`, so a later `step` does not add to it. */
+  usageFromResult: boolean;
+  /** The `partId` of each whole text or thinking block, so a late delta does not show again. */
+  doneParts: string[];
 };
 
 export type Timeline = {
   turns: Turn[];
   /** Messages that failed `AgentEventSchema`. They are not shown in a turn. */
   invalidCount: number;
-  /** Per assistant message ID, how many content blocks arrived in full. */
-  completedBlocks: Record<string, number>;
-  /** The message each turn is streaming, from `message_start`. */
-  streamingMessage: Record<string, string>;
 };
 
 export const emptyTimeline: Timeline = {
   turns: [],
   invalidCount: 0,
-  completedBlocks: {},
-  streamingMessage: {},
 };
 
 /** Checks one message from the server and adds it to the timeline. */
@@ -123,169 +126,228 @@ function applyEvent(timeline: Timeline, event: AgentEvent): Timeline {
         }),
       );
     case "turn.event":
-      return applyClaudeEvent(
+      return turnTranscript(event).reduce(
+        (next, item) => applyTranscriptEvent(next, event.turnId, item),
         ensureTurn(timeline, event.turnId),
-        event.turnId,
-        (event as ClaudeCodeTurnEvent).event,
       );
   }
 }
 
-type ClaudeEvent = ClaudeCodeEvent;
-
-function applyClaudeEvent(
+function applyTranscriptEvent(
   timeline: Timeline,
   turnId: string,
-  event: ClaudeEvent,
+  event: TranscriptEvent,
 ): Timeline {
-  // The schema keeps unknown event types as `{ type: string }`, so narrow
-  // with type guards rather than the union's discriminant.
-  const raw = event as Record<string, unknown>;
-  switch (raw.type) {
-    case "system":
-      // `init` and `status` say nothing a reader needs.
+  switch (event.kind) {
+    case "session":
+      // The harness badge is #1068. A reader needs nothing else from it.
       return timeline;
-    case "stream_event":
-      return applyStreamEvent(timeline, turnId, raw.event);
-    case "user":
-      return applyUserEvent(timeline, turnId, raw);
-    case "assistant":
-      return applyAssistantEvent(timeline, turnId, raw);
-    case "result":
-      return applyResultEvent(timeline, turnId, raw);
-    case "tool_progress":
-      return applyToolProgress(timeline, turnId, raw);
-    default:
+    case "prompt":
+      return appendItems(timeline, turnId, (key) => [
+        { kind: "prompt", key, text: event.text },
+      ]);
+    case "text":
+    case "thinking": {
+      const next = appendItems(timeline, turnId, (key) => [
+        { kind: event.kind, key, text: event.text },
+      ]);
+      // The whole block replaces the partial text streamed for it.
+      return updateTurn(next, turnId, (turn) => ({
+        ...turn,
+        partial: turn.partial.filter((p) => p.partId !== event.partId),
+        doneParts: [...turn.doneParts, event.partId],
+      }));
+    }
+    case "part.delta":
+      return updateTurn(timeline, turnId, (turn) => {
+        if (turn.doneParts.includes(event.partId)) return turn;
+        const found = turn.partial.find((p) => p.partId === event.partId);
+        const partial = found
+          ? turn.partial.map((p) =>
+              p === found ? { ...p, text: p.text + event.text } : p,
+            )
+          : [
+              ...turn.partial,
+              { partId: event.partId, kind: event.part, text: event.text },
+            ];
+        return { ...turn, partial };
+      });
+    case "tool.call":
       return appendItems(timeline, turnId, (key) => [
         {
-          kind: "unknown",
+          kind: "tool",
           key,
-          label: `event ${String(raw.type)}`,
-          value: raw,
+          id: event.callId,
+          name: event.name,
+          input: event.input,
+          result: null,
         },
       ]);
-  }
-}
-
-function applyUserEvent(
-  timeline: Timeline,
-  turnId: string,
-  event: Record<string, unknown>,
-): Timeline {
-  const message = event.message as { content: string | ContentBlock[] };
-  if (typeof message.content === "string") {
-    const text = message.content;
-    return appendItems(timeline, turnId, (key) => [
-      { kind: "prompt", key, text },
-    ]);
-  }
-  const blocks = message.content;
-  let next = timeline;
-  for (const block of blocks) {
-    if (isBlock(block, "tool_result")) {
-      next = updateTurn(next, turnId, (turn) =>
-        attachToolResult(turn, block.tool_use_id, {
-          content: block.content as ContentBlock[] | string,
-          isError: block.is_error === true,
+    case "tool.progress":
+      return applyToolProgress(timeline, turnId, event);
+    case "tool.result":
+      return updateTurn(timeline, turnId, (turn) =>
+        attachToolResult(turn, event.callId, {
+          output: event.output,
+          isError: event.isError,
         }),
       );
-    } else if (isBlock(block, "text")) {
-      const text = block.text;
-      next = appendItems(next, turnId, (key) => [
-        { kind: "prompt", key, text },
+    case "step":
+      return updateTurn(timeline, turnId, (turn) =>
+        turn.usageFromResult
+          ? turn
+          : { ...turn, usage: addUsage(turn.usage, event.usage) },
+      );
+    case "result":
+      return applyResult(timeline, turnId, event);
+    case "retry":
+    case "compaction":
+    case "notice": {
+      const text = statusText(event);
+      return appendItems(timeline, turnId, (key) => [
+        { kind: "status", key, text },
       ]);
-    } else {
-      next = appendItems(next, turnId, (key) => [blockItem(key, block)]);
+    }
+    case "raw": {
+      if (hiddenRaw(event)) return timeline;
+      const label = rawLabel(event.type);
+      return appendItems(timeline, turnId, (key) => [
+        { kind: "unknown", key, label, value: event.value },
+      ]);
     }
   }
-  return next;
 }
 
-function applyAssistantEvent(
-  timeline: Timeline,
-  turnId: string,
-  event: Record<string, unknown>,
-): Timeline {
-  const message = event.message as { id: string; content: ContentBlock[] };
-  const done =
-    (timeline.completedBlocks[message.id] ?? 0) + message.content.length;
-  const next = appendItems(timeline, turnId, (key) =>
-    message.content.map((block, i) => blockItem(`${key}.${i}`, block)),
-  );
-  // Each full block replaces the partial text streamed for it. Blocks of one
-  // message arrive in order, so the first `done` indexes are complete.
-  return updateTurn(
-    {
-      ...next,
-      completedBlocks: { ...next.completedBlocks, [message.id]: done },
-    },
-    turnId,
-    (turn) => ({
-      ...turn,
-      partial: turn.partial.filter(
-        (p) => p.messageId !== message.id || p.index >= done,
-      ),
-    }),
+/**
+ * True for a `raw` event of a Claude Code line that the web never showed as
+ * an item before #1083, so an old thread renders as before: a `system` line
+ * (shown as nothing), a `stream_event` (used only for partial text, and no
+ * real turn makes it), and a `tool_progress` that does not match its schema
+ * (ignored).
+ */
+function hiddenRaw(event: Extract<TranscriptEvent, { kind: "raw" }>): boolean {
+  return (
+    event.harness === "claude-code" &&
+    (event.type.startsWith("system/") ||
+      event.type === "stream_event" ||
+      event.type === "tool_progress")
   );
 }
 
-function applyResultEvent(
-  timeline: Timeline,
-  turnId: string,
-  event: Record<string, unknown>,
-): Timeline {
-  const usage = event.usage as ClaudeUsage;
-  const withUsage = updateTurn(timeline, turnId, (turn) => ({
-    ...turn,
-    usage,
-  }));
-  if (event.is_error !== true) return withUsage;
-  const parts = [
-    typeof event.terminal_reason === "string" ? event.terminal_reason : "error",
-  ];
-  if (typeof event.api_error_status === "number") {
-    parts.push(`HTTP ${event.api_error_status}`);
+/**
+ * The label of a `raw` event's generic item. A content block of a Claude
+ * Code line, such as `assistant/server_tool_use`, is a "block"; an event is
+ * an "event", as before #1083.
+ */
+function rawLabel(type: string): string {
+  const block = /^(?:assistant|user)\/(.+)$/.exec(type);
+  return block ? `block ${block[1]}` : `event ${type}`;
+}
+
+type StatusEvent = Extract<
+  TranscriptEvent,
+  { kind: "retry" | "compaction" | "notice" }
+>;
+
+/** The text of a status line. */
+function statusText(event: StatusEvent): string {
+  switch (event.kind) {
+    case "retry": {
+      const of =
+        event.maxAttempts === undefined ? "" : ` of ${event.maxAttempts}`;
+      const delay =
+        event.delayMs === undefined
+          ? ""
+          : `, in ${Math.round(event.delayMs / 1000)}s`;
+      const reason = event.reason === "" ? "" : `: ${event.reason}`;
+      return `Retrying the model call (attempt ${event.attempt}${of}${delay})${reason}`;
+    }
+    case "compaction": {
+      if (event.phase === "start") return "Compacting the context…";
+      const parts = [
+        event.trigger,
+        event.tokensBefore === undefined
+          ? undefined
+          : `${event.tokensBefore.toLocaleString("en-US")} tokens before`,
+      ].filter((part) => part !== undefined && part !== "");
+      return parts.length === 0
+        ? "Compacted the context"
+        : `Compacted the context (${parts.join(", ")})`;
+    }
+    case "notice":
+      return event.text;
   }
-  if (typeof event.api_error_type === "string")
-    parts.push(event.api_error_type);
+}
+
+function addUsage(
+  total: TranscriptUsage | null,
+  step: TranscriptUsage,
+): TranscriptUsage {
+  if (total === null) return step;
+  const sum = (a?: number, b?: number) =>
+    a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+  const optional = {
+    cacheRead: sum(total.cacheRead, step.cacheRead),
+    cacheWrite: sum(total.cacheWrite, step.cacheWrite),
+    reasoning: sum(total.reasoning, step.reasoning),
+  };
+  return {
+    input: total.input + step.input,
+    output: total.output + step.output,
+    ...Object.fromEntries(
+      Object.entries(optional).filter(([, value]) => value !== undefined),
+    ),
+  };
+}
+
+function applyResult(
+  timeline: Timeline,
+  turnId: string,
+  event: Extract<TranscriptEvent, { kind: "result" }>,
+): Timeline {
+  const { usage } = event;
+  const withUsage =
+    usage === undefined
+      ? timeline
+      : updateTurn(timeline, turnId, (turn) => ({
+          ...turn,
+          usage,
+          usageFromResult: true,
+        }));
+  if (!event.isError) return withUsage;
+  const parts = [event.detail ?? "error"];
+  if (event.httpStatus !== undefined) parts.push(`HTTP ${event.httpStatus}`);
+  if (event.errorKind !== undefined) parts.push(event.errorKind);
   const detail = parts.join(", ");
   return appendItems(withUsage, turnId, (key) => [
     { kind: "error", key, detail },
   ]);
 }
 
-// Claude Code 2.1.337 puts the tool's ID in one of two fields. A Bash progress
-// event has it in `tool_use_id`. A heartbeat has `<tool ID>-heartbeat-<n>`
-// there and the tool's ID in `parent_tool_use_id`. The name check keeps a hook
-// heartbeat (named after its hook) and a subagent's tool off the parent's
-// item. Some events, such as an API retry, send 0 seconds as a placeholder,
-// so the item keeps the largest value.
+// A `tool.progress` names its tool in one of two fields. Claude Code 2.1.337
+// puts the tool's ID in `callId` for a Bash progress event. A heartbeat has
+// `<tool ID>-heartbeat-<n>` in `callId` and the tool's ID in `parentCallId`.
+// For a match on `parentCallId`, the name check (`title`, from Claude Code's
+// `tool_name`) keeps a hook heartbeat (named after its hook) and a
+// subagent's tool off the parent's item. Some events, such as an API retry,
+// send 0 seconds as a placeholder, so the item keeps the largest value.
 function applyToolProgress(
   timeline: Timeline,
   turnId: string,
-  event: Record<string, unknown>,
+  event: Extract<TranscriptEvent, { kind: "tool.progress" }>,
 ): Timeline {
-  const name = event.tool_name;
-  const seconds = event.elapsed_time_seconds;
-  if (
-    typeof name !== "string" ||
-    typeof seconds !== "number" ||
-    !Number.isSafeInteger(seconds) ||
-    // A 0-second event, such as `agent_api_retry`, is a placeholder: it would
-    // show "running 0s" on a tool that has not reported a time yet.
-    seconds <= 0
-  ) {
-    return timeline;
-  }
-  const ids = [event.tool_use_id, event.parent_tool_use_id];
+  const seconds = event.elapsedSeconds;
+  // A 0-second event, such as `agent_api_retry`, is a placeholder: it would
+  // show "running 0s" on a tool that has not reported a time yet.
+  if (seconds === undefined || seconds <= 0) return timeline;
   const turn = findTurn(timeline, turnId);
   const index =
     turn?.items.findIndex(
       (item) =>
         item.kind === "tool" &&
         item.result === null &&
-        item.name === name &&
-        ids.includes(item.id),
+        (item.id === event.callId ||
+          (item.id === event.parentCallId && item.name === event.title)),
     ) ?? -1;
   if (index === -1) return timeline;
   return updateTurn(timeline, turnId, (current) => ({
@@ -299,84 +361,6 @@ function applyToolProgress(
         : item,
     ),
   }));
-}
-
-function applyStreamEvent(
-  timeline: Timeline,
-  turnId: string,
-  value: unknown,
-): Timeline {
-  const event = value as Record<string, unknown>;
-  if (event.type === "message_start") {
-    const message = event.message as { id?: unknown } | undefined;
-    if (typeof message?.id !== "string") return timeline;
-    return {
-      ...timeline,
-      streamingMessage: { ...timeline.streamingMessage, [turnId]: message.id },
-    };
-  }
-  if (event.type !== "content_block_delta") return timeline;
-  const messageId = timeline.streamingMessage[turnId];
-  const index = event.index;
-  const delta = event.delta as Record<string, unknown> | undefined;
-  if (messageId === undefined || typeof index !== "number" || !delta) {
-    return timeline;
-  }
-  if (index < (timeline.completedBlocks[messageId] ?? 0)) return timeline;
-  let kind: PartialBlock["kind"];
-  let piece: string;
-  if (delta.type === "text_delta" && typeof delta.text === "string") {
-    kind = "text";
-    piece = delta.text;
-  } else if (
-    delta.type === "thinking_delta" &&
-    typeof delta.thinking === "string"
-  ) {
-    kind = "thinking";
-    piece = delta.thinking;
-  } else {
-    return timeline;
-  }
-  return updateTurn(timeline, turnId, (turn) => {
-    const found = turn.partial.find(
-      (p) => p.messageId === messageId && p.index === index,
-    );
-    const partial = found
-      ? turn.partial.map((p) =>
-          p === found ? { ...p, text: p.text + piece } : p,
-        )
-      : [...turn.partial, { messageId, index, kind, text: piece }];
-    return { ...turn, partial };
-  });
-}
-
-function blockItem(key: string, block: ContentBlock): TimelineItem {
-  if (isBlock(block, "text")) return { kind: "text", key, text: block.text };
-  if (isBlock(block, "thinking")) {
-    return { kind: "thinking", key, text: block.thinking };
-  }
-  if (isBlock(block, "tool_use")) {
-    return {
-      kind: "tool",
-      key,
-      id: block.id,
-      name: block.name,
-      input: block.input,
-      result: null,
-    };
-  }
-  return { kind: "unknown", key, label: `block ${block.type}`, value: block };
-}
-
-type KnownBlock<T extends string> = Extract<ContentBlock, { type: T }> & {
-  type: T;
-};
-
-function isBlock<T extends "text" | "thinking" | "tool_use" | "tool_result">(
-  block: ContentBlock,
-  type: T,
-): block is KnownBlock<T> {
-  return block.type === type;
 }
 
 function attachToolResult(
@@ -423,6 +407,8 @@ function newTurn(
     items: [],
     partial: [],
     usage: null,
+    usageFromResult: false,
+    doneParts: [],
   };
 }
 

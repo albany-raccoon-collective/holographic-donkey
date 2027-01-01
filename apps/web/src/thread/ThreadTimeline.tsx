@@ -1,4 +1,4 @@
-import type { ContentBlock } from "@holographic-donkey/protocol";
+import type { ResultPart } from "@holographic-donkey/protocol";
 import { Fragment } from "react";
 import type { ModelChoice, ThreadNotice, TurnSource, Usage } from "../api.ts";
 import { Link } from "../router.tsx";
@@ -35,7 +35,7 @@ type Props = {
   payerName?: (userId: string) => string;
   /**
    * The usage the API billed to a turn's sender, from its `Turn`. Without it,
-   * a turn shows the token counts from Claude Code's `result` event.
+   * a turn shows the token counts from its `result` or `step` events.
    */
   billed?: (turnId: string) => Usage | undefined;
   /**
@@ -245,10 +245,7 @@ function TurnView({
           <ItemView key={item.key} item={item} />
         ))}
         {turn.partial.map((block) => (
-          <PartialView
-            key={`${block.messageId}.${block.index}`}
-            block={block}
-          />
+          <PartialView key={block.partId} block={block} />
         ))}
         {turn.status === "failed" && turn.reason && (
           <p className="turn-reason" role="alert">
@@ -296,10 +293,10 @@ function TurnUsage({ turn, billed }: { turn: Turn; billed?: Usage }) {
     title = "Tokens billed to this turn's sender";
   } else if (turn.usage) {
     input =
-      turn.usage.input_tokens +
-      (turn.usage.cache_creation_input_tokens ?? 0) +
-      (turn.usage.cache_read_input_tokens ?? 0);
-    output = turn.usage.output_tokens;
+      turn.usage.input +
+      (turn.usage.cacheWrite ?? 0) +
+      (turn.usage.cacheRead ?? 0);
+    output = turn.usage.output;
     title = "Tokens Claude Code reported for this turn";
   } else {
     return null;
@@ -357,6 +354,8 @@ function ItemView({ item }: { item: TimelineItem }) {
     }
     case "error":
       return <p className="item-error">Claude Code stopped: {item.detail}</p>;
+    case "status":
+      return <p className="item-status muted small">{item.text}</p>;
     case "unknown":
       return (
         <details className="item-unknown">
@@ -369,9 +368,9 @@ function ItemView({ item }: { item: TimelineItem }) {
 
 function ToolResultView({ result }: { result: ToolResult }) {
   const text =
-    typeof result.content === "string"
-      ? result.content
-      : result.content.map(blockText).join("\n");
+    typeof result.output === "string"
+      ? result.output
+      : result.output.map(partText).join("\n");
   return (
     <pre className={result.isError ? "tool-result tool-error" : "tool-result"}>
       {text}
@@ -385,10 +384,9 @@ function PartialView({ block }: { block: PartialBlock }) {
   return <p className="item-thinking streaming">{block.text}</p>;
 }
 
-function blockText(block: ContentBlock): string {
-  if (block.type === "text" && typeof block.text === "string")
-    return block.text;
-  return json(block);
+function partText(part: ResultPart): string {
+  if (part.type === "text") return part.text;
+  return `[image ${part.mimeType}]`;
 }
 
 /** A short hint for a tool call, such as the file path it writes. */

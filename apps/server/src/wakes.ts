@@ -29,6 +29,7 @@ import {
 import type { AgentLimits } from "./config.ts";
 import { type Db, one, type Row } from "./db.ts";
 import {
+  EventFeed,
   endedThreadSubscriptions,
   eventView,
   lastSeq,
@@ -882,9 +883,17 @@ export class Wakes {
 
   // The delivery.
 
+  /**
+   * The waits of `wait_events` (#1045). Each sequence run that gives seqs
+   * wakes them.
+   */
+  readonly feed = new EventFeed();
+
   /** Gives the seqs to the events of the log that have none (#1044). */
-  sequence(): Promise<void> {
-    return sequenceAll(this.deps.db, this.deps.now());
+  async sequence(): Promise<void> {
+    if ((await sequenceAll(this.deps.db, this.deps.now())) > 0) {
+      this.feed.notify();
+    }
   }
 
   start(): void {
@@ -920,7 +929,7 @@ export class Wakes {
       try {
         do {
           this.again = false;
-          await sequenceAll(this.deps.db, this.deps.now());
+          await this.sequence();
           await this.fireDue();
           await this.deliverOutbox();
           await this.deliverEvents();

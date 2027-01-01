@@ -95,28 +95,25 @@ describe("ThreadTimeline", () => {
   });
 
   test("streams partial text, then replaces it with the full block", () => {
-    const messageStart = {
-      type: "stream_event",
-      event: { type: "message_start", message: { id: "msg_1" } },
-    };
     const delta = (text: string) => ({
-      type: "stream_event",
-      event: {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "text_delta", text },
-      },
+      type: "turn.event",
+      turnId: "turn-1",
+      events: [
+        {
+          kind: "part.delta",
+          parentCallId: null,
+          partId: "msg_1.0",
+          part: "text",
+          text,
+        },
+      ],
     });
-    const partial = [
-      started("turn-1"),
-      turnEvent("turn-1", messageStart),
-      turnEvent("turn-1", delta("Hello, ")),
-      turnEvent("turn-1", delta("wor")),
-    ];
+    const partial = [started("turn-1"), delta("Hello, "), delta("wor")];
     const streaming = render(partial).turns[0] ?? "";
     expect(streaming).toContain("Hello, wor");
     expect(streaming).toContain("streaming");
 
+    // An old `assistant` line gives the part ID `<message ID>.<index>`.
     const done = render([
       ...partial,
       turnEvent("turn-1", {
@@ -210,12 +207,15 @@ describe("ThreadTimeline", () => {
         heartbeat({ tool_name: undefined }),
         heartbeat({ elapsed_time_seconds: Number.POSITIVE_INFINITY }),
         heartbeat({ elapsed_time_seconds: -5 }),
-        heartbeat({ elapsed_time_seconds: 1.5 }),
       ]) {
         const { turn, item } = toolState([...base, event]);
         expect(item).toEqual(before.item);
         expect(turn?.items).toHaveLength(1);
       }
+      // `fromClaudeCode()` rounds a time down to whole seconds.
+      expect(
+        toolState([...base, heartbeat({ elapsed_time_seconds: 1.5 })]).item,
+      ).toEqual({ ...before.item, elapsedSeconds: 1 } as typeof before.item);
       // An event that comes after the tool result changes nothing.
       const result = turnEvent("turn-1", {
         type: "user",

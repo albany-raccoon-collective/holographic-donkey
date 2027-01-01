@@ -71,6 +71,12 @@ a {
   background: #eef2f7;
 }
 
+/* A status line of the harness, such as a retry or a compaction (#1083). */
+.item-status {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
 .turn-user .item-prompt {
   background: none;
   padding: 0;

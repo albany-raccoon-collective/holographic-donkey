@@ -9,6 +9,10 @@ This page tells you how a thread and its husk start, sleep, stop, come back, and
 - A thread belongs to one project, and you must own the project to start a thread in it.
 - Each message to a thread is a turn. The turns of one thread run one at a time, in order.
 - Each turn is billed to the user who sent it, on that user's own Anthropic credential.
+- The reply of a turn can show small status lines from the agent's harness.
+  "Retrying the model call" means that a model call failed and the harness tries it again.
+  "Compacting the context" and "Compacted the context" mean that the harness shortens the session to make room in the model's context.
+  Other status lines are notices from the harness, such as a permission question.
 - A thread has a harness: the agent CLI that runs its turns. It is `claude-code` (the default), `opencode`, or `pi`. You choose it when you start the thread, and it cannot change.
 - An `opencode` or `pi` thread needs an Anthropic API key in Settings. Only `claude-code` can use a Claude subscription.
   A start of such a thread, or a message to it, without an API key gets `harness-needs-api-key`. A wake, a peer message, or a GitHub event turn whose sender has no API key fails with the same text.
@@ -126,6 +130,7 @@ The HTTP routes are under `/api/threads`, such as `POST /api/threads/:id/delete-
 - `apps/server/src/mcp-tools.ts`: the MCP tool definitions
 - `apps/server/API.md`: husk lifecycle, failed restore, and thread routes
 - `apps/web/src/pages/threads.tsx`: the new thread form and the thread page
+- `apps/web/src/thread/timeline.ts`: the items of a turn's reply, and its status lines
 - `apps/host-agent/README.md`: stop, backup, restore, and the backup limit
 - `apps/host-agent/src/lifecycle.ts`: backup parts and the drop order
 - `husk/backup.mjs`: what the backup collects in the husk

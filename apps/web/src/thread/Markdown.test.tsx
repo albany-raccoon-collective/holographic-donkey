@@ -26,22 +26,20 @@ const reply = (text: string) =>
     },
     parent_tool_use_id: null,
   });
-const deltas = (...texts: string[]) => [
-  event({
-    type: "stream_event",
-    event: { type: "message_start", message: { id: "msg_1" } },
-  }),
-  ...texts.map((text) =>
-    event({
-      type: "stream_event",
-      event: {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "text_delta", text },
+const deltas = (...texts: string[]) =>
+  texts.map((text) => ({
+    type: "turn.event",
+    turnId: "turn-1",
+    events: [
+      {
+        kind: "part.delta",
+        parentCallId: null,
+        partId: "msg_1.0",
+        part: "text",
+        text,
       },
-    }),
-  ),
-];
+    ],
+  }));
 
 function render(messages: readonly unknown[], prompt?: string) {
   return renderToStaticMarkup(

@@ -12,8 +12,13 @@ import {
   MAX_PINS,
   PIN_THREAD_STATUS,
   RetryRestoreRequestSchema,
+  SetThreadHarnessRequestSchema,
+  SetThreadHarnessResponseSchema,
+  SetThreadHarnessToolInputSchema,
+  SetThreadHarnessToolResultSchema,
   SetThreadVisibilityRequestSchema,
   StartSubthreadToolInputSchema,
+  SwitchCostEstimateSchema,
   type Thread,
   ThreadSchema,
   type ThreadVisibility,
@@ -568,5 +573,111 @@ describe("the auto-update alert in the session (#770)", () => {
         SessionSchema.safeParse({ ...base, autoUpdate: bad }).success,
       ).toBe(false);
     }
+  });
+});
+
+describe("the harness change call (#1131)", () => {
+  const estimate = { inputTokens: 12_000, billedToUserId: "user-1" };
+  const response = { thread, estimate, changed: true };
+
+  test("PATCH /api/threads/:id/harness takes a harness, and dryRun is false when absent", () => {
+    expect(SetThreadHarnessRequestSchema.parse({ harness: "pi" })).toEqual({
+      harness: "pi",
+      dryRun: false,
+    });
+    expect(
+      SetThreadHarnessRequestSchema.parse({
+        harness: "opencode",
+        dryRun: true,
+      }),
+    ).toEqual({ harness: "opencode", dryRun: true });
+    expect(
+      SetThreadHarnessRequestSchema.safeParse({ harness: "codex" }).success,
+    ).toBe(false);
+    expect(SetThreadHarnessRequestSchema.safeParse({}).success).toBe(false);
+    expect(
+      SetThreadHarnessRequestSchema.safeParse({
+        harness: "pi",
+        dryRun: "true",
+      }).success,
+    ).toBe(false);
+  });
+
+  test("the estimate has whole input tokens of 0 or more, or null", () => {
+    expect(SwitchCostEstimateSchema.parse(estimate)).toEqual(estimate);
+    const none = { inputTokens: null, billedToUserId: "user-1" };
+    expect(SwitchCostEstimateSchema.parse(none)).toEqual(none);
+    expect(
+      SwitchCostEstimateSchema.parse({ ...estimate, inputTokens: 0 }),
+    ).toEqual({ ...estimate, inputTokens: 0 });
+    for (const inputTokens of [-1, 1.5, "12"]) {
+      expect(
+        SwitchCostEstimateSchema.safeParse({ ...estimate, inputTokens })
+          .success,
+      ).toBe(false);
+    }
+    expect(SwitchCostEstimateSchema.safeParse({ inputTokens: 1 }).success).toBe(
+      false,
+    );
+    expect(
+      SwitchCostEstimateSchema.safeParse({ ...estimate, costUsd: 1 }).success,
+    ).toBe(false);
+  });
+
+  test("the response is strict", () => {
+    expect(SetThreadHarnessResponseSchema.parse(response)).toEqual(response);
+    const dry = { thread, estimate, changed: false };
+    expect(SetThreadHarnessResponseSchema.parse(dry)).toEqual(dry);
+    expect(
+      SetThreadHarnessResponseSchema.safeParse({ ...response, extra: 1 })
+        .success,
+    ).toBe(false);
+    expect(
+      SetThreadHarnessResponseSchema.safeParse({ thread, changed: true })
+        .success,
+    ).toBe(false);
+    expect(
+      SetThreadHarnessResponseSchema.safeParse({
+        ...response,
+        estimate: { ...estimate, inputTokens: -5 },
+      }).success,
+    ).toBe(false);
+  });
+
+  test("the MCP tool set_thread_harness takes threadId and the route's fields, and gives the route's answer", () => {
+    expect(
+      SetThreadHarnessToolInputSchema.parse({
+        threadId: "thread-1",
+        harness: "claude-code",
+      }),
+    ).toEqual({ threadId: "thread-1", harness: "claude-code", dryRun: false });
+    expect(
+      SetThreadHarnessToolInputSchema.parse({
+        threadId: "thread-1",
+        harness: "pi",
+        dryRun: true,
+      }),
+    ).toEqual({ threadId: "thread-1", harness: "pi", dryRun: true });
+    expect(
+      SetThreadHarnessToolInputSchema.safeParse({ harness: "pi" }).success,
+    ).toBe(false);
+    expect(
+      SetThreadHarnessToolInputSchema.safeParse({
+        threadId: "thread-1",
+        harness: "codex",
+      }).success,
+    ).toBe(false);
+    expect(SetThreadHarnessToolResultSchema.parse(response)).toEqual(response);
+    expect(
+      SetThreadHarnessToolResultSchema.safeParse({ ...response, extra: 1 })
+        .success,
+    ).toBe(false);
+  });
+
+  test("its errors are error codes", () => {
+    expect(ErrorCodeSchema.parse("turn-active")).toBe("turn-active");
+    expect(ErrorCodeSchema.parse("harness-needs-api-key")).toBe(
+      "harness-needs-api-key",
+    );
   });
 });

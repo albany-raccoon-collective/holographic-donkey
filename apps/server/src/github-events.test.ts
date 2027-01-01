@@ -1507,6 +1507,42 @@ describe("GithubPoller merge-queue runs (#1046)", () => {
     expect(of(listed)).toMatchObject({ number: 46, prNumbers: [46] });
   });
 
+  test("a waiting merge-queue run in the repo gives deploy.waiting its PR, and a fork run does not", async () => {
+    const p = poller();
+    await p.poll();
+    advance(30);
+    const waiting = (branch: string, headRepo: string) => {
+      const run = Object.assign(addRun("waiting"), {
+        head_branch: branch,
+        head_repository: { full_name: headRepo },
+        pull_requests: [],
+      });
+      fake.pendingDeployments.set(run.id as number, [
+        { environment: { id: 5, name: "chocolate" } },
+      ]);
+      return run;
+    };
+    const queued = waiting(`gh-readonly-queue/main/pr-42-${base}`, "o/r");
+    const fork = waiting(`gh-readonly-queue/main/pr-44-${base}`, "f/r");
+    // The first poll adds the runs; the next one reads them.
+    await p.poll();
+    advance(30);
+    await p.poll();
+    const events = new Map(
+      (await store.since())
+        .filter((e) => e.kind === "deploy.waiting")
+        .map((e) => [e.key, e]),
+    );
+    expect(events.get(`waiting:${queued.id}:1:5`)).toMatchObject({
+      number: 42,
+      prNumbers: [42],
+    });
+    expect(events.get(`waiting:${fork.id}:1:5`)).toMatchObject({
+      number: null,
+      prNumbers: [],
+    });
+  });
+
   test("mergeQueuePr reads only the merge-queue branch form", () => {
     const sha = "0123456789abcdef".repeat(4);
     expect(

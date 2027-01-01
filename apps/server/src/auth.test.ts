@@ -379,16 +379,28 @@ describe("login", () => {
     async () => {
       const client = new Client(h);
       await client.req("GET", "/api/auth/csrf");
-      let status = 0;
-      for (let i = 0; i < 22; i++) {
-        status = (
+      const login = async (i: number) =>
+        (
           await client.req("POST", "/api/auth/login", {
             username: `user${i}`,
             password: "wrong password 12",
           })
         ).status;
-      }
-      expect(status).toBe(429);
+      // Each failed login costs one Argon2id check. 21 of them took more
+      // than the 30 s timeout under the load of a full check (#1123). So
+      // only the first failure and the last two are real logins, and the
+      // 19 failures of other accounts between them are written to the
+      // count of the IP address, as a failed login writes them.
+      expect(await login(0)).toBe(401);
+      const ipKey = h.kvWrites.find((key) => key.startsWith("hd:rl:ip:"));
+      expect(ipKey).toBeDefined();
+      const ip = { key: ipKey as string, free: 20 };
+      for (let i = 1; i < 20; i++) await h.app.services.limiter.fail([ip]);
+      // The 20 failures are free; the 21st, of one more account, is not.
+      expect(await login(20)).toBe(401);
+      // Each account has failed once only, far below its own limit: the
+      // count of the IP address gives the 429.
+      expect(await login(21)).toBe(429);
     },
     FAILED_LOGINS_TIMEOUT_MS,
   );

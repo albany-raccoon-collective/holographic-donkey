@@ -95,7 +95,9 @@ For a long job, start it in a terminal window and put `; hd-wake "done: ..."` at
 - `subscribe_threads` takes at most 100 watched threads. A thread subscription lasts 1 to 30 days, 7 by default.
 - A GitHub subscription lasts 1 to 30 days, 7 by default. It also ends when its issue or pull request closes (with a number filter), when the thread is archived or deleted, or when the subscriber leaves the thread.
 - A thread has at most 20 active GitHub subscriptions, and a user has at most 50.
-- GitHub events wait 30 seconds so that more events can join, and then wait for the thread's turns to end. A batch waits at most 5 minutes.
+- GitHub events wait 10 seconds so that more events can join when the thread is idle, and 30 seconds when it has a queued or running turn. Then they wait for the thread's turns to end. A batch waits at most 5 minutes.
+- The server reads GitHub every 10 seconds by default, so an idle thread gets an event in about 10 to 25 seconds.
+- A merge-queue CI run counts as a CI result of its pull request, so a subscription with a number or branch filter on that pull request sees a merge-queue failure.
 - One GitHub message has at most 50 events. A thread gets at most 12 GitHub messages in an hour. More events wait for the next message.
 - A subscribe needs a GitHub App installation for the project and an Anthropic credential for you.
 - One husk can queue at most 30 `hd-wake` wakes in an hour.

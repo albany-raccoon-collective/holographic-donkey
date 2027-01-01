@@ -13,6 +13,7 @@ import { type Db, one, type Row } from "./db.ts";
 import {
   FINAL_DEPLOYMENT_STATES,
   type GithubEventKind,
+  mergeQueuePr,
   type WatchedRepo,
 } from "./github-events.ts";
 import { HttpError, notFound } from "./http.ts";
@@ -26,10 +27,11 @@ import type { Wakes } from "./wakes.ts";
 // thread to events of its project's repo. The matcher reads the event store
 // after its saved cursor and queues each matching event for its thread, in
 // the transaction that moves the cursor. The delivery sends the waiting
-// events of a thread as one message, with the subscriber as sender, 30 s
-// after the first one. The message joins a queued wake turn of the
-// subscriber (#1044); else it is a new turn when the thread has no queued
-// or running turn, or 5 min after the first event (#941). A comment
+// events of a thread as one message, with the subscriber as sender, 10 s
+// after the first one when the thread is idle, else 30 s after it (#1046).
+// The message joins a queued wake turn of the subscriber (#1044); else it
+// is a new turn when the thread has no queued or running turn, or 5 min
+// after the first event (#941). A comment
 // that a turn of the thread posted does not wake the thread (#941).
 // The message text is the server's: event text is quoted between random
 // boundary lines, and the text of outside authors is never in it.
@@ -41,8 +43,16 @@ export const MAX_USER_SUBSCRIPTIONS = 50;
 /** The most event messages to one thread in `RATE_WINDOW_MS`. */
 export const MAX_MESSAGES_PER_HOUR = 12;
 export const RATE_WINDOW_MS = 60 * 60_000;
-/** Events wait this long after the first one, so that more can join. */
+/**
+ * Events wait this long after the first one, so that more can join, when
+ * the thread has a queued or running turn.
+ */
 export const JOIN_WAIT_MS = 30_000;
+/**
+ * The join wait when the thread has no queued or running turn (#1046): an
+ * idle thread gets its events sooner.
+ */
+export const IDLE_JOIN_WAIT_MS = 10_000;
 /**
  * The longest time that a batch waits for the thread's turns (#941). Then
  * the server queues it as its own turn, also while a turn runs.
@@ -998,7 +1008,13 @@ export class GithubSubscriptions {
       return event.number === n || event.prNumbers.includes(n);
     }
     const branch = sub.filter_branch as string;
-    if (event.branch !== null) return event.branch === branch;
+    if (event.branch === branch) return true;
+    // A merge-queue run is on its own branch: like a comment, it matches by
+    // the branch of its PR (#1046). `prNumbers` has that PR only when the
+    // run is in the repo itself.
+    if (event.branch !== null && mergeQueuePr(event.branch) === null) {
+      return false;
+    }
     // A comment or review has no branch: use the branch of its tracked PR.
     const numbers = [
       ...new Set([
@@ -1025,16 +1041,15 @@ export class GithubSubscriptions {
     }>(
       `SELECT thread_id, min(queued_at) AS first FROM github_deliveries WHERE turn_id IS NULL
        GROUP BY thread_id HAVING min(queued_at) <= $1 ORDER BY min(queued_at)`,
-      [new Date(now.getTime() - JOIN_WAIT_MS)],
+      [new Date(now.getTime() - IDLE_JOIN_WAIT_MS)],
     );
     for (const { thread_id, first } of threads) {
+      const waited = now.getTime() - new Date(first as string).getTime();
       // A batch whose first event waited MAX_BATCH_WAIT_MS goes as its own
       // queued turn, also while a turn of the thread runs (#941).
-      const overdue =
-        new Date(first as string).getTime() <=
-        now.getTime() - MAX_BATCH_WAIT_MS;
+      const overdue = waited >= MAX_BATCH_WAIT_MS;
       try {
-        await this.deliver(thread_id, overdue);
+        await this.deliver(thread_id, overdue, waited < JOIN_WAIT_MS);
       } catch (error) {
         // One thread must not stop the threads after it.
         this.deps.log.error("github delivery to a thread failed", {
@@ -1053,9 +1068,15 @@ export class GithubSubscriptions {
    * turn only if the thread is idle or the batch is `overdue`, and the
    * thread got less than `MAX_MESSAGES_PER_HOUR` turns with GitHub events
    * in the last hour. A join makes no turn, so the hourly cap does not
-   * stop it. An archived or deleted thread gets nothing.
+   * stop it. An archived or deleted thread gets nothing. An `early` batch
+   * waited less than `JOIN_WAIT_MS`: it goes only to an idle thread
+   * (#1046), and else waits the full join wait.
    */
-  private async deliver(threadId: string, overdue: boolean): Promise<void> {
+  private async deliver(
+    threadId: string,
+    overdue: boolean,
+    early: boolean,
+  ): Promise<void> {
     const now = this.deps.now();
     const outcome = await this.deps.db.transaction(async (tx) => {
       // The row lock of `wakeIn`. An archive takes FOR UPDATE, so it either
@@ -1066,6 +1087,14 @@ export class GithubSubscriptions {
         [threadId],
       );
       if (!thread || thread.archived_at || thread.deleted_at) return undefined;
+      const busy = async () =>
+        (
+          await tx.query(
+            "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
+            [threadId],
+          )
+        ).length > 0;
+      if (early && (await busy())) return undefined;
       // Events of a subscriber who left are never sent.
       await tx.query(
         `DELETE FROM github_deliveries d USING github_subscriptions s
@@ -1125,13 +1154,7 @@ export class GithubSubscriptions {
         {
           senderUserId: sender,
           mayCreate: async () => {
-            if (!overdue) {
-              const busy = await tx.query(
-                "SELECT 1 FROM turns WHERE thread_id = $1 AND status IN ('queued', 'running') LIMIT 1",
-                [threadId],
-              );
-              if (busy.length > 0) return false;
-            }
+            if (!overdue && (await busy())) return false;
             const sent = await one<{ n: string | number }>(
               tx,
               `SELECT count(DISTINCT turn_id) AS n FROM github_deliveries

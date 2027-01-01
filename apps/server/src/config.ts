@@ -485,7 +485,7 @@ export async function loadConfig(
     huskTemplate: env.HUSK_TEMPLATE ?? "husk-template",
     basePollIntervalMs: pollMinutes * 60 * 1000,
     buildTimeoutMs: buildMinutes * 60 * 1000,
-    githubEventPollMs: positiveInt(env, "GITHUB_EVENT_POLL_SECONDS", 30) * 1000,
+    githubEventPollMs: positiveInt(env, "GITHUB_EVENT_POLL_SECONDS", 10) * 1000,
     webDistDir: env.WEB_DIST_DIR,
     autoUpdateStatusFile:
       env.AUTO_UPDATE_STATUS_FILE ?? "/etc/holographic-donkey/auto-update.json",

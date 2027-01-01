@@ -313,7 +313,7 @@ Then, as `hd-orch` in the tmux session, remove it from Claude Code with `CLAUDE_
 | `TRUST_PROXY` | `1` to take the client IP from the last `X-Forwarded-For` entry. Set it only behind Caddy. |
 | `HUSK_TEMPLATE` | The base VM a host copies for a new husk when the project has no setup template, because its newest template build failed. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437). |
 | `BUILD_TIMEOUT_MINUTES` | How long a setup template build may run. A build that has not answered by then fails, gets no more tokens, and new husks of the project start without setup. Default 60, for a slow `.agents/setup`. With nested Incus on, the husk does not start: the turn fails with the build error and a link to the Projects page (#437). |
-| `GITHUB_EVENT_POLL_SECONDS` | How often the server reads the GitHub events of each watched repo (see GitHub events). Default 30. |
+| `GITHUB_EVENT_POLL_SECONDS` | How often the server reads the GitHub events of each watched repo (see GitHub events). Default 10 (#1046). |
 | `BASE_BRANCH_POLL_MINUTES` | How often the server reads the base branch of each project with a thread used in the last 7 days, and builds a new setup template when it moved. Default 5. |
 | `WEB_DIST_DIR` | The built web UI to serve, if any. |
 | `AUTO_UPDATE_STATUS_FILE` | The auto-update status that `hd-setup` pushes into `hd-control` after each auto-update command, for the Admin page (#67). Default `/etc/holographic-donkey/auto-update.json`. |
@@ -482,7 +482,8 @@ The poller watches the project repo of each active GitHub subscription (#579).
 With no subscription, it sends no request.
 
 - `GITHUB_EVENT_POLL_SECONDS` sets the time between two polls.
-  Default 30.
+  Default 10 (#1046), so that an idle subscribed thread gets an event in about 10 to 25 s: the poll, the list lag, the 10 s join wait, and the 5 s delivery tick.
+  The rate-limit measurement for the 10 s poll is on #1046.
 - Each poll reads 4 lists of each watched repo, each with the ETag of its last answer: issues and pull requests (all states, by update time), issue comments, pull request review comments, and Actions runs.
 - An unchanged list answers 304, which costs no rate limit.
 - When a list changed, the poller reads more pages until it reaches its cursor, the newest update time that it read before.
@@ -508,6 +509,7 @@ With no subscription, it sends no request.
   For each new close, it reads `GET /issues/{n}` for the person who closed it.
   An item in the overlap that the poller handled before gets no more reads.
 - Event kinds: `issue.opened`, `issue.closed`, `issue.comment`, `pr.opened`, `pr.closed`, `pr.merged`, `pr.review`, `pr.review_comment`, `ci.completed` (a completed Actions run), `pr.pushed`, `deploy.waiting`, `deploy.completed`, and `status.changed` (a commit status of `success`, `failure`, or `error`, #925).
+- GitHub gives a merge-queue run no `pull_requests`. When a run's head is in the repo itself and its branch is `gh-readonly-queue/<base>/pr-<n>-<sha>`, the poller gives the run PR `n` as its number and pull request (#1046), so a subscription on that PR sees a merge-queue CI failure.
 - For the `ci.completed` of a run, the store also keeps `pending_runs`: the other runs of the same head in `github_poll_runs` when the poller stored the event (#925). The `settled` ci mode of a subscription uses it.
 - Each event has a unique key, the kind, the repo, the number, the SHA and branch if it has them, the pull request numbers of a CI result, the actor, `author_association`, the link, the time, and an excerpt of at most 500 characters.
 - The store removes NUL characters from the text, because Postgres text cannot hold them.

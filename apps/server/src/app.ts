@@ -25,6 +25,8 @@ import {
   type GatewayConnect,
   type GatewayTimers,
 } from "./discord-gateway.ts";
+import { DiscordLinks } from "./discord-link.ts";
+import { DiscordRouter } from "./discord-router.ts";
 import {
   type SocketHooks,
   type StreamMessage,
@@ -335,9 +337,25 @@ export function createApp(deps: AppDeps): App {
     agentLimits: () => config.agentLimits,
     now,
   });
+  const discordLinks = new DiscordLinks({
+    db,
+    audit: partial.audit,
+    log,
+    now,
+  });
+  const discordRouter = new DiscordRouter({
+    db,
+    audit: partial.audit,
+    log,
+    now,
+    botConfigured: () => discord.available(),
+    cancelTurn: (threadId, turnId) => turns.cancel(threadId, turnId),
+  });
   const discordGateway = new DiscordGateway({
     db,
     discord,
+    links: discordLinks,
+    webOrigin: config.webOrigin,
     log,
     now,
     onRecorded: () => wakes.kick(),
@@ -380,6 +398,8 @@ export function createApp(deps: AppDeps): App {
     discord,
     discordGateway,
     discordSubscriptions,
+    discordLinks,
+    discordRouter,
     githubEvents,
     githubPoller,
     githubSubscriptions,

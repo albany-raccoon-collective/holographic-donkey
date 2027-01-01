@@ -4,10 +4,13 @@ import type { Discord } from "./discord.ts";
 import { THREAD_TYPES } from "./discord.ts";
 import {
   type DiscordMessageIn,
+  discordAuthor,
   discordCursor,
   discordKind,
   recordDiscordMessage,
 } from "./discord-events.ts";
+import type { DiscordLinks } from "./discord-link.ts";
+import { recordRouterMention } from "./discord-router.ts";
 import type { Logger } from "./log.ts";
 
 // The Discord gateway source (#1036 part 5, #1047). The control plane opens
@@ -25,6 +28,15 @@ import type { Logger } from "./log.ts";
 // channel with no cursor is read from the last time that the gateway was
 // connected. The message ID is in the event key, so a message that the
 // gateway and the backfill both give is in the log one time.
+//
+// Router and link (#1048): a mention of the bot in any channel that the
+// bot can see also goes to `recordRouterMention`, which writes a router
+// event only when the router is on and the channel has no Discord
+// subscription. On READY, the server sets the bot's one slash command,
+// `/hd link`. Its INTERACTION_CREATE gets a one-time link code
+// (`DiscordLinks.makeCode`) in an answer that only that Discord user sees
+// (an ephemeral message). No log line holds the code or the interaction
+// token.
 //
 // The bot token is a hard-line secret. It goes only into the IDENTIFY and
 // RESUME payloads of the gateway and the `Authorization` header of the HTTP
@@ -118,9 +130,39 @@ export const realConnect: GatewayConnect = (url, handlers) => {
   };
 };
 
+/** The slash command of the bot: `/hd link` (#1048). */
+export const HD_COMMAND = {
+  name: "hd",
+  description: "Holographic Donkey",
+  type: 1,
+  options: [
+    {
+      type: 1,
+      name: "link",
+      description:
+        "Get a one-time code that links your Discord account to your HD account.",
+    },
+  ],
+};
+
+/** The answer to `/hd link`. It holds the code, so only that Discord user sees it. */
+export function linkCodeAnswer(code: string, webOrigin: string | undefined) {
+  const where = webOrigin
+    ? `${webOrigin.replace(/\/$/, "")}/settings/integrations/discord`
+    : "HD, at Settings › Integrations › Discord";
+  return `Your HD link code is ${code}. Enter it in ${where} while you are logged in to HD. The code works one time, for 10 minutes. Do not give it to another person.`;
+}
+
+/** Discord's EPHEMERAL message flag: only the user of the interaction sees the answer. */
+export const EPHEMERAL = 1 << 6;
+
 export interface DiscordGatewayDeps {
   db: Db;
   discord: Discord;
+  /** The link codes of `/hd link` (#1048). Without it, the command is not set. */
+  links?: DiscordLinks;
+  /** The web UI origin, for the text of the `/hd link` answer. */
+  webOrigin?: string;
   log: Logger;
   now: () => Date;
   /** Called after new events went to the log, so that the wakes run soon. */
@@ -148,7 +190,15 @@ const MessageSchema = z.object({
   guild_id: Snowflake.nullish(),
   type: z.number().int().optional(),
   webhook_id: Snowflake.nullish(),
-  author: z.object({ id: Snowflake, bot: z.boolean().optional() }).optional(),
+  content: z.string().optional(),
+  author: z
+    .object({
+      id: Snowflake,
+      bot: z.boolean().optional(),
+      username: z.string().optional(),
+      global_name: z.string().nullish(),
+    })
+    .optional(),
   mentions: z.array(z.object({ id: Snowflake })).optional(),
   referenced_message: z
     .object({
@@ -167,6 +217,27 @@ const ReadySchema = z.object({
   session_id: z.string().min(1).max(200),
   resume_gateway_url: z.string().regex(/^wss:\/\/[A-Za-z0-9.-]+(:\d+)?\/?$/),
   user: z.object({ id: Snowflake }),
+  application: z.object({ id: Snowflake }).optional(),
+});
+
+const InteractionUserSchema = z.object({
+  id: Snowflake,
+  username: z.string().optional(),
+  global_name: z.string().nullish(),
+  bot: z.boolean().optional(),
+});
+
+/** An application command interaction (type 2). Its token is a secret: it goes only into the callback path. */
+const InteractionSchema = z.object({
+  id: Snowflake,
+  type: z.literal(2),
+  token: z.string().regex(/^[A-Za-z0-9._-]{1,500}$/),
+  data: z.object({
+    name: z.string(),
+    options: z.array(z.object({ name: z.string() })).optional(),
+  }),
+  member: z.object({ user: InteractionUserSchema }).nullish(),
+  user: InteractionUserSchema.nullish(),
 });
 
 /** The state of the gateway, for tests and logs. */
@@ -468,7 +539,20 @@ export class DiscordGateway {
         this.deps.log.info("discord gateway ready");
         // A new session: the events of the gap are not replayed.
         void this.touchSeen(true);
+        const app = ready.data.application?.id;
+        if (app && this.deps.links) {
+          this.queue("commands", () => this.setCommands(app));
+        }
         this.queue("backfill", () => this.backfill(seenBefore));
+        return;
+      }
+      case "INTERACTION_CREATE": {
+        const interaction = InteractionSchema.safeParse(d);
+        if (!interaction.success) return;
+        // Not in the chain: the answer must come within 3 s.
+        void this.interaction(interaction.data).catch((error) =>
+          this.failed("interaction", error),
+        );
         return;
       }
       case "RESUMED":
@@ -590,20 +674,95 @@ export class DiscordGateway {
     return row !== undefined;
   }
 
+  /**
+   * Records one message: for each project whose allowlist has its channel
+   * (or the parent of its Discord thread), and, for a mention of the bot in
+   * any channel, for the router (#1048).
+   */
   private async record(
     message: DiscordMessageIn,
     guildId: string,
   ): Promise<void> {
+    if (!this.botUserId) return;
+    const kind = discordKind(message, this.botUserId);
     const listed = await this.listedChannel(message.channel_id);
-    if (!listed || !this.botUserId) return;
-    const made = await recordDiscordMessage(
-      this.deps.db,
-      { id: message.id, channelId: message.channel_id, guildId },
-      discordKind(message, this.botUserId),
-      listed,
-      this.deps.now(),
-    );
+    if (!listed && kind !== "discord.mention") return;
+    const author =
+      kind === null
+        ? ({ trust: "outside" } as const)
+        : await discordAuthor(this.deps.db, message);
+    const ids = { id: message.id, channelId: message.channel_id, guildId };
+    const now = this.deps.now();
+    let made = 0;
+    if (listed) {
+      made += await recordDiscordMessage(
+        this.deps.db,
+        ids,
+        kind,
+        listed,
+        now,
+        author,
+      );
+    }
+    if (kind === "discord.mention") {
+      made += await recordRouterMention(this.deps.db, ids, author, listed, now);
+    }
     if (made > 0) this.deps.onRecorded();
+  }
+
+  /** Sets the one slash command of the bot, `/hd link`, for all servers. */
+  private async setCommands(applicationId: string): Promise<void> {
+    const token = this.token;
+    if (!token) return;
+    const answer = await this.deps.discord.botApi(
+      token,
+      "PUT",
+      `/applications/${applicationId}/commands`,
+      [HD_COMMAND],
+    );
+    if (answer.kind !== "ok") {
+      this.deps.log.warn("discord could not set the slash command", {
+        status: answer.status,
+      });
+    }
+  }
+
+  /**
+   * Answers `/hd link` with a new one-time code, in an ephemeral message.
+   * Another command gets a short ephemeral answer with no code.
+   */
+  private async interaction(
+    interaction: z.infer<typeof InteractionSchema>,
+  ): Promise<void> {
+    const token = this.token;
+    const links = this.deps.links;
+    if (!token || !links) return;
+    const user = interaction.member?.user ?? interaction.user;
+    const link =
+      interaction.data.name === HD_COMMAND.name &&
+      interaction.data.options?.[0]?.name === "link";
+    let content = "This command is not known. Use /hd link.";
+    if (link && user && user.bot !== true) {
+      const code = await links.makeCode(
+        user.id,
+        user.global_name || user.username || "",
+      );
+      content = linkCodeAnswer(code, this.deps.webOrigin);
+    }
+    const answer = await this.deps.discord.botApi(
+      token,
+      "POST",
+      `/interactions/${interaction.id}/${interaction.token}/callback`,
+      {
+        type: 4,
+        data: { content, flags: EPHEMERAL, allowed_mentions: { parse: [] } },
+      },
+    );
+    if (answer.kind !== "ok") {
+      this.deps.log.warn("discord could not answer a command", {
+        status: answer.status,
+      });
+    }
   }
 
   /**

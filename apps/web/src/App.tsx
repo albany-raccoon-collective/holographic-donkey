@@ -17,6 +17,7 @@ import {
 } from "./pages/auth.tsx";
 import {
   AdminIntegrationsPage,
+  DiscordLinkPage,
   IntegrationsPage,
 } from "./pages/integrations.tsx";
 import { PeersPage } from "./pages/peers.tsx";
@@ -235,6 +236,8 @@ function ActivePage({
       return <GithubPage />;
     case "/settings/integrations":
       return <IntegrationsPage />;
+    case "/settings/integrations/discord":
+      return <DiscordLinkPage />;
     case "/settings/peers":
       return <PeersPage me={user} threads={threads} />;
     case "/admin":

@@ -1,12 +1,16 @@
 import {
   type DiscordBotResponse,
   type DiscordChannelsResponse,
+  type DiscordLinkResponse,
+  type DiscordRouterView,
   type IntegrationConnectResponse,
   type IntegrationListResponse,
   type IntegrationName,
+  PostDiscordLinkSchema,
   type ProjectIntegrationsResponse,
   PutDiscordBotSchema,
   PutDiscordChannelsSchema,
+  PutDiscordRouterSchema,
   PutProjectIntegrationsSchema,
 } from "@holographic-donkey/protocol";
 import { z } from "zod";
@@ -210,15 +214,17 @@ export function integrationRoutes(s: Services): Route[] {
       reauth: true,
       handler: async (ctx) => {
         const input = await body(ctx, PutDiscordBotSchema);
-        return json(
-          (await discordAnswer(() =>
-            s.discord.setToken(
-              input.botToken,
-              authed(ctx).user.id,
-              (ctx as AuthedCtx).ip,
-            ),
-          )) satisfies DiscordBotResponse,
+        const bot = await discordAnswer(() =>
+          s.discord.setToken(
+            input.botToken,
+            authed(ctx).user.id,
+            (ctx as AuthedCtx).ip,
+          ),
         );
+        // A configured bot has the Discord project (#1048), with this
+        // admin as its owner.
+        await s.discordRouter.ensureProject(authed(ctx).user.id);
+        return json(bot satisfies DiscordBotResponse);
       },
     },
     {
@@ -229,6 +235,75 @@ export function integrationRoutes(s: Services): Route[] {
       reauth: true,
       handler: async (ctx) => {
         await s.discord.removeToken(authed(ctx).user.id, (ctx as AuthedCtx).ip);
+        return noContent();
+      },
+    },
+    // --- Discord router and account link (#1048) ---
+    {
+      method: "GET",
+      pattern: "/api/admin/integrations/discord/router",
+      access: ["active"],
+      admin: true,
+      handler: async (ctx) => {
+        await s.discordRouter.ensureProject(authed(ctx).user.id);
+        return json((await s.discordRouter.view()) satisfies DiscordRouterView);
+      },
+    },
+    {
+      method: "PUT",
+      pattern: "/api/admin/integrations/discord/router",
+      access: ["active"],
+      admin: true,
+      reauth: true,
+      handler: async (ctx) => {
+        const input = await body(ctx, PutDiscordRouterSchema);
+        return json(
+          (await s.discordRouter.setEnabled(
+            authed(ctx).user.id,
+            input.enabled,
+            (ctx as AuthedCtx).ip,
+          )) satisfies DiscordRouterView,
+        );
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/api/me/integrations/discord/link",
+      access: ["active"],
+      handler: async (ctx) =>
+        json({
+          link: await s.discordLinks.get(authed(ctx).user.id),
+        } satisfies DiscordLinkResponse),
+    },
+    {
+      method: "POST",
+      pattern: "/api/me/integrations/discord/link",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        const input = await body(ctx, PostDiscordLinkSchema);
+        return json({
+          link: await s.discordLinks.redeem(
+            authed(ctx).user.id,
+            input.code,
+            (ctx as AuthedCtx).ip,
+          ),
+        } satisfies DiscordLinkResponse);
+      },
+    },
+    {
+      method: "DELETE",
+      pattern: "/api/me/integrations/discord/link",
+      access: ["active"],
+      reauth: true,
+      handler: async (ctx) => {
+        const removed = await s.discordLinks.unlink(
+          authed(ctx).user.id,
+          (ctx as AuthedCtx).ip,
+        );
+        if (!removed) {
+          throw new HttpError("not-found", "Your account has no Discord link.");
+        }
         return noContent();
       },
     },

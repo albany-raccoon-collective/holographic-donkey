@@ -88,6 +88,30 @@ To set the Discord bot (admin):
 Without the Message Content intent, the agent cannot read the text of messages from other users.
 **Remove** removes the token. The channel lists of the projects stay.
 
+To link your Discord account to your HD account:
+
+1. In a Discord server that has the bot, run `/hd link`.
+2. The bot gives you a code that only you see. The code works one time, for 10 minutes.
+3. In HD, open **Settings › Integrations › Discord**, enter the code, and confirm that it is you.
+
+After the link, the agent gets the text of your Discord messages to the bot, between boundary lines, as data.
+The agent gets only the link and an "outside author" mark for a message of a Discord user with no link.
+To remove the link, select **Unlink**.
+
+To turn on the Discord router (admin):
+
+1. Open **Admin › Integrations**, and find **Discord router**.
+2. Select **Turn on**, and confirm.
+
+When the bot is set, the server makes the project **Discord**, with no repo.
+The first **Turn on** makes its one router thread, which all users can read.
+You are the creator of the router thread, and each router turn runs on your Anthropic account.
+A later **Turn off** and **Turn on**, also by another admin, does not change who pays.
+The panel shows the user who pays.
+Each @-mention of the bot in a channel with no Discord subscription goes to the router thread, in each channel that the bot can see.
+The router thread can read and reply in each channel where a person mentioned the bot.
+**Turn off** stops all router turns at once.
+
 ### With MCP tools
 
 The `hd` MCP tools do not set up integrations.
@@ -97,7 +121,7 @@ In a husk, the agent calls the integration tools directly, such as `mcp__notion_
 `discord_send_message` takes `channelId` and `content`.
 `discord_reply` takes `channelId`, `messageId`, and `content`.
 
-The HTTP routes are `GET /api/integrations`, `POST /api/me/integrations/:name/connect`, `DELETE /api/me/integrations/:name`, `PUT /api/projects/:id/integrations`, `PUT /api/admin/integrations/discord`, and `PUT /api/projects/:id/integrations/discord/channels`.
+The HTTP routes are `GET /api/integrations`, `POST /api/me/integrations/:name/connect`, `DELETE /api/me/integrations/:name`, `PUT /api/projects/:id/integrations`, `PUT /api/admin/integrations/discord`, `PUT /api/projects/:id/integrations/discord/channels`, `POST /api/me/integrations/discord/link`, and `PUT /api/admin/integrations/discord/router`.
 
 ## Limits
 
@@ -125,6 +149,8 @@ The HTTP routes are `GET /api/integrations`, `POST /api/me/integrations/:name/co
 
 - `apps/server/src/integrations.ts`: the gateway, OAuth for Notion and Amp, and the read lists
 - `apps/server/src/discord.ts`: the Discord bot, the channel list, and the Discord tools
+- `apps/server/src/discord-link.ts`: the `/hd link` codes and the Discord account links
+- `apps/server/src/discord-router.ts`: the Discord project, the router thread, and its switch
 - `apps/server/src/routes/integrations.ts`: the HTTP routes
 - `apps/server/src/config.ts`: the integration env settings and their problems
 - `apps/server/src/husk-mcp.ts`: the husk calls and their rates

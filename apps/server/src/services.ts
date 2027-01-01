@@ -9,6 +9,8 @@ import type { Db } from "./db.ts";
 import type { Discord } from "./discord.ts";
 import type { DiscordSubscriptions } from "./discord-events.ts";
 import type { DiscordGateway } from "./discord-gateway.ts";
+import type { DiscordLinks } from "./discord-link.ts";
+import type { DiscordRouter } from "./discord-router.ts";
 import type { ThreadEvents } from "./events.ts";
 import type { GithubApp } from "./github.ts";
 import type { GithubEventStore, GithubPoller } from "./github-events.ts";
@@ -68,5 +70,9 @@ export interface Services {
   discordGateway: DiscordGateway;
   /** Thread subscriptions to Discord channels (#1047). */
   discordSubscriptions: DiscordSubscriptions;
+  /** The Discord account links of `/hd link` (#1048). */
+  discordLinks: DiscordLinks;
+  /** The Discord project and its router thread (#1048). */
+  discordRouter: DiscordRouter;
   now: () => Date;
 }

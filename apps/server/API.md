@@ -672,6 +672,25 @@ Discord (#496, #491 I2 A, I3 A) uses one bot for the server, which an admin sets
 - **Audit.** `integration.discord-token-set`, `integration.discord-token-removed`, `integration.discord-channels-changed`, and one `integration.call` row for each `tools/call`, with the tool, the channel ID, the Discord thread ID, the thread, the turn, the husk, the sender, and the status. Never the message text.
 - **The bot token** never goes to a husk, the host agent, a log, a turn event, an audit row, an error text, or an API answer. A Discord answer that holds it is dropped.
 
+#### Account link and router (#1048)
+
+| Method and path | Body | Response | Notes |
+| --- | --- | --- | --- |
+| `GET /api/me/integrations/discord/link` | | `{ link: { discordUserId, discordName, linkedAt } \| null }` | The Discord link of the user. `discordName` is Discord text. |
+| `POST /api/me/integrations/discord/link` | `{ code }` | as `GET` | **(reauth)** Links the Discord user of the `/hd link` code to the logged-in user. 400 `invalid-request` for a code that is wrong, used, or older than 10 minutes. 429 `rate-limited` after 10 wrong codes in 10 minutes. A new link replaces the old link of the user and of the Discord user. |
+| `DELETE /api/me/integrations/discord/link` | | 204 | **(reauth)** Removes the link. 404 when the user has none. |
+| `GET /api/admin/integrations/discord/router` | | `{ enabled, projectId, threadId, threadCreatorUserId }` | Admin only. When the bot is set and no Discord project is there, the server makes it, with the caller as its owner. |
+| `PUT /api/admin/integrations/discord/router` | `{ enabled }` | as `GET` | **(reauth)** Admin only. The first `enabled: true` makes the router thread, with the caller as its creator. 409 `conflict` when no bot is set. 409 `anthropic-credential-missing` when the call must make the thread and the caller has no Anthropic credential. |
+
+- **`/hd link`.** On READY, the gateway sets the bot's one slash command, `/hd link`. The answer is ephemeral (only that Discord user sees it) and holds a one-time code of 8 characters. The code is good for 10 minutes, works one time, and a new code of the same Discord user replaces the old one. The server keeps only the SHA-256 of the code. No log line, audit row, event, or error text holds the code or the interaction token.
+- **The Discord project.** `PUT /api/admin/integrations/discord` makes the project `Discord` with no repo (#1032), with that admin as its owner. If the project is deleted, the next router call makes a new one.
+- **The router thread** is `public-read`. Its creator pays for each router turn: each router wake turn has the creator as its sender. A later off and on, also by another admin, does not change the creator. Only a new router thread (after the old one is deleted) has a new creator.
+- **Which mentions.** Each `discord.mention` of the bot in a channel (or in a Discord thread of a channel) with no active Discord subscription writes one router event, in each channel that the bot can see. The match and the delivery both check that the router is on and that the channel still has no subscription. A reply to the bot and a plain message do not go to the router.
+- **Off** stops the router at once: no new router event, no delivery of a waiting one, and the queued and running wake turns of the router thread are cancelled.
+- **Discord tools of the router thread.** While the router is on, the router thread can use the Discord tools, with write, in each channel of a router event in the log (7 days). Each other channel is refused, as a channel that is not on an allowlist.
+- **Text.** A Discord event (router or subscription) holds the text of a linked author, between boundary lines in a wake. An author with no link gives only the kind, the link, and the mark. The link is read when the server records the message.
+- **Audit.** `integration.discord-linked`, `integration.discord-unlinked` (with the Discord user ID), and `integration.discord-router-changed` (with `enabled`, the thread, and whether the call made the thread).
+
 ## Projects
 
 A project belongs to the user who made it. Only the owner can see or change it.
@@ -794,13 +813,17 @@ Before the server stores a turn event or sends it on the thread stream, it repla
 - The mask skips a value or a line that is shorter than 8 characters (without its end spaces) or is a common word, because each match would show where that value is. Such a value saves, and the web UI warns that turn events do not hide it.
 - Only new events are masked. Events stored before #91 stay as they are.
 - A `turn.event` is stored in the `events` shape (`TranscriptEvent`, #1084). The mask goes over the line as it came, then again over its transcript events, so each text field of each kind is masked: `text`, `thinking`, `prompt`, `notice`, `tool.call` input, `tool.progress` and `tool.result` output, `retry` reason, `result` text and detail, and `raw` value.
-- The server drops each `part.delta` event before it stores or sends a line, because the mask cannot find a value that is split across pieces yet (#1085). A line with only `part.delta` events stores no row, and its `seq` still counts.
+- The server never stores a `part.delta` event (a streaming text piece). A line with only `part.delta` events stores no row, and its `seq` still counts.
+- The server joins the `part.delta` pieces of each part of a turn, and sends to the browser only masked text that cannot be part of a value that continues in a later piece (#1085). It holds back the last characters of a part: as many as the longest value after 3 levels of JSON escapes, less one, and more near a value. The whole `text` or `thinking` block replaces the pieces, and is stored masked.
+- A piece goes to the browser in an `agent-event` frame with a `seq` of `turn_events` that no row has, so a replay does not give it. A browser that opens the thread while a part streams gets that part from its next piece.
+- The server streams the pieces of a turn only if it saw the turn's `turn.started`, and until a line of the turn is lost (a `seq` gap, a `turn.dropped`, or a refused line that it skips). After a server restart, the running turns send only whole blocks.
+- Limits: at most 64 Ki UTF-16 code units of held-back text in one part, 32 parts with held-back text in one turn, and 4096 parts in one turn. Over a limit, the turn streams no more pieces, and its whole blocks still come.
 - The terminal and portals are not masked. A thread member can read a value there.
 
 Known gaps:
 
 - The mask does not find a copy of a value that was changed, such as in base64, in URL encoding, or with `\u` escapes.
-- It does not find a value that is split across two events, as in the `stream_event` deltas that `--include-partial-messages` adds. The agent runner does not use that flag.
+- It does not find a value that is split across two events, as in the `stream_event` deltas that `--include-partial-messages` adds, except for `part.delta` pieces (#1085). The agent runner does not use that flag.
 - It uses the current values. A husk keeps the values it got at its last spawn or wake, so a value that was changed or deleted after that is not masked.
 
 ## Threads

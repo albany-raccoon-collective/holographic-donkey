@@ -39,6 +39,8 @@ import {
   type AgentEvent,
   AgentEventSchema,
   type AgentRunnerInput,
+  CLAUDE_CODE_CAPABILITIES,
+  type ClaudeCodeEvent,
   type ClaudeCodeTurnEvent,
   type Effort,
   encodeLine,
@@ -223,6 +225,8 @@ const env: Record<string, string | undefined> = {
   CLAUDE_CODE_EFFORT_LEVEL: "max",
 };
 delete env.HD_TEST_CLAUDE_OAUTH_TOKEN;
+// Each Claude Code line of each turn, as the runner got it (#1064).
+const claudeLines = new Map<string, ClaudeCodeEvent[]>();
 const runner = new AgentRunner({
   stateDir: join(dir, "state"),
   claudePath,
@@ -233,6 +237,13 @@ const runner = new AgentRunner({
   env,
   envFile,
   log: (message) => console.error(`runner: ${message}`),
+  onHarnessLine: (turnId, line) => {
+    try {
+      const list = claudeLines.get(turnId) ?? [];
+      list.push(JSON.parse(line));
+      claudeLines.set(turnId, list);
+    } catch {}
+  },
 });
 const runnerSocket = join(dir, "agent-runner.sock");
 const server = await listenAgentRunner(runner, runnerSocket);
@@ -382,11 +393,14 @@ try {
   ];
 
   check(
-    "runner.hello gets runner.accepts with effort, turnIdEnv, and integrations",
+    "runner.hello gets runner.accepts with effort, turnIdEnv, integrations, harness, and claude-code",
     JSON.stringify(accepts) ===
       JSON.stringify({
         type: "runner.accepts",
-        turnStartFields: ["effort", "turnIdEnv", "integrations"],
+        turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+        harnesses: [
+          { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
+        ],
       }),
     accepts,
   );
@@ -404,6 +418,17 @@ try {
   }
 
   for (const turn of turns) {
+    // The claude-code harness sends each Claude Code line in the old
+    // `event` shape, unchanged, until #1140.
+    check(
+      `${turn.turnId}: each turn.event is a Claude Code line, unchanged`,
+      JSON.stringify(eventsOf(turn.turnId)) ===
+        JSON.stringify(
+          (claudeLines.get(turn.turnId) ?? []).filter(
+            (line) => typeof line === "object" && line !== null,
+          ),
+        ),
+    );
     const init = eventsOf(turn.turnId).find(
       (e) => e.type === "system" && e.subtype === "init",
     ) as { model?: string } | undefined;

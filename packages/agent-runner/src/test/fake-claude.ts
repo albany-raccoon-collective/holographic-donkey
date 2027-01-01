@@ -42,6 +42,8 @@ for await (const chunk of process.stdin) {
     session_id: sessionId,
     model: "fake",
   });
+  // A line that gives no transcript event: it takes no turn.event seq.
+  print({ type: "system", subtype: "status", status: "requesting" });
   print({ type: "not-a-known-type", detail: 1 });
   print("not an event");
   print({
@@ -54,12 +56,27 @@ for await (const chunk of process.stdin) {
     parent_tool_use_id: null,
     session_id: sessionId,
   });
+  if (text.includes("tools")) {
+    // One user line with 2 tool_result blocks: 2 transcript events, one seq.
+    print({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "one" },
+          { type: "tool_result", tool_use_id: "toolu_2", content: "two" },
+        ],
+      },
+      parent_tool_use_id: null,
+      session_id: sessionId,
+    });
+  }
   if (text.startsWith("gate:")) {
     // Wait for <path>.step1 to emit two more events, then <path>.done to finish.
     const prefix = text.slice("gate:".length);
     while (!existsSync(`${prefix}.step1`)) await Bun.sleep(10);
-    print({ type: "system", subtype: "status", status: "step1-a" });
-    print({ type: "system", subtype: "status", status: "step1-b" });
+    print({ type: "system", subtype: "fake-status", status: "step1-a" });
+    print({ type: "system", subtype: "fake-status", status: "step1-b" });
     while (!existsSync(`${prefix}.done`)) await Bun.sleep(10);
   }
   if (text.startsWith("burst:")) {
@@ -71,7 +88,7 @@ for await (const chunk of process.stdin) {
     const count = Number(countStr);
     const pad = "x".repeat(Number(sizeStr));
     for (let i = 1; i <= count; i++) {
-      print({ type: "system", subtype: "status", index: i, pad });
+      print({ type: "system", subtype: "fake-status", index: i, pad });
     }
   }
   if (text.includes("stubborn")) process.on("SIGTERM", () => {});

@@ -39,14 +39,18 @@ import {
   type AgentEvent,
   AgentEventSchema,
   type AgentRunnerInput,
-  type ClaudeCodeTurnEvent,
+  CLAUDE_CODE_CAPABILITIES,
+  type ClaudeCodeEvent,
+  ClaudeCodeEventSchema,
   type Effort,
   encodeLine,
   formatEnvFile,
+  fromClaudeCode,
   generateTurnToken,
   LineDecoder,
   ModelChoiceSchema,
   type TurnEnded,
+  turnTranscript,
   type Usage,
 } from "@holographic-donkey/protocol";
 import {
@@ -223,6 +227,10 @@ const env: Record<string, string | undefined> = {
   CLAUDE_CODE_EFFORT_LEVEL: "max",
 };
 delete env.HD_TEST_CLAUDE_OAUTH_TOKEN;
+// Each Claude Code line of each turn, as the runner got it (#1064). The
+// runner sends the translated `events` shape; the checks below read the
+// Claude Code events themselves.
+const claudeLines = new Map<string, ClaudeCodeEvent[]>();
 const runner = new AgentRunner({
   stateDir: join(dir, "state"),
   claudePath,
@@ -233,6 +241,18 @@ const runner = new AgentRunner({
   env,
   envFile,
   log: (message) => console.error(`runner: ${message}`),
+  onHarnessLine: (turnId, line) => {
+    let event: ReturnType<typeof ClaudeCodeEventSchema.safeParse>;
+    try {
+      event = ClaudeCodeEventSchema.safeParse(JSON.parse(line));
+    } catch {
+      return;
+    }
+    if (!event.success) return;
+    const list = claudeLines.get(turnId) ?? [];
+    list.push(event.data);
+    claudeLines.set(turnId, list);
+  },
 });
 const runnerSocket = join(dir, "agent-runner.sock");
 const server = await listenAgentRunner(runner, runnerSocket);
@@ -277,11 +297,11 @@ const endedOf = (turnId: string) =>
   messages.find(
     (m): m is TurnEnded => m.type === "turn.ended" && m.turnId === turnId,
   );
-const eventsOf = (turnId: string) =>
+const eventsOf = (turnId: string) => claudeLines.get(turnId) ?? [];
+// The transcript events that the runner sent for a turn.
+const transcriptOf = (turnId: string) =>
   messages.flatMap((m) =>
-    m.type === "turn.event" && m.turnId === turnId
-      ? [(m as ClaudeCodeTurnEvent).event]
-      : [],
+    m.type === "turn.event" && m.turnId === turnId ? turnTranscript(m) : [],
   );
 let sessionId: string | null = null;
 
@@ -382,11 +402,14 @@ try {
   ];
 
   check(
-    "runner.hello gets runner.accepts with effort, turnIdEnv, and integrations",
+    "runner.hello gets runner.accepts with effort, turnIdEnv, integrations, harness, and claude-code",
     JSON.stringify(accepts) ===
       JSON.stringify({
         type: "runner.accepts",
-        turnStartFields: ["effort", "turnIdEnv", "integrations"],
+        turnStartFields: ["effort", "turnIdEnv", "integrations", "harness"],
+        harnesses: [
+          { id: "claude-code", capabilities: CLAUDE_CODE_CAPABILITIES },
+        ],
       }),
     accepts,
   );
@@ -404,6 +427,12 @@ try {
   }
 
   for (const turn of turns) {
+    // The runner sends fromClaudeCode() of each Claude Code line (#1064).
+    check(
+      `${turn.turnId}: the turn.event events are fromClaudeCode() of the Claude Code lines`,
+      JSON.stringify(transcriptOf(turn.turnId)) ===
+        JSON.stringify(eventsOf(turn.turnId).flatMap(fromClaudeCode)),
+    );
     const init = eventsOf(turn.turnId).find(
       (e) => e.type === "system" && e.subtype === "init",
     ) as { model?: string } | undefined;

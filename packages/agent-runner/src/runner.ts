@@ -15,87 +15,38 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   type AgentRunnerOutputLine,
-  ClaudeCodeEventSchema,
   ENV_TOTAL_MAX_BYTES,
   type EnvEntry,
   encodeLine,
-  type IntegrationName,
   isReservedEnvName,
   LineDecoder,
   RUNNER_RESTARTED_REASON,
+  type RunnerHarness,
   type RunnerTurnEvent,
+  TRANSCRIPT_EVENTS_MAX,
   TURN_EVENT_BUFFER_MAX_BYTES,
   type TurnEnded,
   type TurnOutcome,
   type TurnResume,
   type TurnStart,
   type TurnStartOptionalField,
+  turnHarness,
 } from "@holographic-donkey/protocol";
 import {
   AGENT_PATH_MAX_LENGTH,
   fallbackPath,
   parseAgentPath,
 } from "./agent-path.ts";
+import { claudeCodeHarness } from "./claude-code.ts";
 import { parseEnvFile } from "./env-file.ts";
+import type { Harness, HarnessExit } from "./harness.ts";
 import { TurnEventStore, TurnLog } from "./turn-log.ts";
 
-/** Claude Code's flags for one turn, without `--settings`, `--model`, `--effort`, and `--resume`. */
-export const CLAUDE_FLAGS = [
-  "-p",
-  "--input-format",
-  "stream-json",
-  "--output-format",
-  "stream-json",
-  "--verbose",
-  // With -p, Claude Code ignores the showThinkingSummaries setting, so new
-  // models send thinking blocks with no text. This hidden flag of Claude Code
-  // 2.1.337 asks for summaries (#562). `bun run test:claude` checks it.
-  "--thinking-display",
-  "summarized",
-] as const;
-
-/** The `hd-mcp` command (husk/hd-mcp.mjs), which the host agent installs at spawn. */
-const HD_MCP_COMMAND = "/usr/local/bin/hd-mcp";
-
-/**
- * The `--mcp-config` of a turn without `integrations` (#369): one stdio
- * server, `hd`, that runs `hd-mcp`. The runner does not pass
- * `--strict-mcp-config`, so the repo's `.mcp.json` still loads.
- */
-export const MCP_CONFIG = {
-  mcpServers: {
-    hd: { type: "stdio", command: HD_MCP_COMMAND, args: [] },
-  },
-} as const;
-
-/**
- * The `--mcp-config` of one turn (#494): the `hd` server first, unchanged,
- * then one stdio server `hd-mcp --server <name>` for each integration of the
- * turn, in the order of `turn.start`. It holds no credential: the control
- * plane uses the sender's grant for each call. A turn with no integrations
- * gets `MCP_CONFIG` itself.
- */
-export function mcpConfig(
-  integrations: readonly IntegrationName[] | undefined,
-): McpConfig {
-  if (!integrations || integrations.length === 0) return MCP_CONFIG;
-  const servers: McpConfig["mcpServers"] = { ...MCP_CONFIG.mcpServers };
-  for (const name of integrations) {
-    servers[name] = {
-      type: "stdio",
-      command: HD_MCP_COMMAND,
-      args: ["--server", name],
-    };
-  }
-  return { mcpServers: servers };
-}
-
-type McpConfig = {
-  mcpServers: Record<
-    string,
-    { type: "stdio"; command: string; args: readonly string[] }
-  >;
-};
+export {
+  CLAUDE_FLAGS,
+  MCP_CONFIG,
+  mcpConfig,
+} from "./claude-code.ts";
 
 // Environment variables that could give Claude Code a credential of its own.
 // Claude Code in a husk gets only the turn token, from `apiKeyHelper`.
@@ -109,16 +60,14 @@ const CREDENTIAL_ENV = [
 // The optional `turn.start` fields that `launch()` uses, which the runner
 // reports in `runner.accepts` (#336). Add a field here only with its code.
 // `turnIdEnv` needs no code: the runner sets `HD_TURN_ID` for every turn.
-// `integrations` goes into the turn's `--mcp-config` (#494).
+// `integrations` goes into the turn's `--mcp-config` (#494). `harness`
+// picks the turn's harness (#1064).
 const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = [
   "effort",
   "turnIdEnv",
   "integrations",
+  "harness",
 ];
-
-// Environment variables that the runner removes, because the turn sets them
-// with a flag. `CLAUDE_CODE_EFFORT_LEVEL` wins over `--effort` in Claude Code.
-const TURN_FLAG_ENV = ["CLAUDE_CODE_EFFORT_LEVEL"];
 
 // The most bytes of `envFile` the runner reads: more than 200 entries (100
 // personal and 100 project secrets) of the longest name and value can take.
@@ -145,8 +94,6 @@ const APPLY_ENV = [
   "while (@pairs >= 2) { my $name = shift(@pairs); $ENV{$name} = shift(@pairs); }",
   'exec { $ARGV[0] } @ARGV or die "could not run $ARGV[0]: $!\\n";',
 ].join("\n");
-
-const CANNOT_START_REASON = "The agent runner could not start Claude Code.";
 
 export interface AgentRunnerOptions {
   /** Where the runner keeps turn IDs and unacked outcomes. Must survive a husk stop. */
@@ -207,17 +154,29 @@ export interface AgentRunnerOptions {
   eventBufferMaxBytes?: number;
   /** Diagnostics. Never gets a token or message text. */
   log?: (message: string) => void;
+  /**
+   * The harnesses that the runner can run (#1064). Default: only
+   * `claude-code`, made from `claudePath`, `cwd`, `anthropicBaseUrl`,
+   * `apiKeyHelper`, and `extraArgs`.
+   */
+  harnesses?: Harness[];
+  /**
+   * Gets each output line of a harness, before the translation. Only for
+   * tests in the same process, such as `bun run test:claude`: never a log.
+   */
+  onHarnessLine?: (turnId: string, line: string) => void;
 }
 
 interface RunningTurn {
   start: TurnStart;
+  harness: Harness;
+  /** The harness's own state of the turn. */
+  state: unknown;
   child: ChildProcess;
   /** Last `turn.event` sequence number assigned for this turn (0 before the first). */
   seq: number;
   /** The turn's own cgroup directory, when the runner has `cgroupDir`. */
   cgroup?: string;
-  /** The `result` event's outcome, once Claude Code printed it. */
-  result?: TurnOutcome;
   /** Set when `turn.stop` or a detach timeout ends the turn first. */
   ended: boolean;
   /** Set when the process never started, such as a missing executable. */
@@ -258,9 +217,20 @@ export class AgentRunner {
   private channel?: ActiveChannel;
   private detachTimer?: ReturnType<typeof setTimeout>;
   private readonly diag: (message: string) => void;
+  private readonly harnesses: ReadonlyMap<string, Harness>;
 
   constructor(private readonly options: AgentRunnerOptions) {
     this.diag = options.log ?? (() => {});
+    const harnesses = options.harnesses ?? [
+      claudeCodeHarness({
+        claudePath: options.claudePath,
+        cwd: options.cwd,
+        anthropicBaseUrl: options.anthropicBaseUrl,
+        apiKeyHelper: options.apiKeyHelper,
+        extraArgs: options.extraArgs,
+      }),
+    ];
+    this.harnesses = new Map(harnesses.map((h) => [h.id, h]));
     this.log = new TurnLog(options.stateDir);
     // A turn with no outcome on disk was running when the last runner process ended.
     for (const turnId of this.log.interrupted) {
@@ -380,6 +350,7 @@ export class AgentRunner {
         this.emitTo(ch, {
           type: "runner.accepts",
           turnStartFields: ACCEPTED_TURN_START_FIELDS,
+          harnesses: this.acceptedHarnesses(),
         });
         return;
       case "turn.resume":
@@ -410,6 +381,14 @@ export class AgentRunner {
         this.events.delete(message.turnId);
         return;
     }
+  }
+
+  /** The `harnesses` of `runner.accepts`: each harness and its capabilities. */
+  private acceptedHarnesses(): RunnerHarness[] {
+    return [...this.harnesses.values()].map((h) => ({
+      id: h.id,
+      capabilities: h.capabilities,
+    }));
   }
 
   private onResume(ch: ActiveChannel, message: TurnResume): void {
@@ -476,8 +455,21 @@ export class AgentRunner {
       threadId: start.threadId,
       senderUserId: start.senderUserId,
     });
+    const harness = this.harnesses.get(turnHarness(start));
+    if (!harness) {
+      // The control plane sends such a turn only to a runner that lists the
+      // harness (#1067), so this is a backstop: no process starts.
+      this.diag(
+        `turn ${start.turnId}: the runner has no harness ${turnHarness(start)}`,
+      );
+      this.end(start.turnId, {
+        status: "failed",
+        reason: `The agent runner cannot run the ${turnHarness(start)} harness.`,
+      });
+      return;
+    }
     if (!this.options.envFile) {
-      this.launch(start);
+      this.launch(start, harness);
       return;
     }
     const turn: StartingTurn = { ended: false, cancel: () => {} };
@@ -485,25 +477,30 @@ export class AgentRunner {
     void this.readEnvFile(start.turnId, this.options.envFile, turn).then(
       (entries) => {
         this.starting.delete(start.turnId);
-        if (!turn.ended) this.launch(start, entries);
+        if (!turn.ended) this.launch(start, harness, entries);
       },
     );
   }
 
   /**
-   * Starts Claude Code for a turn. With `fileEntries` (when the runner has an
-   * `envFile`) or a `pathFile`, a `perl` step after `setpriv` reads them and
-   * the PATH on fd 3, puts them in the environment, and runs Claude Code.
-   * The runner's own values are reserved names, so no entry can change them.
+   * Starts the harness for a turn. With `fileEntries` (when the runner has
+   * an `envFile`) or a `pathFile`, a `perl` step after `setpriv` reads them
+   * and the PATH on fd 3, puts them in the environment, and runs the
+   * harness. The runner's own values are reserved names, so no entry can
+   * change them.
    */
-  private launch(start: TurnStart, fileEntries?: EnvEntry[]): void {
-    // PATH is a reserved name, so no file entry has it. It reaches Claude
-    // Code through the `perl` step, after `setpriv`: a husk folder in the
+  private launch(
+    start: TurnStart,
+    harness: Harness,
+    fileEntries?: EnvEntry[],
+  ): void {
+    // PATH is a reserved name, so no file entry has it. It reaches the
+    // harness through the `perl` step, after `setpriv`: a husk folder in the
     // spawn's PATH would let `husk` choose what the runner starts with its
     // capabilities.
     const path = this.agentPath(start.turnId);
     // The runner ignores `start.ghToken` (#1003): the turn's gh token never
-    // goes into Claude Code's environment. The husk's gh wrapper gets it
+    // goes into the harness's environment. The husk's gh wrapper gets it
     // from the relay for each command (#269).
     const turnEntries: EnvEntry[] =
       path === undefined ? [] : [{ name: "PATH", value: path }];
@@ -511,29 +508,30 @@ export class AgentRunner {
       turnEntries.length === 0
         ? fileEntries
         : [...(fileEntries ?? []), ...turnEntries];
-    const args = [
-      ...CLAUDE_FLAGS,
-      "--settings",
-      // enableAllProjectMcpServers approves the repo's .mcp.json servers, so
-      // no approval prompt can block them in `-p` mode (#783).
-      JSON.stringify({
-        apiKeyHelper: this.options.apiKeyHelper,
-        enableAllProjectMcpServers: true,
-      }),
-      // Claude Code takes more than one value after `--mcp-config`, so the
-      // `=` form keeps the next argument out of it.
-      `--mcp-config=${JSON.stringify(mcpConfig(start.integrations))}`,
-      ...(this.options.extraArgs ?? []),
-      // After extraArgs, so the turn's model and effort win over a
-      // `--model` or `--effort` there.
-      ...(start.model ? ["--model", start.model] : []),
-      ...(start.effort ? ["--effort", start.effort] : []),
-      ...(start.resumeSessionId ? ["--resume", start.resumeSessionId] : []),
-    ];
+    const user = this.options.claudeUser;
+    const baseEnv = this.options.env ?? process.env;
+    const plan = harness.plan(start, { home: user?.home ?? baseEnv.HOME });
+    const state = harness.newState((message) =>
+      this.diag(`turn ${start.turnId}: ${message}`),
+    );
+    const cannotStart = (message: string) => {
+      this.diag(
+        `turn ${start.turnId}: could not start ${harness.name}: ${message}`,
+      );
+      this.end(
+        start.turnId,
+        harness.outcome(state, { code: null, signal: null, spawnFailed: true }),
+      );
+    };
+    if (plan.files.length > 0) {
+      // No harness writes files yet (#1064). A harness that needs them must
+      // add the write as Claude Code's user first.
+      cannotStart("the runner cannot write the files of its plan");
+      return;
+    }
     const env: Record<string, string | undefined> = {
-      ...(this.options.env ?? process.env),
-      ANTHROPIC_BASE_URL: this.options.anthropicBaseUrl,
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      ...baseEnv,
+      ...plan.env,
       // The turn's own thread ID (#612), so an agent in a shared husk can
       // make its worktree at /workspace/worktrees/<thread-id>. It is not a
       // secret, and it replaces any value in the runner's own environment.
@@ -544,9 +542,8 @@ export class AgentRunner {
       // has no `turnIdEnv`, and it replaces any value in its own environment.
       HD_TURN_ID: start.turnId,
     };
-    for (const name of [...CREDENTIAL_ENV, ...TURN_FLAG_ENV]) delete env[name];
+    for (const name of [...CREDENTIAL_ENV, ...plan.unsetEnv]) delete env[name];
 
-    const user = this.options.claudeUser;
     if (user) env.HOME = user.home;
 
     let child: ChildProcess;
@@ -557,13 +554,13 @@ export class AgentRunner {
             "-e",
             APPLY_ENV,
             "--",
-            this.options.claudePath,
-            ...args,
+            plan.command,
+            ...plan.args,
           ])
-        : this.asClaudeUser(this.options.claudePath, args);
+        : this.asClaudeUser(plan.command, plan.args);
       if (this.options.cgroupDir) {
-        // A shell moves itself into the turn's new cgroup, then runs Claude
-        // Code, so every process the turn starts begins in that cgroup. If
+        // A shell moves itself into the turn's new cgroup, then runs the
+        // harness, so every process the turn starts begins in that cgroup. If
         // the move fails, nothing starts.
         cgroup = join(this.options.cgroupDir, `turn-${randomUUID()}`);
         mkdirSync(cgroup);
@@ -584,17 +581,19 @@ export class AgentRunner {
         detached: true,
       });
     } catch (error) {
-      this.diag(
-        `turn ${start.turnId}: could not start Claude Code: ${(error as Error).message}`,
-      );
       if (cgroup) removeCgroup(cgroup);
-      this.end(start.turnId, {
-        status: "failed",
-        reason: CANNOT_START_REASON,
-      });
+      cannotStart((error as Error).message);
       return;
     }
-    const turn: RunningTurn = { start, child, seq: 0, cgroup, ended: false };
+    const turn: RunningTurn = {
+      start,
+      harness,
+      state,
+      child,
+      seq: 0,
+      cgroup,
+      ended: false,
+    };
     this.running.set(start.turnId, turn);
     if (entries) {
       const pipe = child.stdio[3] as Writable;
@@ -607,7 +606,7 @@ export class AgentRunner {
 
     const lines = new LineDecoder();
     child.stdout?.on("data", (chunk: Buffer) => {
-      for (const line of lines.push(chunk)) this.onClaudeLine(turn, line);
+      for (const line of lines.push(chunk)) this.onHarnessLine(turn, line);
     });
     let stderrTail = "";
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -617,7 +616,7 @@ export class AgentRunner {
     child.on("error", (error) => {
       if (child.pid === undefined) turn.spawnFailed = true;
       this.diag(
-        `turn ${start.turnId}: could not start Claude Code: ${error.message}`,
+        `turn ${start.turnId}: could not start ${harness.name}: ${error.message}`,
       );
     });
     child.on("close", (code, signal) => {
@@ -627,31 +626,19 @@ export class AgentRunner {
       if (cgroup) removeCgroup(cgroup);
       if (turn.ended) return;
       turn.ended = true;
-      if (turn.result) {
-        this.end(start.turnId, turn.result);
-        return;
-      }
-      if (stderrTail)
+      const exit: HarnessExit = {
+        code,
+        signal,
+        spawnFailed: turn.spawnFailed === true,
+      };
+      if (!harness.inputDone(state) && stderrTail)
         this.diag(
-          `turn ${start.turnId}: Claude Code stderr: ${stderrTail.trim()}`,
+          `turn ${start.turnId}: ${harness.name} stderr: ${stderrTail.trim()}`,
         );
-      if (turn.spawnFailed) {
-        this.end(start.turnId, {
-          status: "failed",
-          reason: CANNOT_START_REASON,
-        });
-        return;
-      }
-      const how = signal ? `signal ${signal}` : `exit code ${code}`;
-      this.end(start.turnId, {
-        status: "failed",
-        reason: `Claude Code exited before it finished the turn (${how}).`,
-      });
+      this.end(start.turnId, harness.outcome(state, exit));
     });
 
-    child.stdin?.write(
-      `${JSON.stringify({ type: "user", message: { role: "user", content: start.text } })}\n`,
-    );
+    child.stdin?.write(plan.stdin);
   }
 
   /**
@@ -810,47 +797,35 @@ export class AgentRunner {
     return fallbackPath(env.PATH, home);
   }
 
-  private onClaudeLine(turn: RunningTurn, line: string): void {
+  private onHarnessLine(turn: RunningTurn, line: string): void {
     if (turn.ended) return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
+    const { turnId } = turn.start;
+    this.options.onHarnessLine?.(turnId, line);
+    let events = turn.harness.translate(line, turn.state);
+    if (events.length > TRANSCRIPT_EVENTS_MAX) {
+      // `fromClaudeCode()` never gives more; a later harness could.
       this.diag(
-        `turn ${turn.start.turnId}: Claude Code printed a line that is not JSON`,
+        `turn ${turnId}: a ${turn.harness.name} line gave ${events.length} events; the runner keeps the first ${TRANSCRIPT_EVENTS_MAX}`,
       );
-      return;
+      events = events.slice(0, TRANSCRIPT_EVENTS_MAX);
     }
-    const event = ClaudeCodeEventSchema.safeParse(parsed);
-    if (!event.success) {
-      this.diag(
-        `turn ${turn.start.turnId}: Claude Code printed an event that does not match the contract`,
-      );
-      return;
+    // A line with no event sends no `turn.event` and takes no `seq`.
+    if (events.length > 0) {
+      const turnEvent: RunnerTurnEvent = {
+        type: "turn.event",
+        turnId,
+        seq: ++turn.seq,
+        events,
+      };
+      // The event reaches the disk before it is sent, so a disconnect or
+      // runner restart cannot lose it (up to eventBufferMaxBytes).
+      this.events.append(turnEvent);
+      if (this.channel?.liveTurns.has(turnId)) {
+        this.emitTo(this.channel, turnEvent);
+      }
     }
-    const turnEvent: RunnerTurnEvent = {
-      type: "turn.event",
-      turnId: turn.start.turnId,
-      seq: ++turn.seq,
-      event: event.data,
-    };
-    // The event reaches the disk before it is sent, so a disconnect or
-    // runner restart cannot lose it (up to eventBufferMaxBytes).
-    this.events.append(turnEvent);
-    if (this.channel?.liveTurns.has(turn.start.turnId)) {
-      this.emitTo(this.channel, turnEvent);
-    }
-    if (event.data.type !== "result") return;
-    const result = event.data as {
-      is_error: boolean;
-      result?: string;
-      api_error_status?: number | null;
-    };
-    turn.result = result.is_error
-      ? { status: "failed", reason: resultReason(result) }
-      : { status: "completed" };
-    // One message per process: closing stdin lets Claude Code exit cleanly.
-    turn.child.stdin?.end();
+    // One message per process: closing stdin lets the harness exit cleanly.
+    if (turn.harness.inputDone(turn.state)) turn.child.stdin?.end();
   }
 
   private stop(turnId: string, outcome: TurnOutcome): void {
@@ -983,17 +958,6 @@ function decodeUtf8(bytes: Uint8Array): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function resultReason(result: {
-  result?: string;
-  api_error_status?: number | null;
-}): string {
-  const status = result.api_error_status
-    ? ` (HTTP ${result.api_error_status})`
-    : "";
-  const text = result.result?.trim().slice(0, 500);
-  return `Claude Code ended the turn with an error${status}${text ? `: ${text}` : "."}`;
 }
 
 /**

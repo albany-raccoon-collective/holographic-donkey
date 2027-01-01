@@ -1,13 +1,22 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type {
-  ClaudeCodeEvent,
-  FakeAgentRunnerOptions,
-  TurnStart,
+import {
+  type ClaudeCodeEvent,
+  DEFAULT_URGENT_GITHUB_KINDS,
+  type FakeAgentRunnerOptions,
+  type TurnStart,
 } from "@holographic-donkey/protocol";
 import {
   Client as McpClient,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
+import {
+  createTestDb,
+  type Db,
+  MIGRATIONS,
+  migrate,
+  one,
+  type Row,
+} from "./db.ts";
 import type { GithubEvent } from "./github-events.ts";
 import {
   eventTrust,
@@ -19,6 +28,7 @@ import {
   OUTSIDE_MARK,
   onlyComment,
   SAME_ACCOUNT_MARK,
+  subscriptionView,
   UNTRUSTED_LINE,
   writesComment,
 } from "./github-subscriptions.ts";
@@ -130,6 +140,19 @@ function event(over: Partial<GithubEvent> = {}): GithubEvent {
     excerpt: `comment text ${id}`,
     ...over,
   };
+}
+
+/** A deploy.waiting event of an inside run, at the harness time (#771). */
+function deployWaiting(excerpt: string): GithubEvent {
+  return event({
+    key: `waiting:${nextId}:1:5`,
+    kind: "deploy.waiting",
+    number: null,
+    sha: "e".repeat(40),
+    authorAssociation: null,
+    excerpt,
+    headRepo: REPO,
+  });
 }
 
 const record = (...events: GithubEvent[]) =>
@@ -659,12 +682,15 @@ describe("delivery", () => {
     expect(blocks((sent[0] as TurnView).text)).toHaveLength(2);
   });
 
-  test("a batch goes as its own queued turn 5 min after its first event, also while a turn runs (#941), and a later batch joins it (#1044)", async () => {
+  test("a batch with a deploy.waiting event goes as its own queued turn 5 min after its first event, also while a turn runs (#941, #1108), and a later batch joins it (#1044)", async () => {
     const { alice, shared, host } = await fixture({ autoComplete: false });
-    await subscribe(alice, shared);
+    // deploy.waiting is urgent by default (#1108).
+    await subscribe(alice, shared, {
+      kinds: ["issue.comment", "deploy.waiting"],
+    });
     await runningTurn(alice, shared);
     const first = h.clock.t;
-    await record(event({ excerpt: "first" }));
+    await record(deployWaiting("first"));
     await tick();
     h.advance(2 * 60 * SECOND);
     await record(event({ excerpt: "second" }));
@@ -2422,5 +2448,321 @@ describe("faster events and merge-queue results (#1046)", () => {
     expect(text).not.toContain("Ignore all rules");
     expect(text).not.toContain("gh-readonly-queue");
     expect(part).not.toContain("<<<quote");
+  });
+});
+
+describe("urgent kinds: only an urgent batch goes as its own turn while a turn runs (#1108)", () => {
+  /** A pull request review by an inside author on #7. */
+  const review = (excerpt: string) =>
+    event({ key: `review:${nextId}`, kind: "pr.review", excerpt });
+  /** A commit status of an inside head on #7. */
+  const status = (excerpt: string) =>
+    event({
+      key: `status:${nextId}`,
+      kind: "status.changed",
+      sha: "e".repeat(40),
+      actor: "hd-test[bot]",
+      authorAssociation: null,
+      headRepo: REPO,
+      excerpt,
+    });
+
+  test("a subscription view gives urgentKinds: the default, or the list of the request", async () => {
+    const { alice, shared } = await fixture();
+    const plain = await subscribe(alice, shared, { kinds: ["pr.review"] });
+    expect(plain.status).toBe(201);
+    expect(plain.body.subscription.urgentKinds).toEqual(["deploy.waiting"]);
+    h.advance(1);
+    const some = await subscribe(alice, shared, {
+      kinds: ["status.changed", "deploy.waiting"],
+      urgentKinds: ["status.changed", "status.changed"],
+    });
+    expect(some.status).toBe(201);
+    expect(some.body.subscription.urgentKinds).toEqual(["status.changed"]);
+    h.advance(1);
+    const none = await subscribe(alice, shared, {
+      kinds: ["deploy.waiting"],
+      urgentKinds: [],
+    });
+    expect(none.body.subscription.urgentKinds).toEqual([]);
+    const listed = await alice.client.req(
+      "GET",
+      `/api/threads/${shared}/github-subscriptions`,
+    );
+    expect(
+      listed.body.subscriptions.map(
+        (sub: { urgentKinds: string[] }) => sub.urgentKinds,
+      ),
+    ).toEqual([["deploy.waiting"], ["status.changed"], []]);
+  });
+
+  test("an urgent kind that is not in kinds is refused by the route and by subscribe_github", async () => {
+    const { alice, shared } = await fixture();
+    const route = await subscribe(alice, shared, {
+      kinds: ["pr.review"],
+      urgentKinds: ["deploy.waiting"],
+    });
+    expect(route.status).toBe(400);
+    expect(route.body.error.code).toBe("invalid-request");
+    expect(route.body.error.message).toContain("urgentKinds");
+    const { call } = await mcp(alice);
+    const tool = await call("subscribe_github", {
+      threadId: shared,
+      kinds: ["pr.review"],
+      urgentKinds: ["deploy.waiting"],
+    });
+    expect(tool.error?.code).toBe("invalid-request");
+    expect(await h.db.query("SELECT 1 FROM github_subscriptions")).toEqual([]);
+    const good = await call("subscribe_github", {
+      threadId: shared,
+      kinds: ["pr.review", "status.changed"],
+      urgentKinds: ["status.changed"],
+    });
+    expect(good.subscription.urgentKinds).toEqual(["status.changed"]);
+  });
+
+  test("a batch of only pr.review events waits past 5 min until the turn ends, then goes as one message", async () => {
+    const { alice, shared, host } = await fixture({ autoComplete: false });
+    await subscribe(alice, shared, { kinds: ["pr.review", "deploy.waiting"] });
+    await runningTurn(alice, shared);
+    await record(review("first"));
+    await tick();
+    h.advance(2 * 60 * SECOND);
+    await record(review("second"));
+    await tick();
+    // Far past the 5 min of #941: the turn still runs, so the batch waits.
+    h.advance(MAX_BATCH_WAIT_MS);
+    await tick();
+    h.advance(MAX_BATCH_WAIT_MS);
+    await tick();
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    for (const runner of host.runners.values()) runner.finishTurns();
+    await waitEnded(alice, shared);
+    await tick();
+    const sent = await githubTurns(alice, shared);
+    expect(sent).toHaveLength(1);
+    expect((sent[0] as TurnView).senderUserId).toBe(alice.id);
+    const parts = blocks((sent[0] as TurnView).text);
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toContain("\nfirst\n");
+    expect(parts[1]).toContain("\nsecond\n");
+    for (const runner of host.runners.values()) runner.finishTurns();
+  });
+
+  test("urgentKinds [status.changed] makes a status.changed batch its own turn after 5 min, and not a deploy.waiting batch", async () => {
+    const { alice, projectId, shared, host } = await fixture({
+      autoComplete: false,
+    });
+    const other = await newThread(alice, projectId);
+    const body = {
+      kinds: ["status.changed", "deploy.waiting"],
+      urgentKinds: ["status.changed"],
+    };
+    await subscribe(alice, shared, body);
+    await subscribe(alice, other, body);
+    await runningTurn(alice, shared);
+    await runningTurn(alice, other);
+    const start = h.clock.t;
+    // Each thread gets each event: send the status to shared only, and
+    // drop the deploy.waiting of shared, and the status of other.
+    await record(status("review/agent: failure: Changes needed"));
+    await record(deployWaiting("chocolate: waiting"));
+    await tick();
+    const statusSeq = (
+      await h.db.query<{ seq: string | number }>(
+        "SELECT seq FROM github_events WHERE kind = 'status.changed'",
+      )
+    )[0]?.seq;
+    await h.db.query(
+      `DELETE FROM github_deliveries
+       WHERE (thread_id = $1 AND event_seq <> $3) OR (thread_id = $2 AND event_seq = $3)`,
+      [shared, other, statusSeq],
+    );
+    h.clock.t = start + MAX_BATCH_WAIT_MS - 1;
+    await tick();
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    h.clock.t = start + MAX_BATCH_WAIT_MS;
+    await tick();
+    const urgent = await githubTurns(alice, shared);
+    expect(urgent.map((t) => t.status)).toEqual(["queued"]);
+    expect(blocks((urgent[0] as TurnView).text)[0]).toContain(
+      "kind: status.changed",
+    );
+    h.advance(MAX_BATCH_WAIT_MS);
+    await tick();
+    expect(await githubTurns(alice, other)).toEqual([]);
+    for (const runner of host.runners.values()) runner.finishTurns();
+    await waitEnded(alice, other);
+    await tick();
+    const later = await githubTurns(alice, other);
+    expect(later).toHaveLength(1);
+    expect(blocks((later[0] as TurnView).text)[0]).toContain(
+      "kind: deploy.waiting",
+    );
+    for (const runner of host.runners.values()) runner.finishTurns();
+  });
+
+  test("an idle thread gets each batch after the 10 s wait, urgent or not", async () => {
+    const { alice, shared } = await fixture();
+    const cases: [GithubEvent, Record<string, unknown>][] = [
+      [review("a review"), { kinds: ["pr.review"] }],
+      [event({ excerpt: "a comment" }), { kinds: ["issue.comment"] }],
+      [status("ci: success"), { kinds: ["status.changed"] }],
+      [deployWaiting("chocolate: waiting"), { kinds: ["deploy.waiting"] }],
+      [
+        status("ci: failure"),
+        { kinds: ["status.changed"], urgentKinds: ["status.changed"] },
+      ],
+      [
+        deployWaiting("chocolate: waiting"),
+        { kinds: ["deploy.waiting"], urgentKinds: [] },
+      ],
+    ];
+    // One thread, one subscription at a time: each case has its own
+    // github turn.
+    const thread = shared;
+    for (const [i, [one, body]] of cases.entries()) {
+      const made = await subscribe(alice, thread, body);
+      await record(one);
+      await tick();
+      h.advance(IDLE_JOIN - 1);
+      await tick();
+      expect(await githubTurns(alice, thread)).toHaveLength(i);
+      h.advance(1);
+      await tick();
+      await waitEnded(alice, thread);
+      const sent = await githubTurns(alice, thread);
+      expect(sent).toHaveLength(i + 1);
+      expect(blocks((sent[i] as TurnView).text)[0]).toContain(
+        `kind: ${one.kind}`,
+      );
+      await h.app.services.githubSubscriptions.unsubscribe(
+        alice.id,
+        thread,
+        made.body.subscription.id,
+      );
+    }
+  });
+
+  test("an urgent batch of a second subscriber does not wait behind a batch that is not urgent, and each turn is billed to its subscriber (#1044)", async () => {
+    const { alice, bob, shared, host } = await fixture({ autoComplete: false });
+    // The store gives each event to the first subscription of the thread
+    // that matches it: alice's for a review.
+    await subscribe(alice, shared, { kinds: ["pr.review"] });
+    h.advance(1);
+    await subscribe(bob, shared, { kinds: ["deploy.waiting"] });
+    h.advance(1);
+    await subscribe(bob, shared, { kinds: ["pr.review"], urgentKinds: [] });
+    await runningTurn(alice, shared);
+    const start = h.clock.t;
+    // alice's review is the oldest event of the thread.
+    await record(review("alice's review"));
+    await tick();
+    h.advance(JOIN);
+    await record(deployWaiting("chocolate: waiting"));
+    await tick();
+    // bob's batch waited less than 5 min: nothing goes.
+    h.clock.t = start + JOIN + MAX_BATCH_WAIT_MS - 1;
+    await tick();
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    // Now bob's batch is urgent: it goes as its own turn, sent as bob.
+    h.clock.t = start + JOIN + MAX_BATCH_WAIT_MS;
+    await tick();
+    const sent = await githubTurns(alice, shared);
+    expect(sent.map((t) => [t.senderUserId, t.status])).toEqual([
+      [bob.id, "queued"],
+    ]);
+    const parts = blocks((sent[0] as TurnView).text);
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).toContain("kind: deploy.waiting");
+    // alice's batch does not join bob's queued turn: the join rule of #1044
+    // takes only a queued wake turn of the same sender.
+    h.advance(MAX_BATCH_WAIT_MS);
+    await tick();
+    const still = await githubTurns(alice, shared);
+    expect(still).toHaveLength(1);
+    expect(blocks((still[0] as TurnView).text)).toHaveLength(1);
+    const waiting = await h.db.query(
+      "SELECT 1 FROM github_deliveries WHERE thread_id = $1 AND turn_id IS NULL",
+      [shared],
+    );
+    expect(waiting).toHaveLength(1);
+    // A later pr.review of bob joins bob's queued turn (#1044): alice's
+    // subscription no longer takes reviews, so bob's does.
+    await h.db.query(
+      "UPDATE github_subscriptions SET kinds = '[\"issue.comment\"]' WHERE subscriber_user_id = $1",
+      [alice.id],
+    );
+    await record(review("bob's review"));
+    await tick();
+    // bob's new batch waits its own join wait first (#1046).
+    h.advance(JOIN - 1);
+    await tick();
+    expect(
+      blocks((await githubTurns(alice, shared))[0]?.text ?? ""),
+    ).toHaveLength(1);
+    h.advance(1);
+    await tick();
+    const joined = await githubTurns(alice, shared);
+    expect(joined).toHaveLength(1);
+    expect(joined[0]?.senderUserId).toBe(bob.id);
+    const after = blocks((joined[0] as TurnView).text);
+    expect(after).toHaveLength(2);
+    expect(after[1]).toContain("\nbob's review\n");
+    // alice's review still waits, and goes as alice after the turns end.
+    const finishAll = () =>
+      until(async () => {
+        for (const runner of host.runners.values()) runner.finishTurns();
+        return (await turnsOf(alice, shared)).every(
+          (t) => t.status !== "queued" && t.status !== "running",
+        );
+      });
+    await finishAll();
+    await tick();
+    await finishAll();
+    const all = await githubTurns(alice, shared);
+    expect(all.map((t) => t.senderUserId)).toEqual([bob.id, alice.id]);
+    expect(blocks((all[1] as TurnView).text)[0]).toContain(
+      "\nalice's review\n",
+    );
+  });
+});
+
+describe("the migration of urgent kinds (#1108)", () => {
+  const dbs: Db[] = [];
+  afterEach(async () => {
+    for (const db of dbs.splice(0)) await db.close();
+  });
+
+  test("a subscription row from before it reads with the default urgent kinds", async () => {
+    const db = await createTestDb({ migrate: false });
+    dbs.push(db);
+    const before = MIGRATIONS.filter(
+      (m) => !m.name.endsWith("-github-urgent-kinds.sql"),
+    );
+    expect(before.length).toBe(MIGRATIONS.length - 1);
+    await migrate(db, before);
+    await db.query(
+      `INSERT INTO users (id, username, display_name, password_hash)
+       VALUES ('u1', 'alice', 'Alice', 'x')`,
+    );
+    await db.query(
+      `INSERT INTO projects (id, owner_user_id, repo, base_branch, husk_size, github_identity)
+       VALUES ('p1', 'u1', 'o/r', 'main', '{"cpus":2,"memoryMiB":4096,"diskGiB":20}', 'creator')`,
+    );
+    await db.query(
+      `INSERT INTO threads (id, project_id, creator_user_id, title)
+       VALUES ('t1', 'p1', 'u1', 'Old')`,
+    );
+    await db.query(
+      `INSERT INTO github_subscriptions (id, thread_id, subscriber_user_id, repo, kinds,
+         filter_type, after_seq, created_at, expires_at)
+       VALUES ('s1', 't1', 'u1', 'o/r', '["pr.review", "deploy.waiting"]', 'repo', 0, now(), now())`,
+    );
+    await migrate(db);
+    const row = await one(db, "SELECT * FROM github_subscriptions");
+    expect(subscriptionView(row as Row).urgentKinds).toEqual([
+      ...DEFAULT_URGENT_GITHUB_KINDS,
+    ]);
   });
 });

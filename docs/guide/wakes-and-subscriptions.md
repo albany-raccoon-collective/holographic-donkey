@@ -68,7 +68,7 @@ A thread cannot watch itself. A second call for the same pair of threads renews 
 
 **GitHub subscriptions.**
 
-- `subscribe_github`: `threadId`, `kinds`, `filter`, `includeOutsideAuthors`, `ci`, `expiresInDays`.
+- `subscribe_github`: `threadId`, `kinds`, `filter`, `includeOutsideAuthors`, `ci`, `urgentKinds`, `expiresInDays`.
 - `list_github_subscriptions`: `threadId`.
 - `unsubscribe_github`: `threadId` and `subscriptionId`.
 
@@ -76,6 +76,7 @@ The kinds are `issue.opened`, `issue.closed`, `issue.comment`, `pr.opened`, `pr.
 The filter is `{type: "repo"}` (the default), `{type: "number", number}`, or `{type: "branch", branch}`.
 `ci` is `each-run` (the default: one message for each workflow run) or `settled` (one message for a head commit when no run of that head is pending).
 `ci.completed` does not include commit statuses, such as `review/agent`. Add `status.changed` to get them.
+`urgentKinds` names the kinds that do not wait for a long turn to end (the default is `["deploy.waiting"]`). Each one must also be in `kinds`, and `[]` makes no kind urgent.
 An event of an author that GitHub does not list as owner, member, or collaborator does not wake the thread.
 With `includeOutsideAuthors: true`, it wakes the thread, but the message does not contain its text.
 A comment that a turn of the thread posted itself does not wake that thread.
@@ -125,7 +126,7 @@ For a long job, start it in a terminal window and put `; hd-wake "done: ..."` at
 - `subscribe_threads` takes at most 100 watched threads. A thread subscription lasts 1 to 30 days, 7 by default.
 - A GitHub subscription lasts 1 to 30 days, 7 by default. It also ends when its issue or pull request closes (with a number filter), when the thread is archived or deleted, or when the subscriber leaves the thread.
 - A thread has at most 20 active GitHub subscriptions, and a user has at most 50.
-- GitHub events wait 10 seconds so that more events can join when the thread is idle, and 30 seconds when it has a queued or running turn. Then they wait for the thread's turns to end. A batch waits at most 5 minutes.
+- GitHub events wait 10 seconds so that more events can join when the thread is idle, and 30 seconds when it has a queued or running turn. Then they wait for the thread's turns to end. A batch with an event of an urgent kind waits at most 5 minutes, then goes as its own turn. Other batches wait until the turns end.
 - The server reads GitHub every 10 seconds by default, so an idle thread gets an event in about 10 to 25 seconds.
 - A merge-queue CI run counts as a CI result of its pull request, so a subscription with a number or branch filter on that pull request sees a merge-queue failure.
 - One GitHub message has at most 50 events. A thread gets at most 12 GitHub messages in an hour. More events wait for the next message.

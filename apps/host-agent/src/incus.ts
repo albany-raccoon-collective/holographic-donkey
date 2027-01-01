@@ -22,6 +22,7 @@ import {
   type TerminalSize,
   type WakeOptions,
 } from "./driver.ts";
+import { restoreLogReason } from "./lifecycle.ts";
 import {
   DEFAULT_BASE,
   DEFAULT_BUILD_RESERVE_GIB,
@@ -52,6 +53,23 @@ export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
 /** How long a start waits for the guest's agent. A boot under load can take some minutes (#853). */
 export const BOOT_TIMEOUT_MS = 600_000;
+/**
+ * The boot limit of the second start of a spawn after a boot timeout (#1163).
+ * The server waits 15 min for a spawn result (`SPAWN_JOB_TIMEOUT_MS`), so a
+ * second full 600 s wait cannot end in time. A normal boot takes some seconds.
+ */
+export const RETRY_BOOT_TIMEOUT_MS = 120_000;
+/** How many lines of the console log a boot timeout logs (#1163). */
+export const CONSOLE_TAIL_LINES = 40;
+/** The longest console line in the log (#1163). */
+export const CONSOLE_LINE_MAX = 300;
+/** A console line that can hold a credential: the log drops it (#1163). */
+const CONSOLE_SECRET_LINE = /token|secret|key|password|authorization/i;
+/** Terminal escapes and other control characters of a console line (#1163). */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the console log has terminal escapes
+const CONTROL_TEXT = /\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x1f\x7f]/g;
+/** How long the console log read can take (#1163). */
+const CONSOLE_TIMEOUT_MS = 10_000;
 /** How long spawn, wake, and a build start wait for DNS in the guest, as `husk/build-base.sh` does (#445, #453). */
 const DNS_TIMEOUT_MS = 120_000;
 const DNS_INTERVAL_MS = 1_000;
@@ -316,6 +334,34 @@ async function collect(
   }
 }
 
+/** The boot wait ran out of time (#1163). Only this error makes a spawn start again. */
+class BootTimeout extends JobFailure {
+  constructor(message: string) {
+    super("timeout", message);
+  }
+}
+
+/**
+ * The last CONSOLE_TAIL_LINES lines of a console log, for the host agent's
+ * log (#1163). It drops each line that matches CONSOLE_SECRET_LINE before it
+ * counts the lines, removes control characters (such as terminal escapes),
+ * removes values that look like a token, and cuts each line at
+ * CONSOLE_LINE_MAX characters.
+ */
+export function consoleTail(text: string): string[] {
+  return text
+    .split(/\r?\n|\r/)
+    .map((line) => line.replace(CONTROL_TEXT, ""))
+    .filter((line) => line.trim() && !CONSOLE_SECRET_LINE.test(line))
+    .slice(-CONSOLE_TAIL_LINES)
+    .map((line) => {
+      const safe = restoreLogReason(line);
+      return safe.length > CONSOLE_LINE_MAX
+        ? safe.slice(0, CONSOLE_LINE_MAX)
+        : safe;
+    });
+}
+
 /** Drives husk VMs and templates with the `incus` CLI. */
 export class IncusDriver implements HuskDriver, TemplateDriver {
   private readonly incus: string;
@@ -471,6 +517,45 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
   async spawn(huskId: string, template: string, size: HuskSize): Promise<void> {
     checkInstanceName(template, "the template");
     const name = vmName(huskId);
+    await this.copyTemplate(huskId, template, size, name);
+    await this.run(["start", "--", name]);
+    try {
+      await this.waitForAgent(name);
+    } catch (error) {
+      if (!(error instanceof BootTimeout)) throw error;
+      // A one-time boot problem must not fail the turn (#1163). The VM is
+      // the new copy of this spawn: the copy above fails if the name is in
+      // use, so this delete never touches a husk with data.
+      this.log(`husk ${name} boot timed out, trying again`);
+      await this.run(["delete", "-f", "--", name]);
+      await this.copyTemplate(huskId, template, size, name);
+      await this.run(["start", "--", name]);
+      const limit = Math.min(
+        this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS,
+        RETRY_BOOT_TIMEOUT_MS,
+      );
+      await this.waitForAgent(name, limit).catch((second) => {
+        if (!(second instanceof BootTimeout)) throw second;
+        throw new JobFailure(
+          "timeout",
+          `${second.message} (tried two times: the first start waited ${this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS} ms)`,
+        );
+      });
+    }
+    await this.waitForDns(name);
+  }
+
+  /**
+   * Copies `template` as the VM `name` of a husk. Fails with `no-template`
+   * if the template does not exist, or if a build made it from another base
+   * VM, and then deletes it.
+   */
+  private async copyTemplate(
+    huskId: string,
+    template: string,
+    size: HuskSize,
+    name: string,
+  ): Promise<void> {
     let stale = false;
     try {
       await this.copies.track(template, async () => {
@@ -505,9 +590,6 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       if (stale) await this.deleteTemplate(template).catch(() => {});
       throw error;
     }
-    await this.run(["start", "--", name]);
-    await this.waitForAgent(name);
-    await this.waitForDns(name);
   }
 
   /**
@@ -877,10 +959,50 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       clock,
       started,
       timeoutMs ?? this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS,
-    );
+    ).catch(async (error) => {
+      if (error instanceof BootTimeout) await this.logConsoleTail(name);
+      throw error;
+    });
     // One line for each boot, so we can see the real boot times under load (#853).
     const seconds = ((clock.now() - started) / 1000).toFixed(1);
     this.log(`husk ${name} booted in ${seconds} s`);
+  }
+
+  /**
+   * Logs the filtered tail of a VM's console log after a boot timeout, so
+   * the log shows where the boot stopped (#1163). A failed read is logged
+   * and does not change the job's result. A container has no boot console.
+   */
+  private async logConsoleTail(name: string): Promise<void> {
+    if (this.kind !== "vm") return;
+    try {
+      const output = await collect(
+        [
+          this.incus,
+          "--project",
+          this.options.project,
+          "console",
+          "--show-log",
+          "--",
+          name,
+        ],
+        { timeoutMs: CONSOLE_TIMEOUT_MS },
+      );
+      if (output.timedOut) {
+        throw new Error(`it ran longer than ${CONSOLE_TIMEOUT_MS} ms`);
+      }
+      if (output.exitCode !== 0) {
+        throw new Error(`incus console failed: ${outputError(output)}`);
+      }
+      const lines = consoleTail(output.stdout);
+      this.log(
+        `husk ${name} boot timed out; the last ${lines.length} lines of its console log, without lines that can hold a secret:\n${lines.map((line) => `  | ${line}`).join("\n")}`,
+      );
+    } catch (error) {
+      this.log(
+        `could not read the console log of husk ${name} after its boot timed out: ${restoreLogReason(errorMessage(error))}`,
+      );
+    }
   }
 
   private async waitForBoot(
@@ -903,8 +1025,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       await clock.sleep(200);
     }
     if (!answered) {
-      throw new JobFailure(
-        "timeout",
+      throw new BootTimeout(
         `VM ${name} did not answer incus exec within ${timeoutMs} ms`,
       );
     }
@@ -943,8 +1064,7 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       state = output.stdout.trim();
       if (SYSTEMD_STATES.has(state)) return;
     }
-    throw new JobFailure(
-      "timeout",
+    throw new BootTimeout(
       `container ${name} did not reach the systemd state running or degraded within ${timeoutMs} ms${state ? ` (last state: ${state})` : ""}`,
     );
   }

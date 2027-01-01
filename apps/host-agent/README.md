@@ -80,8 +80,8 @@ These containers share the host's kernel.
   It drops each line that matches `token|secret|key|password|authorization` (no case), removes control characters and values that look like a token, and cuts each line at 300 characters.
   A failed read is logged and does not change the job's result.
 - If the boot wait of a `spawn` runs out of time, the host agent logs `husk <instance> boot timed out, trying again`, deletes the new VM, copies the template again, and starts it one time more (#1163).
-  The second boot wait is at most 120 s, because the server waits only 15 min for a spawn result.
-  If it also runs out of time, the spawn fails with the boot error and `(tried two times: ...)`.
+  The second boot wait has the same 600 s limit (#1167), and the server waits 27 min for a spawn result.
+  If it also runs out of time, the spawn fails with the boot error and `(tried two times)`.
   A `wake` is never started again, because its VM holds the husk's data.
 - `pause` is a freeze, as for a VM (#56 D2).
   For a container, the reclaim of the page cache before a pause (#156) does nothing, because a container has no guest kernel.

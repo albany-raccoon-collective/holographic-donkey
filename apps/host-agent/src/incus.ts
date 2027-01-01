@@ -53,12 +53,6 @@ export const HUSK_UID = 1500;
 const HUSK_ENV = ["HOME=/home/husk", "USER=husk", "LOGNAME=husk"];
 /** How long a start waits for the guest's agent. A boot under load can take some minutes (#853). */
 export const BOOT_TIMEOUT_MS = 600_000;
-/**
- * The boot limit of the second start of a spawn after a boot timeout (#1163).
- * The server waits 15 min for a spawn result (`SPAWN_JOB_TIMEOUT_MS`), so a
- * second full 600 s wait cannot end in time. A normal boot takes some seconds.
- */
-export const RETRY_BOOT_TIMEOUT_MS = 120_000;
 /** How many lines of the console log a boot timeout logs (#1163). */
 export const CONSOLE_TAIL_LINES = 40;
 /** The longest console line in the log (#1163). */
@@ -71,7 +65,7 @@ const CONTROL_TEXT = /\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x1f\x7f]/g;
 /** How long the console log read can take (#1163). */
 const CONSOLE_TIMEOUT_MS = 10_000;
 /** How long spawn, wake, and a build start wait for DNS in the guest, as `husk/build-base.sh` does (#445, #453). */
-const DNS_TIMEOUT_MS = 120_000;
+export const DNS_TIMEOUT_MS = 120_000;
 const DNS_INTERVAL_MS = 1_000;
 /** A host that every husk resolves: the clone of a project goes there. */
 const DNS_PROBE_HOST = "github.com";
@@ -530,16 +524,11 @@ export class IncusDriver implements HuskDriver, TemplateDriver {
       await this.run(["delete", "-f", "--", name]);
       await this.copyTemplate(huskId, template, size, name);
       await this.run(["start", "--", name]);
-      const limit = Math.min(
-        this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS,
-        RETRY_BOOT_TIMEOUT_MS,
-      );
-      await this.waitForAgent(name, limit).catch((second) => {
+      // The second boot gets the full limit, because the first one failed
+      // under load (#1167). The server waits longer than both boots.
+      await this.waitForAgent(name).catch((second) => {
         if (!(second instanceof BootTimeout)) throw second;
-        throw new JobFailure(
-          "timeout",
-          `${second.message} (tried two times: the first start waited ${this.options.bootTimeoutMs ?? BOOT_TIMEOUT_MS} ms)`,
-        );
+        throw new JobFailure("timeout", `${second.message} (tried two times)`);
       });
     }
     await this.waitForDns(name);

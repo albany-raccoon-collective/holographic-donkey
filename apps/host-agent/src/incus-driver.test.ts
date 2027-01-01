@@ -25,7 +25,6 @@ import {
   IncusDriver,
   POOL_ERROR_LOG_INTERVAL_MS,
   POOL_MARGIN_GIB,
-  RETRY_BOOT_TIMEOUT_MS,
   reclaimWaitMs,
   vmName,
 } from "./incus.ts";
@@ -1905,8 +1904,7 @@ test("a spawn whose first boot times out logs the filtered console tail before t
   expect(logged.some((m) => m.includes("booted in"))).toBe(true);
 });
 
-test("a spawn whose two boots time out fails with a message that names two tries, and the second try waits at most 120 s (#1163)", async () => {
-  expect(RETRY_BOOT_TIMEOUT_MS).toBe(120_000);
+test("a spawn whose two boots time out fails with a message that names two tries, and the second try waits the full boot limit (#1163, #1167)", async () => {
   const incus = retryStub("twice", -1, "print", "boot stops here");
   const clock = steppedClock(60_000);
   const logged: string[] = [];
@@ -1922,10 +1920,10 @@ test("a spawn whose two boots time out fails with a message that names two tries
   expect(error).toBeInstanceOf(JobFailure);
   expect(error.code).toBe("timeout");
   expect(error.message).toBe(
-    `VM ${name} did not answer incus exec within 120000 ms (tried two times: the first start waited 600000 ms)`,
+    `VM ${name} did not answer incus exec within 600000 ms (tried two times)`,
   );
-  // 600 s for the first boot and 120 s for the second.
-  expect(clock.now).toBe(720_000);
+  // 600 s for each boot.
+  expect(clock.now).toBe(1_200_000);
   const calls = readFileSync(log, "utf8").split("\n");
   expect(calls.filter((l) => l.includes(` start -- ${name}`))).toHaveLength(2);
   // Only the first VM is deleted here. The host agent removes the second.

@@ -655,19 +655,21 @@ test("a turn whose token the relay does not give fails, and no prompt goes to op
   expect(requests("/prompt_async")).toEqual([]);
 });
 
-test("a seed turn of opencode fails, because opencode cannot rebuild a session yet", async () => {
-  const r = makeRunner();
+test("a seed turn of opencode reads the transcript before the server starts, and fails if it cannot (#1089)", async () => {
+  // No control plane listens on port 1.
+  const r = makeRunner({ controlPlaneUrl: "http://127.0.0.1:1" });
   r.send(
     start("turn-1", {
       seed: { fromHarness: "claude-code", transcriptRef: "ref" },
     }),
   );
-  expect((await r.until("turn-1")).outcome).toMatchObject({
-    status: "failed",
-    reason: expect.stringContaining(
-      "the opencode harness cannot rebuild a session",
-    ),
-  });
+  const { outcome } = await r.until("turn-1");
+  expect(outcome.status).toBe("failed");
+  // opencode can rebuild a session now: the seed got to the transcript.
+  expect(JSON.stringify(outcome)).not.toContain("cannot rebuild a session");
+  expect(JSON.stringify(outcome)).toContain(
+    "could not rebuild the session from the thread's transcript",
+  );
   expect(starts()).toEqual([]);
 });
 

@@ -709,7 +709,9 @@ test("two turns at the same time each name their own turn in each MCP call, also
   r.send(start("turn-b", { text: "mcp hang" }));
   const calls = () => opencodeLog().filter((e) => e.type === "mcp.call");
   // turn-a calls hd and notion, turn-b calls hd and, on the same server, notion.
-  await waitFor(() => calls().length >= 4, 10_000);
+  // Each turn logs its bash args after its MCP calls.
+  const bashArgs = () => opencodeLog().filter((e) => e.type === "tool.args");
+  await waitFor(() => calls().length >= 4 && bashArgs().length >= 2, 10_000);
   const sessionOf = (turnId: string) =>
     (flat(r.events(turnId))[0] as { sessionId: string }).sessionId;
   for (const call of calls()) {
@@ -743,8 +745,7 @@ test("two turns at the same time each name their own turn in each MCP call, also
   );
   for (const { body } of relayed) expect(body).not.toContain("_hdTurnId");
   // A tool that is not of an MCP server of HD gets no turn argument.
-  const bash = opencodeLog().filter((e) => e.type === "tool.args");
-  expect(bash.map((e) => e.toolArgs)).toEqual([
+  expect(bashArgs().map((e) => e.toolArgs)).toEqual([
     { command: "true" },
     { command: "true" },
   ]);
@@ -756,6 +757,26 @@ test("two turns at the same time each name their own turn in each MCP call, also
     } as TurnStop);
     await r.until(turnId);
   }
+  // With no running turn, the model's _hdTurnId is removed from an MCP tool
+  // call, and the call names no turn. Another tool keeps its args.
+  await waitFor(() => r.runner.runningTurnIds.length === 0);
+  const run = starts()[0];
+  const port = run?.args?.[(run.args?.indexOf("--port") ?? 0) + 1];
+  const password = run?.vars?.OPENCODE_SERVER_PASSWORD;
+  const toolArgs = (tool: string) =>
+    fetch(
+      `http://127.0.0.1:${port}/test/tool-args?session=${sessionOf("turn-a")}&tool=${tool}`,
+      { headers: { authorization: `Basic ${btoa(`opencode:${password}`)}` } },
+    ).then((res) => res.json());
+  // The plugin reads the runner's end line some time after the turn ended.
+  const deadline = Date.now() + 5000;
+  let args = await toolArgs("hd_probe");
+  while ("_hdTurnId" in args && Date.now() < deadline) {
+    await Bun.sleep(10);
+    args = await toolArgs("hd_probe");
+  }
+  expect(args).toEqual({ q: 1 });
+  expect(await toolArgs("bash")).toEqual({ q: 1, _hdTurnId: "from-model" });
   // A subagent of a later turn names the turn of its parent session.
   relayed.length = 0;
   r.send(

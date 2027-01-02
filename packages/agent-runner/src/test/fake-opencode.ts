@@ -432,6 +432,21 @@ Bun.serve({
       );
       return Response.json(output.headers);
     }
+    // Test only: the args that `tool.execute.before` gives a call of a tool
+    // of a session now, when the model gave `_hdTurnId: "from-model"`.
+    if (path === "/test/tool-args") {
+      const output = { args: { q: 1, _hdTurnId: "from-model" } };
+      await hook(
+        "tool.execute.before",
+        {
+          tool: url.searchParams.get("tool"),
+          sessionID: url.searchParams.get("session"),
+          callID: id("call"),
+        },
+        output,
+      );
+      return Response.json(output.args);
+    }
     if (path === "/session" && req.method === "POST") {
       const sid = await newSession();
       return Response.json({ id: sid });

@@ -157,6 +157,12 @@ export interface HarnessServer {
   url: string;
   authorization: string;
   /**
+   * The environment that the runner gave the server, with no credential
+   * variable and no turn ID. It can hold values: never put it, or a value
+   * made from it, into a log, an event, or an error text.
+   */
+  env: Readonly<Record<string, string>>;
+  /**
    * Writes one JSON line to the server's stdin, which only the runner holds.
    * The line can hold a turn token: it goes only into the pipe, never into
    * argv, a file, a log, or an event.

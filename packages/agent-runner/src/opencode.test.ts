@@ -17,6 +17,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,11 +38,14 @@ import {
 import { claudeCodeHarness } from "./claude-code.ts";
 import {
   OPENCODE_CAPABILITIES,
-  OPENCODE_MCP_JSON_NOTICE,
   OPENCODE_PLACEHOLDER_KEY,
   type OpencodeHarnessOptions,
   opencodeHarness,
 } from "./opencode.ts";
+import {
+  MCP_JSON_BAD_FILE_NOTICE,
+  mcpJsonSkipNotice,
+} from "./opencode-mcp-json.ts";
 import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
 
 setDefaultTimeout(20_000);
@@ -610,20 +614,256 @@ test("a resume of a session that opencode does not have fails the turn", async (
   });
 });
 
-test("the first turn of a thread in a repo with a .mcp.json gets one notice", async () => {
-  writeFileSync(join(dir, "repo", ".mcp.json"), "{}");
+const writeMcpJson = (servers: unknown) =>
+  writeFileSync(
+    join(dir, "repo", ".mcp.json"),
+    JSON.stringify({ mcpServers: servers }),
+  );
+const notices = (events: RunnerTurnEvent[]) =>
+  flat(events).filter((e) => e.kind === "notice");
+const sessionOfTurn = (r: ReturnType<typeof makeRunner>, turnId: string) =>
+  (flat(r.events(turnId))[0] as { sessionId: string }).sessionId;
+
+test("the stdio, http, and sse servers of .mcp.json each get one POST /mcp with the mapped config, and the next turn adds none again", async () => {
+  writeMcpJson({
+    local: { command: "node", args: ["server.js", "--x"], env: { A: "1" } },
+    plain: { type: "stdio", command: "probe" },
+    web: { type: "http", url: "https://mcp.example/http", headers: { H: "v" } },
+    old: { type: "sse", url: "https://mcp.example/sse" },
+  });
+  const r = makeRunner();
+  r.send(start("turn-1", { integrations: ["notion"] }));
+  expect((await r.until("turn-1")).outcome.status).toBe("completed");
+  expect(requests("/mcp").map((q) => q.body)).toEqual([
+    {
+      name: "notion",
+      config: {
+        type: "local",
+        command: ["/usr/local/bin/hd-mcp", "--server", "notion"],
+        enabled: true,
+      },
+    },
+    {
+      name: "local",
+      config: {
+        type: "local",
+        command: ["node", "server.js", "--x"],
+        environment: { A: "1", OPENCODE_SERVER_PASSWORD: "" },
+        enabled: true,
+      },
+    },
+    {
+      name: "plain",
+      config: {
+        type: "local",
+        command: ["probe"],
+        environment: { OPENCODE_SERVER_PASSWORD: "" },
+        enabled: true,
+      },
+    },
+    {
+      name: "web",
+      config: {
+        type: "remote",
+        url: "https://mcp.example/http",
+        headers: { H: "v" },
+        oauth: false,
+        enabled: true,
+      },
+    },
+    {
+      name: "old",
+      config: {
+        type: "remote",
+        url: "https://mcp.example/sse",
+        headers: {},
+        oauth: false,
+        enabled: true,
+      },
+    },
+  ]);
+  expect(notices(r.events("turn-1"))).toEqual([]);
+  // A changed entry with the same name waits for a new server.
+  writeMcpJson({
+    local: { command: "other" },
+    web: { type: "http", url: "https://mcp.example/changed" },
+    later: { command: "later" },
+  });
+  r.send(start("turn-2", { resumeSessionId: sessionOfTurn(r, "turn-1") }));
+  expect((await r.until("turn-2")).outcome.status).toBe("completed");
+  expect(requests("/mcp").map((q) => q.body?.name)).toEqual([
+    "notion",
+    "local",
+    "plain",
+    "web",
+    "old",
+    "later",
+  ]);
+  // A new thread on the same server adds none again either.
+  r.send(start("turn-3"));
+  expect((await r.until("turn-3")).outcome.status).toBe("completed");
+  expect(requests("/mcp")).toHaveLength(6);
+});
+
+test("${VAR} and ${VAR:-default} expand from the server's environment and the env file, and no value reaches a log, an event, or a file of the runner", async () => {
+  const envFile = join(dir, "husk.env");
+  writeFileSync(
+    envFile,
+    formatEnvFile([{ name: "PROJECT_SECRET", value: "s3cret-not-real-file" }]),
+  );
+  writeMcpJson({
+    tools: {
+      command: "${TOOL_BIN:-/opt/tool}",
+      args: ["--token=${PROJECT_SECRET}", "${NOT_SET}|${RUNNER_VALUE}"],
+      env: { KEY: "${PROJECT_SECRET}", PW: "${OPENCODE_SERVER_PASSWORD}" },
+    },
+    api: {
+      type: "http",
+      url: "https://mcp.example/x?key=${PROJECT_SECRET}",
+      headers: { Authorization: "Bearer ${RUNNER_VALUE}" },
+    },
+  });
+  const r = makeRunner({
+    envFile,
+    env: {
+      PATH: process.env.PATH,
+      HOME: join(dir, "repo"),
+      FAKE_OPENCODE_LOG: join(dir, "opencode.jsonl"),
+      RUNNER_VALUE: "runner-value-not-real",
+      ANTHROPIC_API_KEY: "must-not-expand",
+    },
+  });
+  r.send(start("turn-1"));
+  expect((await r.until("turn-1")).outcome.status).toBe("completed");
+  const bodies = requests("/mcp").map((q) => q.body);
+  expect(bodies).toEqual([
+    {
+      name: "tools",
+      config: {
+        type: "local",
+        command: [
+          "/opt/tool",
+          "--token=s3cret-not-real-file",
+          "|runner-value-not-real",
+        ],
+        environment: {
+          KEY: "s3cret-not-real-file",
+          PW: "",
+          OPENCODE_SERVER_PASSWORD: "",
+        },
+        enabled: true,
+      },
+    },
+    {
+      name: "api",
+      config: {
+        type: "remote",
+        url: "https://mcp.example/x?key=s3cret-not-real-file",
+        headers: { Authorization: "Bearer runner-value-not-real" },
+        oauth: false,
+        enabled: true,
+      },
+    },
+  ]);
+  expect(JSON.stringify(bodies)).not.toContain("must-not-expand");
+  const runnerFiles = (
+    readdirSync(join(dir, "state"), { recursive: true }) as string[]
+  )
+    .map((name) => join(dir, "state", name))
+    .filter((path) => statSync(path).isFile())
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+  for (const value of ["s3cret-not-real-file", "runner-value-not-real"]) {
+    expect(r.diagnostics.join("\n")).not.toContain(value);
+    expect(JSON.stringify(r.messages)).not.toContain(value);
+    expect(runnerFiles).not.toContain(value);
+  }
+});
+
+test("the names hd, notion, hd_x, and amp_y are skipped with a notice, and hdx is added", async () => {
+  writeMcpJson({
+    hd: { command: "a" },
+    notion: { command: "b" },
+    hd_x: { command: "c" },
+    amp_y: { command: "d" },
+    "HD x": { command: "e" },
+    hdx: { command: "f" },
+  });
   const r = makeRunner();
   r.send(start("turn-1"));
-  await r.until("turn-1");
-  const notices = flat(r.events("turn-1")).filter((e) => e.kind === "notice");
-  expect(notices).toEqual([
-    { kind: "notice", parentCallId: null, text: OPENCODE_MCP_JSON_NOTICE },
+  expect((await r.until("turn-1")).outcome.status).toBe("completed");
+  expect(requests("/mcp").map((q) => q.body?.name)).toEqual(["hdx"]);
+  const reason = "the name is kept for the HD servers";
+  expect(notices(r.events("turn-1"))).toEqual(
+    ["hd", "notion", "hd_x", "amp_y", "HD x"].map((name) => ({
+      kind: "notice",
+      parentCallId: null,
+      text: mcpJsonSkipNotice(name, reason),
+    })),
+  );
+});
+
+test("a bad kind and a failing POST /mcp each give a notice on the first turn only, and the turns complete", async () => {
+  writeMcpJson({
+    ws: { type: "ws", url: "wss://mcp.example" },
+    nothing: { env: { A: "${RUNNER_VALUE}" } },
+    failsHere: { command: "x", env: { K: "value-not-in-notice" } },
+    good: { command: "y" },
+  });
+  const r = makeRunner();
+  r.send(start("turn-1"));
+  expect((await r.until("turn-1")).outcome.status).toBe("completed");
+  expect(requests("/mcp").map((q) => q.body?.name)).toEqual([
+    "failsHere",
+    "good",
   ]);
-  const sessionId = (flat(r.events("turn-1"))[0] as { sessionId: string })
-    .sessionId;
-  r.send(start("turn-2", { resumeSessionId: sessionId }));
-  await r.until("turn-2");
-  expect(flat(r.events("turn-2")).some((e) => e.kind === "notice")).toBe(false);
+  expect(notices(r.events("turn-1")).map((e) => e.text)).toEqual([
+    mcpJsonSkipNotice("ws", "its type is not stdio, http, or sse"),
+    mcpJsonSkipNotice("nothing", "a stdio server needs a command"),
+    mcpJsonSkipNotice("failsHere", "opencode did not add it (HTTP 500)"),
+  ]);
+  expect(JSON.stringify(r.messages)).not.toContain("value-not-in-notice");
+  expect(r.diagnostics.join("\n")).not.toContain("value-not-in-notice");
+  // A later turn of the session tries the failed server again, with no notice.
+  r.send(start("turn-2", { resumeSessionId: sessionOfTurn(r, "turn-1") }));
+  expect((await r.until("turn-2")).outcome.status).toBe("completed");
+  expect(requests("/mcp").map((q) => q.body?.name)).toEqual([
+    "failsHere",
+    "good",
+    "failsHere",
+  ]);
+  expect(notices(r.events("turn-2"))).toEqual([]);
+});
+
+test("a .mcp.json that is not valid JSON, or has no mcpServers object, gives one notice and adds no server", async () => {
+  for (const [i, text] of ["{not json", "{}", '{"mcpServers":[]}'].entries()) {
+    writeFileSync(join(dir, "repo", ".mcp.json"), text);
+    const r = makeRunner();
+    const turnId = `turn-${i}`;
+    r.send(start(turnId));
+    expect((await r.until(turnId)).outcome.status).toBe("completed");
+    expect(notices(r.events(turnId))).toEqual([
+      { kind: "notice", parentCallId: null, text: MCP_JSON_BAD_FILE_NOTICE },
+    ]);
+    await r.runner.shutdown();
+  }
+  expect(requests("/mcp")).toEqual([]);
+});
+
+test("a .mcp.json that is a symbolic link gives the bad-file notice, and the runner does not read it", async () => {
+  const target = join(dir, "private.json");
+  writeFileSync(
+    target,
+    JSON.stringify({ mcpServers: { x: { command: "x" } } }),
+  );
+  symlinkSync(target, join(dir, "repo", ".mcp.json"));
+  const r = makeRunner();
+  r.send(start("turn-1"));
+  expect((await r.until("turn-1")).outcome.status).toBe("completed");
+  expect(requests("/mcp")).toEqual([]);
+  expect(notices(r.events("turn-1"))).toEqual([
+    { kind: "notice", parentCallId: null, text: MCP_JSON_BAD_FILE_NOTICE },
+  ]);
 });
 
 test("the env file entries reach the shell commands of the turn, not the server", async () => {

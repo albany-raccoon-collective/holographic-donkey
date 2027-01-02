@@ -83,12 +83,18 @@ Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, 
   The transcript's `tool.call` input of an MCP tool has no `_hdTurnId`.
   For each integration of a turn (#494), the runner adds a `local` MCP server `hd-mcp --server <name>` with `POST /mcp`, once for each server.
   Each prompt has a `tools` map that turns off `question` (it waits for an answer that no one gives) and the tools of each integration that the turn does not have (`opencodeToolsOff()`).
+- **The repo's `.mcp.json`** (#1156, `src/opencode-mcp-json.ts`). At each turn start, after the integrations, the runner reads `<cwd>/.mcp.json` and adds each server of `mcpServers` with `POST /mcp`, once for each server, as for the integrations.
+  A stdio entry (no `type`, or `stdio`, with `command`) becomes `{ type: "local", command: [command, ...args], environment: env, enabled: true }`, and the runner adds an empty `OPENCODE_SERVER_PASSWORD` to `environment`, as `shell.env` does.
+  An `http` or `sse` entry with `url` becomes `{ type: "remote", url, headers, oauth: false, enabled: true }`.
+  `${VAR}` and `${VAR:-default}` in `command`, `args`, `env`, `url`, and `headers` expand as in Claude Code from the server's environment (`HarnessServer.env`) and the turn's env file entries, but not `OPENCODE_SERVER_PASSWORD`. An unset `VAR` with no default is empty.
+  The runner skips a name that is `hd` or an integration name, or starts with one plus `_`, in opencode's form of a tool name (each character outside `[A-Za-z0-9_-]` is `_`, in any case), so no repo tool gets `_hdTurnId`. It also skips an entry that does not map, and an entry that `POST /mcp` refuses; the turn goes on.
+  The first turn of a session gets one `notice` for each skipped entry with its name and the reason, at most 20, and one `notice` for a file that is not JSON with an `mcpServers` object. A notice or a log line never has a value of an entry.
+  The runner opens the file with `O_NOFOLLOW` and `O_NONBLOCK`, and reads only a regular file of at most 1 MiB, because its user can read files that `husk` cannot.
+  A changed entry takes effect at the next start of the server.
 - **Model and effort.** The model alias maps to a full ID in `OPENCODE_MODELS` (`opus` → `claude-opus-5-5`, `sonnet` → `claude-sonnet-5-5`, `haiku` → `claude-haiku-5-5`), and no model is `sonnet`.
   The effort maps to a variant in `OPENCODE_VARIANTS`: `high` to `high`, `xhigh` and `max` to `max`, and a lower effort to no variant.
 - **The session.** A turn with `resumeSessionId` uses that session, and fails if opencode does not have it; a turn without it makes a new session with `POST /session`.
   The first event of each turn is a `session` event with the session ID, which the control plane stores as for Claude Code.
-  The first turn of a thread (no `resumeSessionId`) in a repo with a `.mcp.json` then gets one `notice`: "This harness does not load .mcp.json."
-  The runner does not translate `.mcp.json` (a follow-up issue).
   `sessionPaths()` is `~/.local/share/opencode`, the folder of the `opencode` backup part (#1065).
   A seed turn of opencode fails: opencode cannot rebuild a session yet (#1089), and it cannot write a handoff summary.
 - **Events.** The runner reads `GET /event` and sends the events of the turn's session and its subagent sessions through `OpencodeTurnEvents` (`src/opencode-events.ts`), one `turn.event` for each SSE event that gives transcript events: `message.part.delta` as `part.delta`, a finished text or reasoning part as `text` or `thinking`, a tool part as `tool.call` and then `tool.result`, `step-finish` as `step`, a compaction part and `session.compacted` as `compaction`, a `retry` status as `retry`, the user's text as `prompt`, and other parts as `raw`.

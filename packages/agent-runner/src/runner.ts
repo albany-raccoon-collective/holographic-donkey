@@ -353,6 +353,8 @@ interface RunningServer {
 interface SpawnedHarness {
   child: ChildProcess;
   cgroup?: string;
+  /** The environment of the process, with the entries of the `perl` step. */
+  env?: Record<string, string>;
 }
 
 /** A turn whose `envFile` read has not finished, so it has no process yet. */
@@ -1555,7 +1557,12 @@ export class AgentRunner {
         entries.map(({ name, value }) => `${name}\0${value}\0`).join(""),
       );
     }
-    return { child, cgroup };
+    const given: Record<string, string> = {};
+    for (const [name, value] of Object.entries(env)) {
+      if (value !== undefined) given[name] = value;
+    }
+    for (const { name, value } of entries ?? []) given[name] = value;
+    return { child, cgroup, env: given };
   }
 
   /**
@@ -1933,6 +1940,7 @@ export class AgentRunner {
       handle: {
         url: plan.url,
         authorization: plan.authorization,
+        env: spawned.env ?? {},
         control: (message) => {
           if (server.closed) return;
           child.stdin?.write(`${JSON.stringify(message)}\n`);

@@ -1,12 +1,14 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   rmdirSync,
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 import {
@@ -49,11 +51,17 @@ import { claudeCodeHarness } from "./claude-code.ts";
 import { type ContextSizes, seedMaxTokensFor } from "./context-limits.ts";
 import { parseEnvFile } from "./env-file.ts";
 import type {
+  AnyHarness,
   Harness,
   HarnessExit,
   HarnessFile,
   HarnessPlan,
+  HarnessServer,
+  HarnessServerPlan,
+  ServerHarness,
+  ServerTurn,
 } from "./harness.ts";
+import { opencodeHarness } from "./opencode.ts";
 import { TurnEventStore, TurnLog } from "./turn-log.ts";
 
 export {
@@ -150,6 +158,10 @@ const TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
 // 0600. `set -C` makes the write fail if $1 exists, also as a symbolic link.
 const WRITE_NEW_FILE =
   'umask 077 && mkdir -p -- "$(dirname -- "$1")" && set -C && exec cat > "$1"';
+
+/** The reason of a server turn whose server could not start (#1066). */
+const CANNOT_START_SERVER = (name: string) =>
+  `The agent runner could not start ${name}.`;
 
 const SEED_FAILED_REASON =
   "The agent runner could not rebuild the session from the thread's transcript";
@@ -271,7 +283,14 @@ export interface AgentRunnerOptions {
    * `claude-code`, made from `claudePath`, `cwd`, `anthropicBaseUrl`,
    * `apiKeyHelper`, and `extraArgs`.
    */
-  harnesses?: Harness[];
+  harnesses?: AnyHarness[];
+  /**
+   * The opencode executable (#1066). When it is set and the file exists,
+   * the default harnesses also have `opencode`. Default: none.
+   */
+  opencodePath?: string;
+  /** How long the start of a server harness can take. Default 60 s. */
+  serverStartTimeoutMs?: number;
   /**
    * Gets each output line of a harness, before the translation. Only for
    * tests in the same process, such as `bun run test:claude`: never a log.
@@ -298,6 +317,36 @@ interface RunningTurn {
    * usage of the turn's first `result` event, then clears.
    */
   handoffUsage?: TranscriptUsage;
+}
+
+/** A turn on a server harness (#1066). */
+interface RunningServerTurn {
+  start: TurnStart;
+  harness: ServerHarness;
+  seq: number;
+  ended: boolean;
+  handoffUsage?: TranscriptUsage;
+  server?: RunningServer;
+  /** The harness's handle, after the turn started on the server. */
+  turn?: ServerTurn;
+  /** Stops the start: the token and the wait for the server. */
+  startAbort: AbortController;
+}
+
+/** The process of a server harness (#1066), one for each harness. */
+interface RunningServer {
+  harness: ServerHarness;
+  spawned: SpawnedHarness;
+  plan: HarnessServerPlan;
+  handle: HarnessServer;
+  /** Resolves true when the server can take turns. */
+  ready: Promise<boolean>;
+  /** The IDs of the turns that run on it. */
+  turns: Set<string>;
+  closed: boolean;
+  /** The kill of a `fail()` or a stop, once. */
+  killed: boolean;
+  startAbort: AbortController;
 }
 
 /** The process of a harness and its cgroup (`spawnHarness`). */
@@ -340,11 +389,15 @@ export class AgentRunner {
   private channel?: ActiveChannel;
   private detachTimer?: ReturnType<typeof setTimeout>;
   private readonly diag: (message: string) => void;
-  private readonly harnesses: ReadonlyMap<string, Harness>;
+  private readonly harnesses: ReadonlyMap<string, AnyHarness>;
+  private readonly serverTurns = new Map<string, RunningServerTurn>();
+  private readonly servers = new Map<string, RunningServer>();
+  /** Server starts that wait for a port, by harness ID. */
+  private readonly serverStarts = new Map<string, Promise<RunningServer>>();
 
   constructor(private readonly options: AgentRunnerOptions) {
     this.diag = options.log ?? (() => {});
-    const harnesses = options.harnesses ?? [
+    const harnesses: AnyHarness[] = options.harnesses ?? [
       claudeCodeHarness({
         claudePath: options.claudePath,
         cwd: options.cwd,
@@ -353,6 +406,21 @@ export class AgentRunner {
         extraArgs: options.extraArgs,
       }),
     ];
+    // A husk from a base image before #1065 has no opencode, so the runner
+    // does not list it in `runner.accepts`.
+    if (
+      !options.harnesses &&
+      options.opencodePath &&
+      existsSync(options.opencodePath)
+    ) {
+      harnesses.push(
+        opencodeHarness({
+          opencodePath: options.opencodePath,
+          cwd: options.cwd,
+          anthropicBaseUrl: options.anthropicBaseUrl,
+        }),
+      );
+    }
     this.harnesses = new Map(harnesses.map((h) => [h.id, h]));
     this.log = new TurnLog(options.stateDir);
     // A turn with no outcome on disk was running when the last runner process ended.
@@ -371,9 +439,15 @@ export class AgentRunner {
     this.events.prune(new Set(this.log.unacked.keys()));
   }
 
-  /** Turn IDs whose Claude Code process is running. */
+  /** Turn IDs whose harness process runs, or that run on a server harness. */
   get runningTurnIds(): string[] {
-    return [...this.running.keys()];
+    return [...this.running.keys(), ...this.serverTurns.keys()];
+  }
+
+  /** The PID of the running process of a server harness, such as `opencode`. Only for tests. */
+  serverPid(harness: string): number | undefined {
+    const server = this.servers.get(harness);
+    return server && !server.closed ? server.spawned.child.pid : undefined;
   }
 
   /**
@@ -420,17 +494,28 @@ export class AgentRunner {
       turn.ended = true;
       turn.cancel();
     }
-    const exits = [...this.running.values()].map(
-      (turn) =>
-        new Promise<void>((resolve) =>
-          turn.child.once("close", () => resolve()),
-        ),
+    for (const turn of this.serverTurns.values()) {
+      turn.ended = true;
+      turn.startAbort.abort();
+    }
+    this.serverTurns.clear();
+    const servers = [...this.servers.values()].filter((s) => !s.closed);
+    const exits = [
+      ...[...this.running.values()].map((turn) => turn.child),
+      ...servers.map((server) => server.spawned.child),
+    ].map(
+      (child) =>
+        new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once("close", () => resolve());
+        }),
     );
     const turns = [...this.running.values()];
     for (const turn of turns) {
       turn.ended = true;
       this.kill(turn);
     }
+    for (const server of servers) this.killServer(server);
     await Promise.all(exits);
     // The runner is exiting, so end what is left of each turn now.
     for (const turn of turns) {
@@ -447,6 +532,7 @@ export class AgentRunner {
   private hasActiveTurns(): boolean {
     for (const turn of this.starting.values()) if (!turn.ended) return true;
     for (const turn of this.running.values()) if (!turn.ended) return true;
+    for (const turn of this.serverTurns.values()) if (!turn.ended) return true;
     return false;
   }
 
@@ -457,7 +543,11 @@ export class AgentRunner {
     this.detachTimer = setTimeout(() => {
       this.detachTimer = undefined;
       if (this.channel) return;
-      for (const turnId of [...this.starting.keys(), ...this.running.keys()]) {
+      for (const turnId of [
+        ...this.starting.keys(),
+        ...this.running.keys(),
+        ...this.serverTurns.keys(),
+      ]) {
         this.stop(turnId, {
           status: "failed",
           reason: AGENT_EVENTS_CLOSED_REASON,
@@ -493,7 +583,8 @@ export class AgentRunner {
       case "turn.stop":
         if (
           this.running.has(message.turnId) ||
-          this.starting.has(message.turnId)
+          this.starting.has(message.turnId) ||
+          this.serverTurns.has(message.turnId)
         ) {
           ch.liveTurns.add(message.turnId);
           this.stop(message.turnId, message.outcome);
@@ -520,7 +611,11 @@ export class AgentRunner {
     );
     // Stop any running or starting turn that the control plane ended while away.
     // Its outcome is sent once in the unacked loop below.
-    for (const turnId of [...this.starting.keys(), ...this.running.keys()]) {
+    for (const turnId of [
+      ...this.starting.keys(),
+      ...this.running.keys(),
+      ...this.serverTurns.keys(),
+    ]) {
       if (!cursors.has(turnId)) {
         this.stop(turnId, {
           status: "failed",
@@ -529,7 +624,10 @@ export class AgentRunner {
       }
     }
     for (const [turnId, afterSeq] of cursors) {
-      const isActive = this.running.has(turnId) || this.starting.has(turnId);
+      const isActive =
+        this.running.has(turnId) ||
+        this.starting.has(turnId) ||
+        this.serverTurns.has(turnId);
       const ended = this.log.unacked.get(turnId);
       if (!isActive && !ended) continue;
       if (afterSeq === 0) {
@@ -711,7 +809,7 @@ export class AgentRunner {
   private async seedSession(
     start: TurnStart,
     seed: TurnSeed,
-    harness: Harness,
+    harness: AnyHarness,
     turn: StartingTurn,
   ): Promise<SeedResult> {
     const seedHarness = harness.seed?.bind(harness);
@@ -799,7 +897,7 @@ export class AgentRunner {
   private async handoffSession(
     start: TurnStart,
     seed: TurnSeed,
-    harness: Harness,
+    harness: AnyHarness,
     fromSessionId: string | undefined,
     entries: EnvEntry[] | undefined,
     turn: StartingTurn,
@@ -812,6 +910,13 @@ export class AgentRunner {
       return {
         ok: false,
         reason: `the runner has no ${seed.fromHarness} harness`,
+      };
+    }
+    if (old.kind === "server") {
+      // A handoff turn of a server harness is not built yet (#1089).
+      return {
+        ok: false,
+        reason: `the ${old.name} harness cannot write a handoff summary`,
       };
     }
     if (fromSessionId === undefined) {
@@ -1260,11 +1365,15 @@ export class AgentRunner {
    */
   private launch(
     start: TurnStart,
-    harness: Harness,
+    harness: AnyHarness,
     fileEntries?: EnvEntry[],
     seq = 0,
     handoffUsage?: TranscriptUsage,
   ): void {
+    if (harness.kind === "server") {
+      this.launchServerTurn(start, harness, fileEntries, seq, handoffUsage);
+      return;
+    }
     const user = this.options.claudeUser;
     const baseEnv = this.options.env ?? process.env;
     const plan = harness.plan(start, { home: user?.home ?? baseEnv.HOME });
@@ -1351,15 +1460,17 @@ export class AgentRunner {
    * `apiKeyHelper`. Throws if the process cannot start.
    */
   private spawnHarness(
-    start: TurnStart,
-    plan: HarnessPlan,
+    start: Pick<TurnStart, "threadId" | "turnId"> | undefined,
+    plan: Pick<HarnessPlan, "command" | "args" | "env" | "unsetEnv">,
     fileEntries?: EnvEntry[],
   ): SpawnedHarness {
     // PATH is a reserved name, so no file entry has it. It reaches the
     // harness through the `perl` step, after `setpriv`: a husk folder in the
     // spawn's PATH would let `husk` choose what the runner starts with its
     // capabilities.
-    const path = this.agentPath(start.turnId);
+    const path = this.agentPath(
+      start ? `turn ${start.turnId}` : `the ${plan.command} server`,
+    );
     // The runner ignores `start.ghToken` (#1003): the turn's gh token never
     // goes into the harness's environment. The husk's gh wrapper gets it
     // from the relay for each command (#269).
@@ -1377,13 +1488,18 @@ export class AgentRunner {
       // The turn's own thread ID (#612), so an agent in a shared husk can
       // make its worktree at /workspace/worktrees/<thread-id>. It is not a
       // secret, and it replaces any value in the runner's own environment.
-      HD_THREAD_ID: start.threadId,
+      HD_THREAD_ID: start?.threadId,
       // The turn's own ID (#619), so that `apiKeyHelper` and the other
       // helpers can name their turn in the relay header `x-hd-turn-id`
       // (#616). The runner sets it for every turn, also when `turn.start`
       // has no `turnIdEnv`, and it replaces any value in its own environment.
-      HD_TURN_ID: start.turnId,
+      HD_TURN_ID: start?.turnId,
     };
+    // A server is not the process of one turn: it gets no turn IDs (#1066).
+    if (!start) {
+      delete env.HD_THREAD_ID;
+      delete env.HD_TURN_ID;
+    }
     for (const name of [...CREDENTIAL_ENV, ...plan.unsetEnv]) delete env[name];
 
     if (user) env.HOME = user.home;
@@ -1404,7 +1520,10 @@ export class AgentRunner {
         // A shell moves itself into the turn's new cgroup, then runs the
         // harness, so every process the turn starts begins in that cgroup. If
         // the move fails, nothing starts.
-        cgroup = join(this.options.cgroupDir, `turn-${randomUUID()}`);
+        cgroup = join(
+          this.options.cgroupDir,
+          `${start ? "turn" : "server"}-${randomUUID()}`,
+        );
         mkdirSync(cgroup);
         commandArgs = [
           "-c",
@@ -1566,7 +1685,7 @@ export class AgentRunner {
    * is missing or not valid. Undefined without `pathFile`. The file is
    * root's, so the runner reads it itself; it reads only a regular file.
    */
-  private agentPath(turnId: string): string | undefined {
+  private agentPath(label: string): string | undefined {
     const file = this.options.pathFile;
     if (!file) return undefined;
     let reason: string;
@@ -1588,7 +1707,7 @@ export class AgentRunner {
     const env = this.options.env ?? process.env;
     const home = this.options.claudeUser?.home ?? env.HOME ?? "/";
     this.diag(
-      `turn ${turnId}: Claude Code gets the fallback PATH, not ${file}: ${reason}`,
+      `${label}: the harness gets the fallback PATH, not ${file}: ${reason}`,
     );
     return fallbackPath(env.PATH, home);
   }
@@ -1601,7 +1720,21 @@ export class AgentRunner {
     // `seq`. The control plane removes a start of a secret at each cut of
     // these events before it masks them (#1140). A line with no event takes
     // no `seq`.
-    let events = turn.harness.translate(line, turn.state);
+    this.deliverEvents(turn, turn.harness.translate(line, turn.state));
+    // One message per process: closing stdin lets the harness exit cleanly.
+    if (turn.harness.inputDone(turn.state)) turn.child.stdin?.end();
+  }
+
+  /**
+   * Sends the transcript events of one harness line or server event as one
+   * `turn.event`, with the usage of the handoff turn in the first `result`.
+   */
+  private deliverEvents(
+    turn: { start: TurnStart; seq: number; handoffUsage?: TranscriptUsage },
+    translated: TranscriptEvent[],
+  ): void {
+    const { turnId } = turn.start;
+    let events = translated;
     const handoffUsage = turn.handoffUsage;
     if (handoffUsage && events.some((event) => event.kind === "result")) {
       // The handoff turn is a part of this turn, so its usage counts in the
@@ -1625,8 +1758,6 @@ export class AgentRunner {
       events.length = TRANSCRIPT_EVENTS_MAX;
     }
     if (events.length > 0) this.sendEvents(turnId, ++turn.seq, events);
-    // One message per process: closing stdin lets the harness exit cleanly.
-    if (turn.harness.inputDone(turn.state)) turn.child.stdin?.end();
   }
 
   /** Sends one `turn.event` in the `events` shape. */
@@ -1649,7 +1780,231 @@ export class AgentRunner {
     }
   }
 
+  /**
+   * Runs a turn on a server harness (#1066): starts the server if none
+   * runs, gets the turn token from `apiKeyHelper` as Claude Code's user, and
+   * gives both to the harness. The token stays in memory: the harness puts
+   * it only into the server's stdin pipe.
+   */
+  private launchServerTurn(
+    start: TurnStart,
+    harness: ServerHarness,
+    fileEntries: EnvEntry[] | undefined,
+    seq: number,
+    handoffUsage: TranscriptUsage | undefined,
+  ): void {
+    const { turnId } = start;
+    const turn: RunningServerTurn = {
+      start,
+      harness,
+      seq,
+      ended: false,
+      handoffUsage,
+      startAbort: new AbortController(),
+    };
+    this.serverTurns.set(turnId, turn);
+    const fail = (reason: string) => {
+      this.diag(`turn ${turnId}: could not start ${harness.name}: ${reason}`);
+      this.endServerTurn(turn, {
+        status: "failed",
+        reason: CANNOT_START_SERVER(harness.name),
+      });
+    };
+    void (async () => {
+      let server: RunningServer;
+      try {
+        server = await this.ensureServer(harness);
+      } catch (error) {
+        fail((error as Error).message);
+        return;
+      }
+      if (turn.ended) return;
+      turn.server = server;
+      server.turns.add(turnId);
+      const [ready, token] = await Promise.all([
+        server.ready,
+        this.turnToken(start, turn.startAbort.signal),
+      ]);
+      if (turn.ended) return;
+      if (!ready || server.closed) {
+        fail("the server did not become ready");
+        return;
+      }
+      if (!token.ok) {
+        this.diag(`turn ${turnId}: no turn token: ${token.reason}`);
+        this.endServerTurn(turn, {
+          status: "failed",
+          reason: `The agent runner could not get the turn token: ${token.reason}.`,
+        });
+        return;
+      }
+      turn.turn = harness.runTurn(
+        server.handle,
+        { start, token: token.token, env: fileEntries ?? [] },
+        {
+          events: (events) => {
+            if (!turn.ended) this.deliverEvents(turn, events);
+          },
+          end: (outcome) => this.endServerTurn(turn, outcome),
+          log: (message) => this.diag(`turn ${turnId}: ${message}`),
+        },
+      );
+    })();
+  }
+
+  /** Ends a server turn with an outcome, once. */
+  private endServerTurn(turn: RunningServerTurn, outcome: TurnOutcome): void {
+    if (turn.ended) return;
+    turn.ended = true;
+    turn.startAbort.abort();
+    const { turnId } = turn.start;
+    if (this.serverTurns.get(turnId) === turn) this.serverTurns.delete(turnId);
+    turn.server?.turns.delete(turnId);
+    this.end(turnId, outcome);
+  }
+
+  /**
+   * `turn.stop` of a server turn: ends it at once, and asks the server to
+   * abort it. If the server does not settle the turn in `killGraceMs`, the
+   * runner kills the server's cgroup, as for a Claude Code process, which
+   * also ends the other turns on that server.
+   */
+  private stopServerTurn(turn: RunningServerTurn, outcome: TurnOutcome): void {
+    if (turn.ended) return;
+    this.endServerTurn(turn, outcome);
+    const server = turn.server;
+    const handle = turn.turn;
+    if (!server || !handle) return;
+    handle.abort();
+    const timer = setTimeout(() => {
+      if (handle.settled || server.closed) return;
+      this.diag(
+        `turn ${turn.start.turnId}: ${server.harness.name} did not stop the turn in time, so the runner stops ${server.harness.name}`,
+      );
+      this.killServer(server);
+    }, this.options.killGraceMs ?? 5000);
+    timer.unref?.();
+  }
+
+  /** The running server of a harness, or a new one. */
+  private ensureServer(harness: ServerHarness): Promise<RunningServer> {
+    const running = this.servers.get(harness.id);
+    if (running && !running.closed && !running.killed) {
+      return Promise.resolve(running);
+    }
+    const pending = this.serverStarts.get(harness.id);
+    if (pending) return pending;
+    const started = (async () => {
+      try {
+        const port = await freePort();
+        return this.startServer(harness, port);
+      } finally {
+        this.serverStarts.delete(harness.id);
+      }
+    })();
+    this.serverStarts.set(harness.id, started);
+    return started;
+  }
+
+  /**
+   * Starts the server of a harness as Claude Code's user, through
+   * `spawnHarness()`, in its own cgroup, with no turn IDs and no credential
+   * variable. Its stdin stays open for the control lines of the harness.
+   * Its stdout and stderr are dropped, because they can hold a value. When
+   * it exits, each turn on it fails, and the next turn starts a new one.
+   */
+  private startServer(harness: ServerHarness, port: number): RunningServer {
+    const plan = harness.serverPlan({ home: this.harnessHome(), port });
+    let spawned: SpawnedHarness;
+    try {
+      spawned = this.spawnHarness(undefined, plan);
+    } catch (error) {
+      plan.cleanup();
+      throw error;
+    }
+    const { child, cgroup } = spawned;
+    const startAbort = new AbortController();
+    const server: RunningServer = {
+      harness,
+      spawned,
+      plan,
+      handle: {
+        url: plan.url,
+        authorization: plan.authorization,
+        control: (message) => {
+          if (server.closed) return;
+          child.stdin?.write(`${JSON.stringify(message)}\n`);
+        },
+        fail: (reason) => {
+          if (server.closed) return;
+          this.diag(`${harness.name}: ${reason}; the runner stops it`);
+          this.killServer(server);
+        },
+      },
+      ready: Promise.resolve(false),
+      turns: new Set(),
+      closed: false,
+      killed: false,
+      startAbort,
+    };
+    this.servers.set(harness.id, server);
+    child.stdout?.on("data", () => {});
+    child.stderr?.on("data", () => {});
+    child.stdin?.on("error", () => {});
+    child.on("error", (error) => {
+      this.diag(`could not start ${harness.name}: ${error.message}`);
+    });
+    child.on("close", (code, signal) => {
+      server.closed = true;
+      startAbort.abort();
+      if (this.servers.get(harness.id) === server)
+        this.servers.delete(harness.id);
+      harness.disconnect(server.handle);
+      plan.cleanup();
+      if (cgroup) removeCgroup(cgroup);
+      const how = signal ? `signal ${signal}` : `exit code ${code}`;
+      this.diag(`${harness.name} exited (${how})`);
+      for (const turnId of [...server.turns]) {
+        const turn = this.serverTurns.get(turnId);
+        if (!turn) continue;
+        this.endServerTurn(turn, {
+          status: "failed",
+          reason: `${harness.name} exited while the turn ran (${how}).`,
+        });
+      }
+    });
+    const timeoutMs = this.options.serverStartTimeoutMs ?? 60_000;
+    server.ready = harness
+      .connect(
+        server.handle,
+        AbortSignal.any([startAbort.signal, AbortSignal.timeout(timeoutMs)]),
+      )
+      .catch(() => false)
+      .then((ok) => {
+        if (!ok && !server.closed) {
+          this.diag(`${harness.name} did not become ready in ${timeoutMs} ms`);
+          this.killServer(server);
+        }
+        return ok && !server.closed;
+      });
+    return server;
+  }
+
+  /** Stops a server: SIGTERM, then its cgroup or process group after the grace time. */
+  private killServer(server: RunningServer): void {
+    if (server.closed || server.killed) return;
+    server.killed = true;
+    server.startAbort.abort();
+    server.spawned.child.stdin?.end();
+    this.kill(server.spawned);
+  }
+
   private stop(turnId: string, outcome: TurnOutcome): void {
+    const serverTurn = this.serverTurns.get(turnId);
+    if (serverTurn) {
+      this.stopServerTurn(serverTurn, outcome);
+      return;
+    }
     const turn = this.running.get(turnId) ?? this.starting.get(turnId);
     if (!turn || turn.ended) return;
     turn.ended = true;
@@ -1812,4 +2167,19 @@ function groupExists(group: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+/** A free TCP port on 127.0.0.1, for a server harness. */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      probe.close(() =>
+        port > 0 ? resolve(port) : reject(new Error("no free port")),
+      );
+    });
+  });
 }

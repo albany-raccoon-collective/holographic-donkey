@@ -54,6 +54,9 @@ const runner = new AgentRunner({
   cwd: env.HD_WORKSPACE ?? "/workspace/repo",
   anthropicBaseUrl,
   apiKeyHelper: env.HD_API_KEY_HELPER ?? "/usr/local/bin/hd-api-key-helper",
+  // The pinned opencode of build-base.sh (#1065, #1066). A husk without it
+  // does not list the opencode harness.
+  opencodePath: env.HD_OPENCODE_PATH ?? "/usr/bin/opencode",
   // The host agent writes the husk's secrets here at each spawn and wake.
   envFile: HUSK_ENV_PATH,
   // The host agent records Claude Code's PATH here at each template build.

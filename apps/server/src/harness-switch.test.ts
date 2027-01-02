@@ -195,12 +195,13 @@ function transcript(
   );
 }
 
-const caller = (owner: ActiveUser, husk = false): McpCaller =>
+/** A token call, or, with `husk`, a husk call from that thread. */
+const caller = (owner: ActiveUser, husk?: string): McpCaller =>
   husk
     ? {
         userId: owner.id,
         scope: "send",
-        husk: { huskId: "husk-x", threadId: "thread-x", turnId: "turn-x" },
+        husk: { huskId: "husk-x", threadId: husk, turnId: "turn-x" },
       }
     : {
         userId: owner.id,
@@ -209,7 +210,7 @@ const caller = (owner: ActiveUser, husk = false): McpCaller =>
         tokenName: "test-token",
       };
 
-async function tool(owner: ActiveUser, args: unknown, husk = false) {
+async function tool(owner: ActiveUser, args: unknown, husk?: string) {
   const result = await callTool(
     mcpTools(h.app.services),
     caller(owner, husk),
@@ -877,7 +878,7 @@ describe("the seed of a turn", () => {
 });
 
 describe("the MCP tool set_thread_harness", () => {
-  test("changes the harness with an MCP token, and refuses an agent in a husk", async () => {
+  test("changes the harness with an MCP token, and records the token in the audit row", async () => {
     h = await startServer();
     const alice = await user("alice");
     const projectId = await project(alice);
@@ -891,8 +892,6 @@ describe("the MCP tool set_thread_harness", () => {
       changed: false,
       estimate: { inputTokens: null, billedToUserId: alice.id },
     });
-    const husk = await tool(alice, { threadId, harness: "opencode" }, true);
-    expect(husk.error?.code).toBe("forbidden");
     const made = await tool(alice, { threadId, harness: "opencode" });
     expect(SetThreadHarnessResponseSchema.parse(made)).toMatchObject({
       changed: true,
@@ -901,7 +900,92 @@ describe("the MCP tool set_thread_harness", () => {
     const audit = await h.db.query<{ details: Record<string, string> }>(
       "SELECT details FROM audit_log WHERE action = 'thread.harness-changed'",
     );
-    expect(audit[0]?.details.tokenId).toBe("test-token-id");
+    expect(audit.map((row) => row.details)).toEqual([
+      {
+        tokenId: "test-token-id",
+        threadId,
+        from: "claude-code",
+        to: "opencode",
+      },
+    ]);
+  });
+
+  test("a husk call has the rules of a token call: its user is the caller, and the audit row names the husk's thread (#1087 Q1 B)", async () => {
+    h = await startServer();
+    const alice = await user("alice");
+    const bob = await user("bob");
+    const carol = await user("carol", "subscription");
+    const projectId = await project(alice);
+    const threadId = await thread(alice, projectId);
+    const agentThread = await thread(alice, projectId);
+    // Bob and Carol can send to the thread.
+    await h.db.query(
+      "INSERT INTO thread_members (thread_id, user_id) VALUES ($1, $2), ($1, $3)",
+      [threadId, bob.id, carol.id],
+    );
+    const dry = await tool(
+      bob,
+      { threadId, harness: "opencode", dryRun: true },
+      agentThread,
+    );
+    expect(dry).toMatchObject({
+      changed: false,
+      estimate: { inputTokens: null, billedToUserId: bob.id },
+    });
+    // The API key check uses the user of the husk call.
+    const noKey = await tool(carol, { threadId, harness: "pi" }, agentThread);
+    expect(noKey.error?.code).toBe("harness-needs-api-key");
+    const made = await tool(
+      bob,
+      { threadId, harness: "opencode" },
+      agentThread,
+    );
+    expect(SetThreadHarnessResponseSchema.parse(made)).toMatchObject({
+      changed: true,
+      thread: { harness: "opencode" },
+      estimate: { billedToUserId: bob.id },
+    });
+    const audit = await h.db.query<{
+      actor_user_id: string;
+      details: Record<string, string>;
+    }>(
+      "SELECT actor_user_id, details FROM audit_log WHERE action = 'thread.harness-changed'",
+    );
+    expect(audit).toEqual([
+      {
+        actor_user_id: bob.id,
+        details: {
+          huskThreadId: agentThread,
+          threadId,
+          from: "claude-code",
+          to: "opencode",
+        },
+      },
+    ]);
+    // A user who cannot send to the thread gets not-found from a husk too.
+    const dave = await user("dave");
+    const hidden = await tool(dave, { threadId, harness: "pi" }, agentThread);
+    expect(hidden.error?.code).toBe("not-found");
+  });
+
+  test("an agent in a husk cannot change the harness of its own thread during its turn", async () => {
+    h = await startServer();
+    const alice = await user("alice");
+    const projectId = await project(alice);
+    const threadId = await thread(alice, projectId);
+    const connected = await host({ autoComplete: false });
+    const running = await send(alice, threadId);
+    await until(() => connected.startOf(running) !== undefined);
+    const refused = await tool(
+      alice,
+      { threadId, harness: "opencode" },
+      threadId,
+    );
+    expect(refused.error?.code).toBe("turn-active");
+    const view = await alice.client.req("GET", `/api/threads/${threadId}`);
+    expect(view.body.thread.harness).toBe("claude-code");
+    connected.finish();
+    await ended(running);
   });
 });
 

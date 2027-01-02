@@ -211,6 +211,9 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   The handoff turn has no tools and no MCP servers (`HarnessTurnContext.noTools`): for Claude Code, `NO_TOOLS_FLAGS` (`--tools=`, `--strict-mcp-config`, and an empty `--mcp-config`), no `hd` server, and no `enableAllProjectMcpServers`, so also no server of the repo's `.mcp.json`.
   This is because it reads the old transcript, which can hold text from repos and tools, and its events do not go to the control plane.
   `src/claude-code-seed-contract.test.ts` checks these flags with the pinned Claude Code.
+  For pi (#1090), the handoff turn runs pi in the old session with `PI_NO_TOOLS_FLAGS`: `--no-tools` (pi 0.73.1 then sends no tool, also none of an extension), `--no-extensions`, and `--no-skills`, and without the HD tools paragraph.
+  The runner closes its stdin after the prompt (`endStdin`), as for a normal pi turn.
+  `src/pi-seed-contract.test.ts` checks with the pinned pi that the handoff request has no tools and has the seed turn's token.
   For opencode (#1187), the handoff turn runs on the husk's server, in the old session, with `ServerTurnInput.noTools`: the prompt names the agent `hd-handoff` (`OPENCODE_HANDOFF_AGENT`) of the inline config, and the turn adds no MCP server.
   That agent has `permission: {"*": "deny"}`, so opencode 1.19.6 removes each tool from the model request when it makes the request: the built-in tools, the MCP tools (also of a server that a turn added later with `POST /mcp`), and the MCP resource tools.
   The request then has no `tools`.

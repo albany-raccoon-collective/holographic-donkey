@@ -54,6 +54,18 @@ export const PI_CAPABILITIES: HarnessCapabilities = HARNESS_CAPABILITIES.pi;
 /** The managed instructions of the husk for pi (#1065). */
 export const PI_AGENTS_MD_PATH = "/etc/pi/AGENTS.md";
 
+/**
+ * The flags of a turn with no tools (`HarnessTurnContext.noTools`), such as
+ * the handoff turn (#1091): pi 0.73.1 `--no-tools` turns off every tool,
+ * also the tools of an extension, and `--no-extensions` and `--no-skills`
+ * load no extension and no skill.
+ */
+export const PI_NO_TOOLS_FLAGS = [
+  "--no-tools",
+  "--no-extensions",
+  "--no-skills",
+];
+
 /** The `hd-mcp` command (husk/hd-mcp.mjs). */
 const HD_MCP_COMMAND = "hd-mcp";
 
@@ -229,8 +241,13 @@ export function piHarness(options: PiHarnessOptions): Harness<PiTurnState> {
         ...(existsSync(agentsMdPath)
           ? ["--append-system-prompt", agentsMdPath]
           : []),
-        "--append-system-prompt",
-        piToolsParagraph(start.integrations),
+        // The handoff turn (#1091, #1090) reads an old transcript, which can
+        // hold text from repos and tools: no tools, also none of an
+        // extension, and no skills. The HD tools paragraph names tools that
+        // it cannot call, so it is left out.
+        ...(ctx.noTools
+          ? PI_NO_TOOLS_FLAGS
+          : ["--append-system-prompt", piToolsParagraph(start.integrations)]),
       ];
       return {
         command: "/bin/sh",

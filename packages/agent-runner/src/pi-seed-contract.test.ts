@@ -435,3 +435,162 @@ test.skipIf(!pinned)(
   },
   180_000,
 );
+
+test.skipIf(!pinned)(
+  "a handoff summary from a pi session sends a model request with no tools, then the new pi session starts from the summary",
+  async () => {
+    const root = join(dir, "handoff");
+    const hHome = join(root, "home");
+    const hWork = join(root, "work");
+    mkdirSync(hHome, { recursive: true });
+    mkdirSync(hWork);
+    spawnSync("git", ["init", "-q", hWork]);
+    const helper = join(root, "api-key-helper.sh");
+    writeFileSync(helper, `#!/bin/sh\necho ${TOKEN}\n`);
+    chmodSync(helper, 0o755);
+    const anthropic = startFakeAnthropic();
+    const items: TranscriptPageItem[] = [];
+    const plane = startFakeControlPlane({ token: TOKEN, ref: REF, items });
+    const diagnostics: string[] = [];
+    const runner = new AgentRunner({
+      stateDir: join(root, "state"),
+      claudePath: "/bin/false",
+      cwd: hWork,
+      anthropicBaseUrl: anthropic.url,
+      controlPlaneUrl: plane.url,
+      apiKeyHelper: helper,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: hHome },
+      // Each rebuilt session is over the limit, so the handoff runs.
+      seedMaxTokens: 1,
+      harnesses: [
+        piHarness({
+          piPath: piPath as string,
+          cwd: hWork,
+          anthropicBaseUrl: anthropic.url,
+          apiKeyHelper: helper,
+          agentsMdPath: join(root, "no-agents-md"),
+        }),
+      ],
+      log: (line) => diagnostics.push(line),
+    });
+    try {
+      const messages: AgentRunnerOutputLine[] = [];
+      const lines = new LineDecoder();
+      const connection = runner.attach((data) => {
+        for (const line of lines.push(data)) {
+          messages.push(AgentRunnerOutputLineSchema.parse(JSON.parse(line)));
+        }
+      });
+      const events = (turnId: string): TranscriptEvent[] =>
+        messages.flatMap((m) =>
+          m.type === "turn.event" && m.turnId === turnId && "events" in m
+            ? (m.events as TranscriptEvent[])
+            : [],
+        );
+      const until = async (turnId: string) => {
+        const deadline = Date.now() + 90_000;
+        for (;;) {
+          const ended = messages.find(
+            (m) => m.type === "turn.ended" && m.turnId === turnId,
+          );
+          if (ended) return ended;
+          if (Date.now() > deadline) throw new Error(`${turnId} timed out`);
+          await Bun.sleep(50);
+        }
+      };
+      const start = (extra: Partial<TurnStart>): TurnStart => ({
+        type: "turn.start",
+        threadId: "thread-h",
+        turnId: "turn-x",
+        senderUserId: "user-1",
+        text: "",
+        resumeSessionId: null,
+        model: "sonnet",
+        ghToken: null,
+        harness: "pi",
+        ...extra,
+      });
+
+      // 1. A normal pi turn, with the pi tools in its request.
+      connection.receive(
+        encodeLine(start({ turnId: "turn-old", text: "OLD-PI-PROMPT" })),
+      );
+      expect(await until("turn-old")).toMatchObject({
+        outcome: { status: "completed" },
+      });
+      const oldSession = events("turn-old").find((e) => e.kind === "session")
+        ?.sessionId as string;
+      const first = anthropic.requests[0] as { tools?: { name: string }[] };
+      expect(first.tools?.map((t) => t.name)).toContain("bash");
+
+      // 2. A seed turn from that pi session, over the limit: the handoff
+      // turn runs in the old pi session.
+      items.push(
+        ...transcriptTurn("turn-old", "OLD-PI-PROMPT", [
+          {
+            kind: "session",
+            parentCallId: null,
+            harness: "pi",
+            harnessVersion: PI_VERSION,
+            sessionId: oldSession,
+            model: null,
+          },
+          {
+            kind: "text",
+            parentCallId: null,
+            partId: "t",
+            text: FAKE_ANSWER,
+          },
+        ]),
+      );
+      const before = anthropic.requests.length;
+      const keysBefore = anthropic.keys.length;
+      connection.receive(
+        encodeLine(
+          start({
+            turnId: "turn-seed",
+            text: "Go on.",
+            resumeSessionId: oldSession,
+            seed: { fromHarness: "pi", transcriptRef: REF },
+          }),
+        ),
+      );
+      expect(await until("turn-seed")).toMatchObject({
+        outcome: { status: "completed" },
+      });
+      const after = anthropic.requests.slice(before) as {
+        system?: unknown;
+        messages: Message[];
+        tools?: { name: string }[];
+      }[];
+      expect(after.length).toBe(2);
+      const [handoff, turn] = after as [(typeof after)[0], (typeof after)[0]];
+      // The handoff request: the old session, and no tools at all.
+      expect(handoff.tools ?? []).toEqual([]);
+      expect(JSON.stringify(handoff.messages)).toContain("OLD-PI-PROMPT");
+      expect(JSON.stringify(handoff.messages)).toContain(
+        "Write a handoff summary",
+      );
+      expect(JSON.stringify(handoff.system ?? "")).not.toContain("hd-mcp");
+      // Both requests have the seed turn's token.
+      expect(anthropic.keys.slice(keysBefore)).toEqual([TOKEN, TOKEN]);
+      // The turn: a new session from the summary, with the pi tools.
+      const names = (turn.tools ?? []).map((t) => t.name);
+      for (const name of PI_SEED_TOOL_NAMES) expect(names).toContain(name);
+      const json = JSON.stringify(turn.messages);
+      expect(json).toContain(
+        "[The summary of the earlier part of this thread:]",
+      );
+      expect(json).not.toContain("OLD-PI-PROMPT");
+      const newSession = events("turn-seed").find((e) => e.kind === "session")
+        ?.sessionId as string;
+      expect(newSession).not.toBe(oldSession);
+    } finally {
+      await runner.shutdown().catch(() => {});
+      anthropic.stop();
+      plane.stop();
+    }
+    expect(diagnostics.join("\n")).not.toContain(TOKEN);
+  },
+  180_000,
+);

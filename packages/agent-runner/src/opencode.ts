@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type Effort,
+  HARNESS_CAPABILITIES,
   type HarnessCapabilities,
   type IntegrationName,
   IntegrationNameSchema,
@@ -61,15 +62,8 @@ export const OPENCODE_VARIANTS: Readonly<Partial<Record<Effort, string>>> = {
   max: "max",
 };
 
-export const OPENCODE_CAPABILITIES: HarnessCapabilities = {
-  // Anthropic does not permit a subscription credential in opencode (#1035 Q1).
-  subscriptionCredential: false,
-  nativeMcp: true,
-  projectMcpJson: false,
-  worktreeSubagents: false,
-  textDeltas: true,
-  efforts: ["high", "xhigh", "max"],
-};
+export const OPENCODE_CAPABILITIES: HarnessCapabilities =
+  HARNESS_CAPABILITIES.opencode;
 
 /** The notice of the first turn of a thread in a repo with a `.mcp.json`. */
 export const OPENCODE_MCP_JSON_NOTICE = "This harness does not load .mcp.json.";

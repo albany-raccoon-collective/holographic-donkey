@@ -860,6 +860,16 @@ tr.total td {
   color: #6741d9;
 }
 
+/* The harness of a thread that is not Claude Code (#1068). */
+.badge.harness {
+  background: #e7f5ff;
+  color: #1864ab;
+}
+
+.sidebar-thread-title > .badge.harness {
+  font-size: 11px;
+}
+
 .badge.subthread {
   background: #fff4e6;
   color: #a34a00;

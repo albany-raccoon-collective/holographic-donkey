@@ -1,9 +1,9 @@
 import { join } from "node:path";
 import {
-  CLAUDE_CODE_CAPABILITIES,
   type ClaudeCodeEvent,
   ClaudeCodeEventSchema,
   fromClaudeCode,
+  HARNESS_CAPABILITIES,
   type IntegrationName,
   type TranscriptEvent,
   type TurnOutcome,
@@ -134,7 +134,7 @@ export function claudeCodeHarness(
     id: "claude-code",
     version: CLAUDE_CODE_VERSION,
     name: "Claude Code",
-    capabilities: CLAUDE_CODE_CAPABILITIES,
+    capabilities: HARNESS_CAPABILITIES["claude-code"],
     plan(start, ctx) {
       if (ctx.noTools) {
         const args = [

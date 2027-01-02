@@ -10,6 +10,7 @@ import { GuideLink } from "./guide.tsx";
 import { huskLabel } from "./pages/threads.tsx";
 import { readPref, writePref } from "./prefs.ts";
 import { Link } from "./router.tsx";
+import { HarnessBadge } from "./thread/Harness.tsx";
 import { PinButton, pinnedFamilies } from "./thread/Pin.tsx";
 import { isSubthread, SubthreadBadge } from "./thread/ThreadFamily.tsx";
 import { PublicBadge } from "./thread/Visibility.tsx";
@@ -498,6 +499,7 @@ export function ThreadLink({
         {isSubthread(thread) && <SubthreadBadge />}
         {shared && <span className="badge shared">Shared</span>}
         <PublicBadge visibility={thread.visibility} />
+        <HarnessBadge harness={thread.harness} />
       </span>
       <span className="sidebar-meta muted">
         {/* On the second line, so the title keeps its room. */}

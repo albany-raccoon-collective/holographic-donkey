@@ -22,6 +22,14 @@ import {
 import { MESSAGE_TEXT_MAX, THREAD_TITLE_MAX } from "../limits.ts";
 import { Link, navigate } from "../router.tsx";
 import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx";
+import {
+  HarnessBadge,
+  HarnessSelect,
+  harnessCapabilities,
+  harnessField,
+  harnessName,
+  useHarnessChoice,
+} from "../thread/Harness.tsx";
 import { HostOfflineNotice } from "../thread/HostStatus.tsx";
 import { PendingWakeupsPanel } from "../thread/PendingWakeupsPanel.tsx";
 import { PinButton } from "../thread/Pin.tsx";
@@ -116,6 +124,7 @@ export function NewThreadPage() {
   );
   const [projectId, setProjectId] = useState("");
   const [title, setTitle] = useState("");
+  const choice = useHarnessChoice();
   const action = useAction();
   const projects = data.data?.projects ?? [];
 
@@ -125,6 +134,7 @@ export function NewThreadPage() {
       const { thread } = await api.post<{ thread: Thread }>("/api/threads", {
         projectId,
         ...(title.trim() ? { title: title.trim() } : {}),
+        ...harnessField(choice.harness),
       });
       navigate(`/threads/${encodeURIComponent(thread.id)}`);
     });
@@ -164,6 +174,11 @@ export function NewThreadPage() {
               maxLength={THREAD_TITLE_MAX}
               value={title}
               onChange={(event) => setTitle(event.target.value)}
+            />
+            <HarnessSelect
+              value={choice.harness}
+              onChange={choice.setHarness}
+              credentialKind={choice.credentialKind}
             />
             <button type="submit" className="primary" disabled={action.busy}>
               New thread
@@ -449,6 +464,7 @@ export function ThreadView({
               </>
             )}
             <PublicBadge visibility={thread.visibility} />
+            <HarnessBadge harness={thread.harness} />
             {!stream.connected && !stream.closedReason && " · reconnecting…"}
           </div>
           {/* Each reader sees the host status, as the kind (#761). */}
@@ -821,6 +837,7 @@ export function ThreadView({
           )}
           <ReplyBox
             threadId={thread.id}
+            harness={thread.harness}
             busy={Boolean(thread.activeTurnId)}
             onSent={jumpToLatest}
           />
@@ -1280,10 +1297,12 @@ async function sendNow(
 
 function ReplyBox({
   threadId,
+  harness,
   busy,
   onSent,
 }: {
   threadId: string;
+  harness: string;
   busy: boolean;
   onSent: () => void;
 }) {
@@ -1307,10 +1326,29 @@ function ReplyBox({
   );
   // The effort works like the model: chosen for the next message only.
   const [chosenEffort, setChosenEffort] = useState<Effort | null | undefined>();
+  // A harness other than Claude Code lists only its own efforts, and
+  // "Your default" (#1068). A pi thread, with no capabilities in the table
+  // yet, keeps the full menu.
+  const harnessEfforts =
+    harness === "claude-code"
+      ? null
+      : (harnessCapabilities(harness)?.efforts ?? null);
+  const savedEffort = defaultEffort.data?.defaultEffort;
+  // A saved default that the harness does not list is not sent: the message
+  // sends null, so the harness uses its own default.
+  const defaultUnlisted =
+    harnessEfforts !== null &&
+    chosenEffort === undefined &&
+    savedEffort != null &&
+    !harnessEfforts.includes(savedEffort);
   const effort =
     chosenEffort !== undefined
       ? chosenEffort
-      : defaultEffort.data?.defaultEffort;
+      : harnessEfforts === null
+        ? savedEffort
+        : defaultUnlisted
+          ? null
+          : undefined;
   // One turn ID per message, kept across retries so a resend starts nothing new.
   const turnId = useRef<string | null>(null);
   const action = useAction();
@@ -1388,6 +1426,12 @@ function ReplyBox({
           error={`Could not load your default model (${defaultModel.error}). "Your default" sends no model, so the server uses your default.`}
         />
       )}
+      {defaultUnlisted && (
+        <p className="muted small" role="note">
+          Your default effort is not available in {harnessName(harness)}; the
+          harness default is used.
+        </p>
+      )}
       {defaultEffort.error && (
         <ErrorText
           error={`Could not load your default effort (${defaultEffort.error}). "Your default" sends no effort, so the server uses your default.`}
@@ -1409,8 +1453,13 @@ function ReplyBox({
         />
         <EffortSelect
           label="Effort"
-          value={effort}
-          disabled={effort === undefined && defaultEffort.loading}
+          value={harnessEfforts === null ? effort : chosenEffort}
+          choices={harnessEfforts ?? undefined}
+          disabled={
+            harnessEfforts === null &&
+            effort === undefined &&
+            defaultEffort.loading
+          }
           onChange={(next) => {
             setChosenEffort(next);
             // The server also keeps a turn's first effort.

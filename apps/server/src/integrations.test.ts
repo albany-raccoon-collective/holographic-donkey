@@ -833,28 +833,35 @@ test("turn.start names notion only for a sender with a grant in a project that t
   ).toBe(false);
 });
 
-test("a project without notion, a server without notion, and amp and discord get integration not available", async () => {
-  for (const options of [{ project: false }, { server: false }]) {
-    const { alice, s, toolCall, rpc } = await fixture(options);
-    if (options.server !== false) await connectNotion(alice, "alice");
-    const a = await runningTurn(alice, s);
-    const answer = answerOf(
-      await toolCall(a.huskId, a.turnId, "notion-search"),
-    );
-    expect(answer.error).toEqual({
-      code: INTEGRATION_NOT_AVAILABLE_CODE,
-      message: INTEGRATION_NOT_AVAILABLE,
-    });
-    for (const server of ["amp", "discord"] as const) {
-      expect(
-        answerOf(await rpc(a.huskId, a.turnId, "tools/list", undefined, server))
-          .error.message,
-      ).toBe(INTEGRATION_NOT_AVAILABLE);
-    }
-    expect(notion.mcpCalls).toEqual([]);
-    await h.close();
-    notion.stop();
+async function expectNotAvailable(options: {
+  project?: false;
+  server?: false;
+}) {
+  const { alice, s, toolCall, rpc } = await fixture(options);
+  if (options.server !== false) await connectNotion(alice, "alice");
+  const a = await runningTurn(alice, s);
+  const answer = answerOf(await toolCall(a.huskId, a.turnId, "notion-search"));
+  expect(answer.error).toEqual({
+    code: INTEGRATION_NOT_AVAILABLE_CODE,
+    message: INTEGRATION_NOT_AVAILABLE,
+  });
+  for (const server of ["amp", "discord"] as const) {
+    expect(
+      answerOf(await rpc(a.huskId, a.turnId, "tools/list", undefined, server))
+        .error.message,
+    ).toBe(INTEGRATION_NOT_AVAILABLE);
   }
+  expect(notion.mcpCalls).toEqual([]);
+  await h.close();
+  notion.stop();
+}
+
+test("a project without notion, and amp and discord, get integration not available", async () => {
+  await expectNotAvailable({ project: false });
+});
+
+test("a server without notion, and amp and discord, get integration not available", async () => {
+  await expectNotAvailable({ server: false });
 });
 
 test("each integration tools/call gets one integration.call audit row with no arguments or result, and counts against the husk call rate", async () => {

@@ -935,14 +935,25 @@ function runOnce(env: Record<string, string>) {
   };
 }
 
-test("the timer deploys only a commit with an approval in the review record of a valid run", () => {
-  // The control: a valid run and an approval by a listed user ID deploys.
+// The timer deploys only a commit with an approval in the review record of a
+// valid run. Each test runs the control (a valid run with an approval by a
+// listed user ID deploys), then its refused cases, each with one auto_run.
+// The cases are in 4 tests, so that each test has its own timeout under load
+// (#1102).
+const noReview = `no update: no commit after ${OLD.slice(0, 12)} has an approval in the environment chocolate`;
+function expectRefused(refused: [string, Record<string, string>][]) {
   expect(runOnce({}).calls).toContain(`update ${NEW}`);
-  const noReview = `no update: no commit after ${OLD.slice(0, 12)} has an approval in the environment chocolate`;
-  const refused: [string, Record<string, string>][] = [
-    // A deployment object or a commit status with no review: GitHub has
-    // them, but the review record is empty, and the check runs pass.
-    ["no review", { APPROVALS: "[]" }],
+  for (const [name, env] of refused) {
+    const r = runOnce(env);
+    expect([name, r.code, r.calls]).toEqual([name, 0, ""]);
+    expect([name, r.result]).toEqual([name, noReview]);
+    // The gate never reads deployments or statuses.
+    expect(r.api).not.toMatch(/deployments|statuses/);
+  }
+}
+
+test("the timer deploys only a commit with an approval: no run, or a run of another workflow, event, branch, or commit, does not count", () => {
+  expectRefused([
     ["no run", { GATE_RUNS: gateRuns([]) }],
     [
       "another workflow file",
@@ -968,6 +979,14 @@ test("the timer deploys only a commit with an approval in the review record of a
       "another head_sha",
       { GATE_RUNS: gateRuns([gateRun({ head_sha: "d".repeat(40) })]) },
     ],
+  ]);
+});
+
+test("the timer deploys only a commit with an approval: a review record with no approval by a listed user in the environment does not count", () => {
+  expectRefused([
+    // A deployment object or a commit status with no review: GitHub has
+    // them, but the review record is empty, and the check runs pass.
+    ["no review", { APPROVALS: "[]" }],
     [
       "a user ID not in the list",
       { APPROVALS: JSON.stringify([review({ userId: 1 })]) },
@@ -984,6 +1003,11 @@ test("the timer deploys only a commit with an approval in the review record of a
       "another environment",
       { APPROVALS: JSON.stringify([review({ env: "staging" })]) },
     ],
+  ]);
+});
+
+test("the timer deploys only a commit with an approval: a review record that is not in the expected form does not count", () => {
+  expectRefused([
     // Answers that are not arrays, or that have unexpected types.
     ["approvals not a list", { APPROVALS: JSON.stringify(review()) }],
     ["approvals not JSON", { APPROVALS: "<html>" }],
@@ -1013,6 +1037,11 @@ test("the timer deploys only a commit with an approval in the review record of a
         ]),
       },
     ],
+  ]);
+});
+
+test("the timer deploys only a commit with an approval: runs that are not in the expected form do not count, and a gate that is not set refuses", () => {
+  expectRefused([
     ["run ID as a string", { GATE_RUNS: gateRuns([gateRun({ id: "900" })]) }],
     ["run ID not an integer", { GATE_RUNS: gateRuns([gateRun({ id: 9.5 })]) }],
     [
@@ -1031,14 +1060,7 @@ test("the timer deploys only a commit with an approval in the review record of a
       "a run that is not an object",
       { GATE_RUNS: JSON.stringify({ workflow_runs: [[gateRun()]] }) },
     ],
-  ];
-  for (const [name, env] of refused) {
-    const r = runOnce(env);
-    expect([name, r.code, r.calls]).toEqual([name, 0, ""]);
-    expect([name, r.result]).toEqual([name, noReview]);
-    // The gate never reads deployments or statuses.
-    expect(r.api).not.toMatch(/deployments|statuses/);
-  }
+  ]);
   // Runs that are not a list are an error, not "no run".
   const r = runOnce({ GATE_RUNS: '{"workflow_runs":{}}' });
   expect(r.code).toBe(1);
@@ -1184,15 +1206,25 @@ test("a check where the head is the deployed commit makes no API call", () => {
 });
 
 test("an approved commit whose checks stay pending for 2 hours never reaches the budget", () => {
-  const checks = timer(24, { CHECKS: pendingCheck });
-  // The first check finds the approval: the runs, the review record, and
-  // the checks. Each later check reads only the checks.
-  expect(checks.map((c) => c.calls)).toEqual([4, ...Array(23).fill(2)]);
+  // The state has the calls of the past hour of a timer that waits for
+  // pending checks: 2 calls at each check, 5 minutes apart. The check at
+  // T0 - 3600 is out of the window. Then 12 checks run, so the seeded hour
+  // goes out of the window, one check at a time. The first check finds the
+  // approval: the runs, the review record, and the checks. Each later check
+  // reads only the checks. After each check, the window has 26 calls, which
+  // is below the budget of 30. This proves the same as 24
+  // checks from an empty state, with half of the auto_run calls (#1102).
+  const seeded = Array.from({ length: 11 }, (_, j) => T0 - 3300 + 300 * j);
+  sh(`aset API_CALLS "${seeded.flatMap((t) => [t, t]).join(" ")}"`);
+  const checks = timer(12, { CHECKS: pendingCheck });
+  expect(checks.map((c) => c.calls)).toEqual([4, ...Array(11).fill(2)]);
   for (const c of checks) {
     expect(c.result).toBe(
       `no update: ${NEW.slice(0, 12)}: the check check is pending`,
     );
   }
+  // The seeded calls left the window, and the 26 calls of the timer stay.
+  expect(value("API_CALLS")?.split(" ")).toHaveLength(26);
   // A pending or failed result is not kept, and neither is a passed result
   // of another commit: each check reads the checks again.
   expect(value("CHECKED")).toBeUndefined();
@@ -1200,13 +1232,30 @@ test("an approved commit whose checks stay pending for 2 hours never reaches the
     { name: "check", status: "completed", conclusion: "failure" },
   ]);
   expect(
-    timer(2, { CHECKS: failed }, T0 + 24 * 300).map((c) => c.calls),
+    timer(2, { CHECKS: failed }, T0 + 12 * 300).map((c) => c.calls),
   ).toEqual([2, 2]);
   expect(value("CHECKED")).toBeUndefined();
   sh(`aset CHECKED ${NEWER}`);
   expect(
-    timer(1, { CHECKS: pendingCheck }, T0 + 26 * 300).map((c) => c.calls),
+    timer(1, { CHECKS: pendingCheck }, T0 + 14 * 300).map((c) => c.calls),
   ).toEqual([2]);
+  // The control: on the same clock, a check with 29 calls in the window
+  // makes 1 call and stops at the budget. So the checks above stayed below
+  // a budget that applies.
+  const start = T0 + 15 * 300;
+  sh(
+    `aset API_CALLS "${Array(29)
+      .fill(start - 60)
+      .join(" ")}"`,
+  );
+  const spent = timer(1, { CHECKS: pendingCheck }, start);
+  expect(spent).toEqual([
+    {
+      calls: 1,
+      result:
+        "no update: the timer used its 30 GitHub API calls of the last hour. A later check goes on.",
+    },
+  ]);
 });
 
 test("an approved commit that passed its checks and waits for turns makes no API call", () => {

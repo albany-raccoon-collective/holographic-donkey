@@ -5,7 +5,8 @@
   "module": "src/index.ts",
   "scripts": {
     "start": "bun src/main.ts",
-    "test:claude": "bun src/real-claude.ts"
+    "test:claude": "bun src/real-claude.ts",
+    "test:opencode": "bun src/real-opencode.ts"
   },
   "dependencies": {
     "@holographic-donkey/protocol": "workspace:*"

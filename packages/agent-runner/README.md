@@ -36,7 +36,8 @@ A new connection replaces the old one.
 
 A harness is the CLI that runs the turns of a thread (#1035, #1064).
 `src/harness.ts` has the `Harness` interface: `plan()` gives the command, the argv, the env, the stdin text, and the files of one turn; `translate()` gives the `TranscriptEvent`s of one output line; `outcome()` gives the turn outcome; `sessionPaths()` gives the folders that a backup keeps.
-`src/claude-code.ts` is the only harness, `claude-code`: everything below about Claude Code's argv, the stream-json parse, and the outcome is in it.
+`src/claude-code.ts` is the process harness `claude-code`: everything below about Claude Code's argv, the stream-json parse, and the outcome is in it.
+`src/opencode.ts` is the server harness `opencode` (#1066): see [opencode](#opencode).
 The runner keeps what all harnesses share: `setpriv`, the env file, `PATH`, the cgroup, the turn log, the replay, `turn.dropped`, and the `turn.*` channel.
 The runner picks the harness with `turnHarness()`: no `harness` is `claude-code`.
 A turn whose harness the runner does not have ends at once as `failed`, and no process starts.
@@ -45,6 +46,57 @@ A line that gives no event sends no `turn.event` and takes no `seq`.
 A line that gives more than `TRANSCRIPT_EVENTS_MAX` events sends only the first `TRANSCRIPT_EVENTS_MAX`, and the runner logs the count, with no text.
 The control plane removes the start of a secret at each cut of these events before it masks them (#1140, `apps/server/src/cut-mask.ts`).
 The runner does not write the `files` of a plan yet: a plan with files fails the turn as a start failure.
+A `ServerHarness` (`kind: "server"`, #1066) runs many turns on one long-lived process for each husk.
+It gives `serverPlan()` (the command, the argv, the env, the URL, and the auth header of the server), `connect()` (the health check and the event stream), `runTurn()` (one turn on the server, with a sink for its events and its outcome, and a handle with `abort()` and `settled`), and `disconnect()`.
+The runner starts the server, gets each turn's token, and keeps the stop and the restart rules.
+
+## opencode
+
+The `opencode` harness (#1035 Q4 B, #1066) runs `opencode serve` 1.19.6 (`HD_OPENCODE_PATH`, default `/usr/bin/opencode`).
+The runner lists it in `runner.accepts` only when that file exists, so a husk from a base image before #1065 does not offer it.
+Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, `nativeMcp: true`, `projectMcpJson: false`, `worktreeSubagents: false`, `textDeltas: true`, and the efforts `high`, `xhigh`, and `max`.
+
+- **The process.** The runner starts one server for each husk when the first `opencode` turn comes, as `husk` through `setpriv`, in its own child cgroup (`server-<uuid>`), with `serve --hostname 127.0.0.1 --port <port>` on a free loopback port that the runner picks.
+  opencode 1.19.6 has no Unix socket, so the server has Basic auth with a random `OPENCODE_SERVER_PASSWORD` for each start, and the runner sends it on each request.
+  The server's environment has no credential variable, no `HD_TURN_ID`, and no `HD_THREAD_ID`, because it is not the process of one turn, and no env file entries.
+  It gets `PATH` as a Claude Code turn does.
+  The runner drops its stdout and stderr, because they can hold a value.
+  If the server exits, each turn on it fails with "opencode exited while the turn ran (…)", and the next `opencode` turn starts a new server.
+  If its event stream ends, the runner stops it in the same way.
+- **The config.** The config is inline in `OPENCODE_CONFIG_CONTENT` (`opencodeConfig()`), so the runner writes no config file: `permission: "allow"`, only the `anthropic` provider, with `baseURL` at `<HD_MODEL_PROXY_URL>/v1` and the placeholder key `OPENCODE_PLACEHOLDER_KEY`, which the proxy refuses, the `hd` MCP server as a `local` server that runs `/usr/local/bin/hd-mcp`, the runner's plugin, `autoupdate: false`, `share: "disabled"`, and `agent.title.disable`.
+  The husk's managed config `/etc/opencode/opencode.json` (#1065) also has `agent.title.disable`.
+  With it, opencode 1.19.6 makes no title request (#1035 Q8): one turn makes only its own model requests, as `bun run test:opencode` checks.
+  `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_MODELS_FETCH`, and `OPENCODE_DISABLE_LSP_DOWNLOAD` are `1`, and `OPENCODE_MODELS_PATH` is the catalog of the husk build.
+  The runner removes the `OPENCODE_*` names that could load another config or give a credential (`OPENCODE_UNSET_ENV`).
+- **The turn token.** For each turn, the runner gets the turn token from `apiKeyHelper` as `husk`, with the turn's `HD_TURN_ID`, as for a seed turn.
+  It writes one JSON line with the session ID, the turn ID, the thread ID, the token, and the env file entries to the server's stdin, which only the runner holds, and a line that ends it when the turn ends.
+  The plugin (`src/opencode-plugin.ts`) keeps these in memory, and its `chat.headers` hook sets `x-api-key` to the token of the request's session, or of its parent session for a subagent.
+  A session with no turn keeps the placeholder key.
+  The token is never in argv, a file, a log, or an event.
+  The runner writes the plugin to a new folder of its own user in the tmpdir (mode 0755, the file 0644), so `husk` can read it but not change it.
+- **Tools.** The plugin's `shell.env` hook gives each shell command the turn's `HD_TURN_ID`, `HD_THREAD_ID`, and env file entries, so `gh`, the git credential helper, `hd-wake`, and `hd-mcp call` work for the turn, and an empty `OPENCODE_SERVER_PASSWORD`.
+  The MCP servers start with the server, so they get no turn ID: `hd-mcp` then names no turn, and the host agent uses the husk's only running turn.
+  With two running turns in the husk, a call of an `hd` MCP tool from opencode gets an error (#1177).
+  For each integration of a turn (#494), the runner adds a `local` MCP server `hd-mcp --server <name>` with `POST /mcp`, once for each server.
+  Each prompt has a `tools` map that turns off `question` (it waits for an answer that no one gives) and the tools of each integration that the turn does not have (`opencodeToolsOff()`).
+- **Model and effort.** The model alias maps to a full ID in `OPENCODE_MODELS` (`opus` → `claude-opus-5-5`, `sonnet` → `claude-sonnet-5-5`, `haiku` → `claude-haiku-5-5`), and no model is `sonnet`.
+  The effort maps to a variant in `OPENCODE_VARIANTS`: `high` to `high`, `xhigh` and `max` to `max`, and a lower effort to no variant.
+- **The session.** A turn with `resumeSessionId` uses that session, and fails if opencode does not have it; a turn without it makes a new session with `POST /session`.
+  The first event of each turn is a `session` event with the session ID, which the control plane stores as for Claude Code.
+  The first turn of a thread (no `resumeSessionId`) in a repo with a `.mcp.json` then gets one `notice`: "This harness does not load .mcp.json."
+  The runner does not translate `.mcp.json` (a follow-up issue).
+  `sessionPaths()` is `~/.local/share/opencode`, the folder of the `opencode` backup part (#1065).
+  A seed turn of opencode fails: opencode cannot rebuild a session yet (#1089), and it cannot write a handoff summary.
+- **Events.** The runner reads `GET /event` and sends the events of the turn's session and its subagent sessions through `OpencodeTurnEvents` (`src/opencode-events.ts`), one `turn.event` for each SSE event that gives transcript events: `message.part.delta` as `part.delta`, a finished text or reasoning part as `text` or `thinking`, a tool part as `tool.call` and then `tool.result`, `step-finish` as `step`, a compaction part and `session.compacted` as `compaction`, a `retry` status as `retry`, the user's text as `prompt`, and other parts as `raw`.
+  A subagent's events have the `task` call as `parentCallId`.
+  Of an error, the `result` keeps the name, the message, the HTTP status, and the Anthropic error kind, not the response headers or body.
+- **Outcome.** When the root session goes idle after it was busy, the runner sends a `result` with the last text and the sum of the step usages, and ends the turn: `failed` with the error of a `session.error` or of the assistant message, else `completed`.
+- **Stop.** `turn.stop` ends the turn at once and calls `POST /session/:id/abort`.
+  If the session is not idle after 5 s (`killGraceMs`), the runner stops the server: SIGTERM, then `cgroup.kill` of its cgroup after the grace time.
+  This also ends the other turns on that server.
+- **Tests.** `src/opencode.test.ts` runs the harness against a fake `opencode serve` (`src/test/fake-opencode.ts`) that loads the real plugin, and `src/opencode-events.test.ts` checks the translation.
+  `HD_TEST_OPENCODE=1 bun run test:opencode` (`src/real-opencode.ts`) runs real opencode 1.19.6 through the model proxy, `husk/api-key-helper.sh`, and a fake Anthropic server with a dummy API key for each sender; without the flag it prints `skipped`.
+  Run it in a husk before a bump of opencode.
 
 ## Seed turns
 

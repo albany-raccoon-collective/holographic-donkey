@@ -1,4 +1,5 @@
 import type {
+  EnvEntry,
   HarnessCapabilities,
   Harness as HarnessId,
   TranscriptEvent,
@@ -82,6 +83,8 @@ export interface HarnessExit {
  * The methods use method syntax, so a `Harness<S>` is a `Harness<unknown>`.
  */
 export interface Harness<S = unknown> {
+  /** A process harness: one process for each turn. Absent means `process`. */
+  kind?: "process";
   id: HarnessId;
   /** The pinned version, such as `2.1.337`. */
   version: string;
@@ -112,3 +115,105 @@ export interface Harness<S = unknown> {
   /** The folders under `home` that a backup must keep, such as the session files. */
   sessionPaths(home: string): string[];
 }
+
+// A server harness (#1066), such as `opencode serve`: one long-lived process
+// for each husk, with an HTTP API, and many turns on it. The runner keeps
+// what it keeps for a process harness: `setpriv`, `PATH`, the cgroup, the
+// turn token, the turn log, the replay, and the `turn.*` channel. It starts
+// the server when the first turn of the harness comes, and starts it again
+// at the next turn after the server died. The harness gives the process of
+// the server, a health check, and the turns on it.
+
+/** What the runner gives a server harness to plan its process. */
+export interface HarnessServerContext {
+  /** The HOME that the server runs with. */
+  home: string | undefined;
+  /** A free loopback port for the server. */
+  port: number;
+}
+
+/** The process of a server. */
+export interface HarnessServerPlan {
+  command: string;
+  /** Never a secret: argv is visible to other processes. */
+  args: string[];
+  /**
+   * Environment values of the server. The runner removes the credential
+   * variables, `HD_TURN_ID`, and `HD_THREAD_ID` after them: the server is
+   * not the process of one turn.
+   */
+  env: Record<string, string>;
+  unsetEnv: string[];
+  /** The origin of the HTTP API, such as `http://127.0.0.1:4096`. */
+  url: string;
+  /** The `Authorization` header value of each request to the server. */
+  authorization: string;
+  /** Removes what the plan made, such as a plugin file. The runner calls it when the server ended. */
+  cleanup(): void;
+}
+
+/** A running server, as the harness sees it. */
+export interface HarnessServer {
+  url: string;
+  authorization: string;
+  /**
+   * Writes one JSON line to the server's stdin, which only the runner holds.
+   * The line can hold a turn token: it goes only into the pipe, never into
+   * argv, a file, a log, or an event.
+   */
+  control(message: unknown): void;
+  /** Tells the runner that the server cannot go on, such as a lost event stream. The runner stops it. */
+  fail(reason: string): void;
+}
+
+/** One turn on a server. */
+export interface ServerTurnInput {
+  start: TurnStart;
+  /** The turn token from `apiKeyHelper`. Only for the control line. */
+  token: string;
+  /** The entries of the env file for the tools of the turn. */
+  env: readonly EnvEntry[];
+}
+
+/** Where a server turn sends what it does. */
+export interface ServerTurnSink {
+  /** The transcript events of one server event, sent as one `turn.event`. */
+  events(events: TranscriptEvent[]): void;
+  /** Ends the turn. The runner ignores a call after the turn ended. */
+  end(outcome: TurnOutcome): void;
+  /** Diagnostics: never a value or message text. */
+  log(message: string): void;
+}
+
+/** The runner's handle of a server turn. */
+export interface ServerTurn {
+  /** Asks the server to stop the turn, for `turn.stop`. */
+  abort(): void;
+  /** True when the server says the turn's session does not run any more. */
+  readonly settled: boolean;
+}
+
+export interface ServerHarness {
+  kind: "server";
+  id: HarnessId;
+  version: string;
+  name: string;
+  capabilities: HarnessCapabilities;
+  /** The process of the server. It reads control lines on stdin. */
+  serverPlan(ctx: HarnessServerContext): HarnessServerPlan;
+  /** Resolves true when the server answers and is ready for turns. */
+  connect(server: HarnessServer, signal: AbortSignal): Promise<boolean>;
+  /** Starts one turn on a connected server. */
+  runTurn(
+    server: HarnessServer,
+    turn: ServerTurnInput,
+    sink: ServerTurnSink,
+  ): ServerTurn;
+  /** Tells the harness that the server ended, so it drops its state. */
+  disconnect(server: HarnessServer): void;
+  seed?(input: HarnessSeedInput): HarnessSeed;
+  sessionPaths(home: string): string[];
+}
+
+/** A harness of either kind. */
+export type AnyHarness = Harness | ServerHarness;

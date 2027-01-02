@@ -76,6 +76,18 @@ export const OPENCODE_PLACEHOLDER_KEY = "hd-no-turn-token";
 /** The user of the server's Basic auth (opencode's default user). */
 const SERVER_USER = "opencode";
 
+/**
+ * The agent of the handoff turn (#1091, #1187). Its permission denies every
+ * tool with the pattern `*`, so opencode 1.19.6 removes each tool from the
+ * model request when it makes the request (`Permission.disabled()` in
+ * `session/llm/request.ts`): the built-in tools, the MCP tools, also those
+ * of a server that `POST /mcp` adds later, and the MCP resource tools. The
+ * request then has no `tools`. The session's permission comes after the
+ * agent's, but the runner puts only `false` entries into it
+ * (`opencodeToolsOff()`), so it cannot give a tool back.
+ */
+export const OPENCODE_HANDOFF_AGENT = "hd-handoff";
+
 /** The tools that never run in HD: `question` waits for an answer that no one gives. */
 const OFF_TOOLS = ["question"];
 
@@ -142,7 +154,16 @@ export function opencodeConfig(options: {
     plugin: [options.pluginUrl],
     // The managed config of the husk (#1065) says the same. Here too, so no
     // title request goes to the proxy with another config (#1035 Q8).
-    agent: { title: { disable: true } },
+    agent: {
+      title: { disable: true },
+      [OPENCODE_HANDOFF_AGENT]: {
+        description: "The HD handoff summary. It has no tools.",
+        // Not a subagent, so no `task` call can pick it, and hidden.
+        mode: "primary",
+        hidden: true,
+        permission: { "*": "deny" },
+      },
+    },
     autoupdate: false,
     share: "disabled",
   };
@@ -413,6 +434,10 @@ export function opencodeHarness(
           finish();
           sink.end({ status: "failed", reason });
         };
+        if (input.noTools && !start.resumeSessionId) {
+          fail("The handoff turn has no session to resume.");
+          return;
+        }
         let session: string;
         try {
           session = await openSession(server, start);
@@ -463,6 +488,41 @@ export function opencodeHarness(
           },
         ];
         sink.events(first);
+        const variant = start.effort
+          ? OPENCODE_VARIANTS[start.effort]
+          : undefined;
+        if (input.noTools) {
+          // The handoff turn adds no MCP server, and its agent has no
+          // tools. No `tools` map: opencode would keep it as the session's
+          // permission for the next turns.
+          try {
+            events.prompted();
+            const prompted = await request(
+              server,
+              "POST",
+              `/session/${encodeURIComponent(session)}/prompt_async`,
+              {
+                model: { providerID: OPENCODE_PROVIDER, modelID: model },
+                ...(variant ? { variant } : {}),
+                agent: OPENCODE_HANDOFF_AGENT,
+                parts: [{ type: "text", text: start.text }],
+              },
+            );
+            await prompted.body?.cancel();
+            if (!prompted.ok) {
+              throw new Error(
+                `opencode did not take the prompt (HTTP ${prompted.status}).`,
+              );
+            }
+          } catch (error) {
+            fail(
+              error instanceof Error && error.name === "Error"
+                ? error.message
+                : `The agent runner could not reach opencode (${(error as Error).name}).`,
+            );
+          }
+          return;
+        }
         // The notices of `.mcp.json` go only into the first turn of a session.
         const notices: string[] = [];
         try {
@@ -530,9 +590,6 @@ export function opencodeHarness(
             finish();
             return;
           }
-          const variant = start.effort
-            ? OPENCODE_VARIANTS[start.effort]
-            : undefined;
           events.prompted();
           const prompted = await request(
             server,

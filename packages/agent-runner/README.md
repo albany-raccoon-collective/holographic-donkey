@@ -97,7 +97,7 @@ Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, 
   The first event of each turn is a `session` event with the session ID, which the control plane stores as for Claude Code.
   `sessionPaths()` is `~/.local/share/opencode`, the folder of the `opencode` backup part (#1065).
   A seed turn of opencode rebuilds the session with `opencode import` (#1089): see [Seed turns](#seed-turns).
-  opencode cannot write a handoff summary yet, so a handoff from an opencode session fails.
+  A handoff summary from an opencode session runs on the husk's server (#1187): see [Seed turns](#seed-turns).
 - **Events.** The runner reads `GET /event` and sends the events of the turn's session and its subagent sessions through `OpencodeTurnEvents` (`src/opencode-events.ts`), one `turn.event` for each SSE event that gives transcript events: `message.part.delta` as `part.delta`, a finished text or reasoning part as `text` or `thinking`, a tool part as `tool.call` and then `tool.result`, `step-finish` as `step`, a compaction part and `session.compacted` as `compaction`, a `retry` status as `retry`, the user's text as `prompt`, and other parts as `raw`.
   A subagent's events have the `task` call as `parentCallId`.
   Of an error, the `result` keeps the name, the message, the HTTP status, and the Anthropic error kind, not the response headers or body.
@@ -146,17 +146,27 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   The handoff turn has no tools and no MCP servers (`HarnessTurnContext.noTools`): for Claude Code, `NO_TOOLS_FLAGS` (`--tools=`, `--strict-mcp-config`, and an empty `--mcp-config`), no `hd` server, and no `enableAllProjectMcpServers`, so also no server of the repo's `.mcp.json`.
   This is because it reads the old transcript, which can hold text from repos and tools, and its events do not go to the control plane.
   `src/claude-code-seed-contract.test.ts` checks these flags with the pinned Claude Code.
+  For opencode (#1187), the handoff turn runs on the husk's server, in the old session, with `ServerTurnInput.noTools`: the prompt names the agent `hd-handoff` (`OPENCODE_HANDOFF_AGENT`) of the inline config, and the turn adds no MCP server.
+  That agent has `permission: {"*": "deny"}`, so opencode 1.19.6 removes each tool from the model request when it makes the request: the built-in tools, the MCP tools (also of a server that a turn added later with `POST /mcp`), and the MCP resource tools.
+  The request then has no `tools`.
+  The prompt has no `tools` map, because opencode keeps that map as the session's permission for the next turns.
+  The MCP servers of the server keep running for other turns, but the handoff turn cannot call them.
+  The runner gets the seed turn's token from `apiKeyHelper` and gives it to the plugin for the old session, as for a normal turn, and the plugin forgets it when the handoff turn ends.
+  If the server is not running, the runner starts it. If the server exits during the handoff turn, the turn fails.
   It has the same model, effort, and env file as the turn. The runner reads the env file one time.
   The handoff turn is a part of the seed turn: it has the seed turn's `HD_TURN_ID` and `HD_THREAD_ID`, and no credential variable, so `apiKeyHelper` gives it only the seed turn's token, and the model proxy bills it to the seed turn's sender.
   The last text of the handoff turn (at most `TRANSCRIPT_SUMMARY_MAX_BYTES`) becomes a `compaction` summary, and `Harness.seed()` rebuilds the new session from only that summary.
   The runner then sends one `turn.event` with a `notice` (`handoffNotice()`) as `seq` 1, so the timeline can say that the handoff ran, and the turn's own events follow from `seq` 2.
   The runner adds the usage of the handoff turn's `result` to the usage of the turn's first `result` event (`addUsage()`), so the turn's usage counts the handoff turn.
   A `turn.stop` during the handoff turn kills it, and the turn does not start.
+  For opencode, the runner aborts the session, and stops the server if the session does not stop in `killGraceMs`.
 - **Failures.** If the token, a page, or the write fails, or the handoff summary fails, the turn fails with the reason "The agent runner could not rebuild the session from the thread's transcript: …", and no harness process starts.
   The reason has no value in it.
   A `turn.stop` during the seed ends the turn, and the harness does not start.
 - **Tests.** `src/seed.test.ts` runs seed turns with the fake Claude Code and a fake control plane (`src/test/fake-control-plane.ts`), also the handoff summary.
   `src/claude-code-seed-contract.test.ts` runs a seed turn with the pinned Claude Code and a fake model server (`src/test/fake-anthropic.ts`), and checks the request: the messages, no thinking, and the mapped tool calls.
+  `src/opencode-handoff.test.ts` runs the handoff summary from a session of the fake opencode.
+  `src/opencode-handoff-contract.test.ts` runs a normal turn with MCP tools and then a handoff on one server of the pinned opencode (`HD_OPENCODE_PATH`, else skipped), and checks that the handoff request has no tools and has the seed turn's token.
   `src/opencode-seed-contract.test.ts` runs a normal turn and then a seed turn on one server of the pinned opencode (`HD_OPENCODE_PATH`, else skipped), and checks the request after the import, and that the session of the first turn did not change.
   It needs Claude Code 2.1.337 as `HD_CLAUDE_PATH` or `claude` on PATH, else it prints `skipped`.
 

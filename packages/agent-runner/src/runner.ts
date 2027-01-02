@@ -348,6 +348,8 @@ interface RunningServer {
   /** The IDs of the turns that run on it. */
   turns: Set<string>;
   closed: boolean;
+  /** Called with the exit (such as `exit code 3`) when the server ended, as for a handoff turn (#1187). */
+  onClose: Set<(how: string) => void>;
   /** The kill of a `fail()` or a stop, once. */
   killed: boolean;
   startAbort: AbortController;
@@ -965,13 +967,6 @@ export class AgentRunner {
         reason: `the runner has no ${seed.fromHarness} harness`,
       };
     }
-    if (old.kind === "server") {
-      // A handoff turn of a server harness is not built yet (#1089).
-      return {
-        ok: false,
-        reason: `the ${old.name} harness cannot write a handoff summary`,
-      };
-    }
     if (fromSessionId === undefined) {
       return {
         ok: false,
@@ -985,13 +980,16 @@ export class AgentRunner {
         reason: `the ${harness.name} harness cannot rebuild a session`,
       };
     }
-    const summary = await this.runHandoffTurn(
-      start,
-      old,
-      fromSessionId,
-      entries,
-      turn,
-    );
+    const summary =
+      old.kind === "server"
+        ? await this.runServerHandoffTurn(
+            start,
+            old,
+            fromSessionId,
+            entries,
+            turn,
+          )
+        : await this.runHandoffTurn(start, old, fromSessionId, entries, turn);
     if (!summary.ok || turn.ended) {
       return summary.ok
         ? { ok: false, reason: "the turn was stopped" }
@@ -1140,6 +1138,141 @@ export class AgentRunner {
       });
       child.stdin?.write(plan.stdin);
     });
+  }
+
+  /**
+   * Runs the handoff turn on the server of a server harness (#1187), such
+   * as opencode, in the old session, with `noTools`. It gets the seed
+   * turn's token from `apiKeyHelper` with the seed turn's `HD_TURN_ID`, so
+   * the model proxy bills the seed turn's sender. Its events do not go to
+   * the control plane: only its last text goes into the new session. A stop
+   * of the turn aborts it, and kills the server if the server does not
+   * stop it in `killGraceMs`, as for `turn.stop`.
+   */
+  private async runServerHandoffTurn(
+    start: TurnStart,
+    old: ServerHarness,
+    sessionId: string,
+    entries: EnvEntry[] | undefined,
+    turn: StartingTurn,
+  ): Promise<
+    | { ok: true; summary: string; usage: TranscriptUsage | undefined }
+    | { ok: false; reason: string }
+  > {
+    type Summary =
+      | { ok: true; summary: string; usage: TranscriptUsage | undefined }
+      | { ok: false; reason: string };
+    const stopped: Summary = { ok: false, reason: "the turn was stopped" };
+    const handoffStart: TurnStart = {
+      ...start,
+      text: HANDOFF_PROMPT,
+      resumeSessionId: sessionId,
+      harness: old.id,
+      seed: undefined,
+      integrations: undefined,
+    };
+    const controller = new AbortController();
+    let server: RunningServer | undefined;
+    let handle: ServerTurn | undefined;
+    let settle: (result: Summary) => void = () => {};
+    const result = new Promise<Summary>((resolve) => {
+      settle = resolve;
+    });
+    turn.cancel = () => {
+      controller.abort();
+      settle(stopped);
+      const running = server;
+      if (!handle || !running) return;
+      handle.abort();
+      const aborted = handle;
+      const timer = setTimeout(() => {
+        if (aborted.settled || running.closed) return;
+        this.diag(
+          `turn ${start.turnId}: handoff: ${old.name} did not stop the turn in time, so the runner stops ${old.name}`,
+        );
+        this.killServer(running);
+      }, this.options.killGraceMs ?? 5000);
+      timer.unref?.();
+    };
+    try {
+      try {
+        server = await this.ensureServer(old);
+      } catch (error) {
+        return {
+          ok: false,
+          reason: `${old.name} could not start (${(error as Error).message})`,
+        };
+      }
+      if (turn.ended) return stopped;
+      const [ready, token] = await Promise.all([
+        server.ready,
+        this.turnToken(start, controller.signal),
+      ]);
+      if (turn.ended) return stopped;
+      if (!ready || server.closed) {
+        return { ok: false, reason: `${old.name} did not become ready` };
+      }
+      if (!token.ok) return token;
+      const onClose = (how: string) =>
+        settle({ ok: false, reason: `${old.name} exited (${how})` });
+      server.onClose.add(onClose);
+      let lastText: string | undefined;
+      let resultText: string | undefined;
+      let usage: TranscriptUsage | undefined;
+      handle = old.runTurn(
+        server.handle,
+        {
+          start: handoffStart,
+          token: token.token,
+          env: entries ?? [],
+          noTools: true,
+        },
+        {
+          events: (events) => {
+            for (const event of events) {
+              if (event.parentCallId !== null) continue;
+              if (event.kind === "text" && event.text.trim().length > 0) {
+                lastText = event.text;
+              } else if (event.kind === "result") {
+                if (event.text) resultText = event.text;
+                if (event.usage) {
+                  usage = usage ? addUsage(usage, event.usage) : event.usage;
+                }
+              }
+            }
+          },
+          end: (outcome) => {
+            if (outcome.status !== "completed") {
+              this.diag(
+                `turn ${start.turnId}: handoff: the ${old.name} turn ended ${outcome.status}`,
+              );
+              settle({
+                ok: false,
+                reason: `the ${old.name} turn did not complete`,
+              });
+              return;
+            }
+            const summary = lastText ?? resultText;
+            settle(
+              summary === undefined
+                ? { ok: false, reason: `the ${old.name} turn gave no summary` }
+                : {
+                    ok: true,
+                    summary: cutUtf8(summary, TRANSCRIPT_SUMMARY_MAX_BYTES),
+                    usage,
+                  },
+            );
+          },
+          log: (message) =>
+            this.diag(`turn ${start.turnId}: handoff: ${message}`),
+        },
+      );
+      const summary = await result;
+      server.onClose.delete(onClose);
+      return turn.ended ? stopped : summary;
+    } finally {
+      turn.cancel = () => {};
+    }
   }
 
   /** The turn token from `apiKeyHelper`, run as Claude Code's user with `HD_TURN_ID`. */
@@ -2006,6 +2139,7 @@ export class AgentRunner {
       ready: Promise.resolve(false),
       turns: new Set(),
       closed: false,
+      onClose: new Set(),
       killed: false,
       startAbort,
     };
@@ -2026,6 +2160,7 @@ export class AgentRunner {
       if (cgroup) removeCgroup(cgroup);
       const how = signal ? `signal ${signal}` : `exit code ${code}`;
       this.diag(`${harness.name} exited (${how})`);
+      for (const listener of [...server.onClose]) listener(how);
       for (const turnId of [...server.turns]) {
         const turn = this.serverTurns.get(turnId);
         if (!turn) continue;

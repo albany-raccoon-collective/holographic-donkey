@@ -8,6 +8,8 @@ export interface FakeAnthropic {
   url: string;
   /** The JSON body of each `POST /v1/messages`, in order. */
   requests: unknown[];
+  /** The `x-api-key` header of each of these requests, in the same order. */
+  keys: (string | null)[];
   stop: () => void;
 }
 
@@ -16,6 +18,7 @@ export const FAKE_ANSWER = "FAKE-OK";
 
 export function startFakeAnthropic(): FakeAnthropic {
   const requests: unknown[] = [];
+  const keys: (string | null)[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -30,6 +33,7 @@ export function startFakeAnthropic(): FakeAnthropic {
       }
       const body = (await req.json()) as { model?: string; stream?: boolean };
       requests.push(body);
+      keys.push(req.headers.get("x-api-key"));
       const model = body.model ?? "claude-test";
       const message = {
         id: `msg_fake_${requests.length}`,
@@ -80,6 +84,7 @@ export function startFakeAnthropic(): FakeAnthropic {
   return {
     url: `http://127.0.0.1:${server.port}`,
     requests,
+    keys,
     stop: () => server.stop(true),
   };
 }

@@ -54,6 +54,10 @@ import {
   piError,
 } from "./pi-events.ts";
 import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
+import {
+  startFakeControlPlane,
+  transcriptTurn,
+} from "./test/fake-control-plane.ts";
 
 setDefaultTimeout(20_000);
 
@@ -691,16 +695,68 @@ test("turn.stop sends SIGTERM to the process group, so pi and its tools end", as
   expect(r.runner.runningTurnIds).toEqual([]);
 });
 
-test("a seed turn of pi fails, because pi cannot rebuild a session", async () => {
-  const r = makeRunner();
+test("a seed turn of pi writes a session file in pi's folder and starts pi with --session of it", async () => {
+  const plane = startFakeControlPlane({
+    token: TOKEN,
+    ref: "ref-1",
+    items: [
+      ...transcriptTurn("turn-0", "OLD-PROMPT", [
+        {
+          kind: "thinking",
+          parentCallId: null,
+          partId: "th",
+          text: "OLD-THINKING",
+        },
+        {
+          kind: "tool.call",
+          parentCallId: null,
+          callId: "toolu_1",
+          name: "Bash",
+          toolKind: "shell",
+          input: { command: "ls" },
+        },
+        {
+          kind: "tool.result",
+          parentCallId: null,
+          callId: "toolu_1",
+          output: "a.ts",
+          isError: false,
+        },
+        { kind: "text", parentCallId: null, partId: "t", text: "OLD-ANSWER" },
+      ]),
+    ],
+  });
+  cleanup.push(() => plane.stop());
+  const r = makeRunner({ controlPlaneUrl: plane.url });
   r.send(
     start("turn-1", {
+      text: "new prompt",
+      resumeSessionId: "ffffffff-0000-4000-8000-000000000000",
       seed: { fromHarness: "claude-code", transcriptRef: "ref-1" },
     }),
   );
   const ended = await r.until("turn-1");
-  expect(ended.outcome.status).toBe("failed");
-  expect(piRuns()).toEqual([]);
+  expect(ended.outcome.status).toBe("completed");
+  const run = piRuns()[0] as PiRun;
+  const sessions = piSessionDir(home, cwd);
+  const files = readdirSync(sessions);
+  expect(files.length).toBe(1);
+  const path = join(sessions, files[0] as string);
+  // The start step found the new file by its ID, not the old resume ID.
+  expect(flagOf(run.args, "--session")).toBe(path);
+  const sessionId = sessionOf(r.events("turn-1"))?.sessionId as string;
+  expect(path).toEndWith(`_${sessionId}.jsonl`);
+  expect(notices(r.events("turn-1"))).toEqual([]);
+  expect(run.stdin).toBe("new prompt");
+  const content = readFileSync(path, "utf8");
+  expect(content).toContain("OLD-PROMPT");
+  expect(content).toContain("OLD-ANSWER");
+  expect(content).toContain('"name":"bash"');
+  expect(content).not.toContain("OLD-THINKING");
+  expect(content).not.toContain(TOKEN);
+  expect(statSync(path).mode & 0o777).toBe(0o600);
+  expect(r.diagnostics.join("\n")).not.toContain(TOKEN);
+  expect(r.diagnostics.join("\n")).not.toContain("OLD-PROMPT");
 });
 
 test("the pi harness keeps the session folder of pi", () => {

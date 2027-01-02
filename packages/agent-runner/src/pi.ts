@@ -10,9 +10,15 @@ import {
   type TranscriptEvent,
   type TurnStart,
 } from "@holographic-donkey/protocol";
-import type { Harness, HarnessPlan } from "./harness.ts";
+import type {
+  Harness,
+  HarnessPlan,
+  HarnessSeed,
+  HarnessSeedInput,
+} from "./harness.ts";
 import { OPENCODE_MODELS } from "./opencode.ts";
 import { PiTurnEvents } from "./pi-events.ts";
+import { piSeedFile } from "./pi-seed.ts";
 
 // The pi harness (#1035, #1069): one `pi -p --mode json` process for each
 // turn, as for Claude Code. See the README, "pi".
@@ -265,9 +271,38 @@ export function piHarness(options: PiHarnessOptions): Harness<PiTurnState> {
     outcome(state, exit) {
       return state.outcome(exit);
     },
+    seed: (input) => piSeed(input, options),
     sessionPaths(home) {
       // The `pi-session` backup part (#1065).
       return [join(piAgentDir(home), "sessions")];
     },
+  };
+}
+
+/**
+ * The seed of the pi harness (#1090): the session file of the transcript
+ * (`piSeedFile()`), as a new file in the session folder of the harness. The
+ * next turn resumes its ID, so the start step gives pi its path with
+ * `--session`. The file is only in that folder, which the backup keeps.
+ */
+export function piSeed(
+  input: HarnessSeedInput,
+  options: Pick<PiHarnessOptions, "cwd">,
+): HarnessSeed {
+  if (!input.home) throw new Error("the harness has no HOME");
+  const seeded = piSeedFile(input.events, {
+    fromHarness: input.fromHarness,
+    cwd: options.cwd,
+    provider: PI_PROVIDER,
+    modelId: piModel(null),
+  });
+  return {
+    sessionId: seeded.sessionId,
+    files: [
+      {
+        path: join(piSessionDir(input.home, options.cwd), seeded.fileName),
+        content: seeded.jsonl,
+      },
+    ],
   };
 }

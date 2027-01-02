@@ -38,6 +38,7 @@ import {
 import { claudeCodeHarness } from "./claude-code.ts";
 import {
   PI_CAPABILITIES,
+  PI_NO_TOOLS_FLAGS,
   PI_START_SCRIPT,
   PI_VERSION,
   type PiHarnessOptions,
@@ -53,7 +54,16 @@ import {
   PiTurnEvents,
   piError,
 } from "./pi-events.ts";
-import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
+import {
+  AgentRunner,
+  type AgentRunnerOptions,
+  HANDOFF_PROMPT,
+  handoffNotice,
+} from "./runner.ts";
+import {
+  startFakeControlPlane,
+  transcriptTurn,
+} from "./test/fake-control-plane.ts";
 
 setDefaultTimeout(20_000);
 
@@ -691,16 +701,160 @@ test("turn.stop sends SIGTERM to the process group, so pi and its tools end", as
   expect(r.runner.runningTurnIds).toEqual([]);
 });
 
-test("a seed turn of pi fails, because pi cannot rebuild a session", async () => {
-  const r = makeRunner();
+test("a seed turn of pi writes a session file in pi's folder and starts pi with --session of it", async () => {
+  const plane = startFakeControlPlane({
+    token: TOKEN,
+    ref: "ref-1",
+    items: [
+      ...transcriptTurn("turn-0", "OLD-PROMPT", [
+        {
+          kind: "thinking",
+          parentCallId: null,
+          partId: "th",
+          text: "OLD-THINKING",
+        },
+        {
+          kind: "tool.call",
+          parentCallId: null,
+          callId: "toolu_1",
+          name: "Bash",
+          toolKind: "shell",
+          input: { command: "ls" },
+        },
+        {
+          kind: "tool.result",
+          parentCallId: null,
+          callId: "toolu_1",
+          output: "a.ts",
+          isError: false,
+        },
+        { kind: "text", parentCallId: null, partId: "t", text: "OLD-ANSWER" },
+      ]),
+    ],
+  });
+  cleanup.push(() => plane.stop());
+  const r = makeRunner({ controlPlaneUrl: plane.url });
   r.send(
     start("turn-1", {
+      text: "new prompt",
+      resumeSessionId: "ffffffff-0000-4000-8000-000000000000",
       seed: { fromHarness: "claude-code", transcriptRef: "ref-1" },
     }),
   );
   const ended = await r.until("turn-1");
-  expect(ended.outcome.status).toBe("failed");
-  expect(piRuns()).toEqual([]);
+  expect(ended.outcome.status).toBe("completed");
+  const run = piRuns()[0] as PiRun;
+  const sessions = piSessionDir(home, cwd);
+  const files = readdirSync(sessions);
+  expect(files.length).toBe(1);
+  const path = join(sessions, files[0] as string);
+  // The start step found the new file by its ID, not the old resume ID.
+  expect(flagOf(run.args, "--session")).toBe(path);
+  const sessionId = sessionOf(r.events("turn-1"))?.sessionId as string;
+  expect(path).toEndWith(`_${sessionId}.jsonl`);
+  expect(notices(r.events("turn-1"))).toEqual([]);
+  expect(run.stdin).toBe("new prompt");
+  const content = readFileSync(path, "utf8");
+  expect(content).toContain("OLD-PROMPT");
+  expect(content).toContain("OLD-ANSWER");
+  expect(content).toContain('"name":"bash"');
+  expect(content).not.toContain("OLD-THINKING");
+  expect(content).not.toContain(TOKEN);
+  expect(statSync(path).mode & 0o777).toBe(0o600);
+  expect(r.diagnostics.join("\n")).not.toContain(TOKEN);
+  expect(r.diagnostics.join("\n")).not.toContain("OLD-PROMPT");
+});
+
+test("a plan with noTools starts pi with no tools, no extensions, and no skills, and without the HD tools paragraph", () => {
+  const h = piHarness({
+    piPath: fakePi,
+    cwd,
+    anthropicBaseUrl: BASE_URL,
+    apiKeyHelper: "helper",
+    agentsMdPath: join(dir, "AGENTS.md"),
+  });
+  const turn = start("turn-1", {
+    resumeSessionId: "0b5c4a3e-0000-4000-8000-000000000001",
+    integrations: ["notion"],
+  });
+  const piArgs = (args: string[]) => args.slice(args.indexOf(fakePi) + 1);
+  const normal = piArgs(h.plan(turn, { home }).args);
+  expect(normal).not.toContain("--no-tools");
+  expect(normal).not.toContain("--no-extensions");
+  expect(normal).not.toContain("--no-skills");
+  expect(normal).toContain(piToolsParagraph(["notion"]));
+  const handoff = piArgs(h.plan(turn, { home, noTools: true }).args);
+  expect(handoff).toEqual([
+    ...normal.filter(
+      (arg, i) =>
+        arg !== piToolsParagraph(["notion"]) &&
+        !(
+          arg === "--append-system-prompt" &&
+          normal[i + 1] !== join(dir, "AGENTS.md")
+        ),
+    ),
+    ...PI_NO_TOOLS_FLAGS,
+  ]);
+  expect(PI_NO_TOOLS_FLAGS).toEqual([
+    "--no-tools",
+    "--no-extensions",
+    "--no-skills",
+  ]);
+  expect(handoff.join(" ")).not.toContain("hd-mcp");
+});
+
+test("a handoff summary from a pi session runs pi with no tools, and the new pi session starts from the summary", async () => {
+  const r0 = makeRunner();
+  r0.send(start("turn-0", { threadId: "thread-h", text: "OLD-PROMPT" }));
+  expect((await r0.until("turn-0")).outcome.status).toBe("completed");
+  const oldSession = sessionOf(r0.events("turn-0"))?.sessionId as string;
+  await r0.runner.shutdown();
+  const plane = startFakeControlPlane({
+    token: TOKEN,
+    ref: "ref-h",
+    items: transcriptTurn("turn-0", "OLD-PROMPT", [
+      {
+        kind: "session",
+        parentCallId: null,
+        harness: "pi",
+        harnessVersion: PI_VERSION,
+        sessionId: oldSession,
+        model: null,
+      },
+      { kind: "text", parentCallId: null, partId: "t", text: "OLD-ANSWER" },
+    ]),
+  });
+  cleanup.push(() => plane.stop());
+  const r = makeRunner({ controlPlaneUrl: plane.url, seedMaxTokens: 1 });
+  r.send(
+    start("turn-1", {
+      threadId: "thread-h",
+      text: "new prompt",
+      resumeSessionId: oldSession,
+      integrations: ["notion"],
+      seed: { fromHarness: "pi", transcriptRef: "ref-h" },
+    }),
+  );
+  expect((await r.until("turn-1")).outcome.status).toBe("completed");
+  const [, handoff, real] = piRuns() as [PiRun, PiRun, PiRun];
+  // The handoff turn resumes the old session with no tools.
+  expect(flagOf(handoff.args, "--session")).toEndWith(`_${oldSession}.jsonl`);
+  expect(handoff.stdin).toBe(HANDOFF_PROMPT);
+  for (const flag of PI_NO_TOOLS_FLAGS) expect(handoff.args).toContain(flag);
+  expect(handoff.args.join(" ")).not.toContain("hd-mcp");
+  // It is a part of the seed turn.
+  expect(handoff.vars.HD_TURN_ID).toBe("turn-1");
+  expect(handoff.keyOk).toBe(true);
+  // The turn itself has its tools, in a new session from the summary.
+  for (const flag of PI_NO_TOOLS_FLAGS) expect(real.args).not.toContain(flag);
+  expect(real.args).toContain(piToolsParagraph(["notion"]));
+  const path = flagOf(real.args, "--session") as string;
+  expect(path).not.toContain(oldSession);
+  expect(path.startsWith(`${piSessionDir(home, cwd)}/`)).toBe(true);
+  const content = readFileSync(path, "utf8");
+  expect(content).toContain(`echo ${HANDOFF_PROMPT}`.slice(0, 40));
+  expect(content).not.toContain("OLD-ANSWER");
+  expect(notices(r.events("turn-1"))).toEqual([handoffNotice("pi", "pi")]);
 });
 
 test("the pi harness keeps the session folder of pi", () => {

@@ -10,9 +10,15 @@ import {
   type TranscriptEvent,
   type TurnStart,
 } from "@holographic-donkey/protocol";
-import type { Harness, HarnessPlan } from "./harness.ts";
+import type {
+  Harness,
+  HarnessPlan,
+  HarnessSeed,
+  HarnessSeedInput,
+} from "./harness.ts";
 import { OPENCODE_MODELS } from "./opencode.ts";
 import { PiTurnEvents } from "./pi-events.ts";
+import { piSeedFile } from "./pi-seed.ts";
 
 // The pi harness (#1035, #1069): one `pi -p --mode json` process for each
 // turn, as for Claude Code. See the README, "pi".
@@ -47,6 +53,18 @@ export const PI_CAPABILITIES: HarnessCapabilities = HARNESS_CAPABILITIES.pi;
 
 /** The managed instructions of the husk for pi (#1065). */
 export const PI_AGENTS_MD_PATH = "/etc/pi/AGENTS.md";
+
+/**
+ * The flags of a turn with no tools (`HarnessTurnContext.noTools`), such as
+ * the handoff turn (#1091): pi 0.73.1 `--no-tools` turns off every tool,
+ * also the tools of an extension, and `--no-extensions` and `--no-skills`
+ * load no extension and no skill.
+ */
+export const PI_NO_TOOLS_FLAGS = [
+  "--no-tools",
+  "--no-extensions",
+  "--no-skills",
+];
 
 /** The `hd-mcp` command (husk/hd-mcp.mjs). */
 const HD_MCP_COMMAND = "hd-mcp";
@@ -223,8 +241,13 @@ export function piHarness(options: PiHarnessOptions): Harness<PiTurnState> {
         ...(existsSync(agentsMdPath)
           ? ["--append-system-prompt", agentsMdPath]
           : []),
-        "--append-system-prompt",
-        piToolsParagraph(start.integrations),
+        // The handoff turn (#1091, #1090) reads an old transcript, which can
+        // hold text from repos and tools: no tools, also none of an
+        // extension, and no skills. The HD tools paragraph names tools that
+        // it cannot call, so it is left out.
+        ...(ctx.noTools
+          ? PI_NO_TOOLS_FLAGS
+          : ["--append-system-prompt", piToolsParagraph(start.integrations)]),
       ];
       return {
         command: "/bin/sh",
@@ -265,9 +288,38 @@ export function piHarness(options: PiHarnessOptions): Harness<PiTurnState> {
     outcome(state, exit) {
       return state.outcome(exit);
     },
+    seed: (input) => piSeed(input, options),
     sessionPaths(home) {
       // The `pi-session` backup part (#1065).
       return [join(piAgentDir(home), "sessions")];
     },
+  };
+}
+
+/**
+ * The seed of the pi harness (#1090): the session file of the transcript
+ * (`piSeedFile()`), as a new file in the session folder of the harness. The
+ * next turn resumes its ID, so the start step gives pi its path with
+ * `--session`. The file is only in that folder, which the backup keeps.
+ */
+export function piSeed(
+  input: HarnessSeedInput,
+  options: Pick<PiHarnessOptions, "cwd">,
+): HarnessSeed {
+  if (!input.home) throw new Error("the harness has no HOME");
+  const seeded = piSeedFile(input.events, {
+    fromHarness: input.fromHarness,
+    cwd: options.cwd,
+    provider: PI_PROVIDER,
+    modelId: piModel(null),
+  });
+  return {
+    sessionId: seeded.sessionId,
+    files: [
+      {
+        path: join(piSessionDir(input.home, options.cwd), seeded.fileName),
+        content: seeded.jsonl,
+      },
+    ],
   };
 }

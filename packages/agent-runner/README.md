@@ -121,6 +121,7 @@ What pi can do in HD:
 
 - Run a turn with the pi tools `read`, `bash`, `edit`, and `write`, with text and thinking deltas in the timeline.
 - Resume its session in the next turn of the thread.
+- Rebuild its session from the thread's transcript at a switch of the harness (#1090): see [Seed turns](#seed-turns).
 - Call the HD tools and the tools of the turn's integrations with `hd-mcp call` in its `bash` tool.
 
 What pi cannot do in HD:
@@ -129,7 +130,6 @@ What pi cannot do in HD:
 - Load MCP servers: pi has no MCP, so it does not load the repo's `.mcp.json`. The first turn of a thread in a repo with a `.mcp.json` gets the notice "This harness does not load .mcp.json.".
 - Run subagents in their own worktree.
 - Use the effort `max`: pi 0.73.1 has no level above `xhigh`.
-- Rebuild a session from the transcript: a seed turn of pi fails (#1090).
 
 - **The process.** The plan runs `/bin/sh -c PI_START_SCRIPT` as `husk`, which then runs `pi -p --mode json --provider anthropic --model <full ID> --session-dir <session folder> [--thinking <level>] --append-system-prompt … --append-system-prompt …`, with the message on stdin (`endStdin`).
   The environment has `PI_OFFLINE=1` (no update check, no telemetry, no downloads), `PI_SKIP_VERSION_CHECK=1`, `PI_TELEMETRY=0`, and the turn's `HD_TURN_ID` and `HD_THREAD_ID`.
@@ -195,6 +195,15 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   The import gets the environment of a server with no turn: no credential variable, no `HD_TURN_ID`, no env file entries, and an inline config with no MCP server and no plugin.
   A running server reads the imported session from the database, so the runner does not stop it.
   If the import does not exit with 0, the turn fails.
+- **The pi session file (#1090).** For `pi`, `src/pi-seed.ts` writes the messages of the same rules as a pi 0.73.1 session file (JSONL, session version 3), in pi's session folder (`piSessionDir()`), as `<time>_<session id>.jsonl`.
+  The start step of the turn then finds that file by the new session ID and passes its path with `--session`, as for a resume.
+  The first line is the session header; each other line is a `message` entry, with its parent the entry before it.
+  A mapped call is a `toolCall` block of an assistant message, then a `toolResult` message: `shell` → `bash`, `read` → `read`, `write` → `write`, `edit` → `edit`, with pi's input names (`path`, and `edits` with one `oldText` and `newText`).
+  pi's `edit` has no "replace all", so an edit with it becomes text, as every other call and a call with no result do.
+  The file has no `thinking` block, and each usage is 0.
+  The session ID is a new random UUID, and each entry ID is 8 new random hex digits that no other entry of the file has, as pi makes them; pi checks each ID that it adds later against the IDs of the file.
+  The header and each entry have a time before the seed, 1 ms apart, in order.
+  The file is only in the session folder, which the `pi-session` backup part keeps, and pi appends the turn to it.
 - **Handoff summary (#1061 Q1 D, #1091).** When a rebuild cannot work, the runner uses a handoff summary: the pages are over `seedTranscriptMaxBytes` (256 MiB), the writer throws, or the rebuilt session is over `seedMaxTokens`, as `estimateTokens()` counts it (one token for each 4 bytes of the files).
   The default `seedMaxTokens` is `seedMaxTokensFor(harness, model)` (#1169): the context size of the turn's model alias and harness in `CONTEXT_SIZE_TOKENS`, minus 50 000 tokens for the new turn. A null or unknown model gets 150 000.
   Over `seedTranscriptMaxBytes`, the runner reads the rest of the pages, but keeps only the last `session` event of each harness.
@@ -202,6 +211,9 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   The handoff turn has no tools and no MCP servers (`HarnessTurnContext.noTools`): for Claude Code, `NO_TOOLS_FLAGS` (`--tools=`, `--strict-mcp-config`, and an empty `--mcp-config`), no `hd` server, and no `enableAllProjectMcpServers`, so also no server of the repo's `.mcp.json`.
   This is because it reads the old transcript, which can hold text from repos and tools, and its events do not go to the control plane.
   `src/claude-code-seed-contract.test.ts` checks these flags with the pinned Claude Code.
+  For pi (#1090), the handoff turn runs pi in the old session with `PI_NO_TOOLS_FLAGS`: `--no-tools` (pi 0.73.1 then sends no tool, also none of an extension), `--no-extensions`, and `--no-skills`, and without the HD tools paragraph.
+  The runner closes its stdin after the prompt (`endStdin`), as for a normal pi turn.
+  `src/pi-seed-contract.test.ts` checks with the pinned pi that the handoff request has no tools and has the seed turn's token.
   For opencode (#1187), the handoff turn runs on the husk's server, in the old session, with `ServerTurnInput.noTools`: the prompt names the agent `hd-handoff` (`OPENCODE_HANDOFF_AGENT`) of the inline config, and the turn adds no MCP server.
   That agent has `permission: {"*": "deny"}`, so opencode 1.19.6 removes each tool from the model request when it makes the request: the built-in tools, the MCP tools (also of a server that a turn added later with `POST /mcp`), and the MCP resource tools.
   The request then has no `tools`.
@@ -225,6 +237,7 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   `src/opencode-handoff-contract.test.ts` runs a normal turn with MCP tools and then a handoff on one server of the pinned opencode (`HD_OPENCODE_PATH`, else skipped), and checks that the handoff request has no tools and has the seed turn's token.
   `src/opencode-seed-contract.test.ts` runs a normal turn and then a seed turn on one server of the pinned opencode (`HD_OPENCODE_PATH`, else skipped), and checks the request after the import, and that the session of the first turn did not change.
   It needs Claude Code 2.1.337 as `HD_CLAUDE_PATH` or `claude` on PATH, else it prints `skipped`.
+  `src/pi-seed-contract.test.ts` runs a normal turn and then a seed turn with the pinned pi (`HD_PI_PATH`, else skipped), and checks the request after the seed, that the session file of the first turn did not change, and that the transcript is only in the seeded file.
 
 ## Turns
 

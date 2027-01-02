@@ -1158,7 +1158,9 @@ export class AgentRunner {
           usage,
         });
       });
-      child.stdin?.write(plan.stdin);
+      // A harness that reads stdin to its end, such as pi, gets it closed.
+      if (plan.endStdin) child.stdin?.end(plan.stdin);
+      else child.stdin?.write(plan.stdin);
     });
   }
 

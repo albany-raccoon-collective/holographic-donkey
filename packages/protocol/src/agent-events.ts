@@ -282,8 +282,7 @@ export const CLAUDE_CODE_CAPABILITIES: HarnessCapabilities = {
  * and the web. A new thread has no husk yet, so the web cannot read
  * `runner.accepts`. Each harness in the runner takes its `capabilities`
  * from this table, and a runner test checks that they are equal. `null`
- * means that the harness is not offered in the web, as `pi` until its
- * harness exists (#1069).
+ * means that the harness is not offered in the web.
  */
 export const HARNESS_CAPABILITIES = {
   "claude-code": CLAUDE_CODE_CAPABILITIES,
@@ -297,7 +296,17 @@ export const HARNESS_CAPABILITIES = {
     // opencode has only the Anthropic variants `high` and `max`.
     efforts: ["high", "xhigh", "max"],
   },
-  pi: null,
+  pi: {
+    // Anthropic does not permit a subscription credential in pi (#1035 Q1).
+    subscriptionCredential: false,
+    // pi has no MCP: the agent calls `hd-mcp call` with its bash tool (#1035 Q5 A).
+    nativeMcp: false,
+    projectMcpJson: false,
+    worktreeSubagents: false,
+    textDeltas: true,
+    // The pi thinking levels. pi 0.73.1 has no level above `xhigh`.
+    efforts: ["low", "medium", "high", "xhigh"],
+  },
 } satisfies Readonly<Record<Harness, HarnessCapabilities | null>>;
 
 /** One harness in `runner.accepts`. */

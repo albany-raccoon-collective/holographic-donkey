@@ -27,6 +27,11 @@ This page tells you how a thread and its husk start, sleep, stop, come back, and
   The runner skips a server named `hd`, an integration name, or such a name plus `_`, a server of another type, and a server that opencode does not add.
   The first turn of the thread shows a notice for each skipped server, with its name and the reason, and never its values.
   opencode adds each server one time: a change to an entry takes effect only after the opencode server of the husk starts again, such as after a restart of the husk.
+- A `pi` thread runs pi 0.73.1 with its tools `read`, `bash`, `edit`, and `write`, and resumes its session in each next turn.
+  pi has no MCP. It calls the HD tools with `hd-mcp call <tool> '<json arguments>'` in its `bash` tool, and the tools of an integration of the turn with `hd-mcp --server <name> call <tool> '<json arguments>'`.
+  pi does not load the repo's `.mcp.json`. The first turn of a pi thread in a repo with a `.mcp.json` shows the notice "This harness does not load .mcp.json.".
+  pi has no subagents, and no effort above Extra high.
+  If the session file of the thread is gone, such as after a lost backup, pi starts a new session, and the turn shows a notice.
 - The husk starts with the first message, not when you make the thread.
 - The husk has a state: creating, running, paused, stopped, deleting, deleted, or failed.
 - When the server makes a new husk for a thread, it restores the saved work of the thread's earlier husk.
@@ -65,11 +70,11 @@ Push a branch to GitHub to keep work safe in all cases.
 
 - **Start a thread**: on the start page, choose a project, type an optional title, and click **New thread**.
   Then type your first message and click **Send**. The husk starts with this message.
-- **Pick a harness**: the **Harness** menu of the new-thread form has **Claude Code** (the default) and **opencode**. The start page, the Projects page, and each project page have it.
-  The menu lists only the harnesses that the web offers now. `pi` is not in it yet.
-  **opencode** needs an Anthropic API key. Without one, the menu turns it off and says "Needs an Anthropic API key. Add one in Account."
+- **Pick a harness**: the **Harness** menu of the new-thread form has **Claude Code** (the default), **opencode**, and **pi**. The start page, the Projects page, and each project page have it.
+  **opencode** and **pi** need an Anthropic API key. Without one, the menu turns them off and says "Needs an Anthropic API key. Add one in Account."
 - **Read the harness badge**: a thread that does not use Claude Code shows a badge with its harness name, such as "opencode", in the thread header and in the sidebar. A Claude Code thread has no badge.
 - **Choose an effort**: the **Effort** menu of an opencode thread lists only the efforts that opencode can use (High, Extra high, Max) and "Your default".
+  The menu of a pi thread lists Low, Medium, High, Extra high, and "Your default".
   If your default effort is not one of them, the message does not send it, and the harness uses its own default. The form tells you so.
 - **Switch the harness of a thread**: open the **Harness** panel on the thread page, and choose a harness in the **Thread harness** menu. Each user who can send to the thread can do this.
   The menu is off while a turn is queued or running. Switch between turns.
@@ -158,6 +163,7 @@ The HTTP routes are under `/api/threads`, such as `POST /api/threads/:id/delete-
 - `apps/web/src/thread/Harness.tsx`: the harness menu, the harness badge, the API-key rule of the menu, and the harness switch of a thread
 - `apps/server/src/harness-switch.ts`: the cost estimate of a switch, the seed turn, and the notices of a switch
 - `packages/protocol/src/agent-events.ts`: `HARNESS_CAPABILITIES`, the capabilities of each harness
+- `packages/agent-runner/src/pi.ts`: the pi harness, its models.json, its session files, and the HD tools paragraph
 - `apps/web/src/thread/timeline.ts`: the items of a turn's reply, and its status lines
 - `apps/host-agent/README.md`: stop, backup, restore, and the backup limit
 - `apps/host-agent/src/lifecycle.ts`: backup parts and the drop order

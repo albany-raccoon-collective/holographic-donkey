@@ -62,6 +62,7 @@ import type {
   ServerTurn,
 } from "./harness.ts";
 import { opencodeHarness } from "./opencode.ts";
+import { piHarness } from "./pi.ts";
 import { TurnEventStore, TurnLog } from "./turn-log.ts";
 
 export {
@@ -289,6 +290,13 @@ export interface AgentRunnerOptions {
    * the default harnesses also have `opencode`. Default: none.
    */
   opencodePath?: string;
+  /**
+   * The pi executable (#1069). When it is set and the file exists, the
+   * default harnesses also have `pi`. Default: none.
+   */
+  piPath?: string;
+  /** The text file that pi appends to its system prompt, as `PI_AGENTS_MD_PATH` (#1065). Default `PI_AGENTS_MD_PATH`. */
+  piAgentsMdPath?: string;
   /** How long the start of a server harness can take. Default 60 s. */
   serverStartTimeoutMs?: number;
   /**
@@ -420,6 +428,20 @@ export class AgentRunner {
           opencodePath: options.opencodePath,
           cwd: options.cwd,
           anthropicBaseUrl: options.anthropicBaseUrl,
+        }),
+      );
+    }
+    // A husk from a base image before #1065 has no pi either.
+    if (!options.harnesses && options.piPath && existsSync(options.piPath)) {
+      harnesses.push(
+        piHarness({
+          piPath: options.piPath,
+          cwd: options.cwd,
+          anthropicBaseUrl: options.anthropicBaseUrl,
+          apiKeyHelper: options.apiKeyHelper,
+          ...(options.piAgentsMdPath
+            ? { agentsMdPath: options.piAgentsMdPath }
+            : {}),
         }),
       );
     }
@@ -1392,8 +1414,9 @@ export class AgentRunner {
       );
     };
     if (plan.files.length > 0) {
-      // No harness writes files yet (#1064). A harness that needs them must
-      // add the write as Claude Code's user first.
+      // No process harness gives files (#1064): pi writes its models.json
+      // in its own start step (#1069). A harness that needs files must add
+      // the write as Claude Code's user first.
       cannotStart("the runner cannot write the files of its plan");
       return;
     }
@@ -1451,7 +1474,8 @@ export class AgentRunner {
       this.end(start.turnId, harness.outcome(state, exit));
     });
 
-    child.stdin?.write(plan.stdin);
+    if (plan.endStdin) child.stdin?.end(plan.stdin);
+    else child.stdin?.write(plan.stdin);
   }
 
   /**

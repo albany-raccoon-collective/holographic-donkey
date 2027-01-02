@@ -38,6 +38,7 @@ A harness is the CLI that runs the turns of a thread (#1035, #1064).
 `src/harness.ts` has the `Harness` interface: `plan()` gives the command, the argv, the env, the stdin text, and the files of one turn; `translate()` gives the `TranscriptEvent`s of one output line; `outcome()` gives the turn outcome; `sessionPaths()` gives the folders that a backup keeps.
 `src/claude-code.ts` is the process harness `claude-code`: everything below about Claude Code's argv, the stream-json parse, and the outcome is in it.
 `src/opencode.ts` is the server harness `opencode` (#1066): see [opencode](#opencode).
+`src/pi.ts` is the process harness `pi` (#1069): see [pi](#pi).
 The runner keeps what all harnesses share: `setpriv`, the env file, `PATH`, the cgroup, the turn log, the replay, `turn.dropped`, and the `turn.*` channel.
 The runner picks the harness with `turnHarness()`: no `harness` is `claude-code`.
 A turn whose harness the runner does not have ends at once as `failed`, and no process starts.
@@ -46,6 +47,7 @@ A line that gives no event sends no `turn.event` and takes no `seq`.
 A line that gives more than `TRANSCRIPT_EVENTS_MAX` events sends only the first `TRANSCRIPT_EVENTS_MAX`, and the runner logs the count, with no text.
 The control plane removes the start of a secret at each cut of these events before it masks them (#1140, `apps/server/src/cut-mask.ts`).
 The runner does not write the `files` of a plan yet: a plan with files fails the turn as a start failure.
+A plan with `endStdin` gets its stdin closed after the runner wrote `stdin`, for a harness that reads stdin to its end, such as pi.
 A `ServerHarness` (`kind: "server"`, #1066) runs many turns on one long-lived process for each husk.
 It gives `serverPlan()` (the command, the argv, the env, the URL, and the auth header of the server), `connect()` (the health check and the event stream), `runTurn()` (one turn on the server, with a sink for its events and its outcome, and a handle with `abort()` and `settled`), and `disconnect()`.
 The runner starts the server, gets each turn's token, and keeps the stop and the restart rules.
@@ -107,6 +109,60 @@ Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, 
 - **Tests.** `src/opencode.test.ts` runs the harness against a fake `opencode serve` (`src/test/fake-opencode.ts`) that loads the real plugin, and `src/opencode-events.test.ts` checks the translation.
   `HD_TEST_OPENCODE=1 bun run test:opencode` (`src/real-opencode.ts`) runs real opencode 1.19.6 through the model proxy, `husk/api-key-helper.sh`, and a fake Anthropic server with a dummy API key for each sender; without the flag it prints `skipped`.
   Run it in a husk before a bump of opencode.
+
+## pi
+
+The `pi` harness (#1035, #1069) runs pi 0.73.1 (`HD_PI_PATH`, default `/usr/bin/pi`), one process for each turn, as for Claude Code.
+The runner lists it in `runner.accepts` only when that file exists, so a husk from a base image before #1065 does not offer it.
+Its capabilities (`PI_CAPABILITIES`, the `pi` entry of `HARNESS_CAPABILITIES`) are `subscriptionCredential: false`, `nativeMcp: false`, `projectMcpJson: false`, `worktreeSubagents: false`, `textDeltas: true`, and the efforts `low`, `medium`, `high`, and `xhigh`.
+
+What pi can do in HD:
+
+- Run a turn with the pi tools `read`, `bash`, `edit`, and `write`, with text and thinking deltas in the timeline.
+- Resume its session in the next turn of the thread.
+- Call the HD tools and the tools of the turn's integrations with `hd-mcp call` in its `bash` tool.
+
+What pi cannot do in HD:
+
+- Use a Claude subscription: a pi thread needs an Anthropic API key (#1035 Q1). The model proxy refuses a subscription credential with `harness-needs-api-key`.
+- Load MCP servers: pi has no MCP, so it does not load the repo's `.mcp.json`. The first turn of a thread in a repo with a `.mcp.json` gets the notice "This harness does not load .mcp.json.".
+- Run subagents in their own worktree.
+- Use the effort `max`: pi 0.73.1 has no level above `xhigh`.
+- Rebuild a session from the transcript: a seed turn of pi fails (#1090).
+
+- **The process.** The plan runs `/bin/sh -c PI_START_SCRIPT` as `husk`, which then runs `pi -p --mode json --provider anthropic --model <full ID> --session-dir <session folder> [--thinking <level>] --append-system-prompt … --append-system-prompt …`, with the message on stdin (`endStdin`).
+  The environment has `PI_OFFLINE=1` (no update check, no telemetry, no downloads), `PI_SKIP_VERSION_CHECK=1`, `PI_TELEMETRY=0`, and the turn's `HD_TURN_ID` and `HD_THREAD_ID`.
+  The runner removes the credential variables, as for the other harnesses, and `PI_UNSET_ENV`: `ANTHROPIC_OAUTH_TOKEN`, which pi uses in place of the `apiKey` of `models.json`, and `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `PI_PACKAGE_DIR`, and `PI_SHARE_VIEWER_URL`.
+  A stop is as for Claude Code: SIGTERM to the process group, then `cgroup.kill` after the grace time.
+- **The model and the key.** The start step writes `~/.pi/agent/models.json` again before each turn (`piModelsJson()`): a new file with mode 0600, then a rename, so a change by the agent does not stay.
+  pi 0.73.1 has no flag or environment value for the path of `models.json` alone (`PI_CODING_AGENT_DIR` also moves the sessions and `auth.json`), so the runner writes the default path.
+  `providers.anthropic.baseUrl` is the model proxy (`HD_MODEL_PROXY_URL`), and `apiKey` is `!<apiKeyHelper>`: pi runs the helper again for each model request and sends its stdout, the turn token, as `x-api-key`.
+  No key, token, or subscription login goes into a file, argv, a log, or an event.
+  If the write fails, the step prints the start line `models-failed`, pi does not start, and the turn fails with "The agent runner could not write the pi models.json.".
+  A key in `~/.pi/agent/auth.json` wins over `models.json` in pi. The runner does not read or change that file, and the model proxy refuses such a key, because it is not a turn token.
+- **The session.** The first line of pi is the session header, and the runner sends its `id` in the `session` event, which the control plane stores.
+  pi keeps a session in `~/.pi/agent/sessions/--<cwd with each / as ->--/<timestamp>_<id>.jsonl` (`piSessionDir()`).
+  For a turn with `resumeSessionId`, the start step finds that file by the ID and passes its path with `--session`: pi 0.73.1 asks a question for a bare ID of another folder, also with `-p`.
+  An ID with a character other than a hex digit or `-` is not looked up.
+  With no file, the step prints the start line `session-missing`, pi starts a new session, and the turn gets the notice "The agent runner did not find the pi session file of this thread, so pi starts a new session.".
+  `sessionPaths()` is `~/.pi/agent/sessions`, the folder of the `pi-session` backup part (#1065).
+- **HD tools** (#1035 Q5 A). pi has no MCP. The runner appends `/etc/pi/AGENTS.md` (#1065; pi reads the text of a path that exists) and the fixed paragraph `piToolsParagraph()` to the system prompt with `--append-system-prompt`.
+  The paragraph tells the agent to call the HD tools with `hd-mcp call <tool> '<json arguments>'`, and the tools of an integration with `hd-mcp --server <name> call <tool> '<json arguments>'`, for the integrations of the turn only.
+  `hd-mcp` takes the turn from `HD_TURN_ID`.
+- **Model and effort.** The model alias maps to a full ID in `PI_MODELS`, the same as `OPENCODE_MODELS`, and no model is `sonnet`.
+  The effort maps to a pi thinking level in `PI_THINKING`: `low`, `medium`, `high`, and `xhigh` to the same level. No effort gives no `--thinking`, which is pi's default.
+  pi 0.73.1 does not know these model IDs, so it prints a warning on stderr and uses a custom model ID with the settings of its Anthropic provider.
+- **Events.** `PiTurnEvents` (`src/pi-events.ts`) maps each JSONL line: the session header as `session`; a user `message_end` as `prompt`; `text_delta` and `thinking_delta` as `part.delta`; an assistant `message_end` as `text`, `thinking`, and `tool.call` for each block, then `step` with the usage and the stop reason; `tool_execution_end` as `tool.result` (an image keeps only its type); `auto_retry_*` and `compaction_*` as `notice`; `agent_end` as `result`.
+  The lifecycle events (`agent_start`, `turn_*`, `message_start`, `tool_execution_start`, `tool_execution_update`, `queue_update`) give no event, and another type gives `raw`.
+  A line that is not JSON, or has no `type`, is dropped, and the log line has no content.
+  A start line (`hd_start`) counts only before the session header.
+- **Outcome.** pi exits 0 also when each model call failed, so the outcome comes from the last assistant message, never from the exit code.
+  A `stopReason` of `error` fails with "pi ended the turn with an error (HTTP <status>): <message>", from `errorMessage`; `aborted` fails with "pi aborted the turn.".
+  An `errorMessage` with the text of `harnessNeedsApiKeyMessage("pi")` fails with that text.
+  A turn with no assistant message fails. A process that ends before `agent_end` fails with "pi exited before it finished the turn (…)".
+- **Tests.** `src/pi.test.ts` runs the harness against a fake pi (`src/test/fake-pi.ts`) that prints pi JSONL.
+  `HD_PI_PATH=/usr/bin/pi bun run test:pi` (`src/real-pi.ts`) runs real pi 0.73.1 through the model proxy, `husk/api-key-helper.sh`, and a fake Anthropic server with a dummy API key: a turn with text and one `bash` call, a resume by path, and a turn that the proxy refuses with `harness-needs-api-key`. Without `HD_PI_PATH` it prints `skipped`.
+  Run it in a husk before a bump of pi.
 
 ## Seed turns
 

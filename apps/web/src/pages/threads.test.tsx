@@ -1489,6 +1489,169 @@ describe("effort menu", () => {
   });
 });
 
+describe("harness (#1068)", () => {
+  const messages = "POST /api/threads/thread-1/messages";
+  type Sent = { turnId: string; effort?: unknown };
+  const sentBodies = () => net.sent(messages).map((c) => c.body as Sent);
+  const menu = (page: Element, label: string) => {
+    const select = page.querySelector<HTMLSelectElement>(
+      `select[aria-label="${label}"]`,
+    );
+    if (!select) throw new Error(`no ${label} menu`);
+    return select;
+  };
+  const choose = (select: HTMLSelectElement, value: string) =>
+    step(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const credential = (kind: string) => ({
+    status: 200,
+    body: {
+      credential: { kind, last4: "abcd", updatedAt: "2026-12-10T00:00:00Z" },
+    },
+  });
+  async function openNew(answer: { status: number; body: unknown }) {
+    net.answer("GET /api/projects", {
+      status: 200,
+      body: { projects: [{ id: "proj-1", name: null, repo: "owner/repo" }] },
+    });
+    net.answer("GET /api/me/anthropic-credential", answer);
+    const page = await render(<NewThreadPage />);
+    await settle();
+    await choose(menu(page, "Project"), "proj-1");
+    return page;
+  }
+  async function submit(
+    page: Element,
+    reply: { status: number; body: unknown },
+  ) {
+    net.answer("POST /api/threads", reply);
+    await step(() => button(page, "New thread").click());
+    await settle();
+    return net.sent("POST /api/threads").map((r) => r.body);
+  }
+  const created = (harness: string) => ({
+    status: 201,
+    body: { thread: thread({ id: "t-new", harness }) },
+  });
+
+  test("the new-thread menu lists claude-code and opencode, not pi, and the default sends no harness", async () => {
+    const page = await openNew(credential("api-key"));
+    const harness = menu(page, "Harness");
+    expect([...harness.options].map((o) => [o.value, o.textContent])).toEqual([
+      ["claude-code", "Claude Code"],
+      ["opencode", "opencode"],
+    ]);
+    expect(harness.value).toBe("claude-code");
+    expect(page.textContent).not.toContain("Needs an Anthropic API key");
+    expect(await submit(page, created("claude-code"))).toEqual([
+      { projectId: "proj-1" },
+    ]);
+  });
+
+  test("a user with an API key starts an opencode thread", async () => {
+    const page = await openNew(credential("api-key"));
+    await choose(menu(page, "Harness"), "opencode");
+    expect(await submit(page, created("opencode"))).toEqual([
+      { projectId: "proj-1", harness: "opencode" },
+    ]);
+    expect(location.pathname).toBe("/threads/t-new");
+  });
+
+  for (const [name, answer] of [
+    ["a subscription", credential("subscription")],
+    ["no credential", { status: 200, body: { credential: null } }],
+  ] as const) {
+    test(`with ${name}, opencode is off with the API-key text, and a forced request shows the server's text`, async () => {
+      history.replaceState(null, "", "/");
+      const page = await openNew(answer);
+      const opencode = [...menu(page, "Harness").options].find(
+        (o) => o.value === "opencode",
+      );
+      expect(opencode?.disabled).toBe(true);
+      expect(page.textContent).toContain(
+        "opencode: Needs an Anthropic API key. Add one in Account.",
+      );
+      await choose(menu(page, "Harness"), "opencode");
+      const message =
+        "opencode needs an Anthropic API key. It cannot use a Claude subscription. Add an API key in Settings.";
+      expect(
+        await submit(page, {
+          status: 409,
+          body: { error: { code: "harness-needs-api-key", message } },
+        }),
+      ).toEqual([{ projectId: "proj-1", harness: "opencode" }]);
+      expect(page.textContent).toContain(message);
+      expect(location.pathname).toBe("/");
+    });
+  }
+
+  test("the thread page shows a badge for an opencode thread and none for claude-code", async () => {
+    const { page } = await openThread(thread({ harness: "opencode" }));
+    const badge = page.querySelector(".thread-head .badge.harness");
+    expect(badge?.textContent).toBe("opencode");
+    await unmount();
+    net = resetNetwork();
+    const other = await openThread(thread());
+    expect(other.page.querySelector(".badge.harness")).toBeNull();
+  });
+
+  async function openOpencode(defaultEffort: string | null) {
+    net.answer("GET /api/me/default-model", {
+      status: 200,
+      body: { defaultModel: "sonnet" },
+    });
+    net.answer("GET /api/me/default-effort", {
+      status: 200,
+      body: { defaultEffort },
+    });
+    const opened = await openThread(thread({ harness: "opencode" }));
+    await settle();
+    return opened;
+  }
+  async function send(page: Element) {
+    const box = page.querySelector("textarea");
+    if (!box) throw new Error("no reply box");
+    await step(() => typeInto(box, "Fix the bug"));
+    net.answer(messages, { status: 202, body: { turn: turn("x") } });
+    await step(() => button(page, "Send").click());
+    await settle();
+  }
+
+  test("the effort menu of an opencode thread lists only its efforts and Your default", async () => {
+    const { page } = await openOpencode("high");
+    const effort = menu(page, "Effort");
+    expect([...effort.options].map((o) => o.textContent)).toEqual([
+      "Your default",
+      "High",
+      "Extra high",
+      "Max",
+    ]);
+    expect(page.textContent).not.toContain("is not available in");
+    await send(page);
+    // A listed default is not sent: the server uses it.
+    expect(sentBodies()[0]).not.toHaveProperty("effort");
+    await choose(menu(page, "Effort"), "max");
+    await send(page);
+    expect(sentBodies()[1]?.effort).toBe("max");
+  });
+
+  test("a saved default effort that opencode does not list is not sent, and the form says so", async () => {
+    const { page } = await openOpencode("low");
+    expect(page.textContent).toContain(
+      "Your default effort is not available in opencode; the harness default is used.",
+    );
+    await send(page);
+    // null, so the server does not use the saved `low`.
+    expect(sentBodies()[0]?.effort).toBeNull();
+    await choose(menu(page, "Effort"), "xhigh");
+    expect(page.textContent).not.toContain("is not available in");
+    await send(page);
+    expect(sentBodies()[1]?.effort).toBe("xhigh");
+  });
+});
+
 describe("share warning", () => {
   const warning =
     "Members can read your personal secrets and this project's secrets through the terminal.";

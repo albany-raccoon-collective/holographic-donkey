@@ -26,13 +26,22 @@
 //                         the data folder of opencode 1.19.6 (#1065). Nothing
 //                         else in it, such as auth.json and mcp-auth.json,
 //                         which hold credentials, or a file that a later
-//                         opencode adds (#1112).
+//                         opencode adds (#1112). opencode.db is a copy from
+//                         `VACUUM INTO`, consistent also while opencode serve
+//                         writes to it, with no -wal and no -shm. If node:sqlite
+//                         does not load or the VACUUM INTO fails, the part has
+//                         the three files as they are, and the JSON line gets
+//                         "opencodeDb": "files" (else "vacuum"), with a line
+//                         on stderr. Neither has a path or content of the DB.
 //     pi-session          <home>/.pi/agent/sessions/: the session folder of
 //                         pi 0.73.1 (#1065)
 //   A missing session, opencode, or pi-session folder gives no part.
 // restore <repo> <home> <worktrees> [<no-repo-marker>]
 //   Reads a line with the clone's Basic auth value (or an empty line), then
 //   a backup file, from stdin, and restores the backup.
+//   A part of a home folder replaces the whole folder, so an old
+//   opencode.db-wal or opencode.db-shm is never applied to a restored
+//   opencode.db. A backup from before `VACUUM INTO` restores its -wal and -shm.
 //   If the repo does not have the head or a worktree head, it fetches every
 //   branch of origin, then the missing commit by its SHA.
 //
@@ -80,6 +89,13 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 const SESSION = [".claude", "projects", "-workspace-repo"];
+const OPENCODE_DB = "opencode.db";
+/** The files that SQLite keeps next to opencode.db in WAL mode. */
+const OPENCODE_DB_SIDE = ["opencode.db-wal", "opencode.db-shm"];
+/** The first bytes of a SQLite DB file. */
+const SQLITE_MAGIC = Buffer.from("SQLite format 3\0");
+/** The longest wait of `VACUUM INTO` for a lock of opencode serve (#1112). */
+const DB_BUSY_TIMEOUT_MS = 5000;
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
 /**
  * The parts of a backup from folders under <home>, with their paths and the
@@ -94,13 +110,7 @@ const HOME_PARTS = [
     // An allowlist, so no credential file (auth.json, mcp-auth.json) and
     // no file that a later opencode adds leaves the husk (#1112). Check it
     // at each opencode bump (husk/build-base.sh).
-    new Set([
-      "opencode.db",
-      "opencode.db-wal",
-      "opencode.db-shm",
-      "storage",
-      "repos",
-    ]),
+    new Set([OPENCODE_DB, ...OPENCODE_DB_SIDE, "storage", "repos"]),
   ],
   ["pi-session", [".pi", "agent", "sessions"], null],
 ];
@@ -233,9 +243,17 @@ function isRealDir(base, parts) {
  * Writes the regular files under `root` to `file`. Returns the size, or -1
  * over `limit`. It does not go into a directory whose path from `root` is
  * in `skip`. If `only` is a set, it keeps only the files and directories
- * directly in `root` whose names are in it.
+ * directly in `root` whose names are in it. `swap` maps a name of a regular
+ * file directly in `root` to a file whose bytes the archive holds in its place.
  */
-function archive(root, file, limit, skip = new Set(), only = null) {
+function archive(
+  root,
+  file,
+  limit,
+  skip = new Set(),
+  only = null,
+  swap = new Map(),
+) {
   const fd = openSync(file, "w", 0o600);
   let bytes = 0;
   const write = (data) => {
@@ -255,7 +273,8 @@ function archive(root, file, limit, skip = new Set(), only = null) {
       }
       if (!stat.isFile()) continue;
       // O_NOFOLLOW: a file swapped for a symlink since lstat is not read.
-      const input = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const source = (!prefix && swap.get(name)) || path;
+      const input = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
         const size = fstatSync(input).size;
         write(
@@ -415,13 +434,117 @@ function existsOrLink(path) {
   }
 }
 
+/** Loads node:sqlite, or returns null. It does not print its warning. */
+async function loadSqlite() {
+  const emitWarning = process.emitWarning;
+  process.emitWarning = (warning, ...rest) => {
+    if (!String(warning?.message ?? warning).includes("SQLite")) {
+      emitWarning.call(process, warning, ...rest);
+    }
+  };
+  try {
+    return await import("node:sqlite");
+  } catch {
+    return null;
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+}
+
+/**
+ * Writes a consistent copy of the SQLite DB `db` to the new file `target`
+ * with `VACUUM INTO`, from one read transaction, while opencode serve can
+ * still write to it (#1112). Returns null, or why it did not: an error code
+ * with no path or content of the DB.
+ */
+async function vacuumInto(db, target) {
+  // A file that is not a SQLite DB is not opened, so SQLite does not
+  // write to the -shm next to it.
+  const header = Buffer.alloc(SQLITE_MAGIC.length);
+  const fd = openSync(db, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    readSync(fd, header, 0, header.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  if (!header.equals(SQLITE_MAGIC)) return "not-sqlite";
+  const sqlite = await loadSqlite();
+  if (!sqlite) return "no-node-sqlite";
+  let connection;
+  try {
+    connection = new sqlite.DatabaseSync(db, { readOnly: true });
+    connection.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS}`);
+    connection.prepare("VACUUM INTO ?").run(target);
+    return null;
+  } catch (error) {
+    return String(error?.errstr ?? error?.code ?? "error").replace(
+      /[^A-Za-z0-9 _-]/g,
+      "",
+    );
+  } finally {
+    try {
+      connection?.close();
+    } catch {}
+  }
+}
+
+/**
+ * Writes the opencode part. opencode.db comes from `VACUUM INTO` a new
+ * temporary file, with no -wal and no -shm. Returns the part's size and
+ * how opencode.db was copied: "vacuum", "files", or null for no DB.
+ */
+async function archiveOpencode(root, file, limit, only) {
+  let stat;
+  try {
+    stat = lstatSync(join(root, OPENCODE_DB));
+  } catch {}
+  if (!stat?.isFile()) {
+    return { size: archive(root, file, limit, new Set(), only), db: null };
+  }
+  const temp = mkdtempSync(join(tmpdir(), "hd-opencode-db-"));
+  try {
+    const copy = join(temp, OPENCODE_DB);
+    const failed = await vacuumInto(join(root, OPENCODE_DB), copy);
+    if (failed !== null) {
+      process.stderr.write(
+        `backup: the VACUUM INTO of opencode.db failed (${failed}), so the backup copies its files\n`,
+      );
+      return { size: archive(root, file, limit, new Set(), only), db: "files" };
+    }
+    const names = new Set(only);
+    for (const name of OPENCODE_DB_SIDE) names.delete(name);
+    const size = archive(
+      root,
+      file,
+      limit,
+      new Set(),
+      names,
+      new Map([[OPENCODE_DB, copy]]),
+    );
+    return { size, db: "vacuum" };
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 /**
  * Writes the parts of HOME_PARTS and the orb-backup part, if their
- * directories are real.
+ * directories are real. Returns how opencode.db was copied, or null.
  */
-function archiveSessionParts(parts, dir, repo, home, limit) {
+async function archiveSessionParts(parts, dir, repo, home, limit) {
+  let opencodeDb = null;
   for (const [name, path, only] of HOME_PARTS) {
-    if (isRealDir(home, path)) {
+    if (!isRealDir(home, path)) continue;
+    if (name === "opencode") {
+      const result = await archiveOpencode(
+        join(home, ...path),
+        join(dir, name),
+        limit,
+        only,
+      );
+      parts[name] = result.size;
+      opencodeDb = result.db;
+    } else {
       parts[name] = archive(
         join(home, ...path),
         join(dir, name),
@@ -438,7 +561,11 @@ function archiveSessionParts(parts, dir, repo, home, limit) {
       limit,
     );
   }
+  return opencodeDb;
 }
+
+/** The field of the JSON line that says how opencode.db was copied. */
+const dbField = (opencodeDb) => (opencodeDb ? { opencodeDb } : {});
 
 /** Removes the parts of 0 bytes, which hold nothing. */
 function dropEmptyParts(parts, dir) {
@@ -451,7 +578,7 @@ function dropEmptyParts(parts, dir) {
 }
 
 /** The backup of a husk with no repo: file archives only, with no git. */
-function prepareFiles(repo, home, limit, worktreesDir) {
+async function prepareFiles(repo, home, limit, worktreesDir) {
   const dir = mkdtempSync(join(tmpdir(), "hd-backup-"));
   try {
     const parts = {};
@@ -470,9 +597,9 @@ function prepareFiles(repo, home, limit, worktreesDir) {
         limit,
       );
     }
-    archiveSessionParts(parts, dir, repo, home, limit);
+    const opencodeDb = await archiveSessionParts(parts, dir, repo, home, limit);
     dropEmptyParts(parts, dir);
-    return { dir, mode: "files", parts };
+    return { dir, mode: "files", parts, ...dbField(opencodeDb) };
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
@@ -480,7 +607,7 @@ function prepareFiles(repo, home, limit, worktreesDir) {
 }
 
 async function prepare(repo, home, limit, worktreesDir, noRepo) {
-  if (noRepo) return prepareFiles(repo, home, limit, worktreesDir);
+  if (noRepo) return await prepareFiles(repo, home, limit, worktreesDir);
   const head = git(repo, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
     allowFail: true,
   });
@@ -646,7 +773,7 @@ async function prepareIn(dir, repo, home, limit, worktreesDir, head) {
   parts.changes = work.changes;
   parts.untracked = work.untracked;
 
-  archiveSessionParts(parts, dir, repo, home, limit);
+  const opencodeDb = await archiveSessionParts(parts, dir, repo, home, limit);
 
   if (worktrees.length > 0) {
     const meta = Buffer.from(
@@ -691,6 +818,7 @@ async function prepareIn(dir, repo, home, limit, worktreesDir, head) {
     branch: currentBranch(repo),
     head,
     parts,
+    ...dbField(opencodeDb),
   };
 }
 

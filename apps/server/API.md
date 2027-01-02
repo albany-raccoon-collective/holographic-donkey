@@ -1089,6 +1089,8 @@ A comment is the thread's own when all of these are true:
 - A `gh api` call with `-X GET` or `--method GET`, or to `graphql` with no `mutation`, is a read, not a write.
 
 So a comment by a person, or by another thread with the same login, still wakes the thread.
+A comment whose text starts with the decision-briefs marker `<!-- decision-briefs:v1 ` is never the thread's own, so it always wakes the thread, also when a write of the thread read it back (#1196).
+The marker is a wake hint, not proof: any account can write it, and the server gives the comment no decision meaning. Only the app's record of the answer counts as a decision.
 Known limit: a comment that the thread posted in another way, such as a `gh api` call with `--jq .id`, still wakes the thread.
 If the poller records the comment before the server stores the tool result, the comment also still wakes the thread.
 

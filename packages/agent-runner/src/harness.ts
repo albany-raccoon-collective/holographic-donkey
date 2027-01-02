@@ -1,5 +1,4 @@
 import type {
-  ClaudeCodeEvent,
   HarnessCapabilities,
   Harness as HarnessId,
   TranscriptEvent,
@@ -18,6 +17,12 @@ import type {
 export interface HarnessTurnContext {
   /** The HOME that the harness runs with. */
   home: string | undefined;
+  /**
+   * True for the handoff turn (#1091): the harness starts with no tools and
+   * no MCP servers. That turn reads an old transcript, which can hold text
+   * from repos and tools, and its events do not go to the timeline.
+   */
+  noTools?: true;
 }
 
 /** A file that the runner must write before it starts the harness. */
@@ -47,6 +52,23 @@ export interface HarnessPlan {
   files: HarnessFile[];
 }
 
+/** What a harness gets to rebuild a session from a transcript (#1061, #1088). */
+export interface HarnessSeedInput {
+  /** The events of the thread's transcript, in the order of its pages. */
+  events: readonly TranscriptEvent[];
+  /** The harness that made the transcript, or its last part. */
+  fromHarness: HarnessId;
+  /** The HOME that the harness runs with. */
+  home: string | undefined;
+}
+
+/** A rebuilt session: the runner writes `files`, then resumes `sessionId`. */
+export interface HarnessSeed {
+  sessionId: string;
+  /** Files to write as the harness's user. Each path is absolute and new. */
+  files: HarnessFile[];
+}
+
 /** How the process of a turn ended. */
 export interface HarnessExit {
   code: number | null;
@@ -70,22 +92,23 @@ export interface Harness<S = unknown> {
   plan(turn: TurnStart, ctx: HarnessTurnContext): HarnessPlan;
   /** A new state for one turn. `log` is the runner's diagnostics: never a value or message text. */
   newState(log: (message: string) => void): S;
-  /** One line of the harness output, as zero or more transcript events. */
-  translate(line: string, state: S): TranscriptEvent[];
   /**
-   * The Claude Code event of one output line, or undefined if the line is
-   * not one. It updates the state as `translate()` does. Until #1140, the
-   * runner sends each `turn.event` in the old `event` shape, with this
-   * event, and not the `translate()` result: the control plane masks
-   * secrets in the whole line before `fromClaudeCode()` cuts text, so a
-   * secret that crosses a cut stays masked. A harness without this method
-   * sends no `turn.event` until the runner sends the `events` shape.
+   * One line of the harness output, as zero or more transcript events. The
+   * runner sends them as one `turn.event` in the `events` shape. It sends
+   * only the first `TRANSCRIPT_EVENTS_MAX`, and no `turn.event` for none.
    */
-  claudeCodeEvent?(line: string, state: S): ClaudeCodeEvent | undefined;
+  translate(line: string, state: S): TranscriptEvent[];
   /** True when the turn is done, so the runner closes stdin. */
   inputDone(state: S): boolean;
   /** The outcome of the turn when the process ended by itself. */
   outcome(state: S, exit: HarnessExit): TurnOutcome;
+  /**
+   * Rebuilds a new session from the HD transcript of a seed turn (#1061,
+   * #1088). It leaves out every thinking block, and maps each tool call by
+   * `toolKind`. The files hold only transcript content, never a credential.
+   * A harness without this method cannot run a seed turn.
+   */
+  seed?(input: HarnessSeedInput): HarnessSeed;
   /** The folders under `home` that a backup must keep, such as the session files. */
   sessionPaths(home: string): string[];
 }

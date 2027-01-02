@@ -5,6 +5,7 @@ import {
   RERUN_FAILED_JOBS_ERROR_CODES,
   RERUN_FAILED_JOBS_LIMIT,
   RERUN_FAILED_JOBS_NOTICE_KIND,
+  RERUN_SUPERSEDED_CHECK_CONCLUSIONS,
   type RerunFailedJobsResult,
   RerunFailedJobsResultSchema,
   RerunFailedJobsToolInputSchema,
@@ -92,7 +93,17 @@ describe("rerun_failed_jobs result", () => {
 
 describe("rerun_failed_jobs rules", () => {
   test("only a failed run permits a rerun", () => {
-    expect([...RERUN_FAILED_CONCLUSIONS]).toEqual(["failure", "timed_out"]);
+    expect([...RERUN_FAILED_CONCLUSIONS]).toEqual([
+      "failure",
+      "timed_out",
+      "cancelled",
+    ]);
+  });
+
+  test("only a cancelled run needs the superseded check (#1162)", () => {
+    expect([...RERUN_SUPERSEDED_CHECK_CONCLUSIONS]).toEqual(["cancelled"]);
+    for (const c of RERUN_SUPERSEDED_CHECK_CONCLUSIONS)
+      expect(RERUN_FAILED_CONCLUSIONS as readonly string[]).toContain(c);
   });
 
   test("each error code is an ErrorCode, and the decided codes are there", () => {
@@ -101,6 +112,7 @@ describe("rerun_failed_jobs rules", () => {
     for (const code of [
       "run-not-in-project-repo",
       "run-not-failed",
+      "run-superseded",
       "rerun-limit",
       "github-permission",
     ])

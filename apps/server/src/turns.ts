@@ -54,6 +54,7 @@ import { checkAgentSend, checkOpenThreads } from "./agent-limits.ts";
 import { SenderCaps } from "./caps.ts";
 import type { AgentLimits, LifecycleSettings } from "./config.ts";
 import { type SecretBox, sha256 } from "./crypto.ts";
+import { CutMask } from "./cut-mask.ts";
 import { type Db, one, type Row } from "./db.ts";
 import { DeltaBuffers, holdFor } from "./delta-mask.ts";
 import type { ThreadEvents } from "./events.ts";
@@ -5176,22 +5177,24 @@ export class Turns {
    * thread masked (#91). The mask goes over the line as it came, and again
    * over its transcript events, so each text field of each kind is masked,
    * and a translated field that was cut cannot keep a part of a secret.
+   * The runner cuts the lines of the `events` shape before the server sees
+   * them, so a start of a value at a cut is removed too (#1140).
    */
   private async masked(
     threadId: string,
     raw: RunnerTurnEvent,
     events: TranscriptEvent[],
   ): Promise<AgentEvent> {
-    const mask = await this.secretMask(threadId);
-    const source =
-      "event" in raw
-        ? ingestTranscript({ ...raw, event: mask.json(raw.event) })
-        : events;
+    const secrets = await this.deps.secretValues(threadId);
+    const mask = new SecretMask(secrets, SERVER_MASK);
     return {
       type: "turn.event",
       turnId: raw.turnId,
       seq: raw.seq,
-      events: mask.json(source),
+      events:
+        "event" in raw
+          ? mask.json(ingestTranscript({ ...raw, event: mask.json(raw.event) }))
+          : new CutMask(secrets).events(events, mask),
     };
   }
 

@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  AgentEventSchema,
   type ClaudeCodeEvent,
   type ContentBlock,
   CreateProjectResponseSchema,
   encodeLine,
   type FakeAgentRunnerOptions,
   fromClaudeCode,
+  MASKED,
   rawEvent,
   type StreamChannel,
+  TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES,
   type TranscriptEvent,
 } from "@holographic-donkey/protocol";
 import { callTool, mcpTools } from "./mcp-tools.ts";
@@ -497,6 +500,7 @@ describe("secret mask", () => {
       ws.close();
     };
     return {
+      alice,
       threadId,
       turnId,
       frames,
@@ -601,6 +605,57 @@ describe("secret mask", () => {
       kind: "raw",
       truncated: true,
     });
+  });
+
+  test("a secret across the cut of a tool.result reads as no part of the value and no split mark (#1128)", async () => {
+    const MAX = TRANSCRIPT_TOOL_OUTPUT_MAX_BYTES;
+    // After the mask, the cut falls in the mark: `[sec`.
+    const before = "a".repeat(MAX - 4);
+    const line = toolResult("toolu_1", `${before}${SECRET}${"b".repeat(100)}`);
+    const t = await maskedSetup({ events: () => [line] });
+    await until(async () => (await turnEventRows(t.threadId)).length === 1);
+    await t.end();
+    // A row stored before #1086: the events shape, with the whole output.
+    await h.db.query(
+      `INSERT INTO turn_events (thread_id, turn_id, event)
+       VALUES ($1, $2, $3::text::jsonb)`,
+      [
+        t.threadId,
+        t.turnId,
+        JSON.stringify({
+          type: "turn.event",
+          turnId: t.turnId,
+          seq: 99,
+          events: [
+            {
+              kind: "tool.result",
+              parentCallId: null,
+              callId: "toolu_2",
+              output: `${before}${MASKED}${"b".repeat(100)}`,
+              isError: false,
+            },
+          ],
+        }),
+      ],
+    );
+    const rows = await turnEventRows(t.threadId);
+    expect(rows).toHaveLength(2);
+    expectNoSecret([
+      ...rows.map((row) => JSON.stringify(row.event)),
+      ...t.frames,
+    ]);
+    const read = await readers(t.alice, t.threadId, t.turnId);
+    expectNoSecret([JSON.stringify(read)]);
+    const events = (read.route as { events: { event: unknown }[] }).events
+      .map((e) => e.event)
+      .filter((e) => (e as { type: string }).type === "turn.event");
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      expect(AgentEventSchema.safeParse(event).success).toBe(true);
+      expect((event as { events: unknown[] }).events).toEqual([
+        expect.objectContaining({ output: before, truncated: true }),
+      ]);
+    }
   });
 
   test("the mask hides a secret in each text field of a new runner's events", async () => {

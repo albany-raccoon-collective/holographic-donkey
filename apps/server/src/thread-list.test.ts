@@ -401,6 +401,7 @@ describe("a batched list shows each user the same threads and fields (#982)", ()
           s.config.lifecycle,
           userId,
           s.turns.viewStatus,
+          s.config.webOrigin,
         );
         views.push(view);
       }
@@ -512,6 +513,7 @@ describe("a batched list shows each user the same threads and fields (#982)", ()
           .map((x) => ({
             id: x.id,
             title: x.title,
+            url: x.url,
             kind: x.kind,
             huskThreadId: x.huskThreadId,
             parentThreadId: x.parentThreadId,

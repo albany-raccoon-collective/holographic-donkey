@@ -40,9 +40,52 @@ A harness is the CLI that runs the turns of a thread (#1035, #1064).
 The runner keeps what all harnesses share: `setpriv`, the env file, `PATH`, the cgroup, the turn log, the replay, `turn.dropped`, and the `turn.*` channel.
 The runner picks the harness with `turnHarness()`: no `harness` is `claude-code`.
 A turn whose harness the runner does not have ends at once as `failed`, and no process starts.
-Until #1140, the runner sends each `turn.event` in the old `event` shape (the Claude Code line, from `claudeCodeEvent()`), not the `translate()` result.
-The control plane masks secrets in the whole line before `fromClaudeCode()` cuts text; with the `events` shape, a secret that crosses a cut would keep its start.
+The runner sends each `turn.event` in the `events` shape (#1147): the `translate()` result of one harness line, under one `seq`.
+A line that gives no event sends no `turn.event` and takes no `seq`.
+A line that gives more than `TRANSCRIPT_EVENTS_MAX` events sends only the first `TRANSCRIPT_EVENTS_MAX`, and the runner logs the count, with no text.
+The control plane removes the start of a secret at each cut of these events before it masks them (#1140, `apps/server/src/cut-mask.ts`).
 The runner does not write the `files` of a plan yet: a plan with files fails the turn as a start failure.
+
+## Seed turns
+
+A seed turn (#1061, #1086, #1088) has `seed` in `turn.start`: the runner rebuilds a new session of the turn's harness from the thread's HD transcript, then runs the turn in it.
+The runner lists `seed` in `turnStartFields` of `runner.accepts`.
+With a seed, the runner ignores `resumeSessionId` and resumes the new session.
+
+- **The turn token.** The runner runs `apiKeyHelper` as Claude Code's user, through `setpriv`, with `HD_TURN_ID` and `HD_THREAD_ID`, because the relay socket belongs to `husk` (mode 0600).
+  The helper's environment has no credential variables, and the runner drops its stderr.
+  The token stays in the runner's memory: it goes only into the `Authorization: Bearer` header, never into argv, a file, a diagnostic, or an event.
+- **The transcript.** The runner reads `GET /runner/transcript` (`TRANSCRIPT_ENDPOINT`) page by page, on the origin of `HD_MODEL_PROXY_URL`, which is the control plane's husk listener.
+  It follows no redirect, so the token cannot go to another origin.
+  Each page must parse with `TranscriptPageSchema`; a page that does not move forward, or more than 256 MiB of pages, fails the turn.
+  Each turn of the transcript starts with its `seq` 0 `prompt` item, the turn's text (#1142).
+- **The session file.** `Harness.seed()` gives the new session ID and its files, and the runner writes each file as Claude Code's user, mode 0600, and never over a file that exists (`set -C`).
+  For `claude-code`, `src/claude-code-seed.ts` writes one JSONL line for each message in `~/.claude/projects/<cwd>/<id>.jsonl`, the minimal format of #1061 H2.
+  The first user text is a note of HD: the old harness, and that earlier thinking is not carried over.
+  The file holds only transcript content: no thinking block (#1061 Q2 A), no usage, no session ID of the old harness, and no `raw` or `notice` event.
+  A tool call whose `toolKind` has a Claude Code tool (`shell` → `Bash`, `read` → `Read`, `write` → `Write`, `edit` → `Edit`), and whose input maps to that tool's input names, stays a `tool_use`; every other call, and a call with no result, becomes assistant text with its result (Q3 A).
+  Claude Code 2.1.337 in a husk has no `Grep` or `Glob` tool, so a `search` call becomes text.
+  After the last `compaction` with a `summary`, the file has the summary and the events after it.
+  A subagent's events are left out: its parent's tool call and result stay.
+- **Handoff summary (#1061 Q1 D, #1091).** When a rebuild cannot work, the runner uses a handoff summary: the pages are over `seedTranscriptMaxBytes` (256 MiB), the writer throws, or the rebuilt session is over `seedMaxTokens`, as `estimateTokens()` counts it (one token for each 4 bytes of the files).
+  The default `seedMaxTokens` is `seedMaxTokensFor(harness, model)` (#1169): the context size of the turn's model alias and harness in `CONTEXT_SIZE_TOKENS`, minus 50 000 tokens for the new turn. A null or unknown model gets 150 000.
+  Over `seedTranscriptMaxBytes`, the runner reads the rest of the pages, but keeps only the last `session` event of each harness.
+  The runner runs one handoff turn in the old harness (`seed.fromHarness`), with `--resume` of the last `session` of that harness in the transcript, and the fixed prompt `HANDOFF_PROMPT`.
+  The handoff turn has no tools and no MCP servers (`HarnessTurnContext.noTools`): for Claude Code, `NO_TOOLS_FLAGS` (`--tools=`, `--strict-mcp-config`, and an empty `--mcp-config`), no `hd` server, and no `enableAllProjectMcpServers`, so also no server of the repo's `.mcp.json`.
+  This is because it reads the old transcript, which can hold text from repos and tools, and its events do not go to the control plane.
+  `src/claude-code-seed-contract.test.ts` checks these flags with the pinned Claude Code.
+  It has the same model, effort, and env file as the turn. The runner reads the env file one time.
+  The handoff turn is a part of the seed turn: it has the seed turn's `HD_TURN_ID` and `HD_THREAD_ID`, and no credential variable, so `apiKeyHelper` gives it only the seed turn's token, and the model proxy bills it to the seed turn's sender.
+  The last text of the handoff turn (at most `TRANSCRIPT_SUMMARY_MAX_BYTES`) becomes a `compaction` summary, and `Harness.seed()` rebuilds the new session from only that summary.
+  The runner then sends one `turn.event` with a `notice` (`handoffNotice()`) as `seq` 1, so the timeline can say that the handoff ran, and the turn's own events follow from `seq` 2.
+  The runner adds the usage of the handoff turn's `result` to the usage of the turn's first `result` event (`addUsage()`), so the turn's usage counts the handoff turn.
+  A `turn.stop` during the handoff turn kills it, and the turn does not start.
+- **Failures.** If the token, a page, or the write fails, or the handoff summary fails, the turn fails with the reason "The agent runner could not rebuild the session from the thread's transcript: …", and no harness process starts.
+  The reason has no value in it.
+  A `turn.stop` during the seed ends the turn, and the harness does not start.
+- **Tests.** `src/seed.test.ts` runs seed turns with the fake Claude Code and a fake control plane (`src/test/fake-control-plane.ts`), also the handoff summary.
+  `src/claude-code-seed-contract.test.ts` runs a seed turn with the pinned Claude Code and a fake model server (`src/test/fake-anthropic.ts`), and checks the request: the messages, no thinking, and the mapped tool calls.
+  It needs Claude Code 2.1.337 as `HD_CLAUDE_PATH` or `claude` on PATH, else it prints `skipped`.
 
 ## Turns
 

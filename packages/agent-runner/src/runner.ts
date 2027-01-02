@@ -15,6 +15,7 @@ import {
   type AgentRunnerInput,
   AgentRunnerInputSchema,
   type AgentRunnerOutputLine,
+  cutUtf8,
   ENV_TOTAL_MAX_BYTES,
   type EnvEntry,
   encodeLine,
@@ -23,10 +24,18 @@ import {
   RUNNER_RESTARTED_REASON,
   type RunnerHarness,
   type RunnerTurnEvent,
+  TRANSCRIPT_ENDPOINT,
+  TRANSCRIPT_EVENTS_MAX,
+  TRANSCRIPT_PAGE_DEFAULT_LIMIT,
+  TRANSCRIPT_SUMMARY_MAX_BYTES,
+  type TranscriptEvent,
+  TranscriptPageSchema,
+  type TranscriptUsage,
   TURN_EVENT_BUFFER_MAX_BYTES,
   type TurnEnded,
   type TurnOutcome,
   type TurnResume,
+  type TurnSeed,
   type TurnStart,
   type TurnStartOptionalField,
   turnHarness,
@@ -37,8 +46,14 @@ import {
   parseAgentPath,
 } from "./agent-path.ts";
 import { claudeCodeHarness } from "./claude-code.ts";
+import { type ContextSizes, seedMaxTokensFor } from "./context-limits.ts";
 import { parseEnvFile } from "./env-file.ts";
-import type { Harness, HarnessExit } from "./harness.ts";
+import type {
+  Harness,
+  HarnessExit,
+  HarnessFile,
+  HarnessPlan,
+} from "./harness.ts";
 import { TurnEventStore, TurnLog } from "./turn-log.ts";
 
 export {
@@ -60,13 +75,91 @@ const CREDENTIAL_ENV = [
 // reports in `runner.accepts` (#336). Add a field here only with its code.
 // `turnIdEnv` needs no code: the runner sets `HD_TURN_ID` for every turn.
 // `integrations` goes into the turn's `--mcp-config` (#494). `harness`
-// picks the turn's harness (#1064).
+// picks the turn's harness (#1064). `seed` rebuilds the session from the
+// transcript before the turn (#1088).
 const ACCEPTED_TURN_START_FIELDS: TurnStartOptionalField[] = [
   "effort",
   "turnIdEnv",
   "integrations",
   "harness",
+  "seed",
 ];
+
+// The default most bytes of the JSON text of all transcript pages of one
+// seed (`seedTranscriptMaxBytes`). A larger transcript takes the handoff
+// summary (#1091).
+const SEED_TRANSCRIPT_MAX_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The fixed prompt of the handoff turn (#1061 Q1 D, #1091): one turn in the
+ * old harness's own session, when the runner cannot rebuild the new session
+ * from the whole transcript. The new session starts with its answer.
+ */
+export const HANDOFF_PROMPT = [
+  "HD is moving this thread to a new agent session, and the new session cannot hold the whole history.",
+  "Write a handoff summary for the agent that continues this thread.",
+  "Do not use tools. Do not do more work.",
+  "Give the goal and each request of the users, the decisions and their reasons, the work that is done (with file paths, branches, commits, and pull requests), the commands and checks that ran and their results, the open problems and failures, and the next steps.",
+  "Write only the summary.",
+].join("\n");
+
+/** The text of the `notice` that the runner sends when the handoff summary ran (#1091). */
+export function handoffNotice(newHarness: string, oldHarness: string): string {
+  return `The agent runner could not rebuild the ${newHarness} session from the whole transcript, so the session starts from a handoff summary that ${oldHarness} wrote.`;
+}
+
+/**
+ * The sum of two usages, for the handoff turn's usage in the turn's `result`
+ * (#1091). An optional count is in the sum when either usage has it.
+ */
+export function addUsage(
+  a: TranscriptUsage,
+  b: TranscriptUsage,
+): TranscriptUsage {
+  const sum: TranscriptUsage = {
+    input: a.input + b.input,
+    output: a.output + b.output,
+  };
+  for (const key of ["cacheRead", "cacheWrite", "reasoning"] as const) {
+    if (a[key] !== undefined || b[key] !== undefined) {
+      sum[key] = (a[key] ?? 0) + (b[key] ?? 0);
+    }
+  }
+  return sum;
+}
+
+/**
+ * The estimated tokens of the files of a rebuilt session: one token for each
+ * 4 bytes. The file format adds bytes that the model does not get, so the
+ * estimate is high, not low.
+ */
+export function estimateTokens(files: readonly HarnessFile[]): number {
+  let bytes = 0;
+  for (const file of files) bytes += Buffer.byteLength(file.content);
+  return Math.ceil(bytes / 4);
+}
+
+// The most bytes that the runner reads from `apiKeyHelper`.
+const TOKEN_OUTPUT_MAX_BYTES = 4096;
+
+// A turn token as it may go into an `Authorization` header: visible ASCII
+// only, so a helper's output cannot add a header line.
+const TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
+
+// Runs as Claude Code's user: writes stdin to the new file $1, with mode
+// 0600. `set -C` makes the write fail if $1 exists, also as a symbolic link.
+const WRITE_NEW_FILE =
+  'umask 077 && mkdir -p -- "$(dirname -- "$1")" && set -C && exec cat > "$1"';
+
+const SEED_FAILED_REASON =
+  "The agent runner could not rebuild the session from the thread's transcript";
+
+/** What `seedSession()` gives. */
+type SeedResult =
+  | { ok: true; sessionId: string }
+  | { ok: false; reason: string }
+  /** The rebuild cannot work, so the handoff summary must run (#1091). */
+  | { ok: "handoff"; why: string; fromSessionId: string | undefined };
 
 // The most bytes of `envFile` the runner reads: more than 200 entries (100
 // personal and 100 project secrets) of the longest name and value can take.
@@ -154,6 +247,26 @@ export interface AgentRunnerOptions {
   /** Diagnostics. Never gets a token or message text. */
   log?: (message: string) => void;
   /**
+   * The control plane's husk listener, where the runner reads the
+   * transcript of a seed turn (`TRANSCRIPT_ENDPOINT`). Default: the origin
+   * of `anthropicBaseUrl`, because the model proxy is on the same listener.
+   */
+  controlPlaneUrl?: string;
+  /** How long the seed of a turn can take: the token, the pages, and the write. Default 5 minutes. */
+  seedTimeoutMs?: number;
+  /**
+   * The most bytes of the JSON text of all transcript pages of one seed.
+   * Over it, the runner uses the handoff summary (#1091). Default 256 MiB.
+   */
+  seedTranscriptMaxBytes?: number;
+  /**
+   * The most tokens of a rebuilt session (`estimateTokens()`). Over it, the
+   * runner uses the handoff summary (#1091). Default: the limit of the turn's model and harness (`seedMaxTokensFor()`, #1169).
+   */
+  seedMaxTokens?: number;
+  /** The context sizes for `seedMaxTokensFor()`. Default `CONTEXT_SIZE_TOKENS`. Only for tests. */
+  contextSizes?: ContextSizes;
+  /**
    * The harnesses that the runner can run (#1064). Default: only
    * `claude-code`, made from `claudePath`, `cwd`, `anthropicBaseUrl`,
    * `apiKeyHelper`, and `extraArgs`.
@@ -180,6 +293,17 @@ interface RunningTurn {
   ended: boolean;
   /** Set when the process never started, such as a missing executable. */
   spawnFailed?: boolean;
+  /**
+   * The usage of the handoff turn (#1091), which the runner adds to the
+   * usage of the turn's first `result` event, then clears.
+   */
+  handoffUsage?: TranscriptUsage;
+}
+
+/** The process of a harness and its cgroup (`spawnHarness`). */
+interface SpawnedHarness {
+  child: ChildProcess;
+  cgroup?: string;
 }
 
 /** A turn whose `envFile` read has not finished, so it has no process yet. */
@@ -467,18 +591,663 @@ export class AgentRunner {
       });
       return;
     }
-    if (!this.options.envFile) {
+    const envFile = this.options.envFile;
+    if (!start.seed && !envFile) {
       this.launch(start, harness);
       return;
     }
     const turn: StartingTurn = { ended: false, cancel: () => {} };
     this.starting.set(start.turnId, turn);
-    void this.readEnvFile(start.turnId, this.options.envFile, turn).then(
-      (entries) => {
+    void (async () => {
+      let launchStart = start;
+      let entries: EnvEntry[] | undefined;
+      let entriesRead = false;
+      let seq = 0;
+      let handoffUsage: TranscriptUsage | undefined;
+      const fail = (reason: string) => {
         this.starting.delete(start.turnId);
-        if (!turn.ended) this.launch(start, harness, entries);
-      },
+        turn.ended = true;
+        this.diag(
+          `turn ${start.turnId}: could not rebuild the session: ${reason}`,
+        );
+        this.end(start.turnId, {
+          status: "failed",
+          reason: `${SEED_FAILED_REASON}: ${reason}.`,
+        });
+      };
+      if (start.seed) {
+        const seed = start.seed;
+        const seeded: SeedResult = await this.seedSession(
+          start,
+          seed,
+          harness,
+          turn,
+        ).catch((error: Error) => ({
+          ok: false as const,
+          reason: `an error happened (${error.name})`,
+        }));
+        if (turn.ended) {
+          this.starting.delete(start.turnId);
+          return;
+        }
+        if (seeded.ok === false) {
+          fail(seeded.reason);
+          return;
+        }
+        let sessionId: string;
+        if (seeded.ok === "handoff") {
+          // The handoff turn runs in the husk like the turn itself, so it
+          // gets the same environment file.
+          entries = envFile
+            ? await this.readEnvFile(start.turnId, envFile, turn)
+            : undefined;
+          entriesRead = true;
+          if (turn.ended) {
+            this.starting.delete(start.turnId);
+            return;
+          }
+          this.diag(
+            `turn ${start.turnId}: the handoff summary runs, because ${seeded.why}`,
+          );
+          const handed = await this.handoffSession(
+            start,
+            seed,
+            harness,
+            seeded.fromSessionId,
+            entries,
+            turn,
+          ).catch((error: Error) => ({
+            ok: false as const,
+            reason: `an error happened (${error.name})`,
+          }));
+          if (turn.ended) {
+            this.starting.delete(start.turnId);
+            return;
+          }
+          if (!handed.ok) {
+            fail(
+              `${seeded.why}, and the handoff summary failed: ${handed.reason}`,
+            );
+            return;
+          }
+          sessionId = handed.sessionId;
+          handoffUsage = handed.usage;
+          // The control plane learns that the handoff ran, so the timeline
+          // can say it.
+          const old = this.harnesses.get(seed.fromHarness);
+          this.sendEvents(start.turnId, ++seq, [
+            {
+              kind: "notice",
+              parentCallId: null,
+              text: handoffNotice(harness.name, old?.name ?? seed.fromHarness),
+            },
+          ]);
+        } else {
+          sessionId = seeded.sessionId;
+        }
+        // The contract: with a seed, the runner ignores `resumeSessionId`.
+        launchStart = { ...start, resumeSessionId: sessionId };
+      }
+      if (!entriesRead) {
+        entries = envFile
+          ? await this.readEnvFile(start.turnId, envFile, turn)
+          : undefined;
+      }
+      this.starting.delete(start.turnId);
+      if (!turn.ended) {
+        this.launch(launchStart, harness, entries, seq, handoffUsage);
+      }
+    })();
+  }
+
+  /**
+   * Rebuilds the session of a seed turn (#1061, #1088): gets the turn token
+   * from `apiKeyHelper` as Claude Code's user, reads the transcript from the
+   * control plane with it, has the harness write the session, and writes
+   * its files as Claude Code's user. The token stays in memory: it goes
+   * only into the `Authorization` header, never into argv, a file, a
+   * diagnostic, or an event. The reason of a failure has no value in it.
+   */
+  private async seedSession(
+    start: TurnStart,
+    seed: TurnSeed,
+    harness: Harness,
+    turn: StartingTurn,
+  ): Promise<SeedResult> {
+    const seedHarness = harness.seed?.bind(harness);
+    if (!seedHarness) {
+      return {
+        ok: false,
+        reason: `the ${harness.name} harness cannot rebuild a session`,
+      };
+    }
+    const controller = new AbortController();
+    const signal = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(this.options.seedTimeoutMs ?? 5 * 60_000),
+    ]);
+    turn.cancel = () => controller.abort();
+    try {
+      const token = await this.turnToken(start, signal);
+      if (!token.ok) return token;
+      const read = await this.readTranscript(seed, token.token, signal);
+      if (!read.ok) return read;
+      const handoff = (why: string): SeedResult => ({
+        ok: "handoff",
+        why,
+        fromSessionId: read.sessions.get(seed.fromHarness),
+      });
+      if (read.tooLarge !== undefined) {
+        return handoff(`the transcript has more than ${read.tooLarge} bytes`);
+      }
+      let seeded: ReturnType<typeof seedHarness>;
+      try {
+        seeded = seedHarness({
+          events: read.events,
+          fromHarness: seed.fromHarness,
+          home: this.harnessHome(),
+        });
+      } catch (error) {
+        return handoff(
+          `the ${harness.name} writer failed (${(error as Error).message})`,
+        );
+      }
+      const maxTokens =
+        this.options.seedMaxTokens ??
+        seedMaxTokensFor(harness.id, start.model, this.options.contextSizes);
+      const tokens = estimateTokens(seeded.files);
+      if (tokens > maxTokens) {
+        return handoff(
+          `the rebuilt session has about ${tokens} tokens, more than ${maxTokens}`,
+        );
+      }
+      const written = await this.writeNewFiles(seeded.files, signal);
+      if (!written.ok) return written;
+      return { ok: true, sessionId: seeded.sessionId };
+    } finally {
+      turn.cancel = () => {};
+    }
+  }
+
+  /** The HOME that the harness runs with. */
+  private harnessHome(): string | undefined {
+    return (
+      this.options.claudeUser?.home ?? (this.options.env ?? process.env).HOME
     );
+  }
+
+  /** Writes the files of a rebuilt session, each as a new file. */
+  private async writeNewFiles(
+    files: readonly HarnessFile[],
+    signal: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    for (const file of files) {
+      const written = await this.writeNewFile(file, signal);
+      if (!written.ok) return written;
+    }
+    return { ok: true };
+  }
+
+  /**
+   * The handoff summary (#1061 Q1 D, #1091): runs one turn with
+   * `HANDOFF_PROMPT` in the old harness's own session, then rebuilds the new
+   * session from only its answer. The handoff turn is a part of the seed
+   * turn: it has the seed turn's `HD_TURN_ID`, so `apiKeyHelper` gives it
+   * the seed turn's token, and the model proxy bills it to the seed turn's
+   * sender. It gets no other credential.
+   */
+  private async handoffSession(
+    start: TurnStart,
+    seed: TurnSeed,
+    harness: Harness,
+    fromSessionId: string | undefined,
+    entries: EnvEntry[] | undefined,
+    turn: StartingTurn,
+  ): Promise<
+    | { ok: true; sessionId: string; usage: TranscriptUsage | undefined }
+    | { ok: false; reason: string }
+  > {
+    const old = this.harnesses.get(seed.fromHarness);
+    if (!old) {
+      return {
+        ok: false,
+        reason: `the runner has no ${seed.fromHarness} harness`,
+      };
+    }
+    if (fromSessionId === undefined) {
+      return {
+        ok: false,
+        reason: `the transcript has no ${old.name} session`,
+      };
+    }
+    const seedHarness = harness.seed?.bind(harness);
+    if (!seedHarness) {
+      return {
+        ok: false,
+        reason: `the ${harness.name} harness cannot rebuild a session`,
+      };
+    }
+    const summary = await this.runHandoffTurn(
+      start,
+      old,
+      fromSessionId,
+      entries,
+      turn,
+    );
+    if (!summary.ok || turn.ended) {
+      return summary.ok
+        ? { ok: false, reason: "the turn was stopped" }
+        : summary;
+    }
+    let seeded: ReturnType<typeof seedHarness>;
+    try {
+      seeded = seedHarness({
+        events: [
+          {
+            kind: "compaction",
+            parentCallId: null,
+            phase: "end",
+            trigger: "handoff",
+            summary: summary.summary,
+          },
+        ],
+        fromHarness: seed.fromHarness,
+        home: this.harnessHome(),
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `the ${harness.name} writer failed (${(error as Error).message})`,
+      };
+    }
+    const controller = new AbortController();
+    const signal = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(this.options.seedTimeoutMs ?? 5 * 60_000),
+    ]);
+    turn.cancel = () => controller.abort();
+    try {
+      const written = await this.writeNewFiles(seeded.files, signal);
+      if (!written.ok) return written;
+      return { ok: true, sessionId: seeded.sessionId, usage: summary.usage };
+    } finally {
+      turn.cancel = () => {};
+    }
+  }
+
+  /**
+   * Runs the handoff turn in the old harness, as Claude Code's user, through
+   * `spawnHarness()`, so it has the seed turn's IDs and no credential
+   * variable. Its events do not go to the control plane: only its last text
+   * goes into the new session. A stop of the turn kills it.
+   */
+  private runHandoffTurn(
+    start: TurnStart,
+    old: Harness,
+    sessionId: string,
+    entries: EnvEntry[] | undefined,
+    turn: StartingTurn,
+  ): Promise<
+    | { ok: true; summary: string; usage: TranscriptUsage | undefined }
+    | { ok: false; reason: string }
+  > {
+    const handoffStart: TurnStart = {
+      ...start,
+      text: HANDOFF_PROMPT,
+      resumeSessionId: sessionId,
+      harness: old.id,
+      seed: undefined,
+      integrations: undefined,
+    };
+    const plan = old.plan(handoffStart, {
+      home: this.harnessHome(),
+      noTools: true,
+    });
+    if (plan.files.length > 0) {
+      return Promise.resolve({
+        ok: false,
+        reason: "the runner cannot write the files of its plan",
+      });
+    }
+    const state = old.newState((message) =>
+      this.diag(`turn ${start.turnId}: handoff: ${message}`),
+    );
+    let spawned: SpawnedHarness;
+    try {
+      spawned = this.spawnHarness(handoffStart, plan, entries);
+    } catch (error) {
+      return Promise.resolve({
+        ok: false,
+        reason: `${old.name} could not start (${(error as Error).message})`,
+      });
+    }
+    const { child, cgroup } = spawned;
+    return new Promise((resolve) => {
+      let lastText: string | undefined;
+      let resultText: string | undefined;
+      let usage: TranscriptUsage | undefined;
+      let spawnFailed = false;
+      const lines = new LineDecoder();
+      child.stdout?.on("data", (chunk: Buffer) => {
+        for (const line of lines.push(chunk)) {
+          for (const event of old.translate(line, state)) {
+            if (event.parentCallId !== null) continue;
+            if (event.kind === "text" && event.text.trim().length > 0) {
+              lastText = event.text;
+            } else if (event.kind === "result") {
+              if (event.text) resultText = event.text;
+              if (event.usage) {
+                usage = usage ? addUsage(usage, event.usage) : event.usage;
+              }
+            }
+          }
+          if (old.inputDone(state)) child.stdin?.end();
+        }
+      });
+      // Its stderr can hold a value, so the runner drops it.
+      child.stderr?.on("data", () => {});
+      child.stdin?.on("error", () => {});
+      child.on("error", () => {
+        if (child.pid === undefined) spawnFailed = true;
+      });
+      turn.cancel = () => this.kill(spawned);
+      child.on("close", (code, signal) => {
+        turn.cancel = () => {};
+        if (cgroup) removeCgroup(cgroup);
+        if (turn.ended) {
+          resolve({ ok: false, reason: "the turn was stopped" });
+          return;
+        }
+        const outcome = old.outcome(state, { code, signal, spawnFailed });
+        if (outcome.status !== "completed") {
+          resolve({
+            ok: false,
+            reason: `the ${old.name} turn did not complete`,
+          });
+          return;
+        }
+        const summary = lastText ?? resultText;
+        if (summary === undefined) {
+          resolve({
+            ok: false,
+            reason: `the ${old.name} turn gave no summary`,
+          });
+          return;
+        }
+        resolve({
+          ok: true,
+          summary: cutUtf8(summary, TRANSCRIPT_SUMMARY_MAX_BYTES),
+          usage,
+        });
+      });
+      child.stdin?.write(plan.stdin);
+    });
+  }
+
+  /** The turn token from `apiKeyHelper`, run as Claude Code's user with `HD_TURN_ID`. */
+  private async turnToken(
+    start: TurnStart,
+    signal: AbortSignal,
+  ): Promise<{ ok: true; token: string } | { ok: false; reason: string }> {
+    const user = this.options.claudeUser;
+    const env: Record<string, string | undefined> = {
+      ...(this.options.env ?? process.env),
+      HD_THREAD_ID: start.threadId,
+      HD_TURN_ID: start.turnId,
+    };
+    for (const name of CREDENTIAL_ENV) delete env[name];
+    if (user) env.HOME = user.home;
+    const [command, args] = this.asClaudeUser("sh", [
+      "-c",
+      this.options.apiKeyHelper,
+    ]);
+    const run = await this.runHelper(command, args, {
+      env,
+      maxStdout: TOKEN_OUTPUT_MAX_BYTES,
+      signal,
+    });
+    if (!run.ok) return { ok: false, reason: `apiKeyHelper ${run.reason}` };
+    if (run.code !== 0) {
+      return {
+        ok: false,
+        reason: `apiKeyHelper failed (${run.signal ? `signal ${run.signal}` : `exit code ${run.code}`})`,
+      };
+    }
+    const token = run.stdout.toString("utf8").split("\n")[0]?.trim() ?? "";
+    if (!TOKEN_PATTERN.test(token)) {
+      return { ok: false, reason: "apiKeyHelper printed no turn token" };
+    }
+    return { ok: true, token };
+  }
+
+  /** All events of the transcript of a seed, page by page. */
+  private async readTranscript(
+    seed: TurnSeed,
+    token: string,
+    signal: AbortSignal,
+  ): Promise<
+    | {
+        ok: true;
+        events: TranscriptEvent[];
+        /** The last session ID of each harness in the transcript. */
+        sessions: Map<string, string>;
+        /** The byte limit, when the pages are over it. `events` is then empty. */
+        tooLarge?: number;
+      }
+    | { ok: false; reason: string }
+  > {
+    let base: URL;
+    try {
+      base = new URL(
+        this.options.controlPlaneUrl ??
+          new URL(this.options.anthropicBaseUrl).origin,
+      );
+    } catch {
+      return { ok: false, reason: "the control plane URL is not valid" };
+    }
+    if (base.protocol !== "http:" && base.protocol !== "https:") {
+      return { ok: false, reason: "the control plane URL is not HTTP" };
+    }
+    let events: TranscriptEvent[] = [];
+    const sessions = new Map<string, string>();
+    let tooLarge: number | undefined;
+    let after: string | undefined;
+    let bytes = 0;
+    for (let page = 1; ; page++) {
+      const url = new URL(TRANSCRIPT_ENDPOINT.path, base);
+      url.searchParams.set("ref", seed.transcriptRef);
+      if (after !== undefined) url.searchParams.set("after", after);
+      url.searchParams.set("limit", String(TRANSCRIPT_PAGE_DEFAULT_LIMIT));
+      let text: string;
+      try {
+        const response = await fetch(url, {
+          method: TRANSCRIPT_ENDPOINT.method,
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/json",
+          },
+          // The token must not follow a redirect to another origin.
+          redirect: "error",
+          signal,
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          return {
+            ok: false,
+            reason: `the control plane answered HTTP ${response.status} for transcript page ${page}`,
+          };
+        }
+        text = await response.text();
+      } catch (error) {
+        return {
+          ok: false,
+          reason: signal.aborted
+            ? "the transcript did not arrive in time"
+            : `transcript page ${page} could not be read (${(error as Error).name})`,
+        };
+      }
+      bytes += Buffer.byteLength(text);
+      const maxBytes =
+        this.options.seedTranscriptMaxBytes ?? SEED_TRANSCRIPT_MAX_BYTES;
+      if (bytes > maxBytes && tooLarge === undefined) {
+        // The handoff summary needs the last session of the old harness, so
+        // the runner reads the rest of the pages, but keeps no events.
+        tooLarge = maxBytes;
+        events = [];
+      }
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        return { ok: false, reason: `transcript page ${page} is not JSON` };
+      }
+      const parsed = TranscriptPageSchema.safeParse(json);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          reason: `transcript page ${page} does not match the contract`,
+        };
+      }
+      for (const item of parsed.data.items) {
+        const event = item.event;
+        if (event.kind === "session" && event.parentCallId === null) {
+          sessions.set(event.harness, event.sessionId);
+        }
+        if (tooLarge === undefined) events.push(event);
+      }
+      const next = parsed.data.nextCursor;
+      if (next === null) return { ok: true, events, sessions, tooLarge };
+      if (next === after || parsed.data.items.length === 0) {
+        return {
+          ok: false,
+          reason: `transcript page ${page} does not move forward`,
+        };
+      }
+      after = next;
+    }
+  }
+
+  /** Writes a new file as Claude Code's user, with mode 0600. */
+  private async writeNewFile(
+    file: HarnessFile,
+    signal: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const [command, args] = this.asClaudeUser("sh", [
+      "-c",
+      WRITE_NEW_FILE,
+      "sh",
+      file.path,
+    ]);
+    const run = await this.runHelper(command, args, {
+      env: this.options.env ?? process.env,
+      stdin: file.content,
+      maxStdout: 0,
+      signal,
+    });
+    if (!run.ok) return { ok: false, reason: `the session file ${run.reason}` };
+    if (run.code !== 0) {
+      return {
+        ok: false,
+        reason: `the session file could not be written (${run.signal ? `signal ${run.signal}` : `exit code ${run.code}`})`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Runs a short helper in its own process group, and gives its stdout (at
+   * most `maxStdout` bytes). Its stderr is dropped, because it can hold a
+   * value. An abort, or a stop of the turn, kills its group.
+   */
+  private runHelper(
+    command: string,
+    args: string[],
+    options: {
+      env: Record<string, string | undefined>;
+      stdin?: string;
+      maxStdout: number;
+      signal: AbortSignal;
+    },
+  ): Promise<
+    | {
+        ok: true;
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        stdout: Buffer;
+      }
+    | { ok: false; reason: string }
+  > {
+    return new Promise((resolve) => {
+      if (options.signal.aborted) {
+        resolve({ ok: false, reason: "was stopped" });
+        return;
+      }
+      let helper: ChildProcess;
+      try {
+        helper = spawn(command, args, {
+          cwd: this.options.cwd,
+          env: options.env,
+          stdio: [
+            options.stdin === undefined ? "ignore" : "pipe",
+            "pipe",
+            "ignore",
+          ],
+          detached: true,
+        });
+      } catch (error) {
+        resolve({
+          ok: false,
+          reason: `could not start (${(error as Error).message})`,
+        });
+        return;
+      }
+      let done = false;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const kill = () => {
+        if (helper.pid !== undefined) this.signal(helper.pid, "SIGKILL");
+      };
+      const finish = (
+        result:
+          | {
+              ok: true;
+              code: number | null;
+              signal: NodeJS.Signals | null;
+              stdout: Buffer;
+            }
+          | { ok: false; reason: string },
+      ) => {
+        if (done) return;
+        done = true;
+        options.signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = () => {
+        kill();
+        finish({ ok: false, reason: "was stopped or took too long" });
+      };
+      // A stop of the turn aborts the signal (`seedSession`).
+      options.signal.addEventListener("abort", onAbort);
+      helper.stdout?.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > options.maxStdout) {
+          kill();
+          finish({ ok: false, reason: "printed too much" });
+          return;
+        }
+        chunks.push(chunk);
+      });
+      helper.on("error", (error) => {
+        finish({ ok: false, reason: `could not start (${error.message})` });
+      });
+      helper.on("close", (code, signal) => {
+        finish({ ok: true, code, signal, stdout: Buffer.concat(chunks) });
+      });
+      if (options.stdin !== undefined) {
+        helper.stdin?.on("error", () => {});
+        helper.stdin?.end(options.stdin);
+      }
+    });
   }
 
   /**
@@ -486,27 +1255,16 @@ export class AgentRunner {
    * an `envFile`) or a `pathFile`, a `perl` step after `setpriv` reads them
    * and the PATH on fd 3, puts them in the environment, and runs the
    * harness. The runner's own values are reserved names, so no entry can
-   * change them.
+   * change them. `seq` is the last `turn.event` seq that the runner already
+   * sent for the turn, such as the handoff notice (#1091).
    */
   private launch(
     start: TurnStart,
     harness: Harness,
     fileEntries?: EnvEntry[],
+    seq = 0,
+    handoffUsage?: TranscriptUsage,
   ): void {
-    // PATH is a reserved name, so no file entry has it. It reaches the
-    // harness through the `perl` step, after `setpriv`: a husk folder in the
-    // spawn's PATH would let `husk` choose what the runner starts with its
-    // capabilities.
-    const path = this.agentPath(start.turnId);
-    // The runner ignores `start.ghToken` (#1003): the turn's gh token never
-    // goes into the harness's environment. The husk's gh wrapper gets it
-    // from the relay for each command (#269).
-    const turnEntries: EnvEntry[] =
-      path === undefined ? [] : [{ name: "PATH", value: path }];
-    const entries =
-      turnEntries.length === 0
-        ? fileEntries
-        : [...(fileEntries ?? []), ...turnEntries];
     const user = this.options.claudeUser;
     const baseEnv = this.options.env ?? process.env;
     const plan = harness.plan(start, { home: user?.home ?? baseEnv.HOME });
@@ -528,6 +1286,91 @@ export class AgentRunner {
       cannotStart("the runner cannot write the files of its plan");
       return;
     }
+    let spawned: SpawnedHarness;
+    try {
+      spawned = this.spawnHarness(start, plan, fileEntries);
+    } catch (error) {
+      cannotStart((error as Error).message);
+      return;
+    }
+    const { child, cgroup } = spawned;
+    const turn: RunningTurn = {
+      start,
+      harness,
+      state,
+      child,
+      seq,
+      cgroup,
+      ended: false,
+      handoffUsage,
+    };
+    this.running.set(start.turnId, turn);
+
+    const lines = new LineDecoder();
+    child.stdout?.on("data", (chunk: Buffer) => {
+      for (const line of lines.push(chunk)) this.onHarnessLine(turn, line);
+    });
+    let stderrTail = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
+    });
+    child.stdin?.on("error", () => {});
+    child.on("error", (error) => {
+      if (child.pid === undefined) turn.spawnFailed = true;
+      this.diag(
+        `turn ${start.turnId}: could not start ${harness.name}: ${error.message}`,
+      );
+    });
+    child.on("close", (code, signal) => {
+      this.running.delete(start.turnId);
+      // A tool can outlive a turn that ended by itself. Its cgroup stays
+      // until the unit stops.
+      if (cgroup) removeCgroup(cgroup);
+      if (turn.ended) return;
+      turn.ended = true;
+      const exit: HarnessExit = {
+        code,
+        signal,
+        spawnFailed: turn.spawnFailed === true,
+      };
+      if (!harness.inputDone(state) && stderrTail)
+        this.diag(
+          `turn ${start.turnId}: ${harness.name} stderr: ${stderrTail.trim()}`,
+        );
+      this.end(start.turnId, harness.outcome(state, exit));
+    });
+
+    child.stdin?.write(plan.stdin);
+  }
+
+  /**
+   * Starts the process of a plan as Claude Code's user, in its own process
+   * group and, with `cgroupDir`, in a new cgroup. The environment has the
+   * turn's `HD_THREAD_ID` and `HD_TURN_ID`, and no credential variable, so
+   * the harness gets only the turn token of `start.turnId` from
+   * `apiKeyHelper`. Throws if the process cannot start.
+   */
+  private spawnHarness(
+    start: TurnStart,
+    plan: HarnessPlan,
+    fileEntries?: EnvEntry[],
+  ): SpawnedHarness {
+    // PATH is a reserved name, so no file entry has it. It reaches the
+    // harness through the `perl` step, after `setpriv`: a husk folder in the
+    // spawn's PATH would let `husk` choose what the runner starts with its
+    // capabilities.
+    const path = this.agentPath(start.turnId);
+    // The runner ignores `start.ghToken` (#1003): the turn's gh token never
+    // goes into the harness's environment. The husk's gh wrapper gets it
+    // from the relay for each command (#269).
+    const turnEntries: EnvEntry[] =
+      path === undefined ? [] : [{ name: "PATH", value: path }];
+    const entries =
+      turnEntries.length === 0
+        ? fileEntries
+        : [...(fileEntries ?? []), ...turnEntries];
+    const user = this.options.claudeUser;
+    const baseEnv = this.options.env ?? process.env;
     const env: Record<string, string | undefined> = {
       ...baseEnv,
       ...plan.env,
@@ -581,19 +1424,8 @@ export class AgentRunner {
       });
     } catch (error) {
       if (cgroup) removeCgroup(cgroup);
-      cannotStart((error as Error).message);
-      return;
+      throw error;
     }
-    const turn: RunningTurn = {
-      start,
-      harness,
-      state,
-      child,
-      seq: 0,
-      cgroup,
-      ended: false,
-    };
-    this.running.set(start.turnId, turn);
     if (entries) {
       const pipe = child.stdio[3] as Writable;
       // EPIPE if the step exits before it reads, for example if perl is missing.
@@ -602,42 +1434,7 @@ export class AgentRunner {
         entries.map(({ name, value }) => `${name}\0${value}\0`).join(""),
       );
     }
-
-    const lines = new LineDecoder();
-    child.stdout?.on("data", (chunk: Buffer) => {
-      for (const line of lines.push(chunk)) this.onHarnessLine(turn, line);
-    });
-    let stderrTail = "";
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
-    });
-    child.stdin?.on("error", () => {});
-    child.on("error", (error) => {
-      if (child.pid === undefined) turn.spawnFailed = true;
-      this.diag(
-        `turn ${start.turnId}: could not start ${harness.name}: ${error.message}`,
-      );
-    });
-    child.on("close", (code, signal) => {
-      this.running.delete(start.turnId);
-      // A tool can outlive a turn that ended by itself. Its cgroup stays
-      // until the unit stops.
-      if (cgroup) removeCgroup(cgroup);
-      if (turn.ended) return;
-      turn.ended = true;
-      const exit: HarnessExit = {
-        code,
-        signal,
-        spawnFailed: turn.spawnFailed === true,
-      };
-      if (!harness.inputDone(state) && stderrTail)
-        this.diag(
-          `turn ${start.turnId}: ${harness.name} stderr: ${stderrTail.trim()}`,
-        );
-      this.end(start.turnId, harness.outcome(state, exit));
-    });
-
-    child.stdin?.write(plan.stdin);
+    return { child, cgroup };
   }
 
   /**
@@ -800,27 +1597,56 @@ export class AgentRunner {
     if (turn.ended) return;
     const { turnId } = turn.start;
     this.options.onHarnessLine?.(turnId, line);
-    // The old `event` shape, not the `translate()` result, until #1140: the
-    // control plane masks secrets in the whole Claude Code line, then cuts
-    // text in `fromClaudeCode()`. A cut before the mask would leave the start
-    // of a secret that crosses the cut.
-    const event = turn.harness.claudeCodeEvent?.(line, turn.state);
-    if (event) {
-      const turnEvent: RunnerTurnEvent = {
-        type: "turn.event",
-        turnId,
-        seq: ++turn.seq,
-        event,
-      };
-      // The event reaches the disk before it is sent, so a disconnect or
-      // runner restart cannot lose it (up to eventBufferMaxBytes).
-      this.events.append(turnEvent);
-      if (this.channel?.liveTurns.has(turnId)) {
-        this.emitTo(this.channel, turnEvent);
-      }
+    // The `events` shape: the transcript events of one line, under one
+    // `seq`. The control plane removes a start of a secret at each cut of
+    // these events before it masks them (#1140). A line with no event takes
+    // no `seq`.
+    let events = turn.harness.translate(line, turn.state);
+    const handoffUsage = turn.handoffUsage;
+    if (handoffUsage && events.some((event) => event.kind === "result")) {
+      // The handoff turn is a part of this turn, so its usage counts in the
+      // turn's usage, such as for the cost notice of a switch (#1061 Q4 A).
+      turn.handoffUsage = undefined;
+      events = events.map((event) =>
+        event.kind === "result"
+          ? {
+              ...event,
+              usage: event.usage
+                ? addUsage(event.usage, handoffUsage)
+                : handoffUsage,
+            }
+          : event,
+      );
     }
+    if (events.length > TRANSCRIPT_EVENTS_MAX) {
+      this.diag(
+        `turn ${turnId}: a harness line gave ${events.length} events; the runner sends the first ${TRANSCRIPT_EVENTS_MAX}`,
+      );
+      events.length = TRANSCRIPT_EVENTS_MAX;
+    }
+    if (events.length > 0) this.sendEvents(turnId, ++turn.seq, events);
     // One message per process: closing stdin lets the harness exit cleanly.
     if (turn.harness.inputDone(turn.state)) turn.child.stdin?.end();
+  }
+
+  /** Sends one `turn.event` in the `events` shape. */
+  private sendEvents(
+    turnId: string,
+    seq: number,
+    events: TranscriptEvent[],
+  ): void {
+    const turnEvent: RunnerTurnEvent = {
+      type: "turn.event",
+      turnId,
+      seq,
+      events,
+    };
+    // The event reaches the disk before it is sent, so a disconnect or
+    // runner restart cannot lose it (up to eventBufferMaxBytes).
+    this.events.append(turnEvent);
+    if (this.channel?.liveTurns.has(turnId)) {
+      this.emitTo(this.channel, turnEvent);
+    }
   }
 
   private stop(turnId: string, outcome: TurnOutcome): void {
@@ -839,7 +1665,7 @@ export class AgentRunner {
    * its leader: a tool that ignores SIGTERM stays after Claude Code exits.
    * A tool in a new session is not in the group, but it is in the cgroup.
    */
-  private kill(turn: RunningTurn): void {
+  private kill(turn: SpawnedHarness): void {
     const group = turn.child.pid;
     if (group === undefined) return;
     this.signal(group, "SIGTERM");

@@ -92,6 +92,8 @@ export async function threadView(
   viewerId: string | null,
   /** The deletes that run (#780) and the host status (#761) of husks. */
   status: HuskViewStatus,
+  /** The server's `WEB_ORIGIN`, for the view's `url` (#1135). */
+  webOrigin: string,
   wakesAt?: Date,
 ): Promise<Thread | undefined> {
   const row = await one(db, `${VIEW_ROW_SQL} WHERE t.id = $1`, [threadId]);
@@ -137,6 +139,7 @@ export async function threadView(
     settings,
     viewerId,
     status,
+    webOrigin,
     wakesAt && {
       pendingWakeups: await pendingWakeups(db, threadId),
       threadSubscriptions: await threadSubscriptions(db, threadId, wakesAt),
@@ -156,6 +159,7 @@ export async function threadViews(
   settings: LifecycleSettings,
   viewerId: string | null,
   status: HuskViewStatus,
+  webOrigin: string,
 ): Promise<Map<string, Thread>> {
   const views = new Map<string, Thread>();
   if (threadIds.length === 0) return views;
@@ -231,6 +235,7 @@ export async function threadViews(
         settings,
         viewerId,
         status,
+        webOrigin,
       ),
     );
   }
@@ -273,6 +278,15 @@ function groupBy(rows: Row[]): Map<string, Row[]> {
 }
 
 /** The data of one thread view, from `threadView` or `threadViews`. */
+/**
+ * The page of the thread `threadId` in the web UI (#1135):
+ * `<webOrigin>/threads/<id>`, with one `/` between the origin and the path.
+ * Each thread view gets its `url` from here.
+ */
+export function threadUrl(webOrigin: string, threadId: string): string {
+  return `${webOrigin.replace(/\/+$/, "")}/threads/${encodeURIComponent(threadId)}`;
+}
+
 interface ViewData {
   row: Row;
   members: Row[];
@@ -289,6 +303,7 @@ function buildView(
   settings: LifecycleSettings,
   viewerId: string | null,
   status: HuskViewStatus,
+  webOrigin: string,
   wakes?: Pick<Thread, "pendingWakeups" | "threadSubscriptions">,
 ): Thread {
   const { row, members, husk, notices } = data;
@@ -302,6 +317,7 @@ function buildView(
     repo: (row.repo as string | null) ?? null,
     projectName: (row.project_name as string | null) ?? null,
     title: row.title as string,
+    url: threadUrl(webOrigin, row.id as string),
     harness: threadHarness(row),
     creatorUserId: row.creator_user_id as string,
     /** The thread whose agent started this thread in a husk call, or null (#370). */
@@ -405,6 +421,7 @@ async function foundView(
     s.config.lifecycle,
     viewerId,
     s.turns.viewStatus,
+    s.config.webOrigin,
     wakes ? s.now() : undefined,
   );
   if (!thread) throw notFound();
@@ -533,6 +550,7 @@ export async function listedViews(
     s.config.lifecycle,
     userId,
     s.turns.viewStatus,
+    s.config.webOrigin,
   );
   return rows.map((row) => {
     const view = views.get(row.id);
@@ -916,6 +934,7 @@ async function publishThread(
       s.config.lifecycle,
       null,
       s.turns.viewStatus,
+      s.config.webOrigin,
       s.now(),
     ),
   );

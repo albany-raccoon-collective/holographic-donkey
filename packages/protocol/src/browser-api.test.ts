@@ -79,6 +79,18 @@ describe("a thread's kind and the husk it shares (#611)", () => {
     expect(ThreadSchema.parse(subthread)).toEqual(subthread);
   });
 
+  test("a thread with and without a url parses (#1135)", () => {
+    const linked = {
+      ...thread,
+      url: "https://hd.example.lan/threads/thread-1",
+    };
+    expect(ThreadSchema.parse(linked)).toEqual(linked);
+    expect(ThreadSchema.parse(thread).url).toBeUndefined();
+    expect(
+      ThreadSchema.safeParse({ ...thread, url: "not a url" }).success,
+    ).toBe(false);
+  });
+
   test("a subthread without a huskThreadId is refused", () => {
     const result = ThreadSchema.safeParse({ ...subthread, huskThreadId: null });
     expect(result.success).toBe(false);

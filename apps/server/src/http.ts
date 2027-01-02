@@ -67,6 +67,7 @@ const STATUS: Record<ErrorCode, number> = {
   "store-full": 409,
   "run-not-in-project-repo": 404,
   "run-not-failed": 409,
+  "run-superseded": 409,
   "rerun-limit": 409,
   "github-permission": 409,
   "rate-limited": 429,

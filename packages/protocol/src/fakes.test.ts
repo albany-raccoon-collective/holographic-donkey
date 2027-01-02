@@ -140,9 +140,24 @@ test("the control plane sends a heartbeat every interval until the connection cl
   const [hostEnd, cpEnd] = createTransportPair();
   cp.accept(cpEnd);
   const received: string[] = [];
+  const heartbeatTimes: number[] = [];
+  // Resolves on the second heartbeat, so the test waits on the frames that
+  // its assertions need, not on a fixed delay that load can stretch (#1133).
+  let secondHeartbeat: () => void = () => {};
+  const twoHeartbeats = new Promise<void>((resolve) => {
+    secondHeartbeat = resolve;
+  });
   hostEnd.onFrame = (frame) => {
-    if (typeof frame === "string") received.push(JSON.parse(frame).type);
+    if (typeof frame !== "string") return;
+    const type = JSON.parse(frame).type;
+    received.push(type);
+    if (type === "heartbeat") {
+      heartbeatTimes.push(performance.now());
+      if (heartbeatTimes.length === 2) secondHeartbeat();
+    }
   };
+  // The interval starts after this time, and a timer never fires early.
+  const start = performance.now();
   hostEnd.send(
     encodeControl({
       type: "register",
@@ -153,11 +168,23 @@ test("the control plane sends a heartbeat every interval until the connection cl
       husks: [],
     }),
   );
-  await new Promise((r) => setTimeout(r, 350));
-  const heartbeats = received.filter((type) => type === "heartbeat").length;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    twoHeartbeats,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`2 heartbeats not sent in 5 s: ${received}`)),
+        5_000,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
   expect(received[0]).toBe("register.accepted");
-  expect(heartbeats).toBeGreaterThanOrEqual(2);
-  expect(heartbeats).toBeLessThanOrEqual(4);
+  // Under load a timer fires late, never early, so only lower bounds from
+  // the start are safe (10 ms slack each). The gap between two ticks is not:
+  // setInterval keeps its schedule, so a late first tick shortens the gap.
+  const [first = 0, second = 0] = heartbeatTimes;
+  expect(first - start).toBeGreaterThanOrEqual(90);
+  expect(second - start).toBeGreaterThanOrEqual(190);
 
   hostEnd.close();
   await settle();

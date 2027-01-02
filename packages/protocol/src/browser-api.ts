@@ -280,6 +280,13 @@ export const ThreadSchema = z
     projectName: z.string().nullable(),
     title: z.string(),
     /**
+     * The thread's page in the HD web UI (#1135): `<WEB_ORIGIN>/threads/<id>`.
+     * An MCP client, such as a husk agent, can give it as a link. The page
+     * still checks access. Optional, so a view from a server before #1135
+     * still parses.
+     */
+    url: z.url().optional(),
+    /**
      * The harness that runs the thread's turns (#1062). It changes only
      * between turns, with `PATCH /api/threads/:id/harness` or the MCP tool
      * `set_thread_harness` (#1131). Absent parses as `claude-code`, so a view

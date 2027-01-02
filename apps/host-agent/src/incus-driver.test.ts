@@ -19,6 +19,9 @@ import {
 } from "./driver.ts";
 import {
   BOOT_TIMEOUT_MS,
+  CONSOLE_LINE_MAX,
+  CONSOLE_TAIL_LINES,
+  consoleTail,
   IncusDriver,
   POOL_ERROR_LOG_INTERVAL_MS,
   POOL_MARGIN_GIB,
@@ -1765,4 +1768,266 @@ test("spawnProcess writes the process's stderr on to the host agent's stderr (#8
     spy.mockRestore();
   }
   expect(written.join("")).toBe("one\ntwo\n");
+});
+
+/**
+ * A stub incus for the boot timeout of #1163. The guest's agent answers
+ * only after `failedStarts` starts: with -1, never. `console` is what
+ * `incus console --show-log` does: print `consoleText`, fail, or hang.
+ */
+function retryStub(
+  name: string,
+  failedStarts: number,
+  console: "print" | "fail" | "hang",
+  consoleText = "",
+): string {
+  const path = join(dir, `incus-retry-${name}`);
+  const starts = join(dir, `retry-starts-${name}`);
+  const text = join(dir, `retry-console-${name}`);
+  writeFileSync(starts, "");
+  writeFileSync(text, consoleText);
+  const husk = vmName("husk-1");
+  const show = {
+    print: `cat '${text}'`,
+    fail: "echo 'Error: console log not available' >&2; exit 1",
+    hang: "exec sleep 30",
+  }[console];
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/tpl-a?"*) echo '{"name":"tpl-a","config":{}}' ;;
+  *"/1.0/instances/${husk}?"*) echo '{"name":"${husk}","status":"Stopped","config":{}}' ;;
+  "query -- /1.0/instances/"*) echo 'Error: Instance not found' >&2; exit 1 ;;
+  *" start -- "*) echo x >> '${starts}' ;;
+  *" console --show-log -- "*) ${show} ;;
+  *" -- true")
+    if [ ${failedStarts} -lt 0 ] || [ "$(wc -l < '${starts}')" -le ${failedStarts} ]; then
+      echo 'Error: VM agent not running' >&2
+      exit 1
+    fi
+    ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+/** 52 console lines: boot lines, lines with secrets, a long line, and escapes. */
+const CONSOLE_TEXT = [
+  ...Array.from({ length: 44 }, (_, i) => `[  OK  ] boot line ${i}`),
+  "cloud-init: token=test-token-not-real",
+  "Authorization: Basic dGVzdC1ub3QtcmVhbA==",
+  "export API_KEY=test-key-not-real",
+  "password: test-password-not-real",
+  // An escape inside the word: the strip must run before the filter.
+  "cloud-init: to\x1b[0mken=test-split-not-real",
+  "clone https://ci:test-pw-not-real@github.com/o/r and ghp_testnotreal1",
+  `\x1b[0;32m${"y".repeat(500)}\x1b[0m`,
+  "[  *** ] A start job is running for systemd-networkd-wait-online",
+].join("\r\n");
+
+const secretWords = [
+  "test-token-not-real",
+  "dGVzdC1ub3QtcmVhbA",
+  "test-key-not-real",
+  "test-password-not-real",
+  "test-pw-not-real",
+  "test-split-not-real",
+  "ghp_testnotreal1",
+];
+
+test("consoleTail keeps the last 40 lines without lines that can hold a secret, with no escapes, each at most 300 characters (#1163)", () => {
+  const lines = consoleTail(CONSOLE_TEXT);
+  expect(lines).toHaveLength(CONSOLE_TAIL_LINES);
+  expect(CONSOLE_TAIL_LINES).toBe(40);
+  // 52 lines less the 5 secret lines is 47: the tail starts at boot line 7.
+  expect(lines[0]).toBe("[  OK  ] boot line 7");
+  expect(lines.at(-1)).toBe(
+    "[  *** ] A start job is running for systemd-networkd-wait-online",
+  );
+  const text = lines.join("\n");
+  for (const word of secretWords) expect(text).not.toContain(word);
+  expect(text).not.toMatch(/token|secret|key|password|authorization/i);
+  expect(text).toContain("https://[redacted]@github.com/o/r");
+  expect(text).not.toContain("\x1b");
+  for (const line of lines) {
+    expect(line.length).toBeLessThanOrEqual(CONSOLE_LINE_MAX);
+  }
+  expect(lines).toContain("y".repeat(CONSOLE_LINE_MAX));
+});
+
+test("a spawn whose first boot times out logs the filtered console tail before the delete, starts a new VM, and succeeds (#1163)", async () => {
+  const incus = retryStub("once", 1, "print", CONSOLE_TEXT);
+  const clock = steppedClock(60_000);
+  const logged: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    bootClock: clock.boot,
+    dnsTimeoutMs: 100,
+    log: (message) => {
+      logged.push(message);
+      writeFileSync(log, `LOG ${message}\n`, { flag: "a" });
+    },
+  });
+  writeFileSync(log, "");
+  await driver.spawn("husk-1", "tpl-a", size);
+  const name = vmName("husk-1");
+  const calls = readFileSync(log, "utf8").split("\n");
+  const index = (part: string, from = 0) =>
+    calls.findIndex((l, i) => i >= from && l.includes(part));
+  const consoleRead = index(`console --show-log -- ${name}`);
+  const tail = index("LOG ", consoleRead);
+  const retry = index(`LOG husk ${name} boot timed out, trying again`);
+  const remove = index(`delete -f -- ${name}`);
+  expect(consoleRead).toBeGreaterThan(-1);
+  expect(tail).toBeGreaterThan(consoleRead);
+  expect(retry).toBeGreaterThan(tail);
+  expect(remove).toBeGreaterThan(retry);
+  // The second try copies the template again, starts it, and waits.
+  expect(index(` copy `, remove)).toBeGreaterThan(remove);
+  expect(index(` start -- ${name}`, remove)).toBeGreaterThan(remove);
+  expect(calls.filter((l) => l.includes(" copy "))).toHaveLength(2);
+  expect(calls.filter((l) => l.includes(` start -- ${name}`))).toHaveLength(2);
+  expect(calls.filter((l) => l.includes(" delete "))).toHaveLength(1);
+  // Only the first boot timed out, so one console read.
+  expect(calls.filter((l) => l.includes("console --show-log"))).toHaveLength(1);
+
+  const tailLog = logged.find((m) => m.includes("console log"));
+  expect(tailLog).toContain(`husk ${name} boot timed out`);
+  expect(tailLog).toContain("[  OK  ] boot line 7");
+  expect(tailLog).toContain("systemd-networkd-wait-online");
+  expect(tailLog).not.toContain("boot line 6\n");
+  const all = logged.join("\n");
+  for (const word of secretWords) expect(all).not.toContain(word);
+  expect(all).not.toContain("token=");
+  expect(logged.some((m) => m.includes("booted in"))).toBe(true);
+});
+
+test("a spawn whose two boots time out fails with a message that names two tries, and the second try waits the full boot limit (#1163, #1167)", async () => {
+  const incus = retryStub("twice", -1, "print", "boot stops here");
+  const clock = steppedClock(60_000);
+  const logged: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    bootClock: clock.boot,
+    log: (message) => logged.push(message),
+  });
+  writeFileSync(log, "");
+  const error = await driver.spawn("husk-1", "tpl-a", size).catch((e) => e);
+  const name = vmName("husk-1");
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.code).toBe("timeout");
+  expect(error.message).toBe(
+    `VM ${name} did not answer incus exec within 600000 ms (tried two times)`,
+  );
+  // 600 s for each boot.
+  expect(clock.now).toBe(1_200_000);
+  const calls = readFileSync(log, "utf8").split("\n");
+  expect(calls.filter((l) => l.includes(` start -- ${name}`))).toHaveLength(2);
+  // Only the first VM is deleted here. The host agent removes the second.
+  expect(calls.filter((l) => l.includes(" delete "))).toHaveLength(1);
+  expect(calls.filter((l) => l.includes(" console "))).toHaveLength(2);
+  expect(
+    logged.filter((m) => m.includes("boot timed out, trying again")),
+  ).toHaveLength(1);
+  expect(logged.filter((m) => m.includes("| boot stops here"))).toHaveLength(2);
+});
+
+test("a spawn that fails after the boot, such as in the DNS wait, does not start again (#1163)", async () => {
+  const path = join(dir, "incus-retry-dns");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$*" in
+  *"/1.0/instances/tpl-a?"*) echo '{"name":"tpl-a","config":{}}' ;;
+  *" getent hosts "*) exit 2 ;;
+esac
+`,
+  );
+  chmodSync(path, 0o755);
+  const driver = new IncusDriver({
+    project: "p",
+    incus: path,
+    dnsTimeoutMs: 50,
+    dnsIntervalMs: 10,
+    log: () => {},
+  });
+  writeFileSync(log, "");
+  const error = await driver.spawn("husk-1", "tpl-a", size).catch((e) => e);
+  expect(error.message).toContain("no DNS in the husk");
+  const calls = readFileSync(log, "utf8").split("\n");
+  expect(calls.filter((l) => l.includes(" start -- "))).toHaveLength(1);
+  expect(calls.filter((l) => l.includes(" delete "))).toHaveLength(0);
+  expect(calls.filter((l) => l.includes(" console "))).toHaveLength(0);
+});
+
+test("a wake that times out logs the console tail, and is not started again or deleted (#1163)", async () => {
+  const incus = retryStub("wake", -1, "print", CONSOLE_TEXT);
+  const clock = steppedClock(60_000);
+  const logged: string[] = [];
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    bootClock: clock.boot,
+    log: (message) => logged.push(message),
+  });
+  writeFileSync(log, "");
+  const error = await driver.wake("husk-1").catch((e) => e);
+  const name = vmName("husk-1");
+  expect(error).toBeInstanceOf(JobFailure);
+  expect(error.message).toBe(
+    `VM ${name} did not answer incus exec within 600000 ms`,
+  );
+  const calls = readFileSync(log, "utf8").split("\n");
+  expect(calls.filter((l) => l.includes(" start -- "))).toHaveLength(1);
+  expect(calls.filter((l) => l.includes(" delete "))).toHaveLength(0);
+  expect(calls.filter((l) => l.includes(" copy "))).toHaveLength(0);
+  expect(logged.some((m) => m.includes("trying again"))).toBe(false);
+  const tailLog = logged.find((m) => m.includes("console log"));
+  expect(tailLog).toContain("systemd-networkd-wait-online");
+  for (const word of secretWords) expect(tailLog).not.toContain(word);
+});
+
+for (const mode of ["fail", "hang"] as const) {
+  test(`a console read that ${mode === "fail" ? "fails" : "hangs"} is logged and does not change the boot result (#1163)`, async () => {
+    const incus = retryStub(`console-${mode}`, 1, mode);
+    const clock = steppedClock(60_000);
+    const logged: string[] = [];
+    const driver = new IncusDriver({
+      project: "p",
+      incus,
+      bootClock: clock.boot,
+      dnsTimeoutMs: 100,
+      log: (message) => logged.push(message),
+    });
+    await driver.spawn("husk-1", "tpl-a", size);
+    const failure = logged.find((m) =>
+      m.includes("could not read the console"),
+    );
+    expect(failure).toContain(
+      mode === "fail" ? "console log not available" : "longer than 10000 ms",
+    );
+    expect(logged.some((m) => m.includes("trying again"))).toBe(true);
+  }, 20_000);
+}
+
+test("a container boot timeout reads no console log (#1163)", async () => {
+  const incus = retryStub("container", -1, "print", "x");
+  const clock = steppedClock(60_000);
+  const driver = new IncusDriver({
+    project: "p",
+    incus,
+    kind: "container",
+    bootClock: clock.boot,
+    log: () => {},
+  });
+  writeFileSync(log, "");
+  await driver.wake("husk-1").catch(() => {});
+  expect(readFileSync(log, "utf8")).not.toContain(" console ");
 });

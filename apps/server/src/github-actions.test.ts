@@ -14,7 +14,12 @@ const { privateKey } = generateKeyPairSync("rsa", {
 });
 
 const mints: { repositories: string[]; permissions: unknown }[] = [];
-const calls: { method: string; path: string; token: string | null }[] = [];
+const calls: {
+  method: string;
+  path: string;
+  token: string | null;
+  query?: Record<string, string>;
+}[] = [];
 const revokes: string[] = [];
 let mintStatus = 201;
 let rerunStatus = 201;
@@ -23,7 +28,7 @@ let revokeStatus = 204;
 const server = Bun.serve({
   port: 0,
   async fetch(request) {
-    const { pathname } = new URL(request.url);
+    const { pathname, searchParams } = new URL(request.url);
     const token = request.headers.get("authorization");
     if (pathname === "/app/installations/1/access_tokens") {
       mints.push(
@@ -49,6 +54,24 @@ const server = Bun.serve({
     if (pathname === "/installation/token" && request.method === "DELETE") {
       revokes.push(token ?? "");
       return new Response(null, { status: revokeStatus });
+    }
+    if (pathname.includes("/workflows/")) {
+      calls.push({
+        method: request.method,
+        path: pathname,
+        token,
+        query: Object.fromEntries(searchParams),
+      });
+      if (
+        request.method === "GET" &&
+        pathname === "/repos/o/r/actions/workflows/7/runs"
+      ) {
+        return Response.json({
+          total_count: 1,
+          workflow_runs: [{ id: 43, run_number: 11 }],
+        });
+      }
+      return Response.json({ message: "Not Found" }, { status: 404 });
     }
     calls.push({ method: request.method, path: pathname, token });
     if (request.method === "GET" && pathname === "/repos/o/r/actions/runs/42") {
@@ -119,6 +142,58 @@ describe("workflowRun (#940)", () => {
     for (const runId of [0, -1, 1.5, Number.NaN]) {
       await expect(app.workflowRun(1, "o/r", runId)).rejects.toThrow();
       await expect(app.rerunFailedJobs(1, "o/r", runId)).rejects.toThrow();
+    }
+    expect(mints).toEqual([]);
+  });
+});
+
+describe("workflowRuns (#1162)", () => {
+  test("reads the newest runs of the workflow for the branch and event with a token that has only actions: read for the one repo, and revokes it", async () => {
+    const read = await app.workflowRuns(1, "o/r", 7, {
+      branch: "1162-a/b&c",
+      event: "pull_request",
+    });
+    expect(read.status).toBe(200);
+    expect(read.body).toMatchObject({ workflow_runs: [{ id: 43 }] });
+    expect(mints).toEqual([
+      { repositories: ["r"], permissions: { actions: "read" } },
+    ]);
+    expect(calls).toEqual([
+      {
+        method: "GET",
+        path: "/repos/o/r/actions/workflows/7/runs",
+        token: "Bearer actions-token-1",
+        query: {
+          branch: "1162-a/b&c",
+          event: "pull_request",
+          exclude_pull_requests: "true",
+          per_page: "20",
+        },
+      },
+    ]);
+    expect(revokes).toEqual(["Bearer actions-token-1"]);
+  });
+
+  test("gives GitHub's status, and a refused mint reads nothing", async () => {
+    const read = await app.workflowRuns(1, "o/r", 8, {
+      branch: "main",
+      event: "push",
+    });
+    expect(read.status).toBe(404);
+    expect(revokes).toEqual(["Bearer actions-token-1"]);
+    calls.length = 0;
+    mintStatus = 403;
+    await expect(
+      app.workflowRuns(1, "o/r", 7, { branch: "main", event: "push" }),
+    ).rejects.toMatchObject({ status: 403, step: "mint" });
+    expect(calls).toEqual([]);
+  });
+
+  test("a workflow ID that is not a positive whole number calls nothing", async () => {
+    for (const id of [0, -1, 1.5, Number.NaN]) {
+      await expect(
+        app.workflowRuns(1, "o/r", id, { branch: "main", event: "push" }),
+      ).rejects.toThrow();
     }
     expect(mints).toEqual([]);
   });

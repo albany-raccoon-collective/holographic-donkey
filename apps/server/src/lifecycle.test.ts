@@ -2616,9 +2616,19 @@ test("Delete husk answers 202 while its stop is held, shows deleting on the stre
   expect(
     fake.jobs.find((job) => job.kind === "spawn" && job.huskId === next),
   ).toMatchObject({ restoreFrom: first });
-  // The stream showed the delete, then its end, with no reload.
-  await until(() => states.includes("deleted"));
-  expect(states.indexOf("deleting")).toBeLessThan(states.indexOf("deleted"));
+  // The stream showed the delete, then its end, with no reload. The view
+  // shows the thread's current husk, and a view whose read started before
+  // a newer published one is dropped (#847). The "deleted" view of the old
+  // husk is read when the host reports the delete. A view read that starts
+  // later, at the end of the delete or in the queued turn's pump, can see
+  // the new husk and be published first. Then no "deleted" view comes, and
+  // the end of the delete shows as the state of the new husk (#1114).
+  // The new husk runs the turn, and nothing shows it as "deleting".
+  await until(() => states.at(-1) === "running");
+  expect(states.indexOf("deleting")).toBeGreaterThanOrEqual(0);
+  expect(states.indexOf("deleting")).toBeLessThan(
+    states.lastIndexOf("running"),
+  );
   unsubscribe();
 });
 

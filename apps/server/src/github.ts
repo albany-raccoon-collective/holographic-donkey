@@ -112,6 +112,20 @@ export interface GithubApp {
     runId: number,
   ): Promise<GithubRead>;
   /**
+   * Reads the newest runs of one workflow for one head branch and event
+   * (#1162), `GET /repos/{repo}/actions/workflows/{workflowId}/runs`, with an
+   * installation token that has only `actions: read` for the one repo, as
+   * `workflowRun`. GitHub gives the newest runs first. The token is minted
+   * for this call and revoked. It never throws for an HTTP status of the
+   * read. A refused mint throws a `GithubError` with step `mint`.
+   */
+  workflowRuns(
+    installationId: number,
+    repo: string,
+    workflowId: number,
+    filter: { branch: string; event: string },
+  ): Promise<GithubRead>;
+  /**
    * Runs the failed jobs of one GitHub Actions run again (#940), with
    * `POST /repos/{repo}/actions/runs/{runId}/rerun-failed-jobs` and an
    * installation token that has only `actions: write` for the one repo. This
@@ -166,11 +180,17 @@ const EVENT_READ_PERMISSIONS = {
 /** The only permission of the `setCommitStatus` token (#776). */
 export const STATUS_PERMISSIONS = { statuses: "write" } as const;
 
-/** The only permission of the `workflowRun` token (#940). */
+/** The only permission of the `workflowRun` and `workflowRuns` tokens (#940, #1162). */
 export const ACTIONS_READ_PERMISSIONS = { actions: "read" } as const;
 
 /** The only permission of the `rerunFailedJobs` token (#940). */
 export const ACTIONS_WRITE_PERMISSIONS = { actions: "write" } as const;
+
+/**
+ * The runs that `workflowRuns` reads (#1162). GitHub gives the newest first,
+ * so a newer run than the run to rerun is on this page.
+ */
+export const WORKFLOW_RUNS_PAGE = 20;
 
 /** A GitHub Actions run ID that is safe in a URL path. */
 function checkRunId(runId: number): void {
@@ -531,6 +551,35 @@ export class RealGithubApp implements GithubApp {
       async (token) => {
         const response = await fetch(
           `${this.api}/repos/${repo}/actions/runs/${runId}`,
+          { headers: this.headers(`Bearer ${token}`) },
+        );
+        const body = await response.json().catch(() => null);
+        return { status: response.status, headers: response.headers, body };
+      },
+    );
+    return value;
+  }
+
+  async workflowRuns(
+    installationId: number,
+    repo: string,
+    workflowId: number,
+    filter: { branch: string; event: string },
+  ): Promise<GithubRead> {
+    checkRunId(workflowId);
+    const query = new URLSearchParams({
+      branch: filter.branch,
+      event: filter.event,
+      exclude_pull_requests: "true",
+      per_page: String(WORKFLOW_RUNS_PAGE),
+    });
+    const { value } = await this.withOneToken(
+      installationId,
+      repo,
+      ACTIONS_READ_PERMISSIONS,
+      async (token) => {
+        const response = await fetch(
+          `${this.api}/repos/${repo}/actions/workflows/${workflowId}/runs?${query}`,
           { headers: this.headers(`Bearer ${token}`) },
         );
         const body = await response.json().catch(() => null);

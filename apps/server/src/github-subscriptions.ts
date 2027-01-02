@@ -1,5 +1,6 @@
 import {
   type GithubEventKind as ApiGithubEventKind,
+  DEFAULT_URGENT_GITHUB_KINDS,
   type GithubCiMode,
   type GithubSubscription,
   type GithubSubscriptionEndReason,
@@ -7,6 +8,7 @@ import {
   githubSubscriptionGetsKind,
   type ResultPart,
   SubscribeGithubRequestSchema,
+  urgentGithubKindsValid,
 } from "@holographic-donkey/protocol";
 import type { z } from "zod";
 import { type Db, one, type Row } from "./db.ts";
@@ -31,7 +33,8 @@ import type { Wakes } from "./wakes.ts";
 // after the first one when the thread is idle, else 30 s after it (#1046).
 // The message joins a queued wake turn of the subscriber (#1044); else it
 // is a new turn when the thread has no queued or running turn, or 5 min
-// after the first event (#941). A comment
+// after the first event (#941) if the batch has an event of an urgent kind
+// of its subscription (#1108). A comment
 // that a turn of the thread posted does not wake the thread (#941).
 // The message text is the server's: event text is quoted between random
 // boundary lines, and the text of outside authors is never in it.
@@ -55,7 +58,9 @@ export const JOIN_WAIT_MS = 30_000;
 export const IDLE_JOIN_WAIT_MS = 10_000;
 /**
  * The longest time that a batch waits for the thread's turns (#941). Then
- * the server queues it as its own turn, also while a turn runs.
+ * the server queues it as its own turn, also while a turn runs, if it has an
+ * event of an urgent kind of its subscription (#1108). Else it waits for the
+ * turn end.
  */
 export const MAX_BATCH_WAIT_MS = 5 * 60_000;
 /**
@@ -117,8 +122,16 @@ const sameKinds: Same<GithubEventKind, ApiGithubEventKind> = true;
 void sameKinds;
 
 /** The fields of a new subscription, for the route and `subscribe_github`. */
-export const SUBSCRIBE_FIELDS = SubscribeGithubRequestSchema.shape;
 export const SubscribeSchema = SubscribeGithubRequestSchema;
+
+/** The urgent kinds of a stored subscription row (#1108). */
+function urgentKinds(row: Row): GithubEventKind[] {
+  const value =
+    typeof row.urgent_kinds === "string"
+      ? JSON.parse(row.urgent_kinds)
+      : row.urgent_kinds;
+  return (value ?? [...DEFAULT_URGENT_GITHUB_KINDS]) as GithubEventKind[];
+}
 export type SubscribeInput = z.infer<typeof SubscribeSchema>;
 
 const iso = (value: unknown) =>
@@ -144,6 +157,7 @@ export function subscriptionView(row: Row): GithubSubscription {
     filter,
     includeOutsideAuthors: row.include_outside as boolean,
     ci: (row.ci as GithubCiMode | undefined) ?? "each-run",
+    urgentKinds: urgentKinds(row),
     createdAt: iso(row.created_at) as string,
     expiresAt: iso(row.expires_at) as string,
     endedAt: iso(row.ended_at),
@@ -512,6 +526,13 @@ export class GithubSubscriptions {
         "The server cannot read GitHub events of this project's repo: it has no GitHub App installation.",
       );
     }
+    // The schema checks it too; this holds for each caller (#1108).
+    if (!urgentGithubKindsValid(input)) {
+      throw new HttpError(
+        "invalid-request",
+        "urgentKinds: each kind in urgentKinds must also be in kinds",
+      );
+    }
     const now = this.deps.now();
     const id = crypto.randomUUID();
     let joined = false;
@@ -568,8 +589,9 @@ export class GithubSubscriptions {
       await tx.query(
         `INSERT INTO github_subscriptions (id, thread_id, subscriber_user_id, repo, kinds,
            filter_type, filter_number, filter_branch, include_outside, after_seq,
-           created_at, expires_at, ci)
-         VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9, $10, $11, $12, $13)`,
+           created_at, expires_at, ci, urgent_kinds)
+         VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, $7, $8, $9, $10, $11, $12, $13,
+           $14::text::jsonb)`,
         [
           id,
           threadId,
@@ -584,6 +606,9 @@ export class GithubSubscriptions {
           now,
           new Date(now.getTime() + input.expiresInDays * 24 * 60 * 60_000),
           input.ci,
+          JSON.stringify([
+            ...new Set(input.urgentKinds ?? DEFAULT_URGENT_GITHUB_KINDS),
+          ]),
         ],
       );
     });
@@ -1045,11 +1070,8 @@ export class GithubSubscriptions {
     );
     for (const { thread_id, first } of threads) {
       const waited = now.getTime() - new Date(first as string).getTime();
-      // A batch whose first event waited MAX_BATCH_WAIT_MS goes as its own
-      // queued turn, also while a turn of the thread runs (#941).
-      const overdue = waited >= MAX_BATCH_WAIT_MS;
       try {
-        await this.deliver(thread_id, overdue, waited < JOIN_WAIT_MS);
+        await this.deliver(thread_id, waited < JOIN_WAIT_MS);
       } catch (error) {
         // One thread must not stop the threads after it.
         this.deps.log.error("github delivery to a thread failed", {
@@ -1065,18 +1087,22 @@ export class GithubSubscriptions {
    * transaction that marks them sent. The message joins a queued wake turn
    * of the subscriber in the thread (#1044), so that a burst from GitHub
    * and the other sources gives one turn. With no such turn, it is a new
-   * turn only if the thread is idle or the batch is `overdue`, and the
-   * thread got less than `MAX_MESSAGES_PER_HOUR` turns with GitHub events
-   * in the last hour. A join makes no turn, so the hourly cap does not
+   * turn only if the thread is idle or the batch is urgent, and the thread
+   * got less than `MAX_MESSAGES_PER_HOUR` turns with GitHub events in the
+   * last hour. A batch is urgent when its first event waited
+   * `MAX_BATCH_WAIT_MS` (#941) and it has an event of an urgent kind of its
+   * subscription (#1108). A join makes no turn, so the hourly cap does not
    * stop it. An archived or deleted thread gets nothing. An `early` batch
    * waited less than `JOIN_WAIT_MS`: it goes only to an idle thread
    * (#1046), and else waits the full join wait.
+   *
+   * A batch is the events of one subscriber. The batches go in the order
+   * of their oldest event, at most one in each call. A batch that does not
+   * go, such as one that is not urgent while a turn runs, does not hold the
+   * batch of another subscriber: that one can join its own queued wake turn
+   * or, if urgent, go as its own turn.
    */
-  private async deliver(
-    threadId: string,
-    overdue: boolean,
-    early: boolean,
-  ): Promise<void> {
+  private async deliver(threadId: string, early: boolean): Promise<void> {
     const now = this.deps.now();
     const outcome = await this.deps.db.transaction(async (tx) => {
       // The row lock of `wakeIn`. An archive takes FOR UPDATE, so it either
@@ -1104,7 +1130,8 @@ export class GithubSubscriptions {
         [threadId],
       );
       const rows = await tx.query(
-        `SELECT d.subscription_id, s.subscriber_user_id, e.*, he.seq AS hd_seq
+        `SELECT d.subscription_id, d.queued_at AS delivery_queued_at, s.subscriber_user_id,
+           s.urgent_kinds, e.*, he.seq AS hd_seq
          FROM github_deliveries d
          JOIN github_subscriptions s ON s.id = d.subscription_id
          JOIN github_events e ON e.seq = d.event_seq
@@ -1114,70 +1141,39 @@ export class GithubSubscriptions {
          ORDER BY d.event_seq`,
         [threadId],
       );
-      const first = rows[0];
-      if (!first) return undefined;
-      // One sender for each message: the subscriber of the oldest event.
-      const sender = first.subscriber_user_id as string;
-      const mine = rows
-        .filter((row) => row.subscriber_user_id === sender)
-        .slice(0, MAX_EVENTS_PER_MESSAGE);
+      if (rows.length === 0) return undefined;
+      // One batch for each subscriber, in the order of its oldest event:
+      // at most MAX_EVENTS_PER_MESSAGE events, and the time when its first
+      // event was queued.
+      const batches = new Map<string, { rows: Row[]; first: number }>();
+      for (const row of rows) {
+        const sender = row.subscriber_user_id as string;
+        const queued = new Date(row.delivery_queued_at as string).getTime();
+        const batch = batches.get(sender) ?? { rows: [], first: queued };
+        if (batch.rows.length < MAX_EVENTS_PER_MESSAGE) batch.rows.push(row);
+        batch.first = Math.min(batch.first, queued);
+        batches.set(sender, batch);
+      }
+      const urgent = (batch: { rows: Row[]; first: number }) =>
+        now.getTime() - batch.first >= MAX_BATCH_WAIT_MS &&
+        batch.rows.some((row) =>
+          urgentKinds(row).includes(row.kind as GithubEventKind),
+        );
       const ownLogins = await this.ownLogins(tx, threadId);
-      const text = formatMessage(
-        mine.map((row) => ({
-          event: eventRow(row),
-          subscriptionId: row.subscription_id as string,
-        })),
-        {
-          botLogin: this.deps.botLogin(),
+      const busyNow = await busy();
+      for (const [sender, batch] of batches) {
+        // A later subscriber's batch waits its own join wait (#1046).
+        const wait = busyNow ? JOIN_WAIT_MS : IDLE_JOIN_WAIT_MS;
+        if (now.getTime() - batch.first < wait) continue;
+        const result = await this.send(tx, threadId, sender, batch.rows, {
           ownLogins,
-          random: this.deps.random,
-        },
-      );
-      const seqs = mine
-        .map((row) => row.hd_seq)
-        .filter((seq) => seq !== null && seq !== undefined)
-        .map(Number);
-      const result = await this.deps.wakes.wakeIn(
-        tx,
-        threadId,
-        [
-          {
-            text,
-            // A message of GitHub events has hop count 0 (#371).
-            hop: 0,
-            ...(seqs.length === mine.length
-              ? { seq: Math.min(...seqs), events: mine.length }
-              : {}),
-          },
-        ],
-        { kind: "github" },
-        {
-          senderUserId: sender,
-          mayCreate: async () => {
-            if (!overdue && (await busy())) return false;
-            const sent = await one<{ n: string | number }>(
-              tx,
-              `SELECT count(DISTINCT turn_id) AS n FROM github_deliveries
-               WHERE thread_id = $1 AND turn_id IS NOT NULL AND delivered_at > $2`,
-              [threadId, new Date(now.getTime() - RATE_WINDOW_MS)],
-            );
-            return Number(sent?.n) < MAX_MESSAGES_PER_HOUR;
-          },
-        },
-      );
-      if (!("turnId" in result)) return undefined;
-      await tx.query(
-        `UPDATE github_deliveries SET turn_id = $2, delivered_at = $3
-         WHERE thread_id = $1 AND turn_id IS NULL
-           AND event_seq IN (SELECT jsonb_array_elements_text($4::text::jsonb)::bigint)`,
-        [
-          threadId,
-          result.turnId,
+          urgent: urgent(batch),
+          busy,
           now,
-          JSON.stringify(mine.map((row) => Number(row.seq))),
-        ],
-      );
-      return result;
+        });
+        if (result) return result;
+      }
+      return undefined;
     });
     if (outcome) {
       await this.deps.turns.wakeQueued(
@@ -1186,6 +1182,83 @@ export class GithubSubscriptions {
         outcome.created,
       );
     }
+  }
+
+  /**
+   * Sends one batch of `sender` in `deliver`'s transaction: it joins a
+   * queued wake turn of `sender`, or is a new turn if the thread is idle or
+   * the batch is `urgent`, under the hourly cap. Gives undefined if it does
+   * not go.
+   */
+  private async send(
+    tx: Db,
+    threadId: string,
+    sender: string,
+    mine: Row[],
+    options: {
+      ownLogins: string[];
+      urgent: boolean;
+      busy: () => Promise<boolean>;
+      now: Date;
+    },
+  ): Promise<{ turnId: string; created: boolean } | undefined> {
+    const { now } = options;
+    const text = formatMessage(
+      mine.map((row) => ({
+        event: eventRow(row),
+        subscriptionId: row.subscription_id as string,
+      })),
+      {
+        botLogin: this.deps.botLogin(),
+        ownLogins: options.ownLogins,
+        random: this.deps.random,
+      },
+    );
+    const seqs = mine
+      .map((row) => row.hd_seq)
+      .filter((seq) => seq !== null && seq !== undefined)
+      .map(Number);
+    const result = await this.deps.wakes.wakeIn(
+      tx,
+      threadId,
+      [
+        {
+          text,
+          // A message of GitHub events has hop count 0 (#371).
+          hop: 0,
+          ...(seqs.length === mine.length
+            ? { seq: Math.min(...seqs), events: mine.length }
+            : {}),
+        },
+      ],
+      { kind: "github" },
+      {
+        senderUserId: sender,
+        mayCreate: async () => {
+          if (!options.urgent && (await options.busy())) return false;
+          const sent = await one<{ n: string | number }>(
+            tx,
+            `SELECT count(DISTINCT turn_id) AS n FROM github_deliveries
+             WHERE thread_id = $1 AND turn_id IS NOT NULL AND delivered_at > $2`,
+            [threadId, new Date(now.getTime() - RATE_WINDOW_MS)],
+          );
+          return Number(sent?.n) < MAX_MESSAGES_PER_HOUR;
+        },
+      },
+    );
+    if (!("turnId" in result)) return undefined;
+    await tx.query(
+      `UPDATE github_deliveries SET turn_id = $2, delivered_at = $3
+       WHERE thread_id = $1 AND turn_id IS NULL
+         AND event_seq IN (SELECT jsonb_array_elements_text($4::text::jsonb)::bigint)`,
+      [
+        threadId,
+        result.turnId,
+        now,
+        JSON.stringify(mine.map((row) => Number(row.seq))),
+      ],
+    );
+    return result;
   }
 
   /**

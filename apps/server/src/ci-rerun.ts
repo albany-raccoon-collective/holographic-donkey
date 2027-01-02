@@ -2,6 +2,7 @@ import {
   RERUN_FAILED_CONCLUSIONS,
   RERUN_FAILED_JOBS_LIMIT,
   RERUN_FAILED_JOBS_NOTICE_KIND,
+  RERUN_SUPERSEDED_CHECK_CONCLUSIONS,
   type RerunFailedJobsResult,
   RerunFailedJobsResultSchema,
   type RerunFailedJobsToolInput,
@@ -23,6 +24,11 @@ import { usableThread } from "./thread-access.ts";
 //   for the call and revoked (`GithubApp.workflowRun`, `rerunFailedJobs`).
 //   It calls only the endpoint `rerun-failed-jobs`.
 // - Only a `completed` run with a conclusion of `RERUN_FAILED_CONCLUSIONS`.
+// - A run with a conclusion of `RERUN_SUPERSEDED_CHECK_CONCLUSIONS`
+//   (`cancelled`, #1162) runs again only if no newer run of its workflow
+//   exists for its head branch and event. The server reads the runs with the
+//   same `actions: read` token rules (`GithubApp.workflowRuns`). Else it
+//   refuses with `run-superseded`, and counts nothing.
 // - At most `RERUN_FAILED_JOBS_LIMIT` reruns for each run, counted in the
 //   table `ci_reruns`, so that a restart of the server keeps the count.
 // - Each rerun is a notice on the calling thread and an audit row.
@@ -61,6 +67,76 @@ function githubFailure(s: Services, error: unknown, what: string): HttpError {
 
 const sameRepo = (name: unknown, repo: string) =>
   typeof name === "string" && name.toLowerCase() === repo.toLowerCase();
+
+const positive = (n: unknown): n is number =>
+  Number.isSafeInteger(n) && (n as number) >= 1;
+
+/**
+ * The superseded check of #1162: throws `run-superseded` if a run of the same
+ * workflow for the same head branch and event has a higher `run_number`
+ * than `run`, as when a newer head cancelled it through `concurrency`. It
+ * throws `github-unavailable` if GitHub does not give the fields or the runs,
+ * so that a run with an unknown state never runs again.
+ */
+async function refuseSuperseded(
+  s: Services,
+  github: NonNullable<Services["github"]>,
+  installationId: number,
+  repo: string,
+  runId: number,
+  run: {
+    run_number?: unknown;
+    workflow_id?: unknown;
+    head_branch?: unknown;
+    event?: unknown;
+  },
+): Promise<void> {
+  const { run_number: number, workflow_id: workflowId } = run;
+  const { head_branch: branch, event } = run;
+  if (
+    !positive(number) ||
+    !positive(workflowId) ||
+    typeof branch !== "string" ||
+    branch === "" ||
+    typeof event !== "string" ||
+    event === ""
+  ) {
+    throw unavailable("give the workflow, branch, and event of the run", 200);
+  }
+  const list = await github
+    .workflowRuns(installationId, repo, workflowId, { branch, event })
+    .catch((error: unknown) => {
+      throw githubFailure(s, error, "read the runs of the workflow");
+    });
+  if (list.status === 403) throw permission();
+  const runs = (list.body as { workflow_runs?: unknown } | null)?.workflow_runs;
+  if (list.status !== 200 || !Array.isArray(runs)) {
+    throw unavailable("read the runs of the workflow", list.status);
+  }
+  const newer = runs.find((other) => {
+    const o = other as {
+      id?: unknown;
+      run_number?: unknown;
+      workflow_id?: unknown;
+      head_branch?: unknown;
+      event?: unknown;
+    } | null;
+    return (
+      o !== null &&
+      o.workflow_id === workflowId &&
+      o.head_branch === branch &&
+      o.event === event &&
+      positive(o.run_number) &&
+      o.run_number > number
+    );
+  }) as { id?: unknown } | undefined;
+  if (newer) {
+    throw refuse(
+      "run-superseded",
+      `Run ${runId} was cancelled, and the newer run ${String(newer.id)} of its workflow for the branch ${branch} and the event ${event} replaced it. Run the newer run again if it fails.`,
+    );
+  }
+}
 
 /**
  * Runs `rerun_failed_jobs` for `caller`. The repo is the project's repo of
@@ -138,6 +214,10 @@ export async function rerunFailedJobs(
     status?: unknown;
     conclusion?: unknown;
     run_attempt?: unknown;
+    run_number?: unknown;
+    workflow_id?: unknown;
+    head_branch?: unknown;
+    event?: unknown;
     repository?: { full_name?: unknown } | null;
     head_repository?: { full_name?: unknown } | null;
   };
@@ -157,12 +237,19 @@ export async function rerunFailedJobs(
   ) {
     throw refuse(
       "run-not-failed",
-      `Run ${runId} is ${String(run.status)} with the conclusion ${String(run.conclusion)}. Only a completed run with the conclusion ${RERUN_FAILED_CONCLUSIONS.join(" or ")} can run its failed jobs again.`,
+      `Run ${runId} is ${String(run.status)} with the conclusion ${String(run.conclusion)}. Only a completed run with the conclusion ${RERUN_FAILED_CONCLUSIONS.join(", ")} can run its failed jobs again.`,
     );
   }
   const attempt = run.run_attempt;
   if (!Number.isSafeInteger(attempt) || (attempt as number) < 1) {
     throw unavailable("give the attempt of the run", read.status);
+  }
+  if (
+    (RERUN_SUPERSEDED_CHECK_CONCLUSIONS as readonly unknown[]).includes(
+      run.conclusion,
+    )
+  ) {
+    await refuseSuperseded(s, github, installationId, repo, runId, run);
   }
 
   // Count the rerun before the call to GitHub, so that the limit holds for

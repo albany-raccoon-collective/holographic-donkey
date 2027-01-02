@@ -7,6 +7,7 @@ import {
   type TranscriptUsage,
   type TurnOutcome,
 } from "@holographic-donkey/protocol";
+import { OPENCODE_TURN_ARG } from "./opencode-plugin.ts";
 
 // The translation of the SSE events of `opencode serve` 1.19.6 (`GET
 // /event`) into `TranscriptEvent`s, for one turn (#1066). One translator
@@ -418,13 +419,17 @@ export class OpencodeTurnEvents {
     const events: TranscriptEvent[] = [];
     if (!this.called.has(callId)) {
       this.called.add(callId);
+      const toolKind = opencodeToolKind(name, this.mcpServers);
+      const input = { ...(obj(state.input) ?? {}) };
+      // The plugin's turn argument is for hd-mcp, not for the transcript.
+      if (toolKind === "mcp") delete input[OPENCODE_TURN_ARG];
       events.push({
         kind: "tool.call",
         parentCallId: null,
         callId,
         name: name.slice(0, 200),
-        toolKind: opencodeToolKind(name, this.mcpServers),
-        input: obj(state.input) ?? {},
+        toolKind,
+        input,
       });
       if (name === "task") {
         const open = this.openTasks.get(sessionID) ?? [];

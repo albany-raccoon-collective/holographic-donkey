@@ -75,8 +75,12 @@ Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, 
   The token is never in argv, a file, a log, or an event.
   The runner writes the plugin to a new folder of its own user in the tmpdir (mode 0755, the file 0644), so `husk` can read it but not change it.
 - **Tools.** The plugin's `shell.env` hook gives each shell command the turn's `HD_TURN_ID`, `HD_THREAD_ID`, and env file entries, so `gh`, the git credential helper, `hd-wake`, and `hd-mcp call` work for the turn, and an empty `OPENCODE_SERVER_PASSWORD`.
-  The MCP servers start with the server, so they get no turn ID: `hd-mcp` then names no turn, and the host agent uses the husk's only running turn.
-  With two running turns in the husk, a call of an `hd` MCP tool from opencode gets an error (#1177).
+  The MCP servers start with the server, so they get no `HD_TURN_ID`.
+  The plugin's `tool.execute.before` hook adds the reserved argument `_hdTurnId` with the turn ID to each call of an MCP tool of `hd` and the integrations (`hd_*`, `amp_*`, `notion_*`, `discord_*`), for a session with a turn or whose parent session has one (#1177).
+  It removes a `_hdTurnId` that the model gave, and it changes the `args` object in place, because opencode 1.19.6 sends that object to the MCP server.
+  `hd-mcp` removes the argument and names the turn in `x-hd-turn-id`, so two turns that run at the same time each name their own turn.
+  opencode 1.19.6 cannot set MCP `_meta` from a plugin: it sends only the tool name and the arguments.
+  The transcript's `tool.call` input of an MCP tool has no `_hdTurnId`.
   For each integration of a turn (#494), the runner adds a `local` MCP server `hd-mcp --server <name>` with `POST /mcp`, once for each server.
   Each prompt has a `tools` map that turns off `question` (it waits for an answer that no one gives) and the tools of each integration that the turn does not have (`opencodeToolsOff()`).
 - **Model and effort.** The model alias maps to a full ID in `OPENCODE_MODELS` (`opus` → `claude-opus-5-5`, `sonnet` → `claude-sonnet-5-5`, `haiku` → `claude-haiku-5-5`), and no model is `sonnet`.

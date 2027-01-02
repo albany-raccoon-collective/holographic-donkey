@@ -25,6 +25,7 @@ import { GithubSubscriptionsPanel } from "../thread/GithubSubscriptionsPanel.tsx
 import {
   HarnessBadge,
   HarnessSelect,
+  HarnessSwitch,
   harnessCapabilities,
   harnessField,
   harnessName,
@@ -586,6 +587,18 @@ export function ThreadView({
             })
           }
         />
+        {/* Each user who can send to the thread can change its harness (#1092). */}
+        {writable && (
+          <HarnessSwitch
+            thread={thread}
+            onChanged={(changed) =>
+              setReloaded({
+                thread: changed,
+                streamThreadBefore: stream.thread,
+              })
+            }
+          />
+        )}
         <SharePanel thread={thread} me={me} readOnly={deleted} />
         {/* The delete removed the husk and ended the GitHub subscriptions, so a deleted thread shows none of these panels. A reader of a public-read thread who is not a member cannot use the portals or change the subscriptions. */}
         {writable && (

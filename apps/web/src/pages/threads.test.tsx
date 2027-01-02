@@ -1652,6 +1652,193 @@ describe("harness (#1068)", () => {
   });
 });
 
+describe("harness switch (#1092)", () => {
+  const route = "PATCH /api/threads/thread-1/harness";
+  const menu = (page: Element) => {
+    const select = page.querySelector<HTMLSelectElement>(
+      'select[aria-label="Thread harness"]',
+    );
+    if (!select) throw new Error("no Thread harness menu");
+    return select;
+  };
+  const choose = (select: HTMLSelectElement, value: string) =>
+    step(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const apiKey = {
+    status: 200,
+    body: {
+      credential: {
+        kind: "api-key",
+        last4: "abcd",
+        updatedAt: "2026-12-10T00:00:00Z",
+      },
+    },
+  };
+  const reply = (
+    inputTokens: number | null,
+    harness = "claude-code",
+    changed = false,
+  ) => ({
+    status: 200,
+    body: {
+      thread: thread({ harness }),
+      estimate: { inputTokens, billedToUserId: alice.id },
+      changed,
+    },
+  });
+  async function open(t = thread(), credential: object = apiKey) {
+    net.answer("GET /api/me/anthropic-credential", credential as never);
+    const opened = await openThread(t);
+    await settle();
+    return opened;
+  }
+  async function pick(page: Element, answer: object) {
+    net.answer(route, answer as never);
+    await choose(menu(page), "opencode");
+    await settle();
+  }
+
+  for (const [name, change] of [
+    ["running", { activeTurnId: "t-run" }],
+    ["queued", { turnQueued: true }],
+  ] as const) {
+    test(`the menu is off while a turn is ${name}`, async () => {
+      const { page } = await open(thread(change));
+      expect(menu(page).disabled).toBe(true);
+      expect(page.textContent).toContain(
+        "You can change the harness when no turn is queued or running.",
+      );
+    });
+  }
+
+  test("the menu is on between turns", async () => {
+    const { page } = await open();
+    expect(menu(page).disabled).toBe(false);
+    expect(page.textContent).not.toContain("when no turn is queued");
+  });
+
+  test("a pick asks for the dry run and shows N, and Switch changes the harness", async () => {
+    const { page } = await open();
+    await pick(page, reply(123456));
+    expect(net.sent(route).map((r) => r.body)).toEqual([
+      { harness: "opencode", dryRun: true },
+    ]);
+    expect(page.textContent).toContain(
+      "Switch from Claude Code to opencode? The first turn after the switch reads the transcript again: about 123,456 input tokens, billed to you.",
+    );
+    expect(page.textContent).toContain("Earlier thinking is not carried over.");
+    // Nothing changed yet: the badge waits for the switch.
+    expect(page.querySelector(".thread-head .badge.harness")).toBeNull();
+    net.answer(route, reply(123456, "opencode", true));
+    await step(() => button(page, "Switch harness").click());
+    await settle();
+    expect(net.sent(route).map((r) => r.body)).toEqual([
+      { harness: "opencode", dryRun: true },
+      { harness: "opencode" },
+    ]);
+    expect(page.querySelector(".thread-head .badge.harness")?.textContent).toBe(
+      "opencode",
+    );
+    expect(page.textContent).not.toContain("Switch from");
+    expect(menu(page).value).toBe("opencode");
+  });
+
+  test("a null estimate says that no estimate is available", async () => {
+    const { page } = await open();
+    await pick(page, reply(null));
+    expect(page.textContent).toContain("No estimate is available");
+    expect(page.textContent).not.toContain("about");
+  });
+
+  test("Cancel sends nothing more and keeps the harness", async () => {
+    const { page } = await open();
+    await pick(page, reply(500));
+    await step(() => button(page, "Cancel").click());
+    await settle();
+    expect(net.sent(route).map((r) => r.body)).toEqual([
+      { harness: "opencode", dryRun: true },
+    ]);
+    expect(page.textContent).not.toContain("Switch from");
+    expect(menu(page).value).toBe("claude-code");
+    expect(page.querySelector(".thread-head .badge.harness")).toBeNull();
+  });
+
+  test("without an API key, opencode is off, and the server's 409 text shows", async () => {
+    const { page } = await open(thread(), {
+      status: 200,
+      body: { credential: null },
+    });
+    const opencode = [...menu(page).options].find(
+      (o) => o.value === "opencode",
+    );
+    expect(opencode?.disabled).toBe(true);
+    const message =
+      "opencode needs an Anthropic API key. It cannot use a Claude subscription. Add an API key in Settings.";
+    await pick(page, {
+      status: 409,
+      body: { error: { code: "harness-needs-api-key", message } },
+    });
+    expect(page.textContent).toContain(message);
+    expect(page.textContent).not.toContain("Switch from");
+  });
+
+  test("a 409 turn-active on Switch shows the server's text and changes nothing", async () => {
+    const { page } = await open();
+    await pick(page, reply(10));
+    const message =
+      "A turn of this thread is queued or running. Change the harness after it ends.";
+    net.answer(route, {
+      status: 409,
+      body: { error: { code: "turn-active", message } },
+    });
+    await step(() => button(page, "Switch harness").click());
+    await settle();
+    expect(page.textContent).toContain(message);
+    expect(page.querySelector(".thread-head .badge.harness")).toBeNull();
+  });
+
+  test("the timeline shows a marker for a switch and for a session without context", async () => {
+    const { page } = await open(
+      thread({
+        harness: "opencode",
+        notices: [
+          {
+            message:
+              "alice changed the harness from claude-code to opencode. The next turn rebuilds the session from the transcript. Earlier thinking is not carried over.",
+            kind: "harness-changed",
+            at: "2026-12-10T01:00:00Z",
+          },
+          {
+            message:
+              "The runner of this husk cannot rebuild a session from the transcript. This turn starts a new opencode session without the earlier context.",
+            kind: "seed-not-supported",
+            at: "2026-12-10T01:01:00Z",
+          },
+          {
+            message: "A plain notice.",
+            kind: null,
+            at: "2026-12-10T01:02:00Z",
+          },
+        ],
+      }),
+    );
+    const switched = page.querySelector(
+      '.harness-marker[data-kind="harness-changed"]',
+    );
+    expect(switched?.textContent).toContain("Harness switched.");
+    expect(switched?.textContent).toContain(
+      "from claude-code to opencode. The next turn rebuilds the session from the transcript. Earlier thinking is not carried over.",
+    );
+    const lost = page.querySelector(
+      '.harness-marker[data-kind="seed-not-supported"]',
+    );
+    expect(lost?.textContent).toContain("Started without the earlier context.");
+    expect(page.querySelectorAll(".harness-marker")).toHaveLength(2);
+  });
+});
+
 describe("share warning", () => {
   const warning =
     "Members can read your personal secrets and this project's secrets through the terminal.";

@@ -1354,3 +1354,47 @@ describe("fake API thread pins (#784)", () => {
     expect((await list(api)).map((t) => t.id)).not.toContain("thread-18");
   });
 });
+
+describe("fake API harness switch (#1092)", () => {
+  type Reply = {
+    thread: { harness: string; notices: { kind: string | null }[] };
+    estimate: { inputTokens: number | null; billedToUserId: string };
+    changed: boolean;
+  };
+  const path = "/api/threads/thread-1/harness";
+
+  test("a dry run changes nothing, and a switch changes the harness and posts a notice", async () => {
+    const { api } = setup();
+    await logIn(api, "alice");
+    const dry = await api.patch<Reply>(path, {
+      harness: "opencode",
+      dryRun: true,
+    });
+    expect(dry.changed).toBe(false);
+    expect(dry.thread.harness).toBe("claude-code");
+    expect(dry.estimate.billedToUserId).toBe("user-alice");
+    expect(dry.estimate.inputTokens).toBeGreaterThan(0);
+    const done = await api.patch<Reply>(path, { harness: "opencode" });
+    expect(done.changed).toBe(true);
+    expect(done.thread.harness).toBe("opencode");
+    expect(done.thread.notices.at(-1)?.kind).toBe("harness-changed");
+  });
+
+  test("a user with a subscription gets 409 harness-needs-api-key", async () => {
+    const { api } = setup();
+    await logIn(api, "bob");
+    const { threads } = await api.get<{
+      threads: { id: string; activeTurnId: string | null }[];
+    }>("/api/threads");
+    const idle = threads.find((t) => t.activeTurnId === null);
+    if (!idle) throw new Error("no idle thread");
+    expect(
+      await api
+        .patch(`/api/threads/${idle.id}/harness`, {
+          harness: "opencode",
+          dryRun: true,
+        })
+        .catch((cause: unknown) => cause),
+    ).toMatchObject({ status: 409, code: "harness-needs-api-key" });
+  });
+});

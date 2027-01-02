@@ -92,6 +92,8 @@ const SESSION = [".claude", "projects", "-workspace-repo"];
 const OPENCODE_DB = "opencode.db";
 /** The files that SQLite keeps next to opencode.db in WAL mode. */
 const OPENCODE_DB_SIDE = ["opencode.db-wal", "opencode.db-shm"];
+/** The first bytes of a SQLite DB file. */
+const SQLITE_MAGIC = Buffer.from("SQLite format 3\0");
 /** The longest wait of `VACUUM INTO` for a lock of opencode serve (#1112). */
 const DB_BUSY_TIMEOUT_MS = 5000;
 const ORB_BACKUP = [".amp", "in", "orb-backup"];
@@ -456,6 +458,16 @@ async function loadSqlite() {
  * with no path or content of the DB.
  */
 async function vacuumInto(db, target) {
+  // A file that is not a SQLite DB is not opened, so SQLite does not
+  // write to the -shm next to it.
+  const header = Buffer.alloc(SQLITE_MAGIC.length);
+  const fd = openSync(db, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    readSync(fd, header, 0, header.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  if (!header.equals(SQLITE_MAGIC)) return "not-sqlite";
   const sqlite = await loadSqlite();
   if (!sqlite) return "no-node-sqlite";
   let connection;

@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 // husk/backup.mjs with a real opencode DB (#1112): the opencode part holds a
 // consistent copy of opencode.db from `VACUUM INTO`, also while a writer has
@@ -39,16 +39,23 @@ function husk() {
   mkdirSync(join(data, "storage/session"), { recursive: true });
   writeFileSync(join(data, "storage/session/s1.json"), '{"id":"s1"}\n');
   mkdirSync(join(root, "worktrees"));
+  // The TMPDIR of the script, so a test sees each file that it leaves.
+  mkdirSync(join(root, "tmp"));
   writeFileSync(join(root, "no-repo"), "");
   return { root, home, data };
 }
 
 type Husk = ReturnType<typeof husk>;
 
-function run(args: string[], stdin?: Buffer, flags: string[] = []) {
+function run(h: Husk, args: string[], stdin?: Buffer, flags: string[] = []) {
   const result = Bun.spawnSync(
     ["node", ...flags, "--input-type=module", "-e", SCRIPT, "--", ...args],
-    { stdin: stdin ?? "ignore", stdout: "pipe", stderr: "pipe" },
+    {
+      stdin: stdin ?? "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, TMPDIR: join(h.root, "tmp") },
+    },
   );
   const stdout = result.stdout.toString();
   return {
@@ -62,6 +69,7 @@ function run(args: string[], stdin?: Buffer, flags: string[] = []) {
 /** Runs prepare and returns its output and the backup file, as the host agent writes it. */
 function prepare(h: Husk, flags: string[] = []) {
   const out = run(
+    h,
     [
       "prepare",
       join(h.root, "repo"),
@@ -93,6 +101,7 @@ function prepare(h: Husk, flags: string[] = []) {
 
 function restore(h: Husk, backup: Buffer) {
   const out = run(
+    h,
     [
       "restore",
       join(h.root, "repo"),
@@ -177,9 +186,7 @@ test("the opencode part holds a consistent opencode.db from VACUUM INTO while a 
     "storage/session/s1.json",
   ]);
   // The temporary copy is gone.
-  expect(
-    readdirSync(tmpdir()).filter((n) => n.startsWith("hd-opencode-db-")),
-  ).toEqual([]);
+  expect(readdirSync(join(h.root, "tmp"))).toEqual([basename(out.json.dir)]);
 
   // The target has an old WAL and shm, which must not go into the new DB.
   const target = husk();
@@ -205,7 +212,7 @@ test("if the VACUUM INTO fails, the opencode part has the files as they are, the
   const out = prepare(h);
   expect(out.json.opencodeDb).toBe("files");
   expect(out.stderr).toBe(
-    "backup: the VACUUM INTO of opencode.db failed (file is not a database), so the backup copies its files\n",
+    "backup: the VACUUM INTO of opencode.db failed (not-sqlite), so the backup copies its files\n",
   );
   expect(out.stdout).not.toContain(h.home);
   expect(archivePaths(out.part)).toEqual([
@@ -219,12 +226,10 @@ test("if the VACUUM INTO fails, the opencode part has the files as they are, the
   for (const [name, text] of [
     ["opencode.db", "not a db /secret/path\n"],
     ["opencode.db-wal", "wal\n"],
+    ["opencode.db-shm", "shm\n"],
   ]) {
     expect(readFileSync(join(target.data, name), "utf8")).toBe(text);
   }
-  // The -shm is there too. SQLite can rewrite it when the copy opens the DB,
-  // as with each reader in WAL mode, and it holds no data.
-  expect(existsSync(join(target.data, "opencode.db-shm"))).toBe(true);
 });
 
 test("with no node:sqlite, the opencode part has the files as they are (#1112)", () => {

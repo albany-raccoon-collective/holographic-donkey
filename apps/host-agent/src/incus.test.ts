@@ -31,7 +31,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { AGENT_PATH_FILE } from "../../../packages/agent-runner/src/agent-path.ts";
 import { AWAKE_LIMIT_MESSAGE, HostAgent } from "./agent.ts";
-import { installHuskFiles } from "./husk-files.ts";
+import { HUSK_FILES, installHuskFiles } from "./husk-files.ts";
 import {
   BASE_UUID_KEY,
   IncusDriver,
@@ -504,6 +504,88 @@ test.if(inGroup("a"))(
       expect(pinned).toMatch(/^\d+\.\d+\.\d+$/);
       const version = await root(["/usr/bin/claude", "--version"]);
       expect(version.stdout).toStartWith(`${pinned} `);
+      // #1065: opencode and pi at their pins run as husk, in the husk's
+      // network, and the opencode plugin is at the opencode version.
+      const buildBase = await Bun.file(
+        new URL("../../../husk/build-base.sh", import.meta.url),
+      ).text();
+      const pinOf = (name: string) =>
+        new RegExp(
+          `\\s${name.replace(/[/.]/g, "\\$&")}@(\\d+\\.\\d+\\.\\d+)`,
+        ).exec(buildBase)?.[1];
+      const opencodePin = pinOf("opencode-ai") ?? "";
+      const piPin = pinOf("@mariozechner/pi-coding-agent") ?? "";
+      expect(opencodePin).toMatch(/^\d+\.\d+\.\d+$/);
+      expect(piPin).toMatch(/^\d+\.\d+\.\d+$/);
+      const opencodeVersion = await exec(["opencode", "--version"]);
+      expect([opencodeVersion.exitCode, opencodeVersion.stdout.trim()]).toEqual(
+        [0, opencodePin],
+      );
+      // pi 0.73.1 prints its version on stderr.
+      const piVersion = await exec(["pi", "--version"]);
+      expect([
+        piVersion.exitCode,
+        `${piVersion.stdout}${piVersion.stderr}`.trim(),
+      ]).toEqual([0, piPin]);
+      const plugin = await exec([
+        "node",
+        "-p",
+        'require("/home/husk/.config/opencode/node_modules/@opencode-ai/plugin/package.json").version + " " + require("/home/husk/.config/opencode/package-lock.json").packages[""].dependencies["@opencode-ai/plugin"]',
+      ]);
+      expect(plugin.stdout.trim()).toBe(`${opencodePin} ${opencodePin}`);
+      // The catalog is root's, mode 0644, and parses as JSON for husk.
+      const catalog = "/usr/share/holographic-donkey/opencode-models.json";
+      expect((await root(["stat", "-c", "%U:%G %a", catalog])).stdout).toBe(
+        "root:root 644\n",
+      );
+      const parsed = await exec([
+        "node",
+        "-e",
+        `const c = JSON.parse(require("fs").readFileSync(${JSON.stringify(catalog)}, "utf8")); process.exit(Object.keys(c.anthropic.models).length > 0 ? 0 : 1)`,
+      ]);
+      expect(parsed.exitCode).toBe(0);
+      // The managed config and instructions are root's, mode 0644, and husk
+      // cannot change them.
+      const managed = [
+        HUSK_FILES.managedOpencodeConfig,
+        HUSK_FILES.managedOpencodeAgentsMd,
+        HUSK_FILES.managedPiAgentsMd,
+      ];
+      expect((await root(["stat", "-c", "%U:%G %a", ...managed])).stdout).toBe(
+        "root:root 644\n".repeat(3),
+      );
+      for (const path of managed) {
+        for (const command of [
+          ["sh", "-c", 'echo x >> "$1"', "sh", path],
+          ["rm", "-f", path],
+        ]) {
+          const refused = await exec(command);
+          expect([command, refused.exitCode === 0]).toEqual([command, false]);
+          expect(refused.stderr).toContain("Permission denied");
+        }
+      }
+      expect(
+        JSON.parse(
+          (await exec(["cat", HUSK_FILES.managedOpencodeConfig])).stdout,
+        ),
+      ).toMatchObject({ autoupdate: false, share: "disabled" });
+      expect((await exec(["cat", HUSK_FILES.managedPiAgentsMd])).stdout).toBe(
+        (await exec(["cat", "/etc/claude-code/CLAUDE.md"])).stdout,
+      );
+      // The size that #1065 adds to the base image, for the pull request.
+      console.error(
+        (
+          await root([
+            "du",
+            "-sm",
+            "/usr/lib/node_modules/opencode-ai",
+            "/usr/lib/node_modules/@mariozechner",
+            "/home/husk/.config/opencode",
+            "/usr/share/holographic-donkey",
+            "/root/.npm",
+          ])
+        ).stdout,
+      );
       const runnerEnv = await root([
         "sh",
         "-c",
@@ -595,9 +677,12 @@ test.if(inGroup("a"))(
             portal.onClose = resolve;
           });
           if (attempt === 0) {
-            // connect.mjs runs as husk while the channel is open.
+            // connect.mjs runs as husk while the channel is open. In a
+            // container, `ps` can show the new process as nobody for a short
+            // time, before incus exec gives it its UID in the container. So
+            // wait for husk, and fail only if it is not husk after 5 s (#1115).
             let users = "";
-            for (let i = 0; i < 50 && !users; i++) {
+            for (let i = 0; i < 50 && users !== "husk"; i++) {
               users = (
                 await root([
                   "sh",
@@ -605,7 +690,7 @@ test.if(inGroup("a"))(
                   "ps -eo user:20,args | grep '[c]onnect.mjs --tcp' | awk '{print $1}' | sort -u",
                 ])
               ).stdout.trim();
-              if (!users) await Bun.sleep(100);
+              if (users !== "husk") await Bun.sleep(100);
             }
             expect(users).toBe("husk");
           }

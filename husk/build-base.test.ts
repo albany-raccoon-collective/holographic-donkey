@@ -94,3 +94,31 @@ test("build-base.sh refuses a bad kind, an unknown option, a missing value, and 
     "The kind must be vm or container, not 'lxc'.",
   );
 });
+
+test("build-base.sh pins Claude Code, opencode, pi, and the opencode plugin at the opencode version, and writes the opencode catalog as root (#1065)", () => {
+  const r = run([]);
+  expect(r.exitCode).toBe(0);
+  // The script that runs in the instance is one argument of `incus exec`,
+  // over many lines of the log.
+  const setup = r.calls.join("\n");
+  const pin = (name: string) =>
+    new RegExp(`(?:^|\\s)${name.replace(/[/.]/g, "\\$&")}@([0-9.]+)`, "m").exec(
+      setup,
+    )?.[1];
+  expect(pin("@anthropic-ai/claude-code")).toBe("2.1.337");
+  expect(pin("opencode-ai")).toBe("1.19.6");
+  expect(pin("@mariozechner/pi-coding-agent")).toBe("0.73.1");
+  // opencode installs the plugin at its own version, so the pins match.
+  expect(pin("@opencode-ai/plugin")).toBe(pin("opencode-ai"));
+  expect(setup).toContain("npm install -g opencode-ai@1.19.6 ");
+  expect(setup).toContain(
+    "npm install --prefix /home/husk/.config/opencode \\\n    --save-exact --ignore-scripts",
+  );
+  expect(setup).toContain(
+    "install -o root -g root -m 0644 /tmp/opencode-models.json \\\n    /usr/share/holographic-donkey/opencode-models.json",
+  );
+  // The plugin goes in after husk and its home exist.
+  expect(setup.indexOf("@opencode-ai/plugin@")).toBeGreaterThan(
+    setup.indexOf("useradd --create-home --uid 1500"),
+  );
+});

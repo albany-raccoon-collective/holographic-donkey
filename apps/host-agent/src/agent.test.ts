@@ -1742,6 +1742,230 @@ test("a restore refuses a backup of the other mode and a file name that exists, 
   expect(readFileSync(noRepo)).toEqual(noRepoData);
 });
 
+/** opencode's data folder and pi's session folder under the home (#1065). */
+const OPENCODE_DATA = ".local/share/opencode";
+const PI_SESSIONS = ".pi/agent/sessions";
+
+/** Leaves opencode and pi data in husk-1, with a symlink out of each folder (#1065). */
+function makeHarnessWork(host: ReturnType<typeof localHusks>) {
+  const home = host.home("husk-1");
+  const opencode = join(home, OPENCODE_DATA);
+  mkdirSync(join(opencode, "storage/session"), { recursive: true });
+  writeFileSync(join(opencode, "opencode.db"), "opencode db\n");
+  writeFileSync(join(opencode, "opencode.db-wal"), "opencode wal\n");
+  writeFileSync(join(opencode, "opencode.db-shm"), "opencode shm\n");
+  writeFileSync(join(opencode, "storage/session/s1.json"), '{"id":"s1"}\n');
+  mkdirSync(join(opencode, "repos/r1"), { recursive: true });
+  writeFileSync(join(opencode, "repos/r1/HEAD"), "ref: main\n");
+  // Never in a backup (#1112): credentials, folders that opencode makes
+  // again, and a file that the allowlist does not name.
+  writeFileSync(
+    join(opencode, "auth.json"),
+    '{"anthropic":{"type":"api","key":"test-token-not-real"}}\n',
+  );
+  writeFileSync(
+    join(opencode, "mcp-auth.json"),
+    '{"srv":{"tokens":{"accessToken":"test-mcp-token-not-real"}}}\n',
+  );
+  for (const skipped of ["snapshot/p1", "log", "tool-output"]) {
+    mkdirSync(join(opencode, skipped), { recursive: true });
+    writeFileSync(join(opencode, skipped, "x"), `skipped ${skipped}\n`);
+  }
+  writeFileSync(join(opencode, "x.json"), "skipped unknown file\n");
+  // A name of the allowlist deeper in a folder that is not on it.
+  mkdirSync(join(opencode, "plans/storage"), { recursive: true });
+  writeFileSync(join(opencode, "plans/storage/p"), "skipped deep\n");
+  const pi = join(home, PI_SESSIONS, "--workspace-repo--");
+  mkdirSync(pi, { recursive: true });
+  writeFileSync(join(pi, "s1.jsonl"), '{"type":"session"}\n');
+  writeFileSync(join(host.root, "outside.txt"), "outside secret\n");
+  symlinkSync(join(host.root, "outside.txt"), join(opencode, "escape"));
+  symlinkSync(join(host.root, "outside.txt"), join(pi, "escape"));
+}
+
+test("a stop and a restore keep the opencode and pi-session parts, with a repo and with no repo, and follow no symlink in them (#1065)", async () => {
+  for (const [job, work] of [
+    [spawn, makeWork],
+    [noRepoSpawn, makeNoRepoWork],
+  ] as const) {
+    const host = await setupLocal();
+    const { cp } = host;
+    expect((await cp.sendJob("chocolate", job)).ok).toBe(true);
+    work(host);
+    makeHarnessWork(host);
+    await stopAndKeepBackup(cp, "husk-1");
+    const file = backupFile(host.backupDir, "husk-1");
+    expect(backupPartNames(file).slice(-2)).toEqual(["opencode", "pi-session"]);
+    expect(readFileSync(file).includes("outside secret")).toBe(false);
+    expect(readFileSync(file).includes("test-token-not-real")).toBe(false);
+    expect(readFileSync(file).includes("test-mcp-token-not-real")).toBe(false);
+    expect(readFileSync(file).includes("auth.json")).toBe(false);
+    expect(readFileSync(file).includes("skipped ")).toBe(false);
+    expect(
+      await cp.sendJob("chocolate", {
+        ...job,
+        huskId: "husk-2",
+        restoreFrom: "husk-1",
+      }),
+    ).toEqual({
+      ok: true,
+      output: { kind: "spawn", huskId: "husk-2", restored: true },
+    });
+    const home = host.home("husk-2");
+    const pi = join(home, PI_SESSIONS, "--workspace-repo--");
+    expect(readFileSync(join(home, OPENCODE_DATA, "opencode.db"), "utf8")).toBe(
+      "opencode db\n",
+    );
+    expect(
+      readFileSync(
+        join(home, OPENCODE_DATA, "storage/session/s1.json"),
+        "utf8",
+      ),
+    ).toBe('{"id":"s1"}\n');
+    for (const [name, text] of [
+      ["opencode.db-wal", "opencode wal\n"],
+      ["opencode.db-shm", "opencode shm\n"],
+      ["repos/r1/HEAD", "ref: main\n"],
+    ] as const) {
+      expect(readFileSync(join(home, OPENCODE_DATA, name), "utf8")).toBe(text);
+    }
+    // Only the names of the allowlist come back (#1112).
+    expect(readdirSync(join(home, OPENCODE_DATA)).sort()).toEqual([
+      "opencode.db",
+      "opencode.db-shm",
+      "opencode.db-wal",
+      "repos",
+      "storage",
+    ]);
+    expect(readFileSync(join(pi, "s1.jsonl"), "utf8")).toBe(
+      '{"type":"session"}\n',
+    );
+    expect(existsSync(join(home, OPENCODE_DATA, "escape"))).toBe(false);
+    expect(existsSync(join(pi, "escape"))).toBe(false);
+    // The Claude Code session is kept next to them.
+    expect(
+      readFileSync(
+        join(home, ".claude/projects/-workspace-repo/session.jsonl"),
+        "utf8",
+      ),
+    ).toBe('{"turn":1}\n');
+  }
+});
+
+test("an opencode or pi-session part over the limit fails the stop, as a session over the limit does (#1065)", async () => {
+  const limit = backupLimitBytes("1");
+  for (const [name, path] of [
+    // In storage/: the opencode part keeps only its allowlist (#1112).
+    ["opencode", `${OPENCODE_DATA}/storage`],
+    ["pi-session", PI_SESSIONS],
+    ["session", ".claude/projects/-workspace-repo"],
+  ] as const) {
+    const host = await setupLocal({ backupLimitBytes: limit });
+    const { cp } = host;
+    await cp.sendJob("chocolate", spawn);
+    makeWork(host);
+    const dir = join(host.home("husk-1"), path);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "big.bin"), Buffer.alloc(2 * 1024 * 1024, 7));
+    const stopped = await cp.sendJob("chocolate", {
+      kind: "stop",
+      huskId: "husk-1",
+    });
+    if (stopped.ok) throw new Error(`the stop with a big ${name} did not fail`);
+    expect(stopped.error.message).toContain(
+      `the ${name} part of the backup is larger than ${limit} bytes`,
+    );
+    expect(existsSync(backupFile(host.backupDir, "husk-1"))).toBe(false);
+  }
+});
+
+test("a backup does not follow a symlink on the way to the opencode or pi folder, and a restore writes nothing through one (#1065)", async () => {
+  const host = await setupLocal();
+  const { cp } = host;
+  await cp.sendJob("chocolate", spawn);
+  makeWork(host);
+  // ~/.local and ~/.pi/agent are links to folders that hold data of the
+  // same form.
+  const outside = join(host.root, "outside");
+  mkdirSync(join(outside, "local/share/opencode"), { recursive: true });
+  writeFileSync(
+    join(outside, "local/share/opencode/opencode.db"),
+    "outside secret\n",
+  );
+  mkdirSync(join(outside, "agent/sessions"), { recursive: true });
+  writeFileSync(join(outside, "agent/sessions/s.jsonl"), "outside secret\n");
+  const home = host.home("husk-1");
+  symlinkSync(join(outside, "local"), join(home, ".local"));
+  mkdirSync(join(home, ".pi"));
+  symlinkSync(join(outside, "agent"), join(home, ".pi/agent"));
+  await stopAndKeepBackup(cp, "husk-1");
+  const file = backupFile(host.backupDir, "husk-1");
+  expect(backupPartNames(file)).not.toContain("opencode");
+  expect(backupPartNames(file)).not.toContain("pi-session");
+  expect(readFileSync(file).includes("outside secret")).toBe(false);
+
+  // A backup with both parts, restored into a husk whose ~/.pi is a link.
+  await cp.sendJob("chocolate", { ...spawn, huskId: "husk-1" });
+  makeWork(host);
+  makeHarnessWork(host);
+  await stopAndKeepBackup(cp, "husk-1");
+  const target = join(host.root, "target");
+  mkdirSync(target);
+  host.hooks.beforeRestore = (huskId) =>
+    symlinkSync(target, join(host.home(huskId), ".pi"));
+  const result = await cp.sendJob("chocolate", {
+    ...spawn,
+    huskId: "husk-2",
+    restoreFrom: "husk-1",
+  });
+  if (result.ok) throw new Error("the spawn did not fail");
+  expect(result.error.code).toBe("restore-failed");
+  expect(result.error.message).toContain("is not a directory");
+  expect(readdirSync(target)).toEqual([]);
+});
+
+test("a spawn installs the managed opencode config and the opencode and pi instructions as root, mode 0644, with the text of the managed CLAUDE.md (#1065)", async () => {
+  for (const [job, text] of [
+    [spawn, "managed-claude.md"],
+    [noRepoSpawn, "managed-claude-no-repo.md"],
+  ] as const) {
+    const driver = new FakeDriver();
+    const { cp } = await setup({ driver });
+    expect((await cp.sendJob("chocolate", job)).ok).toBe(true);
+    const installed = (path: string) =>
+      driver.execs.find((e) => e.command[0] === "sh" && e.command[4] === path);
+    const instructions = await Bun.file(join(HUSK_DIR, text)).text();
+    for (const path of [
+      HUSK_FILES.managedClaudeMd,
+      HUSK_FILES.managedOpencodeAgentsMd,
+      HUSK_FILES.managedPiAgentsMd,
+    ]) {
+      const exec = installed(path);
+      expect([path, exec?.options.user, exec?.options.stdin]).toEqual([
+        path,
+        "root",
+        instructions,
+      ]);
+      expect(exec?.command[5]).toBe("644");
+    }
+    const config = installed(HUSK_FILES.managedOpencodeConfig);
+    expect(config?.options.user).toBe("root");
+    expect(config?.command[5]).toBe("644");
+    expect(JSON.parse(String(config?.options.stdin))).toEqual({
+      $schema: "https://opencode.ai/config.json",
+      autoupdate: false,
+      share: "disabled",
+      // opencode 1.19.6 has no title key: a disabled title agent stops the
+      // title request.
+      agent: { title: { disable: true } },
+      instructions: ["/etc/opencode/AGENTS.md"],
+    });
+  }
+  expect(HUSK_FILES.managedOpencodeConfig).toBe("/etc/opencode/opencode.json");
+  expect(HUSK_FILES.managedOpencodeAgentsMd).toBe("/etc/opencode/AGENTS.md");
+  expect(HUSK_FILES.managedPiAgentsMd).toBe("/etc/pi/AGENTS.md");
+});
+
 test("a restore into a husk with no repo refuses a backup header with a head, a git part, or an unknown mode (#1032)", async () => {
   const host = await setupLocal();
   const { cp } = host;

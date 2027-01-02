@@ -76,6 +76,21 @@ export const HUSK_FILES = {
    */
   managedClaudeMd: "/etc/claude-code/CLAUDE.md",
   /**
+   * opencode's managed config on Linux (#1065). It wins over the user and
+   * project config. It is MANAGED_OPENCODE_CONFIG: no update check, no
+   * sharing, no title request, and `instructions` names
+   * `managedOpencodeAgentsMd`. Root's, mode 0644.
+   */
+  managedOpencodeConfig: "/etc/opencode/opencode.json",
+  /** The managed instructions of opencode: the text of the managed CLAUDE.md (#1065). */
+  managedOpencodeAgentsMd: "/etc/opencode/AGENTS.md",
+  /**
+   * The managed instructions of pi: the text of the managed CLAUDE.md
+   * (#1065). pi has no managed config folder, so the pi harness (#1069)
+   * gives it this file.
+   */
+  managedPiAgentsMd: "/etc/pi/AGENTS.md",
+  /**
    * An empty root file in a husk of a project with no repo (#1032). Only a
    * spawn writes it, so a template never has it. husk/backup.mjs then backs
    * up the files of the work directories, and husk/gh.mjs asks for no token.
@@ -126,6 +141,44 @@ const INSTALLED_FILES: [path: string, text: string, mode: string][] = [
 /** The managed CLAUDE.md of a husk, with or without a repo (#1032). */
 export function managedClaudeMdFor(hasRepo: boolean): string {
   return hasRepo ? managedClaudeMd : managedClaudeMdNoRepo;
+}
+
+/**
+ * opencode's managed config (#1065), written as JSON to
+ * `HUSK_FILES.managedOpencodeConfig`. opencode 1.19.6 has no key only for
+ * the title request: the session asks the `title` agent for a title, and
+ * skips the request when that agent is disabled.
+ */
+export const MANAGED_OPENCODE_CONFIG = {
+  $schema: "https://opencode.ai/config.json",
+  /** No update check and no update notice. */
+  autoupdate: false,
+  /** No session is shared, also not with `/share`. */
+  share: "disabled",
+  agent: { title: { disable: true } },
+  instructions: [HUSK_FILES.managedOpencodeAgentsMd],
+} as const;
+
+/**
+ * The managed files of a husk, with or without a repo, all root's and mode
+ * 0644: the managed CLAUDE.md (#1032), and the managed config and
+ * instructions of opencode and pi (#1065). The instructions of all three
+ * tools have the same text.
+ */
+export function managedFilesFor(
+  hasRepo: boolean,
+): [path: string, text: string, mode: string][] {
+  const instructions = managedClaudeMdFor(hasRepo);
+  return [
+    [HUSK_FILES.managedClaudeMd, instructions, "644"],
+    [
+      HUSK_FILES.managedOpencodeConfig,
+      `${JSON.stringify(MANAGED_OPENCODE_CONFIG, null, 2)}\n`,
+      "644",
+    ],
+    [HUSK_FILES.managedOpencodeAgentsMd, instructions, "644"],
+    [HUSK_FILES.managedPiAgentsMd, instructions, "644"],
+  ];
 }
 
 /** How long a spawn waits for husk's systemd user manager after it turns on linger. */
@@ -202,12 +255,12 @@ export async function secureWorkspace(
 
 /**
  * Secures `/workspace` (secureWorkspace), installs the husk scripts and the
- * managed CLAUDE.md, makes git use the credential helper for github.com, and
+ * managed files (managedFilesFor), makes git use the credential helper for github.com, and
  * starts husk's systemd user manager for hd-services. Spawn does this, not
  * build-base.sh, so a template from an older base VM gets them too. Spawn
  * and the template build run it before the clone and the restore. With
- * `hasRepo: false` (#1032), it installs the managed CLAUDE.md of a husk with
- * no repo and the marker `HUSK_FILES.noRepoMarker`.
+ * `hasRepo: false` (#1032), it installs the managed instructions of a husk
+ * with no repo and the marker `HUSK_FILES.noRepoMarker`.
  */
 export async function installHuskFiles(
   driver: HuskDriver,
@@ -217,7 +270,7 @@ export async function installHuskFiles(
   await secureWorkspace(driver, huskId);
   const files: [path: string, text: string, mode: string][] = [
     ...INSTALLED_FILES,
-    [HUSK_FILES.managedClaudeMd, managedClaudeMdFor(hasRepo), "644"],
+    ...managedFilesFor(hasRepo),
   ];
   if (!hasRepo) files.push([HUSK_FILES.noRepoMarker, "", "644"]);
   for (const [path, text, mode] of files) {

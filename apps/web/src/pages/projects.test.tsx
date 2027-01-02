@@ -1061,6 +1061,103 @@ describe("the projects list and the project page (#1093)", () => {
     expect(location.pathname).toBe("/threads/t-new2");
   });
 
+  const apiKey = {
+    status: 200,
+    body: {
+      credential: {
+        kind: "api-key",
+        last4: "abcd",
+        updatedAt: "2026-12-10T00:00:00Z",
+      },
+    },
+  };
+  const harnessMenu = (page: Element) => {
+    const select = page.querySelector<HTMLSelectElement>(
+      'select[aria-label="Harness"]',
+    );
+    if (!select) throw new Error("no harness menu");
+    return select;
+  };
+  const chooseHarness = (page: Element, value: string) =>
+    step(() => {
+      const select = harnessMenu(page);
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+  test("New thread on the list and on the project page sends the chosen harness (#1068)", async () => {
+    history.replaceState(null, "", "/projects");
+    net.answer("GET /api/me/anthropic-credential", apiKey);
+    const list = await openList();
+    expect([...harnessMenu(list).options].map((o) => o.value)).toEqual([
+      "claude-code",
+      "opencode",
+    ]);
+    await chooseHarness(list, "opencode");
+    net.answer("POST /api/threads", {
+      status: 201,
+      body: { thread: threadFixture({ id: "t-new", harness: "opencode" }) },
+    });
+    await step(() =>
+      button(rows(list)[1] as HTMLElement, "New thread").click(),
+    );
+    await settle();
+    expect(net.sent("POST /api/threads").map((r) => r.body)).toEqual([
+      { projectId: "proj-2", harness: "opencode" },
+    ]);
+    await unmount();
+
+    net = resetNetwork();
+    net.answer("GET /api/me/anthropic-credential", apiKey);
+    const page = await openPage(project());
+    await chooseHarness(page, "opencode");
+    net.answer("POST /api/threads", {
+      status: 201,
+      body: { thread: threadFixture({ id: "t-new2", harness: "opencode" }) },
+    });
+    await step(() => button(page, "New thread").click());
+    await settle();
+    expect(net.sent("POST /api/threads").map((r) => r.body)).toEqual([
+      { projectId: "proj-1", harness: "opencode" },
+    ]);
+  });
+
+  test("with a subscription, opencode is off on the project page and a forced request shows the server's text (#1068)", async () => {
+    net.answer("GET /api/me/anthropic-credential", {
+      status: 200,
+      body: {
+        credential: {
+          kind: "subscription",
+          last4: "abcd",
+          updatedAt: "2026-12-10T00:00:00Z",
+        },
+      },
+    });
+    const page = await openPage(project());
+    const opencode = [...harnessMenu(page).options].find(
+      (o) => o.value === "opencode",
+    );
+    expect(opencode?.disabled).toBe(true);
+    expect(page.textContent).toContain(
+      "Needs an Anthropic API key. Add one in Account.",
+    );
+    // A disabled option can still be set from code, as a forced request.
+    await chooseHarness(page, "opencode");
+    const message =
+      "opencode needs an Anthropic API key. It cannot use a Claude subscription. Add an API key in Settings.";
+    net.answer("POST /api/threads", {
+      status: 409,
+      body: { error: { code: "harness-needs-api-key", message } },
+    });
+    await step(() => button(page, "New thread").click());
+    await settle();
+    expect(net.sent("POST /api/threads").map((r) => r.body)).toEqual([
+      { projectId: "proj-1", harness: "opencode" },
+    ]);
+    expect(page.textContent).toContain(message);
+    expect(location.pathname).not.toStartWith("/threads/");
+  });
+
   test("the owner's page has each section in order, with a menu of anchors", async () => {
     const page = await openPage(project());
     const all = [

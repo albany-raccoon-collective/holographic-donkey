@@ -60,6 +60,12 @@ Push a branch to GitHub to keep work safe in all cases.
 
 - **Start a thread**: on the start page, choose a project, type an optional title, and click **New thread**.
   Then type your first message and click **Send**. The husk starts with this message.
+- **Pick a harness**: the **Harness** menu of the new-thread form has **Claude Code** (the default) and **opencode**. The start page, the Projects page, and each project page have it.
+  The menu lists only the harnesses that the web offers now. `pi` is not in it yet.
+  **opencode** needs an Anthropic API key. Without one, the menu turns it off and says "Needs an Anthropic API key. Add one in Account."
+- **Read the harness badge**: a thread that does not use Claude Code shows a badge with its harness name, such as "opencode", in the thread header and in the sidebar. A Claude Code thread has no badge.
+- **Choose an effort**: the **Effort** menu of an opencode thread lists only the efforts that opencode can use (High, Extra high, Max) and "Your default".
+  If your default effort is not one of them, the message does not send it, and the harness uses its own default. The form tells you so.
 - **Read the husk state**: the thread header shows a label, such as "Husk running", "Husk paused", or "Husk stopped".
   For a paused husk, a note tells you when it stops. In the last 3 days before a delete, a warning tells you when.
 - **Wait for a turn**: a queued turn shows **Waiting** and a reason.
@@ -136,6 +142,8 @@ The HTTP routes are under `/api/threads`, such as `POST /api/threads/:id/delete-
 - `apps/server/src/mcp-tools.ts`: the MCP tool definitions
 - `apps/server/API.md`: husk lifecycle, failed restore, and thread routes
 - `apps/web/src/pages/threads.tsx`: the new thread form and the thread page
+- `apps/web/src/thread/Harness.tsx`: the harness menu, the harness badge, and the API-key rule of the menu
+- `packages/protocol/src/agent-events.ts`: `HARNESS_CAPABILITIES`, the capabilities of each harness
 - `apps/web/src/thread/timeline.ts`: the items of a turn's reply, and its status lines
 - `apps/host-agent/README.md`: stop, backup, restore, and the backup limit
 - `apps/host-agent/src/lifecycle.ts`: backup parts and the drop order

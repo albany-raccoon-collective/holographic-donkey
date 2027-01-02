@@ -277,6 +277,29 @@ export const CLAUDE_CODE_CAPABILITIES: HarnessCapabilities = {
   efforts: [...EffortSchema.options],
 };
 
+/**
+ * The capabilities of each harness (#1068), the one source for the runner
+ * and the web. A new thread has no husk yet, so the web cannot read
+ * `runner.accepts`. Each harness in the runner takes its `capabilities`
+ * from this table, and a runner test checks that they are equal. `null`
+ * means that the harness is not offered in the web, as `pi` until its
+ * harness exists (#1069).
+ */
+export const HARNESS_CAPABILITIES = {
+  "claude-code": CLAUDE_CODE_CAPABILITIES,
+  opencode: {
+    // Anthropic does not permit a subscription credential in opencode (#1035 Q1).
+    subscriptionCredential: false,
+    nativeMcp: true,
+    projectMcpJson: false,
+    worktreeSubagents: false,
+    textDeltas: true,
+    // opencode has only the Anthropic variants `high` and `max`.
+    efforts: ["high", "xhigh", "max"],
+  },
+  pi: null,
+} satisfies Readonly<Record<Harness, HarnessCapabilities | null>>;
+
 /** One harness in `runner.accepts`. */
 export const RunnerHarnessSchema = z.object({
   id: z.string().min(1).max(64),

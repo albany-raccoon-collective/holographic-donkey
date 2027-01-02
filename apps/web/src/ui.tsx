@@ -214,6 +214,8 @@ function DefaultableSelect<T extends string>({
   onChange,
   names,
   defaultLabel = "Claude Code default",
+  choices = Object.keys(names) as T[],
+  showDefault = true,
 }: {
   label: string;
   value: T | null | undefined;
@@ -221,8 +223,11 @@ function DefaultableSelect<T extends string>({
   onChange: (value: T | null | undefined) => void;
   names: Record<T, string>;
   defaultLabel?: string;
+  /** The values that the menu lists, in this order. All of `names` if absent. */
+  choices?: T[];
+  /** False hides the option of the default (null). */
+  showDefault?: boolean;
 }) {
-  const choices = Object.keys(names) as T[];
   return (
     <select
       aria-label={label}
@@ -235,7 +240,7 @@ function DefaultableSelect<T extends string>({
       }}
     >
       {value === undefined && <option value={UNKNOWN}>Your default</option>}
-      <option value="">{defaultLabel}</option>
+      {showDefault && <option value="">{defaultLabel}</option>}
       {choices.map((choice) => (
         <option key={choice} value={choice}>
           {names[choice]}
@@ -269,7 +274,20 @@ export function ModelSelect({
   );
 }
 
-/** A menu of the Claude Code `--effort` levels. See `DefaultableSelect`. */
-export function EffortSelect(props: SelectProps<Effort>) {
-  return <DefaultableSelect {...props} names={effortNames} />;
+/**
+ * A menu of the Claude Code `--effort` levels. See `DefaultableSelect`.
+ * `choices` lists only the efforts of a harness (#1068): the menu then has
+ * those efforts and "Your default", and no "Claude Code default".
+ */
+export function EffortSelect({
+  choices,
+  ...props
+}: SelectProps<Effort> & { choices?: Effort[] }) {
+  return (
+    <DefaultableSelect
+      {...props}
+      names={effortNames}
+      {...(choices ? { choices, showDefault: false } : {})}
+    />
+  );
 }

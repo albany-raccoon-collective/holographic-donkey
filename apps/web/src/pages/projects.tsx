@@ -23,6 +23,11 @@ import {
 import { Link, navigate, useLocation } from "../router.tsx";
 import { ThreadLink } from "../Shell.tsx";
 import {
+  HarnessSelect,
+  harnessField,
+  useHarnessChoice,
+} from "../thread/Harness.tsx";
+import {
   ErrorText,
   Field,
   formatTime,
@@ -256,17 +261,26 @@ function usePollWhileBuilding(building: boolean, reload: () => void) {
   }, [building, reload]);
 }
 
-/** Starts a thread in the project, then opens it. */
+/** Starts a thread in the project with the chosen harness, then opens it. */
 function useNewThread() {
   const action = useAction();
+  const choice = useHarnessChoice();
   const start = (projectId: string) =>
     action.run(async () => {
       const { thread } = await api.post<{ thread: Thread }>("/api/threads", {
         projectId,
+        ...harnessField(choice.harness),
       });
       navigate(`/threads/${encodeURIComponent(thread.id)}`);
     });
-  return { ...action, start };
+  const harnessSelect = (
+    <HarnessSelect
+      value={choice.harness}
+      onChange={choice.setHarness}
+      credentialKind={choice.credentialKind}
+    />
+  );
+  return { ...action, start, harnessSelect };
 }
 
 /** The open threads of a project: not archived and not deleted. */
@@ -297,6 +311,8 @@ export function ProjectsPage({ threads }: { threads: Thread[] | undefined }) {
     <>
       <div className="row page-head">
         <h1 className="grow">Projects</h1>
+        {/* The harness of each New thread on this page (#1068). */}
+        {newThread.harnessSelect}
         {!creating && (
           <button type="button" onClick={() => setCreating(true)}>
             New project
@@ -496,6 +512,7 @@ export function ProjectPage({
           <h1>{projectLabel(project)}</h1>
           <p className="muted">{project.repo ?? NO_REPO_LABEL}</p>
         </div>
+        {newThread.harnessSelect}
         <button
           type="button"
           className="primary"

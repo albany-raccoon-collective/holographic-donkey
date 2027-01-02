@@ -99,6 +99,18 @@ function groups(page: Element) {
 }
 
 describe("sidebar", () => {
+  test("shows a small harness badge for an opencode thread, and none for claude-code (#1068)", async () => {
+    const page = await open([
+      thread("cc"),
+      thread("oc", { harness: "opencode" }),
+    ]);
+    const badges = [...page.querySelectorAll(".sidebar-thread .badge.harness")];
+    expect(badges.map((b) => b.textContent)).toEqual(["opencode"]);
+    expect(badges[0]?.closest(".sidebar-thread")?.textContent).toContain(
+      "Title oc",
+    );
+  });
+
   test("puts threads with an active turn under Active and keeps the server's order", async () => {
     const page = await open([
       thread("a"),

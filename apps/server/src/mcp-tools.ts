@@ -19,6 +19,7 @@ import {
   RERUN_FAILED_JOBS_NOTICE_KIND,
   RerunFailedJobsToolInputSchema,
   ScheduleWakeupToolInputSchema,
+  SetThreadHarnessToolInputSchema,
   SetThreadVisibilityRequestSchema,
   STORE_DATA_NOTE,
   STORE_GET_MAX_BYTES,
@@ -70,6 +71,7 @@ import {
   readEvents,
   retryRestore,
   sendMessage,
+  setThreadHarness,
   setThreadVisibility,
   startSubthread,
   startThread,
@@ -902,6 +904,31 @@ export function mcpTools(s: Services): McpTool[] {
           { details: { tokenId: caller.tokenId } },
         );
         return { thread };
+      },
+    },
+    {
+      name: "set_thread_harness",
+      description: `Change the harness (${HarnessSchema.options.join(", ")}) of a thread that you can send to, between turns. The next turn rebuilds the session of the new harness from the thread's transcript: earlier thinking is not carried over, and the prompt cache misses for the whole history one time. That turn is billed to you. The result has estimate.inputTokens: about that many input tokens, from the last turn's usage, or null with no usage. Call it first with dryRun: true to get the estimate with no change. opencode and pi need your own Anthropic API key: else harness-needs-api-key. A queued or running turn of the thread gets turn-active. changed is false for a dry run and for the harness that the thread has. An agent in a husk can call this with the same rules, but not for its own thread during its turn (turn-active). ${UNTRUSTED}`,
+      input: SetThreadHarnessToolInputSchema,
+      scope: "send",
+      handler: async (caller, args) => {
+        // A husk call has the rules of a token call (#1087 Q1 B): the user
+        // of the call is the caller, who pays for the switch turn.
+        const { threadId, harness, dryRun } = args as z.output<
+          typeof SetThreadHarnessToolInputSchema
+        >;
+        return setThreadHarness(
+          s,
+          caller.userId,
+          threadId,
+          { harness, dryRun },
+          {
+            // The husk's thread names the agent that made the change.
+            details: caller.husk
+              ? { huskThreadId: caller.husk.threadId }
+              : { tokenId: caller.tokenId },
+          },
+        );
       },
     },
     {

@@ -13,7 +13,12 @@ This page tells you how a thread and its husk start, sleep, stop, come back, and
   "Retrying the model call" means that a model call failed and the harness tries it again.
   "Compacting the context" and "Compacted the context" mean that the harness shortens the session to make room in the model's context.
   Other status lines are notices from the harness, such as a permission question.
-- A thread has a harness: the agent CLI that runs its turns. It is `claude-code` (the default), `opencode`, or `pi`. You choose it when you start the thread, and it cannot change.
+- A thread has a harness: the agent CLI that runs its turns. It is `claude-code` (the default), `opencode`, or `pi`. You choose it when you start the thread.
+- Each user who can send to a thread can change its harness between turns, with `set_thread_harness` or `PATCH /api/threads/:id/harness`. A change while a turn is queued or running gets `turn-active`.
+- An agent in a husk can call `set_thread_harness` too, with the same rules. The user whose turn runs the agent is the caller, pays for the next turn, and needs the API key for `opencode` or `pi`. An agent cannot change the harness of its own thread while its turn runs.
+- After a change, the next turn rebuilds the session of the new harness from the thread's transcript. Earlier thinking is not carried over, and the prompt cache misses for the whole history one time.
+- That turn is billed to the user who sends it. The answer of the change gives `estimate.inputTokens`: about that many input tokens, from the last turn's usage. Give `dryRun: true` to get the estimate with no change.
+- A change back to a harness that the thread used before also rebuilds the session.
 - An `opencode` or `pi` thread needs an Anthropic API key in Settings. Only `claude-code` can use a Claude subscription.
   A start of such a thread, or a message to it, without an API key gets `harness-needs-api-key`. A wake, a peer message, or a GitHub event turn whose sender has no API key fails with the same text.
 - A turn of an `opencode` or `pi` thread fails with "<harness> is not installed in this husk" if the husk's runner cannot run that harness.
@@ -122,6 +127,7 @@ The HTTP routes are under `/api/threads`, such as `POST /api/threads/:id/delete-
 
 - `apps/server/src/routes/threads.ts`: thread routes, start, archive, delete husk, retry restore
 - `apps/server/src/turns.ts`: turn queue, waiting reasons, husk turn limit
+- `apps/server/src/harness-switch.ts`: a harness change, seed turns, and the transcript for the runner
 - `apps/server/src/husks.ts`: husk state and the sweeper that pauses, stops, and deletes idle husks
 - `apps/server/src/scheduler.ts`: how the server picks a host for a new husk
 - `apps/server/src/caps.ts`: the cap of running turns for each sender

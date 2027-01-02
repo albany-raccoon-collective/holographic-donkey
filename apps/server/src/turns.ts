@@ -69,6 +69,14 @@ import {
   harnessMissingReason,
   threadHarness,
 } from "./harness.ts";
+import {
+  FRESH_SESSIONS_SQL,
+  LOST_SESSIONS_SQL,
+  recordHarnessSession,
+  SEED_NOT_SUPPORTED_KIND,
+  seedNotSupportedNotice,
+  turnSeed,
+} from "./harness-switch.ts";
 import { HttpError, notFound } from "./http.ts";
 import type { HostHub } from "./hub.ts";
 import {
@@ -667,7 +675,7 @@ export type HeaderSource =
  * or undefined for a message from GitHub, or from a person on an unknown
  * path.
  */
-const headerSource = (row: Row): HeaderSource | undefined => {
+export const headerSource = (row: Row): HeaderSource | undefined => {
   if (row.source === "person" && row.via === "web") {
     return { via: "web", username: (row.sender_username as string) ?? "" };
   }
@@ -700,11 +708,11 @@ const headerSource = (row: Row): HeaderSource | undefined => {
 };
 
 /** The columns and joins of `headerSource`, for a message `m`. */
-const HEADER_COLUMNS = `m.source, m.source_thread_id, s.title, m.source_peer_ref,
+export const HEADER_COLUMNS = `m.source, m.source_thread_id, s.title, m.source_peer_ref,
   m.source_peer_message_id, m.peer_in_reply_to, hp.name AS peer_name,
   hu.username AS peer_owner, m.via, m.via_token_id, m.via_token_name,
   mu.username AS sender_username`;
-const HEADER_JOINS = `LEFT JOIN threads s ON s.id = m.source_thread_id AND m.source = 'agent'
+export const HEADER_JOINS = `LEFT JOIN threads s ON s.id = m.source_thread_id AND m.source = 'agent'
   LEFT JOIN peers hp ON hp.id = m.source_peer_id AND m.source = 'peer'
   LEFT JOIN users hu ON hu.id = hp.owner_user_id
   LEFT JOIN users mu ON mu.id = m.sender_user_id AND m.via IS NOT NULL`;
@@ -1495,7 +1503,8 @@ export class Turns {
       threadId: row.thread_id as string,
       senderUserId: row.sender_user_id as string,
       expiresAt: iso(row.expires_at) as string,
-      // The thread's harness: it cannot change, so it is not on the token row.
+      // The thread's harness: it changes only between turns (#1087), so
+      // it is not on the token row.
       harness: threadHarness(row),
     };
   }
@@ -3612,10 +3621,11 @@ export class Turns {
            WHERE id = $1`,
           [threadId],
         );
-        await tx.query(
-          "UPDATE threads SET claude_session_id = NULL WHERE husk_thread_id = $1",
-          [threadId],
-        );
+        // A new session with no context, also for a thread that waited
+        // for a seed (#1087).
+        for (const sql of FRESH_SESSIONS_SQL) {
+          await tx.query(sql, [threadId]);
+        }
         await tx.query(
           "INSERT INTO thread_notices (thread_id, message, created_at) VALUES ($1, $2, $3)",
           [
@@ -3938,10 +3948,10 @@ export class Turns {
         "UPDATE husks SET restored = $2, spawn_timed_out_at = NULL WHERE id = $1",
         [huskId, ran ? false : null],
       );
-      await this.deps.db.query(
-        "UPDATE threads SET claude_session_id = NULL WHERE id = $1 OR husk_thread_id = $1",
-        [threadId],
-      );
+      // The next turn of each thread rebuilds its session (#1087).
+      for (const sql of LOST_SESSIONS_SQL) {
+        await this.deps.db.query(sql, [threadId]);
+      }
       thread.claude_session_id = null;
       return this.ensureHusk(thread, key);
     }
@@ -4237,11 +4247,11 @@ export class Turns {
       ]);
       // Without the backup, the new husk has no Claude Code session files.
       if (!restored) {
-        // Every thread in the husk loses its session files (#613).
-        await this.deps.db.query(
-          "UPDATE threads SET claude_session_id = NULL WHERE id = $1 OR husk_thread_id = $1",
-          [threadId],
-        );
+        // Every thread in the husk loses its session files (#613). The
+        // next turn of each thread rebuilds its session (#1087).
+        for (const sql of LOST_SESSIONS_SQL) {
+          await this.deps.db.query(sql, [threadId]);
+        }
         thread.claude_session_id = null;
       }
     }
@@ -4437,6 +4447,10 @@ export class Turns {
             return [] as IntegrationName[];
           })
       : [];
+    // The seed of a seed turn (#1087), decided at the first send and kept on
+    // the turn, so a resend has the same seed. Before the channel open, as
+    // the reads above.
+    const seed = await turnSeed(this.deps.db, turnId);
     // A stop came while the server waited.
     if (first && !this.unsent.has(turnId)) return;
     if (!this.channels.has(huskId)) {
@@ -4461,7 +4475,10 @@ export class Turns {
         harnessText((sourceRow?.text ?? turn.text) as string, source),
         omitted,
       ),
-      resumeSessionId: (row.claude_session_id as string | null) ?? null,
+      // A seed turn resumes no session (#1086): the runner rebuilds it.
+      resumeSessionId: seed
+        ? null
+        : ((row.claude_session_id as string | null) ?? null),
       model: turnModel(turn),
       // No effort is no key: an older runner refuses any unknown key.
       ...(effort === null ? {} : { effort }),
@@ -4474,6 +4491,9 @@ export class Turns {
       // Dropped for a runner that does not list `harness` (#1067); such a
       // runner gets only claude-code turns.
       harness: threadHarness(row),
+      // Dropped for a runner that does not list `seed` (#1086): such a
+      // runner starts a new session, and the thread gets a notice below.
+      ...(seed && { seed }),
     };
     let message = start;
     let missingHarness = false;
@@ -4535,6 +4555,12 @@ export class Turns {
     if ((first || needsReport) && !this.unsent.delete(turnId)) return;
     const sent = this.write(huskId, message);
     if (!sent) return;
+    // The text that the runner got, for the seq 0 item of the turn in a
+    // transcript page (#1142). A resend builds the same text.
+    await this.deps.db.query("UPDATE turns SET start_text = $2 WHERE id = $1", [
+      turnId,
+      message.text,
+    ]);
     if (message.turnIdEnv === true) {
       // After the write: until this update, the pump does not run another
       // turn beside this one (#617).
@@ -4566,6 +4592,29 @@ export class Turns {
             threadId,
             OLD_RUNNER_EFFORT_NOTICE,
             OLD_RUNNER_EFFORT_KIND,
+            this.deps.now(),
+          ],
+        );
+        return true;
+      });
+      if (posted) this.onThreadChanged?.(threadId);
+    }
+    if (start.seed !== undefined && message.seed === undefined) {
+      // A runner that cannot seed starts a new session with no context
+      // (#1086). At most one notice for each turn, so the loss is not silent.
+      const posted = await this.deps.db.transaction(async (tx) => {
+        const first = await tx.query(
+          `UPDATE turns SET seed_noticed = true
+           WHERE id = $1 AND NOT seed_noticed RETURNING id`,
+          [turnId],
+        );
+        if (first.length !== 1) return false;
+        await tx.query(
+          "INSERT INTO thread_notices (thread_id, message, kind, created_at) VALUES ($1, $2, $3, $4)",
+          [
+            threadId,
+            seedNotSupportedNotice(start.harness ?? DEFAULT_HARNESS),
+            SEED_NOT_SUPPORTED_KIND,
             this.deps.now(),
           ],
         );
@@ -4692,10 +4741,13 @@ export class Turns {
         // harness session to resume.
         const events = ingestTranscript(event);
         const session = events.find((item) => item.kind === "session");
+        // It also ends a seed state (#1087): the harness has a session again.
         if (session) {
-          await this.deps.db.query(
-            "UPDATE threads SET claude_session_id = $2 WHERE id = $1",
-            [threadId, session.sessionId],
+          await recordHarnessSession(
+            this.deps.db,
+            threadId,
+            session.sessionId,
+            this.deps.now(),
           );
         }
         // The model of a Claude Code turn with Claude Code's default names
@@ -5144,6 +5196,11 @@ export class Turns {
           ? mask.json(ingestTranscript({ ...raw, event: mask.json(raw.event) }))
           : new CutMask(secrets).events(events, mask),
     };
+  }
+
+  /** The mask of the thread's secrets, for text that leaves the server (#1142). */
+  async maskFor(threadId: string): Promise<SecretMask> {
+    return this.secretMask(threadId);
   }
 
   /** A mask with the thread's current secret values. */

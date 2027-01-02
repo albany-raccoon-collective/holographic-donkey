@@ -165,10 +165,12 @@ describe("the migration", () => {
   test("each thread that exists before it gets the harness claude-code", async () => {
     const db = await createTestDb({ migrate: false });
     dbs.push(db);
-    const before = MIGRATIONS.filter(
-      (m) => !m.name.endsWith("-thread-harness.sql"),
+    // The migrations before this one only: a later one can need its column.
+    const index = MIGRATIONS.findIndex((m) =>
+      m.name.endsWith("-thread-harness.sql"),
     );
-    expect(before.length).toBe(MIGRATIONS.length - 1);
+    expect(index).toBeGreaterThan(0);
+    const before = MIGRATIONS.slice(0, index);
     await migrate(db, before);
     await db.query(
       `INSERT INTO users (id, username, display_name, password_hash)

@@ -227,7 +227,7 @@ test("if the VACUUM INTO fails, the opencode part has the files as they are, the
     ["opencode.db", "not a db /secret/path\n"],
     ["opencode.db-wal", "wal\n"],
     ["opencode.db-shm", "shm\n"],
-  ]) {
+  ] as const) {
     expect(readFileSync(join(target.data, name), "utf8")).toBe(text);
   }
 });

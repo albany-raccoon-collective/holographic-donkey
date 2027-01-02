@@ -66,6 +66,14 @@ Push a branch to GitHub to keep work safe in all cases.
 - **Read the harness badge**: a thread that does not use Claude Code shows a badge with its harness name, such as "opencode", in the thread header and in the sidebar. A Claude Code thread has no badge.
 - **Choose an effort**: the **Effort** menu of an opencode thread lists only the efforts that opencode can use (High, Extra high, Max) and "Your default".
   If your default effort is not one of them, the message does not send it, and the harness uses its own default. The form tells you so.
+- **Switch the harness of a thread**: open the **Harness** panel on the thread page, and choose a harness in the **Thread harness** menu. Each user who can send to the thread can do this.
+  The menu is off while a turn is queued or running. Switch between turns.
+  Before the switch, a notice tells you the cost: the first turn after the switch reads the transcript again, about N input tokens, billed to you. If the thread has no turn with usage yet, the notice says that no estimate is available.
+  Click **Switch harness** to switch, or **Cancel** to keep the harness. Cancel changes nothing.
+  The new harness rebuilds the session from the transcript. The messages, the replies, and the tool results (cut to a size limit) carry over. Earlier thinking is not carried over.
+  The API-key rule of the new-thread menu applies here too. If the server refuses the switch, the panel shows its reason.
+- **Read the switch marker**: the timeline shows a "Harness switched." marker where the switch happened, with who switched, and from and to which harness.
+  If the runner of the husk cannot rebuild the session, the timeline shows a "Started without the earlier context." marker. The new session then starts without the earlier turns.
 - **Read the husk state**: the thread header shows a label, such as "Husk running", "Husk paused", or "Husk stopped".
   For a paused husk, a note tells you when it stops. In the last 3 days before a delete, a warning tells you when.
 - **Wait for a turn**: a queued turn shows **Waiting** and a reason.
@@ -142,7 +150,8 @@ The HTTP routes are under `/api/threads`, such as `POST /api/threads/:id/delete-
 - `apps/server/src/mcp-tools.ts`: the MCP tool definitions
 - `apps/server/API.md`: husk lifecycle, failed restore, and thread routes
 - `apps/web/src/pages/threads.tsx`: the new thread form and the thread page
-- `apps/web/src/thread/Harness.tsx`: the harness menu, the harness badge, and the API-key rule of the menu
+- `apps/web/src/thread/Harness.tsx`: the harness menu, the harness badge, the API-key rule of the menu, and the harness switch of a thread
+- `apps/server/src/harness-switch.ts`: the cost estimate of a switch, the seed turn, and the notices of a switch
 - `packages/protocol/src/agent-events.ts`: `HARNESS_CAPABILITIES`, the capabilities of each harness
 - `apps/web/src/thread/timeline.ts`: the items of a turn's reply, and its status lines
 - `apps/host-agent/README.md`: stop, backup, restore, and the backup limit

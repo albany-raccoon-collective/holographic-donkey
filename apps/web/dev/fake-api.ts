@@ -3,6 +3,7 @@ import {
   type ClaudeCodeTurnEvent,
   CreatePeerRequestSchema,
   CreatePeerTokenRequestSchema,
+  DEFAULT_HARNESS,
   type DiscordBotResponse,
   type DiscordChannel,
   type DiscordLinkView,
@@ -12,8 +13,11 @@ import {
   EnvNameSchema,
   EnvValueSchema,
   type GrantState,
+  type Harness,
   HUSK_DELETED_REASON,
   HUSK_WAKE_HEADER,
+  harnessAllowsSubscription,
+  harnessNeedsApiKeyMessage,
   isReservedEnvName,
   ListThreadsQuerySchema,
   type ModelChoice,
@@ -30,6 +34,7 @@ import {
   recordedAgentEvents,
   type ServicesReport,
   SetAdminThreadVisibilityRequestSchema,
+  SetThreadHarnessRequestSchema,
   SetThreadVisibilityRequestSchema,
   STORE_MAX_BYTES_PER_PROJECT,
   STORE_MAX_KEYS_PER_PROJECT,
@@ -189,6 +194,8 @@ type FakeThread = {
    * the visibility of its owner, as on the server.
    */
   visibility?: ThreadVisibility;
+  /** The harness of the thread (#1068, #1092). Absent means `claude-code`. */
+  harness?: Harness;
   createdAt: string;
   updatedAt: string;
   events: { seq: number; event: AgentEvent }[];
@@ -1761,6 +1768,7 @@ export function createFakeApi({
       kind: t.huskThreadId ? "subthread" : "thread",
       huskThreadId: t.huskThreadId ?? null,
       visibility: visibilityOf(t),
+      harness: t.harness ?? DEFAULT_HARNESS,
       member: t.memberIds.includes(viewerId),
       restoreFailed: t.restoreFailed ?? null,
       notices: (t.notices ?? [])
@@ -4078,6 +4086,9 @@ export function createFakeApi({
       activeTurnId: null,
       // A new thread takes the install default (#718).
       visibility: defaultVisibility,
+      ...(str(c.body, "harness") === "opencode"
+        ? { harness: "opencode" as const }
+        : {}),
       createdAt: iso(),
       updatedAt: iso(),
       events: [],
@@ -4148,6 +4159,71 @@ export function createFakeApi({
     },
     { reauth: true },
   );
+  // Like the server (#1087, #1092): a sender changes the harness between
+  // turns. The estimate is the prompt tokens of the thread's last turn with
+  // usage, or null. A dry run changes nothing.
+  route("PATCH", "/api/threads/:id/harness", active, (c) => {
+    const thread = writableThread(c, c.params[0]);
+    if (thread instanceof Response) return thread;
+    if (thread.deletedAt) {
+      return fail(409, "thread-deleted", "The thread is deleted.");
+    }
+    const parsed = SetThreadHarnessRequestSchema.safeParse(c.body);
+    if (!parsed.success) {
+      return fail(400, "invalid-request", "harness: not a harness");
+    }
+    const { harness, dryRun } = parsed.data;
+    const { user } = c.me();
+    if (
+      !harnessAllowsSubscription(harness) &&
+      credentials.get(user.id)?.kind !== "api-key"
+    ) {
+      return fail(
+        409,
+        "harness-needs-api-key",
+        harnessNeedsApiKeyMessage(harness),
+      );
+    }
+    const all = threadTurns(thread);
+    if (all.some((t) => t.status === "queued" || t.status === "running")) {
+      return fail(
+        409,
+        "turn-active",
+        "A turn of this thread is queued or running. Change the harness after it ends.",
+      );
+    }
+    const last = all
+      .filter((t) => t.usage.inputTokens + t.usage.cacheReadInputTokens > 0)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .at(-1);
+    const estimate = {
+      inputTokens: last
+        ? last.usage.inputTokens +
+          last.usage.cacheCreationInputTokens +
+          last.usage.cacheReadInputTokens
+        : null,
+      billedToUserId: user.id,
+    };
+    const from = thread.harness ?? DEFAULT_HARNESS;
+    const changed = !dryRun && from !== harness;
+    if (changed) {
+      thread.harness = harness;
+      thread.notices = [
+        ...(thread.notices ?? []),
+        {
+          message: `${user.username} changed the harness from ${from} to ${harness}. The next turn rebuilds the session from the transcript. Earlier thinking is not carried over.`,
+          kind: "harness-changed",
+          at: iso(),
+        },
+      ];
+      touch(thread);
+    }
+    return json(200, {
+      thread: threadView(thread, user.id),
+      estimate,
+      changed,
+    });
+  });
   route("DELETE", "/api/threads/:id", active, (c) => {
     const thread = readableThread(c, c.params[0]);
     if (!thread) return notFound();

@@ -1686,3 +1686,17 @@ button.link:hover:not(:disabled) {
   padding: 0;
   margin: 0 0 8px;
 }
+
+/* The timeline marker of a harness switch (#1092). */
+.thread-notice.harness-marker {
+  border-left-color: var(--accent);
+  border-left-width: 4px;
+}
+
+.thread-notice.harness-marker.no-context {
+  border-left-color: var(--warn);
+}
+
+.harness-switch-notice {
+  margin-top: 8px;
+}

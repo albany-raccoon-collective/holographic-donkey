@@ -68,6 +68,24 @@ type Props = {
   memberThread?: MemberThread;
 };
 
+/**
+ * The notice kinds of a harness switch (#1092), from the server's
+ * `harness-switch.ts`. The timeline shows them as a marker with a label, and
+ * the server's text: who switched, from and to which harness, and that
+ * earlier thinking is not carried over. `seed-not-supported` means that the
+ * new session started without the earlier context.
+ */
+export const HARNESS_MARKERS: Record<
+  string,
+  { label: string; className: string }
+> = {
+  "harness-changed": { label: "Harness switched.", className: "switched" },
+  "seed-not-supported": {
+    label: "Started without the earlier context.",
+    className: "no-context",
+  },
+};
+
 export function ThreadTimeline({
   timeline,
   userName,
@@ -104,18 +122,27 @@ export function ThreadTimeline({
     }
   }
   const noticeViews = (list: ThreadNotice[]) =>
-    list.map((notice) => (
-      <p
-        key={`${notice.at} ${notice.message}`}
-        className="thread-notice"
-        role="note"
-      >
-        {notice.message}{" "}
-        <time className="muted" dateTime={notice.at}>
-          {formatTime(notice.at)}
-        </time>
-      </p>
-    ));
+    list.map((notice) => {
+      const marker = notice.kind ? HARNESS_MARKERS[notice.kind] : undefined;
+      return (
+        <p
+          key={`${notice.at} ${notice.message}`}
+          className={
+            marker
+              ? `thread-notice harness-marker ${marker.className}`
+              : "thread-notice"
+          }
+          role="note"
+          data-kind={marker ? notice.kind : undefined}
+        >
+          {marker && <strong>{marker.label} </strong>}
+          {notice.message}{" "}
+          <time className="muted" dateTime={notice.at}>
+            {formatTime(notice.at)}
+          </time>
+        </p>
+      );
+    });
   return (
     <div className="timeline">
       {timeline.turns.map((turn, i) => {

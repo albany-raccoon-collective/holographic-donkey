@@ -96,7 +96,8 @@ Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, 
 - **The session.** A turn with `resumeSessionId` uses that session, and fails if opencode does not have it; a turn without it makes a new session with `POST /session`.
   The first event of each turn is a `session` event with the session ID, which the control plane stores as for Claude Code.
   `sessionPaths()` is `~/.local/share/opencode`, the folder of the `opencode` backup part (#1065).
-  A seed turn of opencode fails: opencode cannot rebuild a session yet (#1089), and it cannot write a handoff summary.
+  A seed turn of opencode rebuilds the session with `opencode import` (#1089): see [Seed turns](#seed-turns).
+  opencode cannot write a handoff summary yet, so a handoff from an opencode session fails.
 - **Events.** The runner reads `GET /event` and sends the events of the turn's session and its subagent sessions through `OpencodeTurnEvents` (`src/opencode-events.ts`), one `turn.event` for each SSE event that gives transcript events: `message.part.delta` as `part.delta`, a finished text or reasoning part as `text` or `thinking`, a tool part as `tool.call` and then `tool.result`, `step-finish` as `step`, a compaction part and `session.compacted` as `compaction`, a `retry` status as `retry`, the user's text as `prompt`, and other parts as `raw`.
   A subagent's events have the `task` call as `parentCallId`.
   Of an error, the `result` keeps the name, the message, the HTTP status, and the Anthropic error kind, not the response headers or body.
@@ -129,6 +130,15 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   Claude Code 2.1.337 in a husk has no `Grep` or `Glob` tool, so a `search` call becomes text.
   After the last `compaction` with a `summary`, the file has the summary and the events after it.
   A subagent's events are left out: its parent's tool call and result stay.
+- **The opencode import (#1089).** For `opencode`, `src/opencode-seed.ts` writes the messages of the same rules as the export JSON of `opencode export` 1.19.6 (#1061 O1), in `~/.cache/hd-opencode-seed/<session id>.json`, outside the folder that a backup keeps.
+  A mapped call is a `tool` part with its result or error: `shell` → `bash`, `read` → `read`, `write` → `write`, `edit` → `edit`, with opencode's input names (`filePath`, `oldString`, `newString`, `replaceAll`); every other call, and a call with no result, becomes assistant text.
+  The export has no `reasoning` part.
+  Each ID is new, with opencode's prefix (`ses_`, `msg_`, `prt_`), its time, and 14 random characters (about 83 random bits), so it is not in opencode's database yet: `opencode import` overwrites a session with the same ID, and skips a message or part with the same ID with no error (#1061 O2).
+  Each message and part has a time before the seed, in order, because opencode orders messages by `time.created` and parts by ID, and a new prompt must come after them.
+  `HarnessSeed.run` then runs `opencode import <file>` as `husk` in the working directory, and removes the file, also when the import fails.
+  The import gets the environment of a server with no turn: no credential variable, no `HD_TURN_ID`, no env file entries, and an inline config with no MCP server and no plugin.
+  A running server reads the imported session from the database, so the runner does not stop it.
+  If the import does not exit with 0, the turn fails.
 - **Handoff summary (#1061 Q1 D, #1091).** When a rebuild cannot work, the runner uses a handoff summary: the pages are over `seedTranscriptMaxBytes` (256 MiB), the writer throws, or the rebuilt session is over `seedMaxTokens`, as `estimateTokens()` counts it (one token for each 4 bytes of the files).
   The default `seedMaxTokens` is `seedMaxTokensFor(harness, model)` (#1169): the context size of the turn's model alias and harness in `CONTEXT_SIZE_TOKENS`, minus 50 000 tokens for the new turn. A null or unknown model gets 150 000.
   Over `seedTranscriptMaxBytes`, the runner reads the rest of the pages, but keeps only the last `session` event of each harness.
@@ -147,6 +157,7 @@ With a seed, the runner ignores `resumeSessionId` and resumes the new session.
   A `turn.stop` during the seed ends the turn, and the harness does not start.
 - **Tests.** `src/seed.test.ts` runs seed turns with the fake Claude Code and a fake control plane (`src/test/fake-control-plane.ts`), also the handoff summary.
   `src/claude-code-seed-contract.test.ts` runs a seed turn with the pinned Claude Code and a fake model server (`src/test/fake-anthropic.ts`), and checks the request: the messages, no thinking, and the mapped tool calls.
+  `src/opencode-seed-contract.test.ts` runs a normal turn and then a seed turn on one server of the pinned opencode (`HD_OPENCODE_PATH`, else skipped), and checks the request after the import, and that the session of the first turn did not change.
   It needs Claude Code 2.1.337 as `HD_CLAUDE_PATH` or `claude` on PATH, else it prints `skipped`.
 
 ## Turns

@@ -426,6 +426,77 @@ test("the runner does not overwrite a file that exists", async () => {
   expect(readFileSync(existing, "utf8")).toBe("KEEP");
 });
 
+/** A harness whose seed writes one file, then runs `script` with `sh -c` (#1089). */
+function harnessWithRun(cp: FakeControlPlane, script: string): Harness {
+  const base = claudeCodeHarness({
+    claudePath: fakeClaude,
+    cwd: dir,
+    anthropicBaseUrl: cp.url,
+    apiKeyHelper: helper,
+  });
+  return {
+    ...base,
+    seed: () => ({
+      sessionId: "s-run",
+      files: [{ path: join(dir, "seed", "export.json"), content: "EXPORT" }],
+      run: {
+        command: "sh",
+        args: ["-c", script, "sh", join(dir, "seed", "export.json")],
+        env: { SEED_VALUE: "from-the-plan", HIDE_ME: "must-be-removed" },
+        unsetEnv: ["HIDE_ME"],
+      },
+    }),
+  } as Harness;
+}
+
+test("a seed with run runs it after the files, without credentials or turn IDs, then resumes the session", async () => {
+  const cp = controlPlane();
+  const script = `cat "$1" > "${dir}/run-saw"; env > "${dir}/run-env"`;
+  const r = makeRunner(cp, {
+    harnesses: [harnessWithRun(cp, script)],
+    // The runner's own IDs must not reach the command either.
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      FAKE_CLAUDE_LOG: join(dir, "claude.jsonl"),
+      FAKE_CLAUDE_STATE_DIR: join(dir, "state"),
+      ANTHROPIC_API_KEY: "must-not-reach-the-helper",
+      HD_TURN_ID: "runner-own-turn-id",
+      HD_THREAD_ID: "runner-own-thread-id",
+    },
+  });
+  r.send(seedStart());
+  expect((await r.until()).outcome).toEqual({ status: "completed" });
+  // It ran after the file was written.
+  expect(readFileSync(join(dir, "run-saw"), "utf8")).toBe("EXPORT");
+  const env = readFileSync(join(dir, "run-env"), "utf8");
+  expect(env).toContain("SEED_VALUE=from-the-plan\n");
+  expect(env).not.toContain("HIDE_ME");
+  expect(env).not.toContain("ANTHROPIC_API_KEY");
+  expect(env).not.toContain("HD_TURN_ID");
+  expect(env).not.toContain("HD_THREAD_ID");
+  expect(env).not.toContain(TOKEN);
+  const args = claudeRuns()[0]?.args ?? [];
+  expect(args[args.indexOf("--resume") + 1]).toBe("s-run");
+});
+
+test("the turn fails, and Claude Code does not start, when the run of a seed fails", async () => {
+  const cp = controlPlane();
+  const r = makeRunner(cp, { harnesses: [harnessWithRun(cp, "exit 3")] });
+  r.send(seedStart());
+  await failsWith(r, "the import failed (exit code 3)");
+  expect(claudeRuns()).toEqual([]);
+});
+
+test("the turn fails when the run of a seed prints too much", async () => {
+  const cp = controlPlane();
+  const r = makeRunner(cp, {
+    harnesses: [harnessWithRun(cp, "head -c 100000 /dev/zero")],
+  });
+  r.send(seedStart());
+  await failsWith(r, "the import printed too much");
+});
+
 test("a turn.stop during the seed ends the turn, and Claude Code does not start", async () => {
   let release: () => void = () => {};
   const gate = new Promise<void>((resolve) => {

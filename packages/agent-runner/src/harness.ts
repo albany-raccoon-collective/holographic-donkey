@@ -63,11 +63,22 @@ export interface HarnessSeedInput {
   home: string | undefined;
 }
 
-/** A rebuilt session: the runner writes `files`, then resumes `sessionId`. */
+/**
+ * A rebuilt session: the runner writes `files`, runs `run` if it is set,
+ * then resumes `sessionId`.
+ */
 export interface HarnessSeed {
   sessionId: string;
   /** Files to write as the harness's user. Each path is absolute and new. */
   files: HarnessFile[];
+  /**
+   * A command that the runner runs as the harness's user after it wrote
+   * `files`, such as `opencode import` (#1089). It gets the environment of
+   * a server: no credential variable, no `HD_TURN_ID`, and no env file
+   * entries. Its stdout and stderr are dropped. The seed fails if it does
+   * not exit with 0.
+   */
+  run?: Pick<HarnessPlan, "command" | "args" | "env" | "unsetEnv">;
 }
 
 /** How the process of a turn ended. */

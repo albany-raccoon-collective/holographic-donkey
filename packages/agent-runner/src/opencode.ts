@@ -13,6 +13,8 @@ import {
   type TurnStart,
 } from "@holographic-donkey/protocol";
 import type {
+  HarnessSeed,
+  HarnessSeedInput,
   HarnessServer,
   ServerHarness,
   ServerTurn,
@@ -29,6 +31,7 @@ import {
   OPENCODE_PLUGIN_FILE,
   OPENCODE_PLUGIN_SOURCE,
 } from "./opencode-plugin.ts";
+import { opencodeSeedDir, opencodeSeedExport } from "./opencode-seed.ts";
 
 // The opencode harness (#1035 Q4 B, #1066): one `opencode serve` for each
 // husk, with its HTTP API and its SSE event stream. See the README,
@@ -595,9 +598,77 @@ export function opencodeHarness(
         return body.id;
       }
     },
+    seed: (input) => opencodeSeed(input, options),
     sessionPaths(home) {
       // The data folder of opencode 1.19.6, which the `opencode` backup part keeps (#1065).
       return [join(home, ".local", "share", "opencode")];
+    },
+  };
+}
+
+/**
+ * The inline config of `opencode import` (#1089): no MCP server and no
+ * plugin, so the import starts no tool and gets no turn token. Its provider
+ * has the placeholder key, and an import sends no model request.
+ */
+export function opencodeImportConfig(options: {
+  anthropicBaseUrl: string;
+}): Record<string, unknown> {
+  const config = opencodeConfig({ ...options, hdMcp: "", pluginUrl: "" });
+  return { ...config, mcp: {}, plugin: [] };
+}
+
+/**
+ * Runs as the harness's user: imports the export file $3 with opencode $2
+ * in the folder $1, then removes the file, also when the import failed.
+ */
+const OPENCODE_IMPORT_SCRIPT =
+  'cd -- "$1" || exit 1; "$2" import "$3" </dev/null; s=$?; rm -f -- "$3"; exit "$s"';
+
+/**
+ * The seed of the opencode harness (#1089): the export JSON of the
+ * transcript (`opencodeSeedExport()`), as a new file under the harness's
+ * HOME, and `opencode import` of it, which writes the session into
+ * opencode's database. A running server reads the new session from the
+ * database, so the runner need not stop it.
+ */
+export function opencodeSeed(
+  input: HarnessSeedInput,
+  options: OpencodeHarnessOptions,
+): HarnessSeed {
+  if (!input.home) throw new Error("the harness has no HOME");
+  const seeded = opencodeSeedExport(input.events, {
+    fromHarness: input.fromHarness,
+    cwd: options.cwd,
+    version: OPENCODE_VERSION,
+    providerId: OPENCODE_PROVIDER,
+    modelId: opencodeModel(null),
+  });
+  const path = join(opencodeSeedDir(input.home), `${seeded.sessionId}.json`);
+  return {
+    sessionId: seeded.sessionId,
+    files: [{ path, content: seeded.json }],
+    run: {
+      command: "sh",
+      args: [
+        "-c",
+        OPENCODE_IMPORT_SCRIPT,
+        "sh",
+        options.cwd,
+        options.opencodePath,
+        path,
+      ],
+      env: {
+        ...(options.env ?? {}),
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(
+          opencodeImportConfig({ anthropicBaseUrl: options.anthropicBaseUrl }),
+        ),
+        OPENCODE_DISABLE_AUTOUPDATE: "1",
+        OPENCODE_DISABLE_MODELS_FETCH: "1",
+        OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
+        OPENCODE_MODELS_PATH: options.modelsPath ?? OPENCODE_MODELS_PATH,
+      },
+      unsetEnv: [...OPENCODE_UNSET_ENV, "OPENCODE_SERVER_PASSWORD"],
     },
   };
 }

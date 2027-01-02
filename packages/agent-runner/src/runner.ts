@@ -1019,7 +1019,7 @@ export class AgentRunner {
     );
     let spawned: SpawnedHarness;
     try {
-      spawned = this.spawnHarness(handoffStart, plan, entries);
+      spawned = this.spawnHarness(handoffStart, plan, entries, old.name);
     } catch (error) {
       return Promise.resolve({
         ok: false,
@@ -1397,7 +1397,7 @@ export class AgentRunner {
     }
     let spawned: SpawnedHarness;
     try {
-      spawned = this.spawnHarness(start, plan, fileEntries);
+      spawned = this.spawnHarness(start, plan, fileEntries, harness.name);
     } catch (error) {
       cannotStart((error as Error).message);
       return;
@@ -1462,14 +1462,16 @@ export class AgentRunner {
   private spawnHarness(
     start: Pick<TurnStart, "threadId" | "turnId"> | undefined,
     plan: Pick<HarnessPlan, "command" | "args" | "env" | "unsetEnv">,
-    fileEntries?: EnvEntry[],
+    fileEntries: EnvEntry[] | undefined,
+    name: string,
   ): SpawnedHarness {
     // PATH is a reserved name, so no file entry has it. It reaches the
     // harness through the `perl` step, after `setpriv`: a husk folder in the
     // spawn's PATH would let `husk` choose what the runner starts with its
     // capabilities.
     const path = this.agentPath(
-      start ? `turn ${start.turnId}` : `the ${plan.command} server`,
+      start ? `turn ${start.turnId}` : `the ${name} server`,
+      name,
     );
     // The runner ignores `start.ghToken` (#1003): the turn's gh token never
     // goes into the harness's environment. The husk's gh wrapper gets it
@@ -1685,7 +1687,7 @@ export class AgentRunner {
    * is missing or not valid. Undefined without `pathFile`. The file is
    * root's, so the runner reads it itself; it reads only a regular file.
    */
-  private agentPath(label: string): string | undefined {
+  private agentPath(label: string, name: string): string | undefined {
     const file = this.options.pathFile;
     if (!file) return undefined;
     let reason: string;
@@ -1707,7 +1709,7 @@ export class AgentRunner {
     const env = this.options.env ?? process.env;
     const home = this.options.claudeUser?.home ?? env.HOME ?? "/";
     this.diag(
-      `${label}: the harness gets the fallback PATH, not ${file}: ${reason}`,
+      `${label}: ${name} gets the fallback PATH, not ${file}: ${reason}`,
     );
     return fallbackPath(env.PATH, home);
   }
@@ -1917,7 +1919,7 @@ export class AgentRunner {
     const plan = harness.serverPlan({ home: this.harnessHome(), port });
     let spawned: SpawnedHarness;
     try {
-      spawned = this.spawnHarness(undefined, plan);
+      spawned = this.spawnHarness(undefined, plan, undefined, harness.name);
     } catch (error) {
       plan.cleanup();
       throw error;
@@ -1936,7 +1938,8 @@ export class AgentRunner {
           child.stdin?.write(`${JSON.stringify(message)}\n`);
         },
         fail: (reason) => {
-          if (server.closed) return;
+          // A stop of the server also ends its event stream.
+          if (server.closed || server.killed) return;
           this.diag(`${harness.name}: ${reason}; the runner stops it`);
           this.killServer(server);
         },

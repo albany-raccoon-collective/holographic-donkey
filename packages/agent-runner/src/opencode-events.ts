@@ -171,14 +171,13 @@ export class OpencodeTurnEvents {
 
   /** True while the session of this event belongs to the turn. */
   owns(event: OpencodeEvent): boolean {
+    if (event.type === "session.created") {
+      // A new session is the turn's when its parent is.
+      const parent = obj(event.properties?.info)?.parentID;
+      return typeof parent === "string" && this.sessions.has(parent);
+    }
     const id = str(event.properties?.sessionID);
-    if (id !== undefined) return this.sessions.has(id);
-    const info = obj(event.properties?.info);
-    return (
-      event.type === "session.created" &&
-      typeof info?.parentID === "string" &&
-      this.sessions.has(info.parentID)
-    );
+    return id !== undefined && this.sessions.has(id);
   }
 
   /** Marks that the prompt was sent: an idle before the next busy is not the end. */

@@ -1092,6 +1092,7 @@ describe("the projects list and the project page (#1093)", () => {
     expect([...harnessMenu(list).options].map((o) => o.value)).toEqual([
       "claude-code",
       "opencode",
+      "pi",
     ]);
     await chooseHarness(list, "opencode");
     net.answer("POST /api/threads", {

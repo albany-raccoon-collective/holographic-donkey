@@ -681,18 +681,30 @@ test.if(inGroup("a"))(
             // container, `ps` can show the new process as nobody for a short
             // time, before incus exec gives it its UID in the container. So
             // wait for husk, and fail only if it is not husk after 5 s (#1115).
+            // Match only the node process. Before it, the Incus attach child
+            // has the same argv, but it still has host UID 0 (nobody).
             let users = "";
+            let seen = "";
             for (let i = 0; i < 50 && users !== "husk"; i++) {
-              users = (
+              seen = (
                 await root([
                   "sh",
                   "-c",
-                  "ps -eo user:20,args | grep '[c]onnect.mjs --tcp' | awk '{print $1}' | sort -u",
+                  "ps -eo pid,uid,user:20,comm,args | grep '[c]onnect.mjs --tcp' | awk '$4 == \"node\" {print $1, $2, $3}' | sort -u",
                 ])
               ).stdout.trim();
+              // Each line is "<pid> <uid> <user>".
+              users = [
+                ...new Set(seen.split("\n").map((line) => line.split(" ")[2])),
+              ]
+                .filter(Boolean)
+                .join("\n");
               if (users !== "husk") await Bun.sleep(100);
             }
-            expect(users).toBe("husk");
+            expect(
+              users,
+              `node connect.mjs processes as "<pid> <uid> <user>": ${JSON.stringify(seen)}`,
+            ).toBe("husk");
           }
           portal.write(
             new TextEncoder().encode(

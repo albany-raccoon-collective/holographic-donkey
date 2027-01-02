@@ -371,6 +371,18 @@ Bun.serve({
       );
     }
     if (path === "/mcp" && req.method === "POST") return Response.json({});
+    // Test only: the headers that the plugin gives a model request of a session now.
+    if (path === "/test/chat-headers") {
+      const output = {
+        headers: { "x-api-key": placeholder } as Record<string, string>,
+      };
+      await hook(
+        "chat.headers",
+        { sessionID: url.searchParams.get("session") },
+        output,
+      );
+      return Response.json(output.headers);
+    }
     if (path === "/session" && req.method === "POST") {
       const sid = await newSession();
       return Response.json({ id: sid });

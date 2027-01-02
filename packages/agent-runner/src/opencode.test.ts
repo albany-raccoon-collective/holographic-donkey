@@ -401,12 +401,22 @@ test("two turns of two senders send their own turn tokens to the model proxy, an
   }
 });
 
-test("a session with no running turn keeps the placeholder key", async () => {
+test("a subagent gets the token of its parent's turn, and a session with no running turn keeps the placeholder key", async () => {
   const r = makeRunner();
   r.send(start("turn-1"));
   await r.until("turn-1");
   const sessionId = (flat(r.events("turn-1"))[0] as { sessionId: string })
     .sessionId;
+  // The turn ended, so the plugin forgot its token.
+  const run = starts()[0];
+  const port = run?.args?.[(run.args?.indexOf("--port") ?? 0) + 1];
+  const password = run?.vars?.OPENCODE_SERVER_PASSWORD;
+  await waitFor(() => r.runner.runningTurnIds.length === 0);
+  const headers = await fetch(
+    `http://127.0.0.1:${port}/test/chat-headers?session=${sessionId}`,
+    { headers: { authorization: `Basic ${btoa(`opencode:${password}`)}` } },
+  ).then((res) => res.json());
+  expect(headers).toEqual({ "x-api-key": OPENCODE_PLACEHOLDER_KEY });
   // A task subagent of a later turn finds the token of its parent session.
   r.send(start("turn-2", { resumeSessionId: sessionId, text: "task" }));
   expect((await r.until("turn-2")).outcome).toEqual({ status: "completed" });

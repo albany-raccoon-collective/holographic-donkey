@@ -314,15 +314,19 @@ Every 5 minutes, the timer does these steps:
    `test-incus` (VM husks) and `test-incus-container` (container husks) run only for a commit that changes the paths in `.github/workflows/incus.yml`.
    Any other state, such as pending, failure, or cancelled, means no update, and the timer checks again later.
 4. It waits until no turn is `running`.
-   If turns still run 1 hour after the first wait started, it updates anyway.
+   If turns still run 1 hour after the wait started, it updates anyway.
    The wait start is in a file, so a reboot does not reset it.
+   A new target, such as a newer approved commit, starts a new wait of 1 hour ([#1071](https://github.com/albany-raccoon-collective/holographic-donkey/issues/1071)).
+   The update starts 3 hours after the first wait start at the latest, also when the target changes (`HD_AUTO_WAIT_CAP`, default 10800 seconds).
+   The journal and `hd-setup status` give the deadline.
    It does not wait if the target commit keeps the host protocol version (#772).
    It reads `PROTOCOL_VERSION` in `packages/protocol/src/versioning.ts` at the deployed commit and at the target commit.
    If both are numbers and equal, the update starts at once, and the journal says "No wait: the update keeps host protocol version <n>."
    The restart takes some seconds, and running turns continue through it (#305).
    If the versions differ, or a read fails, it waits as above.
-   It also waits as above if `needrestart -b` lists `incus.service` or `incus.socket`, because the update then restarts incusd, and that restart cuts the running husk turns (#797).
-   When the update restarts incusd, the wait also counts the running CI jobs on the self-hosted runners of this machine (#862); see [Security updates](#security-updates-needrestart).
+   If `needrestart -b` lists `incus.service` or `incus.socket` and the update does not wait, it does not restart incusd: it records that the restart is due, and a later check does it ([#1071](https://github.com/albany-raccoon-collective/holographic-donkey/issues/1071)); see [A deferred restart of incusd](#a-deferred-restart-of-incusd).
+   An update that waits for idle restarts incusd in its window.
+   Then the wait also counts the running CI jobs on the self-hosted runners of this machine (#862), and drains the runners; see [Security updates](#security-updates-needrestart).
    To always wait, set `HD_AUTO_RIDE_THROUGH=0`: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_AUTO_RIDE_THROUGH=0`.
 5. It updates the same way as `update`.
    Then it checks that `hd-server` answers with HTTP 200 or 401, that `hd-host-agent` runs, and that both still do 10 seconds later.
@@ -860,11 +864,13 @@ When needrestart lists `incus-lxcfs.service`, the update log and `hd-setup statu
 It writes a line for each restart to its output, which for auto-update is the journal of `hd-auto-update`.
 It does not restart `hd-auto-update.service`, which runs the update, or `hd-backup.service`, which uses the new libraries at its next start.
 Before auto-update restarts `incus.service` or `incus.socket`, it also waits until no CI job runs on the self-hosted runners of this machine, because the restart cuts the jobs in the runner containers ([#862](https://github.com/albany-raccoon-collective/holographic-donkey/issues/862)).
+During that wait, it drains the runners; see [The drain of the CI runners](#the-drain-of-the-ci-runners).
+An update that does not wait for idle defers the restart of incusd; see [A deferred restart of incusd](#a-deferred-restart-of-incusd).
 It counts each `Runner.Worker` process in `/proc` whose cgroup path has a segment `lxc.payload.<project>_<container>`, for each Incus project in `HD_CI_RUNNER_PROJECTS` (default `ci-runners`, a list separated by spaces).
 The GitHub runner starts one `Runner.Worker` process for each job, and the process stops when the job ends.
 The count needs no token, no GitHub API call, and no Incus API call.
 An empty `HD_CI_RUNNER_PROJECTS` turns off the count: `sudo systemctl edit hd-auto-update`, then add `[Service]` and `Environment=HD_CI_RUNNER_PROJECTS=`.
-The turns and the CI jobs share one wait start and one limit of 1 hour, so a stuck or fake worker cannot hold a security restart for longer.
+The turns and the CI jobs share one wait start and one limit of 1 hour (and the cap of 3 hours), so a stuck or fake worker cannot hold a security restart for longer.
 The result line gives both counts, for example `waiting: 0 turn(s) and 1 CI job(s) run.`, and at the forced start the journal gives the number of CI jobs that the restart can cut.
 An update that does not restart incusd does not wait for the CI jobs.
 After a restart of Incus, the update waits 60 seconds at most for the Incus API.
@@ -872,6 +878,40 @@ If the API does not answer, the update stops before it changes a container, and 
 The first auto-update to a commit with this change runs the earlier `deploy/` copy, so it does not write the file.
 The next update writes it.
 To write it at once, run `sudo ~/holographic-donkey/deploy/hd-setup update`.
+
+### The drain of the CI runners
+
+When auto-update will restart incusd, it drains the CI runners of this machine first, so the restart does not cut a CI job, such as a merge-queue job ([#1071](https://github.com/albany-raccoon-collective/holographic-donkey/issues/1071)).
+An update that does not restart incusd does not drain.
+The drain uses the file `/run/hd-ci-drain` (`HD_CI_DRAIN_FILE`):
+
+- Drain start: auto-update writes the file, and the journal says "Drain start".
+- While the file exists, the runner slot loops make no new runner container. New jobs wait in GitHub.
+- At each check during the drain, auto-update deletes each `ghr*` container in `HD_CI_RUNNER_PROJECTS` that runs no CI job (no `Runner.Worker` process, as the count of CI jobs finds them), so an idle runner takes no next job. It writes one journal line for each deleted container.
+- A container that runs a job stays, and its job runs to its end.
+- After the restart of incusd, auto-update removes the file, and the journal says "Drain end". The loops then make new containers, and the jobs that wait in GitHub start.
+- A check that has no restart of incusd to wait for removes a drain file that an earlier check left. `auto-update off` also removes it. `/run` is empty after a reboot.
+
+The drain needs the runner slot loop on the host (`~/incus-setup` on chocolate, outside this repo) to check the file before it makes a new container, and to wait while the file exists.
+A loop without this check makes new containers during the drain, and auto-update then only waits for the jobs, as before.
+A runner that auto-update deletes in the drain was idle, so GitHub shows it offline until GitHub removes it.
+A job can start in an idle runner between the check of `/proc` and the delete, but that window is short.
+An empty `HD_CI_RUNNER_PROJECTS` turns off the drain.
+
+### A deferred restart of incusd
+
+A library security update, such as libexpat, makes needrestart list `incus.service`, but the HD code does not need the restart ([#1071](https://github.com/albany-raccoon-collective/holographic-donkey/issues/1071)).
+So an update that does not wait for idle (the host protocol version stays) deploys the HD code at once, restarts the other held units, and does not restart incusd.
+The journal says "Restart due since <time>", and `hd-setup status` shows the due restart.
+Each later check of the timer then does this, while needrestart still lists an incus unit:
+
+1. If no turn and no CI job runs, it drains, restarts incusd, deletes the old runner containers, and ends the drain. The journal says "Restart done", and the result is "restarted incusd for a new library".
+2. Else, 24 hours after the restart became due (`HD_AUTO_RESTART_DEFER`, default 86400 seconds), it starts the drain, and waits for no turn and no CI job, for 1 hour at most (`HD_AUTO_MAX_WAIT`). Then it restarts incusd, also if jobs still run, and the journal gives the number of jobs that the restart can cut.
+3. Else, it waits for the next check.
+
+An update that waits for idle for its own reason, such as a new host protocol version, restarts incusd in its own window, with the drain, and that ends the due restart.
+If needrestart no longer lists an incus unit, for example after a reboot, the due restart ends without a restart.
+Until the restart, incusd keeps the old library, for 25 hours at most.
 
 ### CI runner containers after a restart of incusd
 

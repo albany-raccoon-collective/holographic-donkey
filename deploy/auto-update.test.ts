@@ -135,7 +135,7 @@ state=${dir}/setup-state`;
   // No real needrestart: its config and its binary are in the test directory.
   // No real /proc either: running_ci_jobs reads ${dir}/proc, which a test
   // fills with fakeProc (#862).
-  const noNeedrestart = `needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart proc_root=${dir}/proc`;
+  const noNeedrestart = `needrestart_conf=${dir}/no-needrestart/50.conf needrestart_bin=${dir}/no-needrestart/needrestart proc_root=${dir}/proc ci_drain_file=${dir}/hd-ci-drain`;
   const source = cli
     ? `
 . ${hdSetup}
@@ -3297,7 +3297,7 @@ const heldUnits = (lines: string) =>
     `printf '%s\\n' '#!/bin/sh' ${lines}`,
   );
 
-test("an update that keeps the host protocol version waits for idle if needrestart lists an incus unit", () => {
+test("an update that keeps the host protocol version deploys at once if needrestart lists an incus unit, and defers the restart of incusd", () => {
   const same = { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") };
   for (const unit of ["incus.service", "incus.socket"]) {
     for (const f of ["calls", "auto-update"]) {
@@ -3308,22 +3308,35 @@ test("an update that keeps the host protocol version waits for idle if needresta
     );
     const r = sh(`${held}auto_run`, same);
     expect([unit, r.code]).toEqual([unit, 0]);
-    expect([unit, r.out.includes("No wait")]).toEqual([unit, false]);
     expect(r.out).toContain(
-      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+      "No wait: the update keeps host protocol version 19.",
     );
-    expect(value("LAST_RESULT")).toStartWith(
-      "waiting: 2 turn(s) and 0 CI job(s) run.",
+    expect(r.out).toMatch(
+      new RegExp(
+        `Restart due since \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d UTC: needrestart says that ${unit.replace(".", "\\.")} uses an old library\\. The update does not wait for it\\.`,
+      ),
     );
-    expect(read("calls")).toBe("");
-    // With no turn running, it restarts incusd, then updates.
-    sh(`${held}auto_run`, { ...same, RUNNING: "0" });
-    expect(read("calls")).toStartWith(`systemctl restart ${unit}\n`);
-    expect(read("calls")).toContain(`update ${NEW}\n`);
+    // The other held unit restarts, incusd does not, and the update runs.
+    expect([unit, read("calls")]).toEqual([
+      unit,
+      `systemctl restart hd-host-agent.service\nupdate ${NEW}\nrebuild ${OLD} ${NEW}\n`,
+    ]);
+    expect(value("RESTART_DUE")).toMatch(/^\d+$/);
+    expect(value("WAIT_SINCE")).toBeUndefined();
+    // A ride through does not drain.
+    expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
+    expect(r.out).not.toContain("Drain");
   }
+  // Also with no turn and no CI job, the check that deploys does not
+  // restart incusd: a later check does.
+  for (const f of ["calls", "auto-update"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+  sh(`${heldIncus}auto_run`, { ...same, RUNNING: "0" });
+  expect(read("calls")).toBe(`update ${NEW}\nrebuild ${OLD} ${NEW}\n`);
+  expect(value("RESTART_DUE")).toMatch(/^\d+$/);
 
-  // Other held units, a failed needrestart, or none do not stop the ride
-  // through.
+  // Other held units, a failed needrestart, or none record no due restart.
   for (const lines of [
     `'echo "NEEDRESTART-SVC: hd-host-agent.service"'`,
     `'exit 1'`,
@@ -3338,10 +3351,11 @@ test("an update that keeps the host protocol version waits for idle if needresta
       lines,
       expect.stringContaining(`update ${NEW}\n`),
     ]);
+    expect([lines, value("RESTART_DUE")]).toEqual([lines, undefined]);
   }
 });
 
-test("on a second machine, an update that keeps the host protocol version waits for the turns of the host if needrestart lists an incus unit", () => {
+test("on a second machine, an update that keeps the host protocol version deploys at once if needrestart lists an incus unit, and defers the restart of incusd", () => {
   const busy = {
     RELEASE: release({ runningTurns: 2 }),
     PROTO_a: proto("19"),
@@ -3353,16 +3367,20 @@ test("on a second machine, an update that keeps the host protocol version waits 
     }
     const w = hostRun(busy, heldUnits(`'echo "NEEDRESTART-SVC: ${unit}"'`));
     expect([unit, w.code]).toEqual([unit, 0]);
-    expect([unit, w.out.includes("No wait")]).toEqual([unit, false]);
     expect(w.out).toContain(
-      `needrestart says that ${unit} uses an old library, so the update restarts incusd. It waits for idle.`,
+      "No wait: the update keeps host protocol version 19.",
     );
-    expect(value("LAST_RESULT")).toStartWith(
-      "waiting: 2 turn(s) and 0 CI job(s) run on this host.",
+    expect(w.out).toContain(
+      `needrestart says that ${unit} uses an old library. The update does not wait for it.`,
     );
-    expect(read("calls")).toBe("");
+    expect([unit, read("calls")]).toEqual([
+      unit,
+      `update ${NEW} hd-host\nrebuild ${OLD} ${NEW}\n`,
+    ]);
+    expect(value("RESTART_DUE")).toMatch(/^\d+$/);
+    expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
   }
-  // A held hd-* unit only: the ride through.
+  // A held hd-* unit only: the ride through, with no due restart.
   rmSync(join(dir, "auto-update"), { force: true });
   const r = hostRun(
     busy,
@@ -3372,6 +3390,7 @@ test("on a second machine, an update that keeps the host protocol version waits 
     "No wait: the update keeps host protocol version 19.",
   );
   expect(read("calls")).toContain(`update ${NEW} hd-host`);
+  expect(value("RESTART_DUE")).toBeUndefined();
 });
 
 // A fake /proc for running_ci_jobs (#862): one folder for each PID, with
@@ -3426,6 +3445,27 @@ test("running_ci_jobs counts only the Runner.Worker processes in the cgroup of a
   });
   expect(count()).toBe("2\n");
   expect(count("ci_runner_projects='husks  ci-runners'")).toBe("3\n");
+  // Each worker gets its own project and container. An Incus instance name
+  // has no _, so a project with _ is not confused with a shorter one.
+  const workers = (projects: string, pids: Parameters<typeof fakeProc>[0]) => {
+    fakeProc(pids);
+    return sh(
+      `ci_runner_projects='${projects}'; ci_workers; printf '%s|' "\${ci_worker_list[@]}"`,
+    ).out;
+  };
+  expect(
+    workers("a a_b", {
+      "6001": ["Runner.Worker\n", runnerCgroup("ghr1", "a_b")],
+      "6002": ["Runner.Worker\n", runnerCgroup("ghr2", "a")],
+      "6003": ["Runner.Worker\n", runnerCgroup("ghr3", "a_c")],
+    })
+      .split("|")
+      .filter(Boolean)
+      .sort(),
+  ).toEqual(["a ghr2", "a_b ghr1"]);
+  expect(
+    workers("a", { "6001": ["Runner.Worker\n", runnerCgroup("ghr1", "a_b")] }),
+  ).toBe("|");
   // An empty list turns off the count.
   expect(count("ci_runner_projects=''")).toBe("0\n");
   expect(count("ci_runner_projects=' '")).toBe("0\n");
@@ -3613,4 +3653,396 @@ test("on a second machine that the control plane refuses for its protocol, a che
   expect(n.out).not.toContain("CI job");
   expect(read("calls")).toContain(`update ${NEW} hd-host\n`);
   expect(value("WAIT_SINCE")).toBeUndefined();
+});
+
+// --- The drain and the deferred restart of incusd (#1071) ------------------
+
+// A fake runner slot loop: one step of the loop for the slot $1. While the
+// drain file exists, it makes no new runner container, so no new job starts.
+const loop = `loop_slot() {
+  if [[ -e $ci_drain_file ]]; then call "loop $1 waits"; else call "loop $1 makes a container"; fi
+}
+`;
+// One CI job in the runner container ghr1-old.
+const jobIn = (container: string) =>
+  ({
+    "5001": ["Runner.Worker\n", runnerCgroup(container)],
+    "5002": ["Runner.Listener\n", runnerCgroup(container)],
+  }) as const;
+const drainRunners = {
+  HD_CI_RUNNER_PROJECTS: "ci-runners",
+  LIST_BEFORE_ci_runners: "ghr1-old ghr2-old husk-base",
+  LIST_AFTER_ci_runners: "ghr1-old",
+};
+const upToDate = { HEAD: OLD };
+const reset = () => {
+  for (const f of ["calls", "auto-update", "restarted", "hd-ci-drain"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+};
+const calls = () => read("calls").split("\n").filter(Boolean);
+
+test("a due restart of incusd waits for a check with no turn and no CI job, and then drains, restarts, and ends the drain", () => {
+  const due = `aset RESTART_DUE $(( $(date +%s) - 600 ))\n`;
+  // A CI job runs: no restart and no drain before 24 h.
+  fakeProc(jobIn("ghr1-old"));
+  let r = sh(`${runnerIncus}${due}auto_run`, { ...drainRunners, ...upToDate });
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("no update: up to date");
+  expect(r.out).toMatch(
+    /The restart of incusd is due since .* UTC: 0 turn\(s\) and 1 CI job\(s\) run\. It starts at the first check with no turn and no CI job, or after a drain from /,
+  );
+  expect(read("calls")).toBe("");
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
+  expect(value("RESTART_DUE")).toMatch(/^\d+$/);
+
+  // A turn runs: no restart.
+  fakeProc({});
+  r = sh(`${runnerIncus}auto_run`, {
+    ...drainRunners,
+    ...upToDate,
+    RUNNING: "1",
+  });
+  expect(r.out).toContain("1 turn(s) and 0 CI job(s) run.");
+  expect(read("calls")).toBe("");
+
+  // Quiet: the drain starts, incusd restarts, the old runners go, and the
+  // drain ends.
+  r = sh(`${runnerIncus}auto_run`, { ...drainRunners, ...upToDate });
+  expect(r.code).toBe(0);
+  const out = r.out.split("\n");
+  const at = (text: string) => out.findIndex((l) => l.startsWith(text));
+  expect(
+    at("No turn and no CI job runs. The restart of incusd"),
+  ).toBeGreaterThan(-1);
+  expect(at("Drain start:")).toBeGreaterThan(at("No turn and no CI job runs."));
+  expect(at("Restart incus.service:")).toBeGreaterThan(at("Drain start:"));
+  expect(at("Restart done:")).toBeGreaterThan(at("Restart incus.service:"));
+  expect(at("Drain end:")).toBeGreaterThan(at("Restart done:"));
+  expect(calls()).toEqual([
+    listCall("ci-runners"),
+    "systemctl restart incus.service",
+    "incus admin waitready --timeout=60",
+    listCall("ci-runners"),
+    deleteCall("ci-runners", "ghr1-old"),
+  ]);
+  expect(value("LAST_RESULT")).toStartWith(
+    "restarted incusd for a new library, due since ",
+  );
+  expect(value("RESTART_DUE")).toBeUndefined();
+  expect(value("DRAIN_SINCE")).toBeUndefined();
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
+});
+
+test("after 24 h, a due restart drains the runners: a running job finishes, no new job starts, and the loops take jobs after the restart", () => {
+  const due = `aset RESTART_DUE $(( $(date +%s) - 86400 ))\n`;
+  const env = { ...drainRunners, ...upToDate };
+  fakeProc(jobIn("ghr1-old"));
+  let r = sh(`${runnerIncus}${loop}${due}auto_run; loop_slot 2`, env);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(
+    "Drain start: the runner slot loops make no new CI runner container while",
+  );
+  // The idle runner goes, so it takes no next job. The busy one stays.
+  expect(calls()).toEqual([
+    listCall("ci-runners"),
+    deleteCall("ci-runners", "ghr2-old"),
+    "loop 2 waits",
+  ]);
+  expect(r.out).toContain(
+    "Drain: deleted the CI runner container ghr2-old in the Incus project ci-runners: it runs no CI job, so it takes no next job.",
+  );
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(true);
+  expect(value("DRAIN_SINCE")).toMatch(/^\d+$/);
+  const wait = value("RESTART_WAIT");
+  expect(wait).toMatch(/^\d+$/);
+  expect(value("LAST_RESULT")).toMatch(
+    /^waiting: 0 turn\(s\) and 1 CI job\(s\) run\. The restart of incusd for a new library, due since .* UTC, starts when no turn and no CI job run, at the latest at /,
+  );
+
+  // A later check: the job still runs. The drain stays on, and the wait
+  // keeps its start.
+  rmSync(join(dir, "calls"), { force: true });
+  r = sh(`${later}\n${runnerIncus}${loop}auto_run; loop_slot 2`, {
+    ...env,
+    LIST_BEFORE_ci_runners: "ghr1-old husk-base",
+  });
+  expect(r.out).not.toContain("Drain start");
+  expect(value("RESTART_WAIT")).toBe(wait);
+  expect(calls()).toEqual([listCall("ci-runners"), "loop 2 waits"]);
+
+  // The job ends: incusd restarts, the drain ends, and the loops make
+  // containers again.
+  rmSync(join(dir, "calls"), { force: true });
+  fakeProc({});
+  r = sh(`${runnerIncus}${loop}auto_run; loop_slot 2`, env);
+  expect(r.code).toBe(0);
+  expect(calls()).toContain("systemctl restart incus.service");
+  expect(calls().at(-1)).toBe("loop 2 makes a container");
+  expect(r.out).toContain("Drain end:");
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
+  expect(value("RESTART_WAIT")).toBeUndefined();
+  expect(value("RESTART_DUE")).toBeUndefined();
+
+  // The job does not end: the restart starts after the maximum wait, and
+  // says how many jobs it can cut.
+  reset();
+  fakeProc(jobIn("ghr1-old"));
+  r = sh(
+    `${runnerIncus}${due}aset RESTART_WAIT $(( $(date +%s) - 3600 ))\nauto_run`,
+    env,
+  );
+  expect(r.out).toContain(
+    "0 turn(s) and 1 CI job(s) still run after the maximum wait. The due restart of incusd starts now. It can cut 1 CI job(s).",
+  );
+  expect(calls()).toContain("systemctl restart incus.service");
+  expect(value("RESTART_DUE")).toBeUndefined();
+});
+
+test("an update that waits for idle and restarts incusd drains the runners in its wait, and does the due restart in the same window", () => {
+  // No PROTO files: the update waits for idle for its own reason.
+  fakeProc(jobIn("ghr1-old"));
+  const due = `aset RESTART_DUE $(( $(date +%s) - 600 ))\n`;
+  let r = sh(`${runnerIncus}${loop}${due}auto_run; loop_slot 1`, drainRunners);
+  expect(r.code).toBe(0);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 0 turn(s) and 1 CI job(s) run. The update to bbbbbbbbbbbb",
+  );
+  expect(r.out).toContain("Drain start:");
+  expect(calls()).toEqual([
+    listCall("ci-runners"),
+    deleteCall("ci-runners", "ghr2-old"),
+    "loop 1 waits",
+  ]);
+  // The job ends: one window restarts incusd and updates.
+  rmSync(join(dir, "calls"), { force: true });
+  fakeProc({});
+  r = sh(`${runnerIncus}${loop}auto_run; loop_slot 1`, drainRunners);
+  expect(r.code).toBe(0);
+  expect(calls()).toEqual([
+    listCall("ci-runners"),
+    "systemctl restart incus.service",
+    "incus admin waitready --timeout=60",
+    listCall("ci-runners"),
+    deleteCall("ci-runners", "ghr1-old"),
+    `update ${NEW}`,
+    `rebuild ${OLD} ${NEW}`,
+    "loop 1 makes a container",
+  ]);
+  expect(r.out).toContain("Restart done:");
+  expect(r.out).toContain("Drain end:");
+  expect(value("RESTART_DUE")).toBeUndefined();
+
+  // The same on a second machine.
+  reset();
+  fakeProc(jobIn("ghr1-old"));
+  r = hostRun(drainRunners, `${runnerIncus}${loop}${due}`);
+  expect(value("LAST_RESULT")).toStartWith(
+    "waiting: 0 turn(s) and 1 CI job(s) run on this host.",
+  );
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(true);
+  expect(calls()).toEqual([
+    listCall("ci-runners"),
+    deleteCall("ci-runners", "ghr2-old"),
+  ]);
+  fakeProc({});
+  r = hostRun(drainRunners, `${runnerIncus}`);
+  expect(calls()).toContain("systemctl restart incus.service");
+  expect(calls()).toContain(`update ${NEW} hd-host`);
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
+  expect(value("RESTART_DUE")).toBeUndefined();
+});
+
+test("an update or a check that does not restart incusd does not drain, and ends a drain that is not needed", () => {
+  fakeProc(jobIn("ghr1-old"));
+  const noIncus = runnerIncus.replace(
+    "NEEDRESTART-SVC: incus.service",
+    "NEEDRESTART-SVC: hd-mdns.service",
+  );
+  const cases: [string, Record<string, string>][] = [
+    // An update that waits for turns, with no held incus unit.
+    [noIncus, { RUNNING: "2" }],
+    // A ride through with a held incus unit: the restart is deferred.
+    [runnerIncus, { RUNNING: "2", PROTO_a: proto("19"), PROTO_b: proto("19") }],
+    // Up to date, with no due restart.
+    [runnerIncus, upToDate],
+    // Up to date and a restart was due, but needrestart lists no incus
+    // unit now, for example after a reboot.
+    [`${noIncus}aset RESTART_DUE 1000\n`, upToDate],
+  ];
+  for (const [body, env] of cases) {
+    reset();
+    const r = sh(`${body}auto_run`, { ...drainRunners, ...env });
+    expect([env, r.code]).toEqual([env, 0]);
+    expect([env, r.out.includes("Drain")]).toEqual([env, false]);
+    expect([env, read("calls").includes("incus delete")]).toEqual([env, false]);
+    expect([env, existsSync(join(dir, "hd-ci-drain"))]).toEqual([env, false]);
+  }
+  expect(value("RESTART_DUE")).toBeUndefined();
+
+  // A drain from an earlier check ends when no restart of incusd waits.
+  for (const [body, env] of cases.slice(0, 1).concat(cases.slice(2))) {
+    reset();
+    writeFileSync(join(dir, "hd-ci-drain"), "1000\n");
+    const r = sh(`${body}aset DRAIN_SINCE 1000\nauto_run`, {
+      ...drainRunners,
+      ...env,
+    });
+    expect([env, r.out.includes("Drain end:")]).toEqual([env, true]);
+    expect([env, existsSync(join(dir, "hd-ci-drain"))]).toEqual([env, false]);
+    expect([env, value("DRAIN_SINCE")]).toEqual([env, undefined]);
+  }
+  // An empty HD_CI_RUNNER_PROJECTS turns off the drain.
+  reset();
+  const r = sh(`${runnerIncus}aset RESTART_DUE 1000\nauto_run`, {
+    ...upToDate,
+    HD_CI_RUNNER_PROJECTS: "",
+    RUNNING: "1",
+  });
+  expect(r.out).not.toContain("Drain");
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
+});
+
+test("the wait deadline resets on a new target, and the cap of 3 h from the first wait holds across target changes", () => {
+  const busy = { RUNNING: "2" };
+  const newer = {
+    ...busy,
+    HEAD: NEWER,
+    CANDIDATES: NEWER,
+    GATE_RUNS: gateRuns([gateRun({ head_sha: NEWER })]),
+  };
+  sh("auto_run", busy);
+  expect(value("WAIT_TARGET")).toBe(NEW);
+  const first = Number(value("WAIT_FIRST"));
+  expect(Number(value("WAIT_SINCE"))).toBe(first);
+
+  // 50 min later, a newer commit gets an approval: a new wait of 1 h starts,
+  // and the first wait start stays.
+  sh(
+    `aset WAIT_SINCE $(( $(date +%s) - 3000 )); aset WAIT_FIRST $(( $(date +%s) - 3000 )); auto_run`,
+    newer,
+  );
+  expect(value("WAIT_TARGET")).toBe(NEWER);
+  const since = Number(value("WAIT_SINCE"));
+  const now = Math.floor(Date.now() / 1000);
+  expect(Math.abs(since - now)).toBeLessThan(30);
+  expect(Number(value("WAIT_FIRST"))).toBeLessThanOrEqual(now - 3000);
+  expect(read("calls")).toBe("");
+  const deadline = new Date((since + 3600) * 1000)
+    .toISOString()
+    .replace("T", " ")
+    .slice(0, 19);
+  expect(value("LAST_RESULT")).toContain(`at the latest at ${deadline} UTC`);
+
+  // Near the cap, the deadline is the cap, not 1 h after the new wait start.
+  sh(
+    `aset WAIT_FIRST $(( $(date +%s) - 9000 )); aset WAIT_TARGET ${NEW}; auto_run`,
+    newer,
+  );
+  const cap = Number(value("WAIT_FIRST")) + 10800;
+  expect(value("LAST_RESULT")).toContain(
+    `at the latest at ${new Date(cap * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC`,
+  );
+  expect(read("calls")).toBe("");
+
+  // At the cap, a new target does not wait: the update starts now.
+  sh(
+    `aset WAIT_FIRST $(( $(date +%s) - 10800 )); aset WAIT_TARGET ${NEW}; auto_run`,
+    newer,
+  );
+  expect(read("calls")).toContain(`update ${NEWER}\n`);
+  expect(value("WAIT_FIRST")).toBeUndefined();
+  expect(value("WAIT_SINCE")).toBeUndefined();
+
+  // A check with no target, such as while the checks of a new target run,
+  // keeps the first wait start, and drops it only after the cap.
+  const pause = (age: number) => {
+    reset();
+    sh(
+      `aset WAIT_SINCE 1; aset WAIT_TARGET ${NEW}; aset WAIT_FIRST $(( $(date +%s) - ${age} )); wait_pause $(date +%s)`,
+    );
+    return [value("WAIT_SINCE"), value("WAIT_TARGET"), value("WAIT_FIRST")];
+  };
+  expect(pause(600)).toEqual([
+    undefined,
+    undefined,
+    expect.stringMatching(/^\d+$/),
+  ]);
+  expect(pause(10800)).toEqual([undefined, undefined, undefined]);
+  // HD_AUTO_WAIT_CAP sets the cap.
+  expect(
+    sh(`decide_idle 2 "" 5000 1000; printf %s "$auto_idle"`, {
+      HD_AUTO_WAIT_CAP: "4000",
+    }).out,
+  ).toBe("force");
+  expect(
+    sh(`decide_idle 2 "" 5000 2000; printf %s "$auto_idle"`, {
+      HD_AUTO_WAIT_CAP: "4000",
+    }).out,
+  ).toBe("wait");
+  expect(sh(`decide_idle 2 4000 5000 1000; printf %s "$auto_idle"`).out).toBe(
+    "wait",
+  );
+  expect(sh(`decide_idle 2 4000 7600 1000; printf %s "$auto_idle"`).out).toBe(
+    "force",
+  );
+  expect(sh(`decide_idle 2 4000 5000 -6000; printf %s "$auto_idle"`).out).toBe(
+    "force",
+  );
+});
+
+test("on a second machine, the wait deadline resets on a new target, and the cap of 3 h holds", () => {
+  const busy = (commit: string) => ({
+    RELEASE: release({ commit, runningTurns: 2 }),
+    CANDIDATES: `${NEWER} ${NEW}`,
+    GATE_RUNS: gateRuns([gateRun({ head_sha: NEWER })]),
+  });
+  hostRun(busy(NEW));
+  expect(value("WAIT_TARGET")).toBe(NEW);
+  expect(value("WAIT_FIRST")).toMatch(/^\d+$/);
+  hostRun(
+    busy(NEWER),
+    `aset WAIT_SINCE $(( $(date +%s) - 3000 )); aset WAIT_FIRST $(( $(date +%s) - 3000 ))`,
+  );
+  expect(value("WAIT_TARGET")).toBe(NEWER);
+  const now = Math.floor(Date.now() / 1000);
+  expect(Math.abs(Number(value("WAIT_SINCE")) - now)).toBeLessThan(30);
+  expect(read("calls")).toBe("");
+  hostRun(
+    busy(NEWER),
+    `aset WAIT_FIRST $(( $(date +%s) - 10800 )); aset WAIT_TARGET ${NEW}`,
+  );
+  expect(read("calls")).toContain(`update ${NEWER} hd-host\n`);
+  expect(value("WAIT_FIRST")).toBeUndefined();
+});
+
+test("status shows the due restart and the drain, and auto-update off ends the drain", () => {
+  const r = sh(
+    `aset RESTART_DUE 1000; aset DRAIN_SINCE 2000; aset WAIT_SINCE 9000; aset WAIT_FIRST 1000
+touch "$ci_drain_file"
+exists() { return 1; }
+auto_status; wait_deadline 9000 1000; printf '%s\\n' "$auto_deadline"`,
+  );
+  expect(r.out).toContain(
+    "restart of incusd for a new library due since 1970-01-01 00:16:40 UTC; it waits for a check with no turn and no CI job, and drains the CI runners from 1970-01-02 00:16:40 UTC",
+  );
+  expect(r.out).toContain(
+    "drain of the CI runners since 1970-01-01 00:33:20 UTC",
+  );
+  // The cap: 1000 + 3 h, not 9000 + 1 h.
+  expect(r.out).toContain("updates at the latest at 1970-01-01 03:16:40 UTC");
+  expect(r.out).toContain("\n11800\n");
+
+  // auto-update off ends the drain (the real function, not the stub).
+  reset();
+  writeFileSync(join(dir, "hd-ci-drain"), "1000\n");
+  const off = sh(
+    `eval "$(sed -n '/^auto_update_off() {/,/^}/p' ${lib})"
+auto_unit_dir=$state_dir/units; mkdir -p "$auto_unit_dir"
+systemctl() { :; }; unmade() { :; }
+aset DRAIN_SINCE 1000; auto_update_off`,
+  );
+  expect(off.out).toContain("Drain end:");
+  expect(off.out).toContain("Auto-update is off.");
+  expect(existsSync(join(dir, "hd-ci-drain"))).toBe(false);
 });

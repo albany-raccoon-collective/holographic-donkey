@@ -21,6 +21,9 @@ This includes changes to `.github/workflows/` and `deploy/`, which run as root o
 2. Finds the newest commit after the deployed commit that a person approved.
 3. Takes it only if its check run `check` passed, and `test-incus` and `test-incus-container` passed or did not run.
 4. Waits until no turn runs, for 1 hour at most. It does not wait if the new commit keeps the host protocol version: running turns then continue through the restart.
+   A newly approved commit starts a new wait of 1 hour, but the update starts 3 hours after the first wait start at the latest.
+   If the update restarts incusd, the wait also waits for the CI jobs on the machine, and drains the CI runners: running jobs finish, and new jobs wait in GitHub until the restart ends.
+   An update that does not wait (same host protocol version) does not restart incusd for a new library. A later check restarts it when no turn and no CI job runs, or drains and restarts it 24 hours later at the latest.
 5. Updates, then checks that `hd-server` and `hd-host-agent` answer.
 6. Rebuilds the `husk-base` image if `husk/`, `packages/agent-runner/`, `packages/protocol/`, or `bun.lock` changed.
 
@@ -76,6 +79,9 @@ After a rollback, read the reason in `hd-setup status` and `journalctl -u hd-aut
 - Auto-update is off by default. `install` does not turn it on.
 - The timer checks every 5 minutes. It waits for idle turns for 1 hour at most (`HD_AUTO_MAX_WAIT`, default 3600 seconds).
 - `HD_AUTO_RIDE_THROUGH=0` makes each update wait for idle turns.
+- A wait ends 3 hours after the first wait start at the latest, also when the approved commit changes (`HD_AUTO_WAIT_CAP`, default 10800 seconds).
+- A restart of incusd that only needrestart asks for waits 24 hours at most for a quiet check (`HD_AUTO_RESTART_DEFER`, default 86400 seconds). Until then, incusd keeps the old library.
+- The drain of the CI runners needs the runner slot loop on the machine to make no new container while `/run/hd-ci-drain` exists (`HD_CI_DRAIN_FILE`).
 - The control plane timer makes at most 30 GitHub API calls in an hour. A second machine makes at most 10.
 - `--approvers` takes at most 20 numeric user IDs. The gate checks the ID, not the login.
 - The timer never goes back to an older commit. `update` refuses an older commit.

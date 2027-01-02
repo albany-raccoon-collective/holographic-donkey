@@ -82,7 +82,10 @@ jobs:
     # workflows.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, incus]
-    timeout-minutes: 20
+    # The opencode and pi installs (#1065) made husk/build-base.sh take 2 to
+    # 5 min, and `bun run test:incus` takes up to 16 min. 30 min gives room
+    # for both, with some time to spare (#1125).
+    timeout-minutes: 30
     # HD_TEST_GITHUB_TOKEN is this job's GITHUB_TOKEN. The test runs
     # `git push --dry-run`, and GitHub refuses that push handshake with a
     # read-only token, so this job needs contents: write. The dry run sends

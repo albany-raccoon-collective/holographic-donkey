@@ -17,6 +17,13 @@
 // tool `bash`, whose args go only to the log. With "task", the subagent
 // does the same. Each start, request, and hook result goes as one JSON line
 // to $FAKE_OPENCODE_LOG.
+//
+// A prompt with an `agent` uses that agent of the config. If its permission
+// is `{"*": "deny"}`, as the handoff agent's (#1187), the model request has
+// `tools: []` and the prompt runs no tool, no subagent, and no MCP call,
+// as opencode 1.19.6 removes every tool then. Else the model request lists
+// the tools. For such an agent, $FAKE_OPENCODE_HANDOFF picks the events in
+// place of the prompt text ("hang", "error", "crash", or "silent": no text).
 import { appendFileSync } from "node:fs";
 
 const log = (entry: unknown) =>
@@ -98,15 +105,25 @@ async function newSession(parentID?: string): Promise<string> {
   return sid;
 }
 
-async function modelCall(sessionID: string) {
+/** True when the agent's permission denies every tool. */
+function noTools(agent: string | undefined): boolean {
+  if (!agent) return false;
+  const permission = config.agent?.[agent]?.permission;
+  return permission?.["*"] === "deny" && Object.keys(permission).length === 1;
+}
+
+async function modelCall(sessionID: string, agent?: string) {
   const output = {
     headers: { "x-api-key": placeholder } as Record<string, string>,
   };
-  await hook("chat.headers", { sessionID, agent: "build" }, output);
+  await hook("chat.headers", { sessionID, agent: agent ?? "build" }, output);
+  const tools = noTools(agent)
+    ? []
+    : ["bash", "read", ...[...mcpServers.keys()].map((n) => `${n}_probe`)];
   const response = await fetch(`${baseURL}/messages`, {
     method: "POST",
     headers: output.headers,
-    body: JSON.stringify({ sessionID }),
+    body: JSON.stringify({ sessionID, agent: agent ?? null, tools }),
   });
   await response.body?.cancel();
 }
@@ -281,7 +298,10 @@ async function tool(
     });
 }
 
-async function runPrompt(sessionID: string, text: string) {
+async function runPrompt(sessionID: string, prompt: string, agent?: string) {
+  const handoff = noTools(agent);
+  // No tool can run, so only the events of the handoff mode.
+  const text = handoff ? (process.env.FAKE_OPENCODE_HANDOFF ?? "") : prompt;
   const uid = id("msg");
   await emit("message.updated", {
     sessionID,
@@ -289,10 +309,16 @@ async function runPrompt(sessionID: string, text: string) {
   });
   await emit("message.part.updated", {
     sessionID,
-    part: { id: id("prt"), messageID: uid, sessionID, type: "text", text },
+    part: {
+      id: id("prt"),
+      messageID: uid,
+      sessionID,
+      type: "text",
+      text: prompt,
+    },
   });
   await emit("session.status", { sessionID, status: { type: "busy" } });
-  await modelCall(sessionID);
+  await modelCall(sessionID, agent);
   await shellEnv(sessionID);
   if (text.includes("mcp")) await mcpCalls(sessionID);
   if (text.includes("crash")) process.exit(3);
@@ -329,6 +355,11 @@ async function runPrompt(sessionID: string, text: string) {
       },
     });
     await emit("session.status", { sessionID, status: { type: "idle" } });
+    return;
+  }
+  if (text.includes("silent")) {
+    await emit("session.status", { sessionID, status: { type: "idle" } });
+    await emit("session.idle", { sessionID });
     return;
   }
   const mid = await assistantText(sessionID, "first");
@@ -467,9 +498,9 @@ Bun.serve({
         return Response.json({ name: "NotFoundError" }, { status: 404 });
       if (!match[2]) return Response.json({ id: sid });
       if (match[2] === "/prompt_async") {
-        const text =
-          (body as { parts: { text: string }[] }).parts[0]?.text ?? "";
-        setTimeout(() => void runPrompt(sid, text), 10);
+        const prompt = body as { parts: { text: string }[]; agent?: string };
+        const text = prompt.parts[0]?.text ?? "";
+        setTimeout(() => void runPrompt(sid, text, prompt.agent), 10);
         return new Response(null, { status: 204 });
       }
       if (match[2] === "/abort") {

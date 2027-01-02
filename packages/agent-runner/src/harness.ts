@@ -190,6 +190,12 @@ export interface ServerTurnInput {
   token: string;
   /** The entries of the env file for the tools of the turn. */
   env: readonly EnvEntry[];
+  /**
+   * The handoff turn (#1091, #1187): the model request has no tools, also
+   * no MCP tools, and the turn adds no MCP server. It resumes
+   * `start.resumeSessionId`.
+   */
+  noTools?: true;
 }
 
 /** Where a server turn sends what it does. */

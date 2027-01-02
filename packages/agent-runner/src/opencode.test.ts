@@ -38,6 +38,7 @@ import {
 import { claudeCodeHarness } from "./claude-code.ts";
 import {
   OPENCODE_CAPABILITIES,
+  OPENCODE_HANDOFF_AGENT,
   OPENCODE_PLACEHOLDER_KEY,
   type OpencodeHarnessOptions,
   opencodeHarness,
@@ -337,7 +338,15 @@ test("the server runs as one process with no credential, no turn IDs, and a conf
   expect(run?.vars?.OPENCODE_SERVER_PASSWORD).toMatch(/^[A-Za-z0-9_-]{43}$/);
   const config = run?.config as Record<string, unknown>;
   expect(config.permission).toBe("allow");
-  expect(config.agent).toEqual({ title: { disable: true } });
+  expect(config.agent).toEqual({
+    title: { disable: true },
+    [OPENCODE_HANDOFF_AGENT]: {
+      description: "The HD handoff summary. It has no tools.",
+      mode: "primary",
+      hidden: true,
+      permission: { "*": "deny" },
+    },
+  });
   expect(config.enabled_providers).toEqual(["anthropic"]);
   expect(config.provider).toEqual({
     anthropic: {

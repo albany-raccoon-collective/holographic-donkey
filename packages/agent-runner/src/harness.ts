@@ -49,6 +49,12 @@ export interface HarnessPlan {
   unsetEnv: string[];
   /** The text that the runner writes to stdin. */
   stdin: string;
+  /**
+   * True: the runner closes stdin after it wrote `stdin`, for a harness that
+   * reads stdin to its end before it starts, such as pi. Absent: stdin stays
+   * open until `inputDone()`.
+   */
+  endStdin?: true;
   /** Files to write before the start. */
   files: HarnessFile[];
 }

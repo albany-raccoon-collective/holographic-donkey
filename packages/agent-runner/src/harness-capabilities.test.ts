@@ -5,6 +5,7 @@ import {
 } from "@holographic-donkey/protocol";
 import { claudeCodeHarness } from "./claude-code.ts";
 import { opencodeHarness } from "./opencode.ts";
+import { piHarness } from "./pi.ts";
 
 // #1068: the web takes the capabilities of each harness from
 // HARNESS_CAPABILITIES, so each harness in the runner must report the same.
@@ -21,6 +22,12 @@ test("each harness in the runner has the capabilities of HARNESS_CAPABILITIES", 
       cwd: "/tmp",
       anthropicBaseUrl: "http://127.0.0.1:1",
       modelsPath: "/dev/null",
+    }),
+    piHarness({
+      piPath: "/bin/false",
+      cwd: "/tmp",
+      anthropicBaseUrl: "http://127.0.0.1:1",
+      apiKeyHelper: "helper",
     }),
   ];
   for (const harness of harnesses) {

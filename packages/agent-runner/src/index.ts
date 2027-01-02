@@ -5,6 +5,8 @@ export type * from "./harness.ts";
 export * from "./opencode.ts";
 export * from "./opencode-events.ts";
 export * from "./opencode-plugin.ts";
+export * from "./pi.ts";
+export * from "./pi-events.ts";
 export * from "./runner.ts";
 export * from "./server.ts";
 export * from "./turn-log.ts";

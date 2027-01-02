@@ -1536,12 +1536,13 @@ describe("harness (#1068)", () => {
     body: { thread: thread({ id: "t-new", harness }) },
   });
 
-  test("the new-thread menu lists claude-code and opencode, not pi, and the default sends no harness", async () => {
+  test("the new-thread menu lists claude-code, opencode, and pi, and the default sends no harness", async () => {
     const page = await openNew(credential("api-key"));
     const harness = menu(page, "Harness");
     expect([...harness.options].map((o) => [o.value, o.textContent])).toEqual([
       ["claude-code", "Claude Code"],
       ["opencode", "opencode"],
+      ["pi", "pi"],
     ]);
     expect(harness.value).toBe("claude-code");
     expect(page.textContent).not.toContain("Needs an Anthropic API key");
@@ -1563,15 +1564,17 @@ describe("harness (#1068)", () => {
     ["a subscription", credential("subscription")],
     ["no credential", { status: 200, body: { credential: null } }],
   ] as const) {
-    test(`with ${name}, opencode is off with the API-key text, and a forced request shows the server's text`, async () => {
+    test(`with ${name}, opencode and pi are off with the API-key text, and a forced request shows the server's text`, async () => {
       history.replaceState(null, "", "/");
       const page = await openNew(answer);
-      const opencode = [...menu(page, "Harness").options].find(
-        (o) => o.value === "opencode",
-      );
-      expect(opencode?.disabled).toBe(true);
+      for (const id of ["opencode", "pi"]) {
+        const option = [...menu(page, "Harness").options].find(
+          (o) => o.value === id,
+        );
+        expect(option?.disabled).toBe(true);
+      }
       expect(page.textContent).toContain(
-        "opencode: Needs an Anthropic API key. Add one in Account.",
+        "opencode, pi: Needs an Anthropic API key. Add one in Account.",
       );
       await choose(menu(page, "Harness"), "opencode");
       const message =

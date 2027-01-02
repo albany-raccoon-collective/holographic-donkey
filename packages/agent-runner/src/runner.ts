@@ -56,6 +56,7 @@ import type {
   HarnessExit,
   HarnessFile,
   HarnessPlan,
+  HarnessSeed,
   HarnessServer,
   HarnessServerPlan,
   ServerHarness,
@@ -158,6 +159,9 @@ const TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
 // 0600. `set -C` makes the write fail if $1 exists, also as a symbolic link.
 const WRITE_NEW_FILE =
   'umask 077 && mkdir -p -- "$(dirname -- "$1")" && set -C && exec cat > "$1"';
+
+/** The most bytes that the `run` command of a seed may print (#1089). */
+const SEED_COMMAND_MAX_STDOUT = 64 * 1024;
 
 /** The reason of a server turn whose server could not start (#1066). */
 const CANNOT_START_SERVER = (name: string) =>
@@ -859,7 +863,7 @@ export class AgentRunner {
           `the rebuilt session has about ${tokens} tokens, more than ${maxTokens}`,
         );
       }
-      const written = await this.writeNewFiles(seeded.files, signal);
+      const written = await this.writeSeed(seeded, signal);
       if (!written.ok) return written;
       return { ok: true, sessionId: seeded.sessionId };
     } finally {
@@ -872,6 +876,53 @@ export class AgentRunner {
     return (
       this.options.claudeUser?.home ?? (this.options.env ?? process.env).HOME
     );
+  }
+
+  /**
+   * Writes a rebuilt session: its files, each as a new file, then its `run`
+   * command, such as `opencode import` (#1089).
+   */
+  private async writeSeed(
+    seeded: HarnessSeed,
+    signal: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const written = await this.writeNewFiles(seeded.files, signal);
+    if (!written.ok || !seeded.run) return written;
+    return this.runSeedCommand(seeded.run, signal);
+  }
+
+  /**
+   * Runs the `run` command of a rebuilt session as Claude Code's user, with
+   * the environment of a server: no turn IDs and no credential variable.
+   * Its output is dropped, because it can hold transcript text.
+   */
+  private async runSeedCommand(
+    run: NonNullable<HarnessSeed["run"]>,
+    signal: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const env: Record<string, string | undefined> = {
+      ...(this.options.env ?? process.env),
+      ...run.env,
+    };
+    delete env.HD_THREAD_ID;
+    delete env.HD_TURN_ID;
+    for (const name of [...CREDENTIAL_ENV, ...run.unsetEnv]) delete env[name];
+    const user = this.options.claudeUser;
+    if (user) env.HOME = user.home;
+    const [command, args] = this.asClaudeUser(run.command, run.args);
+    const ran = await this.runHelper(command, args, {
+      env,
+      maxStdout: SEED_COMMAND_MAX_STDOUT,
+      signal,
+    });
+    if (!ran.ok) return { ok: false, reason: `the import ${ran.reason}` };
+    if (ran.code !== 0) {
+      return {
+        ok: false,
+        reason: `the import failed (${ran.signal ? `signal ${ran.signal}` : `exit code ${ran.code}`})`,
+      };
+    }
+    return { ok: true };
   }
 
   /** Writes the files of a rebuilt session, each as a new file. */
@@ -972,7 +1023,7 @@ export class AgentRunner {
     ]);
     turn.cancel = () => controller.abort();
     try {
-      const written = await this.writeNewFiles(seeded.files, signal);
+      const written = await this.writeSeed(seeded, signal);
       if (!written.ok) return written;
       return { ok: true, sessionId: seeded.sessionId, usage: summary.usage };
     } finally {

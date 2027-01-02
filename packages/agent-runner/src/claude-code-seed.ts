@@ -30,8 +30,8 @@ type Kind<K extends TranscriptEvent["kind"]> = Extract<
   TranscriptEvent,
   { kind: K }
 >;
-type ToolCall = Kind<"tool.call">;
-type ToolResult = Kind<"tool.result">;
+export type ToolCall = Kind<"tool.call">;
+export type ToolResult = Kind<"tool.result">;
 
 /** What the writer needs besides the events. */
 export interface ClaudeCodeSeedOptions {
@@ -48,7 +48,7 @@ export interface ClaudeCodeSeedOptions {
 }
 
 /** A content block of a message in the file. */
-type Block =
+export type Block =
   | { type: "text"; text: string }
   | {
       type: "tool_use";
@@ -63,7 +63,7 @@ type Block =
       is_error?: true;
     };
 
-interface Message {
+export interface Message {
   role: "user" | "assistant";
   content: Block[];
 }
@@ -88,16 +88,20 @@ const HARNESS_NAMES: Record<HarnessId, string> = {
  * The first user text of a rebuilt session (#1061, writer rule 3). It stays
  * in the file, so it is the same on each later turn.
  */
-export function seedNote(fromHarness: HarnessId): string {
+export function seedNote(
+  fromHarness: HarnessId,
+  toHarness: HarnessId = "claude-code",
+): string {
   const from = HARNESS_NAMES[fromHarness];
+  const to = HARNESS_NAMES[toHarness];
   const first =
-    fromHarness === "claude-code"
-      ? "HD rebuilt this Claude Code session from the transcript of this thread."
-      : `This thread moved from ${from} to Claude Code. Earlier tool names are from ${from}.`;
+    fromHarness === toHarness
+      ? `HD rebuilt this ${to} session from the transcript of this thread.`
+      : `This thread moved from ${from} to ${to}. Earlier tool names are from ${from}.`;
   return [
     `[${first}`,
     "Earlier thinking is not carried over.",
-    "Tool calls that have no Claude Code tool are shown as text.]",
+    `Tool calls that have no ${to} tool are shown as text.]`,
   ].join(" ");
 }
 
@@ -128,6 +132,78 @@ export function mapToolCall(
 ): { name: string; input: Record<string, unknown> } | undefined {
   const name = CLAUDE_CODE_TOOLS[call.toolKind];
   if (!name) return undefined;
+  const mapped = neutralToolInput(call);
+  switch (mapped?.kind) {
+    case undefined:
+      return undefined;
+    case "shell":
+      return { name, input: mapped.input };
+    case "read": {
+      const { filePath, offset, limit } = mapped.input;
+      return {
+        name,
+        input: {
+          file_path: filePath,
+          ...(offset !== undefined ? { offset } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+      };
+    }
+    case "write":
+      return {
+        name,
+        input: {
+          file_path: mapped.input.filePath,
+          content: mapped.input.content,
+        },
+      };
+    case "edit": {
+      const { filePath, oldString, newString, replaceAll } = mapped.input;
+      return {
+        name,
+        input: {
+          file_path: filePath,
+          old_string: oldString,
+          new_string: newString,
+          ...(replaceAll ? { replace_all: true } : {}),
+        },
+      };
+    }
+  }
+}
+
+/** The input of a mapped call, with neutral names (`neutralToolInput`). */
+export type NeutralToolInput =
+  | {
+      kind: "shell";
+      input: { command: string; description?: string };
+    }
+  | {
+      kind: "read";
+      input: { filePath: string; offset?: number; limit?: number };
+    }
+  | { kind: "write"; input: { filePath: string; content: string } }
+  | {
+      kind: "edit";
+      input: {
+        filePath: string;
+        oldString: string;
+        newString: string;
+        replaceAll?: true;
+      };
+    };
+
+/**
+ * The input of a `shell`, `read`, `write`, or `edit` call with neutral
+ * names, or undefined if the kind is another one or the input does not map.
+ * It accepts the input names of each harness: `file_path`, `old_string`
+ * (Claude Code), `filePath`, `oldString` (opencode), and `path`,
+ * `oldText`, a one-item `edits` (pi). Each writer gives these to its own
+ * tool names.
+ */
+export function neutralToolInput(
+  call: Pick<ToolCall, "toolKind" | "input">,
+): NeutralToolInput | undefined {
   const input = call.input;
   const str = (...keys: string[]) => {
     for (const key of keys) {
@@ -149,7 +225,7 @@ export function mapToolCall(
       if (command === undefined || command.length === 0) return undefined;
       const description = str("description");
       return {
-        name,
+        kind: "shell",
         input: { command, ...(description ? { description } : {}) },
       };
     }
@@ -158,9 +234,9 @@ export function mapToolCall(
       const offset = num("offset");
       const limit = num("limit");
       return {
-        name,
+        kind: "read",
         input: {
-          file_path: filePath,
+          filePath,
           ...(offset !== undefined ? { offset } : {}),
           ...(limit !== undefined ? { limit } : {}),
         },
@@ -169,7 +245,7 @@ export function mapToolCall(
     case "write": {
       const content = str("content");
       if (!filePath || content === undefined) return undefined;
-      return { name, input: { file_path: filePath, content } };
+      return { kind: "write", input: { filePath, content } };
     }
     case "edit": {
       let oldString = str("old_string", "oldString", "oldText");
@@ -192,12 +268,12 @@ export function mapToolCall(
       }
       const replaceAll = input.replace_all ?? input.replaceAll;
       return {
-        name,
+        kind: "edit",
         input: {
-          file_path: filePath,
-          old_string: oldString,
-          new_string: newString,
-          ...(replaceAll === true ? { replace_all: true } : {}),
+          filePath,
+          oldString,
+          newString,
+          ...(replaceAll === true ? { replaceAll: true as const } : {}),
         },
       };
     }
@@ -207,7 +283,7 @@ export function mapToolCall(
 }
 
 /** The text of a tool output. An image part becomes `[image: <type>]`. */
-function outputText(result: ToolResult): string {
+export function outputText(result: ToolResult): string {
   const text =
     typeof result.output === "string"
       ? result.output
@@ -253,6 +329,20 @@ function toolUseId(callId: string, used: Set<string>): string {
   return id;
 }
 
+/** The harness that a session is rebuilt for, and its map of tool calls. */
+export interface SeedWriter {
+  harness: HarnessId;
+  /** The tool name and input of a call in this harness, or undefined: then the call becomes text (Q3 A). */
+  mapCall(
+    call: Pick<ToolCall, "toolKind" | "input">,
+  ): { name: string; input: Record<string, unknown> } | undefined;
+}
+
+const CLAUDE_CODE_WRITER: SeedWriter = {
+  harness: "claude-code",
+  mapCall: mapToolCall,
+};
+
 /**
  * The messages of a rebuilt session, in the order of the transcript. Only
  * the main agent's events count: a subagent's events are in its parent's
@@ -261,6 +351,7 @@ function toolUseId(callId: string, used: Set<string>): string {
 export function seedMessages(
   events: readonly TranscriptEvent[],
   fromHarness: HarnessId,
+  writer: SeedWriter = CLAUDE_CODE_WRITER,
 ): Message[] {
   let main = events.filter((event) => event.parentCallId === null);
   // After the last compaction with a summary, only the summary and the
@@ -324,7 +415,7 @@ export function seedMessages(
     messages.push({ role: "user", content: blocks });
   };
 
-  add("user", { type: "text", text: seedNote(fromHarness) });
+  add("user", { type: "text", text: seedNote(fromHarness, writer.harness) });
   if (summary !== undefined) {
     add("user", {
       type: "text",
@@ -345,7 +436,7 @@ export function seedMessages(
         break;
       case "tool.call": {
         const result = results.get(event);
-        const mapped = result ? mapToolCall(event) : undefined;
+        const mapped = result ? writer.mapCall(event) : undefined;
         if (!result || !mapped) {
           flush();
           add("assistant", { type: "text", text: callAsText(event, result) });

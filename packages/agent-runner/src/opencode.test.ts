@@ -243,7 +243,7 @@ test("runner.accepts lists opencode with its capabilities", () => {
     capabilities: {
       subscriptionCredential: false,
       nativeMcp: true,
-      projectMcpJson: false,
+      projectMcpJson: true,
       worktreeSubagents: false,
       textDeltas: true,
       efforts: ["high", "xhigh", "max"],

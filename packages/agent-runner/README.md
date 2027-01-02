@@ -54,7 +54,7 @@ The runner starts the server, gets each turn's token, and keeps the stop and the
 
 The `opencode` harness (#1035 Q4 B, #1066) runs `opencode serve` 1.19.6 (`HD_OPENCODE_PATH`, default `/usr/bin/opencode`).
 The runner lists it in `runner.accepts` only when that file exists, so a husk from a base image before #1065 does not offer it.
-Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, `nativeMcp: true`, `projectMcpJson: false`, `worktreeSubagents: false`, `textDeltas: true`, and the efforts `high`, `xhigh`, and `max`.
+Its capabilities (`OPENCODE_CAPABILITIES`) are `subscriptionCredential: false`, `nativeMcp: true`, `projectMcpJson: true`, `worktreeSubagents: false`, `textDeltas: true`, and the efforts `high`, `xhigh`, and `max`.
 
 - **The process.** The runner starts one server for each husk when the first `opencode` turn comes, as `husk` through `setpriv`, in its own child cgroup (`server-<uuid>`), with `serve --hostname 127.0.0.1 --port <port>` on a free loopback port that the runner picks.
   opencode 1.19.6 has no Unix socket, so the server has Basic auth with a random `OPENCODE_SERVER_PASSWORD` for each start, and the runner sends it on each request.

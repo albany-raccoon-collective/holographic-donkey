@@ -535,7 +535,8 @@ test("an API error fails the turn from the session state, with no response heade
 });
 
 test("turn.stop aborts the session, and the server keeps running", async () => {
-  const r = makeRunner();
+  // A long grace keeps the kill path out of this test, also under load.
+  const r = makeRunner({ killGraceMs: 30_000 });
   r.send(start("turn-1", { text: "hang" }));
   await waitFor(() => model.keys.length === 1);
   r.send({

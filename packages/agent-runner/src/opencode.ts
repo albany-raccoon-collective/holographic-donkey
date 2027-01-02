@@ -1,11 +1,5 @@
 import { randomBytes } from "node:crypto";
-import {
-  chmodSync,
-  existsSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -26,6 +20,11 @@ import type {
   ServerTurnSink,
 } from "./harness.ts";
 import { type OpencodeEvent, OpencodeTurnEvents } from "./opencode-events.ts";
+import {
+  capMcpJsonNotices,
+  mcpJsonSkipNotice,
+  readMcpJson,
+} from "./opencode-mcp-json.ts";
 import {
   OPENCODE_PLUGIN_FILE,
   OPENCODE_PLUGIN_SOURCE,
@@ -64,9 +63,6 @@ export const OPENCODE_VARIANTS: Readonly<Partial<Record<Effort, string>>> = {
 
 export const OPENCODE_CAPABILITIES: HarnessCapabilities =
   HARNESS_CAPABILITIES.opencode;
-
-/** The notice of the first turn of a thread in a repo with a `.mcp.json`. */
-export const OPENCODE_MCP_JSON_NOTICE = "This harness does not load .mcp.json.";
 
 /**
  * The `apiKey` of the config. It is not a credential: the plugin puts the
@@ -463,17 +459,9 @@ export function opencodeHarness(
             model: `${OPENCODE_PROVIDER}/${model}`,
           },
         ];
-        if (
-          !start.resumeSessionId &&
-          existsSync(join(options.cwd, ".mcp.json"))
-        ) {
-          first.push({
-            kind: "notice",
-            parentCallId: null,
-            text: OPENCODE_MCP_JSON_NOTICE,
-          });
-        }
         sink.events(first);
+        // The notices of `.mcp.json` go only into the first turn of a session.
+        const notices: string[] = [];
         try {
           for (const name of start.integrations ?? []) {
             if (connection.mcp.has(name)) continue;
@@ -492,6 +480,48 @@ export function opencodeHarness(
               );
             }
             connection.mcp.add(name);
+          }
+          // The repo's servers (#1156), with `${VAR}` from the server's
+          // environment and the env file. The values go only into the body.
+          const expand: Record<string, string> = {
+            ...server.env,
+            ...Object.fromEntries(input.env.map((e) => [e.name, e.value])),
+          };
+          delete expand.OPENCODE_SERVER_PASSWORD;
+          const repo = readMcpJson(options.cwd, expand);
+          notices.push(...repo.notices);
+          for (const { name, config } of repo.servers) {
+            if (aborted) break;
+            // A changed entry takes effect at the next start of the server.
+            if (connection.mcp.has(name)) continue;
+            let status: string;
+            try {
+              const added = await request(server, "POST", "/mcp", {
+                name,
+                config,
+              });
+              await added.body?.cancel();
+              if (added.ok) {
+                connection.mcp.add(name);
+                continue;
+              }
+              status = `HTTP ${added.status}`;
+            } catch (error) {
+              status = (error as Error).name;
+            }
+            sink.log(`opencode: .mcp.json server not added (${status})`);
+            notices.push(
+              mcpJsonSkipNotice(name, `opencode did not add it (${status})`),
+            );
+          }
+          if (!start.resumeSessionId && notices.length > 0) {
+            sink.events(
+              capMcpJsonNotices(notices).map((text) => ({
+                kind: "notice",
+                parentCallId: null,
+                text,
+              })),
+            );
           }
           if (aborted) {
             finish();

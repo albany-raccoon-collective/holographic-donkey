@@ -22,6 +22,11 @@ This page tells you how a thread and its husk start, sleep, stop, come back, and
 - An `opencode` or `pi` thread needs an Anthropic API key in Settings. Only `claude-code` can use a Claude subscription.
   A start of such a thread, or a message to it, without an API key gets `harness-needs-api-key`. A wake, a peer message, or a GitHub event turn whose sender has no API key fails with the same text.
 - A turn of an `opencode` or `pi` thread fails with "<harness> is not installed in this husk" if the husk's runner cannot run that harness.
+- An `opencode` thread loads the MCP servers of the repo's `.mcp.json`, as a `claude-code` thread does, with no prompt.
+  A stdio, `http`, or `sse` server loads, and `${VAR}` and `${VAR:-default}` get their values from the husk's environment and its env file.
+  The runner skips a server named `hd`, an integration name, or such a name plus `_`, a server of another type, and a server that opencode does not add.
+  The first turn of the thread shows a notice for each skipped server, with its name and the reason, and never its values.
+  opencode adds each server one time: a change to an entry takes effect only after the opencode server of the husk starts again, such as after a restart of the husk.
 - The husk starts with the first message, not when you make the thread.
 - The husk has a state: creating, running, paused, stopped, deleting, deleted, or failed.
 - When the server makes a new husk for a thread, it restores the saved work of the thread's earlier husk.

@@ -416,8 +416,17 @@ Bun.serve({
       );
     }
     if (path === "/mcp" && req.method === "POST") {
-      const added = body as { name: string; config: { command: string[] } };
-      mcpServers.set(added.name, added.config.command);
+      const added = body as {
+        name: string;
+        config: { type: string; command?: string[] };
+      };
+      // Test only: a server whose name starts with "fails" is refused.
+      if (added.name.startsWith("fails")) {
+        return Response.json({ error: "refused" }, { status: 500 });
+      }
+      if (added.config.type === "local" && added.config.command) {
+        mcpServers.set(added.name, added.config.command);
+      }
       return Response.json({});
     }
     // Test only: the headers that the plugin gives a model request of a session now.

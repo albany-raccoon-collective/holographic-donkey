@@ -291,7 +291,7 @@ export const HARNESS_CAPABILITIES = {
     // Anthropic does not permit a subscription credential in opencode (#1035 Q1).
     subscriptionCredential: false,
     nativeMcp: true,
-    projectMcpJson: false,
+    projectMcpJson: true,
     worktreeSubagents: false,
     textDeltas: true,
     // opencode has only the Anthropic variants `high` and `max`.

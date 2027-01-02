@@ -39,6 +39,7 @@ import {
   OPENCODE_CAPABILITIES,
   OPENCODE_MCP_JSON_NOTICE,
   OPENCODE_PLACEHOLDER_KEY,
+  type OpencodeHarnessOptions,
   opencodeHarness,
 } from "./opencode.ts";
 import { AgentRunner, type AgentRunnerOptions } from "./runner.ts";
@@ -89,7 +90,10 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function makeRunner(options: Partial<AgentRunnerOptions> = {}) {
+function makeRunner(
+  options: Partial<AgentRunnerOptions> = {},
+  opencode: Partial<OpencodeHarnessOptions> = {},
+) {
   const diagnostics: string[] = [];
   const anthropicBaseUrl = model.url;
   const cwd = join(dir, "repo");
@@ -121,6 +125,7 @@ function makeRunner(options: Partial<AgentRunnerOptions> = {}) {
         anthropicBaseUrl,
         pluginParentDir: join(dir, "plugins"),
         modelsPath: "/dev/null",
+        ...opencode,
       }),
     ],
     log: (line) => diagnostics.push(line),
@@ -185,6 +190,9 @@ interface LogEntry {
   body?: Record<string, unknown>;
   sessionID?: string;
   env?: Record<string, string>;
+  stdout?: string;
+  stderr?: string;
+  toolArgs?: unknown;
 }
 const opencodeLog = (): LogEntry[] => {
   try {
@@ -670,4 +678,103 @@ test("shutdown stops the server", async () => {
   expect(alive(pid)).toBe(true);
   await r.runner.shutdown();
   await waitFor(() => !alive(pid));
+});
+
+test("two turns at the same time each name their own turn in each MCP call, also from a subagent, and _hdTurnId never reaches the relay", async () => {
+  // A fake relay on a Unix socket records each body with its turn header.
+  const socket = join(dir, "relay.sock");
+  const relayed: { turn: string | null; body: string }[] = [];
+  const relay = Bun.serve({
+    unix: socket,
+    async fetch(req) {
+      const body = await req.text();
+      relayed.push({ turn: req.headers.get("x-hd-turn-id"), body });
+      const message = JSON.parse(body) as { id: number };
+      return Response.json({
+        ok: true,
+        answer: { jsonrpc: "2.0", id: message.id, result: { content: [] } },
+      });
+    },
+  });
+  cleanup.push(() => relay.stop(true));
+  // The real hd-mcp of the husk, with no HD_TURN_ID, as opencode runs it.
+  const hdMcp = join(dir, "hd-mcp");
+  writeFileSync(
+    hdMcp,
+    `#!/bin/sh\nexec node ${JSON.stringify(join(import.meta.dir, "..", "..", "..", "husk", "hd-mcp.mjs"))} "$@"\n`,
+  );
+  chmodSync(hdMcp, 0o755);
+  const r = makeRunner({}, { hdMcp, env: { HD_RELAY_SOCKET: socket } });
+  r.send(start("turn-a", { text: "mcp hang", integrations: ["notion"] }));
+  r.send(start("turn-b", { text: "mcp hang" }));
+  const calls = () => opencodeLog().filter((e) => e.type === "mcp.call");
+  // turn-a calls hd and notion, turn-b calls hd and, on the same server, notion.
+  await waitFor(() => calls().length >= 4, 10_000);
+  const sessionOf = (turnId: string) =>
+    (flat(r.events(turnId))[0] as { sessionId: string }).sessionId;
+  for (const call of calls()) {
+    expect(call.stderr).toBe("");
+    expect(JSON.parse(call.stdout ?? "")).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { content: [] },
+    });
+  }
+  const sent = relayed.map(({ turn, body }) => {
+    const message = JSON.parse(body) as {
+      server?: string;
+      params: { arguments: { session: string } };
+    };
+    return {
+      turn,
+      server: message.server ?? "hd",
+      arguments: message.params.arguments,
+    };
+  });
+  const expected = (turnId: string) =>
+    ["hd", "notion"].map((server) => ({
+      turn: turnId,
+      server,
+      arguments: { session: sessionOf(turnId) },
+    }));
+  expect(sent).toHaveLength(4);
+  expect(sent).toEqual(
+    expect.arrayContaining([...expected("turn-a"), ...expected("turn-b")]),
+  );
+  for (const { body } of relayed) expect(body).not.toContain("_hdTurnId");
+  // A tool that is not of an MCP server of HD gets no turn argument.
+  const bash = opencodeLog().filter((e) => e.type === "tool.args");
+  expect(bash.map((e) => e.toolArgs)).toEqual([
+    { command: "true" },
+    { command: "true" },
+  ]);
+  for (const turnId of ["turn-a", "turn-b"]) {
+    r.send({
+      type: "turn.stop",
+      turnId,
+      outcome: { status: "cancelled" },
+    } as TurnStop);
+    await r.until(turnId);
+  }
+  // A subagent of a later turn names the turn of its parent session.
+  relayed.length = 0;
+  r.send(
+    start("turn-c", { resumeSessionId: sessionOf("turn-b"), text: "mcp task" }),
+  );
+  expect((await r.until("turn-c")).outcome).toEqual({ status: "completed" });
+  expect(relayed.map((e) => e.turn)).toEqual([
+    "turn-c",
+    "turn-c",
+    "turn-c",
+    "turn-c",
+  ]);
+  // Two calls of the parent session, and two of the subagent's session.
+  const sessions = relayed.map(
+    (e) =>
+      (JSON.parse(e.body) as { params: { arguments: { session: string } } })
+        .params.arguments.session,
+  );
+  expect(sessions.filter((id) => id === sessionOf("turn-b"))).toHaveLength(2);
+  expect(new Set(sessions).size).toBe(2);
+  for (const { body } of relayed) expect(body).not.toContain("_hdTurnId");
 });

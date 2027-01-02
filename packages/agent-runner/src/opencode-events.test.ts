@@ -198,3 +198,34 @@ test("tool kinds and the tools that a turn may not use", () => {
     "notion_*": false,
   });
 });
+
+test("the plugin's _hdTurnId is not in the input of an MCP tool call, and stays in another tool's input", () => {
+  const t = new OpencodeTurnEvents(ROOT, new Set(["hd"]));
+  t.prompted();
+  const input = { q: 1, _hdTurnId: "turn-a" };
+  const out = [
+    status("busy"),
+    assistant(),
+    part({
+      id: "p1",
+      type: "tool",
+      tool: "hd_list_threads",
+      callID: "c1",
+      state: { status: "running", input },
+    }),
+    part({
+      id: "p2",
+      type: "tool",
+      tool: "bash",
+      callID: "c2",
+      state: { status: "running", input },
+    }),
+  ].flatMap((e) => t.translate(e));
+  const calls = out.filter((e) => e.kind === "tool.call");
+  expect(calls.map((e) => (e as { input: unknown }).input)).toEqual([
+    { q: 1 },
+    { q: 1, _hdTurnId: "turn-a" },
+  ]);
+  // The event's input is a copy.
+  expect(input).toEqual({ q: 1, _hdTurnId: "turn-a" });
+});

@@ -16,8 +16,17 @@
 // - `shell.env` gives each shell command of a session the turn's
 //   `HD_TURN_ID`, `HD_THREAD_ID`, and env file entries, and an empty
 //   `OPENCODE_SERVER_PASSWORD`.
+// - `tool.execute.before` adds the reserved argument `_hdTurnId` with the
+//   turn ID to each call of an MCP tool of `hd` and the integrations (#1177),
+//   for a session with a turn, or whose parent session has one. opencode
+//   starts one `hd-mcp` for all sessions, with no `HD_TURN_ID`, and `hd-mcp`
+//   removes the argument and names the turn in `x-hd-turn-id`. The hook
+//   changes the `args` object in place, because opencode 1.19.6 sends that
+//   object, not `output.args`, to the MCP server.
 //
 // The plugin never writes a token to a file, a log, or an event.
+
+import { IntegrationNameSchema } from "@holographic-donkey/protocol";
 
 /** The name of the plugin file in its folder. */
 export const OPENCODE_PLUGIN_FILE = "holographic-donkey.js";
@@ -25,11 +34,23 @@ export const OPENCODE_PLUGIN_FILE = "holographic-donkey.js";
 /** The most parent sessions that the plugin follows to find a turn. */
 export const OPENCODE_PLUGIN_MAX_DEPTH = 16;
 
+/** The reserved MCP tool argument that names the turn (`husk/hd-mcp.mjs`). */
+export const OPENCODE_TURN_ARG = "_hdTurnId";
+
+/** The MCP servers whose tools get the turn: `hd` and each integration. */
+export const OPENCODE_TURN_SERVERS: readonly string[] = [
+  "hd",
+  ...IntegrationNameSchema.options,
+];
+
 export const OPENCODE_PLUGIN_SOURCE = `// Written by the Holographic Donkey agent runner (#1066). Do not edit.
 import { createInterface } from "node:readline";
 
 const KEY = Symbol.for("holographic-donkey.opencode-plugin");
 const MAX_DEPTH = ${OPENCODE_PLUGIN_MAX_DEPTH};
+const TURN_ARG = ${JSON.stringify(OPENCODE_TURN_ARG)};
+// opencode names an MCP tool \`<server>_<tool>\`.
+const TURN_PREFIXES = ${JSON.stringify(OPENCODE_TURN_SERVERS.map((name) => `${name}_`))};
 
 function shared() {
   let s = globalThis[KEY];
@@ -109,6 +130,16 @@ export const HolographicDonkey = async (input) => {
       }
       output.env.HD_TURN_ID = turn.turnId;
       output.env.HD_THREAD_ID = turn.threadId;
+    },
+    "tool.execute.before": async (hook, output) => {
+      const tool = hook?.tool;
+      if (typeof tool !== "string" || !TURN_PREFIXES.some((p) => tool.startsWith(p))) return;
+      const args = output?.args;
+      if (!args || typeof args !== "object" || Array.isArray(args)) return;
+      // Only the plugin names the turn, not the model.
+      delete args[TURN_ARG];
+      const turn = await turnOf(s, client, hook.sessionID);
+      if (turn) args[TURN_ARG] = turn.turnId;
     },
   };
 };

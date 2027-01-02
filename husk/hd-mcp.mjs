@@ -24,12 +24,21 @@
 // call names that turn in the header x-hd-turn-id (#618), and the host agent
 // sends it on in place of the turn that it knows. Without it, as in the shared
 // terminal, a call names no turn.
+// opencode starts one `hd-mcp` for all its sessions, with no HD_TURN_ID, so
+// the runner's opencode plugin adds the reserved argument `_hdTurnId` to each
+// `tools/call` (#1177). `hd-mcp` removes it from `params.arguments` of each
+// `tools/call` before the message goes to the relay. When HD_TURN_ID is not
+// set, a `_hdTurnId` that is a string of 1 to 64 characters names the turn in
+// x-hd-turn-id. HD_TURN_ID wins over it. Another value is removed and ignored.
 import { request } from "node:http";
 import { createInterface } from "node:readline";
 
 const SOCKET =
   process.env.HD_RELAY_SOCKET ?? "/run/holographic-donkey/relay.sock";
 const TURN_ID = process.env.HD_TURN_ID;
+// The reserved argument of a `tools/call` that names the call's turn (#1177).
+const TURN_ARG = "_hdTurnId";
+const MAX_TURN_ARG_LENGTH = 64;
 // `hd`, then `IntegrationNameSchema` in packages/protocol/src/host-protocol.ts.
 // A husk script does not import the protocol package, so this is a copy, and
 // husk/hd-mcp.test.ts checks that both lists are equal.
@@ -47,10 +56,11 @@ function fail(message, code) {
 }
 
 /**
- * Sends one message, as text, to `POST /mcp`. Resolves with the HTTP status
- * and the parsed body, or rejects if the relay cannot be reached.
+ * Sends one message, as text, to `POST /mcp`, with `turnId` in the header
+ * x-hd-turn-id if it is set. Resolves with the HTTP status and the parsed
+ * body, or rejects if the relay cannot be reached.
  */
-function post(text) {
+function post(text, turnId) {
   return new Promise((resolve, reject) => {
     const req = request(
       {
@@ -61,7 +71,7 @@ function post(text) {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(text),
           // RELAY_TURN_ID_HEADER in packages/protocol/src/husk.ts.
-          ...(TURN_ID ? { "x-hd-turn-id": TURN_ID } : {}),
+          ...(turnId ? { "x-hd-turn-id": turnId } : {}),
         },
       },
       (res) => {
@@ -83,23 +93,52 @@ function post(text) {
   });
 }
 
+/** True if `value` is a JSON object, not an array or null. */
+function isObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
- * The relay body for one message: the text unchanged for `hd`, and for an
- * integration, the message with `server` set to its name. Text that is not
- * a JSON object goes unchanged, and the relay refuses it.
+ * The relay body and the turn for one message. For a `tools/call` with the
+ * argument `_hdTurnId`, the body is the message without it. For an
+ * integration, the body is the message with `server` set to its name.
+ * Other text goes unchanged: also text that is not a JSON object, which the
+ * relay refuses. The turn is HD_TURN_ID, else a valid `_hdTurnId`, else none.
  */
-function relayBody(text) {
-  if (server === "hd") return text;
+function relayRequest(text) {
   let message;
   try {
     message = JSON.parse(text);
   } catch {
-    return text;
+    return { body: text, turnId: TURN_ID };
   }
-  if (!message || typeof message !== "object" || Array.isArray(message)) {
-    return text;
+  if (!isObject(message)) return { body: text, turnId: TURN_ID };
+  let turnId = TURN_ID;
+  let changed = false;
+  const args = message.params?.arguments;
+  if (
+    message.method === "tools/call" &&
+    isObject(message.params) &&
+    isObject(args) &&
+    Object.hasOwn(args, TURN_ARG)
+  ) {
+    const { [TURN_ARG]: named, ...rest } = args;
+    message = { ...message, params: { ...message.params, arguments: rest } };
+    changed = true;
+    if (
+      !turnId &&
+      typeof named === "string" &&
+      named.length > 0 &&
+      named.length <= MAX_TURN_ARG_LENGTH
+    ) {
+      turnId = named;
+    }
   }
-  return JSON.stringify({ ...message, server });
+  if (server !== "hd") {
+    message = { ...message, server };
+    changed = true;
+  }
+  return { body: changed ? JSON.stringify(message) : text, turnId };
 }
 
 /**
@@ -122,7 +161,8 @@ async function answer(text) {
   }
   let reason;
   try {
-    const { status, body } = await post(relayBody(text));
+    const relay = relayRequest(text);
+    const { status, body } = await post(relay.body, relay.turnId);
     if (status === 200 && body?.ok === true) {
       return "answer" in body ? body.answer : null;
     }

@@ -10,8 +10,13 @@
 // The prompt text picks the events: "tool" runs a bash tool, "task" runs a
 // subagent, "error" ends with an API error, "hang" stays busy until an
 // abort, "stubborn" also ignores the abort, "crash" exits during the turn,
-// and "dropstream" ends the event stream. Each start, request, and hook
-// result goes as one JSON line to $FAKE_OPENCODE_LOG.
+// and "dropstream" ends the event stream. "mcp" calls the tool `probe` of
+// each MCP server (the config's and those that `POST /mcp` added) as
+// opencode 1.19.6 does: `tool.execute.before`, then one `tools/call` with
+// the same `args` object to a new process of the server's command, and the
+// tool `bash`, whose args go only to the log. With "task", the subagent
+// does the same. Each start, request, and hook result goes as one JSON line
+// to $FAKE_OPENCODE_LOG.
 import { appendFileSync } from "node:fs";
 
 const log = (entry: unknown) =>
@@ -36,6 +41,12 @@ log({
 const baseURL: string = config.provider.anthropic.options.baseURL;
 const placeholder: string = config.provider.anthropic.options.apiKey;
 const sessions = new Map<string, { parentID?: string }>();
+// The command of each local MCP server.
+const mcpServers = new Map<string, string[]>(
+  Object.entries(
+    (config.mcp ?? {}) as Record<string, { command: string[] }>,
+  ).map(([name, server]) => [name, server.command]),
+);
 
 type Hooks = Record<string, (input: unknown, output: unknown) => Promise<void>>;
 const plugins: Hooks[] = [];
@@ -108,6 +119,38 @@ async function shellEnv(sessionID: string) {
     output,
   );
   log({ type: "shell.env", sessionID, env: output.env });
+}
+
+async function mcpCalls(sessionID: string) {
+  for (const [server, command] of mcpServers) {
+    const tool = `${server}_probe`;
+    const args: Record<string, unknown> = { session: sessionID };
+    await hook(
+      "tool.execute.before",
+      { tool, sessionID, callID: id("call") },
+      { args },
+    );
+    const proc = Bun.spawn(command, {
+      stdin: new TextEncoder().encode(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "probe", arguments: args } })}\n`,
+      ),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    log({ type: "mcp.call", sessionID, tool, stdout, stderr });
+  }
+  const args: Record<string, unknown> = { command: "true" };
+  await hook(
+    "tool.execute.before",
+    { tool: "bash", sessionID, callID: id("call") },
+    { args },
+  );
+  log({ type: "tool.args", sessionID, tool: "bash", toolArgs: args });
 }
 
 async function assistantText(sessionID: string, text: string) {
@@ -251,6 +294,7 @@ async function runPrompt(sessionID: string, text: string) {
   await emit("session.status", { sessionID, status: { type: "busy" } });
   await modelCall(sessionID);
   await shellEnv(sessionID);
+  if (text.includes("mcp")) await mcpCalls(sessionID);
   if (text.includes("crash")) process.exit(3);
   if (text.includes("dropstream")) {
     for (const stream of streams) stream.close();
@@ -312,6 +356,7 @@ async function runPrompt(sessionID: string, text: string) {
       status: { type: "busy" },
     });
     await modelCall(child);
+    if (text.includes("mcp")) await mcpCalls(child);
     await assistantText(child, "child text");
     await emit("session.status", {
       sessionID: child,
@@ -370,7 +415,11 @@ Bun.serve({
         { headers: { "content-type": "text/event-stream" } },
       );
     }
-    if (path === "/mcp" && req.method === "POST") return Response.json({});
+    if (path === "/mcp" && req.method === "POST") {
+      const added = body as { name: string; config: { command: string[] } };
+      mcpServers.set(added.name, added.config.command);
+      return Response.json({});
+    }
     // Test only: the headers that the plugin gives a model request of a session now.
     if (path === "/test/chat-headers") {
       const output = {

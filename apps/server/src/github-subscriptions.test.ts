@@ -19,6 +19,7 @@ import {
 } from "./db.ts";
 import type { GithubEvent } from "./github-events.ts";
 import {
+  DECISION_MARKER,
   eventTrust,
   formatMessage,
   IDLE_JOIN_WAIT_MS,
@@ -310,6 +311,15 @@ function ghCalls(start: TurnStart): ClaudeCodeEvent[] {
         `{"html_url":"https://github.com/${REPO}/pull/7#discussion_r46"}`,
       ),
     ];
+  }
+  if (text === "readback") {
+    // A write with its output dropped, then a read of the last comment
+    // (#1196 probe H3).
+    return bash(
+      "toolu_rb",
+      "gh issue comment 7 --body ok >/dev/null; gh api repos/o/r/issues/7/comments --jq '.[-1].html_url'",
+      commentUrl(900),
+    );
   }
   if (text === "other") {
     return bash("toolu_5", "gh issue comment 7 --body Hi", commentUrl(45));
@@ -2764,5 +2774,118 @@ describe("the migration of urgent kinds (#1108)", () => {
     expect(subscriptionView(row as Row).urgentKinds).toEqual([
       ...DEFAULT_URGENT_GITHUB_KINDS,
     ]);
+  });
+});
+
+describe("the decision-briefs marker and own comments (#1196)", () => {
+  const marked = `${DECISION_MARKER}brief=brf_1 answer=1 -->\nDecided: A.`;
+
+  test("an own-login comment in the margin and in no tool result wakes the thread", async () => {
+    const { alice, shared } = await fixture({ events: ghCalls });
+    await subscribe(alice, shared);
+    await sendAndEnd(alice, shared, "post");
+    await record(
+      event({
+        actor: "alice-gh",
+        key: "comment:900",
+        url: commentUrl(900),
+        excerpt: "decision",
+      }),
+    );
+    await tick();
+    h.advance(IDLE_JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const sent = await githubTurns(alice, shared);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.text).toContain(`mark: ${SAME_ACCOUNT_MARK}`);
+    expect(sent[0]?.text).toContain("\ndecision\n");
+  });
+
+  test("a write that read back a comment with no marker skips it", async () => {
+    const { alice, shared } = await fixture({ events: ghCalls });
+    await subscribe(alice, shared);
+    await sendAndEnd(alice, shared, "readback");
+    await record(
+      event({
+        actor: "alice-gh",
+        key: "comment:900",
+        url: commentUrl(900),
+        excerpt: "Decided: A.",
+      }),
+    );
+    await tick();
+    h.advance(JOIN);
+    await tick();
+    expect(await githubTurns(alice, shared)).toEqual([]);
+    expect(await h.db.query("SELECT 1 FROM github_deliveries")).toEqual([]);
+  });
+
+  test("a write that read back a comment with the marker still wakes the thread", async () => {
+    const { alice, shared } = await fixture({ events: ghCalls });
+    await subscribe(alice, shared);
+    await sendAndEnd(alice, shared, "readback");
+    await record(
+      event({
+        actor: "alice-gh",
+        key: "comment:900",
+        url: commentUrl(900),
+        excerpt: marked,
+      }),
+    );
+    await tick();
+    h.advance(IDLE_JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const sent = await githubTurns(alice, shared);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.text).toContain(`mark: ${SAME_ACCOUNT_MARK}`);
+    // The server gives the comment no decision meaning: only the quote.
+    expect(sent[0]?.text).not.toMatch(/decision: |verified/);
+  });
+
+  for (const [name, text] of [
+    ["the marker not at the start", `Note. ${marked}`],
+    ["another version of the marker", "<!-- decision-briefs:v2 brief=b -->"],
+    ["another HTML comment", "<!-- decision-briefs brief=b -->"],
+  ]) {
+    test(`${name} gives no exemption`, async () => {
+      const { alice, shared } = await fixture({ events: ghCalls });
+      await subscribe(alice, shared);
+      await sendAndEnd(alice, shared, "readback");
+      await record(
+        event({
+          actor: "alice-gh",
+          key: "comment:900",
+          url: commentUrl(900),
+          excerpt: text,
+        }),
+      );
+      await tick();
+      h.advance(JOIN);
+      await tick();
+      expect(await githubTurns(alice, shared)).toEqual([]);
+    });
+  }
+
+  test("a comment with the marker from another account wakes the thread as before", async () => {
+    const { alice, shared } = await fixture({ events: ghCalls });
+    await subscribe(alice, shared);
+    await sendAndEnd(alice, shared, "readback");
+    await record(
+      event({
+        actor: "dana",
+        key: "comment:900",
+        url: commentUrl(900),
+        excerpt: marked,
+      }),
+    );
+    await tick();
+    h.advance(IDLE_JOIN);
+    await tick();
+    await waitEnded(alice, shared);
+    const sent = await githubTurns(alice, shared);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.text).not.toContain(SAME_ACCOUNT_MARK);
   });
 });

@@ -68,6 +68,14 @@ export const MAX_BATCH_WAIT_MS = 5 * 60_000;
  * can be (#941), for the clocks of GitHub and the server.
  */
 export const OWN_COMMENT_MARGIN_MS = 60_000;
+/**
+ * The start of the marker line that the decision-briefs app puts first in
+ * its decision comment (#1196): `<!-- decision-briefs:v1 brief=<id>
+ * answer=<seq> -->`. A comment whose excerpt starts with it is never an own
+ * comment, so it always wakes the thread. It is a wake hint only: any
+ * account can write it, so it gives the comment no decision meaning.
+ */
+export const DECISION_MARKER = "<!-- decision-briefs:v1 ";
 /** The most events in one message. More events wait for the next one. */
 export const MAX_EVENTS_PER_MESSAGE = 50;
 /** The fixed first line of each event message. */
@@ -940,6 +948,8 @@ export class GithubSubscriptions {
    *   that call writes a comment (`writesComment`).
    * A comment of a person, or of another thread with the same login, is not
    * in a result of this thread's write, so it still wakes the thread.
+   * A comment whose excerpt starts with `DECISION_MARKER` is never the
+   * thread's own (#1196), also when a write of the thread read it back.
    * An old row is read through `fromClaudeCode()` (#1060 D-Q1 M3), so each
    * filter below names the old shape and the `events` shape.
    */
@@ -951,6 +961,7 @@ export class GithubSubscriptions {
   ): Promise<boolean> {
     const ids = COMMENT_IDS[event.kind];
     if (!ids || !event.key.startsWith(ids.key)) return false;
+    if (event.excerpt.startsWith(DECISION_MARKER)) return false;
     const id = event.key.slice(ids.key.length);
     if (!/^\d+$/.test(id)) return false;
     const actor = event.actor?.toLowerCase();

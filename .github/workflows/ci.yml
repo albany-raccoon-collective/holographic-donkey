@@ -19,3 +19,21 @@ jobs:
       - run: bun run check
       # `bun run check` skips hidden folders. This runs the review gate test.
       - run: bun test ./.github
+
+  # Runs the seed contract test of the agent runner with the pinned Claude
+  # Code (#1144). The script reads the pin from husk/build-base.sh, so CI and
+  # the husk use one version. It fails if the test fails or is skipped.
+  # Not a required check: to make it required is a ruleset change.
+  seed-contract:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bash .github/seed-contract.sh

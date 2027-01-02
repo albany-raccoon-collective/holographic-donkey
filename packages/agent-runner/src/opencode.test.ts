@@ -767,7 +767,7 @@ test("two turns at the same time each name their own turn in each MCP call, also
     fetch(
       `http://127.0.0.1:${port}/test/tool-args?session=${sessionOf("turn-a")}&tool=${tool}`,
       { headers: { authorization: `Basic ${btoa(`opencode:${password}`)}` } },
-    ).then((res) => res.json());
+    ).then((res) => res.json() as Promise<Record<string, unknown>>);
   // The plugin reads the runner's end line some time after the turn ended.
   const deadline = Date.now() + 5000;
   let args = await toolArgs("hd_probe");
